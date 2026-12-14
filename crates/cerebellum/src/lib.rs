@@ -3433,7 +3433,10 @@ async fn handle_frame(
             }
             Ok(true)
         }
-        FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
+        FrameType::Goodbye if frame.header.channel == 0 => {
+            planes.cancellations.stop_all(TerminalCause::RouteClosed);
+            Ok(false)
+        }
         FrameType::Goodbye => {
             // A retained head alias is custody for the session, not for this
             // transport. Its claims survive; only this route's in-flight calls

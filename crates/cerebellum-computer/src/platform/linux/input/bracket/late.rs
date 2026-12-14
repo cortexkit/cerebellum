@@ -13,6 +13,7 @@ pub const HANDED_OFF_REMEDY: &str = crate::dispatch::LATE_RESTORE_REMEDY;
 pub struct X11RestoreDecision {
     pub outcome: RestoreOutcome,
     pub late: bool,
+    pub return_sent: bool,
     pub remedy: Option<String>,
 }
 
@@ -413,6 +414,18 @@ impl Restore {
                         // It also runs before reporting `restored`, so the
                         // proof is from the session still in use.
                         (self.revalidate)().map_err(|_| Coverage)?;
+                        #[cfg(feature = "test-support")]
+                        self.seat.restore_checkpoint(
+                            super::super::restore_fixture::Checkpoint::LateRestoreRevalidated,
+                        );
+                        // A new call on either app can stop the watch during
+                        // the session recheck. Check again before the write.
+                        if stopped() {
+                            return Err(Stale);
+                        }
+                        if Instant::now() >= until {
+                            return Err(WmRefused);
+                        }
                     }
                     if restore_end.is_none() {
                         x.request_active(previous.id, Some(target))
@@ -435,19 +448,6 @@ impl Restore {
                         );
                         focus = final_observed.focus.reversed();
                     } else if !needs_restack {
-                        // The session recheck above can take time: a watch
-                        // cancelled or past its bound meanwhile must not
-                        // record a success.
-                        #[cfg(feature = "test-support")]
-                        self.seat.restore_checkpoint(
-                            super::super::restore_fixture::Checkpoint::LateRestoreRevalidated,
-                        );
-                        if stopped() {
-                            return Err(Stale);
-                        }
-                        if Instant::now() >= until {
-                            return Err(WmRefused);
-                        }
                         return Ok(Some(Restored));
                     } else if will_restack {
                         x.request_restack(target, self.above_id)
@@ -468,10 +468,16 @@ impl Restore {
 
     pub(super) fn remedy(&self, confirmed: bool) -> String {
         let _scope = x11::bracket_scope(Instant::now() + super::GRAB_LIMIT);
+        let observed = &self.seat.connection;
+        // A fresh proven wire can read labels, but cannot recover the input
+        // history needed to confirm or retry the return.
+        let reopened = observed
+            .is_disconnected()
+            .then(|| observed.reopen_proven().ok())
+            .flatten();
+        let wire = reopened.as_ref().unwrap_or(observed);
         let label = |window: &WindowRecord| {
-            self.seat
-                .connection
-                .window_label(window.id)
+            wire.window_label(window.id)
                 .ok()
                 .and_then(|label| plain_label(&label))
         };
@@ -483,9 +489,7 @@ impl Restore {
             || "the previous window".to_owned(),
             |label| format!("\"{label}\""),
         );
-        if self.late && self.sent.is_some() {
-            HANDED_OFF_REMEDY.to_owned()
-        } else if self.late && !confirmed {
+        if self.late && !confirmed && self.sent.is_none() {
             format!(
                 "Watch for {target}: it may come forward late; switch back to {previous} if needed"
             )

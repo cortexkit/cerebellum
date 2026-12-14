@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 struct PendingWatch {
+    previous: u32,
     request: crate::egress::RequestId,
     route_namespace: usize,
     stop: std::sync::Weak<AtomicU8>,
@@ -25,9 +26,17 @@ pub(super) struct PendingRegistration {
     stop: Arc<AtomicU8>,
 }
 
+#[cfg(test)]
+impl PendingRegistration {
+    pub(super) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire) != 0
+    }
+}
+
 pub(super) fn register_pending(
     domain: usize,
     target: u32,
+    previous: u32,
     namespace: usize,
     request: crate::egress::RequestId,
 ) -> PendingRegistration {
@@ -36,6 +45,7 @@ pub(super) fn register_pending(
     PENDING.lock().unwrap().insert(
         key,
         PendingWatch {
+            previous,
             request,
             route_namespace: namespace,
             stop: Arc::downgrade(&stop),
@@ -63,11 +73,14 @@ fn request_stop(stop: &AtomicU8, reason: u8) {
     });
 }
 
+type WatchDone = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
 struct Watch {
+    previous: u32,
     request: crate::egress::RequestId,
     route_namespace: usize,
     stop: Arc<AtomicU8>,
-    done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    done: WatchDone,
 }
 
 static WATCHES: LazyLock<Mutex<BTreeMap<(usize, u32), Watch>>> = LazyLock::new(Mutex::default);
@@ -75,10 +88,13 @@ static WATCHES: LazyLock<Mutex<BTreeMap<(usize, u32), Watch>>> = LazyLock::new(M
 #[cfg(target_os = "linux")]
 mod x11;
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use x11::x11_watch_stop_for_test;
+
 struct RegisteredWatch {
     key: (usize, u32),
     stop: Arc<AtomicU8>,
-    done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    done: WatchDone,
 }
 
 impl Drop for RegisteredWatch {
@@ -90,39 +106,52 @@ impl Drop for RegisteredWatch {
         {
             watches.remove(&self.key);
         }
-        *self.done.0.lock().unwrap() = true;
-        self.done.1.notify_all();
+        finish_watch(&self.done);
     }
 }
 
+fn finish_watch(done: &WatchDone) {
+    *done.0.lock().unwrap() = true;
+    done.1.notify_all();
+}
+
 pub(crate) fn cancel_late_fronting_target(domain: usize, pid: u32) -> bool {
-    if let Some(stop) = PENDING
-        .lock()
-        .unwrap()
-        .get(&(domain, pid))
-        .and_then(|watch| watch.stop.upgrade())
     {
-        request_stop(&stop, 1);
+        let pending = PENDING.lock().unwrap();
+        for (&(_, target), watch) in pending.range((domain, 0)..=(domain, u32::MAX)) {
+            if target == pid || watch.previous == pid {
+                if let Some(stop) = watch.stop.upgrade() {
+                    request_stop(&stop, 1);
+                }
+            }
+        }
     }
-    let done = {
+    let mut stopped = Vec::new();
+    {
         let watches = WATCHES.lock().unwrap();
-        let Some(watch) = watches.get(&(domain, pid)) else {
-            return true;
-        };
-        request_stop(&watch.stop, 1);
-        Arc::clone(&watch.done)
-    };
-    // A new app call must not race a restore already in flight. If native
-    // cleanup cannot finish, its caller closes the new dispatch gate.
-    let (lock, changed) = &*done;
-    let (finished, _) = changed
-        .wait_timeout_while(
-            lock.lock().unwrap(),
-            Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS),
-            |done| !*done,
-        )
-        .unwrap();
-    *finished
+        for (&(_, target), watch) in watches.range((domain, 0)..=(domain, u32::MAX)) {
+            if target == pid || watch.previous == pid {
+                request_stop(&watch.stop, 1);
+                stopped.push(Arc::clone(&watch.done));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    x11::stop_for_app(domain, pid, &mut stopped);
+    // Both apps are affected by a restore. Mark every match before waiting,
+    // with one shared bound; an unfinished restore closes the new call's gate.
+    let end = std::time::Instant::now() + Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS);
+    stopped.into_iter().all(|done| {
+        let (lock, changed) = &*done;
+        let (finished, _) = changed
+            .wait_timeout_while(
+                lock.lock().unwrap(),
+                end.saturating_duration_since(std::time::Instant::now()),
+                |done| !*done,
+            )
+            .unwrap();
+        *finished
+    })
 }
 
 pub(crate) fn cancel_late_fronting_request(namespace: usize, request: crate::egress::RequestId) {
@@ -318,14 +347,14 @@ static FORGO_WRITER: LazyLock<Option<std::sync::mpsc::SyncSender<ForgoWrite>>> =
         let (sender, receiver) = std::sync::mpsc::sync_channel::<ForgoWrite>(FORGO_QUEUE_CAPACITY);
         std::thread::Builder::new()
             .name("late-fronting-forgo".into())
-            .spawn(move || {
+            .spawn(crate::thread_entry::protect(move || {
                 for (record, outcome) in receiver {
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| record(outcome))) {
                         discard_panic(payload);
                         note_late_fronting_journal_failure();
                     }
                 }
-            })
+            }))
             .ok()
             .map(|_| sender)
     });
@@ -526,7 +555,15 @@ pub(super) fn handoff(
     };
     #[cfg(target_os = "linux")]
     if is_x11 {
-        let restore = x11::prepare(host, lock, request, route_namespace, stop);
+        let restore = x11::prepare(
+            host,
+            lock,
+            (domain, target),
+            previous,
+            request,
+            route_namespace,
+            stop,
+        );
         // X11 uses one bounded routine for both modes. Its saved state decides
         // whether to issue a restore or only confirm an earlier request.
         launch(delivery, watch_end, record, move |_| restore());
@@ -544,6 +581,7 @@ pub(super) fn handoff(
             return;
         };
         slot.insert(Watch {
+            previous,
             request,
             route_namespace,
             stop: Arc::clone(&stop),
@@ -667,6 +705,7 @@ pub(crate) fn hold_watch_for_test(domain: usize, pid: u32) -> HeldWatchForTest {
     WATCHES.lock().unwrap().insert(
         key,
         Watch {
+            previous: pid,
             request: (0, 0, 0),
             route_namespace: domain,
             stop: Arc::clone(&stop),
@@ -815,6 +854,7 @@ mod tests {
         WATCHES.lock().unwrap().insert(
             key,
             Watch {
+                previous: u32::MAX - 10,
                 request: (91, 92, 93),
                 route_namespace: usize::MAX,
                 stop: Arc::clone(&stop),
@@ -830,6 +870,8 @@ mod tests {
         assert_eq!(stop.swap(0, Ordering::AcqRel), 2);
         assert!(cancel_late_fronting_target(0, u32::MAX));
         assert_eq!(stop.load(Ordering::Acquire), 0);
+        assert!(cancel_late_fronting_target(usize::MAX, u32::MAX - 10));
+        assert_eq!(stop.swap(0, Ordering::AcqRel), 1);
         assert!(cancel_late_fronting_target(usize::MAX, u32::MAX));
         assert_eq!(stop.load(Ordering::Acquire), 1);
         drop(registration);
@@ -840,12 +882,16 @@ mod tests {
     fn cancellation_before_task_start_is_retained_and_outranks_route_close() {
         let namespace = usize::MAX - 1;
         let key = (usize::MAX - 1, u32::MAX - 1);
-        let pending = register_pending(key.0, key.1, namespace, (41, 42, 43));
+        let previous = key.1 - 10;
+        let pending = register_pending(key.0, key.1, previous, namespace, (41, 42, 43));
         cancel_late_fronting_request(0, (41, 42, 43));
         assert_eq!(pending.stop.load(Ordering::Acquire), 0);
         cancel_late_fronting_route(namespace, 41, 42);
         assert_eq!(pending.stop.load(Ordering::Acquire), 2);
         cancel_late_fronting_request(namespace, (41, 42, 43));
+        cancel_late_fronting_route(namespace, 41, 42);
+        assert_eq!(pending.stop.swap(2, Ordering::AcqRel), 1);
+        assert!(cancel_late_fronting_target(key.0, previous));
         cancel_late_fronting_route(namespace, 41, 42);
         assert_eq!(pending.stop.load(Ordering::Acquire), 1);
         drop(pending);

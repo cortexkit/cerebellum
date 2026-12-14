@@ -1716,6 +1716,7 @@ impl FrontingRestoreHost for Restore {
                 restore_ms: Some(ended - began),
             },
             late: self.late,
+            return_sent: self.sent.is_some(),
             remedy,
         })
     }

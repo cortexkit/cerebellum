@@ -1,33 +1,76 @@
 use super::*;
 use cerebellum_computer::platform::linux::input::bracket::LateRestoreStatus;
 
-type WatchKey = (usize, crate::egress::RequestId, usize);
-static WATCHES: Mutex<BTreeMap<WatchKey, Arc<AtomicU8>>> = Mutex::new(BTreeMap::new());
+type WatchKey = ((usize, u32), usize, crate::egress::RequestId, usize);
+static WATCHES: Mutex<BTreeMap<WatchKey, Watch>> = Mutex::new(BTreeMap::new());
 
 pub(super) fn stop_matching(namespace: usize, matches: impl Fn(crate::egress::RequestId) -> bool) {
-    for (&(space, id, _), stop) in WATCHES.lock().unwrap().iter() {
+    for (&(_, space, id, _), watch) in WATCHES.lock().unwrap().iter() {
         if space == namespace && matches(id) {
-            request_stop(stop, 1);
+            request_stop(&watch.stop, 1);
         }
     }
 }
 
+pub(super) fn stop_for_app(domain: usize, pid: u32, stopped: &mut Vec<WatchDone>) {
+    let watches = WATCHES.lock().unwrap();
+    let first = ((domain, 0), 0, (0, 0, 0), 0);
+    for (&((space, target), _, _, _), watch) in watches.range(first..) {
+        if space != domain {
+            break;
+        }
+        if target == pid || watch.previous == pid {
+            request_stop(&watch.stop, 1);
+            stopped.push(Arc::clone(&watch.done));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn x11_watch_stop_for_test(domain: usize) -> Option<Arc<AtomicU8>> {
+    WATCHES
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(&((space, _), _, _, _), watch)| {
+            (space == domain).then(|| Arc::clone(&watch.stop))
+        })
+}
+
 struct RegisteredWatch {
     key: WatchKey,
+    done: WatchDone,
 }
 
 impl RegisteredWatch {
-    fn new(namespace: usize, request: crate::egress::RequestId, stop: &Arc<AtomicU8>) -> Self {
+    fn new(
+        target: (usize, u32),
+        previous: u32,
+        namespace: usize,
+        request: crate::egress::RequestId,
+        stop: &Arc<AtomicU8>,
+    ) -> Self {
         // The registry holds an Arc until removal, so another live watch
         // cannot reuse the address even when it reuses the request key.
-        let key = (namespace, request, Arc::as_ptr(stop) as usize);
-        WATCHES.lock().unwrap().insert(key, Arc::clone(stop));
-        Self { key }
+        let key = (target, namespace, request, Arc::as_ptr(stop) as usize);
+        let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        WATCHES.lock().unwrap().insert(
+            key,
+            Watch {
+                previous,
+                request,
+                route_namespace: namespace,
+                stop: Arc::clone(stop),
+                done: Arc::clone(&done),
+            },
+        );
+        Self { key, done }
     }
 }
 
 impl Drop for RegisteredWatch {
     fn drop(&mut self) {
+        finish_watch(&self.done);
         WATCHES.lock().unwrap().remove(&self.key);
     }
 }
@@ -35,11 +78,13 @@ impl Drop for RegisteredWatch {
 pub(super) fn prepare(
     mut host: Box<dyn RestoreHost>,
     lock: Option<FrontingLockGuard>,
+    target: (usize, u32),
+    previous: u32,
     request: crate::egress::RequestId,
     namespace: usize,
     stop: Arc<AtomicU8>,
 ) -> impl FnOnce() -> Option<Value> + Send + 'static {
-    let registered = RegisteredWatch::new(namespace, request, &stop);
+    let registered = RegisteredWatch::new(target, previous, namespace, request, &stop);
     // New requests may supersede this watch while it waits. The X11 host
     // orders its final checks with the restore write at the X server.
     drop(lock);
@@ -78,8 +123,8 @@ mod tests {
         let key = (usize::MAX, (1, 2, 3));
         let old_stop = Arc::new(AtomicU8::new(0));
         let new_stop = Arc::new(AtomicU8::new(0));
-        let old = RegisteredWatch::new(key.0, key.1, &old_stop);
-        let _new = RegisteredWatch::new(key.0, key.1, &new_stop);
+        let old = RegisteredWatch::new((0, 1), 2, key.0, key.1, &old_stop);
+        let _new = RegisteredWatch::new((0, 1), 2, key.0, key.1, &new_stop);
 
         stop_matching(key.0, |request| request == key.1);
         assert_eq!(new_stop.load(Ordering::Acquire), 1);
@@ -91,5 +136,29 @@ mod tests {
         stop_matching(key.0, |request| request == key.1);
         assert_eq!(new_stop.load(Ordering::Acquire), 1);
         assert_eq!(old_stop.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn binding_either_app_stops_live_x11_watches_after_the_pending_cell_is_gone() {
+        let domain = usize::MAX - 19;
+        for pid in [11, 12] {
+            let pending = register_pending(domain, 11, 12, 0, (1, 2, 3));
+            let stop = Arc::clone(&pending.stop);
+            let watch = RegisteredWatch::new((domain, 11), 12, 0, (1, 2, 3), &stop);
+            drop(pending);
+
+            let mut matching = Vec::new();
+            stop_for_app(domain + 1, pid, &mut matching);
+            stop_for_app(domain, 13, &mut matching);
+            assert!(matching.is_empty());
+            assert_eq!(stop.load(Ordering::Acquire), 0);
+
+            stop_for_app(domain, pid, &mut matching);
+            assert_eq!(stop.load(Ordering::Acquire), 1);
+            assert_eq!(matching.len(), 1);
+            assert!(!*matching[0].0.lock().unwrap());
+            drop(watch);
+            assert!(*matching[0].0.lock().unwrap());
+        }
     }
 }

@@ -101,6 +101,22 @@ async fn a_panicking_handler_still_releases_its_in_flight_slot() {
 }
 
 #[tokio::test]
+async fn channel_zero_goodbye_stops_live_watches_for_its_connection() {
+    let serving = planes();
+    let other = planes();
+    let watch = terminal_arbiter::hold_watch_for_test(serving.cancellations.namespace(), 42);
+    let other_watch = terminal_arbiter::hold_watch_for_test(other.cancellations.namespace(), 42);
+    let (writer, _) = mpsc::channel(8);
+    assert!(
+        !handle_frame(frame(FrameType::Goodbye, 0, json!({})), &writer, &serving)
+            .await
+            .unwrap()
+    );
+    assert!(watch.stopped());
+    assert!(!other_watch.stopped());
+}
+
+#[tokio::test]
 async fn draining_refuses_new_requests_and_stops_in_flight() {
     let mut planes = super::tests::management_bound_planes(1, 1);
     let (tx, mut rx) = mpsc::channel(8);

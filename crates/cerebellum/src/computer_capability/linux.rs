@@ -1563,10 +1563,6 @@ where
         request: OpenRequest,
         context: ServeContext<'_, C>,
     ) -> Value {
-        use cerebellum_computer::audit::{
-            ComputerPlaneDescriptor, ObservationState, TypedCaptureDispatch,
-        };
-        use cerebellum_computer::grounding::ContainmentRung;
         use cerebellum_computer::platform::linux::launch;
 
         let (epoch, environment) = match desk_step!(
@@ -1670,30 +1666,20 @@ where
             return launch_failure("cancelled");
         }
         let work = super::quarantine::CallWork::current();
-        let token = {
-            let mut audit = cerebellum_computer::audit::lock_audit(&self.audit);
-            let capability = ComputerCapability::OpenApp;
-            let rung = ContainmentRung::GlobalNone;
-            let observation = ObservationState::HumanUnobserved;
-            let descriptor = ComputerPlaneDescriptor::new(capability, rung, observation);
-            let reservation = match audit.reserve(context.identity, descriptor) {
-                Ok(reservation) => reservation,
-                Err(_) => return super::read_audit_unavailable_reply(),
-            };
-            if !work.begin_mutation() {
-                let _ = audit
-                    .finalize_rejected(reservation, br#"{"outcome":"dispatch_stopped"}"#.to_vec());
-                return super::quarantine::stopped_before_dispatch_reply();
-            }
-            let dispatch = TypedCaptureDispatch::new(capability, rung, observation)
-                .dispatch_material(capability.capability_id().as_bytes().to_vec());
-            match audit.commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None) {
-                Ok(token) => token,
-                Err(_) => return super::read_audit_unavailable_reply(),
-            }
+        let token = match super::open_app::reserve_open_app_audit(
+            &self.audit,
+            work.clone(),
+            context.identity,
+            br#"{"outcome":"dispatch_stopped"}"#,
+        )
+        .await
+        {
+            Ok(token) => token,
+            Err(reply) => return reply,
         };
         let session = session.clone();
         let cancel = context.cancel.clone();
+        let launch_work = work.clone();
         let opened = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(spawns) = &session.launch_spawns_for_test {
@@ -1703,7 +1689,7 @@ where
             let runtime = tokio::runtime::Handle::current();
             launch::release(&snapshot, &identity, &environment,
                 || runtime.block_on(session.check_launch_session(epoch)), || {
-                if cancel.is_cancelled() || work.stopped() { return Err("cancelled"); }
+                if cancel.is_cancelled() || launch_work.stopped() { return Err("cancelled"); }
                 Ok(())
             }, |generation| runtime.block_on(async {
                 tokio::select! {
@@ -1720,16 +1706,15 @@ where
         };
         let summary =
             json!({"app":{"name":name,"bundle_identity":subject},"outcome":reply["outcome"]});
-        if cerebellum_computer::audit::lock_audit(&self.audit)
-            .finalize_dispatched(
-                token,
-                serde_json::to_vec(&summary).expect("JSON summary"),
-                Vec::new(),
-            )
-            .is_err()
-        {
-            reply = json!({"outcome":"audit_unavailable", "remedy":"the application may have launched, but its outcome could not be journaled; list_apps before retrying"});
-        }
+        super::open_app::finish_open_app_audit(
+            &self.audit,
+            work,
+            token,
+            summary,
+            &mut reply,
+            false,
+        )
+        .await;
         admission.decorate(&mut reply);
         reply
     }
