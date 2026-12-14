@@ -6,6 +6,7 @@ import { setup } from "./harness.mjs";
 const root = { id: "cdp-main", loaderId: "main-loader", url: "https://page.example/" };
 const child = { id: "cdp-child", parentId: root.id, loaderId: "child-loader", url: "https://page.example/child" };
 const tree = () => ({ frame: root, childFrames: [{ frame: child }] });
+const clickTarget = { backendNodeId: 42, rowAncestors: [] };
 const navigation = () => [
   { frameId: 0, parentFrameId: -1, documentId: "main-doc", url: root.url },
   { frameId: 17, parentFrameId: 0, documentId: "child-doc", url: child.url },
@@ -166,7 +167,17 @@ for (const cross of [false, true]) {
     const button = { nodeId: 42, backendNodeId: 42, nodeType: 1, nodeName: "BUTTON", localName: "button", attributes: ["type", "button"] };
     f.chrome.debugger.sendCommand = async (target, method, params) => {
       const result = await send(target, method, params);
-      return method === "DOM.getFlattenedDocument" ? { nodes: [button] } : result;
+      switch (method) {
+        case "DOM.getFlattenedDocument": return { nodes: [button] };
+        case "Page.getLayoutMetrics": return { cssVisualViewport: { offsetX: 0, offsetY: 0, clientWidth: 100, clientHeight: 100 } };
+        case "DOM.getFrameOwner": return { backendNodeId: 41 };
+        case "DOM.getBoxModel": return { model: { content: [0, 0, 100, 0, 100, 100, 0, 100] } };
+        case "DOM.resolveNode": return { object: { objectId: params.backendNodeId === 41 ? "iframe" : "button" } };
+        case "DOM.describeNode": return { node: params.objectId === "iframe" ? { backendNodeId: 41, localName: "iframe" } : button };
+        case "Runtime.evaluate": return params.expression.includes("elementFromPoint") ? { result: { objectId: "iframe" } } : result;
+        case "Runtime.callFunctionOn": return { result: { value: params.objectId === "iframe" ? { width: 100, height: 100 } : true } };
+        default: return result;
+      }
     };
     const read = await f.run(f.cdp([
       { method: "DOM.enable", params: {}, ...scope },
@@ -174,7 +185,7 @@ for (const cross of [false, true]) {
     ]));
     assert.equal(read.observer_available, true);
     assert.deepEqual(read.results[1].result.nodes, [button]);
-    const mouse = type => ({ method: "Input.dispatchMouseEvent", params: { type, x: 10, y: 20, button: "left" }, ...scope });
+    const mouse = type => ({ method: "Input.dispatchMouseEvent", params: { type, x: 10, y: 20, button: "left", ...(type === "mousePressed" ? { clickTarget } : {}) }, ...scope });
     const clicked = await f.run({ ...f.cdp([mouse("mousePressed"), mouse("mouseReleased")]), interaction_epoch: read.interaction_epoch });
     assert.equal(clicked.results.length, 2);
     assert.equal(clicked.results.some(entry => entry.error), false);
@@ -248,7 +259,7 @@ test("clicking an omitted ambiguous child still refuses frame_ambiguous", async 
   const epoch = f.epochs.record(2).epoch;
   f.agent.baselines.set(2, { epoch, continuity: f.epochs.record(2).continuity });
   const { frame_id, loader_id, session_id } = f.scope;
-  await assert.rejects(f.run({ ...f.cdp([{ method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 10, button: "left" }, frame_id, loader_id, session_id }]), interaction_epoch: epoch }), { reason: "frame_ambiguous" });
+  await assert.rejects(f.run({ ...f.cdp([{ method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 10, button: "left", clickTarget }, frame_id, loader_id, session_id }]), interaction_epoch: epoch }), { reason: "frame_ambiguous" });
   assert.equal(f.chrome.calls.filter(call => call[0] === "cdp" && call[2] === "Input.dispatchMouseEvent").length, 0);
 });
 
@@ -308,7 +319,7 @@ test("an empty loader preserves top reads but never authorizes frame input", asy
   await f.run(f.cdp([{ method: "Accessibility.getFullAXTree", params: { frameId: root.id }, ...scope }]));
   const epoch = f.epochs.record(2).epoch;
   f.agent.baselines.set(2, { epoch, continuity: f.epochs.record(2).continuity });
-  await assert.rejects(f.run({ ...f.cdp([{ method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 10, button: "left" }, ...scope }]), interaction_epoch: epoch }), { reason: "frame_stale" });
+  await assert.rejects(f.run({ ...f.cdp([{ method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 10, button: "left", clickTarget }, ...scope }]), interaction_epoch: epoch }), { reason: "frame_stale" });
   assert.equal(f.chrome.calls.filter(call => call[0] === "cdp" && call[2] === "Accessibility.getFullAXTree").length, 1);
   assert.equal(f.chrome.calls.filter(call => call[0] === "cdp" && call[2] === "Input.dispatchMouseEvent").length, 0);
 });

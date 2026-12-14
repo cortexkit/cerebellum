@@ -446,7 +446,7 @@ ARM_INPUT_TRACE = r"""(async (url, activate) => {
   }
   const original = chrome.debugger.sendCommand;
   const trace = {original, tabId:tab.id, active:tab.active, samples:[], lifecycle:[], paint:[]};
-  let root, paintContext;
+  let root, paintContext, checkedHitAt;
   const send = (target, method, params) => original.call(chrome.debugger, target, method, params);
   trace.listener = (source, method, params) => {
     if (source.tabId === tab.id && !source.sessionId && method === "Page.lifecycleEvent") {
@@ -512,8 +512,14 @@ ARM_INPUT_TRACE = r"""(async (url, activate) => {
       await sample(target, "after_focus_emulation");
       return result;
     }
-    if (method === "Input.dispatchMouseEvent" && params?.type === "mousePressed") {
+    if (method === "Runtime.callFunctionOn" && params?.functionDeclaration?.startsWith("function(x, y, ...ancestors)")) {
       await sample(target, "before_press");
+      const result = await send(target, method, params);
+      if (result.result?.value === true) checkedHitAt = performance.now();
+      return result;
+    }
+    if (method === "Input.dispatchMouseEvent" && params?.type === "mousePressed") {
+      if (checkedHitAt !== undefined) trace.hitReplyToPressSendMs = performance.now() - checkedHitAt;
     }
     const result = await send(target, method, params);
     if (method === "Input.dispatchMouseEvent" && params?.type === "mouseReleased") {
@@ -561,7 +567,7 @@ class DownloadInputTrace:
         # Collect the window state and input observations even without an attachment request.
         try:
             self.observe_windows(case, "after")
-            trace = evaluate(self.call, self.worker, "(({active,samples,lifecycle,paint}) => ({active,samples,lifecycle,paint}))(globalThis.__ckFixtureTrace)")
+            trace = evaluate(self.call, self.worker, "(({active,samples,lifecycle,paint,hitReplyToPressSendMs}) => ({active,samples,lifecycle,paint,hitReplyToPressSendMs}))(globalThis.__ckFixtureTrace)")
             self.details[case]["attached input trace"] = trace
             observed = attachment_input_readback(self.call, self.url + case)
             self.details[case]["DOM input readback"] = observed
@@ -575,6 +581,7 @@ class DownloadInputTrace:
                 assert not (self.root / f"attachment-response-{case}").exists()
             else:
                 assert ended == "clicked" and phases == prepared * 2 + ["before_press", "after_release"], trace
+                assert trace["hitReplyToPressSendMs"] >= 0, trace
                 assert events == ["pointerdown", "mousedown", "click"], observed
         except (OSError, RuntimeError, AssertionError, KeyError) as error:
             self.errors.append(case)

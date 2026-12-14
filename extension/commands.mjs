@@ -38,6 +38,14 @@ export function classifyCommand(command) {
   const validObjectId = typeof objectId === "string" && objectId.length > 0 || objectId && typeof objectId === "object" && Number.isInteger(objectId.$result) && objectId.$result >= 0 && Array.isArray(objectId.path) && Object.keys(objectId).every(key => ["$result", "path"].includes(key));
   if (command.method === "Runtime.callFunctionOn" && validObjectId && typeof command.params.functionDeclaration === "string" && command.params.returnByValue === true && Object.keys(command.params).every(key => ["objectId", "functionDeclaration", "returnByValue"].includes(key))) return "input";
   if (command.method === "Emulation.setFocusEmulationEnabled" && command.params.enabled === true && Object.keys(command.params).length === 1) return "input";
+  if (command.method === "DOM.getNodeForLocation" && ![command.params.x, command.params.y].every(Number.isFinite)) throw new Refusal("invalid_command");
+  if (command.method === "Input.dispatchMouseEvent" && ("clickTarget" in command.params || command.frame_id && command.params.type === "mousePressed")) {
+    const { clickTarget, type, x, y } = command.params;
+    const nodeId = id => Number.isSafeInteger(id) && id > 0;
+    if (type !== "mousePressed" || !command.frame_id || typeof command.loader_id !== "string" || !command.session_id || ![x, y].every(Number.isFinite)
+      || !clickTarget || Object.keys(clickTarget).some(key => !["backendNodeId", "rowAncestors"].includes(key)) || !nodeId(clickTarget.backendNodeId)
+      || !Array.isArray(clickTarget.rowAncestors) || clickTarget.rowAncestors.length > 64 || !clickTarget.rowAncestors.every(nodeId)) throw new Refusal("invalid_command");
+  }
   if (INPUT_METHODS.has(command.method)) return "input";
   if (READ_METHODS.has(command.method)) return "read";
   if (command.method === "Page.navigate") {

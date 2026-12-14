@@ -150,7 +150,8 @@ async fn exercise_click_download(
     let measured = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
         {"method":"DOM.enable","params":{}},
         {"method":"DOM.getContentQuads","params":{"backendNodeId":link}},
-        {"method":"Page.getLayoutMetrics","params":{}}
+        {"method":"Page.getLayoutMetrics","params":{}},
+        {"method":"Page.getFrameTree","params":{}}
     ]}))
     .await;
     assert_eq!(measured.terminal, Terminal::Completed, "{measured:?}");
@@ -168,17 +169,20 @@ async fn exercise_click_download(
             / 4.0
     };
     let (x, y) = (midpoint(0), midpoint(1));
+    let frame = &measured["results"][3]["result"]["frameTree"]["frame"];
     let hit = invoke(json!({"version":2,"action":"cdp","tab":tab,"commands":[
-        {"method":"DOM.getNodeForLocation","params":{"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}}
-    ]})).await;
+        {"method":"DOM.getNodeForLocation","params":{"x":x,"y":y,"includeUserAgentShadowDOM":false}}
+    ]}))
+    .await;
     assert_eq!(hit.terminal, Terminal::Completed, "{hit:?}");
     let hit = hit.result.unwrap();
     let hit_backend = hit["results"][0]["result"]["backendNodeId"].as_u64();
+    assert_eq!(hit_backend, Some(link), "{hit}");
     fs::write(coord.join(format!("trace-{case}-geometry")), format!("link backend={link}; quad={quad:?}; click=({x}, {y}); hit backend={hit_backend:?}; CSS viewport={}; device viewport={}", measured["results"][2]["result"]["cssVisualViewport"], measured["results"][2]["result"]["visualViewport"])).unwrap();
     let clicked = invoke(json!({"version":2,"action":"cdp","tab":tab,"interaction_epoch":read["interaction_epoch"],"observer_continuity":read["observer_continuity"],"commands":[
         {"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}},
-        {"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}},
-        {"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}}
+        {"method":"Input.dispatchMouseEvent","frame_id":frame["id"],"loader_id":frame["loaderId"],"session_id":"root","params":{"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1,"clickTarget":{"backendNodeId":link,"rowAncestors":[]}}},
+        {"method":"Input.dispatchMouseEvent","frame_id":frame["id"],"loader_id":frame["loaderId"],"session_id":"root","params":{"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}}
     ]})).await;
     if unpainted_download_case(&clicked, case, coord) {
         return;
@@ -195,10 +199,14 @@ async fn exercise_click_download(
         }
     }).await.unwrap_or_else(|_| panic!("{case} click did not request the fixture attachment; extension observation: {observation}; reply: {result}"));
     match observation {
-        "matched_navigation" | "event_only" => assert_eq!(
-            result["download"]["suggested_filename"], "click-fixture.txt",
-            "{result}"
-        ),
+        "matched_navigation" | "event_only" => {
+            let (base, _) = url.rsplit_once('/').unwrap();
+            assert_eq!(
+                result["download"],
+                json!({"url":format!("{base}/attachment/{case}")}),
+                "{result}"
+            );
+        }
         "no_signal" | "not_enabled" => assert!(
             result.get("download").is_none(),
             "download claimed without an event: {result}"

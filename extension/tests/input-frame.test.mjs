@@ -102,3 +102,53 @@ test("a paint observation from a replaced loader cannot authorize input", async 
   await assert.rejects(f.run(f.input(epoch)), { reason: "frame_stale" });
   assert.equal(input(f).length, 0);
 });
+
+async function checkedPress({ exact = true, listener = false, row = false } = {}) {
+  const f = await setup();
+  f.chrome.tabData.get(2).url = "https://example.com/";
+  const navigation = f.chrome.webNavigation.getAllFrames;
+  f.chrome.webNavigation.getAllFrames = async filter => (await navigation(filter)).map(frame => ({ ...frame, parentFrameId: -1 }));
+  const epoch = (await f.fresh()).interaction_epoch;
+  const scope = { frame_id: "root", loader_id: "loader", session_id: "root" };
+  const point = { x: 10.25, y: 20.125 };
+  const clickTarget = { backendNodeId: 7, rowAncestors: row ? [8, 9] : [] };
+  const commands = [
+    { ...scope, ...press, params: { ...press.params, ...point, clickTarget } },
+    { ...scope, ...release, params: { ...release.params, ...point } },
+  ];
+  const seen = [];
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    seen.push({ method, params });
+    if (method === "Page.getLayoutMetrics") return Promise.resolve({ cssVisualViewport: { offsetX: 0, offsetY: 0, clientWidth: 100, clientHeight: 100 } });
+    if (method === "DOM.resolveNode") return Promise.resolve({ object: { objectId: `node-${params.backendNodeId}` } });
+    if (method === "DOM.describeNode") return Promise.resolve({ node: { backendNodeId: 7, localName: "span" } });
+    if (method === "DOMDebugger.getEventListeners") return Promise.resolve({ listeners: listener && params.objectId === "node-8" ? [{ type: "click" }] : [] });
+    if (method === "Runtime.callFunctionOn") return Promise.resolve({ result: { value: exact } });
+    return send(target, method, params);
+  };
+  return { f, seen, run: () => f.run({ ...f.cdp(commands), interaction_epoch: epoch }) };
+}
+
+test("a replacement hit at the press point refuses with no mouse event or owed release", async () => {
+  const { f, run } = await checkedPress({ exact: false });
+  await assert.rejects(run(), error => error.reason === "element_intercepted" && error.detail.input_dispatched !== true);
+  assert.equal(input(f).length, 0);
+});
+
+test("a row fallback refuses a direct registered listener on an intermediate ancestor", async () => {
+  const { f, run } = await checkedPress({ row: true, listener: true });
+  await assert.rejects(run(), error => error.reason === "element_intercepted" && error.detail.input_dispatched !== true);
+  assert.equal(input(f).length, 0);
+});
+
+test("a passive row press sends the fractional point immediately after the final hit", async () => {
+  const { seen, run } = await checkedPress({ row: true });
+  await run();
+  const pressIndex = seen.findIndex(({ method, params }) => method === press.method && params.type === "mousePressed");
+  assert(pressIndex > 0);
+  assert.deepEqual(seen.filter(({ method }) => method === "DOMDebugger.getEventListeners").map(({ params }) => params.objectId), ["node-7", "node-8"]);
+  assert.equal(seen[pressIndex - 1].method, "Runtime.callFunctionOn");
+  assert.deepEqual(seen[pressIndex - 1].params.arguments, [{ value: 10.25 }, { value: 20.125 }, { objectId: "node-8" }, { objectId: "node-9" }]);
+  assert.deepEqual(seen[pressIndex].params, { ...press.params, x: 10.25, y: 20.125 });
+});

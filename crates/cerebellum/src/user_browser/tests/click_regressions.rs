@@ -25,6 +25,81 @@ async fn an_unpainted_tab_refuses_before_measuring_or_dispatching_click_input() 
     assert!(state.inputs.is_empty() && !state.scrolled);
 }
 
+#[tokio::test]
+async fn outdated_extension_refuses_before_focus_or_physical_input() {
+    for action in ["click", "type"] {
+        let fixture = if action == "type" {
+            type_field_fixture("number", "")
+        } else {
+            Fixture::new()
+        };
+        let tab = fixture.claim(1).await;
+        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+        fixture.state.lock().unwrap().extension_revision = Some(Some(10));
+        let request = if action == "click" {
+            click(&tab, &snapshot, &reference(&snapshot, "Go"))
+        } else {
+            json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Message"),"text":"30"})
+        };
+        let (reply, _) = fixture.call(1, request, "allow_30m").await;
+        assert_eq!(reply["reason"], "extension_outdated", "{action}: {reply}");
+        assert_eq!(reply["input_dispatched"], false, "{reply}");
+        assert!(
+            reply["remedy"].as_str().unwrap().contains("reload"),
+            "{reply}"
+        );
+        let state = fixture.state.lock().unwrap();
+        assert!(state
+            .commands
+            .iter()
+            .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+            .all(|command| {
+                let method = command["method"].as_str().unwrap();
+                !method.starts_with("Input.")
+                    && !matches!(method, "DOM.focus" | "Emulation.setFocusEmulationEnabled")
+            }));
+    }
+}
+
+#[tokio::test]
+async fn the_same_live_click_hit_can_gain_a_credential_or_payment_hazard() {
+    for (field, attributes) in [
+        ("credential", json!(["type", "password"])),
+        ("financial", json!(["autocomplete", "cc-number"])),
+    ] {
+        let fixture = Fixture::new();
+        let tab = fixture.claim(1).await;
+        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+        let live = json!({"nodes":[
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document"},
+            {"nodeId":7,"parentId":1,"backendNodeId":7,"nodeType":1,"nodeName":"FORM","attributes":["method","post","action","/submit"]},
+            {"nodeId":3,"parentId":7,"backendNodeId":3,"nodeType":1,"nodeName":"BUTTON","attributes":["type","submit"]},
+            {"nodeId":4,"parentId":7,"backendNodeId":4,"nodeType":1,"nodeName":"INPUT","attributes":attributes}
+        ]});
+        fixture.state.lock().unwrap().dom_after_hit = Some(live);
+        let (reply, _) = fixture
+            .call(
+                1,
+                click(&tab, &snapshot, &reference(&snapshot, "Go")),
+                "allow_30m",
+            )
+            .await;
+        assert_eq!(
+            reply["reason"], "classification_changed",
+            "{field}: {reply}"
+        );
+        assert!(
+            reply["detail"]["changed_fields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field)),
+            "{reply}"
+        );
+        assert_eq!(reply["input_dispatched"], false, "{reply}");
+        assert!(fixture.state.lock().unwrap().inputs.is_empty());
+    }
+}
+
 pub(super) fn test_click_quads(label_fixture: bool, command: &Value) -> Value {
     if label_fixture && command["params"]["backendNodeId"] == 7 {
         json!({"quads":[[30,30,70,30,70,50,30,50]]})
@@ -35,7 +110,7 @@ pub(super) fn test_click_quads(label_fixture: bool, command: &Value) -> Value {
 
 pub(super) fn hit_backend(label_fixture: bool, hit: Option<u64>, command: &Value) -> u64 {
     if label_fixture {
-        if command["params"]["x"] == 50 {
+        if command["params"]["x"].as_f64() == Some(50.0) {
             8
         } else {
             11428
@@ -129,23 +204,46 @@ pub(super) fn attach_download_reply(
 }
 
 #[tokio::test]
-async fn click_reports_the_confirmed_download_with_only_a_basename() {
+async fn click_only_attributes_a_download_to_the_clicked_site_under_the_grant() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let request = click(&tab, &snapshot, &reference(&snapshot, "Go"));
-    for (name, message) in [
-        (
-            "fixture.mobileprovision",
-            "Chrome started downloading \"fixture.mobileprovision\".",
-        ),
-        ("/other/private-name", "Chrome started a download."),
+    for (url, message) in [
+        ("https://example.com/attachment", "Chrome started a download."),
+        ("https://ungranted.example/attachment", "Chrome started a download from a site this action wasn't approved for, so it isn't counted as this click's result."),
     ] {
-        fixture.state.lock().unwrap().download_reply = Some(json!({"suggested_filename":name}));
+        fixture.state.lock().unwrap().download_reply = Some(json!({"url":url}));
         let (clicked, _) = fixture.call(1, request.clone(), "allow_30m").await;
         assert_eq!(clicked["outcome"], "ok", "{clicked}");
         assert_eq!(clicked["remedy"], message, "{clicked}");
         assert_eq!(clicked["interaction_epoch"], snapshot["interaction_epoch"]);
+    }
+}
+
+#[tokio::test]
+async fn cross_origin_download_requires_the_exact_authorized_link_destination() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let mut capture = dom(false, false, false, false);
+    capture["nodes"][2] = json!({"nodeId":3,"parentId":2,"backendNodeId":3,"nodeType":1,"nodeName":"A","localName":"a","attributes":["href","https://ungranted.example/attachment?report=one#link"]});
+    fixture.state.lock().unwrap().dom_override = Some(capture);
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let mut request = click(&tab, &snapshot, &reference(&snapshot, "Go"));
+    request["severity"]["tier"] = json!(4);
+    for (url, attributed) in [
+        ("https://ungranted.example/attachment?report=one", true),
+        ("https://ungranted.example/attachment?report=two", false),
+    ] {
+        fixture.state.lock().unwrap().download_reply = Some(json!({"url":url}));
+        let (clicked, _) = fixture.call(1, request.clone(), "allow_30m").await;
+        assert_eq!(clicked["outcome"], "ok", "{clicked}");
+        assert_eq!(
+            clicked["remedy"] == "Chrome started a download.",
+            attributed,
+            "{clicked}"
+        );
+        assert!(!clicked.to_string().contains("report="), "{clicked}");
     }
 }
 

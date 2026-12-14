@@ -512,6 +512,17 @@ impl UserBrowserBridge {
         command: Value,
         cancel: CancelHandle,
     ) -> ActionOutcome {
+        self.invoke_on_connection(route, command, cancel, None)
+            .await
+    }
+
+    pub(crate) async fn invoke_on_connection(
+        &self,
+        route: Route,
+        command: Value,
+        cancel: CancelHandle,
+        expected_connection: Option<u64>,
+    ) -> ActionOutcome {
         let bridge = self.clone();
         let control = CallControl::current();
         // Dropping the caller must still let the extension detach from Chrome.
@@ -519,7 +530,13 @@ impl UserBrowserBridge {
         // fresh work after the reply, and retain its permits until cleanup ends.
         // Tokio does not inherit these task-local values across spawn.
         tokio::spawn(async move {
-            let action = bridge.invoke_inner(route, command, cancel.clone(), &control);
+            let action = bridge.invoke_inner(
+                route,
+                command,
+                cancel.clone(),
+                &control,
+                expected_connection,
+            );
             tokio::pin!(action);
             let outcome = if let Some(end) = control.deadline {
                 tokio::select! {
@@ -681,6 +698,7 @@ impl UserBrowserBridge {
         command: Value,
         cancel: CancelHandle,
         control: &CallControl,
+        expected_connection: Option<u64>,
     ) -> ActionOutcome {
         let (id, epoch, outgoing, mut closed) = {
             let mut state = self.state();
@@ -707,6 +725,10 @@ impl UserBrowserBridge {
             result: None,
             remedy: None,
         };
+        if expected_connection.is_some_and(|expected| expected != epoch) {
+            outcome.finish(Terminal::Refused, Some(Reason::ConnectionLost));
+            return outcome;
+        }
         let Some(outgoing) = outgoing else {
             outcome.finish(Terminal::Refused, Some(Reason::NotConnected));
             return outcome;

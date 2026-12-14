@@ -153,6 +153,7 @@ struct DoubleState {
     ax_override: Option<Value>,
     ax_script: std::collections::VecDeque<Value>,
     dom_override: Option<Value>,
+    dom_after_hit: Option<Value>,
     outer_html: BTreeMap<(String, u64), String>,
     option_reverted: bool,
     top_level_only: bool,
@@ -1138,6 +1139,11 @@ fn execute(
                 json!({"backendNodeId":9003,"frameId":"main"})
             }
             "DOM.getNodeForLocation" => {
+                if command["frame_id"].is_string() {
+                    if let Some(dom) = state.dom_after_hit.take() {
+                        state.dom_override = Some(dom);
+                    }
+                }
                 json!({"backendNodeId":click_regressions::hit_backend(state.label_hit_fixture, state.hit_backend, command),"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
             }
             "Page.getLayoutMetrics" => {
@@ -1155,7 +1161,7 @@ fn execute(
                 }
             }
             "Page.captureScreenshot" => {
-                json!({"data":state.screenshot_images.pop_front().unwrap_or_else(|| "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into())})
+                image_frames::screenshot_reply(&mut state.screenshot_images, command)
             }
             "DOM.resolveNode" => {
                 state.type_resolved_backend = command["params"]["backendNodeId"].as_u64().unwrap();
@@ -2697,7 +2703,10 @@ async fn background_clicks_keep_focus_press_and_release_in_one_attachment() {
         let state = fixture.state.lock().unwrap();
         let mut pairs = 0;
         for plan in &state.commands[before..] {
-            let commands = plan["commands"].as_array().unwrap();
+            let Some(commands) = plan["commands"].as_array() else {
+                assert_eq!(plan["action"], "status", "{plan}");
+                continue;
+            };
             if let Some(index) = commands
                 .iter()
                 .position(|command| command["method"] == "Input.dispatchMouseEvent")
@@ -2714,8 +2723,17 @@ async fn background_clicks_keep_focus_press_and_release_in_one_attachment() {
                 assert_eq!(commands[index - 1]["frame_id"], "main");
                 assert_eq!(commands[index - 1]["session_id"], "root");
                 assert_eq!(commands[index]["params"]["type"], "mousePressed");
+                assert_eq!(
+                    commands[index]["params"]["clickTarget"],
+                    json!({"backendNodeId":3,"rowAncestors":[]}),
+                    "{plan}"
+                );
                 let mut released = commands[index].clone();
                 released["params"]["type"] = json!("mouseReleased");
+                released["params"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("clickTarget");
                 assert_eq!(commands[index + 1], released, "{plan}");
                 pairs += 1;
             }

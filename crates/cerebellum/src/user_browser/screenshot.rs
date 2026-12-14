@@ -84,6 +84,7 @@ pub(super) async fn capture(
             );
             params["clip"] = clip_params(page_origin, transform, frame, scale);
         }
+        let requested_clip = params.get("clip").cloned();
         let capture = context
             .cdp(
                 tab,
@@ -97,6 +98,17 @@ pub(super) async fn capture(
             .await?;
         for read in [&capture.results[0], &capture.results[2]] {
             check_screenshot_viewport(viewport, &read["cssVisualViewport"])?;
+        }
+        // Chrome normally returns PNG data without a CSS rectangle; the bitmap
+        // alone cannot prove its offset. If a rectangle is supplied it must
+        // describe the requested clip, independent of the PNG's resolution.
+        if let (Some(requested), Some(actual)) = (&requested_clip, capture.results[1].get("clip")) {
+            if ["x", "y", "width", "height"]
+                .into_iter()
+                .any(|key| requested[key].as_f64() != actual[key].as_f64())
+            {
+                return Err(refusal("screenshot_not_ready"));
+            }
         }
         let bitmap = capture.results[1]["data"]
             .as_str()

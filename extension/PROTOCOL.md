@@ -182,17 +182,17 @@ or target attach commands are not admitted. Detaching the tab after every plan
 detaches its children too; nothing is retained across actions except ref identity.
 
 Frame-aware `DOM.getNodeForLocation` returns an additional `frame_point:{x,y}`
-in the resolved frame session's input coordinates. The extension verifies the
-point from the root renderer (so an overlay cannot be bypassed), follows iframe
-owners into child renderers, and maps affine frame coordinates just as the own
-browser does. Perspective or unavailable geometry refuses. The internal geometry
-vocabulary is pinned by name to `DOM.getFrameOwner`, `DOM.getBoxModel`,
-`Page.createIsolatedWorld`, `DOM.resolveNode`, `Runtime.callFunctionOn`,
-`Page.getLayoutMetrics`, and `DOM.getNodeForLocation`. The only internal Runtime
-declaration reads native computed content width/height in the isolated world
-`cortexkit-frame-geometry`; no caller text is evaluated. The additional geometry
-methods are not caller-allowlisted. Mouse dispatch still uses the resolved child
-session's local coordinates.
+in the resolved frame session's input coordinates. From revision 13, it uses
+fractional viewport coordinates and a fixed isolated-world `elementFromPoint`
+instead of Chrome's integer CDP hit test. The extension verifies the point from
+the root renderer so an overlay cannot be bypassed, following iframe owners
+through affine mappings. Perspective or unavailable geometry refuses. In a scoped
+mouse press, `clickTarget` carries the verified backend node id and, for a passive
+row hit, the ancestor backend ids up to the row. The extension strips `clickTarget`
+before calling CDP. It checks row ancestry and direct listeners below the row,
+and the exact recipient using fixed debugger and isolated-world operations.
+No caller text is evaluated. The last comparison and press are separate Chrome
+commands; a renderer mutation between them can still change the recipient.
 
 Results are exactly `{result:<CDP result>}` or
 `{error:{code:<int>, message:<string>}}`, in command order. Stop the plan at the
@@ -292,12 +292,12 @@ A planned mouse release can internally enable `Page.downloadWillBegin` on its
 debugger session. A matching session, frame and URL
 tie the download to a navigation started by that click without a new document
 commit. That navigation does not increment the person-interaction epoch; an
-unmatched navigation still does. Starting with extension revision 9, the CDP
-plan reply carries `download` with an optional `suggested_filename` basename.
-Revision 10 also reports a matching debugger event when Chrome sent no
-navigation notification. An unmatched navigation still counts. The internal
-`download_observation` code distinguishes an event, a navigation, a commit, or
-the absence of a signal; no path, URL, or file content is reported.
+unmatched navigation still does. A matching debugger event can also arrive
+without a navigation notification. In revision 13 the internal `download.url`
+is used only to check it against the authorized destination or the clicked
+document's origin. Neither the URL nor the server-chosen basename is reported
+to the agent. The adapter may wait briefly for an attachment response, but a
+popup reported after Chrome acknowledges release does not inherit the click's route.
 
 A plan containing only `Emulation.setFocusEmulationEnabled(true)` prepares
 the addressed document for physical input. The adapter waits at most a
@@ -307,6 +307,9 @@ cerebellum rechecks the target and position, the actual input plan checks the
 paint entry without waiting for another frame. An unpainted document refuses
 without sending the press or key; focus emulation alone is not reported as
 dispatched input. A paint entry does not prove a later event was delivered.
+Cerebellum checks the connected extension's revision before sending focus or
+input: revision 11 or later for paint-aware keyboard input, and revision 13 or
+later for bound pointer clicks. A changed connection cannot reuse that check.
 
 Everything else in caller plans refuses before attaching, including `Runtime.evaluate`, all
 `Browser.*`/`Target.*`, `Page.bringToFront`, downloads, arbitrary JavaScript and
