@@ -303,16 +303,16 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
         let pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
             .encode()
             .unwrap();
-        if tool.name == "ability_use" {
-            assert!(matches!(reply.views[&pin], ViewEntry::Unknown));
-            continue;
-        }
         let ViewEntry::Manifest(view) = &reply.views[&pin] else {
             panic!("catalog pin has no view: {pin}");
         };
         assert_eq!(view.record_schema.name, "cerebellum_call");
         // A catalog change also raises the revision so readers replace retained views.
-        let expected_revision = if tool.name == "browser_use" { 9 } else { 8 };
+        let expected_revision = match tool.name.as_str() {
+            "ability_use" => 1,
+            "browser_use" => 9,
+            _ => 8,
+        };
         assert_eq!(view.template_revision, expected_revision, "{}", tool.name);
         assert!(view.reads.is_empty());
         assert_eq!(view.template["row"]["profile"], "tool_row");

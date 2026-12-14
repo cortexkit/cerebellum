@@ -117,8 +117,12 @@ fn arm_counts(counter: &str) -> Value {
 }
 
 #[tokio::test]
-async fn arm_health_reports_armed_for_browser_and_computer_only() {
-    for name in [flat_tools::BROWSER_USE, flat_tools::COMPUTER_USE] {
+async fn arm_health_reports_armed_for_tools_with_display_records() {
+    for name in [
+        flat_tools::BROWSER_USE,
+        flat_tools::COMPUTER_USE,
+        flat_tools::ABILITY_USE,
+    ] {
         let planes = planes();
         let facts = install(&planes);
         let mut call = request();
@@ -1335,6 +1339,68 @@ async fn computer_record_uses_resolved_app_id_and_never_the_human_target_or_text
     assert!(!scan(&serde_json::to_vec(&*writes).unwrap()));
     assert!(writes[0].body.values().all(|field| !field.is_array()));
     cortexkit_role_tool_display::schema::validate_record(&writes[0].body, &schema()).unwrap();
+}
+
+#[tokio::test]
+async fn ability_display_records_only_keep_the_outer_call_status() {
+    let tool = flat_tools::ability_tool();
+    let digest = cortexkit_role_tool_provider::catalog::schema_digest(&tool.schema).unwrap();
+    let pin = cortexkit_role_tool_provider::call::SchemaPin::new(tool.name, digest, 1)
+        .encode()
+        .unwrap();
+    let cases = [
+        (
+            json!({"ability":"private-ability","action":"private-action",
+                "result":{"outcome":"ability_off","effect_status":"effect_indeterminate","text":"private-result"}}),
+            "success",
+            None,
+        ),
+        (
+            json!({"structuredContent":{"outcome":"ability_off","detail":{"input":"private-refusal"}}}),
+            "error",
+            Some("ability_off"),
+        ),
+        (
+            json!({"outcome":"consent_denied","detail":{"reason":"ability_changed"}}),
+            "error",
+            Some("ability_changed"),
+        ),
+        (
+            json!({"outcome":"dispatch_outcome_unknown","effect_status":"effect_indeterminate"}),
+            "partial",
+            Some("effect_indeterminate"),
+        ),
+    ];
+    for (reply, outcome, reason) in cases {
+        let planes = planes();
+        let facts = install(&planes);
+        let request = frame(
+            json!({"name":"ability_use","call_key":"pf:ability","schema_pin":pin,
+            "arguments":{"ability":"private-ability","action":"write_text",
+                "input":{"text":"private-input"},"app":"com.example.Private"}}),
+        );
+        let timing = planes.routes.display.arm(&request, &facts);
+        assert!(timing.is_some());
+        ACTIVE
+            .scope(timing, async {
+                app("com.example.Private");
+                site("https://private.example");
+                deliver(&planes, reply).await;
+            })
+            .await;
+        let writes = planes.routes.display.recorded();
+        let [write] = writes.as_slice() else {
+            panic!("expected one delivered ability record");
+        };
+        assert_eq!(write.kind, DisplayKind::Record);
+        assert_eq!(write.body["plane"], "ability");
+        assert_eq!(write.body["outcome"], outcome);
+        assert_eq!(write.body.get("reason").and_then(Value::as_str), reason);
+        assert!(write.body.contains_key("durationMs"));
+        assert!(write.body.contains_key("queuedMs"));
+        assert_eq!(write.body.len(), 4 + usize::from(reason.is_some()));
+        assert!(valid_for_delivery(write));
+    }
 }
 
 #[tokio::test]

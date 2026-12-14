@@ -22,10 +22,13 @@ const BROWSER_FILTERED_WAIT_PUBLISHED: &str =
 const BROWSER_KEYS_PUBLISHED: &str = include_str!("../../resources/tool-views/published-v5.json");
 const BROWSER_REGIONS_PUBLISHED: &str =
     include_str!("../../resources/tool-views/published-v6.json");
+const ABILITY_PUBLISHED: &str = include_str!("../../resources/tool-views/published-v7.json");
 const BROWSER_ROW: &str = include_str!("../../resources/tool-views/browser-row.ui");
 const BROWSER_PAGE: &str = include_str!("../../resources/tool-views/browser-page.ui");
 const COMPUTER_ROW: &str = include_str!("../../resources/tool-views/computer-row.ui");
 const COMPUTER_PAGE: &str = include_str!("../../resources/tool-views/computer-page.ui");
+const ABILITY_ROW: &str = include_str!("../../resources/tool-views/ability-row.ui");
+const ABILITY_PAGE: &str = include_str!("../../resources/tool-views/ability-page.ui");
 
 /// The tool catalog the templates are written against, as `occipital-check
 /// --catalog` prints it. Catalog 1.1 can change without changing our template
@@ -37,6 +40,7 @@ const TOOL_CATALOG_DIGEST: &str =
 /// change; the display server replaces a kept view only at a higher revision.
 pub(crate) const TEMPLATE_REVISION: u64 = 8;
 const BROWSER_KEYS_TEMPLATE_REVISION: u64 = 9;
+const ABILITY_TEMPLATE_REVISION: u64 = 1;
 
 fn template(profile: &str, source: &str) -> Value {
     json!({
@@ -50,6 +54,7 @@ fn templates(tool: &str) -> (&'static str, &'static str) {
     match tool {
         flat_tools::BROWSER_USE => (BROWSER_ROW, BROWSER_PAGE),
         flat_tools::COMPUTER_USE => (COMPUTER_ROW, COMPUTER_PAGE),
+        flat_tools::ABILITY_USE => (ABILITY_ROW, ABILITY_PAGE),
         _ => panic!("published pin has no templates"),
     }
 }
@@ -72,10 +77,10 @@ fn tool_templates(tool: &str, input: &Value) -> (Value, u64) {
     };
     (
         json!({"row": template("tool_row", &source(row)), "page": template("tool_page", &source(page))}),
-        if keys {
-            BROWSER_KEYS_TEMPLATE_REVISION
-        } else {
-            TEMPLATE_REVISION
+        match tool {
+            flat_tools::ABILITY_USE => ABILITY_TEMPLATE_REVISION,
+            _ if keys => BROWSER_KEYS_TEMPLATE_REVISION,
+            _ => TEMPLATE_REVISION,
         },
     )
 }
@@ -103,9 +108,10 @@ fn published() -> BTreeMap<String, ViewManifest> {
         BROWSER_FILTERED_WAIT_PUBLISHED,
         BROWSER_KEYS_PUBLISHED,
         BROWSER_REGIONS_PUBLISHED,
+        ABILITY_PUBLISHED,
     ] {
         let addition: BTreeMap<String, Value> =
-            serde_json::from_str(table).expect("pointer-fronting published views");
+            serde_json::from_str(table).expect("published view addition");
         for (pin, entry) in addition {
             assert!(
                 entries.insert(pin, entry).is_none(),

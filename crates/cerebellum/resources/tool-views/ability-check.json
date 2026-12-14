@@ -1,0 +1,1279 @@
+{
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "ability": {
+        "type": "string"
+      },
+      "action": {
+        "type": "string"
+      },
+      "input": {
+        "type": "object"
+      }
+    },
+    "required": [
+      "ability",
+      "action",
+      "input"
+    ],
+    "type": "object"
+  },
+  "samples": [
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "success",
+        "plane": "ability",
+        "queuedMs": 12
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "held",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "consent"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_abi_violation"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_action_not_allowed"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_agent_required"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_args_invalid"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_card_busy"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_card_unsupported"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_changed"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_copy_invalid"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_deadline"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_failed"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_fuel_exhausted"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_grant_required"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_grants_unavailable"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_host_call_limit"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_host_unavailable"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_input_invalid"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_input_too_large"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_item_not_found"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_memory_limit"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_module_invalid"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_not_installed"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_nothing_to_pick"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_off"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_out_of_reach"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_out_of_scope"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_output_invalid"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_output_too_large"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_recurrence_unsupported"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_reply_dropped"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_request_invalid"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_scope_invalid"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_scope_stale"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_setup_declined"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_source_failed"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_source_timeout"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_store_unavailable"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_token_unknown"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_trapped"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_unknown"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_unknown_action"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "ability_version_revoked"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "action_deadline_exceeded"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "call_mode_unsupported"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "cancelled"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "capability_denied"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "classic_outlook_missing"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "computer_plane_unavailable"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "consent_denied"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "consent_unavailable"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "data_service_missing"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "format_unrecognized"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "helper_revision_mismatch"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "helper_unverified"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "internal_failure"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "invalid_request"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "journal_unavailable"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "module_draining"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "os_unsupported"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "outlook_guard_may_prompt"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "outlook_not_running"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "package_invalid"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "permission_missing"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "platform_unlisted"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "reach_unenforceable"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "route_closed"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "session_caller_not_admitted"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "setup_needed"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "source_missing"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "tool_schema_changed"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "tool_semantics_changed"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "error",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "unavailable"
+      }
+    },
+    {
+      "input": {
+        "ability": "@example/ability-project-updates",
+        "action": "read_recent_project_updates",
+        "input": {
+          "query": "Sample private text that must not render"
+        }
+      },
+      "record": {
+        "durationMs": 1200,
+        "outcome": "partial",
+        "plane": "ability",
+        "queuedMs": 12,
+        "reason": "effect_indeterminate"
+      }
+    }
+  ],
+  "view": {
+    "reads": [],
+    "record_schema": {
+      "fields": {
+        "action": "code",
+        "app": "app_id",
+        "plane": "code",
+        "postsReturned": "integer",
+        "site": "web_origin"
+      },
+      "name": "cerebellum_call",
+      "revision": 1
+    },
+    "template": {
+      "page": {
+        "catalog": {
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb",
+          "version": "1.1"
+        },
+        "executionDialect": "1.0",
+        "profile": "tool_page",
+        "reads": [],
+        "schema": "occipital.template/1",
+        "source": "export const outcome = view.record.outcome\nexport const reason = view.record.reason\nexport const status = outcome == \"success\" ? \"Done\" : outcome == \"error\" ? \"Refused\" : outcome == \"partial\" ? \"Unknown\" : outcome == \"held\" ? \"Waiting for approval\" : view.call.phase == \"running\" ? \"Running\" : \"No outcome kept\"\n\nexport const installed =\n  reason == \"ability_host_unavailable\" ? \"Installed abilities aren't available in this build of Browser and Computer Use. Use a built-in ability, or update Browser and Computer Use.\" :\n  reason == \"ability_version_revoked\" ? \"The publisher withdrew this version. Remove it, or install a fixed version from the Catalog page.\" :\n  reason == \"ability_off\" ? \"This ability is off for this Alfonso. Turn on this ability for this Alfonso on the Alfonso's settings page.\" :\n  reason == \"platform_unlisted\" ? \"The publisher doesn't list support for this computer's platform. Use this ability on a computer that it supports.\" :\n  reason == \"reach_unenforceable\" ? \"Browser and Computer Use can't enforce this ability's access limits on this computer. Use this ability on a computer where Browser and Computer Use can enforce its access limits.\" :\n  reason == \"ability_copy_invalid\" ? \"The local copy of this ability is missing or didn't pass verification. Remove the ability and reinstall it from the Catalog page.\" :\n  reason == \"ability_module_invalid\" ? \"Browser and Computer Use couldn't load this ability's module. Install a fixed version from the Catalog page, or use another ability.\" :\n  reason == \"ability_changed\" ? \"This ability is being replaced or removed on this computer. Try again in a moment.\" :\n  reason == \"ability_not_installed\" ? \"This ability is not installed on this computer.\" :\n  reason == \"unavailable\" ? \"Installed abilities are being updated. Try again in a moment.\" :\n  reason == \"package_invalid\" ? \"The ability package did not pass verification.\" : null\n\nexport const access =\n  reason == \"ability_agent_required\" ? \"Only an Alfonso can use this ability.\" :\n  reason == \"ability_grant_required\" ? \"Turn on this ability for this Alfonso on the Alfonso's settings page.\" :\n  reason == \"ability_grants_unavailable\" ? \"Browser and Computer Use cannot access this Alfonso's ability permissions.\" :\n  reason == \"ability_out_of_reach\" ? \"This request is outside the access limits for this ability.\" :\n  reason == \"ability_out_of_scope\" ? \"This request is outside the access allowed for this call.\" :\n  reason == \"ability_action_not_allowed\" ? \"This ability is not allowed to perform an action it requested.\" :\n  reason == \"ability_card_unsupported\" ? \"Update Cingulate to a version that supports choices and device checks on consent cards.\" :\n  reason == \"ability_card_busy\" ? \"A turn-on card for this ability is already waiting. Answer it, or turn the ability on from the Alfonso's settings page.\" :\n  reason == \"ability_nothing_to_pick\" ? \"There is nothing available to give this ability access to.\" :\n  reason == \"ability_setup_declined\" ? \"The request to set up access was declined or left unanswered.\" :\n  reason == \"ability_store_unavailable\" ? \"The data source needed to set up this ability is unavailable.\" :\n  reason == \"setup_needed\" ? \"Finish setting this up on the computer, then try again.\" :\n  reason == \"consent\" ? \"A request for approval is waiting for your answer.\" :\n  reason == \"consent_denied\" ? \"Approval was not granted.\" :\n  reason == \"consent_unavailable\" ? \"Browser and Computer Use could not ask for approval for this call.\" :\n  reason == \"capability_denied\" ? \"This session does not allow calls to this ability.\" :\n  reason == \"session_caller_not_admitted\" ? \"This caller cannot use this session to run abilities.\" : null\n\nexport const request =\n  reason == \"ability_unknown\" ? \"Browser and Computer Use could not find this ability.\" :\n  reason == \"ability_unknown_action\" ? \"This ability does not offer that action.\" :\n  reason == \"invalid_request\" ? \"The request to run this ability is invalid.\" :\n  reason == \"ability_input_invalid\" ? \"The input does not match what this action accepts.\" :\n  reason == \"ability_args_invalid\" ? \"The ability arguments are invalid.\" :\n  reason == \"ability_request_invalid\" ? \"A request made by this ability is invalid.\" :\n  reason == \"ability_scope_invalid\" ? \"The access limits for this ability are invalid.\" :\n  reason == \"ability_scope_stale\" ? \"A source this ability had access to no longer exists.\" :\n  reason == \"ability_token_unknown\" ? \"This build of Browser and Computer Use does not support that source.\" :\n  reason == \"os_unsupported\" ? \"That source is not available on this version of the operating system.\" :\n  reason == \"ability_recurrence_unsupported\" ? \"The event's repeat pattern or time zone is not supported.\" :\n  reason == \"ability_item_not_found\" ? \"The ability could not find the requested item.\" :\n  reason == \"call_mode_unsupported\" ? \"This tool does not support the session's call mode.\" :\n  reason == \"tool_schema_changed\" ? \"The tool no longer accepts this version of the request format.\" :\n  reason == \"tool_semantics_changed\" ? \"This version of the tool no longer handles requests in the same way.\" : null\n\nexport const run =\n  reason == \"ability_source_failed\" ? \"The source could not provide what this ability requested.\" :\n  reason == \"ability_source_timeout\" ? \"The source did not answer in time.\" :\n  reason == \"ability_output_invalid\" ? \"The reply does not match what this action is expected to return.\" :\n  reason == \"ability_failed\" ? \"The ability reported an error.\" :\n  reason == \"ability_trapped\" ? \"An error stopped the ability while it was running.\" :\n  reason == \"ability_abi_violation\" ? \"The ability did not follow the rules for communicating with Browser and Computer Use.\" :\n  reason == \"ability_input_too_large\" ? \"The input is larger than this ability can accept.\" :\n  reason == \"ability_output_too_large\" ? \"The reply is larger than Browser and Computer Use can accept.\" :\n  reason == \"ability_fuel_exhausted\" ? \"The ability reached its limit on processing.\" :\n  reason == \"ability_memory_limit\" ? \"The ability reached its memory limit.\" :\n  reason == \"ability_host_call_limit\" ? \"The ability reached its limit on requests to Browser and Computer Use.\" :\n  reason == \"ability_reply_dropped\" ? \"The ability did not receive a reply to one of its requests.\" :\n  reason == \"computer_plane_unavailable\" ? \"Computer Use is not available for this call.\" :\n  reason == \"ability_deadline\" || reason == \"action_deadline_exceeded\" ? \"The call ran out of time.\" :\n  reason == \"journal_unavailable\" ? \"Browser and Computer Use could not save the audit entry for this call.\" :\n  reason == \"internal_failure\" ? \"An internal error stopped the call.\" : null\n\nexport const ended =\n  reason == \"cancelled\" ? \"The call was cancelled.\" :\n  reason == \"route_closed\" ? \"The connection for this call closed.\" :\n  reason == \"module_draining\" ? \"Browser and Computer Use was stopping when this call ended.\" :\n  reason == \"effect_indeterminate\" || reason == \"outcome_unknown\" ? \"The effect of this call is not known. Check what changed before trying again.\" : null\n\nexport const source =\n  reason == \"classic_outlook_missing\" ? \"The required version of Outlook was not found.\" :\n  reason == \"outlook_not_running\" ? \"Outlook is not open.\" :\n  reason == \"outlook_guard_may_prompt\" ? \"Outlook might show a security prompt, so Browser and Computer Use did not read it.\" :\n  reason == \"data_service_missing\" ? \"The service that provides this data was not found.\" :\n  reason == \"helper_unverified\" ? \"Browser and Computer Use could not verify the helper that reads this data.\" :\n  reason == \"helper_revision_mismatch\" ? \"The helper that reads this data has a different version than Browser and Computer Use expects.\" :\n  reason == \"permission_missing\" ? \"Browser and Computer Use does not have permission to read this data.\" :\n  reason == \"source_missing\" ? \"The requested data source was not found.\" :\n  reason == \"format_unrecognized\" ? \"Browser and Computer Use does not recognize the format of this data.\" : null\n\nexport const reasonText = installed ?? access ?? request ?? run ?? ended ?? source ?? \"No further details are available.\"\n\n<CardHeader title={input.ability} subtitle={input.action} />\n<Card appearance=\"clear\" gap=\"xs\">\n<TextContent text={\"Outcome: \" + status} size=\"small\" />\n{reason == null ? null : <TextContent text={reasonText} size=\"small\" />}\n</Card>\n"
+      },
+      "row": {
+        "catalog": {
+          "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb",
+          "version": "1.1"
+        },
+        "executionDialect": "1.0",
+        "profile": "tool_row",
+        "reads": [],
+        "schema": "occipital.template/1",
+        "source": "export const outcome = view.record.outcome\nexport const reason = view.record.reason\n\n<ToolHeader icon=\"tool\" title={input.ability} subtitle={input.action} truncate=\"middle\" failed={outcome == \"error\"}>\n<Slot width=\"short\">\n{outcome == \"error\" ? <Badge text=\"Refused\" tone=\"danger\" /> : outcome == \"partial\" ? <Badge text=\"Unknown\" tone=\"warning\" /> : outcome == \"success\" ? <Badge text=\"Done\" tone=\"neutral\" /> : outcome == \"held\" && reason == \"consent\" ? <Badge text=\"Asked you\" tone=\"neutral\" /> : null}\n</Slot>\n</ToolHeader>\n"
+      }
+    },
+    "template_revision": 1,
+    "tool": {
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "ability": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "input": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "ability",
+          "action",
+          "input"
+        ],
+        "type": "object"
+      },
+      "name": "ability_use",
+      "semantics": 1
+    }
+  }
+}

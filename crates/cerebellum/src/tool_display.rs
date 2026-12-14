@@ -461,6 +461,7 @@ impl Records {
         let plane = match request.name.as_str() {
             crate::flat_tools::BROWSER_USE => "browser",
             crate::flat_tools::COMPUTER_USE => "computer",
+            crate::flat_tools::ABILITY_USE => "ability",
             _ => return None,
         };
         let (runner, key, pin) = if let Some(origin) = request.origin {
@@ -566,23 +567,31 @@ impl Records {
 
     /// Freeze only the permitted facts before the writer releases the frame bytes.
     pub(crate) fn prepare(&self, frame: &Frame) -> Option<Prepared> {
-        let key = self
-            .state
-            .lock()
-            .unwrap()
-            .requests
-            .get(&request_id(frame))
-            .cloned()?;
+        let request = request_id(frame);
+        let (key, ability) = {
+            let state = self.state.lock().unwrap();
+            let key = state.requests.get(&request)?;
+            (
+                key.clone(),
+                state.calls.get(key)?.fields["plane"] == "ability",
+            )
+        };
         let body = serde_json::from_slice::<Value>(&frame.body).ok()?;
         let body = body.get("structuredContent").unwrap_or(&body);
-        let (outcome, reason) = outcome(body, frame.header.ty == FrameType::Error);
+        let error_frame = frame.header.ty == FrameType::Error;
+        let (outcome, reason) = if ability {
+            ability_outcome(body, error_frame)
+        } else {
+            outcome(body, error_frame)
+        };
         Some(Prepared {
             key,
-            request: request_id(frame),
+            request,
             outcome,
             reason: reason.map(str::to_owned),
-            posts: body
-                .get("posts_returned")
+            posts: (!ability)
+                .then_some(body)
+                .and_then(|body| body.get("posts_returned"))
                 .and_then(Value::as_i64)
                 .filter(|n| *n >= 0),
             ask: body
@@ -590,11 +599,15 @@ impl Records {
                 .and_then(Value::as_str)
                 .filter(|id| cortexkit_role_tool_display::schema::validate_id(id))
                 .map(str::to_owned),
-            site: ["url", "origin"]
-                .into_iter()
-                .filter_map(|key| body[key].as_str())
-                .find_map(crate::classification::canonical_origin_from_url)
-                .filter(|site| cortexkit_role_tool_display::schema::validate_web_origin(site)),
+            site: if ability {
+                None
+            } else {
+                ["url", "origin"]
+                    .into_iter()
+                    .filter_map(|key| body[key].as_str())
+                    .find_map(crate::classification::canonical_origin_from_url)
+                    .filter(|site| cortexkit_role_tool_display::schema::validate_web_origin(site))
+            },
         })
     }
 
@@ -616,8 +629,10 @@ impl Records {
             }
             call.replied = true;
             call.ask = prepared.ask;
-            call.fields
-                .extend(call.timing.targets.lock().unwrap().clone());
+            if call.fields["plane"] != "ability" {
+                call.fields
+                    .extend(call.timing.targets.lock().unwrap().clone());
+            }
             if call
                 .fields
                 .get("plane")
@@ -750,7 +765,9 @@ fn consent_result_body(ending: &str) -> Value {
 
 fn completion_body(call: &Tracked, result: &Value) -> Option<Map<String, Value>> {
     let mut body = call.fields.clone();
-    body.extend(call.timing.targets.lock().unwrap().clone());
+    if call.fields["plane"] != "ability" {
+        body.extend(call.timing.targets.lock().unwrap().clone());
+    }
     if result["reason"] == "scope_ended" {
         body.insert("outcome".into(), json!("error"));
         body.insert("reason".into(), json!("scope_ended"));
@@ -798,6 +815,11 @@ impl Tracked {
 
 fn fields(plane: &str, args: &Value) -> Map<String, Value> {
     let mut fields = Map::from_iter([("plane".into(), json!(plane))]);
+    // Ability names and actions already live in the transcript's input. The
+    // display record needs only the provider's status, not any ability input.
+    if plane == "ability" {
+        return fields;
+    }
     // Match known actions, never copy a caller's arbitrary string as a code.
     if let Some(action) = args["action"].as_str().filter(|action| {
         matches!(
@@ -854,6 +876,33 @@ fn fields(plane: &str, args: &Value) -> Map<String, Value> {
         fields.insert("app".into(), json!(app));
     }
     fields
+}
+
+fn ability_outcome(body: &Value, error_frame: bool) -> (&'static str, Option<&str>) {
+    if !error_frame {
+        if body["effect_status"] == "effect_indeterminate"
+            || body["outcome"] == "effect_indeterminate"
+        {
+            return ("partial", Some("effect_indeterminate"));
+        }
+        // A successful ability reply names the ability and action without an
+        // outcome. The result belongs to the ability and never classifies the call.
+        if body.get("outcome").is_none()
+            && body["ability"].is_string()
+            && body["action"].is_string()
+        {
+            return ("success", None);
+        }
+        if body["outcome"] == "consent_denied" && body["detail"]["reason"] == "ability_changed" {
+            return ("error", Some("ability_changed"));
+        }
+        if body["outcome"] == "ability_store_unavailable"
+            && body["detail"]["reason"] == "setup_needed"
+        {
+            return ("error", Some("setup_needed"));
+        }
+    }
+    outcome(body, error_frame)
 }
 
 fn outcome(body: &Value, error_frame: bool) -> (&'static str, Option<&str>) {

@@ -4,8 +4,7 @@ use super::*;
 // tests also build one when they regenerate a new pin's check document.
 use cortexkit_role_tool_provider::views::ViewTool;
 
-// The catalog advertises ability_use before an Occipital view is published for it.
-const TOOLS_WITHOUT_PUBLISHED_VIEWS: &[&str] = &[flat_tools::ABILITY_USE];
+mod ability;
 
 fn current_definitions() -> Vec<CatalogTool> {
     let browser = browser_tools()
@@ -19,12 +18,6 @@ fn current_definitions() -> Vec<CatalogTool> {
         .filter(|name| name != "computer.takeover_click" && name != "computer.takeover_drag")
         .collect::<Vec<_>>();
     definitions(&browser, &computer)
-}
-
-fn current_definitions_requiring_views() -> impl Iterator<Item = CatalogTool> {
-    current_definitions()
-        .into_iter()
-        .filter(|tool| !TOOLS_WITHOUT_PUBLISHED_VIEWS.contains(&tool.name.as_str()))
 }
 
 fn pin(tool: &CatalogTool) -> String {
@@ -54,7 +47,7 @@ fn published_pins_schemas_and_reads_are_kept_byte_for_byte() {
             serde_json::to_vec(&entry["reads"]).unwrap()
         );
     }
-    for tool in current_definitions_requiring_views() {
+    for tool in current_definitions() {
         assert_eq!(served[&pin(&tool)].record_schema, tool_display::schema());
     }
 }
@@ -117,6 +110,7 @@ fn every_published_pin_recomputes_from_its_stored_tool() {
     kept.extend(
         serde_json::from_str::<BTreeMap<String, Value>>(BROWSER_REGIONS_PUBLISHED).unwrap(),
     );
+    kept.extend(serde_json::from_str::<BTreeMap<String, Value>>(ABILITY_PUBLISHED).unwrap());
     for (pin, entry) in &kept {
         let tool: ViewTool = serde_json::from_value(entry["tool"].clone()).unwrap();
         assert_eq!(tool.name, SchemaPin::parse(pin).unwrap().tool, "{pin}");
@@ -136,8 +130,8 @@ fn every_published_pin_recomputes_from_its_stored_tool() {
         let view = published().remove(pin).unwrap();
         assert!(view.check_pin(pin).unwrap(), "{pin}");
     }
-    // Every current definition that requires a view still has a published pin.
-    for tool in current_definitions_requiring_views() {
+    // Every current definition still has a published pin.
+    for tool in current_definitions() {
         assert!(kept.contains_key(&pin(&tool)));
     }
 }
@@ -197,6 +191,7 @@ fn retained_views_use_the_new_catalog_at_the_next_revision() {
         (BROWSER_FILTERED_WAIT_PUBLISHED, 8),
         (BROWSER_KEYS_PUBLISHED, 9),
         (BROWSER_REGIONS_PUBLISHED, 9),
+        (ABILITY_PUBLISHED, 1),
     ] {
         let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
         for pin in kept.keys() {
@@ -295,7 +290,7 @@ fn provider_view_tool_vectors_agree_with_what_views_serve() {
 #[test]
 fn views_embed_exact_template_bytes_and_checked_inputs() {
     let served = published();
-    for tool in current_definitions_requiring_views() {
+    for tool in current_definitions() {
         let check = match tool.name.as_str() {
             flat_tools::BROWSER_USE => {
                 include_str!("../../../resources/tool-views/browser-check.json")
@@ -303,6 +298,7 @@ fn views_embed_exact_template_bytes_and_checked_inputs() {
             flat_tools::COMPUTER_USE => {
                 include_str!("../../../resources/tool-views/computer-check.json")
             }
+            flat_tools::ABILITY_USE => ability::CHECK,
             _ => unreachable!(),
         };
         let (templates, revision) = tool_templates(&tool.name, &tool.input_schema);
@@ -342,27 +338,8 @@ fn views_embed_exact_template_bytes_and_checked_inputs() {
 }
 
 #[test]
-fn catalog_tools_without_published_views_resolve_to_unknown() {
-    let tools = current_definitions();
-    for &name in TOOLS_WITHOUT_PUBLISHED_VIEWS {
-        let tool = tools
-            .iter()
-            .find(|tool| tool.name == name)
-            .unwrap_or_else(|| panic!("{name} is missing from the catalog"));
-        let pin = pin(tool);
-        let args = json!({"pins": [&pin]});
-        let reply: ViewsReply =
-            serde_json::from_value(answer(args.as_object().unwrap()).unwrap()).unwrap();
-        assert!(
-            matches!(reply.views[&pin], ViewEntry::Unknown),
-            "{name} should not have a published view"
-        );
-    }
-}
-
-#[test]
 fn tool_pages_do_not_show_raw_replies() {
-    for page in [BROWSER_PAGE, COMPUTER_PAGE] {
+    for page in [BROWSER_PAGE, COMPUTER_PAGE, ABILITY_PAGE] {
         assert!(!page.contains("view.output"));
     }
 }
@@ -374,7 +351,20 @@ fn row_badges_fit_short_slots_at_phone_width() {
     let phone_width = 320;
     let slot_width = 12 * 8;
     assert!(slot_width <= phone_width);
-    for row in [BROWSER_ROW, COMPUTER_ROW] {
+    for (row, expected) in [
+        (
+            BROWSER_ROW,
+            &["Asked you", "Done", "Refused", "Signed out", "Unknown"][..],
+        ),
+        (
+            COMPUTER_ROW,
+            &["Asked you", "Done", "Refused", "Signed out", "Unknown"][..],
+        ),
+        (
+            ABILITY_ROW,
+            &["Asked you", "Done", "Refused", "Unknown"][..],
+        ),
+    ] {
         let badge_source = row
             .split_once("<Slot width=\"short\">\n{outcome")
             .expect("outcome uses a short Slot")
@@ -398,17 +388,14 @@ fn row_badges_fit_short_slots_at_phone_width() {
             );
         }
         labels.sort_unstable();
-        assert_eq!(
-            labels,
-            ["Asked you", "Done", "Refused", "Signed out", "Unknown"]
-        );
+        assert_eq!(labels, expected);
     }
 }
 
 #[test]
 fn views_validate_requests_and_answer_only_requested_pins() {
     let pins = published().into_keys().collect::<Vec<_>>();
-    assert_eq!(pins.len(), 7);
+    assert_eq!(pins.len(), 8);
     let request = cortexkit_role_tool_provider::views::ViewsRequest::new(vec![
         pins[0].clone(),
         pins[0].clone(),
@@ -472,7 +459,10 @@ fn export_checker_inputs() {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tool-views")
         });
     let mut browser_entries = BTreeMap::new();
-    for tool in current_definitions_requiring_views() {
+    for tool in current_definitions()
+        .into_iter()
+        .filter(|tool| tool.name != flat_tools::ABILITY_USE)
+    {
         let name = if tool.name == flat_tools::BROWSER_USE {
             "browser"
         } else {
