@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cerebellum_ability::package::{
-    load_bytes, parse_json_with_unique_members, Package, PackageReason,
+    check_guide, load_bytes, parse_json_with_unique_members, valid_namespace, GuideProblem,
+    Package, PackageReason,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,6 +13,8 @@ use sha2::{Digest, Sha256};
 use super::reader::{CatalogReader, ReadError, MAX_BYTES};
 
 mod archive;
+#[cfg(test)]
+mod contract_tests;
 
 const MAX_FILES: usize = 1_000;
 const MAX_GUIDE_BYTES: u64 = 16_384;
@@ -19,6 +22,7 @@ pub(super) const MAX_MANIFEST_BYTES: u64 = 65_536;
 pub(super) const MANIFEST: &str = "ck.json";
 const ABILITY_BASENAME: &str = "ability.json";
 const GUIDE_FIELD: &str = "/body/capability/guide";
+const NAMESPACE_FIELD: &str = "/body/ability/namespace";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Pin {
@@ -48,6 +52,9 @@ impl Pin {
 #[derive(Debug)]
 pub(super) enum VerifyError {
     Invalid(String, Diagnostic),
+    /// The guide leaves out the namespace or an operation, named in the string,
+    /// so the install card can say which one.
+    GuideIncomplete(String, Diagnostic),
     ArchiveInvalid(archive::Error),
     Mismatch(String, Diagnostic),
     TooLarge(&'static str),
@@ -82,6 +89,22 @@ impl VerifyError {
                 typeflag: None,
             },
         )
+    }
+
+    fn guide(problem: GuideProblem, member: String, offset: usize) -> Self {
+        let rule = problem.rule();
+        match problem.missing() {
+            Some(missing) => Self::GuideIncomplete(
+                missing.to_owned(),
+                Diagnostic {
+                    rule,
+                    offset: Some(offset),
+                    member: Some(member),
+                    typeflag: None,
+                },
+            ),
+            None => Self::invalid_member(GUIDE_FIELD.into(), rule, member, Some(offset)),
+        }
     }
 
     fn mismatch(
@@ -127,7 +150,7 @@ impl VerifyError {
             )
         };
         match self {
-            Self::Invalid(_, d) => ("package_invalid", d.clone()),
+            Self::Invalid(_, d) | Self::GuideIncomplete(_, d) => ("package_invalid", d.clone()),
             Self::Mismatch(_, d) => ("package_mismatch", d.clone()),
             Self::ArchiveInvalid(error) => (
                 "archive_invalid",
@@ -146,8 +169,17 @@ impl VerifyError {
     }
 
     pub(super) fn into_row(self, pin: &Pin) -> Result<Value, ReadError> {
+        let missing = match &self {
+            Self::GuideIncomplete(missing, _) => Some(missing.clone()),
+            _ => None,
+        };
         let (code, message) = self.refusal()?;
-        Ok(json!({"package": pin.name, "version": pin.version, "code": code, "message": message}))
+        let mut row =
+            json!({"package": pin.name, "version": pin.version, "code": code, "message": message});
+        if let Some(missing) = missing {
+            row["detail"] = json!({"missing": missing});
+        }
+        Ok(row)
     }
 
     pub(super) fn into_prefetch_row(self, pin: &Pin) -> Result<Value, ReadError> {
@@ -158,6 +190,7 @@ impl VerifyError {
     pub(super) fn refusal(self) -> Result<(&'static str, String), ReadError> {
         let (code, message) = match self {
             Self::Invalid(field, _) => ("package_invalid", field),
+            Self::GuideIncomplete(..) => ("package_invalid", GUIDE_FIELD.into()),
             Self::ArchiveInvalid(error) => ("archive_invalid", error.to_string()),
             Self::Mismatch(path, _) => ("package_mismatch", path),
             Self::TooLarge(path) => ("package_too_large", path.into()),
@@ -211,6 +244,7 @@ pub(super) struct Inventory {
     ability_path: String,
     module_path: String,
     guide_path: String,
+    namespace: Option<String>,
     platforms: BTreeSet<String>,
     reads: Option<u64>,
     acts: Option<u64>,
@@ -274,18 +308,25 @@ pub(super) async fn read_archived_package(
     // The archive stores the guide as one Markdown file, not a tool-catalog
     // object with conditional sections. `CapabilityGuide::guide` is a UTF-8
     // string, and tool-provider's `MAX_GUIDE_BYTES` caps the combined text at 16 KiB.
+    // Check its encoding before the manifest loads, and its content after,
+    // once the operation names are known.
     let guide = &members[&inventory.guide_path];
-    std::str::from_utf8(guide.bytes).map_err(|_| {
-        VerifyError::invalid_member(
-            GUIDE_FIELD.into(),
-            "guide_utf8",
-            inventory.guide_path.clone(),
-            Some(guide.offset),
-        )
-    })?;
+    let (guide_bytes, guide_offset) = (guide.bytes, guide.offset);
+    let guide_path = inventory.guide_path.clone();
+    check_guide(guide_bytes, None, std::iter::empty())
+        .map_err(|problem| VerifyError::guide(problem, guide_path.clone(), guide_offset))?;
     let ability = members[&inventory.ability_path].bytes.to_vec();
     let module = &members[&inventory.module_path];
-    inventory.verified_package(ck_bytes, ability, module)
+    let verified = inventory.verified_package(ck_bytes, ability, module)?;
+    let package = &verified.package;
+    let operations = package.manifest()["operations"]
+        .as_array()
+        .expect("checked ability operations")
+        .iter()
+        .map(|operation| operation["name"].as_str().expect("checked operation name"));
+    check_guide(guide_bytes, package.namespace(), operations)
+        .map_err(|problem| VerifyError::guide(problem, guide_path, guide_offset))?;
+    Ok(verified)
 }
 
 pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, VerifyError> {
@@ -307,6 +348,18 @@ pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, V
     }
     check_identity(&ck, pin)?;
     let body = &ck["body"]["ability"];
+    // ck-catalog-v1 §28: versions published before the namespace field carry
+    // none and stay installable. A present namespace must have the catalog form.
+    let namespace = body
+        .get("namespace")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|namespace| valid_namespace(namespace))
+                .map(str::to_owned)
+                .ok_or_else(|| VerifyError::invalid(NAMESPACE_FIELD))
+        })
+        .transpose()?;
     let platforms = platform_set(&body["platforms"])
         .ok_or_else(|| VerifyError::invalid("/body/ability/platforms"))?;
     // ck-catalog-v1 §20.2 allows any archive directory, but fixes the manifest's
@@ -352,6 +405,7 @@ pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, V
         ability_path: ability_path.into(),
         module_path: module_path.into(),
         guide_path: guide_path.into(),
+        namespace,
         platforms: platforms.into_iter().map(str::to_owned).collect(),
         reads: body["actions"]["reads"].as_u64(),
         acts: body["actions"]["acts"].as_u64(),
@@ -360,6 +414,15 @@ pub(super) fn parse_inventory(ck_bytes: &[u8], pin: &Pin) -> Result<Inventory, V
 }
 
 impl Inventory {
+    /// The guide's archive path and its size and digest from the file inventory.
+    pub(super) fn guide(&self) -> (&str, &MemberDigest) {
+        let digest = self
+            .files
+            .get(&self.guide_path)
+            .expect("parse_inventory found the guide in the inventory");
+        (&self.guide_path, digest)
+    }
+
     fn verified_package(
         self,
         manifest: Vec<u8>,
@@ -395,6 +458,11 @@ impl Inventory {
                 None,
             )
         })?;
+        // The catalog entry, not the ability manifest, declares an installed
+        // package's namespace. `parse_inventory` already checked its form.
+        let package = package
+            .with_namespace(self.namespace.clone())
+            .ok_or_else(|| VerifyError::invalid(NAMESPACE_FIELD))?;
         let manifest = package.manifest();
         check_identity(manifest, &self.spec.pin)?;
         if !platform_set(&manifest["platforms"]).is_some_and(|set| {

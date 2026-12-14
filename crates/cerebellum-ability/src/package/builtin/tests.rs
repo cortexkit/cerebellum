@@ -286,7 +286,11 @@ fn every_builtin_guide_passes_the_staging_guide_check() {
             Ok(()),
             "{token:?}"
         );
-        assert!(guide.len() <= 4096, "{token:?} guide is {} bytes", guide.len());
+        assert!(
+            guide.len() <= 4096,
+            "{token:?} guide is {} bytes",
+            guide.len()
+        );
     }
 }
 

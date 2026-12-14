@@ -418,7 +418,10 @@ async fn prefetch_checks_the_declared_guide_and_its_byte_limit() {
         prefetch.assert_refused(0, "package_invalid").await;
     }
     let mut fixture = Fixture::new();
-    fixture.extra[0].1 = vec![b'x'; 16_384];
+    // The largest accepted guide, which still names the fixture's operation.
+    let mut guide = b"sample.read ".to_vec();
+    guide.resize(16_384, b'x');
+    fixture.extra[0].1 = guide;
     let prefetch = Prefetch::new(vec![fixture.publish()], None).await;
     assert_eq!(
         prefetch.run().await,

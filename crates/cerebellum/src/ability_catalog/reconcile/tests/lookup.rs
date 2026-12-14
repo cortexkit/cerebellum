@@ -6,6 +6,7 @@ use super::{
 use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 use crate::{ability_catalog::report_intent::Kind, HealthState, Planes};
 
+mod codemode_sample;
 mod key_isolation;
 
 const AGENT: &str = "agent";
@@ -147,6 +148,7 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
             .unwrap(),
         &json!({
             "ability":FIRST_PARTY,"title":"Package sample","version":"3.0.0","acts":false,
+            "operations":["sample.read"],
             "durable":false,"state":"none","unavailable":"ability_host_unavailable",
         })
     );

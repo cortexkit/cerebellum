@@ -132,6 +132,7 @@ fn management_surface() -> ProviderRole {
             (crate::management_dispatch::ability_access::REVOKE, "Remove one agent's access to an ability without asking for confirmation."),
             (crate::management_dispatch::ability_access::GET, "Read whether an agent's grant covers the current version of one ability."),
             (crate::management_dispatch::ability_access::LIST, "List the installed built-in abilities and their grant states for an agent."),
+            (crate::management_dispatch::ability_access::GUIDES, "Read the guide for each ability turned on for an agent: built-in guide text, or an installed guide's catalog path and digest."),
             (
                 crate::management::WOULD_ASK,
                 "Check standing per-agent grants for flow installation without asking or touching targets. Prefrontal core only.",

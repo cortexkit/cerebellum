@@ -30,9 +30,11 @@ pub(crate) const GRANT: &str = "ability_access.grant";
 pub(crate) const REVOKE: &str = "ability_access.revoke";
 pub(crate) const GET: &str = "ability_access.get";
 pub(crate) const LIST: &str = "ability_access.list";
+/// Guides for the abilities turned on for one agent, for prefrontal's knowhow.
+pub(crate) const GUIDES: &str = "ability_access.guides";
 
 pub(crate) fn is_operation(method: &str) -> bool {
-    matches!(method, CHOICES | GRANT | REVOKE | GET | LIST)
+    matches!(method, CHOICES | GRANT | REVOKE | GET | LIST | GUIDES)
 }
 
 pub(crate) fn is_phone(principal: Option<&Principal>) -> bool {
@@ -60,14 +62,22 @@ enum Caller {
     Desktop,
     Phone,
     Prefrontal,
+    /// An Automations run, which may list only its own agent's abilities.
+    Automation,
 }
 
 fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
-    if facts.flow_id.is_some()
-        || facts
-            .scope
-            .as_ref()
-            .is_some_and(|s| s.attributes.flow_id.is_some())
+    // Automations admits a flow route the same way `ability_use` does: the
+    // daemon's scope stamp names the run's agent. `handle` then refuses a list
+    // for any other agent.
+    if facts.flow_id.is_some() {
+        return (method == LIST && crate::ability_use::agent(facts).is_some())
+            .then_some(Caller::Automation);
+    }
+    if facts
+        .scope
+        .as_ref()
+        .is_some_and(|s| s.attributes.flow_id.is_some())
         || facts.acts_as_agent
         || facts.agent_project_id_attested
         || facts.call_mode != CallMode::Classic
@@ -88,7 +98,7 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
         (method == LIST || (production && matches!(method, CHOICES | GRANT | REVOKE)))
             .then_some(Caller::Phone)
     } else if principal.is_some_and(cerebellum_core::principal::is_prefrontal)
-        && matches!(method, REVOKE | GET | LIST)
+        && matches!(method, REVOKE | GET | LIST | GUIDES)
     {
         Some(Caller::Prefrontal)
     } else {
@@ -111,7 +121,7 @@ impl<'a> Params<'a> {
     fn parse(method: &str, request: &'a Map<String, Value>) -> Result<Self, Value> {
         let params = member(request, "params", "/params", Value::as_object)?;
         let allowed: &[_] = match method {
-            LIST => &["agent_id"],
+            LIST | GUIDES => &["agent_id"],
             GRANT => &["agent_id", "ability", "reach_digest", "picks"],
             _ => &["agent_id", "ability"],
         };
@@ -126,7 +136,7 @@ impl<'a> Params<'a> {
         if !(1..=128).contains(&agent_id.len()) || !agent_id.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(invalid("/agent_id", "invalid_value"));
         }
-        let ability = if method == LIST {
+        let ability = if matches!(method, LIST | GUIDES) {
             ""
         } else {
             let ability = member(params, "ability", "/ability", Value::as_str)?;
@@ -361,6 +371,14 @@ pub(super) async fn handle(
         None => Some(refusal("operator_authority_required")),
         Some(caller) => match Params::parse(method, request) {
             Err(error) => Some(error),
+            Ok(params)
+                if matches!(caller, Caller::Automation)
+                    && crate::ability_use::agent(facts) != Some(params.agent_id) =>
+            {
+                // Another agent's abilities are as closed to a run as to any
+                // caller without operator authority.
+                Some(refusal("operator_authority_required"))
+            }
             Ok(params) => match dispatch(
                 planes,
                 facts,
@@ -422,6 +440,12 @@ async fn dispatch(
         let abilities =
             listed_abilities(store, planes, catalog, params.agent_id, ListView::Settings)?;
         return Ok(Some(json!({"result": {"abilities": abilities}})));
+    }
+    if method == GUIDES {
+        let catalog = reconcile::installations(planes)?;
+        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+        let guides = listing::turned_on_guides(store, planes, catalog, params.agent_id)?;
+        return Ok(Some(json!({"result": {"guides": guides}})));
     }
 
     let catalog = reconcile::catalog(planes, params.ability)?;
@@ -494,7 +518,9 @@ async fn dispatch(
     let request = match caller {
         Caller::Desktop => PickRequest::DesktopChoices,
         Caller::Phone => PickRequest::PhoneChoices,
-        Caller::Prefrontal => unreachable!("prefrontal is not admitted to choices"),
+        Caller::Prefrontal | Caller::Automation => {
+            unreachable!("prefrontal and automations are not admitted to choices")
+        }
     };
     let offer =
         match OfferedPicks::read(planes, facts, gate, &version.reach, request, |_| None).await {

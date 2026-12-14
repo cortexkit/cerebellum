@@ -333,14 +333,20 @@ async fn list_reads_the_store_once_and_reports_only_resolving_builtins() {
         json!({"result":{"abilities":[
             {
                 "ability":ABILITY, "acts":false, "durable":false,
+                "namespace":"calendar",
+                "operations":["calendars.list", "events.list", "events.get"],
                 "state":"none", "title":"Calendar", "version":"1.0.0"
             },
             {
                 "ability":"@cortexkit/ability-contacts", "acts":false, "durable":false,
+                "namespace":"contacts",
+                "operations":["groups.list", "contacts.list", "contacts.get"],
                 "state":"none", "title":"Contacts", "version":"1.0.0"
             },
             {
                 "ability":"@cortexkit/ability-reminders", "acts":false, "durable":false,
+                "namespace":"reminders",
+                "operations":["lists.list", "reminders.list", "reminders.get"],
                 "state":"none", "title":"Reminders", "version":"1.0.0"
             },
         ]}})
@@ -355,6 +361,8 @@ async fn list_reads_the_store_once_and_reports_only_resolving_builtins() {
         reply["result"]["abilities"][0],
         json!({
             "ability":ABILITY, "acts":false, "durable":true,
+            "namespace":"calendar",
+            "operations":["calendars.list", "events.list", "events.get"],
             "state":"granted", "title":"Calendar", "version":"1.0.0"
         })
     );
@@ -697,7 +705,8 @@ fn manifest_declares_only_the_expected_ability_access_methods_and_kinds() {
             (GRANT, Mutate),
             (REVOKE, Mutate),
             (GET, Query),
-            (LIST, Query)
+            (LIST, Query),
+            (GUIDES, Query)
         ]
     );
     let provides = manifest.capabilities.unwrap().provides;

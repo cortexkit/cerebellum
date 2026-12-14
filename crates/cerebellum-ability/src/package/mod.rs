@@ -60,7 +60,10 @@ impl Package {
     /// Attach the namespace an installed package's catalog entry declares.
     /// Returns `None` if the namespace is not a valid form.
     pub fn with_namespace(mut self, namespace: Option<String>) -> Option<Self> {
-        if namespace.as_deref().is_some_and(|name| !valid_namespace(name)) {
+        if namespace
+            .as_deref()
+            .is_some_and(|name| !valid_namespace(name))
+        {
             return None;
         }
         self.namespace = namespace;
