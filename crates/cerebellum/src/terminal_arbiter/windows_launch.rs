@@ -1,4 +1,5 @@
-use super::{rebuild_body, unknown_dispatch_reply, TerminalArbiter, TerminalCause, TerminalState};
+use super::{rebuild_body, TerminalArbiter, TerminalCause, TerminalState};
+use crate::cingulate_client::wire::Execution;
 use cerebellum_computer::app_state::source::WindowsResumeFailure;
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -9,7 +10,8 @@ pub(super) enum WindowsLaunch {
     Preparing,
     ImageRefused,
     ResumeFailed,
-    MayHaveResumed,
+    Resumed,
+    ResumeIndeterminate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,7 +27,18 @@ impl WindowsLaunch {
         match self {
             Self::OtherCall => None,
             Self::Preparing | Self::ImageRefused | Self::ResumeFailed => Some(false),
-            Self::MayHaveResumed => Some(true),
+            Self::Resumed | Self::ResumeIndeterminate => Some(true),
+        }
+    }
+
+    pub(super) fn execution(self) -> Option<Execution> {
+        match self {
+            Self::OtherCall => None,
+            Self::Preparing | Self::ImageRefused | Self::ResumeFailed => {
+                Some(Execution::ApprovedNotExecuted)
+            }
+            Self::Resumed => Some(Execution::Executed),
+            Self::ResumeIndeterminate => Some(Execution::OutcomeUnknown),
         }
     }
 
@@ -41,7 +54,7 @@ impl WindowsLaunch {
 pub(crate) fn image_refusal_reply() -> Value {
     json!({
         "outcome": "launch_failed",
-        "detail": {"reason": "identity_indeterminate"},
+        "detail": {"reason": "identity_indeterminate", "dispatched": false},
         "remedy": "The application identity could not be confirmed. This launch did not run the application."
     })
 }
@@ -77,7 +90,11 @@ pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>
         // The stop prevented resume, but cleanup was not acknowledged within
         // the reply window. A definite refusal would invite an unsafe retry.
         *reply = rebuild_body(reply.clone(), |body| {
-            *body = unknown_dispatch_reply(Some(cause), state.step, false);
+            *body = json!({
+                "outcome": "dispatch_outcome_unknown",
+                "detail": {"dispatched": false, "exit_confirmed": false, "reason": cause.name(), "step": "dispatch"},
+                "remedy": "The application was not resumed, but cleanup could not be confirmed; read the state before retrying."
+            });
         });
     }
 }
@@ -135,7 +152,8 @@ impl TerminalArbiter {
         // resume or mistake a known failure for a possibly dispatched launch.
         let result = resume();
         state.windows_launch = match result {
-            Ok(()) | Err(WindowsResumeFailure::AlreadyRunnable) => WindowsLaunch::MayHaveResumed,
+            Ok(()) => WindowsLaunch::Resumed,
+            Err(WindowsResumeFailure::AlreadyRunnable) => WindowsLaunch::ResumeIndeterminate,
             Err(WindowsResumeFailure::NotResumed) => WindowsLaunch::ResumeFailed,
         };
         Some(result)

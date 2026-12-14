@@ -214,7 +214,7 @@ where
             .await
         {
             Ok(admission) => admission,
-            Err(refusal) => return AppRefusal::Consent(refusal).reply(&app.bundle_identity),
+            Err(refusal) => return open_app_consent_refusal(refusal, &app.bundle_identity),
         };
         if let Some(locked) = self.locked_after_wait(admission.waited, &admission) {
             return locked;
@@ -590,7 +590,7 @@ where
                 None => limit.to_owned(),
             });
         }
-        // Record app, outcome and definite no-resume evidence, not the path,
+        // Record app, outcome and resume evidence, not the path,
         // window content, request text, PID or frontmost state.
         let summary = json!({"app":{"name":app.name,"bundle_identity":app.bundle_identity},"outcome":reply["outcome"]});
         #[cfg(windows)]
@@ -598,12 +598,9 @@ where
             let mut summary = summary;
             // A cancellation can still win after the audit row is finalized.
             // Record the resume evidence regardless of whether stop has won yet.
-            if opened.is_err()
-                && resume_gate
-                    .as_deref()
-                    .is_some_and(|gate| !gate.resume_may_have_run())
-            {
-                summary["detail"] = json!({"dispatched": false, "step": "dispatch"});
+            if let Some(gate) = &resume_gate {
+                summary["detail"] =
+                    json!({"dispatched": gate.resume_may_have_run(), "step": "dispatch"});
             }
             if exit_unconfirmed {
                 crate::terminal_arbiter::windows_launch::mark_exit_unconfirmed(&mut summary);
@@ -625,6 +622,12 @@ pub(crate) fn finalize_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: Journ
     reply: &mut Value,
     exit_unconfirmed: bool,
 ) {
+    if let Some(dispatched) = summary["detail"]["dispatched"].as_bool() {
+        reply["detail"]["dispatched"] = json!(dispatched);
+    }
+    if exit_unconfirmed {
+        reply["detail"]["exit_confirmed"] = json!(false);
+    }
     if cerebellum_computer::audit::lock_audit(audit)
         .finalize_dispatched(
             token,
@@ -633,15 +636,54 @@ pub(crate) fn finalize_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: Journ
         )
         .is_err()
     {
-        *reply = json!({"outcome":"audit_unavailable", "remedy":"the application may have launched, but its outcome could not be journaled; list_apps before retrying"});
-    }
-    if exit_unconfirmed {
-        reply["detail"]["exit_confirmed"] = json!(false);
+        let remedy = if reply["detail"]["dispatched"] == false {
+            "The application was not resumed, but the result could not be journaled; list_apps before retrying."
+        } else {
+            "the application may have launched, but its outcome could not be journaled; list_apps before retrying"
+        };
+        let mut failure = json!({"outcome":"audit_unavailable", "remedy":remedy});
+        for field in ["dispatched", "exit_confirmed"] {
+            if let Some(value) = reply["detail"][field].as_bool() {
+                failure["detail"][field] = json!(value);
+            }
+        }
+        if reply["effect_status"] == "effect_indeterminate" {
+            failure["effect_status"] = json!("effect_indeterminate");
+        }
+        *reply = failure;
     }
 }
 
-fn cancelled_before_dispatch() -> Value {
+fn open_app_consent_refusal(refusal: ConsentRefusal, bundle_identity: &str) -> Value {
+    if refusal == ConsentRefusal::Cancelled {
+        cancelled_before_dispatch()
+    } else {
+        AppRefusal::Consent(refusal).reply(bundle_identity)
+    }
+}
+
+pub(super) fn cancelled_before_dispatch() -> Value {
     json!({"outcome":"cancelled", "detail":{"dispatched":false}})
+}
+
+#[cfg(test)]
+#[test]
+fn windows_launch_open_app_cancel_bodies_mark_no_dispatch_before_egress() {
+    let queued = super::serialize::queued_refusal(
+        super::servable("computer.open_app").unwrap(),
+        &json!({}),
+        ConsentRefusal::Cancelled,
+    );
+    let consent = open_app_consent_refusal(ConsentRefusal::Cancelled, "test app");
+    for reply in [queued, consent] {
+        assert_eq!(reply["outcome"], "cancelled", "{reply}");
+        assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
+        cerebellum_computer::platform::vocabulary::validate_capability_result(
+            "computer.open_app",
+            &reply,
+        )
+        .unwrap();
+    }
 }
 
 fn native_windows_app(_app: &InstalledApp) -> bool {

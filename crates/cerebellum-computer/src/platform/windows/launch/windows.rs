@@ -144,11 +144,18 @@ impl SuspendedChild for SuspendedProcess {
 
     fn terminate(&self) -> std::io::Result<()> {
         // Cleanup can run during unwind, so it must not enter the trace or probe.
+        #[cfg(all(test, feature = "desk-probe", debug_assertions))]
+        tests::CLEANUP_PID.set(Some(self.process().pid()));
         self.process().terminate()
     }
 
     fn wait_for_exit(&mut self, timeout_ms: u32) -> std::io::Result<bool> {
-        self.wait_for_exit(timeout_ms)
+        #[cfg(all(test, feature = "desk-probe", debug_assertions))]
+        let pid = self.process().pid();
+        let result = self.wait_for_exit(timeout_ms);
+        #[cfg(all(test, feature = "desk-probe", debug_assertions))]
+        tests::CLEANUP_WAIT.set(Some((pid, timeout_ms, matches!(result, Ok(true)))));
+        result
     }
 }
 
@@ -357,6 +364,25 @@ mod tests {
     use super::*;
 
     #[cfg(all(feature = "desk-probe", debug_assertions))]
+    thread_local! {
+        pub(super) static CLEANUP_PID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        pub(super) static CLEANUP_WAIT: std::cell::Cell<Option<(u32, u32, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn assert_owner_cleaned_child(queue: &ReapQueue) -> u32 {
+        let pid = CLEANUP_PID.take().expect("owner attempted termination");
+        let (wait_pid, budget, exited) = CLEANUP_WAIT.take().expect("owner waited for exit");
+        assert_eq!(
+            wait_pid, pid,
+            "owner waited on the same child it terminated"
+        );
+        assert_eq!(budget, crate::app_state::suspended_launch::EXIT_WAIT_MS);
+        assert!(exited || queue.contains_child(pid));
+        pid
+    }
+
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
     #[test]
     fn windows_launch_owns_cleanup_when_desk_callback_panics() {
         use super::super::desk_probe;
@@ -384,10 +410,33 @@ mod tests {
             Some(&"desk callback after create")
         );
         let child = desk_probe::take_child().expect("desk observed the suspended child");
-        assert!(
-            child.process.wait_for_exit_signal(0).unwrap()
-                || queue.contains_child(child.process.pid())
+        assert_eq!(assert_owner_cleaned_child(&queue), child.process.pid());
+    }
+
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    #[test]
+    fn windows_launch_owns_cleanup_when_create_trace_completion_panics() {
+        let queue = ReapQueue::default();
+        let slot = queue.reserve().unwrap();
+        let image = cerebellum_windows::windows_system_directory()
+            .unwrap()
+            .join("where.exe");
+        let trace = cerebellum_windows::desk_trace::Trace::default()
+            .panic_on_successful_step_for_test("launch.CreateProcessW");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut launch =
+                SuspendedLaunch::begin(&crate::dispatch::OpenGate, |child| slot.retain(child))
+                    .unwrap();
+            trace.observe("suspended create", || {
+                suspended_process(&image, &mut launch.child)
+            })
+        }));
+        let panic = result.expect_err("successful create trace must unwind");
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some("injected successful trace completion: launch.CreateProcessW")
         );
+        assert_owner_cleaned_child(&queue);
     }
 
     #[test]

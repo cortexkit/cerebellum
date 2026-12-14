@@ -134,6 +134,8 @@ mod held_input;
 pub(crate) mod keystrokes;
 mod open_app;
 #[cfg(test)]
+pub(crate) use open_app::finalize_open_app_audit;
+#[cfg(test)]
 mod open_app_tests;
 mod operator_apps;
 mod web_replace;

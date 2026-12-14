@@ -1327,6 +1327,8 @@ pub(crate) mod restore_preparation;
 #[cfg(any(windows, test))]
 pub(crate) mod windows_launch;
 #[cfg(test)]
+mod windows_launch_wire_tests;
+#[cfg(test)]
 pub(crate) use late_fronting::hold_watch_for_test;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) use late_fronting::take_landings;
@@ -1549,6 +1551,10 @@ impl TerminalArbiter {
             .windows_launch
             .may_have_resumed()
             .unwrap_or(dispatched);
+        #[cfg(any(windows, test))]
+        let launch_execution = state.windows_launch.execution();
+        #[cfg(not(any(windows, test)))]
+        let launch_execution = None;
         drop(state);
         let outcome = body["outcome"].as_str().unwrap_or_default();
         if outcome == "consent_pending" && !dispatched {
@@ -1586,7 +1592,9 @@ impl TerminalArbiter {
             // that will eventually consume it.
             return;
         }
-        let execution = if matches!(outcome, "dispatch_outcome_unknown" | "outcome_unknown") {
+        let execution = if let Some(execution) = launch_execution {
+            execution
+        } else if matches!(outcome, "dispatch_outcome_unknown" | "outcome_unknown") {
             Execution::OutcomeUnknown
         } else if body["effect_status"] == "not_dispatched" {
             Execution::ApprovedNotExecuted
@@ -1956,7 +1964,7 @@ fn unknown_dispatch_reply(cause: Option<TerminalCause>, step: CallStep, release:
     body
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn unknown_open_app_dispatch_reply() -> Value {
     unknown_dispatch_reply(None, CallStep::Dispatch, false)
 }
@@ -2327,6 +2335,30 @@ mod consent_execution_tests {
         }
     }
 
+    pub(super) fn approved_launch_card() -> Arc<ConsentDesk> {
+        Arc::new(ConsentDesk::with_store(
+            Arc::new(ScriptedCingulate::new()),
+            Arc::new(Saved(std::sync::Mutex::new(vec![RaisedCard {
+                elicitation_id: "el_launch".into(),
+                session: SessionKey {
+                    owner: "owner".into(),
+                    scope_ref: "scope".into(),
+                    scope_epoch: 1,
+                },
+                kind: CardKind::AppControl,
+                subject: "target".into(),
+                grant_ids: vec!["allow_30m".into()],
+                decline_id: "deny".into(),
+                next_steps: Default::default(),
+                applied: true,
+                lifecycle: CardLifecycle {
+                    answered: true,
+                    ..Default::default()
+                },
+            }]))),
+        ))
+    }
+
     #[test]
     fn windows_launch_no_resume_does_not_execute_the_approved_card() {
         for (worker_reply, result) in [
@@ -2336,27 +2368,7 @@ mod consent_execution_tests {
                 json!({"outcome":"launch_failed","detail":{"reason":"pending_reap"}}),
             ),
         ] {
-            let desk = Arc::new(ConsentDesk::with_store(
-                Arc::new(ScriptedCingulate::new()),
-                Arc::new(Saved(std::sync::Mutex::new(vec![RaisedCard {
-                    elicitation_id: "el_launch".into(),
-                    session: SessionKey {
-                        owner: "owner".into(),
-                        scope_ref: "scope".into(),
-                        scope_epoch: 1,
-                    },
-                    kind: CardKind::AppControl,
-                    subject: "target".into(),
-                    grant_ids: vec!["allow_30m".into()],
-                    decline_id: "deny".into(),
-                    next_steps: Default::default(),
-                    applied: true,
-                    lifecycle: CardLifecycle {
-                        answered: true,
-                        ..Default::default()
-                    },
-                }]))),
-            ));
+            let desk = approved_launch_card();
             let request = Frame::build(
                 FrameType::Request,
                 control_flags(),
@@ -2658,21 +2670,56 @@ mod arbiter_egress_tests {
 
     #[tokio::test(start_paused = true)]
     async fn windows_launch_cancel_with_stuck_cleanup_is_unknown_on_wire() {
-        let body = windows_cancel_reply(false, false).await;
+        windows_stuck_cleanup_reply(TerminalCause::Cancelled).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_deadline_with_stuck_cleanup_is_unknown_on_wire() {
+        windows_stuck_cleanup_reply(TerminalCause::Deadline).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_close_with_stuck_cleanup_is_unknown_on_wire() {
+        windows_stuck_cleanup_reply(TerminalCause::RouteClosed).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_drain_with_stuck_cleanup_is_unknown_on_wire() {
+        windows_stuck_cleanup_reply(TerminalCause::Draining).await;
+    }
+
+    async fn windows_stuck_cleanup_reply(cause: TerminalCause) {
+        use crate::cingulate_client::wire::Execution;
+
+        let (body, execution) = windows_stop_reply(cause, false, false).await;
         assert_eq!(body["outcome"], "dispatch_outcome_unknown", "{body}");
-        assert_eq!(body["remedy"], "read the state before retrying", "{body}");
+        assert!(
+            body["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("read the state before retrying"),
+            "{body}"
+        );
+        assert_eq!(body["detail"]["reason"], cause.name(), "{body}");
+        assert_eq!(
+            (&body["detail"]["dispatched"], execution),
+            (&json!(false), Execution::ApprovedNotExecuted),
+            "{body}"
+        );
+        assert!(body.get("effect_status").is_none(), "{body}");
+        assert_eq!(body["detail"]["exit_confirmed"], false, "{body}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn windows_launch_cancel_before_creation_marks_no_dispatch_on_wire() {
-        let body = windows_cancel_reply(true, false).await;
+        let (body, _) = windows_stop_reply(TerminalCause::Cancelled, true, false).await;
         assert_eq!(body["outcome"], "cancelled", "{body}");
         assert_eq!(body["detail"]["dispatched"], false, "{body}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn windows_launch_cancel_with_queued_reap_evidence_validates_on_wire() {
-        let body = windows_cancel_reply(false, true).await;
+        let (body, _) = windows_stop_reply(TerminalCause::Cancelled, false, true).await;
         assert_eq!(body["outcome"], "cancelled", "{body}");
         assert_eq!(body["detail"]["exit_confirmed"], false, "{body}");
         computer::platform::vocabulary::validate_capability_result("computer.open_app", &body)
@@ -2714,7 +2761,7 @@ mod arbiter_egress_tests {
         assert_eq!(body["code"], "computer_result_schema_violation", "{body}");
     }
 
-    fn open_app_request() -> Frame {
+    pub(super) fn open_app_request() -> Frame {
         frame(
             FrameType::Request,
             1,
@@ -2723,15 +2770,23 @@ mod arbiter_egress_tests {
         )
     }
 
-    async fn windows_cancel_reply(before_create: bool, queued: bool) -> Value {
+    async fn windows_stop_reply(
+        cause: TerminalCause,
+        before_create: bool,
+        queued: bool,
+    ) -> (Value, crate::cingulate_client::wire::Execution) {
         let mut planes = crate::tests::management_bound_planes(1, 1);
+        let desk = super::consent_execution_tests::approved_launch_card();
+        let worker_desk = Arc::clone(&desk);
         let (ready, started) = tokio::sync::oneshot::channel();
         let (finish, finished) = tokio::sync::oneshot::channel();
         let input = std::sync::Mutex::new(Some((ready, finished)));
         planes.route_test_handler = Some(Arc::new(move || {
             let (ready, finished) = input.lock().unwrap().take().unwrap();
+            let desk = Arc::clone(&worker_desk);
             Box::pin(async move {
                 let terminal = TerminalArbiter::current().unwrap();
+                terminal.track_consent(desk, "el_launch");
                 terminal.prepare_windows_launch();
                 assert!(terminal.gate.begin_mutation());
                 if !before_create {
@@ -2756,18 +2811,26 @@ mod arbiter_egress_tests {
             .await
             .unwrap();
         started.await.unwrap();
-        let cancelled_at = tokio::time::Instant::now();
-        handle_frame(frame(FrameType::Cancel, 1, Vec::new()), &tx, &planes)
-            .await
-            .unwrap();
-        assert!(rx.try_recv().is_err(), "Cancel bypassed route cleanup");
+        let stopped_at = match cause {
+            TerminalCause::Deadline => {
+                let (envelope_ms, _) = route_limits(&open_app_request(), &planes);
+                tokio::time::advance(Duration::from_millis(envelope_ms)).await;
+                tokio::time::Instant::now()
+            }
+            _ => {
+                let at = tokio::time::Instant::now();
+                handle_frame(stop_frame(cause), &tx, &planes).await.unwrap();
+                at
+            }
+        };
+        assert!(rx.try_recv().is_err(), "Stop bypassed route cleanup");
         let mut finish = Some(finish);
         if before_create || queued {
             finish.take().unwrap().send(()).unwrap();
         }
         let reply = rx.recv().await.unwrap();
         if let Some(finish) = finish {
-            assert!(cancelled_at.elapsed() >= Duration::from_millis(budgets::RELEASE_BUDGET_MS));
+            assert!(stopped_at.elapsed() >= Duration::from_millis(budgets::RELEASE_BUDGET_MS));
             finish.send(()).unwrap();
             while planes.health.detached_workers() != 0 {
                 tokio::task::yield_now().await;
@@ -2775,7 +2838,14 @@ mod arbiter_egress_tests {
             assert!(rx.try_recv().is_err(), "late cleanup sent another terminal");
         }
         assert_eq!(reply.header.ty, FrameType::Response);
-        serde_json::from_slice(&reply.body).unwrap()
+        let execution = desk
+            .raised("el_launch")
+            .unwrap()
+            .lifecycle
+            .final_report
+            .unwrap()
+            .execution;
+        (serde_json::from_slice(&reply.body).unwrap(), execution)
     }
 
     #[test]
@@ -3089,25 +3159,7 @@ mod arbiter_egress_tests {
             let (tx, mut rx) = mpsc::channel(8);
             handle_frame(request(), &tx, &planes).await.unwrap();
             started.await.unwrap();
-            let stop = match cause {
-                TerminalCause::Cancelled => frame(FrameType::Cancel, 1, Vec::new()),
-                TerminalCause::RouteClosed => frame(FrameType::Goodbye, 0, Vec::new()),
-                TerminalCause::Draining => Frame::build_with_version(
-                    PROTOCOL_VERSION,
-                    FrameType::Push,
-                    control_flags(),
-                    0,
-                    0,
-                    0,
-                    serde_json::to_vec(
-                        &json!({"op":"module.draining","reason":"restart","deadline_ms":123}),
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-                TerminalCause::Deadline => unreachable!(),
-            };
-            handle_frame(stop, &tx, &planes).await.unwrap();
+            handle_frame(stop_frame(cause), &tx, &planes).await.unwrap();
             let reply = rx.recv().await.unwrap();
             let body: Value = serde_json::from_slice(&reply.body).unwrap();
             assert_eq!(body["outcome"], "dispatch_outcome_unknown");
@@ -3118,6 +3170,27 @@ mod arbiter_egress_tests {
                 tokio::task::yield_now().await;
             }
             assert!(rx.try_recv().is_err());
+        }
+    }
+
+    fn stop_frame(cause: TerminalCause) -> Frame {
+        match cause {
+            TerminalCause::Cancelled => frame(FrameType::Cancel, 1, Vec::new()),
+            TerminalCause::RouteClosed => frame(FrameType::Goodbye, 0, Vec::new()),
+            TerminalCause::Draining => Frame::build_with_version(
+                PROTOCOL_VERSION,
+                FrameType::Push,
+                control_flags(),
+                0,
+                0,
+                0,
+                serde_json::to_vec(
+                    &json!({"op":"module.draining","reason":"restart","deadline_ms":123}),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            TerminalCause::Deadline => unreachable!(),
         }
     }
 

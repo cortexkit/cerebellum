@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const MAX_EVENTS: usize = 16_384;
 
 #[derive(Clone, Default)]
-pub struct Trace(Arc<Mutex<Buffer>>);
+pub struct Trace(Arc<Mutex<Buffer>>, Option<&'static str>);
 
 #[derive(Default)]
 struct Buffer {
@@ -33,6 +33,12 @@ tokio::task_local! {
 }
 
 impl Trace {
+    #[doc(hidden)]
+    pub fn panic_on_successful_step_for_test(mut self, step: &'static str) -> Self {
+        self.1 = Some(step);
+        self
+    }
+
     pub async fn scope<T>(&self, label: &'static str, work: impl Future<Output = T>) -> T {
         CONTEXT.scope(self.context(label), work).await
     }
@@ -149,7 +155,7 @@ impl Step {
 
     /// Do not log a successful reply: it can contain paths, window text or tokens.
     pub fn result<T, E: Debug>(mut self, result: Result<T, E>) -> Result<T, E> {
-        self.finish(|| match &result {
+        self.finish(result.is_ok(), || match &result {
             Ok(_) => "ok".into(),
             Err(error) => format!("{error:?}"),
         });
@@ -157,15 +163,20 @@ impl Step {
     }
 
     pub fn detail(mut self, detail: fmt::Arguments<'_>) {
-        self.finish(|| detail.to_string());
+        self.finish(false, || detail.to_string());
     }
 
-    fn finish(&mut self, detail: impl FnOnce() -> String) {
+    fn finish(&mut self, successful_result: bool, detail: impl FnOnce() -> String) {
         let Some((trace, id)) = self.0.take() else {
             return;
         };
         let mut buffer = trace.0.lock().unwrap();
         let start = buffer.pending.remove(&id).unwrap();
+        if successful_result && trace.1 == Some(start.step) {
+            // Panic at completion without poisoning the trace during unwind.
+            drop(buffer);
+            panic!("injected successful trace completion: {}", start.step);
+        }
         if buffer.events.len() == MAX_EVENTS {
             buffer.events.pop_front();
             buffer.omitted += 1;
@@ -176,7 +187,7 @@ impl Step {
 
 impl Drop for Step {
     fn drop(&mut self) {
-        self.finish(|| "interrupted before returning a result".into());
+        self.finish(false, || "interrupted before returning a result".into());
     }
 }
 
