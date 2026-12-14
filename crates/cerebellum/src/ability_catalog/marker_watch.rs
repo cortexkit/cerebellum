@@ -24,7 +24,11 @@ use tokio::{
     time::{sleep, sleep_until, Instant},
 };
 
-use super::{reader::CHECK_READ_BUDGET, reconcile::reporting, Consumer};
+use super::{
+    reader::CHECK_READ_BUDGET,
+    reconcile::{reporting, Failure},
+    Consumer,
+};
 #[cfg(not(test))]
 use crate::module_runtime::shared_bus::SharedBus;
 
@@ -234,9 +238,9 @@ impl Drop for FallbackStatus<'_> {
 async fn fallback_reads(consumer: &Consumer) {
     let mut active = consumer.triggers.fallback_active.subscribe();
     // One delayed read covers a generation published around startup, even if
-    // the watch is healthy by then. After that, only downtime starts a timer.
+    // the watch is healthy by then. After that, only downtime starts a fallback timer.
     sleep(RETRY_DELAY).await;
-    refresh(consumer).await;
+    let _ = refresh(consumer).await;
     loop {
         if active.wait_for(|active| *active).await.is_err() {
             return;
@@ -247,26 +251,32 @@ async fn fallback_reads(consumer: &Consumer) {
             () = sleep(RETRY_DELAY) => true,
         };
         if elapsed {
-            refresh(consumer).await;
+            let _ = refresh(consumer).await;
         }
     }
 }
 
-async fn refresh(consumer: &Consumer) {
-    let _ = consumer
+async fn refresh(consumer: &Consumer) -> Result<(), Failure> {
+    consumer
         .reconcile_installations(None, Instant::now() + CHECK_READ_BUDGET)
-        .await;
+        .await
 }
 
 async fn after_local_triggers(consumer: &Consumer) {
     loop {
-        tokio::select! {
+        let deferred = tokio::select! {
             permit = consumer.triggers.flushed_prefetches.acquire() => {
                 permit.expect("prefetch queue is never closed").forget();
+                false
             }
-            () = copy_retry_ready(consumer) => {}
+            () = copy_retry_ready(consumer) => true,
+        };
+        if refresh(consumer).await.is_err() && deferred {
+            consumer
+                .installations()
+                .expect("a deferred retry requires a reconciler")
+                .back_off_copy_retry(Instant::now() + RETRY_DELAY);
         }
-        refresh(consumer).await;
     }
 }
 
@@ -310,7 +320,7 @@ async fn watch_connection(
             .then(|| consumer.installations().map(reporting::Connection::new))
             .flatten();
         let mut watch = if connected {
-            refresh(consumer).await;
+            let _ = refresh(consumer).await;
             // Reopen the watch to replay the latest marker even if the SDK
             // already delivered its revision before a failed reconcile.
             open_watch(consumer, bus, &state, &replacements).await

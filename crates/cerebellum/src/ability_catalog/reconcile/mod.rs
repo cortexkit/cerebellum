@@ -149,7 +149,7 @@ enum AckOutcome {
 pub(crate) struct Reconciler {
     copies: Arc<CopyStore>,
     copy_worker_slot: Arc<Semaphore>,
-    copy_retry_pending: watch::Sender<bool>,
+    copy_retry_at: watch::Sender<Option<Instant>>,
     records: Records,
     reconcile_lock: AsyncMutex<State>,
     commit_lock: Mutex<()>,
@@ -201,7 +201,7 @@ impl Reconciler {
         let this = Arc::new(Self {
             copies,
             copy_worker_slot: Arc::new(Semaphore::new(1)),
-            copy_retry_pending: watch::Sender::new(false),
+            copy_retry_at: watch::Sender::new(None),
             records,
             reconcile_lock: AsyncMutex::new(State {
                 pending,
@@ -295,10 +295,14 @@ impl Reconciler {
         deadline: Instant,
     ) -> Result<(), Failure> {
         remaining(deadline).map_err(|error| Failure::new(None, error.code))?;
-        let reply = timeout_at(
-            deadline,
-            route.call("catalog.install_generation", json!({})),
-        )
+        let reply = timeout_at(deadline, async {
+            let reply = route.call("catalog.install_generation", json!({}));
+            // Opening a route is not a read. Consume the deferred request here.
+            // If staging finds the copy slot occupied, it requests another refresh.
+            self.copy_retry_at
+                .send_if_modified(|requested| requested.take().is_some());
+            reply.await
+        })
         .await
         .map_err(|_| Failure::new(None, DEADLINE))?
         .map_err(|error| Failure::new(None, call_code(error)))?;

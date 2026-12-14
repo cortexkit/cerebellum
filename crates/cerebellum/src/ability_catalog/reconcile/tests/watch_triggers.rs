@@ -35,6 +35,7 @@ struct Script {
     live: Arc<Mutex<Read>>,
     started: mpsc::UnboundedSender<()>,
     stale_ack: Arc<Mutex<Option<StaleAck>>>,
+    fail_next_open: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     route: Route,
 }
 
@@ -45,6 +46,10 @@ struct StaleAck {
 
 impl CatalogOpener for Script {
     fn open(&self) -> OpenedRoute<'_> {
+        if let Some(failed) = self.fail_next_open.lock().unwrap().take() {
+            let _ = failed.send(());
+            return Box::pin(async { Err(CallError::Transport) });
+        }
         Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn CatalogReadRoute>) })
     }
 }
@@ -113,6 +118,7 @@ impl Rig {
             live: Arc::new(Mutex::new(Read::Reply(view(0, Value::Null, vec![], &[])))),
             started,
             stale_ack: Default::default(),
+            fail_next_open: Default::default(),
             route: next(1, std::slice::from_ref(&pin), vec![bytes]),
         };
         let consumer = Arc::new(Consumer {
@@ -542,6 +548,15 @@ async fn fallback_ticks_do_not_queue_copy_workers_behind_a_timed_out_read() {
 
 #[tokio::test(start_paused = true)]
 async fn recovered_watch_retries_a_busy_replayed_marker_when_the_copy_worker_exits() {
+    recovered_watch_retry(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_watch_keeps_the_busy_refresh_pending_after_a_route_open_failure() {
+    recovered_watch_retry(true).await;
+}
+
+async fn recovered_watch_retry(fail_first_open: bool) {
     async fn next_open(driver: &mut Driver) -> Option<Delivery> {
         // A running blocking worker prevents automatic clock advancement.
         for _ in 0..60 {
@@ -586,8 +601,24 @@ async fn recovered_watch_retries_a_busy_replayed_marker_when_the_copy_worker_exi
         assert_eq!(rig.methods(ACK), 0);
         let reads = rig.methods(INSTALL);
 
+        let failed_open = fail_first_open.then(|| {
+            let (failed, observed) = oneshot::channel();
+            *rig.script.fail_next_open.lock().unwrap() = Some(failed);
+            observed
+        });
         release.send(()).unwrap();
-        tokio::time::timeout(WAIT, async {
+        let wait_for_install = if let Some(failed_open) = failed_open {
+            tokio::time::timeout(WAIT, failed_open)
+                .await
+                .expect("the deferred route was not opened after release")
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            assert_eq!(rig.methods(INSTALL), reads, "the failed open must back off");
+            Duration::from_secs(60)
+        } else {
+            WAIT
+        };
+        tokio::time::timeout(wait_for_install, async {
             while !rig.install.installed(ROOT) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -983,13 +1014,13 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
 fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
     // Blocking verification, compilation and writes are awaited by the caller. They
     // aren't independent task loops. Pin those sites and the sleeps for the
-    // delayed startup read, fallback read, watch retry and detached commit.
+    // delayed startup read, fallback read, watch retry, deferred copy retry and detached commit.
     for (source, spawns, blocking, sleeps, sleeps_until) in [
         (include_str!("../../marker_watch.rs"), 1, 0, 2, 1),
         (include_str!("../../mod.rs"), 0, 0, 0, 0),
         (include_str!("../mod.rs"), 0, 0, 0, 0),
         (include_str!("../commit.rs"), 1, 1, 1, 0),
-        (include_str!("../stage.rs"), 0, 1, 0, 0),
+        (include_str!("../stage.rs"), 0, 1, 0, 1),
         (include_str!("../../prefetch.rs"), 0, 2, 0, 0),
         (include_str!("../../module_load.rs"), 0, 1, 0, 0),
     ] {

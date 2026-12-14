@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, io, sync::Arc};
 
 use tokio::{
     task::spawn_blocking,
-    time::{timeout_at, Instant},
+    time::{sleep_until, timeout_at, Instant},
 };
 
 use super::{
@@ -20,21 +20,37 @@ use crate::ability_catalog::{
 
 impl Reconciler {
     pub(in crate::ability_catalog) async fn wait_for_copy_retry(&self) {
-        drop(
-            self.copy_retry_pending
-                .subscribe()
-                .wait_for(|requested| *requested)
+        let mut requested = self.copy_retry_at.subscribe();
+        loop {
+            let at = requested
+                .wait_for(Option::is_some)
                 .await
-                .expect("the reconciler owns the retry sender"),
-        );
-        // Keep skips coalesced until the previous worker releases its permit.
-        // Drop the permit before retrying so the refresh can start copy work.
-        let _permit = self
-            .copy_worker_slot
-            .acquire()
-            .await
-            .expect("the copy slot is never closed");
-        self.copy_retry_pending.send_replace(false);
+                .expect("the reconciler owns the retry sender")
+                .expect("waited for a deferred retry");
+            // Cancel the wait if another refresh reaches the read first. Neither
+            // backoff expiry nor taking the slot consumes the request.
+            tokio::select! {
+                biased;
+                changed = requested.changed() => changed.expect("the reconciler owns the retry sender"),
+                () = async {
+                    if at > Instant::now() {
+                        sleep_until(at).await;
+                    }
+                    let _permit = self.copy_worker_slot.acquire().await.expect("the copy slot is never closed");
+                } => return,
+            }
+        }
+    }
+
+    pub(in crate::ability_catalog) fn back_off_copy_retry(&self, at: Instant) {
+        self.copy_retry_at.send_if_modified(|requested| {
+            if let Some(requested) = requested {
+                *requested = at;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub(super) async fn verify_target(
@@ -112,7 +128,13 @@ impl Reconciler {
         let permit = Arc::clone(&self.copy_worker_slot)
             .try_acquire_owned()
             .map_err(|_| {
-                self.copy_retry_pending.send_replace(true);
+                self.copy_retry_at.send_if_modified(|requested| {
+                    if requested.is_some() {
+                        return false;
+                    }
+                    *requested = Some(Instant::now());
+                    true
+                });
                 COPY_WORKER_BUSY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Failure::new(id, COPY_WORKER_BUSY)
             })?;
