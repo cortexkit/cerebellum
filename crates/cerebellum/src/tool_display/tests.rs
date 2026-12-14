@@ -3,6 +3,8 @@ use crate::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
+mod phone_reader_capture;
+
 #[allow(dead_code)]
 mod computer_support {
     use crate as cerebellum;

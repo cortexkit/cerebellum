@@ -359,3 +359,61 @@ fn export_draft7_checker_inputs() {
         .unwrap();
     }
 }
+
+fn export_view_answers(
+    output: &std::path::Path,
+    status: &str,
+    views: &BTreeMap<String, ViewManifest>,
+) {
+    for (pin, view) in views {
+        let parsed = SchemaPin::parse(pin).unwrap();
+        let catalog = view.template["row"]["catalog"]["digest"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap();
+        assert_eq!(
+            view.template["page"]["catalog"]["digest"],
+            format!("sha256:{catalog}")
+        );
+        let arguments = json!({"pins":[pin]});
+        let answer = answer_with_views(arguments.as_object().unwrap(), views).unwrap();
+        let bytes = serde_json::to_vec(&answer).unwrap();
+        let reply: ViewsReply = serde_json::from_slice(&bytes).unwrap();
+        reply
+            .validate_for(&ViewsRequest::new(vec![pin.clone()]))
+            .unwrap();
+        let filename = format!(
+            "tool-views_{status}_catalog-{}_template-revision-{}_{}_{}_semantics-{}.json",
+            &catalog[..8],
+            view.template_revision,
+            parsed.tool,
+            parsed.schema_digest,
+            parsed.semantics
+        );
+        std::fs::write(output.join(filename), bytes).unwrap();
+    }
+}
+
+/// Capture the exact single-pin response bodies through the production reply
+/// handler. The candidate publication set is local to this explicit generator;
+/// normal `tool.views` requests continue to use the currently served set.
+#[test]
+#[ignore = "explicit phone-reader sample generator"]
+fn export_phone_reader_provider_views() {
+    let output = std::env::var_os("CK_PHONE_READER_VIEW_OUTPUT")
+        .map(std::path::PathBuf::from)
+        .expect("set CK_PHONE_READER_VIEW_OUTPUT to an empty capture directory");
+    std::fs::create_dir_all(&output).unwrap();
+    let current = published();
+    let primary = current
+        .iter()
+        .map(|(pin, kept)| (pin.clone(), candidate(kept.clone())))
+        .collect::<BTreeMap<_, _>>();
+    for view in primary.values() {
+        assert_eq!(view.template_revision, 10);
+        assert_eq!(view.template["row"]["catalog"]["digest"], CATALOG_DIGEST);
+    }
+    export_view_answers(&output, "primary", &primary);
+    export_view_answers(&output, "currently-served", &current);
+}
