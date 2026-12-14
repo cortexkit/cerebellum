@@ -380,6 +380,33 @@ fn native_x11_late_release_echo_keeps_the_seat() {
     rig.seat.marker().unwrap();
 }
 
+#[test]
+#[ignore = "requires a private Xvfb display"]
+fn native_x11_late_release_with_button_still_down_retires_the_seat() {
+    let rig = rig();
+    let owner = SyncGrabOwner::open(
+        &rig.display,
+        rig.target.window,
+        vec![(Duration::from_millis(40), REPLAY_POINTER)],
+    );
+    let (mut held, _) = rig.press();
+    let kept = late_release::late_release_seats_kept();
+    late_release::take_last_button_read();
+    late_release::override_next_late_release_button_mask(vec![1 << LEFT]);
+
+    let released = rig.release(&mut held);
+    assert_eq!(released.err(), Some(input::UNAVAILABLE));
+    // The mask is only queried after the drain accepts the exact late up.
+    assert_eq!(late_release::take_last_button_read(), Some(false));
+    assert!(
+        !rig.seat.is_live(),
+        "a late up with the button still down kept the seat live"
+    );
+    assert_eq!(late_release::late_release_seats_kept(), kept);
+    assert_eq!(owner.finish().len(), 1);
+    assert!(rig.all_up());
+}
+
 /// Something that must keep today's rule during the late drain.
 #[derive(Clone, Copy)]
 enum Interference {
@@ -397,7 +424,18 @@ fn late_release_with(interference: Interference) {
     let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
     let authority = std::env::var_os("XAUTHORITY").unwrap();
     let server = x11::ProvenX11Server::for_fixture(&display, Some(authority.as_ref())).unwrap();
-    let other = x11::Connection::open_proven(&server).unwrap();
+    // xvfb-run can hand off the display before the first full connection
+    // succeeds. Wait for a usable connection before preparing the devices.
+    let ready_by = Instant::now() + Duration::from_secs(2);
+    let other = loop {
+        match x11::Connection::open_proven(&server) {
+            Ok(connection) => break connection,
+            Err(error) if Instant::now() >= ready_by => {
+                panic!("Xvfb did not accept the fixture connection: {error:?}");
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
     // A new master is a hierarchy change, which retires an open seat. Add it
     // before the seat opens, so only its device's input meets the late drain.
     let added =

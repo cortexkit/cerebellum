@@ -456,3 +456,159 @@ fn failed_final_free_retires_control() {
     assert!(control.is_disconnected());
     server.join().unwrap();
 }
+
+const XINPUT: u8 = 131;
+const CLIENT: u32 = 0x40_0000;
+
+fn allow_reply(client_swapped: bool, data: Vec<u8>) -> record::EnableContextReply {
+    record::EnableContextReply {
+        category: FROM_CLIENT,
+        client_swapped,
+        xid_base: CLIENT,
+        data,
+        ..Default::default()
+    }
+}
+
+fn with_allow_capture(
+    replies: Vec<record::EnableContextReply>,
+    check: impl FnOnce(&mut ButtonCapture<'_>),
+) {
+    let (control_wire, _control_peer) = wire();
+    let control = control(control_wire);
+    let (data, mut peer) = wire();
+    let recorder = ButtonRecorder {
+        wire: data,
+        xinput: Some(XINPUT),
+    };
+    let server = thread::spawn(move || {
+        peer.record_extension();
+        peer.context(record::ENABLE_CONTEXT_REQUEST);
+        let sequence = peer.sequence;
+        let start = record::EnableContextReply {
+            sequence,
+            category: START_OF_DATA,
+            ..Default::default()
+        };
+        let end = record::EnableContextReply {
+            sequence,
+            category: END_OF_DATA,
+            ..Default::default()
+        };
+        for mut reply in std::iter::once(start).chain(replies).chain([end]) {
+            reply.sequence = sequence;
+            peer.stream.write_all(&reply.serialize()).unwrap();
+        }
+        peer
+    });
+    let _operation = operation_scope();
+    let mut capture = ButtonCapture {
+        context: Context {
+            control: &control,
+            id: None,
+        },
+        replies: recorder.enable(1).unwrap(),
+        wire: &recorder.wire,
+        xinput: recorder.xinput,
+        records: Vec::new(),
+        replies_read: 0,
+        ended: false,
+        broken: false,
+    };
+    let _peer = server.join().unwrap();
+    check(&mut capture);
+}
+
+#[test]
+fn allow_requests_keep_the_mode_and_client_in_wire_order() {
+    for swapped in [false, true] {
+        let length = |words: u16| {
+            if swapped {
+                words.swap_bytes().to_ne_bytes()
+            } else {
+                words.to_ne_bytes()
+            }
+        };
+        let [a, b] = length(2);
+        let [c, d] = length(3);
+        // Core mode is in the request header. XI2 and XI1 differ in which
+        // byte after the four-byte time carries the mode.
+        let core = [35, 2, a, b, 61, 62, 63, 64];
+        let xi2 = [XINPUT, 53, c, d, 65, 66, 67, 68, 9, 10, 4, 0];
+        let xi1 = [XINPUT, 19, c, d, 69, 70, 71, 72, 1, 13, 0, 0];
+        let data = [core.as_slice(), &xi2, &xi1].concat();
+        with_allow_capture(vec![allow_reply(swapped, data)], |capture| {
+            assert_eq!(capture.read_reply(), Ok(true), "swapped={swapped}");
+            let expected = [
+                (AllowKind::Core, 2),
+                (AllowKind::XInput2, 4),
+                (AllowKind::XInput1, 1),
+            ]
+            .map(|(kind, mode)| {
+                Recorded::Allow(AllowRequest {
+                    client: CLIENT,
+                    kind,
+                    mode,
+                })
+            });
+            assert_eq!(capture.records(), expected, "swapped={swapped}");
+            assert_eq!(capture.read_reply(), Ok(false));
+            assert!(capture.ended);
+        });
+    }
+}
+
+#[test]
+fn malformed_allow_requests_break_the_capture() {
+    let [a, b] = 2_u16.to_ne_bytes();
+    let [c, d] = 3_u16.to_ne_bytes();
+    for (name, data) in [
+        ("zero length", &[35, 2, 0, 0, 2, 0, 0, 0][..]),
+        ("overlong length", &[35, 2, c, d, 0, 0, 0, 0]),
+        ("unselected minor", &[XINPUT, 20, a, b, 0, 0, 0, 0]),
+        (
+            "wrong extension",
+            &[XINPUT + 1, 53, c, d, 0, 0, 0, 0, 0, 0, 4, 0],
+        ),
+        ("missing XI2 mode", &[XINPUT, 53, a, b, 0, 0, 0, 0]),
+        ("missing XI1 mode", &[XINPUT, 19, a, b, 0, 0, 0, 0]),
+    ] {
+        with_allow_capture(vec![allow_reply(false, data.to_vec())], |capture| {
+            assert_eq!(capture.read_reply(), Err(Error::Unreadable), "{name}");
+            assert!(capture.records().is_empty(), "{name}");
+            // Even the end-of-data reply can't turn a broken capture into a
+            // usable one.
+            assert_eq!(capture.read_reply(), Err(Error::Unreadable), "{name}");
+        });
+    }
+}
+
+#[test]
+fn allow_capture_rejects_replies_over_the_byte_cap() {
+    let [a, b] = 2_u16.to_ne_bytes();
+    let core = [35, 2, a, b, 0, 0, 0, 0];
+    let at_cap = allow_reply(false, core.repeat(32));
+    let over_cap = allow_reply(false, core.repeat(33));
+    with_allow_capture(vec![at_cap, over_cap], |capture| {
+        assert_eq!(capture.read_reply(), Ok(true));
+        assert_eq!(capture.records().len(), 32);
+        assert_eq!(capture.read_reply(), Err(Error::Unreadable));
+        assert_eq!(capture.records().len(), 32);
+        assert_eq!(capture.read_reply(), Err(Error::Unreadable));
+    });
+}
+
+#[test]
+fn allow_capture_rejects_replies_over_the_count_cap() {
+    let [a, b] = 2_u16.to_ne_bytes();
+    let reply = allow_reply(false, vec![35, 2, a, b, 0, 0, 0, 0]);
+    with_allow_capture(vec![reply; MAX_REPLIES + 1], |capture| {
+        for n in 1..=MAX_REPLIES {
+            assert_eq!(capture.read_reply(), Ok(true), "reply {n}");
+        }
+        assert_eq!(capture.records().len(), MAX_REPLIES);
+        assert_eq!(capture.read_reply(), Err(Error::Unreadable));
+        assert_eq!(capture.records().len(), MAX_REPLIES);
+        assert_eq!(capture.read_reply(), Err(Error::Unreadable));
+    });
+}

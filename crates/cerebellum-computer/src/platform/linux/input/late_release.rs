@@ -44,6 +44,14 @@ pub fn late_release_seats_kept() -> u64 {
 #[cfg(test)]
 thread_local! {
     static LAST_BUTTON_READ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static NEXT_BUTTON_MASK: std::cell::Cell<Option<Vec<u32>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override the next mask query on this thread after a raw button-up event
+/// missed the first drain. Cleanup still reads the actual X server state.
+#[cfg(test)]
+pub(crate) fn override_next_late_release_button_mask(mask: Vec<u32>) {
+    assert!(NEXT_BUTTON_MASK.replace(Some(mask)).is_none());
 }
 
 /// Whether the last button-mask query after a late echo on this thread
@@ -124,6 +132,8 @@ impl Seat {
             .connection
             .pointer_buttons(devices.pointer_master)
             .ok()?;
+        #[cfg(test)]
+        let mask = NEXT_BUTTON_MASK.take().unwrap_or(mask);
         let released = button_released(&mask, button);
         #[cfg(test)]
         LAST_BUTTON_READ.set(Some(released));
