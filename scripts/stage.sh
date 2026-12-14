@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build, sign, and stage ck-cerebellum and its native messaging host for placement.
+# Build, sign, and stage ck-cerebellum and its three companion binaries for placement.
 #
 # WHAT THIS EXISTS TO PREVENT, and both have happened in this fleet:
 #
@@ -41,7 +41,7 @@ refuse_unless_hardened() {
   printf '%s\n' "$findings" | sed 's/^/  /' >&2
   echo "Without hardened runtime, or with get-task-allow, any same-user program" >&2
   echo "can attach a debugger and read the module's memory. Sign with" >&2
-  echo "--options runtime and no entitlements file." >&2
+  echo "--options runtime and use only the required release entitlements." >&2
   return 1
 }
 
@@ -71,12 +71,16 @@ STAGE="$HOME/ck-stage/cerebellum-$(date -u +%Y%m%dT%H%M%SZ)"
 IDENTITY="Apple Development: ISMET UFUK ALTINOK (7UX762GU88)"
 DEPLOYED_NAME="ck-cerebellum"
 HOST_NAME="ck-cerebellum-native-host"
+PIM_NAME="ck-cerebellum-pim"
+FDA_NAME="ck-cerebellum-fda"
+BINARIES=("$DEPLOYED_NAME" "$HOST_NAME" "$PIM_NAME" "$FDA_NAME")
 
 # A dirty tree produces bytes that no commit describes: the rev the binary
 # reports would name a commit that does not contain them. Refused here rather
 # than noted, because the whole point of the artifact check below is that the
 # reported rev means something.
-if [ -n "$(git status --porcelain)" ]; then
+worktree_status="$(git status --porcelain --untracked-files=all --ignore-submodules=none)"
+if [ -n "$worktree_status" ]; then
   echo "REFUSING TO STAGE: the tree has uncommitted changes." >&2
   echo "The staged bytes would report a commit that does not contain them." >&2
   git status --short >&2
@@ -104,12 +108,27 @@ trap 'fail_closed_exit rm -f "$FORMAT_VERSIONS"' EXIT
 # replaced the script's.
 ./scripts/release-build.sh
 
-mkdir -p "$STAGE"
 # Copy from the directory release-build.sh just built into. A CARGO_TARGET_DIR
 # set by the caller (attested builds keep their own) moves that output, and a
 # hard-coded target/release would then pick up an older binary instead.
-for binary in "$DEPLOYED_NAME" "$HOST_NAME"; do
-  cp "${CARGO_TARGET_DIR:-target}/release/$binary" "$STAGE/"
+RELEASE_DIR="${CARGO_TARGET_DIR:-target}/release"
+for binary in "${BINARIES[@]}"; do
+  if [ ! -f "$RELEASE_DIR/$binary" ] || [ ! -x "$RELEASE_DIR/$binary" ]; then
+    echo "REFUSING TO STAGE: missing executable $RELEASE_DIR/$binary." >&2
+    exit 1
+  fi
+done
+for binary in "$PIM_NAME" "$FDA_NAME"; do
+  if [ "$RELEASE_DIR/$DEPLOYED_NAME" -nt "$RELEASE_DIR/$binary" ]; then
+    echo "REFUSING TO STAGE: $RELEASE_DIR/$binary is older than $DEPLOYED_NAME." >&2
+    echo "Rebuild from a fresh CARGO_TARGET_DIR before staging." >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$STAGE"
+for binary in "${BINARIES[@]}"; do
+  cp "$RELEASE_DIR/$binary" "$STAGE/"
 done
 
 # A release binary must carry no debug-map (STABS) entries. Cargo strips them
@@ -118,7 +137,7 @@ done
 # DYLD_FALLBACK_LIBRARY_PATH made rust-objcopy abort, and two staged builds
 # shipped with 3,528 entries naming this machine's build paths, with nothing
 # failing. nm prints a debug-map entry with "-" in its second column.
-for binary in "$DEPLOYED_NAME" "$HOST_NAME"; do
+for binary in "${BINARIES[@]}"; do
   debug_entries="$(nm -a "$STAGE/$binary" 2>/dev/null | awk '$2 == "-"' | wc -l | tr -d ' ')"
   if [ "$debug_entries" != 0 ]; then
     echo "refused: $binary still carries $debug_entries debug-map entries;" >&2
@@ -156,16 +175,14 @@ cp -R extension/. "$STAGE/extension/"
 rm -rf "$STAGE/extension/tests"
 EXTENSION_REVISION="$(sed -n 's/^export const EXTENSION_REVISION = \([0-9][0-9]*\);$/\1/p' "$STAGE/extension/revision.mjs")"
 
-# --options runtime turns on hardened runtime, so no other same-user process
-# can attach a debugger to the module. No entitlements file, on purpose: the
-# module needs none under hardened runtime (every live computer-control check
-# in the crates/cerebellum/examples/v13_desk_arms.rs probe passed on a hardened
-# copy, including the private SkyLight symbols it loads with dlsym), and every
-# entitlement is an exemption from the protection. The identity and identifier
-# are unchanged by the flag, and so is the designated requirement TCC grants
-# bind to.
-for binary in "$DEPLOYED_NAME" "$HOST_NAME"; do
-  codesign --force --sign "$IDENTITY" --identifier "$binary" --options runtime "$STAGE/$binary"
+# Hardened runtime prevents a same-user debugger from attaching. Only PIM
+# needs an entitlement file, for Calendar and Contacts access.
+for binary in "${BINARIES[@]}"; do
+  sign_args=(--force --sign "$IDENTITY" --identifier "$binary" --options runtime)
+  if [ "$binary" = "$PIM_NAME" ]; then
+    sign_args+=(--entitlements crates/cerebellum-ability-pim/entitlements.plist)
+  fi
+  codesign "${sign_args[@]}" "$STAGE/$binary"
   codesign --verify --strict "$STAGE/$binary"
   # Read back from the signed bytes: if signing dropped the flag, do not publish.
   refuse_unless_hardened "$STAGE/$binary" || {
@@ -217,6 +234,7 @@ if [ "$manifest_rev" != "$HEAD_REV" ]; then
   rm -rf "$STAGE"
   exit 1
 fi
+rm "$STAGE/$DEV_NAME"
 
 # The host can report the same package version for many different commits.
 # Ask the signed bytes for their revision and exercise the setup commands.
@@ -259,18 +277,34 @@ read_identity_requirement() {
       ;;
   esac
 }
-if ! requirement="$(read_identity_requirement "$DEPLOYED_NAME")" ||
-  ! read_identity_requirement "$HOST_NAME" >/dev/null; then
+if ! requirement="$(read_identity_requirement "$DEPLOYED_NAME")"; then
   rm -rf "$STAGE"
   exit 1
 fi
+for binary in "$HOST_NAME" "$PIM_NAME" "$FDA_NAME"; do
+  read_identity_requirement "$binary" >/dev/null || {
+    rm -rf "$STAGE"
+    exit 1
+  }
+done
+
+for binary in "$PIM_NAME" "$FDA_NAME"; do
+  ./scripts/release/check-helper-image.sh "$STAGE/$binary" "${binary##*-}"
+  dev_name="ckdev-${binary#ck-}"
+  ln "$STAGE/$binary" "$STAGE/$dev_name"
+  cargo run --locked --quiet -p cerebellum --example ability_helper_hello -- "$STAGE/$dev_name" "$HEAD_REV" || {
+    rm -rf "$STAGE"
+    exit 1
+  }
+  rm "$STAGE/$dev_name"
+done
 
 # The digest sidecar, in `shasum -c` form, hashed from the bytes AT REST in the
 # staging directory after signing -- never from the build output, which the
 # signature step has since rewritten. Placement refuses a bare binary: the
 # sidecar is what lets the placer prove the bytes it copies are the bytes
 # this gate examined, without trusting this script's own printout.
-for binary in "$DEPLOYED_NAME" "$HOST_NAME"; do
+for binary in "${BINARIES[@]}"; do
   (cd "$STAGE" && shasum -a 256 "$binary" > "$binary.sha256" \
     && shasum -a 256 -c "$binary.sha256" >/dev/null) || {
     echo "REFUSING: could not write or verify the digest sidecar for $binary" >&2
@@ -294,27 +328,25 @@ done
 FLEET_STAGING="$HOME/.local/share/cortexkit/staging"
 SHORT_REV="${HEAD_REV:0:8}"
 CARD="$DEPLOYED_NAME.$SHORT_REV"
-HOST_CARD="$HOST_NAME.$SHORT_REV"
 mkdir -p "$FLEET_STAGING"
-cp "$STAGE/$HOST_NAME" "$FLEET_STAGING/$HOST_CARD"
-(cd "$FLEET_STAGING" && shasum -a 256 "$HOST_CARD" > "$HOST_CARD.sha256" \
-  && shasum -a 256 -c "$HOST_CARD.sha256" >/dev/null \
-  && [ "$(cut -d' ' -f1 "$HOST_CARD.sha256")" = "$(cut -d' ' -f1 "$STAGE/$HOST_NAME.sha256")" ]) || {
-  echo "REFUSING: the fleet native host does not match the staged bytes" >&2
-  exit 1
-}
-cp "$STAGE/$DEPLOYED_NAME" "$FLEET_STAGING/$CARD"
-(cd "$FLEET_STAGING" && shasum -a 256 "$CARD" > "$CARD.sha256" \
-  && shasum -a 256 -c "$CARD.sha256" >/dev/null \
-  && [ "$(cut -d' ' -f1 "$CARD.sha256")" = "$(cut -d' ' -f1 "$STAGE/$DEPLOYED_NAME.sha256")" ] \
-  && rm -f "${DEPLOYED_NAME#ck-}.current" \
-  && printf 'stage=%s\nrevision=%s\ndeclared_at=%s\n' "$FLEET_STAGING/$CARD" "$HEAD_REV" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$DEPLOYED_NAME.current") || {
-  echo "REFUSING: the fleet staging card does not match the staged bytes" >&2
-  exit 1
-}
-# The card's readable formats travel beside it.
+for binary in "$HOST_NAME" "$PIM_NAME" "$FDA_NAME" "$DEPLOYED_NAME"; do
+  cp "$STAGE/$binary" "$FLEET_STAGING/$binary.$SHORT_REV"
+done
 cp "$STAGE/format-versions.json" "$FLEET_STAGING/$CARD.format-versions.json"
+
+# Check the complete fleet inventory before altering either declaration.
+for binary in "${BINARIES[@]}"; do
+  fleet_binary="$binary.$SHORT_REV"
+  (cd "$FLEET_STAGING" && shasum -a 256 "$fleet_binary" > "$fleet_binary.sha256" \
+    && shasum -a 256 -c "$fleet_binary.sha256" >/dev/null \
+    && [ "$(cut -d' ' -f1 "$fleet_binary.sha256")" = "$(cut -d' ' -f1 "$STAGE/$binary.sha256")" ]) || {
+    echo "REFUSING: the fleet copy $fleet_binary does not match the staged bytes" >&2
+    exit 1
+  }
+done
+rm -f "$FLEET_STAGING/${DEPLOYED_NAME#ck-}.current"
+printf 'stage=%s\nrevision=%s\ndeclared_at=%s\n' "$FLEET_STAGING/$CARD" "$HEAD_REV" \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$FLEET_STAGING/$DEPLOYED_NAME.current"
 
 echo
 # The DECLARED path leads, because that is the only one a placement gate can
@@ -332,15 +364,20 @@ echo "    lc_uuid:     $(dwarfdump --uuid "$STAGE/$DEPLOYED_NAME" | awk '{print 
 echo "    requirement: $requirement"
 echo "    reads:       $(cat "$STAGE/format-versions.json")  ($CARD.format-versions.json beside the card)"
 echo "    extension:   $STAGE/extension  (contract revision ${EXTENSION_REVISION:-unknown})"
-echo "==> staged $FLEET_STAGING/$HOST_CARD"
-echo "    rev:         $HEAD_REV"
-echo "    sha256:      $(cut -d' ' -f1 "$STAGE/$HOST_NAME.sha256")  (sidecar beside both copies)"
+for binary in "$HOST_NAME" "$PIM_NAME" "$FDA_NAME"; do
+  echo "==> staged $FLEET_STAGING/$binary.$SHORT_REV"
+  echo "    rev:         $HEAD_REV"
+  echo "    sha256:      $(cut -d' ' -f1 "$STAGE/$binary.sha256")  (sidecar beside both copies)"
+done
 echo
 echo "Placement is a PLAIN COPY -- never re-sign at placement, because a"
-echo "re-sign replaces the pin and invalidates the sha above. After the copy,"
-echo "run scripts/check-placed-hardening.sh <placed path> on the PLACED file and"
-echo "refuse the placement if it fails: it must still carry hardened runtime"
-echo "and no get-task-allow, or a same-user debugger can read it. Gatekeeper"
+echo "re-sign replaces the pin and invalidates the sha above. Run these checks"
+echo "after copying, substituting the destination directory for each file:"
+for binary in "${BINARIES[@]}"; do
+  printf '    scripts/check-placed-hardening.sh "<placed directory>/%s"\n' "$binary"
+done
+echo "Refuse placement if any check fails: each file must still carry hardened"
+echo "runtime and no get-task-allow, or a same-user debugger can read it. Gatekeeper"
 echo "assesses each file on its own first exec, so warm the PLACED copy on the"
 echo "deploy path: a multi-second first exec inside a supervisor health window"
 echo "reads as a failed start."

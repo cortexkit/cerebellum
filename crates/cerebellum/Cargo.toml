@@ -149,6 +149,10 @@ cortexkit-lease = { version = "=0.1.3", features = ["test-support"] }
 # broken nor unwritten, merely invisible to the only command anyone runs, are
 # worse than missing ones: the count going up reads as coverage.
 [[example]]
+name = "ability_helper_hello"
+test = true
+
+[[example]]
 name = "live_native_click"
 test = true
 
