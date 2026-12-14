@@ -425,10 +425,24 @@ fn windows_rebind_refuses_same_owner_provenance_with_wrong_dacl() {
     let preview = registry.preview_rebind().unwrap();
     let before = fixture.bytes();
     let log = fixture.restored.join(PROFILE_ROOT_REBINDS_FILE);
-    drop(cerebellum_core::private_fs::create_new_file(&log).unwrap());
+    let root = registry
+        .windows_rebind_root(&PrivateDirectories::read().unwrap())
+        .unwrap();
+    drop(
+        root.append_file_no_follow(OsStr::new(PROFILE_ROOT_REBINDS_FILE))
+            .unwrap(),
+    );
     windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&log).unwrap();
+    let handle = root
+        .append_file_no_follow(OsStr::new(PROFILE_ROOT_REBINDS_FILE))
+        .unwrap();
+    assert_eq!(
+        handle.owner_sid().unwrap(),
+        PrivateDirectories::read().unwrap().user
+    );
+    drop(handle);
     assert!(
-        matches!(registry.rebind_managed_root_from_preview(&provenance(), &preview), Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+        matches!(registry.rebind_managed_root_from_preview(&provenance(), &preview), Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied && !error.to_string().contains("its owner is not the signed-in user"))
     );
     assert_eq!(fs::metadata(log).unwrap().len(), 0);
     assert_eq!(fixture.bytes(), before);
