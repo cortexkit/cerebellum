@@ -826,6 +826,11 @@ mod tests {
         let key = |tag, up| RawInputEvent::Keyboard {
             tag,
             key: u32::from(UNASSIGNED),
+            // The low-level hook reports WM_KEYUP (0x0101) for a release and
+            // WM_KEYDOWN (0x0100) for a press; the observer under test ignores
+            // the message and only distinguishes them through `up`.
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            message: if up { 0x0101 } else { 0x0100 },
             flags: 0,
             up,
             injected: true,
