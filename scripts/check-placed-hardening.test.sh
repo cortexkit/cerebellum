@@ -68,10 +68,30 @@ cat > "$TMP_DIR/get-task-allow.plist" <<'EOF'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>
 EOF
+cat > "$TMP_DIR/disable-library-validation.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>
+EOF
+
+# The PIM helper's reviewed entitlements, and the same set plus one more key.
+PIM_ENTITLEMENTS="$SCRIPT_DIR/../crates/cerebellum-ability-pim/entitlements.plist"
+cat > "$TMP_DIR/pim-plus-library-validation.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.personal-information.calendars</key><true/>
+<key>com.apple.security.personal-information.addressbook</key><true/>
+<key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict></plist>
+EOF
 
 signed_copy "$TMP_DIR/hardened" --options runtime
 signed_copy "$TMP_DIR/unhardened"
 signed_copy "$TMP_DIR/debuggable" --options runtime --entitlements "$TMP_DIR/get-task-allow.plist"
+signed_copy "$TMP_DIR/no-library-validation" --options runtime --entitlements "$TMP_DIR/disable-library-validation.plist"
+signed_copy "$TMP_DIR/pim" --options runtime --entitlements "$PIM_ENTITLEMENTS"
+signed_copy "$TMP_DIR/pim-plus" --options runtime --entitlements "$TMP_DIR/pim-plus-library-validation.plist"
 cp "$SOURCE_BINARY" "$TMP_DIR/unsigned"
 codesign --remove-signature "$TMP_DIR/unsigned"
 # The word "runtime" in the path, on an unhardened binary. codesign -dv
@@ -85,6 +105,18 @@ expect "a binary signed without --options runtime fails, named" 1 \
   "is signed without hardened runtime" "$CHECK" "$TMP_DIR/unhardened"
 expect "a hardened binary carrying get-task-allow fails, named" 1 \
   "carries com.apple.security.get-task-allow" "$CHECK" "$TMP_DIR/debuggable"
+expect "a hardened binary carrying another entitlement fails, named" 1 \
+  "carries com.apple.security.cs.disable-library-validation" "$CHECK" "$TMP_DIR/no-library-validation"
+expect "the PIM helper's reviewed entitlements pass when named exactly" 0 \
+  "hardened: $TMP_DIR/pim" "$CHECK" --entitlements "$PIM_ENTITLEMENTS" "$TMP_DIR/pim"
+expect "the PIM helper's entitlements fail where none are expected" 1 \
+  "carries com.apple.security.personal-information" "$CHECK" "$TMP_DIR/pim"
+expect "an entitlement beyond the reviewed set fails, named" 1 \
+  "com.apple.security.cs.disable-library-validation" \
+  "$CHECK" --entitlements "$PIM_ENTITLEMENTS" "$TMP_DIR/pim-plus"
+expect "a binary missing the reviewed entitlements fails" 1 \
+  "expected exactly the entitlements in" \
+  "$CHECK" --entitlements "$PIM_ENTITLEMENTS" "$TMP_DIR/hardened"
 expect "an unsigned binary fails, named" 1 \
   "is not signed" "$CHECK" "$TMP_DIR/unsigned"
 expect "the word runtime in the path does not pass an unhardened binary" 1 \

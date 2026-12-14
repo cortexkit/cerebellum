@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Refuse a ck-cerebellum binary that is not signed with hardened runtime, or
-# that carries com.apple.security.get-task-allow.
+# that carries any entitlements.
 #
-# Usage: scripts/check-placed-hardening.sh <path to binary>
+# Usage: scripts/check-placed-hardening.sh [--entitlements <plist>] <path to binary>
+#
+# With --entitlements, the signed entitlements must equal that reviewed plist
+# exactly, keys and values; the PIM helper is signed with its own reviewed
+# plist. Without it, the signature must carry no entitlements at all.
 #
 # WHY. Without hardened runtime, or with get-task-allow, any other program
 # running as the same user can attach a debugger to the module and read its
@@ -10,7 +14,9 @@
 # attached without a prompt to an unhardened module and was refused on a
 # hardened copy of the same bytes. The module needs no entitlements under
 # hardened runtime, so a hardened signature with an empty entitlement set is
-# the only acceptable result.
+# the only acceptable result. Refusing only get-task-allow is not enough:
+# disable-library-validation or allow-dyld-environment-variables would let
+# another program load its own code into the hardened process.
 #
 # WHO RUNS IT. scripts/stage.sh runs it on the file it has just signed, and
 # the placement gate runs it on the PLACED file, because placement is a plain
@@ -23,17 +29,26 @@
 # other kind of Mac.
 #
 # Exit status: 0 hardened, 1 not hardened (each problem named on stderr),
-# 2 the check could not run (no argument, or no codesign on this host).
+# 2 the check could not run (bad arguments, or no codesign on this host).
 set -euo pipefail
 
+expected_entitlements=
+if [ "$#" -eq 3 ] && [ "$1" = --entitlements ] && [ -n "$2" ]; then
+  expected_entitlements="$2"
+  shift 2
+fi
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-  echo "usage: $0 <path to binary>" >&2
+  echo "usage: $0 [--entitlements <plist>] <path to binary>" >&2
   exit 2
 fi
 binary="$1"
+if [ -n "$expected_entitlements" ] && [ ! -f "$expected_entitlements" ]; then
+  echo "CANNOT CHECK HARDENING: $expected_entitlements is not a file." >&2
+  exit 2
+fi
 
-if ! command -v codesign >/dev/null 2>&1 || ! command -v lipo >/dev/null 2>&1; then
-  echo "CANNOT CHECK HARDENING: codesign and lipo are macOS tools and are not on this host." >&2
+if ! command -v codesign >/dev/null 2>&1 || ! command -v lipo >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+  echo "CANNOT CHECK HARDENING: codesign, lipo and python3 are required." >&2
   exit 2
 fi
 
@@ -83,18 +98,32 @@ for arch in $archs; do
     esac
   fi
 
-  # Any appearance of the key refuses, whatever its value: the module needs no
-  # entitlements at all, so there is no legitimate reason for the key to exist.
+  # codesign emits nothing when the signature has no entitlements, which
+  # reads as an empty dictionary. Otherwise require a valid plist dictionary
+  # equal to the expected one; even an extra key set to false is refused.
   if ! entitlements="$(codesign -d --entitlements - --xml --arch "$arch" "$binary" 2>/dev/null)"; then
     echo "NOT HARDENED: $where: could not read the entitlements with codesign -d --entitlements -." >&2
     problems=$((problems + 1))
-  else
-    case "$entitlements" in
-      *com.apple.security.get-task-allow*)
-        echo "NOT HARDENED: $where carries com.apple.security.get-task-allow, which lets any same-user process attach a debugger." >&2
-        problems=$((problems + 1))
-        ;;
-    esac
+  elif ! keys="$(printf '%s' "$entitlements" | python3 -c '
+import plistlib, sys
+data = sys.stdin.buffer.read()
+entitlements = plistlib.loads(data) if data.strip() else {}
+if not isinstance(entitlements, dict):
+    sys.exit("a value that is not an entitlement dictionary")
+expected = {}
+if sys.argv[1]:
+    with open(sys.argv[1], "rb") as reviewed:
+        expected = plistlib.load(reviewed)
+print(", ".join(sorted(entitlements)) or "no entitlements")
+if entitlements != expected:
+    sys.exit(1)
+' "$expected_entitlements" 2>&1)"; then
+    if [ -n "$expected_entitlements" ]; then
+      echo "NOT HARDENED: $where carries $keys; expected exactly the entitlements in $expected_entitlements." >&2
+    else
+      echo "NOT HARDENED: $where carries $keys; expected an empty entitlement dictionary." >&2
+    fi
+    problems=$((problems + 1))
   fi
 done
 
@@ -102,4 +131,9 @@ if [ "$problems" -ne 0 ]; then
   exit 1
 fi
 
-echo "hardened: $binary (slices: $(printf '%s' "$archs" | tr '\n' ' '); runtime flag set, no get-task-allow)"
+if [ -n "$expected_entitlements" ]; then
+  granted="entitlements exactly as in $expected_entitlements"
+else
+  granted="no entitlements"
+fi
+echo "hardened: $binary (slices: $(printf '%s' "$archs" | tr '\n' ' '); runtime flag set, $granted)"

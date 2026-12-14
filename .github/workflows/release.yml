@@ -479,7 +479,14 @@ jobs:
               esac
               image="$wrapper/$binary$suffix"
               if [[ "$RUNNER_OS" == macOS ]]; then
-                if [[ "$GITHUB_EVENT_NAME" == push ]]; then bash ../scripts/check-placed-hardening.sh "$image"; fi
+                if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+                  # Only the PIM helper is signed with entitlements: exactly its reviewed plist.
+                  reviewed=()
+                  if [[ "$binary" == ck-cerebellum-pim ]]; then
+                    reviewed=(--entitlements ../crates/cerebellum-ability-pim/entitlements.plist)
+                  fi
+                  bash ../scripts/check-placed-hardening.sh "${reviewed[@]}" "$image"
+                fi
               elif [[ -n "$BRIDGE_REVIEW" ]]; then
                 verifier="../target/release/peer-trailer$suffix"
                 if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
