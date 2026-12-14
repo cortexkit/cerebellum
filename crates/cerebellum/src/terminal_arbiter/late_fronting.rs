@@ -9,20 +9,37 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WatchGeneration(u64);
+
 struct PendingWatch {
+    generation: WatchGeneration,
     previous: u32,
     request: crate::egress::RequestId,
     route_namespace: usize,
     stop: std::sync::Weak<AtomicU8>,
 }
 
-static PENDING: LazyLock<Mutex<BTreeMap<(usize, u32), PendingWatch>>> =
-    LazyLock::new(Mutex::default);
+#[derive(Default)]
+struct PendingWatches {
+    generation: WatchGeneration,
+    watches: BTreeMap<(usize, u32), PendingWatch>,
+}
+
+static PENDING: LazyLock<Mutex<PendingWatches>> = LazyLock::new(Mutex::default);
+
+/// Capture the cutoff for stopping older watches when the call is admitted.
+/// The pending registry lock orders this capture against registration for
+/// both the shared and X11 live registries.
+pub(crate) fn capture_watch_generation() -> WatchGeneration {
+    PENDING.lock().unwrap().generation
+}
 
 /// Covers the gap between obligation registration and late-task startup.
 /// Weak registry entries cannot extend the lifetime of a completed call.
 pub(super) struct PendingRegistration {
     key: (usize, u32),
+    generation: WatchGeneration,
     stop: Arc<AtomicU8>,
 }
 
@@ -42,21 +59,36 @@ pub(super) fn register_pending(
 ) -> PendingRegistration {
     let stop = Arc::new(AtomicU8::new(0));
     let key = (domain, target);
-    PENDING.lock().unwrap().insert(
+    let mut pending = PENDING.lock().unwrap();
+    let generation = WatchGeneration(
+        pending
+            .generation
+            .0
+            .checked_add(1)
+            .expect("watch generation exhausted"),
+    );
+    pending.generation = generation;
+    pending.watches.insert(
         key,
         PendingWatch {
+            generation,
             previous,
             request,
             route_namespace: namespace,
             stop: Arc::downgrade(&stop),
         },
     );
-    PendingRegistration { key, stop }
+    PendingRegistration {
+        key,
+        generation,
+        stop,
+    }
 }
 
 impl Drop for PendingRegistration {
     fn drop(&mut self) {
-        let mut pending = PENDING.lock().unwrap();
+        let mut registry = PENDING.lock().unwrap();
+        let pending = &mut registry.watches;
         if pending
             .get(&self.key)
             .is_some_and(|watch| watch.stop.ptr_eq(&Arc::downgrade(&self.stop)))
@@ -76,6 +108,7 @@ fn request_stop(stop: &AtomicU8, reason: u8) {
 type WatchDone = Arc<(Mutex<bool>, std::sync::Condvar)>;
 
 struct Watch {
+    generation: WatchGeneration,
     previous: u32,
     request: crate::egress::RequestId,
     route_namespace: usize,
@@ -95,6 +128,34 @@ struct RegisteredWatch {
     key: (usize, u32),
     stop: Arc<AtomicU8>,
     done: WatchDone,
+}
+
+impl RegisteredWatch {
+    fn try_new(
+        key: (usize, u32),
+        previous: u32,
+        request: crate::egress::RequestId,
+        route_namespace: usize,
+        pending: &PendingRegistration,
+    ) -> Option<Self> {
+        let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let mut watches = WATCHES.lock().unwrap();
+        let std::collections::btree_map::Entry::Vacant(slot) = watches.entry(key) else {
+            // A previous watch may have released the fronting lock but not
+            // yet removed its registration. Do not replace its stop token.
+            return None;
+        };
+        let stop = Arc::clone(&pending.stop);
+        slot.insert(Watch {
+            generation: pending.generation,
+            previous,
+            request,
+            route_namespace,
+            stop: Arc::clone(&stop),
+            done: Arc::clone(&done),
+        });
+        Some(Self { key, stop, done })
+    }
 }
 
 impl Drop for RegisteredWatch {
@@ -120,6 +181,7 @@ pub(crate) fn cancel_late_fronting_target(domain: usize, pid: u32) -> bool {
     stop_late_fronting_target(
         domain,
         pid,
+        capture_watch_generation(),
         std::time::Instant::now() + Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS),
         || false,
     )
@@ -128,6 +190,7 @@ pub(crate) fn cancel_late_fronting_target(domain: usize, pid: u32) -> bool {
 pub(crate) fn stop_late_fronting_target(
     domain: usize,
     pid: u32,
+    cutoff: WatchGeneration,
     deadline: std::time::Instant,
     stopped_call: impl Fn() -> bool,
 ) -> bool {
@@ -142,8 +205,8 @@ pub(crate) fn stop_late_fronting_target(
         if expired() {
             return false;
         }
-        for (&(_, target), watch) in pending.range((domain, 0)..=(domain, u32::MAX)) {
-            if target == pid || watch.previous == pid {
+        for (&(_, target), watch) in pending.watches.range((domain, 0)..=(domain, u32::MAX)) {
+            if watch.generation <= cutoff && (target == pid || watch.previous == pid) {
                 if let Some(stop) = watch.stop.upgrade() {
                     request_stop(&stop, 1);
                 }
@@ -151,20 +214,11 @@ pub(crate) fn stop_late_fronting_target(
         }
     }
     let mut stopped = Vec::new();
-    {
-        let watches = WATCHES.lock().unwrap();
-        if expired() {
-            return false;
-        }
-        for (&(_, target), watch) in watches.range((domain, 0)..=(domain, u32::MAX)) {
-            if target == pid || watch.previous == pid {
-                request_stop(&watch.stop, 1);
-                stopped.push(Arc::clone(&watch.done));
-            }
-        }
+    if !stop_live_for_app(domain, pid, cutoff, &mut stopped, &expired) {
+        return false;
     }
     #[cfg(target_os = "linux")]
-    x11::stop_for_app(domain, pid, &mut stopped, &expired);
+    x11::stop_for_app(domain, pid, cutoff, &mut stopped, &expired);
     // Both apps are affected by a restore. Mark every match before waiting,
     // with one shared bound; an unfinished restore closes the new call's gate.
     // Completion rules out further writes by the captured watch, not actions
@@ -187,8 +241,28 @@ pub(crate) fn stop_late_fronting_target(
     !expired()
 }
 
+fn stop_live_for_app(
+    domain: usize,
+    pid: u32,
+    cutoff: WatchGeneration,
+    stopped: &mut Vec<WatchDone>,
+    expired: &dyn Fn() -> bool,
+) -> bool {
+    let watches = WATCHES.lock().unwrap();
+    if expired() {
+        return false;
+    }
+    for (&(_, target), watch) in watches.range((domain, 0)..=(domain, u32::MAX)) {
+        if watch.generation <= cutoff && (target == pid || watch.previous == pid) {
+            request_stop(&watch.stop, 1);
+            stopped.push(Arc::clone(&watch.done));
+        }
+    }
+    true
+}
+
 pub(crate) fn cancel_late_fronting_request(namespace: usize, request: crate::egress::RequestId) {
-    for watch in PENDING.lock().unwrap().values() {
+    for watch in PENDING.lock().unwrap().watches.values() {
         if watch.route_namespace == namespace && watch.request == request {
             if let Some(stop) = watch.stop.upgrade() {
                 request_stop(&stop, 1);
@@ -205,7 +279,7 @@ pub(crate) fn cancel_late_fronting_request(namespace: usize, request: crate::egr
 }
 
 pub(crate) fn cancel_late_fronting_route(namespace: usize, channel: u16, epoch: u32) {
-    for watch in PENDING.lock().unwrap().values() {
+    for watch in PENDING.lock().unwrap().watches.values() {
         if watch.route_namespace == namespace
             && (watch.request.0, watch.request.1) == (channel, epoch)
         {
@@ -226,7 +300,7 @@ pub(crate) fn cancel_late_fronting_route(namespace: usize, channel: u16, epoch: 
 }
 
 pub(crate) fn cancel_late_fronting_all(namespace: usize) {
-    for watch in PENDING.lock().unwrap().values() {
+    for watch in PENDING.lock().unwrap().watches.values() {
         if watch.route_namespace == namespace {
             if let Some(stop) = watch.stop.upgrade() {
                 request_stop(&stop, 2);
@@ -595,41 +669,27 @@ pub(super) fn handoff(
             previous,
             request,
             route_namespace,
-            stop,
+            &cell.pending_watch,
         );
         // X11 uses one bounded routine for both modes. Its saved state decides
         // whether to issue a restore or only confirm an earlier request.
         launch(delivery, watch_end, record, move |_| restore());
         return;
     }
-    let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    {
-        let mut watches = WATCHES.lock().unwrap();
-        let std::collections::btree_map::Entry::Vacant(slot) = watches.entry((domain, target))
-        else {
-            // A previous watch may have released the fronting lock but not
-            // yet removed its registration. Do not replace its stop token.
-            drop(watches);
-            release_and_forgo(Some(host), lock, &record);
-            return;
-        };
-        slot.insert(Watch {
-            previous,
-            request,
-            route_namespace,
-            stop: Arc::clone(&stop),
-            done: Arc::clone(&done),
-        });
-    }
+    let Some(registered) = RegisteredWatch::try_new(
+        (domain, target),
+        previous,
+        request,
+        route_namespace,
+        &cell.pending_watch,
+    ) else {
+        release_and_forgo(Some(host), lock, &record);
+        return;
+    };
     // The prepared watch owns the host and lock even while delivery is pending.
     cell.inner().watch_holds = true;
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     let probe_timing = cell.probe_timing.clone();
-    let registered = RegisteredWatch {
-        key: (domain, target),
-        stop: Arc::clone(&stop),
-        done,
-    };
     launch(delivery, watch_end, record, move |run| {
         #[cfg(windows)]
         subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
@@ -732,25 +792,96 @@ impl HeldWatchForTest {
 
 #[cfg(test)]
 pub(crate) fn hold_watch_for_test(domain: usize, pid: u32) -> HeldWatchForTest {
-    let stop = Arc::new(AtomicU8::new(0));
-    let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let key = (domain, pid);
-    WATCHES.lock().unwrap().insert(
-        key,
-        Watch {
-            previous: pid,
-            request: (0, 0, 0),
-            route_namespace: domain,
-            stop: Arc::clone(&stop),
-            done: Arc::clone(&done),
-        },
+    let pending = register_pending(domain, pid, pid, domain, (0, 0, 0));
+    HeldWatchForTest(
+        RegisteredWatch::try_new(pending.key, pid, (0, 0, 0), domain, &pending).unwrap(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn hold_pending_watch_for_test(
+    domain: usize,
+    target: u32,
+    previous: u32,
+) -> impl Fn() -> bool {
+    let pending = register_pending(domain, target, previous, domain, (0, 0, target.into()));
+    move || pending.stopped()
+}
+
+#[cfg(test)]
+fn assert_delayed_bind_stops_only_older_watches<W>(
+    domain: usize,
+    promote: impl Fn(&PendingRegistration, u32) -> W,
+    scan: impl FnOnce(usize, u32, WatchGeneration, &mut Vec<WatchDone>, &dyn Fn() -> bool) + Send,
+) {
+    let pid = 123;
+    let older = register_pending(domain, 1, pid, domain, (0, 0, 1));
+    let cutoff = capture_watch_generation();
+    // Both watches are live when the scan runs, but only the older one was
+    // pending when the call was admitted.
+    let younger = register_pending(domain, 2, pid, domain, (0, 0, 2));
+    let older_live = promote(&older, pid);
+    let younger_live = promote(&younger, pid);
+    let older_stop = Arc::clone(&older.stop);
+    let younger_stop = Arc::clone(&younger.stop);
+    drop((older, younger));
+
+    let (checked, check) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let call_stopped = std::sync::atomic::AtomicBool::new(false);
+    let matched = std::thread::scope(|scope| {
+        let stopped = &call_stopped;
+        let binder = scope.spawn(move || {
+            let mut matching = Vec::new();
+            scan(domain, pid, cutoff, &mut matching, &|| {
+                let sampled_stop = stopped.load(Ordering::Acquire);
+                checked.send(()).unwrap();
+                released
+                    .recv_timeout(crate::test_support::HANG_GUARD)
+                    .unwrap();
+                sampled_stop
+            });
+            matching
+        });
+        check.recv_timeout(crate::test_support::HANG_GUARD).unwrap();
+        // The binder already sampled its gate as open under the registry
+        // lock. A terminal stop now cannot retract that sample.
+        call_stopped.store(true, Ordering::Release);
+        release.send(()).unwrap();
+        binder.join().unwrap()
+    });
+    assert_eq!(
+        older_stop.load(Ordering::Acquire),
+        1,
+        "missed the older watch"
     );
-    HeldWatchForTest(RegisteredWatch { key, stop, done })
+    assert_eq!(
+        younger_stop.load(Ordering::Acquire),
+        0,
+        "stopped a younger watch"
+    );
+    assert_eq!(matched.len(), 1, "must wait for only the older watch");
+    drop((older_live, younger_live));
+    assert!(*matched[0].0.lock().unwrap());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_shared_bind_stops_only_older_watches() {
+        assert_delayed_bind_stops_only_older_watches(
+            usize::MAX - 21,
+            |pending, pid| {
+                RegisteredWatch::try_new(pending.key, pid, (0, 0, 1), pending.key.0, pending)
+                    .unwrap()
+            },
+            |domain, pid, cutoff, stopped, expired| {
+                assert!(stop_live_for_app(domain, pid, cutoff, stopped, expired));
+            },
+        );
+    }
 
     #[test]
     fn shutting_down_before_the_waiter_polls_records_the_prepared_watch_as_forgone() {
@@ -877,23 +1008,13 @@ mod tests {
     #[test]
     fn late_watch_cancellation_is_scoped_to_request_route_and_fronting_domain() {
         let key = (usize::MAX, u32::MAX);
-        let stop = Arc::new(AtomicU8::new(0));
-        let done = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
-        let registration = RegisteredWatch {
-            key,
-            stop: Arc::clone(&stop),
-            done: Arc::clone(&done),
-        };
-        WATCHES.lock().unwrap().insert(
-            key,
-            Watch {
-                previous: u32::MAX - 10,
-                request: (91, 92, 93),
-                route_namespace: usize::MAX,
-                stop: Arc::clone(&stop),
-                done,
-            },
-        );
+        let previous = u32::MAX - 10;
+        let pending = register_pending(key.0, key.1, previous, usize::MAX, (91, 92, 93));
+        let registration =
+            RegisteredWatch::try_new(key, previous, (91, 92, 93), usize::MAX, &pending).unwrap();
+        let stop = Arc::clone(&registration.stop);
+        *registration.done.0.lock().unwrap() = true;
+        drop(pending);
         cancel_late_fronting_request(0, (91, 92, 93));
         cancel_late_fronting_route(usize::MAX, 91, 0);
         assert_eq!(stop.load(Ordering::Acquire), 0);
@@ -928,7 +1049,7 @@ mod tests {
         cancel_late_fronting_route(namespace, 41, 42);
         assert_eq!(pending.stop.load(Ordering::Acquire), 1);
         drop(pending);
-        assert!(!PENDING.lock().unwrap().contains_key(&key));
+        assert!(!PENDING.lock().unwrap().watches.contains_key(&key));
     }
 }
 
