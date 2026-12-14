@@ -191,6 +191,11 @@ required-features = ["desk-probe"]
 test = true
 
 [[example]]
+name = "linux_abilities_desk_check"
+required-features = ["desk-probe"]
+test = true
+
+[[example]]
 name = "windows_desk_check"
 required-features = ["desk-probe"]
 
