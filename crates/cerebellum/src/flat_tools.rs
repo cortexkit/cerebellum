@@ -49,6 +49,7 @@ const BROWSER_DESCRIPTION: &str = concat!(
 pub struct InvalidFlatRequest {
     pub field: String,
     pub reason: &'static str,
+    pub remedy: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -714,6 +715,7 @@ fn request_object(arguments: &Value) -> Result<&Map<String, Value>, InvalidFlatR
     arguments.as_object().ok_or_else(|| InvalidFlatRequest {
         field: "arguments".into(),
         reason: "wrong_type",
+        remedy: None,
     })
 }
 
@@ -729,10 +731,12 @@ pub fn translate_computer(arguments: &Value) -> Result<FlatDispatch, InvalidFlat
             } else {
                 "missing_field"
             },
+            remedy: None,
         })?;
     let capability = computer_capability(action).ok_or_else(|| InvalidFlatRequest {
         field: "action".into(),
         reason: "unsupported_value",
+        remedy: None,
     })?;
     let mut output = source.clone();
     output.remove("action");
@@ -754,6 +758,7 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             } else {
                 "missing_field"
             },
+            remedy: None,
         })?;
     let target = match source.get("browser") {
         None => "own",
@@ -766,6 +771,7 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
                 } else {
                     "wrong_type"
                 },
+                remedy: None,
             })
         }
     };
@@ -776,11 +782,13 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             .ok_or_else(|| InvalidFlatRequest {
                 field: "key".into(),
                 reason: value.map_or("missing_field", |_| "wrong_type"),
+                remedy: None,
             })?;
         Some(
             crate::browser::keys::Key::parse(key).ok_or_else(|| InvalidFlatRequest {
                 field: "key".into(),
                 reason: "unsupported_value",
+                remedy: None,
             })?,
         )
     } else {
@@ -793,6 +801,7 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
         return Err(InvalidFlatRequest {
             field: "browser".into(),
             reason: "own_browser_only",
+            remedy: None,
         });
     }
     if target == "user" {
@@ -805,6 +814,7 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             return Err(InvalidFlatRequest {
                 field: "action".into(),
                 reason: "unsupported_value",
+                remedy: None,
             });
         }
         let mut output = source.clone();
@@ -820,6 +830,9 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
         return Err(InvalidFlatRequest {
             field: "action".into(),
             reason: "unsupported_value",
+            remedy: Some(
+                r#"open_tab and claim_tab act only on the person's Chrome (browser: "user"). In your own browser, use navigate: it opens the page and starts the browser if needed."#,
+            ),
         });
     }
     if let Some(method) = BROWSER_MANAGEMENT_ACTIONS
@@ -838,6 +851,7 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
     let capability = browser_capability(action).ok_or_else(|| InvalidFlatRequest {
         field: "action".into(),
         reason: "unsupported_value",
+        remedy: None,
     })?;
     if action == FILL_LOGIN_ACTION {
         // The fill handler asks for the vault source before it parses its
@@ -850,6 +864,7 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             return Err(InvalidFlatRequest {
                 field: (*field).into(),
                 reason: "missing_field",
+                remedy: None,
             });
         }
     }
@@ -870,6 +885,7 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             .ok_or_else(|| InvalidFlatRequest {
                 field: "point".into(),
                 reason: point_value.map_or("missing_field", |_| "wrong_type"),
+                remedy: None,
             })?;
         let x = object
             .get("x")
@@ -877,6 +893,7 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             .ok_or_else(|| InvalidFlatRequest {
                 field: "point".into(),
                 reason: "wrong_type",
+                remedy: None,
             })?;
         let y = object
             .get("y")
@@ -884,11 +901,13 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             .ok_or_else(|| InvalidFlatRequest {
                 field: "point".into(),
                 reason: "wrong_type",
+                remedy: None,
             })?;
         if object.len() != 2 {
             return Err(InvalidFlatRequest {
                 field: "point".into(),
                 reason: "invalid_point",
+                remedy: None,
             });
         }
         output.remove("point");
@@ -1680,6 +1699,7 @@ mod tests {
             InvalidFlatRequest {
                 field: "browser".into(),
                 reason: "own_browser_only",
+                remedy: None,
             }
         );
         let error = translate_browser(&json!({
@@ -1693,6 +1713,7 @@ mod tests {
             InvalidFlatRequest {
                 field: "password_ref".into(),
                 reason: "missing_field",
+                remedy: None,
             }
         );
     }

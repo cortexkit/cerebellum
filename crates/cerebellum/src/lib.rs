@@ -4267,17 +4267,18 @@ async fn send_invalid_request_response(
         channel,
         epoch,
         corr,
-        json!({
-            "outcome": "invalid_request",
-            "context": null,
-            "session": null,
-            "detail": {
-                "field": field,
-                "reason_code": reason_code,
-            },
-        }),
+        invalid_request_reply(field, reason_code),
     )
     .await
+}
+
+fn invalid_request_reply(field: &str, reason_code: &str) -> Value {
+    json!({
+        "outcome": "invalid_request",
+        "context": null,
+        "session": null,
+        "detail": {"field": field, "reason_code": reason_code},
+    })
 }
 
 async fn send_tool_response(

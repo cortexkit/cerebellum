@@ -1060,6 +1060,36 @@ async fn served_modes_reach_status_on_the_production_handler() {
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn browser_use_own_tab_actions_explain_how_to_open_a_page() {
+    let planes = planes(true);
+    bind(&planes, 9, "prefrontal").await;
+    let remedy = r#"open_tab and claim_tab act only on the person's Chrome (browser: "user"). In your own browser, use navigate: it opens the page and starts the browser if needed."#;
+    for action in ["open_tab", "claim_tab"] {
+        for browser in [None, Some("own")] {
+            let mut arguments = json!({"action": action});
+            if let Some(browser) = browser {
+                arguments["browser"] = json!(browser);
+            }
+            let response = exchange(
+                &planes,
+                9,
+                json!({"name":"browser_use", "arguments":arguments}),
+            )
+            .await;
+            let reply = body(&response);
+            assert_eq!(response.header.ty, FrameType::Response, "{arguments}");
+            assert_eq!(
+                reply["content"],
+                json!([{"type":"text", "text":format!("Invalid request.\n{remedy}\nField action: unsupported value.")}]),
+                "{arguments}"
+            );
+            assert_eq!(reply["structuredContent"]["remedy"], remedy, "{arguments}");
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
 async fn model_call_step_does_not_change_dispatch() {
     let planes = planes(true);
     bind(&planes, 9, "prefrontal").await;
