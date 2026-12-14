@@ -10,20 +10,17 @@
 //! The press already runs inside a RECORD capture. That capture also
 //! records grab-release requests (core `AllowEvents`, `XIAllowEvents`,
 //! `XAllowDeviceEvents`) from every client, keeping only each request's
-//! opcode, mode byte and client base. This module reads it, in two cases:
+//! opcode, mode byte and client base. When the server delivered a core
+//! press with our press's time to a client other than the target's, that
+//! client holds a grab: wait until it sends a grab-release request that lets
+//! the pointer go (replay or async; a sync mode refreezes on the next event,
+//! which would be our release, so it does not end the wait). Otherwise the
+//! release is posted as before, without a wait.
 //!
-//! - **Grab seen.** The server delivered a core press with our press's time
-//!   to a client other than the target's. That client holds a grab. Wait
-//!   until it sends a grab-release request that lets the pointer go (replay
-//!   or async; a sync mode refreezes on the next event, which would be our
-//!   release, so it does not end the wait).
-//! - **Only a replay request seen** (window managers that grab through XI2,
-//!   whose deliveries RECORD does not show). A grab-release request from a
-//!   client of the window manager's process is taken as a grab in progress.
-//!   Such a window manager can send more than one, so wait until none has
-//!   come for a quiet interval, and confirm the quiet with the server.
-//!
-//! When neither shows, the release is posted as before, without a wait.
+//! A window manager that grabs through XI2 (Mutter on X11) gets no wait:
+//! RECORD does not show its deliveries, and on the real posting path its
+//! replays were measured to land before our release. If one is still late,
+//! the late release drain in the input observer can keep the seat.
 //!
 //! A request is recorded before the server runs it. A round trip on the
 //! posting connection after the recorded request orders our release after
@@ -36,7 +33,6 @@
 //! cleanup when the wait is stopped. The wait only reads the record stream,
 //! with a monotonic deadline.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use cerebellum_linux::x11::{self, AllowKind, AllowRequest, ButtonCapture, Recorded};
@@ -54,12 +50,6 @@ pub(super) const PRESS_BOUND: Duration = Duration::from_millis(250);
 /// A release that still misses the commit goes out through the held-button
 /// cleanup, as before.
 pub(super) const REPLAY_WAIT_RELEASE_RESERVE: Duration = x11::IO_LIMIT;
-
-/// After the last grab-release request from the window manager's process,
-/// how long no further one must come. Mutter was measured sending two
-/// replays about 0.3 ms apart for one press, and the slowest measured
-/// replay came 8.2 ms after the press.
-const QUIET: Duration = Duration::from_millis(5);
 
 /// The longest single read of the record stream, so that a stop or person
 /// input is noticed between reads.
@@ -92,26 +82,6 @@ pub(super) fn wait_end(press: &Press, reserve_start: Option<Instant>) -> Instant
     })
 }
 
-#[cfg(test)]
-thread_local! {
-    static QUIET_RULE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-/// Measurement seam: turn the quiet rule off on this thread, leaving the
-/// XI2 case to the late release drain.
-#[cfg(test)]
-pub(super) fn set_quiet_rule(enabled: bool) {
-    QUIET_RULE.set(enabled);
-}
-
-fn quiet_rule() -> bool {
-    #[cfg(test)]
-    let enabled = QUIET_RULE.get();
-    #[cfg(not(test))]
-    let enabled = true;
-    enabled
-}
-
 /// Wait, bounded by `end`, until the recorded grab (if any) has let our
 /// press go. `stop` runs between reads; its refusal ends the wait with that
 /// refusal and nothing posted, so the caller's held-button cleanup sends the
@@ -129,19 +99,6 @@ pub(super) fn await_press_replay(
     };
     let x = &seat.connection;
     let mut watch = Watch::new(press.approved_client, press.time);
-    // XRes answers, looked up only for clients that sent a grab-release
-    // request while no grab delivery was seen.
-    let mut wm_pid = None;
-    let mut pids = HashMap::new();
-    let mut from_wm = |client: u32| -> bool {
-        let Some(wm) = *wm_pid.get_or_insert_with(|| seat.window_manager_pid()) else {
-            return false;
-        };
-        *pids
-            .entry(client)
-            .or_insert_with(|| x.owner_pid(client).ok().flatten())
-            == Some(wm)
-    };
     // Order the first read after everything the server has run so far,
     // including the press itself and its delivery.
     if x.check().is_err() {
@@ -152,33 +109,22 @@ pub(super) fn await_press_replay(
         if drain(capture).is_err() {
             return Ok(());
         }
-        watch.take(capture.records(), Instant::now(), &mut from_wm);
-        match watch.step(Instant::now(), quiet_rule()) {
+        watch.take(capture.records());
+        match watch.step() {
             Step::Post => return Ok(()),
             Step::Confirm => {
                 // The release must follow the recorded request's handler.
-                if x.check().is_err() || watch.grab.is_some() {
-                    return Ok(());
-                }
-                // Records reach us when the server flushes, not when it
-                // runs the request, so silence on our side is weak alone:
-                // after the round trip, the stream must show nothing new.
-                let before = capture.records().len();
-                if drain(capture).is_err() || capture.records().len() == before {
-                    return Ok(());
-                }
-                watch.take(capture.records(), Instant::now(), &mut from_wm);
-                watch.restart_quiet(Instant::now());
+                let _ = x.check();
+                return Ok(());
             }
-            Step::Until(until) => {
+            Step::Wait => {
                 let now = Instant::now();
                 if now >= end {
                     // Leaving the button held would be worse than an
                     // unverified release: post it anyway.
                     return Ok(());
                 }
-                let read_end = until.unwrap_or(end).min(end).min(now + SLICE);
-                if capture.read_before(read_end).is_err() {
+                if capture.read_before(end.min(now + SLICE)).is_err() {
                     return Ok(());
                 }
             }
@@ -217,9 +163,6 @@ struct Watch {
     grab: Option<u32>,
     /// That client has since sent a request that lets the pointer go.
     grab_released: bool,
-    /// When the last grab-release request from the window manager's process
-    /// was read, and whether it lets the pointer go.
-    wm_allow: Option<(Instant, bool)>,
     read: usize,
 }
 
@@ -227,11 +170,10 @@ struct Watch {
 enum Step {
     /// Nothing the server shows holds the press.
     Post,
-    /// The grab let the press go, or the window manager went quiet: confirm
-    /// with a round trip, then post.
+    /// The grab let the press go: confirm with a round trip, then post.
     Confirm,
-    /// Keep reading the stream until this instant, or until the bound.
-    Until(Option<Instant>),
+    /// Keep reading the stream, until the bound.
+    Wait,
 }
 
 impl Watch {
@@ -241,14 +183,13 @@ impl Watch {
             press_time,
             grab: None,
             grab_released: false,
-            wm_allow: None,
             read: 0,
         }
     }
 
     /// Fold in the records not seen yet, in recorded order. A request counts
     /// for the grab only when recorded after the grab's delivery.
-    fn take(&mut self, records: &[Recorded], now: Instant, from_wm: &mut impl FnMut(u32) -> bool) {
+    fn take(&mut self, records: &[Recorded]) {
         for record in &records[self.read.min(records.len())..] {
             match *record {
                 Recorded::Delivery(delivery)
@@ -261,43 +202,20 @@ impl Watch {
                 {
                     self.grab = Some(delivery.recipient);
                 }
-                Recorded::Delivery(_) => {}
                 Recorded::Allow(request) if Some(request.client) == self.grab => {
                     self.grab_released |= ends_freeze(request);
                 }
-                Recorded::Allow(request) if self.grab.is_none() && from_wm(request.client) => {
-                    self.wm_allow = Some((now, ends_freeze(request)));
-                }
-                Recorded::Allow(_) => {}
+                Recorded::Delivery(_) | Recorded::Allow(_) => {}
             }
         }
         self.read = records.len();
     }
 
-    /// Something new arrived after the quiet was confirmed: the quiet
-    /// interval starts again from now.
-    fn restart_quiet(&mut self, now: Instant) {
-        if let Some((at, _)) = &mut self.wm_allow {
-            *at = now;
-        }
-    }
-
-    fn step(&self, now: Instant, quiet_rule: bool) -> Step {
-        if self.grab.is_some() {
-            return if self.grab_released {
-                Step::Confirm
-            } else {
-                Step::Until(None)
-            };
-        }
-        match self.wm_allow {
-            None => Step::Post,
-            Some(_) if !quiet_rule => Step::Post,
-            // A sync mode refreezes on our release: wait for one that
-            // lets the pointer go.
-            Some((_, false)) => Step::Until(None),
-            Some((at, true)) if now >= at + QUIET => Step::Confirm,
-            Some((at, true)) => Step::Until(Some(at + QUIET)),
+    fn step(&self) -> Step {
+        match (self.grab, self.grab_released) {
+            (None, _) => Step::Post,
+            (Some(_), true) => Step::Confirm,
+            (Some(_), false) => Step::Wait,
         }
     }
 }

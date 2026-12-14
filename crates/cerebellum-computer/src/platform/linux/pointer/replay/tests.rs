@@ -39,54 +39,51 @@ fn watch() -> Watch {
 #[test]
 fn nothing_recorded_posts_without_a_wait() {
     let mut watch = watch();
-    let now = Instant::now();
-    watch.take(&[delivery(APPROVED, PRESS_TIME, true)], now, &mut |_| true);
-    assert_eq!(watch.step(now, true), Step::Post);
+    watch.take(&[delivery(APPROVED, PRESS_TIME, true)]);
+    assert_eq!(watch.step(), Step::Post);
+    // A replay request with no grab delivery (an XI2 grab) gets no wait.
+    watch.take(&[
+        delivery(APPROVED, PRESS_TIME, true),
+        allow(WM, AllowKind::XInput2, 2),
+    ]);
+    assert_eq!(watch.step(), Step::Post);
 }
 
 #[test]
 fn grab_waits_for_its_owner_replay_recorded_after_the_delivery() {
-    let now = Instant::now();
     // A request the grab owner sent before the delivery is not its answer.
-    let records = [
+    let mut records = vec![
         allow(WM, AllowKind::Core, 2),
         delivery(WM, PRESS_TIME, true),
     ];
     let mut watch = watch();
-    watch.take(&records, now, &mut |_| false);
-    assert_eq!(watch.step(now, true), Step::Until(None));
+    watch.take(&records);
+    assert_eq!(watch.step(), Step::Wait);
     // Another client's replay does not release this grab.
-    let mut records = records.to_vec();
     records.push(allow(OTHER, AllowKind::Core, 2));
-    watch.take(&records, now, &mut |_| false);
-    assert_eq!(watch.step(now, true), Step::Until(None));
+    watch.take(&records);
+    assert_eq!(watch.step(), Step::Wait);
     records.push(allow(WM, AllowKind::Core, 2));
-    watch.take(&records, now, &mut |_| false);
-    assert_eq!(watch.step(now, true), Step::Confirm);
+    watch.take(&records);
+    assert_eq!(watch.step(), Step::Confirm);
 }
 
 #[test]
 fn a_press_for_another_time_or_to_the_target_is_no_grab() {
-    let now = Instant::now();
     let mut watch = watch();
-    watch.take(
-        &[
-            delivery(WM, PRESS_TIME + 1, true),
-            delivery(WM, PRESS_TIME, false),
-        ],
-        now,
-        &mut |_| false,
-    );
-    assert_eq!(watch.step(now, true), Step::Post);
+    watch.take(&[
+        delivery(WM, PRESS_TIME + 1, true),
+        delivery(WM, PRESS_TIME, false),
+    ]);
+    assert_eq!(watch.step(), Step::Post);
     // Without the target's client base, a grab cannot be told apart.
     let mut unproved = Watch::new(None, Some(PRESS_TIME));
-    unproved.take(&[delivery(WM, PRESS_TIME, true)], now, &mut |_| false);
-    assert_eq!(unproved.step(now, true), Step::Post);
+    unproved.take(&[delivery(WM, PRESS_TIME, true)]);
+    assert_eq!(unproved.step(), Step::Post);
 }
 
 #[test]
 fn sync_modes_keep_the_wait_going() {
-    let now = Instant::now();
     for (kind, sync, thaw) in [
         (AllowKind::Core, 1, 0),
         (AllowKind::Core, 7, 6),
@@ -95,11 +92,11 @@ fn sync_modes_keep_the_wait_going() {
     ] {
         let mut records = vec![delivery(WM, PRESS_TIME, true), allow(WM, kind, sync)];
         let mut watch = watch();
-        watch.take(&records, now, &mut |_| false);
-        assert_eq!(watch.step(now, true), Step::Until(None), "{kind:?} {sync}");
+        watch.take(&records);
+        assert_eq!(watch.step(), Step::Wait, "{kind:?} {sync}");
         records.push(allow(WM, kind, thaw));
-        watch.take(&records, now, &mut |_| false);
-        assert_eq!(watch.step(now, true), Step::Confirm, "{kind:?} {thaw}");
+        watch.take(&records);
+        assert_eq!(watch.step(), Step::Confirm, "{kind:?} {thaw}");
     }
     // Keyboard-only core modes leave the pointer frozen.
     for mode in [3, 4, 5] {
@@ -109,42 +106,6 @@ fn sync_modes_keep_the_wait_going() {
             mode,
         }));
     }
-}
-
-#[test]
-fn window_manager_replay_without_delivery_waits_for_quiet() {
-    let start = Instant::now();
-    let mut records = vec![allow(WM, AllowKind::XInput2, 2)];
-    let mut watch = watch();
-    watch.take(&records, start, &mut |client| client == WM);
-    assert_eq!(watch.step(start, true), Step::Until(Some(start + QUIET)));
-    // A second replay restarts the quiet interval from when it was read.
-    let later = start + Duration::from_millis(3);
-    records.push(allow(WM, AllowKind::XInput2, 2));
-    watch.take(&records, later, &mut |client| client == WM);
-    assert_eq!(
-        watch.step(start + QUIET, true),
-        Step::Until(Some(later + QUIET))
-    );
-    assert_eq!(watch.step(later + QUIET, true), Step::Confirm);
-    // Something new after the confirming round trip starts it again.
-    watch.restart_quiet(later + QUIET);
-    assert_eq!(
-        watch.step(later + QUIET, true),
-        Step::Until(Some(later + QUIET + QUIET))
-    );
-    // With the quiet rule off, the XI2 case posts at once.
-    assert_eq!(watch.step(later, false), Step::Post);
-}
-
-#[test]
-fn replay_from_a_client_outside_the_window_manager_is_ignored() {
-    let now = Instant::now();
-    let mut watch = watch();
-    watch.take(&[allow(OTHER, AllowKind::XInput2, 2)], now, &mut |client| {
-        client == WM
-    });
-    assert_eq!(watch.step(now, true), Step::Post);
 }
 
 #[test]
@@ -506,13 +467,12 @@ fn native_x11_late_release_after_device_change_retires_the_seat() {
 /// `CK_REPLAY_NEXT`. As in the replay measurements, the release follows the
 /// first recorded grab-release request rather than the usual 50 ms post
 /// spacing: that stands in for a window manager whose replay lands just
-/// before the spacing ends. `CK_REPLAY_QUIET=0` turns the quiet rule off.
+/// before the spacing ends.
 #[test]
 #[ignore = "requires a harness-driven X11 display with a real window manager"]
 fn native_x11_first_drain_release_measurement() {
     use std::io::{BufRead as _, Write as _};
 
-    set_quiet_rule(std::env::var("CK_REPLAY_QUIET").as_deref() != Ok("0"));
     let display = std::env::var("DISPLAY").unwrap();
     let server = x11::ProvenX11Server::for_fixture(&display, None).unwrap();
     let ready = std::io::BufReader::new(
@@ -613,8 +573,5 @@ fn native_x11_first_drain_release_measurement() {
         std::thread::sleep(Duration::from_millis(60));
         writeln!(next, "next").unwrap();
     }
-    println!(
-        "summary\tquiet_rule={}\tfirst_drain={first}\tlate_drain_kept_seat={kept}\tseat_retired={retired}",
-        quiet_rule()
-    );
+    println!("summary\tfirst_drain={first}\tlate_drain_kept_seat={kept}\tseat_retired={retired}");
 }

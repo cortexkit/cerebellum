@@ -5,13 +5,12 @@ use x11rb::cookie::RecordEnableContextCookie;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::record::{self, ConnectionExt as _};
 use x11rb::protocol::xinput;
-use x11rb::protocol::xproto::{self, ButtonPressEvent, ConnectionExt as _};
+use x11rb::protocol::xproto::{self, ButtonPressEvent};
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse as _;
 
 use super::{
-    bracket_scope, check_request_deadline, operation_scope, read_reply_timed_out, BoundedStream,
-    Connection, Error,
+    bracket_scope, operation_scope, read_reply_timed_out, BoundedStream, Connection, Error,
 };
 
 #[cfg(test)]
@@ -122,37 +121,6 @@ impl Connection {
             .map(|extension| extension.major_opcode);
         let (data, _) = Self::open_wire(server)?;
         Ok(ButtonRecorder { wire: data, xinput })
-    }
-
-    /// The window `_NET_SUPPORTING_WM_CHECK` names on the root, if it also
-    /// names itself as EWMH requires of a running window manager's check
-    /// window. Two property reads; no XRes request.
-    pub fn wm_check_window(&self) -> Result<Option<u32>, Error> {
-        check_request_deadline()?;
-        let atom = self
-            .send_read(|| self.wire.intern_atom(true, b"_NET_SUPPORTING_WM_CHECK"))?
-            .reply()?
-            .atom;
-        if atom == x11rb::NONE {
-            return Ok(None);
-        }
-        let read = |window: u32| -> Result<Option<u32>, Error> {
-            check_request_deadline()?;
-            let reply = self
-                .send_read(|| {
-                    self.wire
-                        .get_property(false, window, atom, xproto::AtomEnum::WINDOW, 0, 1)
-                })?
-                .reply()?;
-            if reply.type_ != u32::from(xproto::AtomEnum::WINDOW) || reply.format != 32 {
-                return Ok(None);
-            }
-            Ok(reply.value32().and_then(|mut values| values.next()))
-        };
-        let Some(window) = read(self.root())?.filter(|&window| window != 0) else {
-            return Ok(None);
-        };
-        Ok((read(window)? == Some(window)).then_some(window))
     }
 }
 

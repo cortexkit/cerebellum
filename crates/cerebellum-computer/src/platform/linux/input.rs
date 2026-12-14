@@ -44,9 +44,6 @@ pub struct Seat {
     observer: Mutex<Observer>,
     typing_costs: Mutex<bracket::TypingCosts>,
     live: AtomicBool,
-    /// The window manager's `_NET_SUPPORTING_WM_CHECK` window and the PID
-    /// XRes gave for it, so the PID is looked up once per window manager.
-    window_manager: Mutex<Option<(u32, Option<u32>)>>,
     #[cfg(feature = "test-support")]
     restore_probe: restore_fixture::Probe,
     pub connection: Connection,
@@ -81,7 +78,6 @@ impl Seat {
             lane: Arc::new(AtomicBool::new(false)),
             idle: Arc::new(Mutex::new(UserIdleEstimator::default())),
             live: AtomicBool::new(true),
-            window_manager: Mutex::default(),
             #[cfg(feature = "test-support")]
             restore_probe: restore_fixture::Probe::default(),
         };
@@ -372,24 +368,6 @@ impl Seat {
         self.connection
             .pointer_buttons(self.pointer_master()?)
             .map_err(|_| super::pointer::UNVERIFIABLE)
-    }
-
-    /// The running window manager's PID, by XRes, for the window its
-    /// `_NET_SUPPORTING_WM_CHECK` property names. The PID is looked up once
-    /// per check window: a different window (a new or restarted window
-    /// manager, or a changed property) is looked up again. `None` when there
-    /// is no window manager or XRes cannot name its PID.
-    pub(super) fn window_manager_pid(&self) -> Option<u32> {
-        let window = self.connection.wm_check_window().ok()??;
-        let mut known = self.window_manager.lock().ok()?;
-        match *known {
-            Some((cached, pid)) if cached == window => pid,
-            _ => {
-                let pid = self.connection.owner_pid(window).ok().flatten();
-                *known = Some((window, pid));
-                pid
-            }
-        }
     }
 
     pub(super) fn post_pointer<'a>(
