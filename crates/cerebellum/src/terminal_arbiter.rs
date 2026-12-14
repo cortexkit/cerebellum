@@ -1091,8 +1091,6 @@ impl RestoreCell {
                 || (self.gate.deadline().is_some()
                     && inner.late_start.is_some()
                     && inner.decided.is_none());
-            #[cfg(target_os = "linux")]
-            let late_cleanup = late_cleanup || inner.x11_late_pending;
             let remedy = if left_in_front == Some(self.target_pid) {
                 format!(
                     "{} was left in front; switch back to the application you were using",
@@ -1101,14 +1099,29 @@ impl RestoreCell {
             } else {
                 "the application that was in front before could not be put back; switch back to the application you were using".to_owned()
             };
+            let late_remedy = crate::computer::dispatch::LATE_RESTORE_REMEDY;
             #[cfg(target_os = "linux")]
-            let remedy = inner.x11_remedy.clone().unwrap_or(remedy);
-            drop(inner);
-            let remedy = if late_cleanup {
-                crate::computer::dispatch::LATE_RESTORE_REMEDY.to_owned()
+            let (late_cleanup, remedy) = if inner.x11_late_pending || inner.x11_remedy.is_some() {
+                // An unconfirmed X11 front can have a window-specific remedy
+                // even while its watch is pending. A sent return request may
+                // supply the late wording itself; both paths require continuous input observation.
+                let window_remedy = inner.x11_remedy.as_deref();
+                (
+                    (inner.x11_late_pending && inner.front_confirmed)
+                        || window_remedy == Some(late_remedy),
+                    window_remedy
+                        .filter(|text| *text != late_remedy)
+                        .map_or(remedy, str::to_owned),
+                )
+            } else {
+                (late_cleanup, remedy)
+            };
+            let remedy = if late_cleanup && !decided.input_coverage_unavailable {
+                late_remedy.to_owned()
             } else {
                 remedy
             };
+            drop(inner);
             // A shortcut that already sent keys keeps saying which.
             let sent = object
                 .get("remedy")
@@ -1400,7 +1413,8 @@ pub(crate) use late_fronting::hold_watch_for_test;
 pub(crate) use late_fronting::take_landings;
 pub(crate) use late_fronting::{
     cancel_late_fronting_all, cancel_late_fronting_request, cancel_late_fronting_route,
-    cancel_late_fronting_target,
+    cancel_late_fronting_target, late_fronting_journal_failures,
+    note_late_fronting_journal_failure,
 };
 type LateFrontingRecorder = Arc<dyn Fn(Value) + Send + Sync>;
 
@@ -1992,6 +2006,14 @@ fn unknown_dispatch_reply(cause: Option<TerminalCause>, step: CallStep, release:
 pub(crate) fn unknown_open_app_dispatch_reply() -> Value {
     unknown_dispatch_reply(None, CallStep::Dispatch, false)
 }
+fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
+    // A panic payload can itself have a panicking destructor. Do not let
+    // disposal of an already caught panic interrupt cleanup.
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(payload);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_arbitrated_route(
     worker: impl std::future::Future<Output = Result<(), ModuleError>> + Send + 'static,
@@ -2028,10 +2050,15 @@ pub(crate) async fn run_arbitrated_route(
         }));
         match polled {
             Ok(result) => result,
-            Err(_) => {
+            Err(payload) => {
                 // Drop the worker's guards before terminal cleanup waits for
                 // its restore. An unwind must not bypass that cleanup.
-                worker.take();
+                if let Err(drop_panic) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(worker.take())))
+                {
+                    discard_panic(drop_panic);
+                }
+                discard_panic(payload);
                 std::task::Poll::Ready(Err(ModuleError::Message("route worker unwound".into())))
             }
         }
@@ -2110,12 +2137,12 @@ pub(crate) async fn run_arbitrated_route(
             },
         }
     }
-    let (chosen, release, restore, pending) = {
+    let (chosen, release, mut restore, pending) = {
         let mut state = terminal.state.lock().unwrap();
         (
             state.chosen.clone(),
             state.release.take(),
-            state.restore.take(),
+            late_fronting::TakenRestore::take(&mut state, &terminal),
             state.settlement.take(),
         )
     };
@@ -2219,19 +2246,19 @@ pub(crate) async fn run_arbitrated_route(
                 },
             );
         }
-        if let (Some(cell), Some(_)) = (&restore, &unsettled_release) {
-            cell.reply_sent_before_release();
+        if let (Some(restore), Some(_)) = (&restore, &unsettled_release) {
+            restore.cell.reply_sent_before_release();
         }
         let decided = match &restore {
-            Some(cell) => Some(finish_restore(Arc::clone(cell), suffix_end).await),
+            Some(restore) => Some(finish_restore(Arc::clone(&restore.cell), suffix_end).await),
             None => None,
         };
         if let Some(release_job) = unsettled_release {
             detach_release(release_job, &planes);
         }
-        let receipt = restore.as_ref().map(|cell| {
+        let receipt = restore.as_mut().map(|restore| {
             let (receipt, flushed) = crate::egress::flush_receipt();
-            terminal.handoff_late_fronting(Some(cell), Some(late_fronting::Delivery::new(flushed)));
+            restore.handoff(Some(late_fronting::Delivery::new(flushed)));
             receipt
         });
         if let Some(held) = held {
@@ -2244,9 +2271,9 @@ pub(crate) async fn run_arbitrated_route(
         // Consent learns what the action itself did, before a failed restore
         // replaces the outcome naming it.
         terminal.finish_consent(&chosen);
-        if let (Some(cell), Some(decided)) = (&restore, decided) {
+        if let (Some(restore), Some(decided)) = (&restore, decided) {
             if chosen.header.ty == FrameType::Response {
-                chosen = rebuild_body(chosen, |body| cell.disclose(body, decided));
+                chosen = rebuild_body(chosen, |body| restore.cell.disclose(body, decided));
             }
         }
         let has_route_closed_outcome = |reply: &Frame| {
@@ -2292,7 +2319,7 @@ pub(crate) async fn run_arbitrated_route(
             .await;
         }
     } else {
-        if let Some(cell) = restore {
+        if let Some(mut restore) = restore {
             // The worker sent no reply. After a bounded wait for a restore
             // decision, abandon only if the owner did not take the host.
             // An owner already deciding must keep the lock until it ends.
@@ -2300,10 +2327,10 @@ pub(crate) async fn run_arbitrated_route(
             let decision = tokio::task::spawn_blocking(move || {
                 let give_up =
                     std::time::Instant::now() + Duration::from_millis(OWNER_GONE_AFTER_MS);
-                if cell.await_owner(give_up).is_none() {
-                    cell.abandon_undecided();
+                if restore.cell.await_owner(give_up).is_none() {
+                    restore.cell.abandon_undecided();
                 }
-                terminal.start_late_fronting(Some(&cell));
+                restore.handoff(None);
             });
             tokio::spawn(async move {
                 let _detached = detached;

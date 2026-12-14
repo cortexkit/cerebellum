@@ -741,6 +741,8 @@ async fn refused_watch_first_flow_use_applies_before_lookup_but_needs_grant() {
 
 #[tokio::test]
 async fn refused_watch_prefetch_reconciles_only_after_the_ready_reply_flushes() {
+    use tokio::io::AsyncReadExt;
+
     let rig = Rig::new();
     let before = health(&rig)["ability_install_watch_refused"]
         .as_u64()
@@ -755,20 +757,27 @@ async fn refused_watch_prefetch_reconciles_only_after_the_ready_reply_flushes() 
             let mut request =
                 check_tests::consumer_request(PREFETCH, std::slice::from_ref(&rig.pin));
             request.header.corr += u64::from(!fail_flush);
+            // A failed writer stops admitting replies for that connection.
+            // Give the retry fresh egress but keep the catalog and route binding.
+            let mut planes = rig.planes.clone();
+            planes.egress_deadlines = Arc::default();
             let (writer, queued) = mpsc::channel(1);
-            crate::handle_frame_for_test(request, &writer, &rig.planes)
+            let (mut peer, socket) = tokio::io::duplex(1);
+            let write = crate::egress::drain_writer(socket, queued, planes.egress_deadlines.clone());
+            tokio::pin!(write);
+            // Register the writer before dispatch so the reply can attach
+            // its delivery to this queue, as on a live connection.
+            crate::handle_frame_for_test(request, &writer, &planes)
                 .await
                 .unwrap();
             drop(writer);
 
-            // A one-byte socket makes the flush wait until its peer reads.
-            let (mut peer, socket) = tokio::io::duplex(1);
-            let write =
-                crate::egress::drain_writer(socket, queued, rig.planes.egress_deadlines.clone());
-            tokio::pin!(write);
+            // Read only the first byte: the rest of the frame cannot flush
+            // into this socket, but we know the reply reached the writer.
+            let mut first = [0];
             tokio::select! {
-                result = &mut write => panic!("the reply flushed without a reader: {result:?}"),
-                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                result = &mut write => panic!("the writer exited before delivering a reply: {result:?}"),
+                result = peer.read_exact(&mut first) => { result.unwrap(); }
             }
             assert_eq!(
                 rig.methods(INSTALL),
@@ -780,7 +789,8 @@ async fn refused_watch_prefetch_reconciles_only_after_the_ready_reply_flushes() 
                 assert!(write.await.is_err());
                 continue;
             }
-            let (frame, flush) = tokio::join!(crate::read_frame(&mut peer), write);
+            let mut reply_stream = first.as_slice().chain(peer);
+            let (frame, flush) = tokio::join!(crate::read_frame(&mut reply_stream), write);
             flush.unwrap();
             assert_eq!(
                 reply(&frame.unwrap().unwrap()),

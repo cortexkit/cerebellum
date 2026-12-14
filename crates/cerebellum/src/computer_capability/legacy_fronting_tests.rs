@@ -130,18 +130,20 @@ async fn landing_after_reply(caller: Caller) {
         assert_eq!(record["cleanup"], "restore");
         assert_eq!(record["previous_pid"], PREVIOUS);
         assert_eq!(record["target_pid"], TARGET);
+        assert_eq!(record["person_input_during_fronting"], evidence == "input");
         if evidence == "quiet" {
             assert_eq!(record["restore"], "restored");
             assert_eq!(record["activation_latency_ms"], 800);
             assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
             assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
         } else {
-            // A lost or gapped observer is recorded apart from person input
-            // and a third application.
-            let word = if matches!(evidence, "unreadable" | "gap") {
-                "skipped_coverage"
-            } else {
-                "skipped_person"
+            // A third app or unknown focus invalidates the restore; neither
+            // is evidence that the person used the mouse or keyboard.
+            let word = match evidence {
+                "unreadable" | "gap" => "skipped_coverage",
+                "input" => "skipped_person",
+                "third_app" | "unknown" => "skipped_stale",
+                _ => unreachable!("unexpected evidence {evidence}"),
             };
             assert_eq!(record["restore"], word, "{evidence}: {record}");
             assert_eq!(rig.screen.log(), ["front:4242"]);

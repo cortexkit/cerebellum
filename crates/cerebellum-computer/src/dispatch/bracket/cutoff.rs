@@ -26,12 +26,14 @@
 //!   of 50 ms). The 100 ms cap and the absolute write deadline are unchanged.
 //! - **The deadline**: the first native restore request must be made by it.
 //!   A request that can no longer be made by then is refused, reported as a
-//!   failed restore. The bounded late watch starts at terminal cleanup,
-//!   once the owner has handed over the obligation.
+//!   failed restore. Terminal cleanup may prepare a bounded late watch
+//!   after the owner gives up the obligation. When a reply is queued, the
+//!   watch waits for its flush; if that window closes first, cleanup may
+//!   make a short restore attempt instead.
 //!
-//! The call's terminal cleanup never restores. It may stop a front that has
-//! not been requested yet, which then never happens, and otherwise waits a
-//! bounded time for the owner's decision.
+//! Terminal cleanup does not perform the owner's timed restore. It may stop
+//! a front that has not been requested yet, which then never happens, and
+//! otherwise waits a bounded time for the owner's decision.
 
 use super::FrontAttemptState;
 use crate::fronting_clock::now;

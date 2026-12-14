@@ -96,14 +96,8 @@ use cerebellum_core::journal::{
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-static LATE_FRONTING_JOURNAL_FAILURES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Process-lifetime count of late focus-cleanup records that could not be
-/// persisted. Health exposes only the count, never journal content or logs.
-pub(crate) fn late_fronting_journal_failures() -> u64 {
-    LATE_FRONTING_JOURNAL_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
-}
+pub(crate) use crate::terminal_arbiter::late_fronting_journal_failures;
+use crate::terminal_arbiter::note_late_fronting_journal_failure;
 
 mod action_effects;
 mod wait_reply;
@@ -1143,8 +1137,7 @@ where
                     .record_fronting_cleanup(identity.clone(), capability, result)
                     .is_err()
                 {
-                    LATE_FRONTING_JOURNAL_FAILURES
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    note_late_fronting_journal_failure();
                 }
             }));
         }
