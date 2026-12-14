@@ -4048,6 +4048,63 @@ async fn foreground_prelude_refusal_never_sends_a_front() {
 }
 
 #[tokio::test]
+async fn served_keyboard_audit_refusals_keep_focus_dispatch_separate_from_posts() {
+    use cerebellum_computer::audit::{AuditShutdown, AuditWriter};
+
+    let mut missing = Vec::new();
+    for (action, args) in [
+        (
+            "computer.type",
+            json!({"target": support::TARGET_BUNDLE_ID, "text": "hi"}),
+        ),
+        (
+            "computer.keys",
+            json!({"target": support::TARGET_BUNDLE_ID, "keys": ["escape"]}),
+        ),
+    ] {
+        for front_sent in [false, true] {
+            let mut rig = rig(AppUse::Background, support::focused_text_desk()).await;
+            let shutdown = Arc::new(AuditShutdown::default());
+            Arc::get_mut(&mut rig.plane).unwrap().audit =
+                AuditWriter::with_shutdown(support::audit(), shutdown.clone());
+            rig.read().await;
+            let rig = rig.with_mode(AppUse::Foreground);
+            let previous = rig.screen.frontmost();
+            // End the isolated writer's waits either before focus admission or
+            // after the fake front lands but before its final acknowledgement.
+            if front_sent {
+                rig.screen.state().after_granted_front =
+                    Some(support::DeskHook(Arc::new(move || shutdown.stop_waiting())));
+            } else {
+                shutdown.stop_waiting();
+            }
+
+            let reply = rig.call(action, args.clone()).await;
+            assert_eq!(reply["outcome"], "audit_unavailable", "{action}: {reply}");
+            assert_eq!(
+                reply["effect_status"], "not_dispatched",
+                "{action}: {reply}"
+            );
+            assert_eq!(reply["posts_returned"], 0, "{action}: {reply}");
+            if front_sent {
+                assert_eq!(rig.screen.log(), ["front:4242"], "{action}: {reply}");
+                assert_ne!(rig.screen.frontmost(), previous, "{action}: {reply}");
+            } else {
+                assert!(rig.screen.log().is_empty(), "{action}: {reply}");
+                assert_eq!(rig.screen.frontmost(), previous, "{action}: {reply}");
+            }
+            if reply["detail"]["dispatched"] != front_sent {
+                missing.push((action, front_sent, reply["detail"].clone()));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "missing focus dispatch evidence: {missing:?}"
+    );
+}
+
+#[tokio::test]
 async fn foreground_prelude_records_a_sent_but_unlanded_front_as_unknown() {
     let rig = rig(AppUse::Foreground, mail_desk()).await;
     let previous = rig.screen.frontmost();

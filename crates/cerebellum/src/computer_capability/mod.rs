@@ -3469,12 +3469,13 @@ fn synthetic_wire_envelope(mut reply: Value) -> Value {
         .entry("containment_rung")
         .or_insert_with(|| Value::String("global_none".to_string()));
     // Permission admission names the missing service and its startup state.
-    // Bounded-call terminals carry dispatch and held-input evidence that callers
-    // need before retrying. Preserve both kinds of diagnostics in the envelope.
+    // Deadlines and other call limits can leave dispatch or held keys uncertain.
+    // An audit refusal can report a focus request even when no keystroke was posted.
     if !matches!(
         object.get("outcome").and_then(Value::as_str),
         Some(
             "permission_missing"
+                | "audit_unavailable"
                 | "action_deadline_exceeded"
                 | "dispatch_outcome_unknown"
                 | "target_busy"
