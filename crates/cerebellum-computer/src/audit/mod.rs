@@ -8,11 +8,11 @@
 
 pub mod redaction;
 mod token;
-pub(crate) use token::try_lock_audit;
+pub(crate) use token::lock_audit_until;
 
 pub use token::{
     audit_reservation_cleanup_failures, lock_audit, note_reservation_cleanup_failure,
-    ActuationAudit, AuditToken, SharedAudit,
+    ActuationAudit, AuditToken, SharedAudit, AUDIT_LOCK_WAIT_CAP,
 };
 
 use crate::dispatch::{AbortDecision, DispatchError};
@@ -1312,6 +1312,7 @@ mod gate_tests {
             });
             let mut read = AuditImageCustody {
                 audit: &audit,
+                audit_deadline: None,
                 identity,
                 now_ms: 10,
                 summary: ReadStateSummary {
@@ -2018,12 +2019,7 @@ where
         outcome: &ActuationOutcome,
         routes: &crate::platform::input_route::InputRouteEvidence,
     ) -> Result<Committed, ComputerAuditError> {
-        let bytes = serde_json::to_vec(&RecordedActuationOutcome {
-            outcome: outcome.clone(),
-            routes: routes.clone(),
-            fronting: FrontingRecordScope::current(),
-        })
-        .map_err(|_| ComputerAuditError::Journal(JournalError::CodecFailed))?;
+        let bytes = actuation_outcome_material(outcome, routes)?;
         self.finalize_dispatched(token, bytes, Vec::new())
     }
 
@@ -2485,6 +2481,18 @@ where
     pub fn journal_purge(&mut self) -> cerebellum_core::journal::PurgeReport {
         self.journal.purge()
     }
+}
+
+fn actuation_outcome_material(
+    outcome: &ActuationOutcome,
+    routes: &crate::platform::input_route::InputRouteEvidence,
+) -> Result<Vec<u8>, ComputerAuditError> {
+    serde_json::to_vec(&RecordedActuationOutcome {
+        outcome: outcome.clone(),
+        routes: routes.clone(),
+        fronting: FrontingRecordScope::current(),
+    })
+    .map_err(|_| ComputerAuditError::Journal(JournalError::CodecFailed))
 }
 
 /// Keeps enable evidence on the action's journal row, never in its wire result.

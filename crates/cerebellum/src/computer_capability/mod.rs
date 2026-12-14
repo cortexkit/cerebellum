@@ -32,9 +32,7 @@ use cerebellum_computer::app_state::source::{
     RawAppState, ReadBounds, RereadTiming,
 };
 use cerebellum_computer::app_state::AuditImageCustody;
-use cerebellum_computer::audit::{
-    lock_audit, AuditToken, ComputerAudit, ComputerCapability, SharedAudit,
-};
+use cerebellum_computer::audit::{lock_audit, ComputerAudit, ComputerCapability, SharedAudit};
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::dispatch::post_condition::PostCondition;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1375,7 +1373,9 @@ where
         capability: ComputerCapability,
         pending: fronting::PendingFrontRow,
     ) {
-        let mut audit = AuditToken::new(self.audit.clone(), quarantine::CallWork::current().gate());
+        let work = quarantine::CallWork::current();
+        let mut audit =
+            audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
         let _ = tokio::task::spawn_blocking(move || {
             audit.reject(
                 identity,
@@ -1479,7 +1479,8 @@ where
             if let Some(busy) = work.bind(&self.serializer.quarantine, &grant).await {
                 return busy;
             }
-            let mut token = AuditToken::new(self.audit.clone(), work.gate());
+            let mut token =
+                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
             match tokio::task::spawn_blocking(move || {
                 let _ax = work.bound_ax();
                 if !work.process_live(&grant) { return None; }
@@ -2072,7 +2073,11 @@ where
             let selection_grant = grant.clone();
             let selection_work = work.clone();
             let selection_identity = identity.clone();
-            let audit = AuditToken::new(self.audit.clone(), badge_gate.clone());
+            let audit = audit_thread::token(
+                self.audit.clone(),
+                badge_gate.clone(),
+                work.dispatch_deadline(),
+            );
             let selected = tokio::task::spawn_blocking(move || {
                 let _ax = selection_work.bound_ax();
                 let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(
@@ -2098,18 +2103,18 @@ where
                 Err(_) => return unposted(synthetic_dispatch_refusal(&DispatchError::Platform)),
             }
         }
-        let mut token = AuditToken::new(self.audit.clone(), badge_gate.clone());
+        let token = audit_thread::token(
+            self.audit.clone(),
+            badge_gate.clone(),
+            work.dispatch_deadline(),
+        );
         // The keystrokes' own row, reserved next, records any front.
         fronting::action_row_started();
-        if cerebellum_computer::dispatch::reserve_actuation_ahead(
-            &mut token,
-            identity.clone(),
-            &request,
-        )
-        .is_err()
-        {
+        let Some((mut token, request)) =
+            audit_thread::reserve_actuation(token, identity.clone(), request, work.clone()).await
+        else {
             return unposted(synthetic_dispatch_refusal(&DispatchError::AuditUnavailable));
-        }
+        };
         let ticket = self.track_held_input(held_press, &work);
 
         // Posting is synchronous and may take seconds. Keep the frame reader

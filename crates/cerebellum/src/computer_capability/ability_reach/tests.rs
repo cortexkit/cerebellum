@@ -7,6 +7,7 @@ use crate::ability_grants::{
     turn_on::AbilityVersion, AbilityGrants, GrantRow, InvocationGuard, Picks, Reach,
 };
 use crate::CancelHandle;
+use cerebellum_computer::audit::AuditToken;
 #[cfg(windows)]
 use cerebellum_computer::platform::windows::identity::Principal;
 use cerebellum_computer::platform::TargetResolution;
@@ -664,12 +665,19 @@ async fn open_app_audit_handoff_releases_the_reservation_when_the_waiter_is_drop
 
 #[test]
 fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
-    use crate::computer_capability::audit_thread::LIST_APPS_AUDIT;
+    use crate::computer_capability::audit_thread::{self, LIST_APPS_AUDIT};
     use cerebellum_computer::app_state::image::ImageCustody;
     use cerebellum_computer::app_state::{AuditImageCustody, ReadStateSummary};
-    use cerebellum_computer::audit::{ComputerPlaneDescriptor, ObservationState};
+    use cerebellum_computer::audit::{
+        ComputerPlaneDescriptor, ObservationState, AUDIT_LOCK_WAIT_CAP,
+    };
     use cerebellum_computer::grounding::ContainmentRung;
     let (plane, _) = rig();
+    let mut final_writer = audit_token(
+        &plane,
+        std::time::Instant::now() + crate::test_support::HANG_GUARD,
+    );
+    let committed = commit_test_action(&mut final_writer, desk::grant());
     let audit = Arc::clone(&plane.audit);
     let (holding, held) = std::sync::mpsc::channel();
     let (release, stalled) = std::sync::mpsc::channel();
@@ -693,6 +701,7 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
         let (list_entering, list_entered) = std::sync::mpsc::channel();
         let (token_entering, token_entered) = std::sync::mpsc::channel();
         let (image_entering, image_entered) = std::sync::mpsc::channel();
+        let (final_entering, final_entered) = std::sync::mpsc::channel();
         let token_audit = Arc::clone(&plane.audit);
         let image_audit = Arc::clone(&plane.audit);
         runtime.spawn(LIST_APPS_AUDIT.scope(
@@ -711,9 +720,10 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
             },
         ));
         runtime.spawn_blocking(move || {
-            let mut token = super::super::AuditToken::new(
+            let mut token = audit_thread::token(
                 token_audit,
                 Arc::new(cerebellum_computer::dispatch::OpenGate),
+                std::time::Instant::now() + crate::test_support::HANG_GUARD,
             );
             token_entering.send(()).unwrap();
             token.reserve_ahead(
@@ -728,6 +738,7 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
         runtime.spawn_blocking(move || {
             let mut custody = AuditImageCustody {
                 audit: &image_audit,
+                audit_deadline: None,
                 identity: desk::identity(),
                 now_ms: 0,
                 summary: ReadStateSummary {
@@ -741,7 +752,15 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
             image_entering.send(()).unwrap();
             custody.reserve()
         });
-        for entered in [list_entered, token_entered, image_entered] {
+        runtime.spawn_blocking(move || {
+            final_entering.send(()).unwrap();
+            final_writer.finalize_dispatched(
+                committed,
+                br#"{"outcome":"completed"}"#.to_vec(),
+                Vec::new(),
+            )
+        });
+        for entered in [list_entered, token_entered, image_entered, final_entered] {
             entered
                 .recv_timeout(crate::test_support::HANG_GUARD)
                 .unwrap();
@@ -749,7 +768,9 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
         drop(runtime);
         dropped.send(()).unwrap();
     });
-    let shutdown = runtime_dropped.recv_timeout(Duration::from_secs(2));
+    // Include time to start the runtime and allow for scheduler jitter around
+    // the two-second acquisition cap. The audit lock stays held throughout.
+    let shutdown = runtime_dropped.recv_timeout(AUDIT_LOCK_WAIT_CAP + Duration::from_secs(1));
     release.send(()).unwrap();
     owner.join().unwrap();
     holder_finished
@@ -761,4 +782,215 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
         Ok(()),
         "runtime drop waited for the computer audit lock"
     );
+}
+
+#[test]
+fn open_app_audit_concurrent_actions_wait_for_a_brief_writer() {
+    use cerebellum_computer::audit::ActuationAudit;
+    let (plane, _) = rig();
+    let until = || std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    let mut first = audit_token(&plane, until());
+    let mut second = audit_token(&plane, until());
+    let first_commit = commit_test_action(&mut first, desk::grant());
+    let (holding, held) = std::sync::mpsc::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        first
+            .with_audit(|audit| {
+                holding.send(()).unwrap();
+                stalled
+                    .recv_timeout(crate::test_support::HANG_GUARD)
+                    .unwrap();
+                audit.finalize_dispatched(
+                    first_commit,
+                    br#"{"outcome":"completed"}"#.to_vec(),
+                    Vec::new(),
+                )
+            })
+            .unwrap();
+    });
+    held.recv_timeout(crate::test_support::HANG_GUARD).unwrap();
+    let (starting, started) = std::sync::mpsc::channel();
+    let (result, finished) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut other = desk::grant();
+        other.pid += 1;
+        other.bundle_identity = "com.example.Other".into();
+        let descriptor = action_descriptor();
+        starting.send(()).unwrap();
+        let outcome = second
+            .reserve_actuation(desk::identity(), descriptor.clone())
+            .and_then(|handle| second.commit_intent(handle, &descriptor, &test_intent(other)))
+            .and_then(|token| {
+                second.finalize_dispatched(
+                    token,
+                    br#"{"outcome":"completed"}"#.to_vec(),
+                    Vec::new(),
+                )
+            });
+        result.send(outcome).unwrap();
+    });
+    started
+        .recv_timeout(crate::test_support::HANG_GUARD)
+        .unwrap();
+    let while_held = finished.recv_timeout(Duration::from_millis(25));
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    reader.join().unwrap();
+    assert_eq!(
+        while_held,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "the second action failed without waiting for the first"
+    );
+    assert_eq!(finished.recv().unwrap(), Ok(()));
+    assert_eq!(
+        super::super::lock_audit(&plane.audit)
+            .journal()
+            .unfinalized_dispatch_count(),
+        0
+    );
+}
+
+#[test]
+fn open_app_audit_final_lands_after_the_lock_wait_expires() {
+    use cerebellum_computer::audit::{
+        ActuationAudit, ActuationOutcome, ComputerAuditError, ComputerJournalCodec, FrontingRecord,
+        FrontingRecordMode, FrontingRecordPurpose, FrontingRecordRestore, FrontingRecordScope,
+    };
+    use cerebellum_core::journal::LifecycleState;
+    for typed in [false, true] {
+        let (plane, _) = rig();
+        let mut writer = audit_token(
+            &plane,
+            std::time::Instant::now() + crate::test_support::HANG_GUARD,
+        );
+        let committed = commit_test_action(&mut writer, desk::grant());
+        let id = committed.action_obligation_id();
+        let held = super::super::lock_audit(&plane.audit);
+        let audit = plane.audit.clone();
+        let (result, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let mut writer = super::super::audit_thread::token(
+                audit,
+                Arc::new(cerebellum_computer::dispatch::OpenGate),
+                start + Duration::from_millis(100),
+            );
+            let finalized = if typed {
+                let _fronting = FrontingRecordScope::new(|| {
+                    Some(FrontingRecord {
+                        mode: FrontingRecordMode::Background,
+                        fronted: true,
+                        purpose: FrontingRecordPurpose::NeedsFront,
+                        restore: FrontingRecordRestore::Restored,
+                        not_fronted_reason: None,
+                        person_input_during_fronting: false,
+                        preview_frames: 0,
+                    })
+                });
+                writer.finalize_outcome(
+                    committed,
+                    &ActuationOutcome::NoAction {
+                        refusal: cerebellum_computer::dispatch::DispatchError::DispatchStopped,
+                    },
+                    &Default::default(),
+                )
+            } else {
+                writer.finalize_dispatched(
+                    committed,
+                    br#"{"outcome":"completed"}"#.to_vec(),
+                    Vec::new(),
+                )
+            };
+            result.send((finalized, start.elapsed())).unwrap();
+        });
+        let while_held = finished.recv_timeout(Duration::from_secs(1));
+        assert_eq!(
+            held.read_obligation_audit(id).unwrap().lifecycle,
+            LifecycleState::Dispatched
+        );
+        drop(held);
+        worker.join().unwrap();
+        let (result, elapsed) = while_held.expect("the worker kept waiting for the lock");
+        assert_eq!(result, Err(ComputerAuditError::BindingUnavailable));
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let audit = super::super::lock_audit(&plane.audit);
+            if audit.read_obligation_audit(id).unwrap().lifecycle == LifecycleState::Finalized {
+                let entry =
+                    ComputerJournalCodec::decode_entry(&audit.journal().export_bytes()).unwrap();
+                let result =
+                    serde_json::from_value::<Vec<u8>>(entry["completed_result"].clone()).unwrap();
+                let result = serde_json::from_slice::<Value>(&result).unwrap();
+                if typed {
+                    assert_eq!(result["outcome"], "no_action");
+                    assert_eq!(result["fronting"]["restore"], "restored");
+                } else {
+                    assert_eq!(result["outcome"], "completed");
+                }
+                break;
+            }
+            drop(audit);
+            assert!(
+                std::time::Instant::now() < end,
+                "the final was lost after the lock wait expired"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "finalization deferred without waiting for the lock"
+        );
+    }
+}
+
+fn audit_token(
+    plane: &Plane,
+    deadline: std::time::Instant,
+) -> AuditToken<
+    desk::TestRedactor,
+    cerebellum_core::journal::ValidatedSeverityTaxonomy,
+    cerebellum_core::journal::InMemoryJournalStorage,
+> {
+    super::super::audit_thread::token(
+        plane.audit.clone(),
+        Arc::new(cerebellum_computer::dispatch::OpenGate),
+        deadline,
+    )
+}
+
+fn action_descriptor() -> cerebellum_computer::audit::ComputerPlaneDescriptor {
+    use cerebellum_computer::audit::{ComputerPlaneDescriptor, ObservationState};
+    use cerebellum_computer::grounding::ContainmentRung;
+    ComputerPlaneDescriptor::new(
+        ComputerCapability::PressElement,
+        ContainmentRung::PidStructural,
+        ObservationState::HumanUnobserved,
+    )
+}
+
+fn test_intent(grant: ProcessGrant) -> cerebellum_computer::audit::ActuationIntent {
+    cerebellum_computer::audit::ActuationIntent {
+        element: None,
+        action: "press_element".into(),
+        grant_identity: grant,
+    }
+}
+
+fn commit_test_action(
+    token: &mut AuditToken<
+        desk::TestRedactor,
+        cerebellum_core::journal::ValidatedSeverityTaxonomy,
+        cerebellum_core::journal::InMemoryJournalStorage,
+    >,
+    grant: ProcessGrant,
+) -> cerebellum_core::journal::DispatchCommitmentToken {
+    use cerebellum_computer::audit::ActuationAudit;
+    let descriptor = action_descriptor();
+    let reservation = token
+        .reserve_actuation(desk::identity(), descriptor.clone())
+        .unwrap();
+    token
+        .commit_intent(reservation, &descriptor, &test_intent(grant))
+        .unwrap()
 }

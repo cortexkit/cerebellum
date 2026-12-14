@@ -2,7 +2,8 @@
 
 use super::*;
 use cerebellum_computer::audit::{
-    ComputerPlaneDescriptor, ObservationState, SharedAudit, TypedCaptureDispatch,
+    note_reservation_cleanup_failure, AuditToken, ComputerAuditError, ComputerPlaneDescriptor,
+    ObservationState, SharedAudit, TypedCaptureDispatch,
 };
 use cerebellum_computer::grounding::ContainmentRung;
 
@@ -25,6 +26,48 @@ pub(super) async fn run<T: Send + 'static>(
     })
     .ok()?;
     receive.await.ok()
+}
+
+pub(super) fn token<R, T, S>(
+    audit: SharedAudit<R, T, S>,
+    gate: Arc<dyn cerebellum_computer::dispatch::MutationGate>,
+    deadline: std::time::Instant,
+) -> AuditToken<R, T, S>
+where
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+{
+    AuditToken::on_runtime(audit, gate, deadline, |audit, finish| {
+        spawn("computer-audit-final", move || {
+            if finish(&mut lock_audit(&audit)).is_err() {
+                note_reservation_cleanup_failure();
+            }
+        })
+        .map_err(|_| ComputerAuditError::BindingUnavailable)
+    })
+}
+
+pub(super) async fn reserve_actuation<R, T, S>(
+    mut token: AuditToken<R, T, S>,
+    identity: JournalIdentity,
+    request: DispatchRequest,
+    work: quarantine::CallWork,
+) -> Option<(AuditToken<R, T, S>, DispatchRequest)>
+where
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let _work = work;
+        cerebellum_computer::dispatch::reserve_actuation_ahead(&mut token, identity, &request)
+            .ok()?;
+        Some((token, request))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(all(test, ability_package_host_reviewed))]

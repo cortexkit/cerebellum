@@ -11,8 +11,9 @@
 //! stopped, so a worker that resumes after its call's terminal decision
 //! records that nothing was sent instead of sending it.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use cerebellum_core::journal::redaction::Redactor;
 use cerebellum_core::journal::severity::SeverityTaxonomy;
@@ -22,8 +23,8 @@ use cerebellum_core::journal::{
 };
 
 use super::{
-    ActuationIntent, ActuationOutcome, ComputerAudit, ComputerAuditError, ComputerCapability,
-    ComputerPlaneDescriptor,
+    actuation_outcome_material, ActuationIntent, ActuationOutcome, ComputerAudit,
+    ComputerAuditError, ComputerCapability, ComputerPlaneDescriptor,
 };
 use crate::dispatch::{DispatchError, MutationGate, OpenGate};
 use crate::platform::input_route::InputRouteEvidence;
@@ -154,15 +155,48 @@ where
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A runtime-owned worker must not wait behind a stalled audit writer: Tokio
-/// joins its started blocking work during shutdown.
-pub(crate) fn try_lock_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+/// A runtime-owned worker must not wait indefinitely behind a stalled audit
+/// writer: Tokio joins its started blocking work during shutdown.
+pub const AUDIT_LOCK_WAIT_CAP: Duration = Duration::from_secs(2);
+const AUDIT_LOCK_RETRY: Duration = Duration::from_millis(1);
+
+pub(crate) fn lock_audit_until<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
     audit: &SharedAudit<R, T, S>,
+    deadline: Option<Instant>,
 ) -> Result<MutexGuard<'_, ComputerAudit<R, T, S>>, ComputerAuditError> {
-    match audit.try_lock() {
-        Ok(audit) => Ok(audit),
-        Err(std::sync::TryLockError::Poisoned(err)) => Ok(err.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => Err(ComputerAuditError::BindingUnavailable),
+    let cap = Instant::now() + AUDIT_LOCK_WAIT_CAP;
+    let end = deadline.map_or(cap, |deadline| cap.min(deadline));
+    loop {
+        match audit.try_lock() {
+            Ok(audit) => return Ok(audit),
+            Err(std::sync::TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ComputerAuditError::BindingUnavailable);
+                }
+                std::thread::sleep(remaining.min(AUDIT_LOCK_RETRY));
+            }
+        }
+    }
+}
+
+type Cleanup<R, T, S> =
+    Box<dyn FnOnce(&mut ComputerAudit<R, T, S>) -> Result<(), ComputerAuditError> + Send + 'static>;
+type DeferCleanup<R, T, S> =
+    fn(SharedAudit<R, T, S>, Cleanup<R, T, S>) -> Result<(), ComputerAuditError>;
+
+enum Finalization {
+    Recorded,
+    Deferred,
+}
+
+impl Finalization {
+    fn confirmed(&self) -> Result<(), ComputerAuditError> {
+        match self {
+            Self::Recorded => Ok(()),
+            Self::Deferred => Err(ComputerAuditError::BindingUnavailable),
+        }
     }
 }
 
@@ -170,9 +204,8 @@ pub(crate) fn try_lock_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage
 /// under its own short lock, with the commit gated by the call's
 /// [`MutationGate`].
 ///
-/// A step that finalizes an obligation this token already finalized is a
-/// no-op, so a worker's cleanup path cannot turn a recorded outcome into a
-/// journal error.
+/// A repeated finalization never queues a second write. An enqueued write
+/// is not yet a durable result, so the caller still gets audit unavailable.
 pub struct AuditToken<R, T, S>
 where
     R: Redactor,
@@ -181,14 +214,16 @@ where
 {
     audit: SharedAudit<R, T, S>,
     gate: Arc<dyn MutationGate>,
+    deadline: Option<Instant>,
+    defer_cleanup: Option<DeferCleanup<R, T, S>>,
     reserved_ahead: Option<(ReservationHandle, ComputerPlaneDescriptor)>,
-    finalized: BTreeSet<ActionObligationId>,
+    finalized: BTreeMap<ActionObligationId, Finalization>,
 }
 
 impl<R: Redactor, T: SeverityTaxonomy, S: JournalStorage> Drop for AuditToken<R, T, S> {
     fn drop(&mut self) {
         // A dropped pre-dispatch future did not consume its reservation.
-        // Try to close it as stopped; a committed intent stays the dispatcher's
+        // Close it as stopped; a committed intent stays the dispatcher's
         // responsibility. Explicit refusal paths can also report the error.
         let _ = self.release_unused(&DispatchError::DispatchStopped);
     }
@@ -200,13 +235,31 @@ where
     T: SeverityTaxonomy,
     S: JournalStorage,
 {
+    /// For callers on standalone threads that can wait for cleanup without
+    /// holding up an async runtime's shutdown.
     pub fn new(audit: SharedAudit<R, T, S>, gate: Arc<dyn MutationGate>) -> Self {
         Self {
             audit,
             gate,
+            deadline: None,
+            defer_cleanup: None,
             reserved_ahead: None,
-            finalized: BTreeSet::new(),
+            finalized: BTreeMap::new(),
         }
+    }
+
+    /// A runtime-owned worker can wait for ordinary contention, but must
+    /// hand a stalled finalization to a writer outside the runtime.
+    pub fn on_runtime(
+        audit: SharedAudit<R, T, S>,
+        gate: Arc<dyn MutationGate>,
+        deadline: Instant,
+        defer_cleanup: DeferCleanup<R, T, S>,
+    ) -> Self {
+        let mut token = Self::new(audit, gate);
+        token.deadline = Some(deadline);
+        token.defer_cleanup = Some(defer_cleanup);
+        token
     }
 
     pub fn gate(&self) -> &Arc<dyn MutationGate> {
@@ -219,16 +272,40 @@ where
         &self,
         step: impl FnOnce(&mut ComputerAudit<R, T, S>) -> Result<X, ComputerAuditError>,
     ) -> Result<X, ComputerAuditError> {
-        let mut audit = try_lock_audit(&self.audit)?;
+        let mut audit = lock_audit_until(&self.audit, self.deadline)?;
         step(&mut audit)
     }
 
-    fn with_audit_cleanup<X>(
-        &self,
-        step: impl FnOnce(&mut ComputerAudit<R, T, S>) -> Result<X, ComputerAuditError>,
-    ) -> Result<X, ComputerAuditError> {
-        self.with_audit(step)
-            .inspect_err(|_| note_reservation_cleanup_failure())
+    fn finish(
+        &mut self,
+        id: ActionObligationId,
+        step: impl FnOnce(&mut ComputerAudit<R, T, S>) -> Result<(), ComputerAuditError>
+            + Send
+            + 'static,
+    ) -> Result<(), ComputerAuditError> {
+        if let Some(finalization) = self.finalized.get(&id) {
+            return finalization.confirmed();
+        }
+        let finalization = if let Some(defer) = self.defer_cleanup {
+            match lock_audit_until(&self.audit, self.deadline) {
+                Ok(mut audit) => {
+                    step(&mut audit).inspect_err(|_| note_reservation_cleanup_failure())?;
+                    Finalization::Recorded
+                }
+                Err(_) => {
+                    note_reservation_cleanup_failure();
+                    defer(Arc::clone(&self.audit), Box::new(step))?;
+                    Finalization::Deferred
+                }
+            }
+        } else {
+            step(&mut lock_audit(&self.audit))
+                .inspect_err(|_| note_reservation_cleanup_failure())?;
+            Finalization::Recorded
+        };
+        let result = finalization.confirmed();
+        self.finalized.insert(id, finalization);
+        result
     }
 
     /// Reserve the actuation's journal entry before the blocking worker
@@ -312,15 +389,11 @@ where
         completed_result: Vec<u8>,
         final_context: Vec<u8>,
     ) -> Result<(), ComputerAuditError> {
-        let id = token.action_obligation_id();
-        if self.finalized.contains(&id) {
-            return Ok(());
-        }
-        self.with_audit_cleanup(|audit| {
-            audit.finalize_dispatched(token, completed_result, final_context)
-        })?;
-        self.finalized.insert(id);
-        Ok(())
+        self.finish(token.action_obligation_id(), move |audit| {
+            audit
+                .finalize_dispatched(token, completed_result, final_context)
+                .map(drop)
+        })
     }
 
     pub fn finalize_rejected(
@@ -328,13 +401,11 @@ where
         handle: ReservationHandle,
         rejection_material: Vec<u8>,
     ) -> Result<(), ComputerAuditError> {
-        let id = handle.action_obligation_id();
-        if self.finalized.contains(&id) {
-            return Ok(());
-        }
-        self.with_audit_cleanup(|audit| audit.finalize_rejected(handle, rejection_material))?;
-        self.finalized.insert(id);
-        Ok(())
+        self.finish(handle.action_obligation_id(), move |audit| {
+            audit
+                .finalize_rejected(handle, rejection_material)
+                .map(drop)
+        })
     }
 }
 
@@ -385,15 +456,14 @@ where
         outcome: &ActuationOutcome,
         routes: &InputRouteEvidence,
     ) -> Result<(), ComputerAuditError> {
-        let id = token.action_obligation_id();
-        if self.finalized.contains(&id) {
-            return Ok(());
-        }
-        self.with_audit_cleanup(|audit| {
-            audit.finalize_actuation_outcome_with_routes(token, outcome, routes)
-        })?;
-        self.finalized.insert(id);
-        Ok(())
+        // Fronting evidence comes from the platform worker's thread-local
+        // scope. Capture it before this write can move to the audit thread.
+        let material = actuation_outcome_material(outcome, routes)?;
+        self.finish(token.action_obligation_id(), move |audit| {
+            audit
+                .finalize_dispatched(token, material, Vec::new())
+                .map(drop)
+        })
     }
 
     fn finalize_no_action(
@@ -401,12 +471,11 @@ where
         handle: ReservationHandle,
         refusal: &DispatchError,
     ) -> Result<(), ComputerAuditError> {
-        let id = handle.action_obligation_id();
-        if self.finalized.contains(&id) {
-            return Ok(());
-        }
-        self.with_audit_cleanup(|audit| audit.finalize_actuation_no_action(handle, refusal))?;
-        self.finalized.insert(id);
-        Ok(())
+        let refusal = refusal.clone();
+        self.finish(handle.action_obligation_id(), move |audit| {
+            audit
+                .finalize_actuation_no_action(handle, &refusal)
+                .map(drop)
+        })
     }
 }

@@ -219,6 +219,7 @@ pub(crate) struct CallWork {
     gate: Arc<dyn MutationGate>,
     process_check: Option<Arc<super::ability_reach::ProcessCheck>>,
     started: Instant,
+    envelope_deadline: Option<Instant>,
     budget: Duration,
     parked: Arc<Mutex<Duration>>,
     lease: Option<Arc<WorkerLease>>,
@@ -243,6 +244,9 @@ impl CallWork {
             terminal,
             cancel: CancelHandle::pending(),
             started: Instant::now(),
+            envelope_deadline: crate::call_context::CALL_DEADLINE
+                .try_with(|end| end.into_std())
+                .ok(),
             budget,
             parked: Arc::new(Mutex::new(Duration::ZERO)),
             lease,
@@ -337,12 +341,12 @@ impl CallWork {
         self.started + self.budget + *self.parked.lock().unwrap()
     }
 
-    /// Capture this on the serving task before enqueuing a worker. Consent
-    /// extends the work budget but not the deadline for the call as a whole.
+    /// Consent extends the work budget but not the deadline for the call as
+    /// a whole. Save the latter on the serving task for blocking workers.
     pub(super) fn dispatch_deadline(&self) -> Instant {
-        crate::call_context::CALL_DEADLINE
-            .try_with(|end| end.into_std().min(self.deadline()))
-            .unwrap_or_else(|_| self.deadline())
+        let work_end = self.deadline();
+        self.envelope_deadline
+            .map_or(work_end, |end| end.min(work_end))
     }
 
     /// Cap this thread's accessibility messages at the call's remaining work

@@ -1818,7 +1818,7 @@ where
     S: cerebellum_core::journal::JournalStorage + Send + 'static,
 {
     use cerebellum_computer::dispatch::{wait_until_predicate, PlatformPredicatePoller};
-    let mut token = super::AuditToken::new(audit, work.gate());
+    let mut token = super::audit_thread::token(audit, work.gate(), work.dispatch_deadline());
     match tokio::task::spawn_blocking(move || {
         let _ax = work.bound_ax();
         let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);

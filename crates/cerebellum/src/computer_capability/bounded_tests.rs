@@ -671,9 +671,11 @@ async fn assert_late_fronting_bind_deadline(
     call.fronting_domain.store(domain, Ordering::Release);
     let watch = crate::terminal_arbiter::hold_watch_for_test(domain, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
-    let work = CallWork::new(Some(call.clone()), work_budget, Some(lease), None);
-    let target = grant(42, EDITOR);
-    let binding = tokio::time::timeout(Duration::from_secs(2), work.bind(&registry, &target));
+    let binding = async {
+        let work = CallWork::new(Some(call.clone()), work_budget, Some(lease), None);
+        let target = grant(42, EDITOR);
+        tokio::time::timeout(Duration::from_secs(2), work.bind(&registry, &target)).await
+    };
     let result = match envelope {
         Some(end) => crate::call_context::CALL_DEADLINE.scope(end, binding).await,
         None => binding.await,
