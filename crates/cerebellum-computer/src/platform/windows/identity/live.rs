@@ -1,32 +1,53 @@
-use super::{shell_image, version::image_version, Principal};
+use super::{shell_image, version::read_image_version, Principal};
 use crate::platform::windows::app_state::windows::{eligible_state, is_default_desktop};
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
 use cerebellum_windows::{
-    desktop_window_numbers, lock_image_file, retain_image_process, window_identity_facts,
+    desk_note, desk_step, desktop_window_numbers, file_change_time, file_identity, lock_image_file,
+    retain_image_process, retain_process_handle_for_image, window_identity_facts, window_owner,
     AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile, ProcessStartTime,
     RetainedProcessHandle, SignerFields, WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 
 mod console_logon;
+mod package;
 use console_logon::ConsoleLogon;
 
-// Do not consume catalog signers until the held-byte and WinTrust leaf
-// binding passes the native cases on both x64 and Arm64 Windows.
-const HELD_CATALOG_PROVEN: bool = false;
+fn classic_owner<T>(
+    package: std::io::Result<bool>,
+    read: impl FnOnce() -> Result<T, IdentityError>,
+) -> Result<Option<T>, IdentityError> {
+    // A same-user process that registers a package (for example a developer-mode
+    // loose registration) whose Install points at a classic app's folder only
+    // removes its own instance from classic resolution; it cannot become a
+    // target or hide a genuine classic instance.
+    if read_fact(package)? {
+        Ok(None)
+    } else {
+        read().map(Some)
+    }
+}
+
+// Verify the signature on the held catalog bytes and require the held image's
+// member hash in that catalog. WinTrust's primary-signer leaf certificate bytes
+// (DER) must exactly match those of the held catalog's signer.
+const HELD_CATALOG_PROVEN: bool = true;
 
 #[derive(Debug)]
 pub enum IdentityError {
     Deadline,
+    ImageHashDeadline,
     ReadingUnavailable,
     SessionWritable,
     ProcessChanged,
@@ -63,10 +84,13 @@ impl LiveIdentity {
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, IdentityError> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|time| !time.is_zero())
-        .ok_or(IdentityError::Deadline)
+    desk_step!(
+        "identity.deadline_check",
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+            .ok_or(IdentityError::Deadline)
+    )
 }
 
 // WinTrust and filesystem opens cannot be cancelled. Keep the worker occupied
@@ -74,6 +98,14 @@ fn remaining(deadline: Instant) -> Result<Duration, IdentityError> {
 fn within_deadline<T: Send + 'static>(
     deadline: Instant,
     work: impl FnOnce() -> Result<T, IdentityError> + Send + 'static,
+) -> Result<T, IdentityError> {
+    within_deadline_tracking(deadline, work, drop)
+}
+
+fn within_deadline_tracking<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> Result<T, IdentityError> + Send + 'static,
+    track_worker: impl FnOnce(std::thread::JoinHandle<()>),
 ) -> Result<T, IdentityError> {
     static OCCUPIED: AtomicBool = AtomicBool::new(false);
     struct Occupied;
@@ -84,25 +116,39 @@ fn within_deadline<T: Send + 'static>(
     }
     remaining(deadline)?;
     if OCCUPIED.swap(true, Ordering::Acquire) {
+        desk_note!(
+            "identity.worker",
+            "occupied by an earlier uncancellable read"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     let occupied = Occupied;
     let (send, receive) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("windows-image-identity".into())
-        .spawn(move || {
-            subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
-            let result = work();
-            drop(occupied);
-            let _ = send.send(result);
-        })
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
-    let result = receive
-        .recv_timeout(remaining(deadline)?)
-        .map_err(|error| match error {
-            std::sync::mpsc::RecvTimeoutError::Timeout => IdentityError::Deadline,
-            std::sync::mpsc::RecvTimeoutError::Disconnected => IdentityError::ReadingUnavailable,
-        })?;
+    let worker = move || {
+        subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
+        let result = desk_step!("identity.worker.read", work());
+        drop(occupied);
+        let _ = send.send(result);
+    };
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    let worker = cerebellum_windows::desk_trace::carry(worker);
+    let worker = desk_step!(
+        "identity.worker.spawn",
+        std::thread::Builder::new()
+            .name("windows-image-identity".into())
+            .spawn(worker)
+    )
+    .map_err(|_| IdentityError::ReadingUnavailable)?;
+    track_worker(worker);
+    let timeout = remaining(deadline)?;
+    let result = desk_step!(
+        "identity.worker.recv_timeout",
+        receive.recv_timeout(timeout)
+    )
+    .map_err(|error| match error {
+        std::sync::mpsc::RecvTimeoutError::Timeout => IdentityError::Deadline,
+        std::sync::mpsc::RecvTimeoutError::Disconnected => IdentityError::ReadingUnavailable,
+    })?;
     remaining(deadline)?;
     result
 }
@@ -112,25 +158,99 @@ pub(in crate::platform::windows) fn retained_identity(
     deadline: Instant,
 ) -> Result<(RetainedProcessHandle, LiveIdentity), IdentityError> {
     within_deadline(deadline, move || {
-        let identity = read_identity(&process, deadline)?;
-        Ok((process, identity))
+        let limited = retain_limited(process.pid())?;
+        check_process_object(&limited, &process)?;
+        classic_owner(package::read(&limited), || {
+            read_identity(&process, deadline)
+        })?
+        .map(|identity| (process, identity))
+        .ok_or(IdentityError::ReadingUnavailable)
     })
 }
 
 pub fn live_identity(pid: u32, deadline: Instant) -> Result<LiveIdentity, IdentityError> {
-    within_deadline(deadline, move || {
-        let process = retain_image_process(pid).map_err(|_| IdentityError::ReadingUnavailable)?;
-        read_identity(&process, deadline)
-    })
+    within_deadline(deadline, move || read_live_identity(pid, deadline))
+}
+
+/// Return the exact worker handle so the desk probe can check that a timed-out
+/// attempt has exited before retrying. This does not start any additional work.
+#[cfg(feature = "desk-probe")]
+pub fn live_identity_for_desk_probe(
+    pid: u32,
+    deadline: Instant,
+) -> (
+    Result<LiveIdentity, IdentityError>,
+    Option<std::thread::JoinHandle<()>>,
+) {
+    let mut worker = None;
+    let result = within_deadline_tracking(
+        deadline,
+        move || read_live_identity(pid, deadline),
+        |handle| worker = Some(handle),
+    );
+    (result, worker)
+}
+
+fn read_live_identity(pid: u32, deadline: Instant) -> Result<LiveIdentity, IdentityError> {
+    let limited = retain_limited(pid)?;
+    classic_owner(package::read(&limited), || {
+        read_classic_identity(&limited, pid, deadline)
+    })?
+    .ok_or(IdentityError::ReadingUnavailable)
+}
+
+fn retain_limited(pid: u32) -> Result<RetainedProcessHandle, IdentityError> {
+    desk_step!(
+        "identity.OpenProcess(limited)",
+        retain_process_handle_for_image(pid)
+    )
+    .map_err(|_| IdentityError::ReadingUnavailable)
+}
+
+fn check_process_object(
+    limited: &RetainedProcessHandle,
+    mapping: &RetainedProcessHandle,
+) -> Result<(), IdentityError> {
+    if !limited.same_process_object(mapping) {
+        return Err(IdentityError::ProcessChanged);
+    }
+    Ok(())
+}
+
+fn read_classic_identity(
+    limited: &RetainedProcessHandle,
+    pid: u32,
+    deadline: Instant,
+) -> Result<LiveIdentity, IdentityError> {
+    remaining(deadline)?;
+    let process = desk_step!("identity.OpenProcess(mapping)", retain_image_process(pid))
+        .map_err(|_| IdentityError::ReadingUnavailable)?;
+    check_process_object(limited, &process)?;
+    read_identity(&process, deadline)
 }
 
 fn current_generation(process: &RetainedProcessHandle) -> Result<u64, IdentityError> {
-    if !process.process_wait_pending() {
+    let exit = desk_step!(
+        "identity.WaitForSingleObject",
+        process.wait_for_exit_signal(0)
+    );
+    generation_from_observations(exit, || process.creation_time())
+}
+
+fn generation_from_observations(
+    exit: std::io::Result<bool>,
+    creation_time: impl FnOnce() -> ProcessStartTime,
+) -> Result<u64, IdentityError> {
+    if exit.map_err(|_| IdentityError::ReadingUnavailable)? {
+        desk_note!("identity.generation", "process handle signalled exit");
         return Err(IdentityError::ProcessChanged);
     }
-    match process.creation_time() {
+    match creation_time() {
         ProcessStartTime::Started(generation) => Ok(generation),
-        _ => Err(IdentityError::ReadingUnavailable),
+        _error => {
+            desk_note!("identity.generation", "creation time not read: {_error:?}");
+            Err(IdentityError::ReadingUnavailable)
+        }
     }
 }
 
@@ -138,8 +258,7 @@ fn mapped_id(
     process: &RetainedProcessHandle,
     file: &LockedImageFile,
 ) -> Result<FileIdentity, IdentityError> {
-    match process
-        .image_mapping(file)
+    match desk_step!("identity.image_mapping", process.image_mapping(file))
         .map_err(|_| IdentityError::ReadingUnavailable)?
     {
         ImageMappingReading::SameFile(id) => Ok(id),
@@ -152,24 +271,29 @@ fn read_identity(
     deadline: Instant,
 ) -> Result<LiveIdentity, IdentityError> {
     remaining(deadline)?;
-    let generation = current_generation(process)?;
-    let path = process
-        .image_path()
+    let generation = desk_step!("identity.initial_generation", current_generation(process))?;
+    let path = desk_step!("identity.QueryFullProcessImageNameW", process.image_path())
         .map_err(|_| IdentityError::ReadingUnavailable)?;
-    let image_name = image_name(&path)?;
+    let image_name = desk_step!("identity.image_name", image_name(&path))?;
     if shell_image(&image_name) {
         return Err(IdentityError::Shell);
     }
-    let file = lock_image_file(&path).map_err(|_| IdentityError::ReadingUnavailable)?;
-    let file_id = mapped_id(process, &file)?;
-    let image_path = file
-        .final_path()
+    let file = desk_step!("identity.lock_image_file", lock_image_file(&path))
         .map_err(|_| IdentityError::ReadingUnavailable)?;
-    if shell_image(&self::image_name(&image_path)?) {
+    let file_id = desk_step!("identity.initial_mapped_file", mapped_id(process, &file))?;
+    let image_path = desk_step!("identity.GetFinalPathNameByHandleW", file.final_path())
+        .map_err(|_| IdentityError::ReadingUnavailable)?;
+    if shell_image(&desk_step!(
+        "identity.final_image_name",
+        self::image_name(&image_path)
+    )?) {
         return Err(IdentityError::Shell);
     }
 
-    let mut image = read_image(&file)?;
+    let mut image = read_image(&file, deadline).map_err(|error| match error {
+        IdentityError::ImageHashDeadline => IdentityError::Deadline,
+        other => other,
+    })?;
     // Package metadata alone does not bind the AUMID to a sealed executable.
     let (principal, session_writable) = file_principal(
         &file,
@@ -179,7 +303,12 @@ fn read_identity(
         super::APP_IDENTITY_REVIEW.is_some(),
     )?;
     remaining(deadline)?;
-    if mapped_id(process, &file)? != file_id || current_generation(process)? != generation {
+    if desk_step!("identity.recheck_mapped_file", mapped_id(process, &file))? != file_id {
+        desk_note!("identity.recheck_mapped_file", "mapped file changed");
+        return Err(IdentityError::ProcessChanged);
+    }
+    if desk_step!("identity.recheck_generation", current_generation(process))? != generation {
+        desk_note!("identity.recheck_generation", "creation time changed");
         return Err(IdentityError::ProcessChanged);
     }
     let display_name = image
@@ -199,30 +328,58 @@ fn read_identity(
 }
 
 struct ReadImage {
-    bytes: Vec<u8>,
+    sha256: [u8; 32],
     version: super::version::VersionFacts,
 }
 
-fn read_image(file: &LockedImageFile) -> Result<ReadImage, IdentityError> {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::platform::windows) struct ImageStamp {
+    pub id: FileIdentity,
+    len: u64,
+    last_write_time: u64,
+    change_time: i64,
+}
+
+impl ImageStamp {
+    pub(in crate::platform::windows) fn read(file: &File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            id: file_identity(file)?,
+            len: metadata.len(),
+            last_write_time: metadata.last_write_time(),
+            change_time: file_change_time(file)?,
+        })
+    }
+}
+
+fn read_image(file: &LockedImageFile, deadline: Instant) -> Result<ReadImage, IdentityError> {
+    read_image_with(
+        file,
+        &mut ImageHash::default(),
+        || Instant::now() < deadline,
+        ImageStamp::read,
+    )
+}
+
+fn read_image_with(
+    file: &LockedImageFile,
+    hash: &mut ImageHash,
+    mut has_time: impl FnMut() -> bool,
+    mut stamp: impl FnMut(&File) -> std::io::Result<ImageStamp>,
+) -> Result<ReadImage, IdentityError> {
     let mut reader = file.read_only_handle();
-    let metadata = reader
-        .metadata()
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
-    if metadata.len() > MAX_IMAGE_BYTES {
+    let metadata = read_fact(desk_step!("image.metadata", stamp(reader)))?;
+    hash.retain_stamp(metadata);
+    if metadata.len > MAX_IMAGE_BYTES {
+        desk_note!("image.metadata", "image exceeds byte bound");
         return Err(IdentityError::ReadingUnavailable);
     }
-    let mut bytes = Vec::new();
-    reader
-        .seek(SeekFrom::Start(0))
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
-    reader
-        .take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| IdentityError::ReadingUnavailable)?;
-    if bytes.len() as u64 != metadata.len() {
-        return Err(IdentityError::ReadingUnavailable);
-    }
-    let version = image_version(&bytes).map_err(|()| IdentityError::ReadingUnavailable)?;
+    check_hash_deadline(&mut has_time)?;
+    let version = desk_step!(
+        "image.parse_version",
+        read_image_version(&mut reader, metadata.len as usize)
+            .map_err(|()| IdentityError::ReadingUnavailable)
+    )?;
     if version
         .original_filename
         .as_deref()
@@ -230,7 +387,78 @@ fn read_image(file: &LockedImageFile) -> Result<ReadImage, IdentityError> {
     {
         return Err(IdentityError::Shell);
     }
-    Ok(ReadImage { bytes, version })
+    let sha256 = desk_step!(
+        "image.hash",
+        hash.advance(reader, metadata.len, &mut has_time)
+    )?;
+    if read_fact(desk_step!("image.recheck_metadata", stamp(reader)))? != metadata {
+        *hash = ImageHash::default();
+        desk_note!(
+            "image.recheck_metadata",
+            "held image id, size, write time or change time changed"
+        );
+        return Err(IdentityError::ProcessChanged);
+    }
+    check_hash_deadline(&mut has_time)?;
+    Ok(ReadImage { sha256, version })
+}
+
+#[cfg(test)]
+pub(in crate::platform::windows) fn read_image_hash_for_test(
+    file: &LockedImageFile,
+    hash: &mut ImageHash,
+    has_time: impl FnMut() -> bool,
+) -> Result<[u8; 32], IdentityError> {
+    read_image_with(file, hash, has_time, ImageStamp::read).map(|image| image.sha256)
+}
+
+#[derive(Default)]
+pub(in crate::platform::windows) struct ImageHash {
+    stamp: Option<ImageStamp>,
+    digest: Sha256,
+    offset: u64,
+}
+
+impl ImageHash {
+    fn retain_stamp(&mut self, stamp: ImageStamp) {
+        if self.stamp != Some(stamp) {
+            *self = Self {
+                stamp: Some(stamp),
+                ..Self::default()
+            };
+        }
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    fn advance(
+        &mut self,
+        mut reader: impl Read + Seek,
+        len: u64,
+        mut has_time: impl FnMut() -> bool,
+    ) -> Result<[u8; 32], IdentityError> {
+        check_hash_deadline(&mut has_time)?;
+        read_fact(reader.seek(SeekFrom::Start(self.offset)))?;
+        let mut buf = [0; 64 * 1024];
+        while self.offset < len {
+            check_hash_deadline(&mut has_time)?;
+            let count = (len - self.offset).min(buf.len() as u64) as usize;
+            read_fact(reader.read_exact(&mut buf[..count]))?;
+            self.digest.update(&buf[..count]);
+            self.offset += count as u64;
+        }
+        check_hash_deadline(&mut has_time)?;
+        Ok(self.digest.clone().finalize().into())
+    }
+}
+
+fn check_hash_deadline(has_time: &mut impl FnMut() -> bool) -> Result<(), IdentityError> {
+    if !has_time() {
+        return Err(IdentityError::ImageHashDeadline);
+    }
+    Ok(())
 }
 
 fn file_principal(
@@ -242,7 +470,10 @@ fn file_principal(
 ) -> Result<(Principal, bool), IdentityError> {
     remaining(deadline)?;
     let (reading, session_writable) = signer_facts(file, deadline, allow_writable)?;
-    let principal = classic_principal(reading, image_name, image)?;
+    let principal = desk_step!(
+        "image.classic_principal",
+        classic_principal(reading, image_name, image)
+    )?;
     remaining(deadline)?;
     Ok((principal, session_writable))
 }
@@ -253,12 +484,16 @@ fn classic_principal(
     image: &ReadImage,
 ) -> Result<Principal, IdentityError> {
     let unsigned = || Principal::Unsigned {
-        sha256: Sha256::digest(&image.bytes).into(),
+        sha256: image.sha256,
         image_name: image_name.to_owned(),
     };
     let principal = match reading {
         Some(AuthenticodeFacts::Signer(signer)) => {
             if signer.common_name.is_empty() && signer.organization.is_empty() {
+                desk_note!(
+                    "image.classic_principal",
+                    "signer common name and organization both absent"
+                );
                 return Err(IdentityError::ReadingUnavailable);
             }
             match &image.version.original_filename {
@@ -275,7 +510,13 @@ fn classic_principal(
         Some(AuthenticodeFacts::Status(status)) => {
             return Err(IdentityError::AuthenticodeStatus(status))
         }
-        _ => return Err(IdentityError::ReadingUnavailable),
+        _ => {
+            desk_note!(
+                "image.classic_principal",
+                "no bound signer for the held image"
+            );
+            return Err(IdentityError::ReadingUnavailable);
+        }
     };
     Ok(principal)
 }
@@ -309,9 +550,17 @@ fn signer_facts(
     deadline: Instant,
     allow_writable: bool,
 ) -> Result<(Option<AuthenticodeFacts>, bool), IdentityError> {
-    let logon = ConsoleLogon::read(deadline, HELD_CATALOG_PROVEN)?;
-    let facts = signer_facts_with_logon(file, deadline, &logon, allow_writable)?;
-    facts_after_console_recheck(facts, || logon.recheck())
+    let logon = desk_step!(
+        "signer.ConsoleLogon::read",
+        ConsoleLogon::read(deadline, HELD_CATALOG_PROVEN)
+    )?;
+    let facts = desk_step!(
+        "signer.read_target",
+        signer_facts_with_logon(file, deadline, &logon, allow_writable)
+    )?;
+    facts_after_console_recheck(facts, || {
+        desk_step!("signer.ConsoleLogon::recheck", logon.recheck())
+    })
 }
 
 fn facts_after_console_recheck<T>(
@@ -324,9 +573,24 @@ fn facts_after_console_recheck<T>(
 
 fn require_catalog_context(has_matches: bool, proven: bool) -> Result<(), IdentityError> {
     if has_matches && !proven {
+        desk_note!(
+            "signer.require_catalog_context",
+            "catalog membership found; held-catalog proof is not enabled"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     Ok(())
+}
+
+fn read_catalog_signer<T>(
+    matches: &[T],
+    read: impl FnMut(&T) -> Result<AuthenticodeFacts, IdentityError>,
+) -> Result<Option<SignerFields>, IdentityError> {
+    require_catalog_context(!matches.is_empty(), HELD_CATALOG_PROVEN)?;
+    desk_step!(
+        "signer.image.catalog_consensus",
+        catalog_signer(matches.iter().map(read))
+    )
 }
 
 fn signer_facts_with_logon(
@@ -335,23 +599,43 @@ fn signer_facts_with_logon(
     logon: &ConsoleLogon,
     allow_writable: bool,
 ) -> Result<(Option<AuthenticodeFacts>, bool), IdentityError> {
-    let namespace = read_fact(file.device_namespace())?;
-    let session_writable = logon.executable_namespace_writable(&namespace, allow_writable)?;
+    let namespace = read_fact(desk_step!(
+        "signer.image.device_namespace",
+        file.device_namespace()
+    ))?;
+    let session_writable = desk_step!(
+        "signer.executable_namespace_writable",
+        logon.executable_namespace_writable(&namespace, allow_writable)
+    )?;
     remaining(deadline)?;
-    let embedded = read_fact(namespace.embedded_facts())?;
+    let embedded = read_fact(desk_step!(
+        "signer.image.embedded_facts",
+        namespace.embedded_facts()
+    ))?;
     if !matches!(embedded, AuthenticodeFacts::EmbeddedAbsent) {
         return Ok((Some(embedded), session_writable));
     }
     remaining(deadline)?;
-    let matches = read_fact(namespace.catalog_matches())?;
-    require_catalog_context(!matches.is_empty(), HELD_CATALOG_PROVEN)?;
-    let signer = catalog_signer(matches.iter().map(|member| {
+    let matches = read_fact(desk_step!(
+        "signer.image.catalog_matches",
+        namespace.catalog_matches()
+    ))?;
+    let signer = read_catalog_signer(&matches, |member| {
         remaining(deadline)?;
-        let catalog = read_fact(member.catalog_namespace())?;
-        logon.require_catalog_namespace(&catalog)?;
+        let catalog = read_fact(desk_step!(
+            "signer.catalog_namespace",
+            member.catalog_namespace()
+        ))?;
+        desk_step!(
+            "signer.require_catalog_namespace",
+            logon.require_catalog_namespace(&catalog)
+        )?;
         remaining(deadline)?;
-        read_fact(namespace.catalog_facts(member, &catalog))
-    }))?;
+        read_fact(desk_step!(
+            "signer.image.catalog_facts",
+            namespace.catalog_facts(member, &catalog)
+        ))
+    })?;
     Ok((signer.map(AuthenticodeFacts::Signer), session_writable))
 }
 
@@ -359,17 +643,18 @@ pub(in crate::platform::windows) fn installed_file_principal(
     file: &LockedImageFile,
     final_path: &Path,
     deadline: Instant,
-) -> Result<(Principal, Option<String>), IdentityError> {
+    hash: &mut ImageHash,
+    allow_writable: bool,
+) -> Result<(Principal, Option<String>, bool), IdentityError> {
     remaining(deadline)?;
-    let name = image_name(final_path)?;
+    let name = desk_step!("installed.image_name", image_name(final_path))?;
     if shell_image(&name) {
         return Err(IdentityError::Shell);
     }
-    let image = read_image(file)?;
-    // Starting an installed executable does not have a running process that
-    // can bound a writable app's approval.
-    let (principal, _) = file_principal(file, &name, &image, deadline, false)?;
-    Ok((principal, image.version.original_filename))
+    let image = read_image_with(file, hash, || Instant::now() < deadline, ImageStamp::read)?;
+    let (principal, session_writable) =
+        file_principal(file, &name, &image, deadline, allow_writable)?;
+    Ok((principal, image.version.original_filename, session_writable))
 }
 
 fn image_name(path: &Path) -> Result<String, IdentityError> {
@@ -456,7 +741,7 @@ impl IdentityInventory {
 }
 
 pub fn identity_inventory(deadline: Instant) -> Result<IdentityInventory, IdentityError> {
-    within_deadline(deadline, move || read_inventory(deadline, None))
+    within_deadline(deadline, move || read_inventory(deadline, None, None))
 }
 
 type ListedIdentity = (u32, LiveIdentity, bool);
@@ -466,41 +751,84 @@ type ListedIdentity = (u32, LiveIdentity, bool);
 pub(crate) fn running_list(deadline: Instant) -> Result<Vec<ListedIdentity>, IdentityError> {
     let progress = Arc::new(Mutex::new(None));
     let worker = Arc::clone(&progress);
-    let result = within_deadline(deadline, move || read_inventory(deadline, Some(&worker)));
+    let result = desk_step!(
+        "running.identity_inventory",
+        within_deadline(deadline, move || read_inventory(
+            deadline,
+            Some(&worker),
+            None
+        ))
+    );
     if !matches!(result, Ok(_) | Err(IdentityError::Deadline)) || !is_default_desktop() {
         return Err(IdentityError::ReadingUnavailable);
     }
     let mut progress = progress
         .lock()
         .map_err(|_| IdentityError::ReadingUnavailable)?;
-    progress.take().ok_or(IdentityError::ReadingUnavailable)
+    desk_step!(
+        "running.identity_progress",
+        progress.take().ok_or(IdentityError::ReadingUnavailable)
+    )
 }
 
 fn read_inventory(
     deadline: Instant,
     listing: Option<&Mutex<Option<Vec<ListedIdentity>>>>,
+    exact_pid: Option<u32>,
 ) -> Result<IdentityInventory, IdentityError> {
     if !is_default_desktop() {
+        desk_note!(
+            "running.input_desktop",
+            "not the Default desktop or desktop read failed"
+        );
         return Err(IdentityError::ReadingUnavailable);
     }
     let mut inventory = IdentityInventory::default();
     let mut windows = BTreeMap::<u32, Vec<WindowIdentityFacts>>::new();
-    for number in desktop_window_numbers().map_err(|_| IdentityError::ReadingUnavailable)? {
+    let numbers = read_fact(desk_step!(
+        "running.EnumDesktopWindows",
+        desktop_window_numbers()
+    ))?;
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    if exact_pid.is_none() {
+        package::trace_window_owners(&numbers, deadline);
+    }
+    for number in numbers {
         remaining(deadline)?;
-        let Ok(root) = window_identity_facts(number) else {
-            inventory.unattributed_windows += 1;
-            continue;
+        let root = desk_step!(
+            "running.window_identity_facts",
+            window_root(
+                exact_pid,
+                || window_owner(number),
+                || window_identity_facts(number)
+            )
+        );
+        let root = match root {
+            Ok(Some(root)) => root,
+            Ok(None) => continue,
+            Err(_) => {
+                inventory.unattributed_windows += 1;
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                if let Ok((pid, _)) = window_owner(number) {
+                    trace_unreadable_owner(pid, None, "window facts unreadable");
+                }
+                continue;
+            }
         };
-        match eligible_state(&root) {
+        match desk_step!("running.eligible_state", eligible_state(&root)) {
             Ok(Some(_)) => (),
             Ok(None) => continue,
             Err(_) => {
                 inventory.unattributed_windows += 1;
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                trace_unreadable_owner(root.pid, None, "window eligibility unreadable");
                 continue;
             }
         }
-        let Ok(pid) = frame_target_pid(&root) else {
+        let Ok(pid) = desk_step!("running.frame_target_pid", frame_target_pid(&root)) else {
             inventory.unattributed_windows += 1;
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            trace_unreadable_owner(root.pid, None, "frame owner unproven");
             continue;
         };
         windows.entry(pid).or_default().push(root);
@@ -513,30 +841,53 @@ fn read_inventory(
     };
     for (pid, roots) in windows {
         remaining(deadline)?;
-        let process = retain_image_process(pid).ok();
-        let path_name = process
-            .as_ref()
-            .and_then(|p| p.image_path().ok())
-            .and_then(|path| image_name(&path).ok());
         let mut names: Vec<_> = roots
             .iter()
             .map(|root| root.title.clone())
             .filter(|title| !title.is_empty())
             .collect();
-        names.extend(path_name);
-        let Some(process) = process else {
-            inventory.unreadable.extend(names);
-            inventory.unattributed_windows += 1;
-            continue;
+        let process = match retain_limited(pid) {
+            Ok(process) => process,
+            Err(_error) => {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                trace_unreadable_owner(pid, None, _error);
+                inventory.unreadable.extend(names);
+                inventory.unattributed_windows += 1;
+                continue;
+            }
         };
-        let identity = match read_identity(&process, deadline) {
-            Ok(identity) => identity,
+        names.extend(
+            process
+                .image_path()
+                .ok()
+                .and_then(|path| image_name(&path).ok()),
+        );
+        let identity = match desk_step!(
+            "running.read_identity",
+            classic_owner(package::read(&process), || read_classic_identity(
+                &process, pid, deadline
+            ))
+        ) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => {
+                // Exclude only the windows still bound to the proven process.
+                // A stale owner observation cannot make an inventory complete.
+                let unchanged = roots.iter().all(|root| {
+                    window_owner(root.number).is_ok_and(|owner| owner == (pid, root.tid))
+                });
+                if !unchanged || current_generation(&process).is_err() {
+                    inventory.unattributed_windows += 1;
+                }
+                continue;
+            }
             Err(IdentityError::Shell) => {
                 inventory.blocked.extend(names);
                 continue;
             }
             Err(IdentityError::Deadline) => return Err(IdentityError::Deadline),
-            Err(_) => {
+            Err(_error) => {
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                trace_unreadable_owner(pid, Some(&process), _error);
                 inventory.unreadable.extend(names);
                 inventory.unattributed_windows += 1;
                 continue;
@@ -557,6 +908,12 @@ fn read_inventory(
             .count();
         if window_count != roots.len() {
             inventory.unattributed_windows += roots.len() - window_count;
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            trace_unreadable_owner(
+                pid,
+                Some(&process),
+                "window ownership changed or unreadable",
+            );
         }
         if window_count > 0 {
             remaining(deadline)?;
@@ -579,6 +936,78 @@ fn read_inventory(
     }
     remaining(deadline)?;
     Ok(inventory)
+}
+
+fn window_root(
+    exact_pid: Option<u32>,
+    owner: impl FnOnce() -> std::io::Result<(u32, u32)>,
+    facts: impl FnOnce() -> std::io::Result<WindowIdentityFacts>,
+) -> std::io::Result<Option<WindowIdentityFacts>> {
+    let Some(target_pid) = exact_pid else {
+        return facts().map(Some);
+    };
+    let (pid, tid) = owner()?;
+    if pid == 0 || tid == 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    if pid != target_pid {
+        return Ok(None);
+    }
+    let root = facts()?;
+    if (root.pid, root.tid) != (pid, tid) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(root))
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+fn trace_unreadable_owner(
+    pid: u32,
+    retained: Option<&RetainedProcessHandle>,
+    cause: impl std::fmt::Debug,
+) {
+    if cerebellum_windows::desk_trace::Context::capture().is_none() {
+        return;
+    }
+    let inspected = retained
+        .is_none()
+        .then(|| cerebellum_windows::retain_process_handle_for_image(pid));
+    let process = retained.or_else(|| inspected.as_ref()?.as_ref().ok());
+    let image = process.and_then(|process| image_name(&process.image_path().ok()?).ok());
+    let integrity_rid = process.and_then(|process| Some(process.token_facts()?.integrity_rid));
+    let query_open_error = inspected.as_ref().and_then(|result| result.as_ref().err());
+    desk_note!(
+        "running.unreadable_owner",
+        "pid={pid} image_basename={image:?} integrity_rid={integrity_rid:?} cause={cause:?} query_open_error={query_open_error:?}"
+    );
+}
+
+/// Re-read only the windows of a process whose generation is already known.
+pub fn exact_process_identity(
+    grant: &ProcessGrant,
+    deadline: Instant,
+) -> Result<LiveIdentity, IdentityError> {
+    let grant = grant.clone();
+    within_deadline(deadline, move || {
+        let inventory = read_inventory(deadline, None, Some(grant.pid))?;
+        exact_identity_in_inventory(&grant, inventory)
+    })
+}
+
+fn exact_identity_in_inventory(
+    grant: &ProcessGrant,
+    mut inventory: IdentityInventory,
+) -> Result<LiveIdentity, IdentityError> {
+    inventory
+        .require_complete()
+        .map_err(|_| IdentityError::ReadingUnavailable)?;
+    let Some(app) = inventory.apps.pop() else {
+        return Err(IdentityError::ReadingUnavailable);
+    };
+    if app.pid != grant.pid || !app.identity.matches_grant(grant) {
+        return Err(IdentityError::ProcessChanged);
+    }
+    Ok(app.identity)
 }
 
 pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -> TargetResolution {
@@ -605,8 +1034,247 @@ pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -
 }
 
 #[cfg(test)]
+mod package_tests;
+
+#[cfg(test)]
+pub(in crate::platform::windows) use tests::ImageFixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    pub(in crate::platform::windows) struct ImageFixture(pub PathBuf);
+
+    impl ImageFixture {
+        pub(in crate::platform::windows) fn new() -> (Self, File) {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "cerebellum-stream-image-{}-{}.exe",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut file = File::create_new(&path).unwrap();
+            let fixture = Self(path);
+            let mut header = [0; 512];
+            header[..2].copy_from_slice(b"MZ");
+            header[60] = 64;
+            header[64..68].copy_from_slice(b"PE\0\0");
+            header[84] = 224;
+            header[88..90].copy_from_slice(&0x10bu16.to_le_bytes());
+            header[148..152].copy_from_slice(&512u32.to_le_bytes());
+            file.write_all(&header).unwrap();
+            (fixture, file)
+        }
+
+        fn lock(&self) -> LockedImageFile {
+            lock_image_file(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for ImageFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn windows_stream_image_verifies_a_large_sparse_file() {
+        let (fixture, mut writer) = ImageFixture::new();
+        cerebellum_windows::set_sparse_file(&writer).unwrap();
+        writer.seek(SeekFrom::Start(200 * 1024 * 1024 - 1)).unwrap();
+        writer.write_all(&[0x5a]).unwrap();
+        drop(writer);
+        let locked = fixture.lock();
+        let start = Instant::now();
+        // Debug builds have no optimized SHA-256; deadline behavior is tested separately.
+        let image = read_image(&locked, start + Duration::from_secs(30));
+        println!("200 MiB sparse image read: {:?}", start.elapsed());
+        let image = image.expect("the held 200 MiB file should be read");
+        assert_eq!(
+            classic_principal(None, "fixture.exe", &image).unwrap().to_string(),
+            "win-unsigned:d05093a1b459fcbe0cb36b797fbe2924662ca14216bfc514c95acb8954793e32/fixture.exe"
+        );
+    }
+
+    #[test]
+    fn windows_stream_image_refuses_a_changed_held_file() {
+        let (fixture, writer) = ImageFixture::new();
+        let (other, other_writer) = ImageFixture::new();
+        drop((writer, other_writer));
+        let locked = fixture.lock();
+        let other_id = ImageStamp::read(other.lock().read_only_handle())
+            .unwrap()
+            .id;
+        for field in 0..4 {
+            let mut reads = 0;
+            let mut hash = ImageHash::default();
+            let result = read_image_with(
+                &locked,
+                &mut hash,
+                || true,
+                |held| {
+                    let mut stamp = ImageStamp::read(held)?;
+                    reads += 1;
+                    if reads > 1 {
+                        match field {
+                            0 => stamp.id = other_id,
+                            1 => stamp.len += 1,
+                            2 => stamp.last_write_time += 1,
+                            _ => stamp.change_time += 1,
+                        }
+                    }
+                    Ok(stamp)
+                },
+            );
+            assert!(
+                matches!(result, Err(IdentityError::ProcessChanged)),
+                "changed field {field} was accepted"
+            );
+            assert_eq!(reads, 2);
+            assert_eq!(hash.offset(), 0, "changed image retained its hash");
+        }
+    }
+
+    #[test]
+    fn windows_resume_hash_restarts_after_an_on_disk_rewrite() {
+        let (fixture, mut writer) = ImageFixture::new();
+        let first = vec![0x5a; 128 * 1024];
+        writer.write_all(&first).unwrap();
+        drop(writer);
+
+        let mut hash = ImageHash::default();
+        let mut checks = 0;
+        assert!(matches!(
+            read_image_hash_for_test(&fixture.lock(), &mut hash, || {
+                checks += 1;
+                checks <= 3
+            }),
+            Err(IdentityError::ImageHashDeadline)
+        ));
+        assert_eq!(hash.offset(), 64 * 1024);
+
+        // Opening a writer between slices must work. Change the already-read
+        // prefix as well as the size so a mixed digest cannot match the new file.
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fixture.0)
+            .unwrap();
+        writer.seek(SeekFrom::Start(512)).unwrap();
+        writer.write_all(&vec![0x65; first.len() + 1]).unwrap();
+        drop(writer);
+
+        let expected: [u8; 32] = Sha256::digest(std::fs::read(&fixture.0).unwrap()).into();
+        assert_eq!(
+            read_image_hash_for_test(&fixture.lock(), &mut hash, || true).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn windows_stream_image_with_expired_hash_budget_is_not_read() {
+        let (fixture, writer) = ImageFixture::new();
+        drop(writer);
+        assert!(matches!(
+            read_image(&fixture.lock(), Instant::now()),
+            Err(IdentityError::ImageHashDeadline)
+        ));
+    }
+
+    pub(super) fn exact_fixture() -> (ProcessGrant, IdentityInventory) {
+        let identity = LiveIdentity {
+            principal: Principal::Unsigned {
+                sha256: [0; 32],
+                image_name: "fixture.exe".into(),
+            },
+            image_path: r"C:\fixtures\fixture.exe".into(),
+            image_name: "fixture.exe".into(),
+            original_filename: None,
+            display_name: "Fixture".into(),
+            generation: 42,
+            session_writable: true,
+        };
+        let grant = identity.grant(123);
+        let inventory = IdentityInventory {
+            apps: vec![RunningIdentity {
+                pid: grant.pid,
+                identity,
+                window_count: 1,
+            }],
+            ..Default::default()
+        };
+        (grant, inventory)
+    }
+
+    fn unreadable_window() -> std::io::Result<WindowIdentityFacts> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+
+    #[test]
+    fn windows_exact_process_serves_with_an_unreadable_foreign_window() {
+        let (grant, inventory) = exact_fixture();
+        assert!(window_root(Some(grant.pid), || Ok((456, 789)), unreadable_window)
+            .expect("an unreadable window with a proven foreign pid must not make the inventory partial")
+            .is_none());
+        assert!(exact_identity_in_inventory(&grant, inventory)
+            .unwrap()
+            .matches_grant(&grant));
+    }
+
+    #[test]
+    fn windows_exact_process_refuses_when_its_own_window_is_unreadable() {
+        let (grant, mut inventory) = exact_fixture();
+        let unreadable = window_root(Some(grant.pid), || Ok((grant.pid, 789)), unreadable_window);
+        assert!(unreadable.is_err());
+        inventory.unattributed_windows += usize::from(unreadable.is_err());
+        assert!(exact_identity_in_inventory(&grant, inventory).is_err());
+    }
+
+    #[test]
+    fn windows_exact_process_refuses_when_window_owner_is_unreadable() {
+        for owner in [
+            Ok((0, 789)),
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+        ] {
+            let (grant, mut inventory) = exact_fixture();
+            let unreadable = window_root(Some(grant.pid), || owner, || panic!("owner unknown"));
+            assert!(unreadable.is_err());
+            inventory.unattributed_windows += usize::from(unreadable.is_err());
+            assert!(exact_identity_in_inventory(&grant, inventory).is_err());
+        }
+    }
+
+    #[test]
+    fn windows_exact_process_requires_verified_identity_and_generation() {
+        let (mut grant, inventory) = exact_fixture();
+        assert!(exact_identity_in_inventory(&grant, IdentityInventory::default()).is_err());
+        grant.process_generation_evidence = "43".into();
+        assert!(matches!(
+            exact_identity_in_inventory(&grant, inventory),
+            Err(IdentityError::ProcessChanged)
+        ));
+    }
+
+    #[test]
+    fn windows_live_failed_liveness_read_is_not_a_process_change() {
+        let unavailable =
+            generation_from_observations(Err(std::io::Error::from_raw_os_error(6)), || {
+                panic!("a failed wait is not proof of liveness")
+            });
+        assert!(matches!(
+            unavailable,
+            Err(IdentityError::ReadingUnavailable)
+        ));
+        let exited = generation_from_observations(Ok(true), || {
+            panic!("an exited process cannot supply a live generation")
+        });
+        assert!(matches!(exited, Err(IdentityError::ProcessChanged)));
+        assert!(matches!(
+            generation_from_observations(Ok(false), || ProcessStartTime::Started(42)),
+            Ok(42)
+        ));
+    }
 
     #[test]
     fn windows_live_package_claims_do_not_bypass_classic_evidence() {
@@ -623,7 +1291,7 @@ mod tests {
             "live identity minted a package principal"
         );
         let image = ReadImage {
-            bytes: b"abc".to_vec(),
+            sha256: Sha256::digest(b"abc").into(),
             version: super::super::version::VersionFacts {
                 original_filename: Some("program.exe".into()),
                 description: None,
@@ -717,6 +1385,23 @@ mod tests {
                 "an unreadable catalog signer was ignored"
             );
         }
+    }
+
+    #[test]
+    fn windows_signer_catalog_gate_admits_candidates_to_proof_but_requires_membership() {
+        let mut reached_proof = false;
+        let result = read_catalog_signer(&[()], |_| {
+            reached_proof = true;
+            read_fact(Err(std::io::ErrorKind::InvalidData.into()))
+        });
+        assert!(
+            reached_proof,
+            "the catalog gate blocked the held-byte proof"
+        );
+        assert!(matches!(result, Err(IdentityError::ReadingUnavailable)));
+        assert!(read_catalog_signer(&[()], |_| Ok(catalog_fixture_signer()))
+            .unwrap()
+            .is_some());
     }
 
     #[test]

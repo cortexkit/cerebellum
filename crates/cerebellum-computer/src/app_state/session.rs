@@ -621,6 +621,12 @@ impl AppStateSessions {
 
         let focused_element_id =
             focused_number.map(|number| session_element_id(&self.run_tag, number));
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        cerebellum_windows::desk_note!(
+            "uia.focus.session",
+            "handle_present={} numbered_in_observed_tree={} focused_id={focused_element_id:?} unreadable_subtrees={}",
+            read.focused.is_some(), focused_element_id.is_some(), read.unreadable_subtrees
+        );
 
         let mut observed = SessionRead {
             roots,

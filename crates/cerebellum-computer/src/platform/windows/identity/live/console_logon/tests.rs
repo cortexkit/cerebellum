@@ -1,4 +1,5 @@
 use super::*;
+use cerebellum_windows::TokenElevationType;
 use std::time::Duration;
 
 fn token_facts() -> DesktopTokenFacts {
@@ -12,6 +13,7 @@ fn token_facts() -> DesktopTokenFacts {
             (vec![4], SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT),
         ],
         elevated: false,
+        elevation_type: Some(TokenElevationType::Default),
         restricted: false,
         ownership_privilege: Some(false),
         token_id: (12, 0),
@@ -110,6 +112,76 @@ fn windows_console_logon_only_accepts_administrators_filter_toward_witness() {
         require_logon(&[1], 4, &disabled, &deny_only, &[4]).is_err(),
         "console proof accepted: disabled evaluated Administrators against deny-only witness"
     );
+}
+
+fn limited_local_admin_facts() -> DesktopTokenFacts {
+    let local_admin = vec![1, 1, 0, 0, 0, 0, 0, 5, 114, 0, 0, 0];
+    let mut token = token_facts();
+    token.elevation_type = Some(TokenElevationType::Limited);
+    token.groups[2].1 = SE_GROUP_USE_FOR_DENY_ONLY;
+    token.groups.push((local_admin, SE_GROUP_USE_FOR_DENY_ONLY));
+    token
+}
+
+#[test]
+fn windows_console_logon_local_admin_sid_accepts_the_deny_only_pair_on_limited_tokens() {
+    let limited = limited_local_admin_facts();
+    require_logon(&[1], 4, &limited, &limited, &[4])
+        .expect("matching medium tokens with both local admin groups deny-only must agree");
+}
+
+#[test]
+fn windows_console_logon_local_admin_sid_refuses_mismatches_and_other_deny_only_sids() {
+    let limited = limited_local_admin_facts();
+    for (name, changed) in [
+        ("Administrators not deny-only", {
+            let mut token = limited.clone();
+            token.groups[2].1 = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+            token
+        }),
+        ("Administrators missing", {
+            let mut token = limited.clone();
+            token.groups.remove(2);
+            token
+        }),
+        ("S-1-5-114 enabled", {
+            let mut token = limited.clone();
+            token.groups[3].1 = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+            token
+        }),
+        ("extra deny-only S-1-5-113", {
+            let mut token = limited.clone();
+            let another_sid = vec![1, 1, 0, 0, 0, 0, 0, 5, 113, 0, 0, 0];
+            token.groups.push((another_sid, SE_GROUP_USE_FOR_DENY_ONLY));
+            token
+        }),
+    ] {
+        for (evaluated, witness) in [
+            (&changed, &limited),
+            (&limited, &changed),
+            (&changed, &changed),
+        ] {
+            assert!(
+                require_logon(&[1], 4, evaluated, witness, &[4]).is_err(),
+                "accepted: {name}"
+            );
+        }
+    }
+    for elevation_type in [
+        Some(TokenElevationType::Default),
+        Some(TokenElevationType::Full),
+        None,
+    ] {
+        let changed = DesktopTokenFacts {
+            elevation_type,
+            ..limited.clone()
+        };
+        assert!(
+            require_logon(&[1], 4, &changed, &limited, &[4]).is_err()
+                && require_logon(&[1], 4, &limited, &changed, &[4]).is_err(),
+            "accepted a token with {elevation_type:?} elevation type"
+        );
+    }
 }
 
 #[test]
@@ -284,35 +356,102 @@ fn windows_console_logon_refuses_a_changed_generation_after_access_check() {
 
 #[test]
 fn windows_identity_withholds_unproven_catalog_context() {
+    let matches = [1, 2];
+    let mut checked = Vec::new();
+    let bound_read = |&member: &i32| {
+        checked.push(member);
+        match member {
+            1 => Ok(MicrosoftRootFacts::Chain {
+                errors: 0,
+                microsoft_root: 0,
+            }),
+            2 => Err(IdentityError::ReadingUnavailable),
+            _ => panic!("unexpected catalog member: {member}"),
+        }
+    };
     assert!(
-        require_catalog_context(true, super::super::HELD_CATALOG_PROVEN).is_err(),
-        "catalog context was enabled before native evidence"
+        matches!(
+            require_bound_catalog_roots(&matches, true, bound_read),
+            Err(IdentityError::ReadingUnavailable)
+        ),
+        "a candidate whose held bytes and WinTrust leaf could not be bound is not shell proof"
     );
-    assert!(
-        require_catalog_context(false, false).is_ok(),
-        "absence of catalog matches is not a trust reading"
+    assert_eq!(
+        checked, matches,
+        "every observed catalog must supply bound proof"
     );
-    assert!(require_catalog_context(true, true).is_ok());
+    assert!(require_bound_catalog_roots(&matches[..1], true, |_| {
+        Ok(MicrosoftRootFacts::Chain {
+            errors: 0,
+            microsoft_root: 0,
+        })
+    })
+    .is_ok());
+    assert!(require_bound_catalog_roots::<()>(&[], true, |_| {
+        panic!("there is no catalog to verify")
+    })
+    .is_err());
+}
+
+#[test]
+#[ignore = "requires native Windows explorer.exe and WinTrust; can run in session 0"]
+fn windows_native_explorer_embedded_signer_without_catalog() {
+    let path = Path::new(r"C:\Windows\explorer.exe");
+    let catalog_proven = false;
+    let image = lock_image_file(Path::new(&global_path(path))).expect("lock the system image");
+    let namespace = image
+        .device_namespace()
+        .expect("read the held image namespace");
+    let mut saw_chain = false;
+    let decision = explorer_signer(
+        &namespace,
+        Instant::now() + super::super::IDENTITY_BOUND,
+        catalog_proven,
+        |facts| {
+            println!("path={path:?} HELD_CATALOG_PROVEN={catalog_proven} embedded={facts:?}");
+            saw_chain = matches!(facts, MicrosoftRootFacts::Chain { .. });
+        },
+    );
+    println!("console shell signer decision: {decision:?}");
+    assert!(saw_chain, "WinTrust did not return an embedded chain");
+    decision.expect("the production console shell signer accepts the embedded chain");
 }
 
 #[test]
 fn windows_identity_never_consumes_the_observed_catalog_context_as_proof() {
     let live = include_str!("../../live.rs");
     let shell = include_str!("../console_logon.rs");
-    assert!(live.contains("const HELD_CATALOG_PROVEN: bool = false;"));
-    assert!(live.contains("ConsoleLogon::read(deadline, HELD_CATALOG_PROVEN)?"));
-    let live = live.split_once("fn signer_facts_with_logon(").unwrap().1;
-    let shell = shell.split_once("fn explorer_signature(").unwrap().1;
+    let compact: String = live.split_whitespace().collect();
+    assert!(compact.contains("ConsoleLogon::read(deadline,HELD_CATALOG_PROVEN))?;"));
+    let reader = live.split_once("fn read_catalog_signer<T>(").unwrap().1;
+    let (reader, live) = reader.split_once("fn signer_facts_with_logon(").unwrap();
+    // The shell witness reads catalog roots only through the closure it hands
+    // to `require_bound_catalog_roots`, which checks the gate before calling it.
+    let signer = shell.split_once("fn explorer_signer(").unwrap().1;
+    let bound = shell
+        .split_once("fn require_bound_catalog_roots<T>(")
+        .unwrap()
+        .1;
     for (source, proof_gate, provider_read) in [
         (
-            live,
+            reader,
             "require_catalog_context(!matches.is_empty(), HELD_CATALOG_PROVEN)?;",
+            "catalog_signer(matches.iter().map(read))",
+        ),
+        (
+            live,
+            "read_catalog_signer(&matches, |member|",
             "namespace.catalog_facts(member, &catalog)",
         ),
         (
-            shell,
+            signer,
+            "require_bound_catalog_roots(&matches, catalog_proven, |member|",
+            "namespace.catalog_microsoft_root(member, &catalog)",
+        ),
+        (
+            bound,
             "require_catalog_context(!matches.is_empty(), catalog_proven)?;",
-            "namespace.catalog_microsoft_root(&member, &catalog)",
+            "read_bound_root(member)",
         ),
     ] {
         let gate = source

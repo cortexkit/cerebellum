@@ -1,5 +1,108 @@
 use super::*;
 
+#[cfg(all(target_os = "linux", feature = "desk-probe"))]
+use cerebellum_linux::desk_trace as read_state_desk_trace;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+use cerebellum_windows::desk_trace as read_state_desk_trace;
+
+fn spawn_read_state_worker<T: Send + 'static>(
+    read: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    // Keep platform observations under the request's trace after switching threads.
+    #[cfg(all(
+        any(target_os = "linux", all(windows, debug_assertions)),
+        feature = "desk-probe"
+    ))]
+    let read = read_state_desk_trace::carry(read);
+    tokio::task::spawn_blocking(read)
+}
+
+#[cfg(all(
+    test,
+    any(windows, target_os = "linux"),
+    feature = "desk-probe",
+    debug_assertions
+))]
+#[tokio::test]
+async fn desk_read_state_worker_keeps_the_request_trace() {
+    let trace = read_state_desk_trace::Trace::default();
+    let value = trace
+        .scope("computer.read_state", async {
+            spawn_read_state_worker(|| {
+                #[cfg(windows)]
+                let step = read_state_desk_trace::Step::start("fixture.worker");
+                #[cfg(target_os = "linux")]
+                let step = read_state_desk_trace::Step::start("fixture.worker", "read_state");
+                step.result(Ok::<_, ()>(42))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        })
+        .await;
+    assert_eq!(value, 42);
+    let (_, events) = trace.drain();
+    assert_eq!(events.len(), 1, "the worker's trace event was lost");
+    let event = events[0].to_string();
+    assert!(
+        event.starts_with("trace computer.read_state") && event.contains("fixture.worker"),
+        "{event}"
+    );
+}
+
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+fn trace_windows_focus_reply(reply: &Value) {
+    let focused = reply["focused_element_id"].as_str();
+    // The header can name a focused ID whose numbered row was not rendered.
+    let numbered_row = focused.is_some_and(|id| {
+        reply[STATE_TEXT_FIELD].as_str().is_some_and(|text| {
+            text.lines().skip(1).any(|line| {
+                line.trim_start()
+                    .split_once(' ')
+                    .is_some_and(|(first, _)| first == id)
+            })
+        })
+    });
+    cerebellum_windows::desk_note!(
+        "uia.focus.reply",
+        "focused_id={focused:?} numbered_row_in_state_text={numbered_row}"
+    );
+}
+
+#[cfg(all(test, windows, feature = "desk-probe", debug_assertions))]
+mod windows_focus_trace_tests {
+    use super::*;
+
+    #[test]
+    fn windows_focus_trace_distinguishes_a_numbered_row_from_a_header_only_id() {
+        let trace = cerebellum_windows::desk_trace::Trace::default();
+        for (reply, expected) in [
+            (
+                json!({"focused_element_id": "fs28", "state_text": "Edge · focused fs28\n  fs28 text area\n"}),
+                "focused_id=Some(\"fs28\") numbered_row_in_state_text=true",
+            ),
+            (
+                json!({"focused_element_id": "fs28", "state_text": "Edge · focused fs28\n  fs280 text area\n"}),
+                "focused_id=Some(\"fs28\") numbered_row_in_state_text=false",
+            ),
+            (
+                json!({"state_text": "Edge\n  fs28 text area\n"}),
+                "focused_id=None numbered_row_in_state_text=false",
+            ),
+        ] {
+            trace.observe("computer.read_state", || trace_windows_focus_reply(&reply));
+            let (omitted, events) = trace.drain();
+            assert_eq!(omitted, 0);
+            assert_eq!(events.len(), 1);
+            let line = events[0].to_string();
+            assert!(
+                line.contains(": uia.focus.reply ") && line.ends_with(expected),
+                "{line}"
+            );
+        }
+    }
+}
+
 enum ReadBackend<B> {
     Legacy(B),
     #[cfg(target_os = "linux")]
@@ -178,7 +281,7 @@ where
             sessions.zoom_expands_menus(&conversation_key, &grant, parsed.zoom.as_deref());
         let read_zoom_element = zoom_element.clone();
         let read_work = work.clone();
-        let read = move || {
+        let read = spawn_read_state_worker(move || {
             let _ax = read_work.bound_ax();
             // Expanding menus presses them, so it is a mutation: a call stopped
             // while it waited for this worker reads nothing further.
@@ -264,10 +367,9 @@ where
                 cerebellum_computer::audit::AccessibilityReadScope::current(),
                 Some(seen),
             ))
-        };
-        #[cfg(all(target_os = "linux", feature = "desk-probe"))]
-        let read = cerebellum_linux::desk_trace::carry(read);
-        let read = tokio::task::spawn_blocking(read).await.unwrap_or(Some((
+        })
+        .await
+        .unwrap_or(Some((
             Err(StateReadFailure::Application(AppStateReadError::Unreadable)),
             None,
             None,
@@ -508,6 +610,10 @@ where
         }
         if let Some(focused) = observed.focused_element_id {
             reply["focused_element_id"] = json!(focused);
+        }
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        if cerebellum_windows::desk_trace::Context::capture().is_some() {
+            trace_windows_focus_reply(&reply);
         }
         if let Some(truncation) = rendered.truncation {
             reply["truncation"] = json!({
@@ -795,6 +901,8 @@ where
         image_plan.gate = Some(work.gate());
         // The read's own row records any front this call made.
         fronting::action_row_started();
+        #[cfg(all(windows, feature = "desk-probe"))]
+        let image_phase = crate::desk_probe::take_windows_image_phase();
         tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
             let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(
@@ -861,7 +969,9 @@ where
                     }
                 };
                 if let Some(plan) = &image_plan.background_picture {
-                    return read_image_background::capture(
+                    #[cfg(all(windows, feature = "desk-probe"))]
+                    let began = image_phase.as_ref().map(|_| std::time::Instant::now());
+                    let captured = read_image_background::capture(
                         backend,
                         &grant,
                         plan,
@@ -870,6 +980,11 @@ where
                         &trace,
                         make_driver.as_ref(),
                     );
+                    #[cfg(all(windows, feature = "desk-probe"))]
+                    if let Some((observed, began)) = image_phase.zip(began) {
+                        let _ = observed.send(began.elapsed());
+                    }
+                    return captured;
                 }
                 // The observed bracket posts a heartbeat, just as keys does;
                 // do not mistake that input for the person's next action.

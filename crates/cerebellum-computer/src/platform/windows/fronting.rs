@@ -21,10 +21,15 @@ pub use background::{BackgroundForeground, BackgroundRestore};
 use bracket::Observer;
 pub(super) use bracket::{query_focus, run_native, FrontedHookSlot, NativeWork};
 pub(super) use observer::trial_install;
+pub use observer::untagged_mouse_echo_count;
 use observer::NativeObserver;
 pub use pieces::chord_supported;
 pub use takeover::WINDOWS_DOWN_GESTURE_RECOVERY_MEASURED;
 pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use bracket::desk_lose_coverage_on_next_read;
 
 pub fn background_restore_admitted(
     inputs: &ImmutableReleaseInputs,

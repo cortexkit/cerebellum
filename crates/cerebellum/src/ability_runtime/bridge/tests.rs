@@ -2,6 +2,9 @@ use super::*;
 use crate::{control_flags, terminal_arbiter::run_arbitrated_route, Frame, FrameType};
 use serde_json::json;
 
+mod windows_launch;
+pub(super) use windows_launch::FAKE_WINDOWS_LAUNCH;
+
 fn sandbox(handler: Handler) -> JoinHandle<Outcome> {
     tokio::task::spawn_blocking(move || {
         Module::load(crate::ability_runtime::test_guest::STORE_GUEST)
@@ -151,7 +154,7 @@ async fn app_consent_pending_counts_only_earlier_dispatched_acting_blocks() {
                 commit: Arc::default(),
             };
             let reply = (&mut job.task).await.unwrap();
-            job.record_reply_progress(&mut progress, reply.dispatched);
+            job.record_result(None, &mut progress, &reply);
             ending = complete_slot(&guard, job.slot.take().unwrap(), reply.answer);
             assert_eq!(ending.is_some(), waiting_for_consent, "{ending:?}");
         }
@@ -245,7 +248,7 @@ async fn arbiter(end: End) -> Value {
             host_calls: 1,
             acted: false,
         };
-        job.finish(&mut progress).await;
+        job.finish(None, &mut progress).await;
         abort_task.abort();
         let mut body = json!({"outcome":"ability_deadline"});
         progress.annotate_failure(&mut body);

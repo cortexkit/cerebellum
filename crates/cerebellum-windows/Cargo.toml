@@ -11,6 +11,11 @@ name = "cerebellum_windows"
 path = "src/lib.rs"
 
 [features]
+desk-probe = [
+    "windows-sys/Win32_Graphics_Gdi",
+    "windows-sys/Win32_System_LibraryLoader",
+    "windows-sys/Win32_UI_Input",
+]
 bridge-test-identities = []
 spawn-test-fixtures = [
     "windows-sys/Win32_System_ProcessStatus",
@@ -24,6 +29,10 @@ required-features = ["spawn-test-fixtures"]
 test = false
 bench = false
 doc = false
+
+[[example]]
+name = "windows_raw_input_probe"
+required-features = ["desk-probe"]
 
 # Windows bindings are needed only where their APIs exist. On every other host
 # this crate compiles to an empty library, so the workspace stays portable.

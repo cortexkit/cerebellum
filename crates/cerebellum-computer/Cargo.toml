@@ -11,7 +11,7 @@ name = "cerebellum_computer"
 path = "src/lib.rs"
 
 [features]
-desk-probe = ["cerebellum-linux/desk-probe"]
+desk-probe = ["cerebellum-linux/desk-probe", "cerebellum-windows/desk-probe"]
 test-support = ["cerebellum-macos/test-support"]
 
 [dependencies]

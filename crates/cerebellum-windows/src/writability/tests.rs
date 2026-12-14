@@ -1,10 +1,11 @@
-use super::acl_fixture::{set_acl, set_sddl, READ_EXECUTE};
+use super::acl_fixture::{fixture_descriptor, set_acl, set_sddl, READ_EXECUTE};
 use super::*;
 use crate::pe_product::tests::fixture_versioned_image;
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::{symlink_file, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use windows_sys::Win32::Security::{EqualSid, GetAce, ACCESS_ALLOWED_ACE};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
 };
@@ -13,8 +14,6 @@ mod resource_attribute;
 
 #[test]
 fn windows_namespace_withholds_on_nonempty_resource_policy() {
-    use super::acl_fixture::fixture_descriptor;
-
     let empty = fixture_descriptor("D:(A;;FA;;;WD)").unwrap();
     require_no_resource_policy(&empty).unwrap();
     // A synthetic nonempty SACL tests the projected policy descriptor without
@@ -26,9 +25,148 @@ fn windows_namespace_withholds_on_nonempty_resource_policy() {
     );
 }
 
+const EDGE_CONDITION: &str =
+    r#"(WIN://SYSAPPID Contains "Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe")"#;
+
+fn fixture_dacl_ace(descriptor: &mut SecurityDescriptor, index: u32) -> *mut ACCESS_ALLOWED_ACE {
+    let mut acl = null_mut();
+    let (mut present, mut defaulted) = (0, 0);
+    assert_ne!(
+        unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut acl, &mut defaulted) },
+        0
+    );
+    assert!(present != 0 && !acl.is_null());
+    let mut ace = null_mut();
+    assert_ne!(unsafe { GetAce(acl, index, &mut ace) }, 0);
+    assert!(!ace.is_null());
+    ace.cast()
+}
+
+#[test]
+fn windows_namespace_conditional_ace_edge_directory_is_not_writable() {
+    // Edge Stable's Application directory DACL; the group SID is synthetic.
+    let mut descriptor = fixture_descriptor(&format!(
+        concat!(
+            "O:BAG:S-1-5-21-100001-100002-100003-513D:AI",
+            "(A;OICI;0x1200a9;;;RC)(A;OICIIO;GA;;;SY)(A;;FA;;;SY)(A;OICI;0x1200a9;;;BU)",
+            "(XA;OICI;0x1200a9;;;BU;{})",
+            "(A;OICI;0x1200a9;;;AC)(A;OICI;0x1200a9;;;S-1-15-2-2)",
+            "(A;OICI;0x1200a9;;;S-1-15-3-543634040-274359014-2226501544-3561766748-3991453649-3543631192-522786984)",
+            "(A;OICI;0x1200a9;;;S-1-15-3-1024-2302894289-466761758-1166120688-1039016420-2430351297-4240214049-4028510897-3317428798)",
+            "(A;OICI;0x1200a9;;;S-1-15-3-1024-3424233489-972189580-2057154623-747635277-1604371224-316187997-3786583170-1043257646)",
+            "(A;OICIIO;GXGR;;;S-1-15-3-1024-3635283841-2530182609-996808640-1887759898-3848208603-3313616867-983405619-2501854204)",
+            "(A;;0x1200a9;;;S-1-15-3-1024-3635283841-2530182609-996808640-1887759898-3848208603-3313616867-983405619-2501854204)",
+            "(A;ID;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
+            "(A;CIIOID;GA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
+            "(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)",
+            "(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)(A;OICIIOID;GA;;;CO)",
+            "(A;ID;0x1200a9;;;AC)(A;OICIIOID;GXGR;;;AC)",
+            "(A;ID;0x1200a9;;;S-1-15-2-2)(A;OICIIOID;GXGR;;;S-1-15-2-2)"
+        ),
+        EDGE_CONDITION
+    ))
+    .unwrap();
+    let before = fixture_dacl_ace(&mut descriptor, 4);
+    assert_eq!(unsafe { (*before).Header.AceType }, 0x09);
+    assert_eq!(unsafe { (*before).Mask }, 0x1200a9);
+    let bu = fixture_dacl_ace(&mut descriptor, 3);
+    assert_ne!(
+        unsafe {
+            EqualSid(
+                (&raw mut (*bu).SidStart).cast(),
+                (&raw mut (*before).SidStart).cast(),
+            )
+        },
+        0,
+        "the callback ACE names the same Builtin Users SID as the preceding ACE"
+    );
+
+    // Model a non-elevated console user even when the runner is an administrator.
+    let token = desktop_subject::tests::filter(false, false);
+    assert!(
+        !namespace_descriptor_access_check(&token, &mut descriptor, NAMESPACE_DIRECTORY_MASK)
+            .expect("the Edge directory DACL must have a complete verdict")
+    );
+    let after = fixture_dacl_ace(&mut descriptor, 4);
+    assert_eq!(
+        unsafe { (*after).Header.AceType },
+        ACCESS_ALLOWED_ACE_TYPE as u8
+    );
+    assert_eq!(unsafe { (*after).Header.AceFlags }, unsafe {
+        (*bu).Header.AceFlags
+    });
+    assert_eq!(unsafe { (*after).Header.AceSize }, unsafe {
+        (*bu).Header.AceSize
+    });
+    assert_eq!(unsafe { (*after).Mask }, 0x1200a9);
+    assert_ne!(
+        unsafe {
+            EqualSid(
+                (&raw mut (*bu).SidStart).cast(),
+                (&raw mut (*after).SidStart).cast(),
+            )
+        },
+        0
+    );
+}
+
+#[test]
+fn windows_namespace_conditional_ace_counts_full_write_grant_but_not_inherit_only() {
+    let user = crate::current_process_token_user_sid().unwrap();
+    let token = desktop_subject::tests::filter(false, false);
+    for (flags, writable) in [("OICI", true), ("OICIIO", false)] {
+        let mut descriptor = fixture_descriptor(&format!(
+            "O:SYG:SYD:(A;;FR;;;BU)(XA;{flags};0x2;;;{user};{EDGE_CONDITION})"
+        ))
+        .unwrap();
+        assert_eq!(
+            namespace_descriptor_access_check(&token, &mut descriptor, NAMESPACE_DIRECTORY_MASK)
+                .expect("the conditional allow must have a complete verdict"),
+            writable,
+            "ACE flags: {flags}"
+        );
+    }
+}
+
+#[test]
+fn windows_namespace_conditional_ace_refuses_sid_overrunning_ace_size() {
+    let mut descriptor =
+        fixture_descriptor(&format!("O:SYG:SYD:(XA;;0x2;;;BU;{EDGE_CONDITION})")).unwrap();
+    let ace = fixture_dacl_ace(&mut descriptor, 0);
+    // Leave room for the SID header but not the subauthorities of BU's SID.
+    unsafe { (*ace).Header.AceSize = 16 };
+    assert_eq!(
+        namespace_descriptor_access_check(
+            &impersonation_token().unwrap(),
+            &mut descriptor,
+            NAMESPACE_DIRECTORY_MASK
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn windows_namespace_conditional_ace_refuses_conditional_deny() {
+    let mut descriptor =
+        fixture_descriptor(&format!("O:SYG:SYD:(XD;;0x2;;;BU;{EDGE_CONDITION})")).unwrap();
+    let ace = fixture_dacl_ace(&mut descriptor, 0);
+    assert_eq!(unsafe { (*ace).Header.AceType }, 0x0a);
+    assert_eq!(
+        namespace_descriptor_access_check(
+            &impersonation_token().unwrap(),
+            &mut descriptor,
+            NAMESPACE_DIRECTORY_MASK
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
 #[test]
 fn windows_namespace_reads_a_native_resource_attribute_and_withholds() {
-    use super::acl_fixture::fixture_descriptor;
     use windows_sys::Win32::System::SystemServices::SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE;
 
     let fixture = Fixture::new();

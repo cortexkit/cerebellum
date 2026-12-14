@@ -1323,6 +1323,14 @@ pub(super) fn admitted_capability<'a>(
 ) -> Option<&'a str> {
     let known_capability = dispatchable_tool_with_browser(name, browser_admitted)
         .or_else(|| browser::fill::admitted(name, &planes.browser, browser_admitted));
+    #[cfg(windows)]
+    let known_capability = if crate::windows_desktop::is_row(name) {
+        crate::windows_desktop::dispatchable(name, &planes.computer_admitted).then_some(name)
+    } else {
+        known_capability.or_else(|| {
+            crate::windows_desktop::dispatchable(name, &planes.computer_admitted).then_some(name)
+        })
+    };
     #[cfg(all(test, target_os = "windows"))]
     let known_capability = known_capability.or_else(|| {
         // An opted-in fixture supplies the computer plane in place of the

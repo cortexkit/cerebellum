@@ -23,6 +23,44 @@ mod browser_image;
 mod browser_session_facts;
 #[cfg(windows)]
 mod capture_facts;
+#[cfg(all(windows, feature = "desk-probe", not(debug_assertions)))]
+compile_error!("desk-probe is forbidden in Windows release builds");
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use capture_facts::{take_desk_capture_closes, DeskCaptureClose};
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub mod desk_trace;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! desk_step {
+    ($name:expr, $result:expr) => {
+        $crate::desk_trace::Step::start($name).result($result)
+    };
+}
+#[cfg(all(windows, not(all(feature = "desk-probe", debug_assertions))))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! desk_step {
+    ($name:expr, $result:expr) => {
+        $result
+    };
+}
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! desk_note {
+    ($name:expr, $($detail:tt)*) => {
+        $crate::desk_trace::Step::start($name).detail(format_args!($($detail)*))
+    };
+}
+#[cfg(all(windows, not(all(feature = "desk-probe", debug_assertions))))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! desk_note {
+    ($name:expr, $($detail:tt)*) => {{}};
+}
 #[cfg(windows)]
 mod devtools_pipe;
 #[cfg(windows)]
@@ -57,6 +95,9 @@ pub mod process;
 mod process_readings;
 #[cfg(windows)]
 pub mod profile_fs;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub mod raw_input_probe;
 #[cfg(windows)]
 mod registry_values;
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
@@ -118,26 +159,29 @@ pub use devtools_pipe::{
     DevToolsMailboxWake, DevToolsPipeReader, DevToolsReadiness, PreparedDevToolsPipe,
 };
 #[cfg(windows)]
-pub use file_identity::{file_identity, FileIdentity};
+pub use file_identity::{file_change_time, file_identity, FileIdentity};
 #[cfg(windows)]
 pub use foreground_events::{ForegroundEvent, ForegroundEvents};
+#[cfg(all(windows, debug_assertions))]
+pub use image_file_facts::set_sparse_file;
 #[cfg(windows)]
 pub use image_file_facts::{
-    lock_image_file, retain_image_process, system_windows_directory, ImageMappingReading,
-    LockedImageFile, ProcessPackageFields,
+    lock_image_file, package_install_path, retain_image_process, system_windows_directory,
+    ImageMappingReading, LockedImageFile, ProcessPackageFields,
 };
 #[cfg(windows)]
 pub use image_namespace::{ImageNamespace, ImageVolume};
 #[cfg(windows)]
 pub use input_facts::{
-    absolute_mouse_probe, async_key_down, input_tick, post_input, InputHooks, RawInputEvent,
-    RawInputPost,
+    absolute_mouse_probe, async_key_down, input_tick, post_input, post_tagged_input, InputHooks,
+    RawInputEvent, RawInputPost,
 };
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
 pub use junction_fixture::create_test_junction;
 #[cfg(windows)]
 pub use launch_facts::{
-    activate_application, last_input_tick, package_applications, process_parents,
+    activate_application, current_process_in_job, last_input_tick, machine_package_root,
+    machine_package_volume_roots, package_applications, process_parents,
     program_files_and_local_app_data_directories, read_shortcut, registered_packages,
     start_menu_directories, suspended_process, PackageApplication, RegisteredPackage,
     ShortcutFields, SuspendedProcess,

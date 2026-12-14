@@ -17,10 +17,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    AccessCheck, DuplicateToken, GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorSacl,
-    SecurityImpersonation, ACE_HEADER, ATTRIBUTE_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION,
-    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
-    PSECURITY_DESCRIPTOR, SCOPE_SECURITY_INFORMATION, TOKEN_DUPLICATE, TOKEN_QUERY,
+    AccessCheck, DuplicateToken, GetLengthSid, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorSacl, IsValidSid, SecurityImpersonation, ACCESS_ALLOWED_CALLBACK_ACE,
+    ACE_HEADER, ACL, ATTRIBUTE_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION, GENERIC_MAPPING,
+    GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSECURITY_DESCRIPTOR,
+    SCOPE_SECURITY_INFORMATION, SID, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileFullDirectoryInfo, GetFileInformationByHandleEx, DELETE,
@@ -31,7 +32,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
     READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
-use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -141,7 +144,11 @@ fn namespace_access_facts(
 ) -> NamespaceAccessFacts {
     let dacl_grants_write = inspect_namespace_with(token, ancestors, leaf, executable);
     let evaluated_ownership_privilege = if dacl_grants_write == Some(false) {
-        desktop_subject::has_ownership_privilege(token).ok()
+        crate::desk_step!(
+            "namespace.token_ownership_privilege",
+            desktop_subject::has_ownership_privilege(token)
+        )
+        .ok()
     } else {
         None
     };
@@ -172,15 +179,30 @@ fn inspect_namespace_with(
 ) -> Option<bool> {
     let mut probe = Probe { incomplete: false };
     for (index, directory) in ancestors.iter().enumerate() {
-        if probe.saw_grant(namespace_access_check(
-            token,
-            directory,
-            namespace_directory_mask(index, ancestors.len(), executable),
-        )) {
+        let access = crate::desk_step!(
+            "namespace.ancestor_access_check",
+            namespace_access_check(
+                token,
+                directory,
+                namespace_directory_mask(index, ancestors.len(), executable),
+            )
+        );
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        if access.is_err() {
+            crate::desk_note!(
+                "namespace.ancestor_access_check",
+                "unreadable ancestor index={index} ancestor_count={} executable={executable}",
+                ancestors.len()
+            );
+        }
+        if probe.saw_grant(access) {
             return Some(true);
         }
     }
-    if probe.saw_grant(namespace_access_check(token, leaf, IMAGE_FILE_MASK)) {
+    if probe.saw_grant(crate::desk_step!(
+        "namespace.image_access_check",
+        namespace_access_check(token, leaf, IMAGE_FILE_MASK)
+    )) {
         return Some(true);
     }
     (!probe.incomplete).then_some(false)
@@ -367,8 +389,22 @@ fn access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool>
 }
 
 fn namespace_access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Result<bool> {
-    let descriptor = namespace_security_descriptor(file)?;
-    require_no_resource_policy(&descriptor)?;
+    let mut descriptor = crate::desk_step!(
+        "namespace.GetSecurityInfo",
+        namespace_security_descriptor(file)
+    )?;
+    crate::desk_step!(
+        "namespace.require_no_resource_policy",
+        require_no_resource_policy(&descriptor)
+    )?;
+    namespace_descriptor_access_check(token, &mut descriptor, mask)
+}
+
+fn namespace_descriptor_access_check(
+    token: &OwnedHandle,
+    descriptor: &mut SecurityDescriptor,
+    mask: u32,
+) -> io::Result<bool> {
     let mut present = 0;
     let mut dacl = null_mut();
     let mut defaulted = 0;
@@ -379,25 +415,83 @@ fn namespace_access_check(token: &OwnedHandle, file: &File, mask: u32) -> io::Re
         return Err(io::Error::last_os_error());
     }
     if present != 0 && !dacl.is_null() {
-        for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
-            let mut ace = null_mut();
-            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // AccessCheck's ordinary file mapping is not a proof for callback,
-            // object-specific or otherwise unsupported ACE types.
-            if ace.is_null()
-                || !matches!(
-                    u32::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceType }),
-                    ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE
-                )
-            {
+        // The native descriptor owns a writable ACL allocation sized by its header.
+        let (size, count) = unsafe { ((*dacl).AclSize, (*dacl).AceCount) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(dacl.cast(), usize::from(size)) };
+        unconditional_namespace_allows(bytes, count)?;
+    }
+    let (granted, access_status) =
+        crate::desk_step!("namespace.AccessCheck", maximum_allowed(token, descriptor))?;
+    Ok(access_status && granted & mask != 0)
+}
+
+fn unconditional_namespace_allows(acl: &mut [u8], count: u16) -> io::Result<()> {
+    const SIZE: usize = offset_of!(ACE_HEADER, AceSize);
+    const TYPE: usize = offset_of!(ACE_HEADER, AceType);
+    let entries = acl
+        .get_mut(size_of::<ACL>()..)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let (mut read, mut write) = (0, 0);
+    for _index in 0..count {
+        let header = entries
+            .get(read..read + size_of::<ACE_HEADER>())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let size = usize::from(u16::from_ne_bytes([header[SIZE], header[SIZE + 1]]));
+        let kind = u32::from(header[TYPE]);
+        if size < size_of::<ACE_HEADER>() || !size.is_multiple_of(size_of::<u32>()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let ace = entries
+            .get(read..read + size)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let ordinary_size = match kind {
+            ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE => size,
+            ACCESS_ALLOWED_CALLBACK_ACE_TYPE => conditional_allow_size(ace)?,
+            _ => {
+                crate::desk_note!(
+                    "namespace.dacl_ace",
+                    "unsupported ACE at index={_index} ace_type={kind:#04x}"
+                );
                 return Err(io::ErrorKind::InvalidData.into());
             }
+        };
+        if write != read {
+            entries.copy_within(read..read + ordinary_size, write);
         }
+        if kind == ACCESS_ALLOWED_CALLBACK_ACE_TYPE {
+            // Count the full grant regardless of its condition. Preserve order,
+            // flags, mask and trustee, dropping only the condition bytes.
+            entries[write + TYPE] = ACCESS_ALLOWED_ACE_TYPE as u8;
+            entries[write + SIZE..write + SIZE + 2]
+                .copy_from_slice(&(ordinary_size as u16).to_ne_bytes());
+        }
+        read += size;
+        write += ordinary_size;
     }
-    let (granted, access_status) = maximum_allowed(token, &descriptor)?;
-    Ok(access_status && granted & mask != 0)
+    entries[write..read].fill(0);
+    Ok(())
+}
+
+fn conditional_allow_size(ace: &[u8]) -> io::Result<usize> {
+    const START: usize = offset_of!(ACCESS_ALLOWED_CALLBACK_ACE, SidStart);
+    const AUTHORITY_START: usize = offset_of!(SID, SubAuthority);
+    const COUNT: usize = offset_of!(SID, SubAuthorityCount);
+    let sid = ace
+        .get(START..)
+        .filter(|sid| sid.len() >= AUTHORITY_START)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let needed = AUTHORITY_START + usize::from(sid[COUNT]) * size_of::<u32>();
+    if needed > sid.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // Both SID header and subauthorities fit in AceSize. Only then can Windows
+    // validate the SID and obtain its exact length, excluding any condition.
+    let ptr = sid.as_ptr().cast_mut().cast();
+    let length = unsafe { GetLengthSid(ptr) } as usize;
+    if length != needed || unsafe { IsValidSid(ptr) } == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(START + length)
 }
 
 fn namespace_security_descriptor(file: &File) -> io::Result<SecurityDescriptor> {

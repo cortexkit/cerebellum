@@ -5,7 +5,8 @@ mod shell;
 mod tests;
 
 pub use packages::{
-    package_applications, registered_packages, PackageApplication, RegisteredPackage,
+    machine_package_root, machine_package_volume_roots, package_applications, registered_packages,
+    PackageApplication, RegisteredPackage,
 };
 pub(crate) use shell::known_folder_path;
 pub use shell::{
@@ -20,7 +21,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     System::{
         Diagnostics::ToolHelp::{
@@ -29,9 +30,8 @@ use windows_sys::Win32::{
         },
         JobObjects::IsProcessInJob,
         Threading::{
-            CreateProcessW, GetProcessTimes, ResumeThread, TerminateProcess, WaitForSingleObject,
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
-            STARTUPINFOW,
+            CreateProcessW, GetCurrentProcess, GetProcessTimes, ResumeThread, WaitForSingleObject,
+            CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
         },
     },
     UI::{
@@ -39,6 +39,8 @@ use windows_sys::Win32::{
         WindowsAndMessaging::SW_SHOWNOACTIVATE,
     },
 };
+
+const APP_CREATION_FLAGS: u32 = CREATE_SUSPENDED;
 
 pub struct SuspendedProcess {
     process: Option<RetainedProcessHandle>,
@@ -50,32 +52,59 @@ impl SuspendedProcess {
         self.process.as_ref().expect("owned suspended process")
     }
 
-    pub fn resume(mut self) -> io::Result<RetainedProcessHandle> {
+    /// ResumeThread returns the previous suspend count, or u32::MAX on failure.
+    /// Leave the creation handle owned by this object unless the count was one.
+    pub fn resume(&mut self) -> Result<RetainedProcessHandle, u32> {
         use std::os::windows::io::AsRawHandle;
-        // Only a previous count of one confirms the initial thread is runnable.
-        if unsafe { ResumeThread(self.thread.as_raw_handle()) } != 1 {
-            return Err(io::Error::last_os_error());
+        let previous = unsafe { ResumeThread(self.thread.as_raw_handle()) };
+        if previous != 1 {
+            return Err(previous);
         }
         Ok(self.process.take().expect("owned suspended process"))
+    }
+
+    pub fn wait_for_exit(&mut self, timeout_ms: u32) -> io::Result<bool> {
+        if self.process().wait_for_exit_signal(timeout_ms)? {
+            self.process.take();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 
 impl Drop for SuspendedProcess {
     fn drop(&mut self) {
         if let Some(process) = &self.process {
-            // The only handle this cleanup can use came from our own CreateProcessW.
-            unsafe { TerminateProcess(process.raw_handle(), 1) };
+            // Fallback for unwinding and final teardown. Never reopen by PID.
+            let _ = process.terminate();
+            let _ = process.wait_for_exit_signal(0);
         }
     }
 }
 
-pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
+pub fn current_process_in_job() -> io::Result<bool> {
+    process_in_job(unsafe { GetCurrentProcess() })
+}
+
+pub fn suspended_process(image: &Path, child: &mut Option<SuspendedProcess>) -> io::Result<()> {
+    assert!(child.is_none(), "creation handle slot must be empty");
     if !image.is_absolute() {
+        crate::desk_note!("launch.pre_create", "image path is not absolute");
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let path = com::wide(image.as_os_str())?;
-    let parent = image.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let directory = com::wide(parent.as_os_str())?;
+    let path = crate::desk_step!(
+        "launch.pre_create.encode_image_path",
+        com::wide(image.as_os_str())
+    )?;
+    let parent = crate::desk_step!(
+        "launch.pre_create.image_parent_directory",
+        image.parent().ok_or(io::ErrorKind::InvalidInput)
+    )?;
+    let directory = crate::desk_step!(
+        "launch.pre_create.encode_working_directory",
+        com::wide(parent.as_os_str())
+    )?;
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         dwFlags: STARTF_USESHOWWINDOW,
@@ -83,41 +112,50 @@ pub fn suspended_process(image: &Path) -> io::Result<SuspendedProcess> {
         ..Default::default()
     };
     let mut result = PROCESS_INFORMATION::default();
-    // A null command line passes only argv[0]. The current user's environment
-    // is inherited, but neither handles nor job membership are requested.
+    // A null command line passes only argv[0]. The child inherits the user's
+    // environment and the creating process's job, but not its handles.
     crate::spawn::with_spawn_lock(|| {
-        let created = unsafe {
-            CreateProcessW(
-                path.as_ptr(),
-                null_mut(),
-                null(),
-                null(),
-                0,
-                CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB,
-                null(),
-                directory.as_ptr(),
-                &startup,
-                &mut result,
-            )
-        };
-        crate::spawn::bool_result(created)
-    })?;
-    // Successful CreateProcessW transfers both handles to this caller.
-    Ok(SuspendedProcess {
-        process: Some(RetainedProcessHandle::from_owned(unsafe {
-            OwnedHandle::from_raw_handle(result.hProcess)
-        })),
-        thread: unsafe { OwnedHandle::from_raw_handle(result.hThread) },
+        crate::desk_step!("launch.CreateProcessW", {
+            let created = unsafe {
+                CreateProcessW(
+                    path.as_ptr(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    0,
+                    APP_CREATION_FLAGS,
+                    null(),
+                    directory.as_ptr(),
+                    &startup,
+                    &mut result,
+                )
+            };
+            // Capture GetLastError on failure. On success, put both handles in
+            // the caller's cleanup owner before completing the trace.
+            crate::spawn::bool_result(created)?;
+            *child = Some(SuspendedProcess {
+                process: Some(RetainedProcessHandle::from_owned(unsafe {
+                    OwnedHandle::from_raw_handle(result.hProcess)
+                })),
+                thread: unsafe { OwnedHandle::from_raw_handle(result.hThread) },
+            });
+            Ok(())
+        })
     })
+}
+
+fn process_in_job(process: HANDLE) -> io::Result<bool> {
+    let mut member = 0;
+    // Both callers supply a live process handle. A null job asks about any job.
+    if unsafe { IsProcessInJob(process, null_mut(), &mut member) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(member != 0)
 }
 
 impl RetainedProcessHandle {
     pub fn in_job(&self) -> io::Result<bool> {
-        let mut member = 0;
-        if unsafe { IsProcessInJob(self.raw_handle(), null_mut(), &mut member) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(member != 0)
+        process_in_job(self.raw_handle())
     }
 
     pub fn lifetime_ticks(&self) -> io::Result<(u64, Option<u64>)> {

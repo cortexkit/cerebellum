@@ -202,30 +202,37 @@ fn token_facts(token: &Token) -> Option<TokenFacts> {
 /// Read whether Windows reports a default, full or limited primary token.
 pub fn current_process_token_elevation_type() -> Option<TokenElevationType> {
     let token = Token::current_process()?;
+    token_elevation_type(token.0).ok()
+}
+
+pub(crate) fn token_elevation_type(token: HANDLE) -> io::Result<TokenElevationType> {
     let mut kind: TOKEN_ELEVATION_TYPE = 0;
     let mut written = 0;
     // SAFETY: The token is live and both outputs have the types and lengths
     // required for TokenElevationType.
     let read = unsafe {
         GetTokenInformation(
-            token.0,
+            token,
             TOKEN_ELEVATION_TYPE_CLASS,
             (&mut kind as *mut TOKEN_ELEVATION_TYPE).cast(),
             size_of::<TOKEN_ELEVATION_TYPE>() as u32,
             &mut written,
         )
     };
-    if read == 0 || written as usize != size_of::<TOKEN_ELEVATION_TYPE>() {
-        return None;
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if written as usize != size_of::<TOKEN_ELEVATION_TYPE>() {
+        return Err(io::ErrorKind::InvalidData.into());
     }
     if kind == TokenElevationTypeDefault {
-        Some(TokenElevationType::Default)
+        Ok(TokenElevationType::Default)
     } else if kind == TokenElevationTypeFull {
-        Some(TokenElevationType::Full)
+        Ok(TokenElevationType::Full)
     } else if kind == TokenElevationTypeLimited {
-        Some(TokenElevationType::Limited)
+        Ok(TokenElevationType::Limited)
     } else {
-        None
+        Err(io::ErrorKind::InvalidData.into())
     }
 }
 

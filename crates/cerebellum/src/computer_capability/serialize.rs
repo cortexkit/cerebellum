@@ -549,6 +549,12 @@ pub(super) fn queued_refusal(
                     .expect("validated wait request")
                     .predicate,
             ),
+            Served::OpenApp => {
+                let mut reply = super::open_app::cancelled_before_dispatch();
+                reply["remedy"] =
+                    serde_json::json!("the call was cancelled before it ran; nothing was done");
+                reply
+            }
             Served::Type
             | Served::Keys
             | Served::TakeoverMove
