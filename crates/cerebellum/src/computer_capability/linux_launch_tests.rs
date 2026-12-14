@@ -745,7 +745,9 @@ fn edit_between_pre_spawn_check_and_exec_stop(working: &str) {
             },
             || Ok(()),
             |_| panic!("changed launch reached the scope placer"),
-            || panic!("changed launch reached the native release"),
+            semantic::launch::ReleaseAdmission::new(|| {
+                panic!("changed launch reached the native release")
+            }),
         );
         assert_eq!(
             result.err(),

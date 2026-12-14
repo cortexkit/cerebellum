@@ -1718,14 +1718,14 @@ where
                             }
                         })
                     },
-                    || {
+                    launch::ReleaseAdmission::new(|| {
                         super::open_app::start_launch(
                             &launch_latch,
                             &launch_work,
                             &cancel,
                             launch_deadline,
                         )
-                    },
+                    }),
                 )
             };
             let opened = run();
