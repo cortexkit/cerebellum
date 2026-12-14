@@ -305,8 +305,11 @@ fn windows_rebind_rechecks_profile_dacl_after_provenance_sync() {
         &provenance(),
         &preview,
         |file| {
-            file.sync_all()?;
+            file.sync_all()
+                .expect("fixture provenance sync must succeed");
             windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&profile)
+                .expect("the fixture must change the profile DACL after the first check");
+            Ok(())
         },
         || true,
     );
@@ -442,7 +445,10 @@ fn windows_rebind_never_reuses_existing_registry_staging_file() {
     registry
         .rebind_managed_root_from_preview(&provenance(), &preview)
         .unwrap();
-    assert_eq!(fs::read(legacy_staging).unwrap(), b"leftover staging bytes");
+    assert_eq!(
+        fs::read(legacy_staging).as_deref().ok(),
+        Some(b"leftover staging bytes".as_slice())
+    );
     let security = windows_fs::rebind_test_fixture::read_fixture_file_security(
         &fixture.restored.join(REGISTRY_FILE),
     )

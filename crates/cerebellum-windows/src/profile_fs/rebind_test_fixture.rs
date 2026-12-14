@@ -2,6 +2,7 @@
 
 use super::*;
 use std::os::windows::{fs::OpenOptionsExt, io::OwnedHandle};
+use windows_sys::Wdk::Storage::FileSystem::NtSetSecurityObject;
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError, LUID};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, ImpersonateSelf, LookupPrivilegeValueW, RevertToSelf,
@@ -12,14 +13,28 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 pub fn set_fixture_dacl_user_only(path: &Path) -> io::Result<()> {
     let file = std::fs::OpenOptions::new()
-        .access_mode(WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .access_mode(WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     if attributes(&file)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let user = current_process_token_user_sid()?;
-    Descriptor::new(&format!("D:P(A;;FA;;;{user})"))?.apply_dacl(&file)
+    let descriptor = Descriptor::new(&format!("D:P(A;;FA;;;{user})"))?;
+    // Change only the held fixture object, not its descendants.
+    let status = unsafe {
+        NtSetSecurityObject(
+            file.as_raw_handle(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor.0,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    Ok(())
 }
 
 pub fn read_fixture_file_security(path: &Path) -> io::Result<String> {

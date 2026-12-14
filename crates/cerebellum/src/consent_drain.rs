@@ -990,6 +990,10 @@ mod tests {
         }
 
         let cingulate = ScriptedCingulate::new().accept_execution_reports();
+        cingulate.report_features(Some(crate::cingulate_client::features::CingulateFeatures {
+            no_expiry: true,
+            ..Default::default()
+        }));
         feed(&cingulate);
         let (planes, _dir, store) = planes(
             &[card(CardKind::ProfileReidentification)],

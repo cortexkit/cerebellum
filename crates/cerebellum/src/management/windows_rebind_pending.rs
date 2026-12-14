@@ -26,10 +26,7 @@ static STORE_LOCK: Mutex<()> = Mutex::new(());
 pub(super) fn open_refusal(error: DataRootError) -> RebindRefusal {
     match error {
         DataRootError::Registry(error) => crate::profile::rebind_registry_error(error),
-        DataRootError::MissingDataHome => RebindRefusal::Io(io::Error::new(
-            io::ErrorKind::NotFound,
-            "browser data home is unavailable",
-        )),
+        DataRootError::MissingDataHome => RebindRefusal::Io(io::ErrorKind::NotFound.into()),
     }
 }
 
@@ -530,6 +527,10 @@ pub(crate) mod fixture {
         });
         registry.save(&cards).unwrap();
         let peer = ScriptedCingulate::new().accept_execution_reports();
+        peer.report_features(Some(crate::cingulate_client::features::CingulateFeatures {
+            no_expiry: true,
+            ..Default::default()
+        }));
         peer.then(wire::CONSENT_ANSWERS, Reply::Result(json!({"cursor": 1, "records": [
             {"elicitation_id":"assigned-by-cingulate", "state":"answered", "answered_choice_id":"allow"},
             {"elicitation_id":"next-answer", "state":"answered", "answered_choice_id":"allow"}

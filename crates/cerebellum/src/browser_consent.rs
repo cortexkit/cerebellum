@@ -264,6 +264,11 @@ pub(crate) async fn raise(
             return Err(Ending::DeliveryFailed);
         }
     }
+    #[cfg(windows)]
+    if !saved_rebind {
+        management.record_prepared_consent(question, &ask_id);
+    }
+    #[cfg(not(windows))]
     management.record_prepared_consent(question, &ask_id);
     let completion = Completion::new();
     management
