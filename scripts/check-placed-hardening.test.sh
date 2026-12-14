@@ -74,7 +74,7 @@ cat > "$TMP_DIR/disable-library-validation.plist" <<'EOF'
 <plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>
 EOF
 
-# The PIM helper's reviewed entitlements, and the same set plus one more key.
+# The PIM helper's entitlements plist, and the same set plus one more key.
 PIM_ENTITLEMENTS="$SCRIPT_DIR/../crates/cerebellum-ability-pim/entitlements.plist"
 cat > "$TMP_DIR/pim-plus-library-validation.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

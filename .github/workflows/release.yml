@@ -480,7 +480,7 @@ jobs:
               image="$wrapper/$binary$suffix"
               if [[ "$RUNNER_OS" == macOS ]]; then
                 if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-                  # Only the PIM helper is signed with entitlements: exactly its reviewed plist.
+                  # Only the PIM helper is signed with entitlements, exactly those in its entitlements.plist.
                   reviewed=()
                   if [[ "$binary" == ck-cerebellum-pim ]]; then
                     reviewed=(--entitlements ../crates/cerebellum-ability-pim/entitlements.plist)

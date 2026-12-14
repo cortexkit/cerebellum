@@ -4,9 +4,9 @@
 #
 # Usage: scripts/check-placed-hardening.sh [--entitlements <plist>] <path to binary>
 #
-# With --entitlements, the signed entitlements must equal that reviewed plist
-# exactly, keys and values; the PIM helper is signed with its own reviewed
-# plist. Without it, the signature must carry no entitlements at all.
+# With --entitlements, the signed entitlements must equal that plist exactly,
+# keys and values; the PIM helper is signed with the plist in its crate.
+# Without it, the signature must carry no entitlements at all.
 #
 # WHY. Without hardened runtime, or with get-task-allow, any other program
 # running as the same user can attach a debugger to the module and read its

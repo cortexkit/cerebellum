@@ -410,9 +410,10 @@ mod dep_info {
             "--bin",
             binary,
         ]);
-        // A review key's CI value refuses a release build, and a real key
-        // checks the worktree against its commit. Neither changes which files
-        // compile on macOS, so check with no review keys.
+        // The CEREBELLUM_*_REVIEW_REVISION variables name the reviewed commit
+        // a build may ship. Their CI test values refuse a release build, and
+        // a real value checks the worktree against that commit. None changes
+        // which files compile on macOS, so check with all of them unset.
         for (name, _) in std::env::vars_os() {
             if name.to_str().is_some_and(|name| {
                 name.starts_with("CEREBELLUM_") && name.ends_with("_REVIEW_REVISION")
