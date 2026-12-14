@@ -81,7 +81,7 @@ async fn computer_stop_replies_match_their_frozen_schemas() {
                 "{capability}, flat={flat}, {}, dispatched={dispatched}",
                 cause.name()
             );
-            if action == "list_apps" && !matches!(cause, TerminalCause::Deadline) {
+            if action == "list_apps" && matches!(cause, TerminalCause::Cancelled) {
                 if reply.header.ty != FrameType::Error || body["code"] != cause.name() {
                     failures.push(format!("{case}: expected a route error, got {body}"));
                 }
@@ -103,6 +103,8 @@ async fn computer_stop_replies_match_their_frozen_schemas() {
                 assert_eq!(body["detail"]["dispatched"], true, "{case}: {body}");
             } else if matches!(cause, TerminalCause::Deadline) || action == "open_app" {
                 assert_eq!(body["detail"]["dispatched"], false, "{case}: {body}");
+            } else if action == "list_apps" {
+                assert_eq!(body, json!({"outcome":"module_draining"}), "{case}");
             } else if action == "wait" {
                 assert_eq!(body["attempts"], 0, "{case}: {body}");
             } else if matches!(action, "type" | "keys") {
@@ -193,17 +195,28 @@ async fn computer_stop_checks_a_cooperative_worker_reply_before_forwarding() {
 
     let mut failures = Vec::new();
     for (action, flat, request) in computer_requests() {
-        for cause in [TerminalCause::Cancelled, TerminalCause::Draining] {
-            let invalid = json!({"outcome":cause.name(), "invalid_test_field":true});
+        for cause in [
+            TerminalCause::Cancelled,
+            TerminalCause::Draining,
+            TerminalCause::RouteClosed,
+        ] {
+            let invalid = if matches!(cause, TerminalCause::RouteClosed) {
+                // This reply matches the stop without using the literal outcome that egress suppresses.
+                json!({"outcome":"authorization_denied", "detail":{"decision":cause.name()}, "invalid_test_field":true})
+            } else {
+                json!({"outcome":cause.name(), "invalid_test_field":true})
+            };
             let capability = format!("computer.{action}");
             assert!(validate_capability_result(&capability, &invalid).is_err());
-            let expected = if action == "list_apps" {
+            let expected = if action == "list_apps" && matches!(cause, TerminalCause::Cancelled) {
                 // The arbiter keeps this route Error instead of adopting the worker response.
                 cause.name()
             } else {
                 "computer_result_schema_violation"
             };
-            let reply = cooperative_stop_reply(request.clone(), cause, invalid).await;
+            let reply = cooperative_stop_reply(request.clone(), cause, invalid)
+                .await
+                .expect("a cooperative refusal is forwarded");
             let body: Value = serde_json::from_slice(&reply.body).unwrap();
             if reply.header.ty != FrameType::Error || body["code"] != expected {
                 failures.push(format!(
@@ -217,7 +230,23 @@ async fn computer_stop_checks_a_cooperative_worker_reply_before_forwarding() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-async fn cooperative_stop_reply(request: Frame, cause: TerminalCause, invalid: Value) -> Frame {
+#[tokio::test(start_paused = true)]
+async fn computer_stop_does_not_send_literal_route_closed() {
+    for (action, _, request) in computer_requests() {
+        if action == "list_apps" {
+            // This body would become a schema violation if checked instead of suppressed.
+            let body = json!({"outcome":"route_closed", "attempts":0});
+            let reply = cooperative_stop_reply(request, TerminalCause::RouteClosed, body).await;
+            assert!(reply.is_none());
+        }
+    }
+}
+
+async fn cooperative_stop_reply(
+    request: Frame,
+    cause: TerminalCause,
+    body: Value,
+) -> Option<Frame> {
     let planes = crate::tests::management_bound_planes(1, 1);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let planes = {
@@ -247,11 +276,7 @@ async fn cooperative_stop_reply(request: Frame, cause: TerminalCause, invalid: V
         assert!(stop.await.unwrap());
         send(
             &proxy,
-            frame(
-                FrameType::Response,
-                1,
-                serde_json::to_vec(&invalid).unwrap(),
-            ),
+            frame(FrameType::Response, 1, serde_json::to_vec(&body).unwrap()),
         )
         .await
     };
@@ -273,5 +298,5 @@ async fn cooperative_stop_reply(request: Frame, cause: TerminalCause, invalid: V
             assert!(terminal.stop(cause));
         },
     );
-    rx.recv().await.unwrap()
+    rx.recv().await
 }

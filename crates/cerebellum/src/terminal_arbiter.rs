@@ -1941,9 +1941,9 @@ impl TerminalArbiter {
         {
             return;
         }
-        // The inventory has no cancelled or draining result. Keep the route
-        // error rather than adopting a cooperative worker's response.
-        if matches!(cause, TerminalCause::Cancelled | TerminalCause::Draining)
+        // Keep the route error for a cancelled inventory call: the result
+        // schema has no cancelled outcome for a cooperative worker to return.
+        if matches!(cause, TerminalCause::Cancelled)
             && reply.header.ty == FrameType::Response
             && state
                 .chosen
@@ -2194,6 +2194,7 @@ pub(crate) async fn run_arbitrated_route(
                         TerminalCause::Cancelled
                             | TerminalCause::Deadline
                             | TerminalCause::Draining
+                            | TerminalCause::RouteClosed
                     )
                 ),
             )
@@ -2263,13 +2264,19 @@ pub(crate) async fn run_arbitrated_route(
                 chosen = rebuild_body(chosen, |body| cell.disclose(body, decided));
             }
         }
-        if open_app_stop || computer_stop {
+        let has_route_closed_outcome = |reply: &Frame| {
+            serde_json::from_slice::<Value>(&reply.body)
+                .ok()
+                .is_some_and(|body| body["outcome"] == "route_closed")
+        };
+        // A literal route_closed reply is not sent, so a non-open_app stop
+        // skips validation rather than turning a suppressed reply into an Error.
+        let suppress_before_check =
+            computer_stop && !open_app_stop && has_route_closed_outcome(&chosen);
+        if (open_app_stop || computer_stop) && !suppress_before_check {
             chosen = finish_computer_stop_reply(&terminal.request, chosen, &planes);
         }
-        if serde_json::from_slice::<Value>(&chosen.body)
-            .ok()
-            .is_some_and(|body| body["outcome"] == "route_closed")
-        {
+        if suppress_before_check || has_route_closed_outcome(&chosen) {
             // This closed route produced no before-dispatch refusal to send.
             // Remove its pending delivery deadline so it cannot kill unrelated
             // routes. Queued browser calls that produced Error(cancelled) above

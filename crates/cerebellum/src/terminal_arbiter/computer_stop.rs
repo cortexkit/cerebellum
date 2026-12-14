@@ -18,21 +18,18 @@ pub(super) fn pre_dispatch_stop_body(
     capability: Servable,
     cause: TerminalCause,
 ) -> Result<Value, Frame> {
-    if capability.capability() == ComputerCapability::ListApps {
-        // The inventory has neither a cancelled nor a draining result.
+    if capability.capability() == ComputerCapability::ListApps
+        && matches!(cause, TerminalCause::Cancelled)
+    {
+        // The inventory schema admits module_draining but not cancelled.
         let header = &request.header;
-        let message = if matches!(cause, TerminalCause::Draining) {
-            "the module stopped the application listing while draining"
-        } else {
-            "the application listing was cancelled"
-        };
         return Err(crate::build_error_frame(
             header.ver,
             header.channel,
             header.epoch,
             header.corr,
             cause.name(),
-            message,
+            "the application listing was cancelled",
         )
         .expect("terminal error frame fits"));
     }
