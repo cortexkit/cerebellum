@@ -149,7 +149,15 @@ commands for the top document do not require a webNavigation association.
 
 An unscoped `Page.getFrameTree` returns a composite tree including OOPIF trees.
 Its `cdp` reply also includes `frame_mappings:[{frame_id, parent_id?, loader_id,
-session_id, url, web_navigation_frame_id?, document_id?, unreadable_reason?}]`.
+session_id, url, web_navigation_frame_id?, document_id?, unreadable_reason?, remote_ip_address?}]`.
+Revision 12 adds `remote_ip_address`, a literal server IP, when an unambiguous
+HTTP(S) document request was observed while the tab belonged to the Agent group.
+The extension binds the address at commit to the Chrome document id, discards
+it on tab withdrawal, and does not persist it. Missing addresses (including
+older extensions, cache hits, and responses without a peer) mean unknown.
+The tree result also reports `frame_coverage_complete` when all live
+webNavigation documents matched the CDP tree, so a screenshot can distinguish
+an entirely verified tree from one that might contain an unverified frame.
 `unreadable_reason` is `ambiguous` or `stale`; such an entry has no verified
 webNavigation identity and does not authorize input. The extension joins
 `webNavigation.getAllFrames` to CDP by the parent chain and exact URL, narrowing

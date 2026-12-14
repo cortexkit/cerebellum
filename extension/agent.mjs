@@ -79,10 +79,11 @@ export function validatePlan(plan) {
 }
 
 export class Agent {
-  constructor(chrome, tabs, epochs) {
+  constructor(chrome, tabs, epochs, peers) {
     this.chrome = chrome;
     this.tabs = tabs;
     this.epochs = epochs;
+    this.peers = peers;
     this.claims = new Map();
     this.baselines = new Map();
     this.blankNavigations = new Map();
@@ -524,7 +525,7 @@ export class Agent {
     if (!policy || state.navigationGuard) return;
     const root = { tabId: state.tabId };
     state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy);
-    state.frames ??= new Frames(this.chrome, state, () => this.guard(state));
+    state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
     try {
       await state.frames.guardNavigations(state.navigationGuard);
       state.navigationNetwork = watchNetwork(this.chrome, root, true);
@@ -564,7 +565,7 @@ export class Agent {
     const results = [];
     let frameMappings;
     if (state.plan.commands.some(command => command.frame_id || ["Page.getFrameTree", "DOM.getNodeForLocation", FRAME_RECTS_METHOD].includes(command.method))) {
-      state.frames = new Frames(this.chrome, state, () => this.guard(state));
+      state.frames = new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await state.frames.start();
     }
     let readObservation = null;
@@ -693,7 +694,7 @@ export class Agent {
           result = await settlePage(this.chrome, target, command.params, () => this.guard(state));
         } else if (command.method === "Page.getFrameTree" && !scope) {
           const observed = await state.frames.read();
-          result = { frameTree: observed.tree };
+          result = { frameTree: observed.tree, frame_coverage_complete: observed.coverageComplete };
           frameMappings = observed.mappings;
         } else if (command.method === "DOM.getNodeForLocation") {
           const { mappings } = await state.frames.read();

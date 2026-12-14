@@ -137,12 +137,15 @@ async fn input_inner(
     if let Some(reason) = current.unreadable_frames.get(&frame.frame_id) {
         return Err(reason.refusal());
     }
-    if !current.frames.iter().any(|live| live.same_document(&frame)) {
-        return Err(refusal("frame_changed"));
-    }
+    let live_frame = current
+        .frames
+        .iter()
+        .find(|live| live.same_document(&frame))
+        .ok_or_else(|| refusal("frame_changed"))?;
     // An ungranted frame cannot even be classified for input. A top-level
     // screenshot grant does not authorize acting inside a cross-site frame.
     let input_origin = origin(&frame.origin)?;
+    let peer = context.peer_scope(&input_origin, live_frame.network);
     let requested = if keyboard {
         Severity::new(2, false, false)
     } else {
@@ -152,10 +155,11 @@ async fn input_inner(
         // Classification reads the frame; it does not perform the declared
         // action. Ask for that action only after its hazards are known, so a
         // form submit gets one correctly disclosed higher-risk approval.
-        .authorize(
+        .authorize_with_peer(
             &input_origin,
             Severity::new(authorization::OBSERVE, false, false),
             BTreeSet::new(),
+            peer,
         )
         .await?;
     let mut classification_commands = flattened_document();
@@ -276,7 +280,7 @@ async fn input_inner(
             tab,
             &json!({}),
             current,
-            &read_grant,
+            (&read_grant).into(),
             None,
         ))
         .await;
@@ -333,7 +337,7 @@ async fn input_inner(
         read_grant
     } else {
         context
-            .authorize(&input_origin, severity, hazards.clone())
+            .authorize_with_peer(&input_origin, severity, hazards.clone(), peer)
             .await?
     };
     let mut destination_grants = BTreeMap::new();
@@ -396,6 +400,15 @@ async fn input_inner(
                 .state()
                 .claims
                 .insert(opened.tab.clone(), context.route);
+            let grant = destination_grants.get(&destination).unwrap_or(&once);
+            if context.restrict_frames(grant) {
+                check_opened_link(context, &opened.tab, grant)
+                    .await
+                    .map_err(|mut reply| {
+                        reply["tab"] = json!(opened.tab);
+                        reply
+                    })?;
+            }
             let mut reply = json!({"browser":"user","outcome":"ok","tab":opened.tab,"connection_epoch":context.connection,"interaction_epoch":opened.interaction_epoch,"input_dispatched":false});
             if let Some(person) = prompts::probe(context, tab, current, Some(&once)).await {
                 prompts::add(&mut reply, person);
@@ -506,7 +519,7 @@ async fn input_inner(
     let mut steps = steps.into_iter();
     while let Some(mut step) = steps.next() {
         let just_focused = std::mem::take(&mut after_focus);
-        if !context.granted(&input_origin, severity, &hazards, Some(&once))
+        if !context.granted_with_peer(&input_origin, severity, &hazards, Some(&once), peer)
             || destinations.iter().flatten().any(|destination| {
                 !context.granted(
                     destination,
@@ -729,34 +742,41 @@ async fn input_inner(
         }
         return Err(reply);
     }
-    let landing_origin = landed
-        .frames
-        .iter()
-        .find(|live| live.frame_id == frame.frame_id)
-        .map(|live| live.origin.clone())
-        .unwrap_or_else(|| "null".into());
-    let landing_allowed = |origin: &str| {
-        context.granted(
+    let landing_allowed = |origin: &str, peer| {
+        context.granted_with_peer(
             origin,
             Severity::new(1, false, false),
             &BTreeSet::new(),
             Some(&once),
-        ) || context.granted(
+            peer,
+        ) || context.granted_with_peer(
             origin,
             Severity::new(1, false, false),
             &BTreeSet::new(),
             destination_grants.get(origin),
+            peer,
         )
     };
     // Acting inside a child does not revisit the unchanged top page. A real
     // top-page navigation, or a child redirect, still needs its landing grant.
-    if !landing_allowed(&landing_origin)
-        || (landed.committed != current.committed
-            && !landing_allowed(&origin(&landed.committed.url)?))
-    {
-        let mut reply = refusal("landing_site_not_authorized");
-        reply["input_dispatched"] = json!(dispatched);
-        return Err(reply);
+    let frame = landed
+        .frames
+        .iter()
+        .find(|live| live.frame_id == frame.frame_id);
+    let site = frame.map_or("null", |live| live.origin.as_str());
+    let peer = context.peer_scope(
+        site,
+        frame.map_or_else(Default::default, |live| live.network),
+    );
+    if !landing_allowed(site, peer) {
+        return Err(prior_input(peer.refusal(), dispatched));
+    }
+    if landed.committed != current.committed {
+        let site = origin(&landed.committed.url)?;
+        let peer = context.peer_scope(&site, landed.root_network());
+        if !landing_allowed(&site, peer) {
+            return Err(prior_input(peer.refusal(), dispatched));
+        }
     }
     let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"input_dispatched":dispatched,"connection_epoch":context.connection,"interaction_epoch":landed.interaction});
     if key.is_some() {
@@ -821,6 +841,36 @@ fn download_url_matches(declared: &str, observed: &str) -> bool {
         crate::network::url::CanonicalUrl::parse(url.split('#').next().unwrap_or_default()).ok()
     };
     request_url(declared).is_some_and(|declared| request_url(observed) == Some(declared))
+}
+
+async fn check_opened_link(
+    context: &Context<'_>,
+    tab: &str,
+    grant: &InvocationGrant,
+) -> Result<(), Value> {
+    let deadline = tokio::time::Instant::now() + NAVIGATION_READ_DEADLINE;
+    let mut ticks = tokio::time::interval(Duration::from_millis(25));
+    while tokio::time::Instant::now() < deadline {
+        ticks.tick().await;
+        let landed = context.document(tab).await?;
+        if landed.committed.url == "about:blank" {
+            continue;
+        }
+        let site = origin(&landed.committed.url)?;
+        let peer = context.peer_scope(&site, landed.root_network());
+        return if context.granted_with_peer(
+            &site,
+            Severity::new(1, false, false),
+            &BTreeSet::new(),
+            Some(grant),
+            peer,
+        ) {
+            Ok(())
+        } else {
+            Err(peer.refusal())
+        };
+    }
+    Err(refusal("navigation_read_deadline"))
 }
 
 fn focus_emulation() -> Value {

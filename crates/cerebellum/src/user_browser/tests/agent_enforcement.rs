@@ -39,6 +39,197 @@ pub(super) fn seed_level(
         .unwrap()
 }
 
+fn all_sites_fixture(strict: bool) -> (Fixture, Arc<AgentGrants>) {
+    let store = store();
+    seed(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites);
+    let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
+    fixture
+        .planes
+        .user_browser
+        .target()
+        .strict_document_peers
+        .store(strict, std::sync::atomic::Ordering::Relaxed);
+    (fixture, store)
+}
+
+#[tokio::test]
+async fn revision_thirteen_refuses_document_peer_reads() {
+    let (fixture, _) = all_sites_fixture(true);
+    let tab = fixture.claim(1).await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.top_level_only = true;
+        state.main_peer = Some("8.8.8.8");
+        state.extension_revision = Some(Some(13));
+    }
+
+    let (reply, _) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+    assert_eq!(reply["detail"]["extension_revision"], 13, "{reply}");
+    assert_eq!(reply["detail"]["required_revision"], 14, "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(
+        reply["remedy"].as_str().unwrap().contains("reload"),
+        "{reply}"
+    );
+    assert_eq!(sent(&fixture, "status").len(), 1);
+    assert!(sent(&fixture, "cdp").iter().all(|plan| {
+        plan["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|step| step["method"] != "Page.getFrameTree")
+    }));
+}
+
+#[tokio::test]
+async fn strict_all_sites_checks_the_held_documents_connected_address() {
+    let (fixture, _) = all_sites_fixture(true);
+    let tab = fixture.claim(1).await;
+    for (peer, public) in [
+        (None, false),
+        (Some("not-an-address"), false),
+        (Some("10.0.0.4"), false),
+        (Some("172.16.0.4"), false),
+        (Some("192.168.0.4"), false),
+        (Some("127.3.2.1"), false),
+        (Some("::1"), false),
+        (Some("fc12::1"), false),
+        (Some("fe80::1"), false),
+        (Some("169.254.1.1"), false),
+        (Some("8.8.8.8"), true),
+        (Some("2606:4700::1111"), true),
+    ] {
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.top_level_only = true;
+            state.main_peer = peer;
+            state.captures.clear();
+        }
+        let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(reply["outcome"] == "ok", public, "{peer:?}: {reply}");
+        assert!(cards.is_empty(), "{peer:?}: {cards:?}");
+        if !public {
+            assert!(fixture.state.lock().unwrap().captures.is_empty());
+            let remedy = reply["remedy"].as_str().unwrap();
+            assert!(remedy.contains("approve the site itself"), "{reply}");
+            if peer.is_none() {
+                assert!(remedy.contains("reload"), "{reply}");
+            }
+        }
+    }
+    fixture.state.lock().unwrap().main_peer = Some("10.0.0.4");
+    let (approved, cards) = fixture.call(1, json!({"browser":"user","action":"open_grant","origins":["https://example.com"],"hazards":[],"severity_tier":1}), "allow_30m").await;
+    assert_eq!(approved["outcome"], "ok", "{approved}");
+    assert_eq!(
+        cards.len(),
+        1,
+        "the existing AllSites row must not satisfy explicit site approval"
+    );
+    assert_eq!(fixture.snapshot(1, &tab, "deny").await.0["outcome"], "ok");
+}
+
+#[tokio::test]
+async fn strict_all_sites_omits_nonpublic_frames_and_refuses_screenshot() {
+    let (fixture, _) = all_sites_fixture(true);
+    let tab = fixture.claim(1).await;
+    fixture.state.lock().unwrap().child_url_override = Some("https://example.org/secret".into());
+    for (peer, readable) in [
+        (Some("10.0.0.4"), false),
+        (None, false),
+        (Some("8.8.4.4"), true),
+    ] {
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.main_peer = Some("8.8.8.8");
+            state.child_peer = peer;
+        }
+        let (reply, _) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(
+            reply.to_string().contains("Child message"),
+            readable,
+            "{reply}"
+        );
+        if !readable {
+            assert_eq!(reply["omitted_frames"], 1, "{reply}");
+            let (image, _) = fixture
+                .call(
+                    1,
+                    json!({"browser":"user","action":"screenshot","tab":tab}),
+                    "deny",
+                )
+                .await;
+            assert_eq!(image["reason"], "landing_site_not_authorized", "{image}");
+            assert!(image.get("image").is_none());
+        }
+    }
+    fixture.state.lock().unwrap().incomplete_frame_coverage = true;
+    let (image, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"screenshot","tab":tab}),
+            "deny",
+        )
+        .await;
+    assert_eq!(image["reason"], "landing_site_not_authorized", "{image}");
+    assert!(image.get("image").is_none());
+}
+
+#[tokio::test]
+async fn strict_all_sites_rechecks_the_redirect_and_new_tab_landing_peer() {
+    for action in ["navigate", "open_tab"] {
+        let (fixture, _) = all_sites_fixture(true);
+        let tab = fixture.claim(1).await;
+        for (peer, allowed) in [
+            (Some("127.0.0.1"), false),
+            (None, false),
+            (Some("8.8.8.8"), true),
+        ] {
+            {
+                let mut state = fixture.state.lock().unwrap();
+                state.redirect = Some("https://example.org/landed".into());
+                state.main_peer = peer;
+            }
+            let mut args = json!({"browser":"user","action":action,"url":"https://example.com/go"});
+            if action == "navigate" {
+                args["tab"] = json!(tab);
+                args["intent"] = json!("read");
+                args["severity"] = json!({"tier":1,"credential":false,"financial":false});
+                args["read_page"] = json!(true);
+            }
+            let (reply, cards) = fixture.call(1, args, "deny").await;
+            assert_eq!(
+                reply["outcome"] == "ok",
+                allowed,
+                "{action}: {peer:?}: {reply}"
+            );
+            assert!(cards.is_empty(), "{cards:?}");
+            if !allowed {
+                assert!(reply.get("read_page").is_none(), "{reply}");
+                assert!(
+                    reply["remedy"]
+                        .as_str()
+                        .unwrap()
+                        .contains("approve the site itself"),
+                    "{reply}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn all_sites_peer_check_is_off_by_default() {
+    let store = store();
+    seed(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites);
+    let fixture = Fixture::with_agent_grants(None, Some(store));
+    let tab = fixture.claim(1).await;
+    let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert!(cards.is_empty());
+}
+
 #[tokio::test]
 async fn thirty_minute_site_answer_stays_exact_while_always_covers_subdomains() {
     for (choice, always) in [("allow_30m", false), ("allow_origin_always", true)] {

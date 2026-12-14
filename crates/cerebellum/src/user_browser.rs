@@ -323,6 +323,7 @@ struct FrameMapping {
     url: String,
     web_navigation_frame_id: Option<u64>,
     document_id: Option<String>,
+    remote_ip_address: Option<String>,
     unreadable_reason: Option<FrameReadFailure>,
 }
 
@@ -413,6 +414,7 @@ struct State {
 }
 
 pub(crate) struct UserBrowser {
+    strict_document_peers: std::sync::atomic::AtomicBool,
     state: Mutex<State>,
     sessions: Mutex<SessionClaims>,
     next_ref: std::sync::atomic::AtomicU64,
@@ -423,6 +425,7 @@ pub(crate) struct UserBrowser {
 impl UserBrowser {
     pub(crate) fn new(grants: Arc<StandingBrowserGrants>) -> Self {
         Self {
+            strict_document_peers: document_peers::REQUIRE_USER_BROWSER_PUBLIC_PEERS.into(),
             state: Mutex::new(State::default()),
             sessions: Mutex::new(SessionClaims::default()),
             next_ref: std::sync::atomic::AtomicU64::new(1),
@@ -1621,6 +1624,7 @@ fn flattened_document() -> Vec<Value> {
 struct Document {
     committed: CommittedDocument,
     frames: Vec<FrameDocument>,
+    frame_coverage_complete: bool,
     interaction: u64,
     interaction_cause: Option<String>,
     observer_available: bool,
@@ -1684,6 +1688,8 @@ async fn document(
     Ok(Document {
         committed,
         frames,
+        frame_coverage_complete: tree.get("frame_coverage_complete").and_then(Value::as_bool)
+            == Some(true),
         interaction: plan.interaction,
         interaction_cause: plan.interaction_cause,
         observer_available: plan.observer_available,
@@ -1757,7 +1763,13 @@ fn collect_frames(
         origin(&url).unwrap_or_else(|_| "null".into())
     };
     frames.push(FrameDocument {
-        network: Default::default(),
+        network: crate::browser::document_network::DocumentNetwork {
+            remote_ip_address: mapping
+                .filter(|mapping| reason.is_none() && mapping.document_id.is_some())
+                .and_then(|mapping| mapping.remote_ip_address.as_deref())
+                .and_then(|address| address.parse().ok()),
+            private_origin_seen: false,
+        },
         navigation_revision: 0,
         frame_id: id,
         parent_id,
@@ -2177,24 +2189,40 @@ impl Context<'_> {
         hazards: &BTreeSet<HazardClass>,
         once: Option<&InvocationGrant>,
     ) -> bool {
+        self.granted_with_peer(origin, severity, hazards, once, PeerScope::Eligible)
+    }
+
+    fn granted_with_peer(
+        &self,
+        origin: &str,
+        severity: Severity,
+        hazards: &BTreeSet<HazardClass>,
+        once: Option<&InvocationGrant>,
+        peer: PeerScope,
+    ) -> bool {
         let hazards = site_demand_hazards(severity, hazards.clone());
+        let demand = || crate::agent_grants::GrantDemand::Browser {
+            target: crate::agent_grants::BrowserTarget::UserBrowser,
+            origin: origin.into(),
+            severity,
+            hazards: hazards.clone(),
+        };
         if let Some(grant) = once {
-            if grant.authorizing_row.is_some() {
-                return grant.covers(origin, severity, &hazards);
+            if let Some(used) = &grant.authorizing_row {
+                return peer.permits(used.row())
+                    && (grant.covers(origin, severity, &hazards)
+                        || (self.strict_peers()
+                            && grant.is_all_sites()
+                            && used.is_live()
+                            && grant.severity.covers(severity)
+                            && hazards.is_subset(&grant.hazards)
+                            && demand().covers(used.row())));
             }
         }
         if let Some(store) = self.planes.management.unified_agent_grants() {
             return crate::permission_scope::authorizing_holder(self.facts)
                 .and_then(|holder| {
-                    store.authorize(
-                        &holder,
-                        crate::agent_grants::GrantDemand::Browser {
-                            target: crate::agent_grants::BrowserTarget::UserBrowser,
-                            origin: origin.into(),
-                            severity,
-                            hazards,
-                        },
-                    )
+                    store.authorize_filtered(&holder, demand(), |row| peer.permits(row))
                 })
                 .is_some_and(|used| {
                     crate::grant_enforcement::track(&used);
@@ -2214,6 +2242,17 @@ impl Context<'_> {
         severity: Severity,
         hazards: BTreeSet<HazardClass>,
     ) -> Result<InvocationGrant, Value> {
+        self.authorize_with_peer(origin, severity, hazards, PeerScope::Eligible)
+            .await
+    }
+
+    async fn authorize_with_peer(
+        &self,
+        origin: &str,
+        severity: Severity,
+        hazards: BTreeSet<HazardClass>,
+        peer: PeerScope,
+    ) -> Result<InvocationGrant, Value> {
         let mut grant = InvocationGrant {
             authorizing_row: None,
             origin: origin.into(),
@@ -2232,9 +2271,9 @@ impl Context<'_> {
                 severity,
                 hazards: grant.hazards.clone(),
             };
-            let mut used = holder
-                .as_ref()
-                .and_then(|holder| store.authorize(holder, demand.clone()));
+            let mut used = holder.as_ref().and_then(|holder| {
+                store.authorize_filtered(holder, demand.clone(), |row| peer.permits(row))
+            });
             if used.is_none()
                 && holder
                     .as_ref()
@@ -2244,14 +2283,23 @@ impl Context<'_> {
                     .swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 store.revoke_drain.wait().await;
-                used = holder
-                    .as_ref()
-                    .and_then(|holder| store.authorize(holder, demand));
+                used = holder.as_ref().and_then(|holder| {
+                    store.authorize_filtered(holder, demand.clone(), |row| peer.permits(row))
+                });
             }
             if let Some(used) = used {
                 crate::grant_enforcement::track(&used);
                 grant.authorizing_row = Some(used);
                 return Ok(grant);
+            }
+            if matches!(peer, PeerScope::Unknown | PeerScope::NonPublic)
+                && holder.as_ref().is_some_and(|holder| {
+                    store
+                        .authorize(holder, demand)
+                        .is_some_and(|used| !peer.permits(used.row()))
+                })
+            {
+                return Err(peer.refusal());
             }
         }
         if self.planes.management.unified_agent_grants().is_none()
@@ -2271,20 +2319,21 @@ impl Context<'_> {
         );
         let holder = crate::permission_scope::minting_holder(self.facts);
         let approvals = self.planes.approval_settings();
+        let offer_all_sites = approvals.user_browser_all_sites && peer == PeerScope::Eligible;
         let choices = crate::permission_cards::user_browser_choices(
             &[origin.into()],
             &grant.hazards,
             severity,
             holder.as_ref(),
             can_record,
-            approvals.user_browser_all_sites,
+            offer_all_sites,
         );
         let body = site_question_with_choices(
             origin,
             severity.tier,
             &grant.hazards,
             &choices,
-            approvals.user_browser_all_sites,
+            offer_all_sites,
         );
         crate::permission_cards::require_grant_choice(&body, holder.as_ref())
             .map_err(|error| refusal(error.reason()))?;
@@ -2533,6 +2582,9 @@ impl Context<'_> {
     }
 
     async fn document(&self, tab: &str) -> Result<Document, Value> {
+        if self.strict_peers() {
+            revision::require_revision(self, revision::DOCUMENT_PEERS_MIN_REVISION).await?;
+        }
         for attempt in 0..3 {
             self.target().owned(self.route, tab, self.connection)?;
             let observed = document(
@@ -2840,7 +2892,7 @@ async fn serve_inner(
             .collect::<Result<BTreeSet<_>, _>>()?;
         let tier = args["severity_tier"].as_u64().unwrap_or(1) as u8;
         context
-            .authorize(
+            .authorize_with_peer(
                 &site,
                 Severity::new(
                     tier,
@@ -2848,6 +2900,13 @@ async fn serve_inner(
                     hazards.contains(&HazardClass::FinancialFormSubmit),
                 ),
                 hazards,
+                if context.strict_peers() {
+                    // This is the explicit site-approval remedy when an existing
+                    // all-sites row cannot cover a committed document.
+                    PeerScope::SiteOnly
+                } else {
+                    PeerScope::Eligible
+                },
             )
             .await?;
         // The next user-browser call is scoped to this site, so name what was authorized.
@@ -2888,7 +2947,14 @@ async fn serve_inner(
         } else {
             Severity::new(1, false, false)
         };
-        let once = context.authorize(&site, severity, BTreeSet::new()).await?;
+        let peer = if action == "navigate" {
+            PeerScope::Eligible
+        } else {
+            context.peer_scope(&site, current.root_network())
+        };
+        let once = context
+            .authorize_with_peer(&site, severity, BTreeSet::new(), peer)
+            .await?;
         if action == "navigate" {
             return navigate(&context, tab, args, &current, &once).await;
         }
@@ -3018,13 +3084,15 @@ async fn navigate(
         }
     };
     let landing = origin(&landed.committed.url)?;
-    if !context.granted(
+    let peer = context.peer_scope(&landing, landed.root_network());
+    if !context.granted_with_peer(
         &landing,
         Severity::new(1, false, false),
         &BTreeSet::new(),
         Some(once),
+        peer,
     ) {
-        return Err(refusal("landing_site_not_authorized"));
+        return Err(peer.refusal());
     }
     let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"connection_epoch":context.connection,"interaction_epoch":landed.interaction,"input_dispatched":false});
     // Plans carry command results, not the Page/Network event stream
@@ -3116,7 +3184,7 @@ fn baseline(context: &Context<'_>, tab: &str, document: &Document) -> Snapshot {
     }
 }
 
-async fn confirm(context: &Context<'_>, tab: &str, expected: &Document) -> Result<(), Value> {
+async fn confirm(context: &Context<'_>, tab: &str, expected: &Document) -> Result<Document, Value> {
     let observed = context.document(tab).await?;
     observed.check_observer(Some(expected.observer_continuity))?;
     if observed.committed != expected.committed
@@ -3130,7 +3198,7 @@ async fn confirm(context: &Context<'_>, tab: &str, expected: &Document) -> Resul
     {
         return Err(read_again(false));
     }
-    Ok(())
+    Ok(observed)
 }
 
 async fn capture(
@@ -3268,11 +3336,21 @@ async fn capture_attempt(
             excluded.insert(frame.frame_id.as_str());
             continue;
         }
+        let frame_peer = context.peer_scope(&frame.origin, frame.network);
+        let omit_for_peer = frame.parent_id.is_some()
+            && context.restrict_frames(grants.primary)
+            && frame_peer != PeerScope::Eligible;
         if records.len() >= crate::snapshot_store::MAX_REFS {
             refs_truncated = true;
         }
         if !grants.covers(context, &top_origin) {
             return Err(refusal("landing_site_not_authorized"));
+        }
+        if context.restrict_frames(grants.primary) {
+            let peer = context.peer_scope(&top_origin, document.root_network());
+            if peer != PeerScope::Eligible {
+                return Err(peer.refusal());
+            }
         }
         let denied = hidden.get(frame.frame_id.as_str()).and_then(Option::as_ref);
         let owner_index = {
@@ -3296,6 +3374,9 @@ async fn capture_attempt(
                 let owner = match owner {
                     Ok(owner) => owner,
                     Err(reply) if FrameReadFailure::from_reply(&reply).is_some() => {
+                        if omit_for_peer {
+                            return Err(frame_peer.refusal());
+                        }
                         mark_unreadable_frame(
                             &mut records,
                             &mut record_frames,
@@ -3340,6 +3421,25 @@ async fn capture_attempt(
             if let Some(reference) = &records[index].reference {
                 frame_owners.insert(frame.frame_id.clone(), reference.clone());
             }
+        }
+        if omit_for_peer {
+            if owner_index.is_none() {
+                // Without a verified owner we cannot remove child text that
+                // Chrome can inline in the parent's accessibility tree.
+                return Err(frame_peer.refusal());
+            }
+            mark_unreadable_frame(
+                &mut records,
+                &mut record_frames,
+                &mut snapshot,
+                &mut facts,
+                &frame.frame_id,
+                owner_index,
+                "[embedded frame not readable: site approval required]".into(),
+            );
+            excluded.insert(frame.frame_id.as_str());
+            omitted_frames += 1;
+            continue;
         }
         if frame.parent_id.is_some() {
             if let Some(marker) = denied.cloned().or_else(|| {
@@ -3699,6 +3799,12 @@ async fn capture_attempt(
     if observed.committed != document.committed || observed.interaction != document.interaction {
         return Err(read_again(false));
     }
+    if context.restrict_frames(grants.primary) {
+        let peer = context.peer_scope(&top_origin, observed.root_network());
+        if peer != PeerScope::Eligible {
+            return Err(peer.refusal());
+        }
+    }
     if !grants.covers(context, &top_origin)
         || !document
             .frames
@@ -3740,11 +3846,11 @@ async fn capture_attempt(
             .frames
             .iter()
             .find(|candidate| candidate.frame_id == frame.frame_id);
-        if before
-            .zip(after)
-            .is_none_or(|(before, after)| !before.same_document(after))
-            || document.unreadable_frames.get(&frame.frame_id)
-                != observed.unreadable_frames.get(&frame.frame_id)
+        if before.zip(after).is_none_or(|(before, after)| {
+            !before.same_document(after)
+                || (context.restrict_frames(grants.primary) && before.network != after.network)
+        }) || document.unreadable_frames.get(&frame.frame_id)
+            != observed.unreadable_frames.get(&frame.frame_id)
         {
             changed.insert(frame.frame_id.clone());
         }
@@ -4179,10 +4285,11 @@ async fn scroll(
     }
     let site = origin(&current.committed.url)?;
     let once = context
-        .authorize(
+        .authorize_with_peer(
             &site,
             Severity::new(authorization::OBSERVE, false, false),
             BTreeSet::new(),
+            context.peer_scope(&site, current.root_network()),
         )
         .await?;
     let policy = context.navigation_policy(once.severity, &once.hazards, [&once]);
@@ -4207,8 +4314,14 @@ async fn scroll(
         if let Some(reason) = current.unreadable_frames.get(&frame.frame_id) {
             return Err(reason.refusal());
         }
-        if !current.frames.iter().any(|live| live.same_document(frame)) {
-            return Err(refusal("frame_changed"));
+        let live = current
+            .frames
+            .iter()
+            .find(|live| live.same_document(frame))
+            .ok_or_else(|| refusal("frame_changed"))?;
+        let peer = context.peer_scope(&live.origin, live.network);
+        if context.restrict_frames(&once) && peer != PeerScope::Eligible {
+            return Err(peer.refusal());
         }
         // The ref can be in an embedded frame, so only the scroll step is
         // sent to the ref's frame; the page position either side of it is
@@ -4550,6 +4663,8 @@ fn declared_severity(args: &Value) -> Result<Severity, Value> {
 }
 
 mod agent_enforcement;
+mod document_peers;
+use document_peers::PeerScope;
 pub(crate) mod functions;
 pub(crate) use revision::EXTENSION_REVISION;
 use revision::{

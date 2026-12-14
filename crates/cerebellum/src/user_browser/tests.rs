@@ -115,6 +115,9 @@ struct DoubleState {
     type_focus_checks_before_mutation: usize,
     captures: Vec<String>,
     redirect: Option<String>,
+    main_peer: Option<&'static str>,
+    child_peer: Option<&'static str>,
+    incomplete_frame_coverage: bool,
     human_before_input: bool,
     human_after_input: bool,
     popup: bool,
@@ -995,6 +998,7 @@ fn execute(
             }
             "Page.getFrameTree" => {
                 let mut tree = json!({"frameTree":{"frame":{"id":"main","loaderId":format!("l{}",tab.loader),"url":tab.url},"childFrames":[{"frame":{"id":"foreign","parentId":"main","loaderId":child_loader,"url":child_url}}]}});
+                tree["frame_coverage_complete"] = json!(!state.incomplete_frame_coverage);
                 if state.frame_pair {
                     for id in ["pair-one", "pair-two"] {
                         tree["frameTree"]["childFrames"].as_array_mut().unwrap().push(json!({"frame":{"id":id,"parentId":"main","loaderId":"pair-loader","url":tab.url}}));
@@ -1254,8 +1258,14 @@ fn execute(
     let mut mappings = vec![
         json!({"frame_id":"main","loader_id":format!("l{}",tab.loader),"session_id":"root","url":tab.url,"web_navigation_frame_id":0,"document_id":format!("main-{}",tab.loader)}),
     ];
+    if let Some(peer) = state.main_peer {
+        mappings[0]["remote_ip_address"] = json!(peer);
+    }
     if !state.top_level_only {
         mappings.push(json!({"frame_id":"foreign","parent_id":"main","loader_id":child_loader,"session_id":if state.same_origin_child {"root"} else {"child-target"},"url":child_url,"web_navigation_frame_id":7,"document_id":"child-doc"}));
+        if let Some(peer) = state.child_peer {
+            mappings[1]["remote_ip_address"] = json!(peer);
+        }
     }
     if state.frame_pair {
         for (id, web_id) in [("pair-one", 8), ("pair-two", 9)] {

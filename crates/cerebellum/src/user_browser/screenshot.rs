@@ -25,6 +25,7 @@ pub(super) async fn capture(
     if !grants.covers(context, &top_origin) {
         return Err(refusal("landing_site_not_authorized"));
     }
+    check_frame_peers(context, document, once)?;
     let hidden = frame_privacy::hidden(context, document, grants);
     let roots: Vec<_> = hidden
         .iter()
@@ -170,7 +171,7 @@ pub(super) async fn capture(
             attempted_step += 1;
         }
     };
-    confirm(context, tab, document).await?;
+    let confirmed = confirm(context, tab, document).await?;
     if !grants.covers(context, &top_origin)
         || frame_privacy::hidden(context, document, grants)
             .keys()
@@ -178,6 +179,7 @@ pub(super) async fn capture(
     {
         return Err(geometry_unavailable());
     }
+    check_frame_peers(context, &confirmed, once)?;
     let id = opaque("ui");
     let mut snapshot = baseline(context, tab, document);
     snapshot.image = Some(Image {
@@ -255,4 +257,28 @@ fn paint_png(
         .ok()?;
     writer.finish().ok()?;
     Some(output)
+}
+
+fn check_frame_peers(
+    context: &Context<'_>,
+    document: &Document,
+    grant: &InvocationGrant,
+) -> Result<(), Value> {
+    if context.restrict_frames(grant) {
+        if !document.frame_coverage_complete {
+            return Err(PeerScope::Unknown.refusal());
+        }
+        for frame in &document.frames {
+            let site = if frame.parent_id.is_none() {
+                origin(&document.committed.url)?
+            } else {
+                frame.origin.clone()
+            };
+            let peer = context.peer_scope(&site, frame.network);
+            if peer != PeerScope::Eligible {
+                return Err(peer.refusal());
+            }
+        }
+    }
+    Ok(())
 }

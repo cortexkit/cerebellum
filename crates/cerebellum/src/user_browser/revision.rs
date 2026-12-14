@@ -21,6 +21,7 @@ pub(super) const VERIFIED_CLICK_MIN_REVISION: u64 = 13;
 pub(super) const NAVIGATION_GUARD_MIN_REVISION: u64 = 14;
 pub(super) const FRAME_RECTS_MIN_REVISION: u64 = 14;
 pub(super) const PRESENT_MIN_REVISION: u64 = 14;
+pub(super) const DOCUMENT_PEERS_MIN_REVISION: u64 = 14;
 
 /// The oldest revision whose replies existing actions still decode.
 pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;

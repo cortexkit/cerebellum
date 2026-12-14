@@ -60,9 +60,11 @@ async fn revision_thirteen_refuses_before_reading_hidden_frame_rectangles() {
         1
     );
     assert!(state.commands.iter().all(|plan| {
-        plan["commands"].as_array().into_iter().flatten().all(|step| {
-            step["method"] != "Extension.frameRects"
-        })
+        plan["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|step| step["method"] != "Extension.frameRects")
     }));
 }
 

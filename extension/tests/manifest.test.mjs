@@ -14,7 +14,8 @@ test("MV3 module manifest pins the native host's independently derived extension
   assert.equal(id, "bfmlflnlaflnibiellpjjifdbcifciei");
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.background.type, "module");
-  for (const permission of ["debugger", "tabGroups", "nativeMessaging"]) assert.ok(manifest.permissions.includes(permission));
+  for (const permission of ["debugger", "tabGroups", "nativeMessaging", "webRequest"]) assert.ok(manifest.permissions.includes(permission));
+  assert.ok(!manifest.permissions.includes("webRequestBlocking"));
   assert.equal(manifest.content_scripts, undefined);
 });
 
