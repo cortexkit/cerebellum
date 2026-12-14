@@ -436,11 +436,11 @@ fn audit() -> ComputerAudit<TestRedactor, ValidatedSeverityTaxonomy, InMemoryJou
 
 #[test]
 fn dropped_unused_reservation_counts_failed_durable_cleanup() {
-    use cerebellum_computer::audit::{audit_reservation_cleanup_failures, AuditToken};
+    use cerebellum_computer::audit::{audit_reservation_cleanup_failures, AuditToken, AuditWriter};
     use cerebellum_core::journal::{DurableState, IoDiagnostic, JournalStorage, StorageError};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     };
 
     #[derive(Clone)]
@@ -472,10 +472,10 @@ fn dropped_unused_reservation_counts_failed_durable_cleanup() {
         }
     }
     let fail = Arc::new(AtomicBool::new(false));
-    let audit = Arc::new(Mutex::new(ordering_audit(FailingCleanup {
+    let audit = AuditWriter::start(ordering_audit(FailingCleanup {
         inner: InMemoryJournalStorage::new(),
         fail: fail.clone(),
-    })));
+    }));
     let mut token = AuditToken::new(
         audit.clone(),
         Arc::new(cerebellum_computer::dispatch::OpenGate),
@@ -486,13 +486,147 @@ fn dropped_unused_reservation_counts_failed_durable_cleanup() {
     let before = audit_reservation_cleanup_failures();
     fail.store(true, Ordering::Relaxed);
     drop(token);
+    audit.request(|_| Ok(())).wait(None).unwrap();
     assert_eq!(audit_reservation_cleanup_failures(), before + 1);
+    fail.store(false, Ordering::Relaxed);
+    assert!(
+        audit
+            .reserve(None, identity(), actuation_descriptor(), |_, _| Ok(()))
+            .wait(None)
+            .is_err(),
+        "a writer with an unconfirmed durable transition admitted another action"
+    );
     let before_empty = audit_reservation_cleanup_failures();
     drop(AuditToken::new(
-        audit,
+        audit.clone(),
         Arc::new(cerebellum_computer::dispatch::OpenGate),
     ));
+    audit.request(|_| Ok(())).wait(None).unwrap();
     assert_eq!(audit_reservation_cleanup_failures(), before_empty);
+}
+
+#[test]
+fn an_audit_writer_that_panics_refuses_later_reservations() {
+    use cerebellum_computer::audit::{audit_writer_failures, AuditWriter, ComputerAuditError};
+
+    let audit = AuditWriter::start(audit());
+    let before = audit_writer_failures();
+    let bound = || Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+    let failed = audit.request::<()>(|_| panic!("injected audit writer panic"));
+    assert_eq!(
+        failed.wait(bound()),
+        Err(ComputerAuditError::BindingUnavailable)
+    );
+    let reserve = audit.reserve(None, identity(), actuation_descriptor(), |_, _| Ok(()));
+    assert!(matches!(
+        reserve.wait(bound()),
+        Err(ComputerAuditError::BindingUnavailable)
+    ));
+    assert!(audit_writer_failures() > before);
+}
+
+#[test]
+fn timed_out_reserve_queues_its_release_after_requests_already_in_the_fifo() {
+    use cerebellum_computer::audit::{AuditWriter, ComputerAuditError};
+    use cerebellum_computer::dispatch::DispatchError;
+    use cerebellum_core::journal::{DurableState, JournalStorage, LifecycleState, StorageError};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    type SaveBarrier = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+    #[derive(Clone, Default)]
+    struct PausedSave {
+        inner: InMemoryJournalStorage,
+        barrier: SaveBarrier,
+    }
+    impl JournalStorage for PausedSave {
+        fn load(&self) -> Result<DurableState, StorageError> {
+            self.inner.load()
+        }
+        fn save(&self, state: &DurableState) -> Result<(), StorageError> {
+            let barrier = self.barrier.lock().unwrap().take();
+            if let Some((in_storage, release)) = barrier {
+                in_storage.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            self.inner.save(state)
+        }
+        fn raise_format(
+            &self,
+            format: cerebellum_core::format_floor::DurableFormat,
+        ) -> Result<(), StorageError> {
+            self.inner.raise_format(format)
+        }
+    }
+    let storage = PausedSave::default();
+    let audit = AuditWriter::start(ordering_audit(storage.clone()));
+    let (in_storage, entered) = mpsc::channel();
+    let (release, stalled) = mpsc::channel();
+    *storage.barrier.lock().unwrap() = Some((in_storage, stalled));
+    let reserve = audit.reserve(None, identity(), actuation_descriptor(), |audit, handle| {
+        audit
+            .finalize_actuation_no_action(handle, &DispatchError::DispatchStopped)
+            .map(drop)
+    });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let snapshot = || audit.request(|audit| Ok(audit.read_obligation_audit(1)?.lifecycle));
+    let before_release = snapshot();
+    assert!(matches!(
+        reserve.wait(Some(Instant::now())),
+        Err(ComputerAuditError::BindingUnavailable)
+    ));
+    release.send(()).unwrap();
+    assert_eq!(before_release.wait(None), Ok(LifecycleState::Active));
+    assert_eq!(snapshot().wait(None), Ok(LifecycleState::Rejected));
+}
+
+#[test]
+fn saturated_audit_queue_preserves_an_accepted_reservations_final_slot() {
+    use cerebellum_computer::audit::AuditWriter;
+    use cerebellum_computer::dispatch::DispatchError;
+    use cerebellum_core::journal::LifecycleState;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let audit = AuditWriter::start(audit());
+    let reserve = || {
+        audit.reserve(None, identity(), actuation_descriptor(), |audit, handle| {
+            audit
+                .finalize_actuation_no_action(handle, &DispatchError::DispatchStopped)
+                .map(drop)
+        })
+    };
+    let handle = reserve().wait(None).unwrap().take();
+    let (hold, held) = mpsc::channel::<()>();
+    let pending = audit.request(move |_| {
+        let _ = held.recv_timeout(Duration::from_secs(5));
+        Ok(())
+    });
+    let flood: Vec<_> = (0..256).map(|_| audit.request(|_| Ok(()))).collect();
+    let extra = reserve();
+    let id = handle.action_obligation_id();
+    let final_row = audit.finalize(id, None, move |audit, _| {
+        audit
+            .finalize_actuation_no_action(handle, &DispatchError::DispatchStopped)
+            .map(drop)
+    });
+    hold.send(()).unwrap();
+    pending.wait(None).unwrap();
+    assert!(
+        flood.into_iter().any(|reply| reply.wait(None).is_err()),
+        "unbounded writer queue accepted the whole flood"
+    );
+    assert!(
+        extra.wait(None).is_err(),
+        "new reserve admitted without a final slot"
+    );
+    final_row.wait(None).unwrap();
+    assert_eq!(
+        audit
+            .request(move |audit| Ok(audit.read_obligation_audit(id)?.lifecycle))
+            .wait(None),
+        Ok(LifecycleState::Rejected)
+    );
 }
 
 #[test]
@@ -1440,6 +1574,45 @@ fn crash_orphaned_capture_is_finalized_by_startup_reconciliation() {
     );
 }
 
+#[test]
+fn restarting_during_state_image_capture_preserves_an_unknown_read_outcome() {
+    use cerebellum_computer::app_state::image::{release_through_custody, ImageUnavailable};
+    use cerebellum_computer::app_state::{AuditImageCustody, ReadStateSummary};
+    use cerebellum_computer::audit::AuditWriter;
+    use cerebellum_core::journal::JournalStorage;
+
+    let storage = InMemoryJournalStorage::new();
+    let writer = AuditWriter::start(ordering_audit(storage.clone()));
+    let mut custody = AuditImageCustody {
+        audit: &writer,
+        audit_deadline: None,
+        identity: identity(),
+        now_ms: 10,
+        summary: ReadStateSummary {
+            grant_identity: target_grant(),
+            element_count: 7,
+            unreadable_subtrees: 1,
+        },
+        finalized: false,
+        capture_dispatch: None,
+        image_evidence: &Default::default(),
+    };
+    let result = release_through_custody(&mut custody, || {
+        // Simulate process loss in the native callback, before the original
+        // writer can account for the capture's result.
+        let snapshot = InMemoryJournalStorage::from_snapshot(storage.load().unwrap());
+        let mut restarted = ordering_audit(snapshot);
+        restarted.startup_reconcile(11).unwrap();
+        let entry = ComputerJournalCodec::decode_entry(&restarted.journal().export_bytes())
+            .expect("an interrupted image capture has a readable recovery row");
+        assert_eq!(entry["phase"], "recovery_terminal");
+        assert_eq!(entry["terminal_kind"], "dispatch_outcome_unknown");
+        assert_eq!(entry["settled"], false);
+        Err(ImageUnavailable::CaptureFailed)
+    });
+    assert_eq!(result.unwrap_err(), ImageUnavailable::CaptureFailed);
+}
+
 /// A journal written before `click` and `screenshot` were retired still loads.
 ///
 /// The fixture is a real `computer.json`, written by the journal code as it
@@ -1840,4 +2013,64 @@ fn accessibility_read_evidence_is_on_each_actions_own_row_and_not_its_result() {
         entry.get("manual_accessibility").is_none(),
         "evidence must not leak to another action on the worker thread"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn audit_writer_preserves_accessibility_evidence_only_for_the_actuation_that_read_it() {
+    use cerebellum_computer::audit::{
+        AccessibilityReadScope, ActuationAudit, ActuationOutcome, AuditToken, AuditWriter,
+    };
+    use cerebellum_computer::dispatch::OpenGate;
+    use cerebellum_macos::{ManualAccessibility, ManualAccessibilityScope};
+    use std::sync::Arc;
+
+    let writer = AuditWriter::start(audit());
+    let mut audit = AuditToken::new(writer.clone(), Arc::new(OpenGate));
+    for (pid, reads_accessibility) in [(42, true), (43, false)] {
+        let _scope = AccessibilityReadScope::new(pid, None);
+        let descriptor = actuation_descriptor();
+        let handle = audit
+            .reserve_actuation(identity(), descriptor.clone())
+            .unwrap();
+        let mut grant = target_grant();
+        grant.pid = pid;
+        let token = audit
+            .commit_intent(
+                handle,
+                &descriptor,
+                &ActuationIntent {
+                    element: None,
+                    action: "computer.type".into(),
+                    grant_identity: grant,
+                },
+            )
+            .unwrap();
+        if reads_accessibility {
+            ManualAccessibilityScope::record(pid, ManualAccessibility::NewlyEnabled);
+        }
+        audit
+            .finalize_outcome(
+                token,
+                &ActuationOutcome::HandlerReturned {
+                    unreadable_subtrees: 0,
+                },
+                &Default::default(),
+            )
+            .unwrap();
+    }
+    let bytes = writer
+        .request(|audit| Ok(audit.journal().export_bytes()))
+        .wait(None)
+        .unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0]["manual_accessibility"].as_str(),
+        Some("newly_enabled")
+    );
+    assert!(rows[1].get("manual_accessibility").is_none());
 }

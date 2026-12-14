@@ -3023,9 +3023,9 @@ async fn cursor_successful_type_and_keys_replies_and_posts_are_identical_when_pi
 
 /// A keystroke action that draws its badge on the focused element posts once
 /// the badge is there, so the text or keys appear with it rather than ahead
-/// of it. Timed on tokio's paused clock against the motion the picture line
-/// itself carries, which is exactly what the helper animates. The badge is
-/// already showing, so this is a glide.
+/// of it. Time the post against the glide duration in the picture line.
+/// Use running Tokio time: a paused single-thread runtime can jump to an
+/// audit deadline while the native journal writer is still working.
 async fn posted_when_the_badge_arrives(action: &str, arguments: Value) {
     use cerebellum::computer_capability::cursor::Coordinator;
     let management = granted_management().await;
@@ -3093,12 +3093,12 @@ async fn posted_when_the_badge_arrives(action: &str, arguments: Value) {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn typing_is_posted_when_the_badge_reaches_the_focused_field() {
     posted_when_the_badge_arrives("computer.type", type_request()).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn keys_are_posted_when_the_badge_reaches_the_focused_element() {
     posted_when_the_badge_arrives("computer.keys", keys_request(&["return"])).await;
 }

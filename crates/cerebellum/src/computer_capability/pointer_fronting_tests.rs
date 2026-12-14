@@ -910,10 +910,19 @@ async fn another_point_owner_is_refused_even_when_the_window_number_matches() {
 }
 
 fn assert_no_action_reservation(rig: &Rig) {
-    let audit = cerebellum_computer::audit::lock_audit(&rig.plane.audit);
-    assert_eq!(audit.journal().active_pre_dispatch_count(), 0);
-    assert_eq!(audit.journal().unfinalized_dispatch_count(), 0);
-    drop(audit);
+    let (reserved, committed) = rig
+        .plane
+        .audit
+        .request(|audit| {
+            Ok((
+                audit.journal().active_pre_dispatch_count(),
+                audit.journal().unfinalized_dispatch_count(),
+            ))
+        })
+        .wait(None)
+        .unwrap();
+    assert_eq!(reserved, 0);
+    assert_eq!(committed, 0);
     let rows = journal_results(rig);
     let row = rows
         .iter()
@@ -940,9 +949,85 @@ async fn pointer_audit_missing_terminal_closes_reservation_without_posts() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pointer_audit_lock_timeout_closes_reservation_without_posts() {
+async fn pointer_audit_stalled_writer_closes_timed_out_reservation_without_posts() {
+    use crate::test_support::HANG_GUARD;
+    use cerebellum_computer::audit::{AuditShutdown, AuditWriter};
+    use cerebellum_core::journal::LifecycleState;
+
+    let (mut rig, image_id) = fixture().await;
+    let shutdown = Arc::new(AuditShutdown::default());
+    Arc::get_mut(&mut rig.plane).unwrap().audit =
+        AuditWriter::with_shutdown(support::audit(), shutdown.clone());
+    let _lock = rig
+        .lock
+        .take(&crate::CancelHandle::pending())
+        .await
+        .unwrap();
+    // Keep virtual time still until the native writer has acknowledged the
+    // reserve and reached the next job. Otherwise a timer can beat either one.
+    let (ready, setup) = std::sync::mpsc::channel::<()>();
+    let clock_hold = tokio::task::spawn_blocking(move || setup.recv_timeout(HANG_GUARD));
+    let caller = rig.clone();
+    let call = tokio::spawn(async move {
+        caller
+            .call_under(
+                &under_terminal(),
+                "computer.takeover_click",
+                json!({"image_id":image_id,"x":10,"y":20}),
+            )
+            .await
+    });
+    wait_for_one_pre_dispatch_reservation(&rig).await;
+    let (entering, entered) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let barrier = rig.plane.audit.request(move |audit| {
+        entering.send(audit.journal().next_sequence() - 1).unwrap();
+        stalled.recv_timeout(HANG_GUARD).unwrap();
+        Ok(())
+    });
+    let reserved_id = tokio::time::timeout(HANG_GUARD, entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // End the native acknowledgment wait, but leave the writer blocked as
+    // the fronting lock times out and queues the reservation's rejection.
+    shutdown.stop_waiting();
+    ready.send(()).unwrap();
+    clock_hold.await.unwrap().unwrap();
+    let reply = tokio::time::timeout(HANG_GUARD, call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["outcome"], "audit_unavailable", "{reply}");
+    assert!(rig.screen.log().is_empty());
+
+    release.send(()).unwrap();
+    barrier.receive().await.unwrap();
+    let (reserved, committed, lifecycle) = rig
+        .plane
+        .audit
+        .request(move |audit| {
+            Ok((
+                audit.journal().active_pre_dispatch_count(),
+                audit.journal().unfinalized_dispatch_count(),
+                audit.read_obligation_audit(reserved_id)?.lifecycle,
+            ))
+        })
+        .receive()
+        .await
+        .unwrap();
+    assert_eq!(
+        (reserved, committed, lifecycle),
+        (0, 0, LifecycleState::Rejected)
+    );
+    assert!(rig.screen.log().is_empty());
+}
+
+#[tokio::test]
+async fn pointer_fronting_lock_timeout_closes_reservation_without_posts() {
     let (rig, image_id) = fixture().await;
-    let lock = rig
+    let held = rig
         .lock
         .take(&crate::CancelHandle::pending())
         .await
@@ -958,8 +1043,9 @@ async fn pointer_audit_lock_timeout_closes_reservation_without_posts() {
         reply["fronting"]["not_fronted_reason"], "fronting_busy",
         "{reply}"
     );
+    assert!(rig.lock.held(), "fixture still owns the fronting lock");
+    drop(held);
     assert_no_action_reservation(&rig);
-    drop(lock);
 }
 
 #[tokio::test]
@@ -1019,18 +1105,21 @@ async fn pointer_audit_cancelled_lock_wait_closes_reservation_without_posts() {
 /// under a loaded test run the worker can need more than any fixed number of
 /// yields to reach the lock.
 async fn wait_for_one_pre_dispatch_reservation(rig: &Rig) {
-    let count = || {
-        cerebellum_computer::audit::lock_audit(&rig.plane.audit)
-            .journal()
-            .active_pre_dispatch_count()
-    };
     tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-        while count() != 1 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        while rig
+            .plane
+            .audit
+            .request(|audit| Ok(audit.journal().active_pre_dispatch_count()))
+            .receive()
+            .await
+            .unwrap()
+            != 1
+        {
+            tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no audit reservation; count is {}", count()));
+    .expect("no audit reservation became active");
 }
 
 #[tokio::test]

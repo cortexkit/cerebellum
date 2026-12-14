@@ -217,6 +217,14 @@ pub(super) async fn run(
             ..connection_control
         };
         let _consent_shutdown = ConsentShutdown(Arc::clone(&planes.drain_signal));
+        if real_module {
+            let mut draining = planes.drain_signal.subscribe();
+            tokio::spawn(async move {
+                if draining.wait_for(|draining| *draining).await.is_ok() {
+                    cerebellum_computer::audit::process_audit_shutdown().stop_waiting();
+                }
+            });
+        }
         let serve = Box::pin(serve_registered(
             incoming,
             waiting,
@@ -240,6 +248,10 @@ pub(super) async fn run(
     let ending = end_on_disconnect_or_sigterm(serving, sigterm.as_mut()).await;
     #[cfg(not(unix))]
     let ending = ModuleEnding::Disconnected(serving.await);
+
+    if real_module {
+        cerebellum_computer::audit::process_audit_shutdown().stop_waiting();
+    }
 
     // A blocking startup worker cannot be cancelled mid-recovery. Join it if
     // the connection ended or SIGTERM arrived before it could publish planes.

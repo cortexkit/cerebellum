@@ -431,10 +431,9 @@ impl cerebellum_computer::app_state::source::AppStateSource for CountingPresses 
 #[cfg(target_os = "macos")]
 #[test]
 fn an_element_press_after_the_stop_is_never_sent_and_is_journaled_as_stopped() {
-    use cerebellum_computer::audit::{lock_audit, AuditToken, ComputerCapability};
-    let audit = Arc::new(std::sync::Mutex::new(
-        super::computer_audit(crate::JournalPersistence::Isolated).unwrap(),
-    ));
+    use cerebellum_computer::audit::{AuditToken, AuditWriter, ComputerCapability};
+    let audit =
+        AuditWriter::start(super::computer_audit(crate::JournalPersistence::Isolated).unwrap());
     let call = terminal();
     call.stop(TerminalCause::Deadline);
     let token = AuditToken::new(audit.clone(), Arc::new(quarantine::ArbiterGate(Some(call))));
@@ -464,7 +463,10 @@ fn an_element_press_after_the_stop_is_never_sent_and_is_journaled_as_stopped() {
         "no press after the stop"
     );
     assert_eq!(
-        lock_audit(&audit).journal().unfinalized_dispatch_count(),
+        audit
+            .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
+            .wait(None)
+            .unwrap(),
         0,
         "the reserved entry was closed, not left open"
     );
@@ -645,6 +647,22 @@ async fn binding_awaits_late_cleanup_without_blocking_the_tokio_worker() {
     assert_eq!(registry.busy(None, Some(43), Some(VIEWER)), None);
     drop(watch);
     assert_eq!(binding.await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn late_fronting_bind_uses_admission_for_pending_watches() {
+    let registry = Arc::new(ExecutionQuarantine::default());
+    let call = terminal();
+    let domain = Arc::as_ptr(&registry) as usize;
+    call.fronting_domain.store(domain, Ordering::Release);
+    let older_stopped = crate::terminal_arbiter::hold_pending_watch_for_test(domain, 43, 42);
+    let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
+    let younger_stopped = crate::terminal_arbiter::hold_pending_watch_for_test(domain, 44, 42);
+    let work = CallWork::new(Some(call), Duration::from_secs(30), Some(lease), None);
+
+    assert_eq!(work.bind(&registry, &grant(42, EDITOR)).await, None);
+    assert!(older_stopped(), "missed the older pending watch");
+    assert!(!younger_stopped(), "stopped a younger pending watch");
 }
 
 #[tokio::test]

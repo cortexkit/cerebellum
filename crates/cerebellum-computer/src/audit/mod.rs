@@ -8,11 +8,15 @@
 
 pub mod redaction;
 mod token;
-pub(crate) use token::lock_audit_until;
+mod writer;
 
 pub use token::{
-    audit_reservation_cleanup_failures, lock_audit, note_reservation_cleanup_failure,
-    ActuationAudit, AuditToken, SharedAudit, AUDIT_LOCK_WAIT_CAP,
+    audit_reservation_cleanup_failures, note_reservation_cleanup_failure, ActuationAudit,
+    AuditToken,
+};
+pub use writer::{
+    audit_writer_failures, process_audit_shutdown, AuditPending, AuditReply, AuditShutdown,
+    AuditWriter, SharedAudit,
 };
 
 use crate::dispatch::{AbortDecision, DispatchError};
@@ -1295,7 +1299,7 @@ mod gate_tests {
             )
             .unwrap()
         };
-        let audit = std::sync::Arc::new(std::sync::Mutex::new(open()));
+        let audit = AuditWriter::start(open());
         for dock_overlay_exemption in [
             None,
             Some(DockOverlayExemption {
@@ -1325,6 +1329,7 @@ mod gate_tests {
                     unreadable_subtrees: 0,
                 },
                 finalized: false,
+                capture_dispatch: None,
                 image_evidence: &evidence,
             };
             let reservation = read.reserve().unwrap();
@@ -1597,10 +1602,10 @@ pub const fn recovery_entry_class(capability: ComputerCapability) -> ComputerRec
     match capability {
         ComputerCapability::Screenshot
         | ComputerCapability::Wait
-        | ComputerCapability::ReadState
         | ComputerCapability::ListApps
         | ComputerCapability::OpenApp => ComputerRecoveryEntryClass::Capture,
-        ComputerCapability::Click
+        ComputerCapability::ReadState
+        | ComputerCapability::Click
         | ComputerCapability::Type
         | ComputerCapability::Keys
         | ComputerCapability::Scroll
@@ -2496,7 +2501,8 @@ fn actuation_outcome_material(
 }
 
 /// Keeps enable evidence on the action's journal row, never in its wire result.
-/// Construct and drop on the same blocking thread as the reads and journal writes.
+/// Keep the guard on the thread doing the accessibility reads. Audit requests
+/// copy the evidence to the writer without moving the guard.
 pub struct AccessibilityReadScope {
     #[cfg(target_os = "macos")]
     _guard: cerebellum_macos::ManualAccessibilityScope,

@@ -5,9 +5,13 @@ use std::time::Duration;
 use cerebellum_linux::desktop_entry::Snapshot;
 use cerebellum_linux::identity::IdentityReader;
 use cerebellum_linux::session::Environment;
-use cerebellum_linux::{spawn_desktop_barred, DesktopChild, DesktopExit, ProcessGeneration};
+use cerebellum_linux::{
+    spawn_desktop_barred, DesktopBarredChild, DesktopChild, DesktopExit, DesktopReaper,
+    ProcessControlError, ProcessGeneration,
+};
 
 mod program;
+pub use detach_admission::ReleaseAdmission;
 pub use program::program_from_readings;
 
 pub struct Released {
@@ -29,6 +33,7 @@ pub fn release(
     check_session: impl Fn() -> Result<(), &'static str>,
     check_cancelled: impl Fn() -> Result<(), &'static str>,
     place_scope: impl FnOnce(ProcessGeneration) -> Result<(), &'static str>,
+    begin_release: ReleaseAdmission<impl FnOnce() -> bool>,
 ) -> Result<Released, &'static str> {
     snapshot
         .recheck(identity)
@@ -59,13 +64,86 @@ pub fn release(
         .check_paths_unchanged()
         .map_err(|reason| reason.reason())?;
     check_cancelled()?;
-    let child = child
-        .release(reaper)
-        .map_err(|_| "image_replaced_since_launch")?;
+    let child = release_at_boundary(child, reaper, begin_release)?;
     Ok(Released {
         child,
         pid: generation.pid,
     })
+}
+
+trait Detach {
+    type Reaper;
+    type Released;
+
+    fn release_at_detach(
+        self,
+        reaper: Self::Reaper,
+        enter: ReleaseAdmission<impl FnOnce() -> bool>,
+    ) -> Result<Option<Self::Released>, ProcessControlError>;
+}
+
+mod detach_admission {
+    use super::{DesktopBarredChild, DesktopChild, DesktopReaper, Detach, ProcessControlError};
+
+    /// Admission travels with the barred child until the native detach.
+    /// The launch wrapper cannot enter admission before that boundary.
+    ///
+    /// ```compile_fail,E0618
+    /// use cerebellum_computer::platform::linux::launch::ReleaseAdmission;
+    ///
+    /// fn enter_early(begin_release: ReleaseAdmission<impl FnOnce() -> bool>) -> bool {
+    ///     begin_release()
+    /// }
+    /// ```
+    pub struct ReleaseAdmission<F>(F);
+
+    impl<F: FnOnce() -> bool> ReleaseAdmission<F> {
+        pub fn new(enter: F) -> Self {
+            Self(enter)
+        }
+    }
+
+    impl Detach for DesktopBarredChild {
+        type Reaper = DesktopReaper;
+        type Released = DesktopChild;
+
+        fn release_at_detach(
+            self,
+            reaper: DesktopReaper,
+            enter: ReleaseAdmission<impl FnOnce() -> bool>,
+        ) -> Result<Option<DesktopChild>, ProcessControlError> {
+            DesktopBarredChild::release_at_detach(self, reaper, enter.0)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) struct StoppedChild<'a>(pub(super) &'a std::cell::Cell<bool>);
+
+    #[cfg(test)]
+    impl Detach for StoppedChild<'_> {
+        type Reaper = ();
+        type Released = &'static str;
+
+        fn release_at_detach(
+            self,
+            (): (),
+            enter: ReleaseAdmission<impl FnOnce() -> bool>,
+        ) -> Result<Option<Self::Released>, ProcessControlError> {
+            self.0.set(true);
+            Ok((enter.0)().then_some("native release issued"))
+        }
+    }
+}
+
+fn release_at_boundary<T: Detach>(
+    child: T,
+    reaper: T::Reaper,
+    enter: ReleaseAdmission<impl FnOnce() -> bool>,
+) -> Result<T::Released, &'static str> {
+    child
+        .release_at_detach(reaper, enter)
+        .map_err(|_| "image_replaced_since_launch")?
+        .ok_or("cancelled")
 }
 
 impl Released {
@@ -74,6 +152,66 @@ impl Released {
             Ok(Some(exit)) => Settle::Exited(exit),
             Err(_) => Settle::Unknown,
             Ok(None) => Settle::Running(self.pid),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detach_admission::StoppedChild;
+    use super::*;
+    use crate::app_state::LaunchLatch;
+    use std::{cell::Cell, sync::Barrier};
+
+    #[test]
+    fn linux_open_app_admits_only_after_the_detach_generation_check() {
+        let checked = Cell::new(false);
+        let admission = ReleaseAdmission::new(|| {
+            assert!(
+                checked.get(),
+                "admission preceded the final generation read"
+            );
+            true
+        });
+        let result = release_at_boundary(StoppedChild(&checked), (), admission);
+        assert_eq!(result, Ok("native release issued"));
+    }
+
+    #[test]
+    fn linux_open_app_stop_and_native_release_order_on_the_latch() {
+        for stop_first in [true, false] {
+            let latch = LaunchLatch::default();
+            let arrived = Barrier::new(2);
+            let resume = Barrier::new(2);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let admission = ReleaseAdmission::new(|| {
+                        if stop_first {
+                            arrived.wait();
+                            resume.wait();
+                        }
+                        let admitted = latch.start();
+                        if !stop_first {
+                            arrived.wait();
+                            resume.wait();
+                        }
+                        admitted
+                    });
+                    release_at_boundary(StoppedChild(&Cell::new(false)), (), admission)
+                });
+                arrived.wait();
+                let may_have_run = latch.stop();
+                resume.wait();
+                assert_eq!(may_have_run, !stop_first);
+                assert_eq!(
+                    worker.join().unwrap(),
+                    if stop_first {
+                        Err("cancelled")
+                    } else {
+                        Ok("native release issued")
+                    }
+                );
+            });
         }
     }
 }

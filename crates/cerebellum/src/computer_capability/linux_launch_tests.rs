@@ -124,9 +124,13 @@ async fn open_app_discovery_overrun_refuses_without_spawning_or_retrying() {
     let plane = rig.planes.computer.as_ref().unwrap().clone();
     let permits = &plane.serializer.permits;
     let available_before = permits.available();
-    let audit_before = cerebellum_computer::audit::lock_audit(&plane.audit)
-        .journal()
-        .export_bytes();
+    let audit_bytes = || {
+        plane
+            .audit
+            .request(|audit| Ok(audit.journal().export_bytes()))
+            .receive()
+    };
+    let audit_before = audit_bytes().await.unwrap();
     let mut launch = Box::pin(rig.no_question(TARGET));
     tokio::select! {
         result = entered => result.unwrap(),
@@ -158,9 +162,7 @@ async fn open_app_discovery_overrun_refuses_without_spawning_or_retrying() {
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
     assert_eq!(spawns.load(Ordering::Relaxed), 0);
     assert_eq!(
-        cerebellum_computer::audit::lock_audit(&plane.audit)
-            .journal()
-            .export_bytes(),
+        audit_bytes().await.unwrap(),
         audit_before,
         "no launch dispatch was journaled"
     );
@@ -591,17 +593,13 @@ async fn native_open_app_checks_package_grant_scope_lock_and_release() {
         }
         set_exec(&command);
     }
-    // The scope request comes after dispatch was committed. The terminal
-    // reply cannot promise the worker has already stopped the barred child.
+    // The intent is committed, but scope placement still holds the child
+    // before native release. Cancellation can rule out dispatch even though
+    // reaping the barred child may still be pending.
     rig.scope.store(CANCEL_IN_SCOPE, Ordering::Release);
     let cancelled = rig.no_question(TARGET).await;
-    assert_eq!(
-        cancelled["outcome"], "dispatch_outcome_unknown",
-        "{cancelled}"
-    );
-    assert_eq!(cancelled["detail"]["reason"], "cancelled", "{cancelled}");
-    assert_eq!(cancelled["detail"]["dispatched"], true, "{cancelled}");
-    assert_eq!(cancelled["detail"]["step"], "dispatch", "{cancelled}");
+    assert_eq!(cancelled["outcome"], "cancelled", "{cancelled}");
+    assert_eq!(cancelled["detail"]["dispatched"], false, "{cancelled}");
     rig.reaped().await;
     assert!(
         !Path::new(MARKER).exists(),
@@ -747,6 +745,9 @@ fn edit_between_pre_spawn_check_and_exec_stop(working: &str) {
             },
             || Ok(()),
             |_| panic!("changed launch reached the scope placer"),
+            semantic::launch::ReleaseAdmission::new(|| {
+                panic!("changed launch reached the native release")
+            }),
         );
         assert_eq!(
             result.err(),

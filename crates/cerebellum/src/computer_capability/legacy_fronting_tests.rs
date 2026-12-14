@@ -607,7 +607,7 @@ async fn legacy_late_cleanup_round_trips_through_the_existing_journal_reader() {
         let mut plane = Arc::try_unwrap(rig.plane)
             .ok()
             .expect("fixture plane is unshared");
-        plane.audit = Arc::new(StdMutex::new(support::audit_with_storage(storage.clone())));
+        plane.audit = AuditWriter::start(support::audit_with_storage(storage.clone()));
         let rig = Rig {
             plane: Arc::new(plane),
             ..rig
@@ -637,7 +637,13 @@ async fn legacy_late_cleanup_round_trips_through_the_existing_journal_reader() {
         let durable: cerebellum_core::journal::DurableState =
             serde_json::from_slice(&bytes).unwrap();
         let durable = serde_json::to_value(durable).unwrap();
-        let export = rig.plane.audit.lock().unwrap().journal().export_bytes();
+        let export = rig
+            .plane
+            .audit
+            .request(|audit| Ok(audit.journal().export_bytes()))
+            .receive()
+            .await
+            .unwrap();
         let mut cleanups = 0;
         for row in serde_json::Deserializer::from_slice(&export).into_iter::<Value>() {
             let row =
@@ -652,12 +658,13 @@ async fn legacy_late_cleanup_round_trips_through_the_existing_journal_reader() {
             }
             cleanups += 1;
             assert_eq!(row["phase"], "finalized");
+            let sequence = row["sequence"].as_u64().unwrap();
             let obligation = rig
                 .plane
                 .audit
-                .lock()
-                .unwrap()
-                .read_obligation_audit(row["sequence"].as_u64().unwrap())
+                .request(move |audit| audit.read_obligation_audit(sequence).map_err(Into::into))
+                .receive()
+                .await
                 .unwrap();
             let descriptor: cerebellum_computer::audit::ComputerPlaneDescriptor =
                 serde_json::from_slice(&obligation.descriptor_bytes).unwrap();

@@ -89,10 +89,10 @@ async fn audit_failure(
         let (audit, storage) = audit_fixture();
         let permit = terminal.prepare_windows_launch();
         let token = {
-            let mut audit = cerebellum_computer::audit::lock_audit(&audit);
             let capability = ComputerCapability::OpenApp;
             let reservation = audit
                 .reserve(
+                    None,
                     JournalIdentity {
                         witness: crate::fixture_dispatch_witness(),
                         principal: "prefrontal".into(),
@@ -107,8 +107,12 @@ async fn audit_failure(
                         ContainmentRung::GlobalNone,
                         ObservationState::HumanUnobserved,
                     ),
+                    |audit, handle| audit.finalize_rejected(handle, b"null".to_vec()).map(drop),
                 )
-                .unwrap();
+                .receive()
+                .await
+                .unwrap()
+                .take();
             assert!(terminal.gate.begin_mutation());
             let dispatch = TypedCaptureDispatch::new(
                 capability,
@@ -117,8 +121,19 @@ async fn audit_failure(
             )
             .dispatch_material(capability.capability_id().as_bytes().to_vec());
             audit
-                .commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)
+                .commit_intent(
+                    None,
+                    reservation,
+                    move |audit| {
+                        audit.commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)
+                    },
+                    b"null".to_vec(),
+                    b"null".to_vec(),
+                )
+                .receive()
+                .await
                 .unwrap()
+                .take()
         };
         assert!(terminal.begin_windows_creation(permit));
         assert_eq!(
@@ -145,7 +160,8 @@ async fn audit_failure(
             summary,
             &mut reply,
             exit_unconfirmed,
-        );
+        )
+        .await;
         assert!(
             !storage.fail_save.load(Ordering::SeqCst),
             "completion did not attempt a save"
@@ -231,5 +247,8 @@ fn audit_fixture() -> (
         custody,
     )
     .unwrap();
-    (Arc::new(std::sync::Mutex::new(audit)), storage)
+    (
+        cerebellum_computer::audit::AuditWriter::start(audit),
+        storage,
+    )
 }

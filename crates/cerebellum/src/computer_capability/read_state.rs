@@ -199,15 +199,28 @@ where
         let foreground = if linux_read {
             None
         } else {
-            self.front_for_foreground(fronting::FrontCall {
-                grant: &grant,
-                consent: &consent,
-                cancel: &cancel,
-                management,
-                conversation_key: &identity.conversation_key,
-                input_follows: false,
-            })
-            .await
+            match self
+                .front_for_foreground_audited(
+                    fronting::FrontCall {
+                        grant: &grant,
+                        consent: &consent,
+                        cancel: &cancel,
+                        management,
+                        conversation_key: &identity.conversation_key,
+                        input_follows: false,
+                    },
+                    ComputerCapability::ReadState,
+                    identity.clone(),
+                )
+                .await
+            {
+                Ok(front) => front,
+                Err(requested) => {
+                    let mut reply = fronting::foreground_audit_unavailable_reply(requested);
+                    admission.decorate(&mut reply);
+                    return reply;
+                }
+            }
         };
         if let Some(stop) = foreground.and_then(|front| front.stop) {
             if fronting::stop_ends_call(stop) {
@@ -933,6 +946,7 @@ where
                 now_ms,
                 summary,
                 finalized: false,
+                capture_dispatch: None,
                 image_evidence: &trace.evidence,
             };
             let Some(backend) = backend else {

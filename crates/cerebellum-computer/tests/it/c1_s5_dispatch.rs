@@ -724,7 +724,7 @@ fn a_stop_while_the_semantic_intent_is_committing_prevents_the_post() {
             self.0.load(Ordering::Acquire)
         }
     }
-    let shared = Arc::new(Mutex::new(audit()));
+    let shared = cerebellum_computer::audit::AuditWriter::start(audit());
     let mut audit = cerebellum_computer::audit::AuditToken::new(
         shared.clone(),
         Arc::new(StopAfterAdmission(AtomicBool::new(false))),
@@ -742,7 +742,10 @@ fn a_stop_while_the_semantic_intent_is_committing_prevents_the_post() {
     );
     assert_eq!(dispatcher.driver().semantic_calls, 0);
     let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-        &shared.lock().unwrap().journal().export_bytes(),
+        &shared
+            .request(|audit| Ok(audit.journal().export_bytes()))
+            .wait(None)
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(entry["phase"], json!("finalized"));
@@ -2343,7 +2346,7 @@ fn a_stopped_gate_commits_no_intent_and_reaches_no_platform_post() {
         cancellation_posts: Some(posts.clone()),
         ..RecordingDriver::default()
     };
-    let shared = Arc::new(Mutex::new(audit()));
+    let shared = cerebellum_computer::audit::AuditWriter::start(audit());
     let gate = Arc::new(TestGate {
         posts: posts.clone(),
         after: 0,
@@ -2366,18 +2369,26 @@ fn a_stopped_gate_commits_no_intent_and_reaches_no_platform_post() {
         "no platform call after stop"
     );
     assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 0);
-    let audit = shared.lock().unwrap();
+    let (next, lifecycle, remaining) = shared
+        .request(|audit| {
+            Ok((
+                audit.journal().next_sequence(),
+                audit.read_obligation_audit(1)?.lifecycle,
+                audit.journal().unfinalized_dispatch_count(),
+            ))
+        })
+        .wait(None)
+        .unwrap();
     assert_eq!(
-        audit.journal().next_sequence(),
-        2,
+        next, 2,
         "the reservation made ahead was the dispatch's own, not a second entry"
     );
     assert_eq!(
-        audit.read_obligation_audit(1).unwrap().lifecycle,
+        lifecycle,
         LifecycleState::Rejected,
         "the entry reserved ahead is closed as an action that never ran"
     );
-    assert_eq!(audit.journal().unfinalized_dispatch_count(), 0);
+    assert_eq!(remaining, 0);
 }
 
 #[test]
@@ -2387,7 +2398,7 @@ fn a_stop_between_posts_lets_no_later_post_run() {
         cancellation_posts: Some(posts.clone()),
         ..RecordingDriver::default()
     };
-    let shared = Arc::new(Mutex::new(audit()));
+    let shared = cerebellum_computer::audit::AuditWriter::start(audit());
     let gate = Arc::new(TestGate {
         posts: posts.clone(),
         after: 1,
@@ -2416,23 +2427,24 @@ fn a_stop_between_posts_lets_no_later_post_run() {
     );
     assert_eq!(
         shared
-            .lock()
-            .unwrap()
-            .journal()
-            .unfinalized_dispatch_count(),
+            .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
+            .wait(None)
+            .unwrap(),
         0
     );
 }
 
 #[test]
-fn the_token_holds_the_audit_lock_only_for_journal_steps() {
-    let shared = Arc::new(Mutex::new(audit()));
+fn the_audit_writer_can_serve_another_application_during_a_platform_post() {
+    let shared = cerebellum_computer::audit::AuditWriter::start(audit());
     let probe = shared.clone();
     let lock_free_during_post = Arc::new(std::sync::atomic::AtomicBool::new(false));
     struct LockProbe {
         inner: RecordingDriver,
-        audit: Arc<
-            Mutex<ComputerAudit<TestRedactor, ValidatedSeverityTaxonomy, InMemoryJournalStorage>>,
+        audit: cerebellum_computer::audit::SharedAudit<
+            TestRedactor,
+            ValidatedSeverityTaxonomy,
+            InMemoryJournalStorage,
         >,
         seen_free: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -2469,7 +2481,12 @@ fn the_token_holds_the_audit_lock_only_for_journal_steps() {
             // Another application's journaling must be able to proceed while
             // this post is in flight.
             self.seen_free.store(
-                self.audit.try_lock().is_ok(),
+                self.audit
+                    .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
+                    .wait(Some(
+                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    ))
+                    == Ok(1),
                 std::sync::atomic::Ordering::SeqCst,
             );
             self.inner.dispatch_per_pid(request, cancelled)
@@ -2535,14 +2552,13 @@ fn the_token_holds_the_audit_lock_only_for_journal_steps() {
     .expect("the open gate admits the post");
     assert!(
         lock_free_during_post.load(std::sync::atomic::Ordering::SeqCst),
-        "the audit lock was held across the platform post"
+        "the audit writer could not read the committed row during the platform post"
     );
     assert_eq!(
         shared
-            .lock()
-            .unwrap()
-            .journal()
-            .unfinalized_dispatch_count(),
+            .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
+            .wait(None)
+            .unwrap(),
         0
     );
 }

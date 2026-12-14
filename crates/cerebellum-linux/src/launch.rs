@@ -176,18 +176,23 @@ impl BarredChild {
 
     /// Detach from the exact stopped generation and let it execute.
     pub fn release(mut self) -> Result<ReleasedChild, ProcessControlError> {
-        self.detach()?;
+        self.detach(|| true)?;
         Ok(ReleasedChild {
             generation: self.generation,
             reaped: false,
         })
     }
 
-    fn detach(&mut self) -> Result<(), ProcessControlError> {
-        ensure_generation(self.generation)?;
-        ptrace_detach(self.generation.pid as c_int)?;
-        self.active = false;
-        Ok(())
+    fn detach(&mut self, enter: impl FnOnce() -> bool) -> Result<bool, ProcessControlError> {
+        let detached = detach_after_recheck(
+            || ensure_generation(self.generation),
+            enter,
+            || ptrace_detach(self.generation.pid as c_int),
+        )?;
+        if detached {
+            self.active = false;
+        }
+        Ok(detached)
     }
 
     /// Kill and reap the stopped target without allowing it to execute.
@@ -203,6 +208,50 @@ impl BarredChild {
         }
         signal_kill(self.generation.pid as c_int)?;
         wait_for_pid(self.generation.pid as c_int)
+    }
+}
+
+fn detach_after_recheck(
+    check_generation: impl FnOnce() -> Result<(), ProcessControlError>,
+    enter: impl FnOnce() -> bool,
+    detach: impl FnOnce() -> Result<(), ProcessControlError>,
+) -> Result<bool, ProcessControlError> {
+    check_generation()?;
+    if !enter() {
+        return Ok(false);
+    }
+    detach()?;
+    Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_detach_asks_to_enter_after_the_final_generation_check() {
+    use std::cell::Cell;
+
+    for stop_after_check in [false, true] {
+        let checked = Cell::new(false);
+        let detached = Cell::new(false);
+        let result = detach_after_recheck(
+            || {
+                checked.set(true);
+                Ok(())
+            },
+            || {
+                assert!(
+                    checked.get(),
+                    "admission preceded the final generation read"
+                );
+                !stop_after_check
+            },
+            || {
+                assert!(!stop_after_check, "detach reached after stop won admission");
+                detached.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap(), !stop_after_check);
+        assert_eq!(detached.get(), !stop_after_check);
     }
 }
 
@@ -265,6 +314,16 @@ impl Drop for ReleasedChild {
 
 /// Desktop launch has no browser command or response descriptors, and its
 /// released owner never signals the child. Ptrace stays on the spawning thread.
+///
+/// Desktop callers must supply admission at detach, not release unconditionally.
+///
+/// ```compile_fail
+/// use cerebellum_linux::{DesktopBarredChild, DesktopReaper};
+///
+/// fn release_without_admission(child: DesktopBarredChild, reaper: DesktopReaper) {
+///     let _ = child.release(reaper);
+/// }
+/// ```
 pub struct DesktopBarredChild(BarredChild, std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl DesktopBarredChild {
@@ -276,15 +335,29 @@ impl DesktopBarredChild {
         DesktopReaper::start(self.generation(), wait_for_exit)
     }
 
-    pub fn release(mut self, reaper: DesktopReaper) -> Result<DesktopChild, ProcessControlError> {
+    #[cfg(test)]
+    fn release(self, reaper: DesktopReaper) -> Result<DesktopChild, ProcessControlError> {
+        self.release_at_detach(reaper, || true)
+            .map(|child| child.expect("unconditional detach"))
+    }
+
+    /// Ask the caller to enter the detach after the last generation read. A
+    /// refusal leaves the barred owner responsible for killing and reaping.
+    pub fn release_at_detach(
+        mut self,
+        reaper: DesktopReaper,
+        enter: impl FnOnce() -> bool,
+    ) -> Result<Option<DesktopChild>, ProcessControlError> {
         if reaper.generation != self.generation() {
             return Err(ProcessControlError::GenerationChanged);
         }
-        self.0.detach()?;
+        if !self.0.detach(enter)? {
+            return Ok(None);
+        }
         let _ = reaper.released.send(());
-        Ok(DesktopChild {
+        Ok(Some(DesktopChild {
             status: reaper.status,
-        })
+        }))
     }
 }
 

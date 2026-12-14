@@ -567,36 +567,12 @@ impl AppStateSource for MacAppStateSource {
         url: &str,
         bounds: super::source::OpenAppBounds,
     ) -> Result<super::source::OpenedApp, super::source::OpenAppError> {
-        let start = process
-            .process_generation_evidence
-            .parse()
-            .map_err(|_| super::source::OpenAppError::Failed)?;
-        let opened = cerebellum_macos::open_running_application_with_url(
-            &app.path,
-            &app.bundle_identity,
-            url,
-            process.pid,
-            start,
-            bounds.process_timeout,
-            bounds.window_timeout,
-            bounds.ready_timeout,
+        self.open_app_guarded(
+            app,
+            super::source::OpenAppRequest::RunningUrl(process, url),
+            bounds,
+            &|| true,
         )
-        .map_err(|error| match error.as_str() {
-            "running_application_changed"
-            | "process_generation_changed"
-            | "process_outside_selected_bundle"
-            | "multiple_running_instances" => super::source::OpenAppError::RunningChanged,
-            "process_timeout" => super::source::OpenAppError::TimedOut,
-            _ => super::source::OpenAppError::Failed,
-        })?;
-        Ok(super::source::OpenedApp {
-            pid: opened.pid,
-            already_running: opened.already_running,
-            has_window: opened.has_window,
-            frontmost: opened.frontmost,
-            process_started_ms: opened.process_started_ms,
-            first_window_ms: opened.first_window_ms,
-        })
     }
 
     fn bundle_signature(
@@ -635,29 +611,7 @@ impl AppStateSource for MacAppStateSource {
         app: &super::source::InstalledApp,
         bounds: super::source::OpenAppBounds,
     ) -> Result<super::source::OpenedApp, super::source::OpenAppError> {
-        let opened = cerebellum_macos::open_application(
-            &app.path,
-            &app.bundle_identity,
-            bounds.activates,
-            bounds.process_timeout,
-            bounds.window_timeout,
-            bounds.ready_timeout,
-        )
-        .map_err(|error| {
-            if error == "process_timeout" {
-                super::source::OpenAppError::TimedOut
-            } else {
-                super::source::OpenAppError::Failed
-            }
-        })?;
-        Ok(super::source::OpenedApp {
-            pid: opened.pid,
-            already_running: opened.already_running,
-            has_window: opened.has_window,
-            frontmost: opened.frontmost,
-            process_started_ms: opened.process_started_ms,
-            first_window_ms: opened.first_window_ms,
-        })
+        self.open_app_guarded(app, super::source::OpenAppRequest::Launch, bounds, &|| true)
     }
 
     fn bundle_url_schemes(
@@ -674,21 +628,55 @@ impl AppStateSource for MacAppStateSource {
         url: &str,
         bounds: super::source::OpenAppBounds,
     ) -> Result<super::source::OpenedApp, super::source::OpenAppError> {
-        let opened = cerebellum_macos::open_application_with_url(
+        self.open_app_guarded(
+            app,
+            super::source::OpenAppRequest::Url(url),
+            bounds,
+            &|| true,
+        )
+    }
+
+    fn open_app_guarded(
+        &self,
+        app: &super::source::InstalledApp,
+        request: super::source::OpenAppRequest<'_>,
+        bounds: super::source::OpenAppBounds,
+        admit: &dyn Fn() -> bool,
+    ) -> Result<super::source::OpenedApp, super::source::OpenAppError> {
+        use super::source::{OpenAppError, OpenAppRequest};
+        let (page_url, expected) = match request {
+            OpenAppRequest::Launch => (None, None),
+            OpenAppRequest::Url(url) => (Some(url), None),
+            OpenAppRequest::RunningUrl(process, url) => {
+                let start = process
+                    .process_generation_evidence
+                    .parse()
+                    .map_err(|_| OpenAppError::Failed)?;
+                (Some(url), Some((process.pid, start)))
+            }
+        };
+        let opened = cerebellum_macos::open_application_with_admission(
             &app.path,
             &app.bundle_identity,
-            Some(url),
-            bounds.activates,
+            page_url,
+            expected.is_none() && bounds.activates,
             bounds.process_timeout,
             bounds.window_timeout,
             bounds.ready_timeout,
+            expected,
+            admit,
         )
-        .map_err(|error| {
-            if error == "process_timeout" {
-                super::source::OpenAppError::TimedOut
-            } else {
-                super::source::OpenAppError::Failed
+        .map_err(|error| match error.as_str() {
+            "process_timeout" => OpenAppError::TimedOut,
+            "running_application_changed"
+            | "process_generation_changed"
+            | "process_outside_selected_bundle"
+            | "multiple_running_instances"
+                if expected.is_some() =>
+            {
+                OpenAppError::RunningChanged
             }
+            _ => OpenAppError::Failed,
         })?;
         Ok(super::source::OpenedApp {
             pid: opened.pid,

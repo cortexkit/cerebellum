@@ -3,13 +3,14 @@
 
 use crate::computer_grants::AppIdentity;
 use cerebellum_computer::app_state::source::OpenAppBounds;
+use cerebellum_computer::audit::{process_audit_shutdown, AuditPending, AuditShutdown};
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const LAUNCH_HISTORY_FORMAT: DurableFormat = DurableFormat::new("open-app-launch-history", 1);
@@ -27,6 +28,7 @@ pub(crate) const CEILING_MS: u64 = 120_000;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static HEALTH: AtomicU8 = AtomicU8::new(0);
+static QUEUE_FULL: AtomicU64 = AtomicU64::new(0);
 
 pub fn durable_history_health() -> &'static str {
     match HEALTH.load(Ordering::Acquire) {
@@ -35,6 +37,11 @@ pub fn durable_history_health() -> &'static str {
         3 => "write_failed",
         _ => "not_opened",
     }
+}
+
+/// Process-lifetime count of samples dropped because the writer was busy.
+pub fn durable_history_queue_full() -> u64 {
+    QUEUE_FULL.load(Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,23 +209,92 @@ fn advice(launches: &[Launch]) -> Advice {
     }
 }
 
-struct State {
-    document: Option<Document>,
+pub(crate) struct LaunchHistory {
+    document: Mutex<Option<Arc<Document>>>,
     path: Option<PathBuf>,
     floor: FormatFloor,
     production: bool,
+    #[cfg(test)]
+    test_writer: Option<HistoryWriter>,
 }
 
-pub(crate) struct LaunchHistory(Mutex<State>);
+type HistoryJob = (Box<dyn FnOnce() + Send>, AuditPending);
+const HISTORY_QUEUE_CAPACITY: usize = 64;
+
+struct HistoryWriter {
+    jobs: mpsc::SyncSender<HistoryJob>,
+    failed: Arc<AtomicBool>,
+    shutdown: Arc<AuditShutdown>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QueueError {
+    Full,
+    Failed,
+}
+
+static HISTORY_WRITER: LazyLock<Option<HistoryWriter>> =
+    LazyLock::new(|| HistoryWriter::start(process_audit_shutdown(), HISTORY_QUEUE_CAPACITY).ok());
+
+impl HistoryWriter {
+    fn start(shutdown: Arc<AuditShutdown>, capacity: usize) -> io::Result<Self> {
+        let (jobs, queue) = mpsc::sync_channel::<HistoryJob>(capacity);
+        let failed = Arc::new(AtomicBool::new(false));
+        let worker_failed = failed.clone();
+        std::thread::Builder::new()
+            .name("open-app-history".into())
+            .spawn(crate::thread_entry::protect(move || {
+                for (job, _pending) in queue {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                        worker_failed.store(true, Ordering::Release);
+                        HEALTH.store(3, Ordering::Release);
+                    }
+                }
+            }))?;
+        Ok(Self {
+            jobs,
+            failed,
+            shutdown,
+        })
+    }
+
+    fn submit(&self, record: impl FnOnce() + Send + 'static) -> Result<(), QueueError> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(QueueError::Failed);
+        }
+        self.jobs
+            .try_send((Box::new(record), self.shutdown.track()))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => QueueError::Full,
+                mpsc::TrySendError::Disconnected(_) => QueueError::Failed,
+            })
+    }
+}
 
 impl LaunchHistory {
+    fn with_document(
+        document: Option<Arc<Document>>,
+        path: Option<PathBuf>,
+        floor: FormatFloor,
+        production: bool,
+    ) -> Self {
+        Self {
+            document: Mutex::new(document),
+            path,
+            floor,
+            production,
+            #[cfg(test)]
+            test_writer: None,
+        }
+    }
+
     pub(crate) fn in_memory() -> Self {
-        Self(Mutex::new(State {
-            document: Some(Document::default()),
-            path: None,
-            floor: FormatFloor::isolated(),
-            production: false,
-        }))
+        Self::with_document(
+            Some(Arc::new(Document::default())),
+            None,
+            FormatFloor::isolated(),
+            false,
+        )
     }
 
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
@@ -227,28 +303,19 @@ impl LaunchHistory {
             Ok(path) => Self::open(path, true),
             Err(_) => {
                 HEALTH.store(2, Ordering::Release);
-                Self(Mutex::new(State {
-                    document: None,
-                    path: None,
-                    floor: FormatFloor::isolated(),
-                    production: true,
-                }))
+                Self::with_document(None, None, FormatFloor::isolated(), true)
             }
         }
     }
 
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     fn open(path: PathBuf, production: bool) -> Self {
-        let document = load(&path).ok();
+        let document = load(&path).ok().map(Arc::new);
         if production {
             HEALTH.store(if document.is_some() { 1 } else { 2 }, Ordering::Release);
         }
-        Self(Mutex::new(State {
-            document,
-            floor: FormatFloor::governing(&path),
-            path: Some(path),
-            production,
-        }))
+        let floor = FormatFloor::governing(&path);
+        Self::with_document(document, Some(path), floor, production)
     }
 
     #[cfg(test)]
@@ -256,10 +323,47 @@ impl LaunchHistory {
         Self::open(path, false)
     }
 
+    fn writer(&self) -> Option<&HistoryWriter> {
+        #[cfg(test)]
+        if self.test_writer.is_some() {
+            return self.test_writer.as_ref();
+        }
+        HISTORY_WRITER.as_ref()
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    pub(crate) fn with_stalled_writer_for_test(mut self) -> (Self, mpsc::Sender<()>) {
+        let writer = HistoryWriter::start(Arc::new(AuditShutdown::default()), 2).unwrap();
+        let (release, stalled) = mpsc::channel();
+        writer
+            .submit(move || {
+                let _ = stalled.recv();
+            })
+            .unwrap();
+        self.test_writer = Some(writer);
+        (self, release)
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    pub(crate) async fn flush_for_test(&self) {
+        use crate::test_support::HANG_GUARD;
+
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        self.writer()
+            .unwrap()
+            .submit(move || {
+                let _ = done.send(());
+            })
+            .unwrap();
+        tokio::time::timeout(HANG_GUARD, flushed)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     pub(crate) fn advice(&self, key: &AppKey) -> Advice {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let launches = state
-            .document
+        let document = self.snapshot();
+        let launches = document
             .as_ref()
             .and_then(|d| d.apps.iter().find(|a| &a.key == key))
             .map(|a| a.launches.as_slice())
@@ -267,11 +371,57 @@ impl LaunchHistory {
         advice(launches)
     }
 
-    pub(crate) fn record(&self, key: AppKey, observation: Observation, outcome: Outcome) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(document) = state.document.as_mut() else {
+    fn snapshot(&self) -> Option<Arc<Document>> {
+        self.document
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn queue_record(
+        self: &Arc<Self>,
+        key: AppKey,
+        observation: Observation,
+        outcome: Outcome,
+    ) {
+        let history = self.clone();
+        let queued = self.writer().ok_or(QueueError::Failed).and_then(|writer| {
+            writer.submit(move || {
+                history.record(key, observation, outcome);
+            })
+        });
+        match queued {
+            Err(QueueError::Full) if self.production => {
+                QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(QueueError::Failed) => self.note_write_failure(),
+            _ => {}
+        }
+    }
+
+    fn note_write_failure(&self) {
+        if self.production {
+            HEALTH.store(3, Ordering::Release);
+        }
+    }
+
+    fn record(&self, key: AppKey, observation: Observation, outcome: Outcome) -> bool {
+        self.record_with(key, observation, outcome, save)
+    }
+
+    fn record_with(
+        &self,
+        key: AppKey,
+        observation: Observation,
+        outcome: Outcome,
+        persist: impl FnOnce(&PathBuf, &FormatFloor, &Document) -> io::Result<()>,
+    ) -> bool {
+        let Some(previous) = self.snapshot() else {
             return false;
         };
+        // The native FIFO serializes writers. Readers see the last persisted
+        // snapshot while the next file is being written and flushed.
+        let mut document = (*previous).clone();
         let mut app = document
             .apps
             .iter()
@@ -296,21 +446,19 @@ impl LaunchHistory {
         if document.apps.len() > MAX_APPS {
             document.apps.remove(0);
         }
-        let result = if let Some(path) = &state.path {
-            save(path, &state.floor, state.document.as_ref().unwrap())
+        let result = if let Some(path) = &self.path {
+            persist(path, &self.floor, &document)
         } else {
             Ok(())
         };
-        if result.is_err() {
-            // Never overwrite unreadable data or use unpersisted observations as
-            // though learning were healthy. Future launches use default bounds.
-            state.document = None;
-            if state.production {
-                HEALTH.store(3, Ordering::Release);
-            }
-            return false;
+        let saved = result.is_ok();
+        // Never learn from a failed write or overwrite unreadable data.
+        *self.document.lock().unwrap_or_else(|e| e.into_inner()) =
+            saved.then(|| Arc::new(document));
+        if !saved {
+            self.note_write_failure();
         }
-        true
+        saved
     }
 }
 
@@ -525,8 +673,7 @@ mod tests {
         for n in 0..30 {
             record(&history, refreshed.clone(), n);
         }
-        let state = history.0.lock().unwrap();
-        let document = state.document.as_ref().unwrap();
+        let document = history.snapshot().unwrap();
         assert_eq!(document.apps.len(), 200);
         let launches = &document.apps.last().unwrap().launches;
         assert_eq!(launches.len(), 20);
@@ -557,8 +704,8 @@ mod tests {
         let root = scratch("roundtrip");
         let path = root.join(FILE_NAME);
         let floor_path = root.join("format-floor.json");
-        let history = LaunchHistory::at(path.clone());
-        history.0.lock().unwrap().floor = FormatFloor::at(&floor_path);
+        let mut history = LaunchHistory::at(path.clone());
+        history.floor = FormatFloor::at(&floor_path);
         assert!(!path.exists());
         assert!(!floor_path.exists());
         let app = key("com.editor", "REALTEAM");
@@ -593,6 +740,66 @@ mod tests {
     }
 
     #[test]
+    fn accepted_readiness_samples_persist_without_waiters_during_shutdown() {
+        use crate::test_support::HANG_GUARD;
+
+        let root = scratch("drain");
+        let path = root.join(FILE_NAME);
+        let history = Arc::new(LaunchHistory::at(path.clone()));
+        let shutdown = Arc::new(AuditShutdown::default());
+        let writer = HistoryWriter::start(shutdown.clone(), 1).unwrap();
+        let app = key("com.editor", "REALTEAM");
+        let (entered, saving) = mpsc::channel();
+        let (release, stalled) = mpsc::channel::<()>();
+        writer
+            .submit({
+                let history = history.clone();
+                let app = app.clone();
+                move || {
+                    assert!(history.record_with(
+                        app,
+                        Observation {
+                            first_window_ms: Some(31),
+                            ..Observation::default()
+                        },
+                        Outcome::Launched,
+                        move |path, floor, document| {
+                            entered.send(()).unwrap();
+                            stalled.recv_timeout(HANG_GUARD).unwrap();
+                            save(path, floor, document)
+                        },
+                    ));
+                }
+            })
+            .unwrap();
+        saving.recv_timeout(HANG_GUARD).unwrap();
+        assert!(
+            history.document.try_lock().is_ok(),
+            "a save must not lock readers out"
+        );
+        assert!(history.advice(&app).usual_ready_ms.is_none());
+        writer.submit(move || record(&history, app, 47)).unwrap();
+        assert_eq!(
+            writer.submit(|| ()),
+            Err(QueueError::Full),
+            "work beyond capacity was accepted"
+        );
+        shutdown.stop_waiting();
+        assert!(!shutdown.drain(Duration::ZERO));
+        release.send(()).unwrap();
+        assert!(shutdown.drain(HANG_GUARD));
+
+        let reopened = LaunchHistory::at(path).snapshot().unwrap();
+        let observations: Vec<_> = reopened.apps[0]
+            .launches
+            .iter()
+            .map(|launch| launch.observation.first_window_ms)
+            .collect();
+        assert_eq!(observations, [Some(31), Some(47)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn corrupt_or_newer_store_is_not_overwritten_and_floor_failure_writes_nothing() {
         let root = scratch("unreadable");
         fs::create_dir_all(&root).unwrap();
@@ -606,10 +813,10 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
         fs::remove_file(&path).unwrap();
-        let history = LaunchHistory::at(path.clone());
+        let mut history = LaunchHistory::at(path.clone());
         let blocker = root.join("blocker");
         fs::write(&blocker, b"file").unwrap();
-        history.0.lock().unwrap().floor = FormatFloor::at(blocker.join("format-floor.json"));
+        history.floor = FormatFloor::at(blocker.join("format-floor.json"));
         assert!(!history.record(app.clone(), Observation::default(), Outcome::LaunchFailed));
         assert!(!path.exists());
         assert_eq!(history.advice(&app).bounds, OpenAppBounds::default());

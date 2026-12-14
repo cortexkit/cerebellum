@@ -318,6 +318,9 @@ pub trait ImageCustody {
         &mut self,
         reservation: &Self::Reservation,
     ) -> Result<Self::Admission, CustodyStepFailed>;
+    /// Persist the dispatch marker before the capture can front or read pixels.
+    /// A failed submission accounts for its own reservation.
+    fn commit_capture(&mut self, reservation: &Self::Reservation) -> Result<(), CustodyStepFailed>;
     /// Hand the image to custody and confirm custody holds it.
     fn retain(
         &mut self,
@@ -326,7 +329,7 @@ pub trait ImageCustody {
         width_px: u32,
         height_px: u32,
     ) -> Result<(), RetainFailure>;
-    /// Commit and finalize the record.
+    /// Finalize the committed record.
     fn finalize(&mut self, reservation: Self::Reservation) -> Result<(), CustodyStepFailed>;
     /// Close the record as rejected, naming why.
     fn reject(&mut self, reservation: Self::Reservation, reason: ImageUnavailable);
@@ -335,8 +338,9 @@ pub trait ImageCustody {
 /// Take one window image through custody, and release it only after custody
 /// retains it and its journal record is final.
 ///
-/// The capture runs after the record is reserved and custody has agreed to
-/// accept it, so there are never pixels the journal has not made room for.
+/// The capture runs after custody has agreed to accept it and the journal has
+/// recorded dispatch, so recovery cannot mistake an interrupted capture for
+/// one that never started.
 /// Every failure closes the record and returns the reason, with no bytes.
 pub fn release_through_custody<C: ImageCustody>(
     custody: &mut C,
@@ -352,6 +356,9 @@ pub fn release_through_custody<C: ImageCustody>(
             return Err(ImageUnavailable::CaptureNotAdmitted);
         }
     };
+    custody
+        .commit_capture(&reservation)
+        .map_err(|CustodyStepFailed| ImageUnavailable::AuditUnavailable)?;
     let captured = match capture() {
         Ok(captured) => captured,
         Err(reason) => {

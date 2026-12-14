@@ -23,7 +23,11 @@ fn sample_with<T, S>(
     (result, finish(before))
 }
 
-pub(super) fn apply<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+pub(super) fn apply<
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+>(
     change: Option<Fronting>,
     journal: &mut ElementJournal<'_, R, T, S>,
     mut reply: Value,

@@ -2018,6 +2018,13 @@ pub async fn run_entry() -> Result<(), ModuleError> {
         cerebellum_core::platform_dirs::data_home().as_deref(),
     );
     let ending = module_runtime::run(config, |_| {}, true, registration).await;
+    #[cfg(unix)]
+    if matches!(ending, ModuleEnding::Terminated) {
+        let _ = tokio::task::spawn_blocking(|| {
+            cerebellum_computer::audit::process_audit_shutdown().drain(Duration::from_millis(250));
+        })
+        .await;
+    }
     #[cfg(target_os = "macos")]
     drop(cursor_executable);
     conclude(ending)
@@ -3089,6 +3096,8 @@ pub struct CancelSignal {
     cancelled: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
     terminal: std::sync::Mutex<Option<std::sync::Weak<TerminalArbiter>>>,
+    standalone_launch:
+        std::sync::Mutex<Option<std::sync::Weak<cerebellum_computer::app_state::LaunchLatch>>>,
 }
 
 impl CancelHandle {
@@ -3103,7 +3112,27 @@ impl CancelHandle {
         self.0
             .cancelled
             .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(latch) = self
+            .0
+            .standalone_launch
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|latch| latch.upgrade())
+        {
+            latch.stop();
+        }
         self.0.notify.notify_waiters();
+    }
+
+    fn arm_standalone_launch(&self) -> Arc<cerebellum_computer::app_state::LaunchLatch> {
+        let latch = Arc::<cerebellum_computer::app_state::LaunchLatch>::default();
+        let mut registered = self.0.standalone_launch.lock().unwrap();
+        if self.is_cancelled() {
+            latch.stop();
+        }
+        *registered = Some(Arc::downgrade(&latch));
+        latch
     }
     fn stop_terminal(&self, cause: TerminalCause) {
         if let Some(terminal) = self

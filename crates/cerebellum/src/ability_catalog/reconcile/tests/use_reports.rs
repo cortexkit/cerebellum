@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+};
 
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
@@ -221,6 +224,11 @@ impl Rig {
     }
 
     fn watch(&self) -> (JoinHandle<()>, Driver) {
+        let (watch, driver) = self.watching();
+        (tokio::spawn(watch), driver)
+    }
+
+    fn watching(&self) -> (impl Future<Output = ()> + Send + 'static, Driver) {
         let (bus, driver) = FakeBus::new(true);
         let consumer = Consumer {
             opener: Arc::new(self.peer.clone()),
@@ -228,10 +236,7 @@ impl Rig {
             installations: Some(self.install.clone()),
             triggers: Arc::default(),
         };
-        (
-            tokio::spawn(async move { bus.run(&consumer).await }),
-            driver,
-        )
+        (async move { bus.run(&consumer).await }, driver)
     }
 
     fn on(&self, package: &str, user: &str) {
@@ -333,6 +338,9 @@ async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
 
 #[tokio::test(start_paused = true)]
 async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
+    use crate::ability_catalog::module_load::TEST_COMPILE_SLOT;
+    static COMPILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
     async fn wait_for_watch_attempt(bus: &mut Driver) {
         let attempt = timeout(crate::test_support::HANG_GUARD, bus.opened.recv())
             .await
@@ -341,10 +349,17 @@ async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
         assert!(attempt.is_none(), "the fake marker subscription is refused");
     }
     let mut rig = Rig::new(false, false);
-    let (task, mut bus) = rig.watch();
+    let (watch, mut bus) = rig.watching();
+    // A paused clock can expire the refresh while a test on another runtime
+    // holds the shared compile slot. Give this watch its own slot.
+    let task = tokio::spawn(TEST_COMPILE_SLOT.scope(&COMPILE_SLOT, watch));
     // The marker subscription is attempted after the installation read, so the
     // short report guard does not also have to cover reconciliation.
     wait_for_watch_attempt(&mut bus).await;
+    assert!(
+        rig.install.installed(ROOT),
+        "startup refresh did not install the reporting fixture"
+    );
     rig.report(SYNC).await;
     let release = Arc::new(tokio::sync::Notify::new());
     rig.fault(SET, Fault::Block(release.clone()));

@@ -149,9 +149,9 @@ pub(super) struct FrontedPress<'a> {
 /// batch's.
 struct FrontedPressHost<'a, R, T, S>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     session: Box<dyn FrontingSession>,
     source: &'a dyn AppStateSource,
@@ -185,9 +185,9 @@ where
 
 impl<R, T, S> FrontingBracketHost for FrontedPressHost<'_, R, T, S>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     type Tap = ();
 
@@ -239,9 +239,9 @@ where
 
 impl<R, T, S> FrontingPressHost for FrontedPressHost<'_, R, T, S>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     fn pre_read(&mut self, _step: usize) -> PressPreRead {
         // The async side already read the first step disabled with the
@@ -493,9 +493,9 @@ fn refuse_disabled<R, T, S>(
     handle: &ElementHandle,
 ) -> Value
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     let facts = source.element_facts(handle).ok();
     let role = journal_role(facts.as_ref());

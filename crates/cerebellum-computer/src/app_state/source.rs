@@ -880,6 +880,27 @@ pub trait AppStateSource: Send + Sync {
         Err(OpenAppError::Failed)
     }
 
+    /// Ask for admission immediately before the native launch or URL request,
+    /// not before any inventory or launch preparation required by the source.
+    fn open_app_guarded(
+        &self,
+        app: &InstalledApp,
+        request: OpenAppRequest<'_>,
+        bounds: OpenAppBounds,
+        admit: &dyn Fn() -> bool,
+    ) -> Result<OpenedApp, OpenAppError> {
+        if !admit() {
+            return Err(OpenAppError::Failed);
+        }
+        match request {
+            OpenAppRequest::Launch => self.open_app(app, bounds),
+            OpenAppRequest::Url(url) => self.open_app_url(app, url, bounds),
+            OpenAppRequest::RunningUrl(process, url) => {
+                self.open_running_app_url(app, process, url, bounds)
+            }
+        }
+    }
+
     /// Launch a new app in the same Windows job object as the cerebellum
     /// process. Check the call's gate before making the child runnable.
     #[cfg(windows)]
@@ -891,6 +912,12 @@ pub trait AppStateSource: Send + Sync {
     ) -> Result<OpenedApp, OpenAppError> {
         Err(OpenAppError::Failed)
     }
+}
+
+pub enum OpenAppRequest<'a> {
+    Launch,
+    Url(&'a str),
+    RunningUrl(&'a ProcessGrant, &'a str),
 }
 
 /// A new Windows launch can refuse the image or ask to make its initial

@@ -72,6 +72,14 @@ async fn audit_reservation_cleanup_failures_are_on_the_health_reply() {
 }
 
 #[tokio::test]
+async fn computer_audit_writer_failures_are_on_the_health_reply() {
+    assert_eq!(
+        health_metrics().await["computerAuditWriterFailures"],
+        json!(cerebellum_computer::audit::audit_writer_failures())
+    );
+}
+
+#[tokio::test]
 async fn late_fronting_journal_failures_are_on_the_health_reply() {
     assert_eq!(
         health_metrics().await["lateFrontingJournalFailures"],

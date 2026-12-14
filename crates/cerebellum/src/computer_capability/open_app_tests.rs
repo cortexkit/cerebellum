@@ -106,6 +106,16 @@ async fn wire(planes: &crate::Planes, action: &str, arguments: Value) -> (Value,
     wire_with_decision(planes, action, arguments, "allow_30m").await
 }
 
+async fn flush_history(planes: &crate::Planes) {
+    planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .launch_history
+        .flush_for_test()
+        .await;
+}
+
 async fn wire_with_decision(
     planes: &crate::Planes,
     action: &str,
@@ -954,6 +964,37 @@ async fn open_app_launch_failure_has_platform_remedy() {
 }
 
 #[tokio::test]
+async fn open_app_replies_while_the_readiness_writer_is_stalled() {
+    let (history, release) =
+        crate::open_app_history::LaunchHistory::in_memory().with_stalled_writer_for_test();
+    let (planes, desk, _) = rig_with_history(false, history);
+    desk.state().opened.first_window_ms = Some(30_000);
+
+    let reply = tokio::time::timeout(
+        crate::test_support::HANG_GUARD,
+        wire(&planes, "open_app", json!({"target":"Safari"})),
+    )
+    .await;
+    release.send(()).unwrap();
+    let (reply, _) = reply.expect("the optional readiness writer delayed the Open App reply");
+    assert_eq!(reply["outcome"], "launched", "{reply}");
+    assert_eq!(desk.state().opens.len(), 1);
+    flush_history(&planes).await;
+    let app = crate::open_app_history::AppKey::verified(
+        "com.apple.Safari",
+        &support::team_identity(support::FIXTURE_TEAM),
+    )
+    .unwrap();
+    let advice = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .launch_history
+        .advice(&app);
+    assert_eq!(advice.usual_ready_ms, Some(30_000));
+}
+
+#[tokio::test]
 async fn open_app_slow_retry_learns_timeout_and_reports_usual_readiness() {
     let (planes, desk, _) = rig();
     // A previous ready launch supplies a median; the next cold start times out.
@@ -961,10 +1002,12 @@ async fn open_app_slow_retry_learns_timeout_and_reports_usual_readiness() {
     let (ready, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(ready["outcome"], "launched", "{ready}");
     assert!(ready.get("usual_ready_ms").is_none());
+    flush_history(&planes).await;
     desk.state().open_error = Some(cerebellum_computer::app_state::source::OpenAppError::TimedOut);
     let (timed_out, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(timed_out["outcome"], "launch_failed", "{timed_out}");
     assert_eq!(timed_out["usual_ready_ms"], 30_000);
+    flush_history(&planes).await;
     {
         let mut state = desk.state();
         state.open_error = None;
@@ -994,6 +1037,7 @@ async fn open_app_second_slow_launch_after_timeout_gets_a_longer_deadline() {
     }
     let (first, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(first["outcome"], "launched_no_window", "{first}");
+    flush_history(&planes).await;
     {
         let mut state = desk.state();
         state.opened.has_window = true;
@@ -1007,6 +1051,7 @@ async fn open_app_second_slow_launch_after_timeout_gets_a_longer_deadline() {
     );
     assert!(second.get("launch_note").is_none());
     assert_eq!(desk.state().opens[1].ready_timeout, Duration::from_secs(80));
+    flush_history(&planes).await;
     desk.state().opened.first_window_ms = Some(75_000);
     let (third, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(third["outcome"], "launched", "{third}");
@@ -1055,6 +1100,7 @@ async fn open_app_history_real_recording_path_excludes_planted_display_text_and_
     .await;
     assert_eq!(reply["outcome"], "launched", "{reply}");
     assert_eq!(desk.state().opens.len(), 1);
+    flush_history(&planes).await;
     let bytes = std::fs::read(&path).unwrap();
     let document: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(document["apps"][0]["launches"].as_array().unwrap().len(), 1);
@@ -1090,6 +1136,7 @@ async fn open_app_history_read_and_write_failures_never_block_or_surface_on_wire
         desk.state().opens[0],
         cerebellum_computer::app_state::source::OpenAppBounds::default()
     );
+    flush_history(&planes).await;
     assert_eq!(std::fs::read(&path).unwrap(), b"corrupt history");
     std::fs::remove_file(&path).unwrap();
     let history = crate::open_app_history::LaunchHistory::at(path.clone());
@@ -1107,6 +1154,7 @@ async fn open_app_history_read_and_write_failures_never_block_or_surface_on_wire
         .opens
         .iter()
         .all(|bounds| *bounds == cerebellum_computer::app_state::source::OpenAppBounds::default()));
+    flush_history(&planes).await;
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1129,12 +1177,14 @@ async fn open_app_refusals_do_not_create_or_replace_launch_history() {
     )
     .await;
     assert_eq!(refused["outcome"], "url_scheme_refused", "{refused}");
+    flush_history(&planes).await;
     assert!(!path.exists());
     desk.state().opened.first_window_ms = Some(30_000);
     for _ in 0..3 {
         let (reply, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
         assert_eq!(reply["outcome"], "launched", "{reply}");
     }
+    flush_history(&planes).await;
     let recorded = std::fs::read(&path).unwrap();
     // More refusals than the retention limit must not displace real launches.
     for _ in 0..21 {
@@ -1147,6 +1197,7 @@ async fn open_app_refusals_do_not_create_or_replace_launch_history() {
         assert_eq!(reply["outcome"], "url_scheme_refused", "{reply}");
         assert!(reply.get("usual_ready_ms").is_none());
         assert!(reply.get("launch_note").is_none());
+        flush_history(&planes).await;
         assert_eq!(std::fs::read(&path).unwrap(), recorded);
     }
     let (denied_planes, denied_desk, _) = rig_with_history(
@@ -1165,12 +1216,14 @@ async fn open_app_refusals_do_not_create_or_replace_launch_history() {
     assert!(denied_desk.state().opens.is_empty());
     assert!(denied.get("usual_ready_ms").is_none());
     assert!(denied.get("launch_note").is_none());
+    flush_history(&denied_planes).await;
     assert_eq!(std::fs::read(&path).unwrap(), recorded);
     desk.state().signature.as_mut().unwrap().ad_hoc = true;
     let (unsigned, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(unsigned["outcome"], "consent_unavailable", "{unsigned}");
     assert!(unsigned.get("usual_ready_ms").is_none());
     assert!(unsigned.get("launch_note").is_none());
+    flush_history(&planes).await;
     assert_eq!(std::fs::read(&path).unwrap(), recorded);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1189,6 +1242,7 @@ async fn open_app_url_readmission_failure_is_not_a_launch_history_sample() {
     );
     let (ready, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
     assert_eq!(ready["outcome"], "launched", "{ready}");
+    flush_history(&planes).await;
     let recorded = std::fs::read(&path).unwrap();
     {
         let mut state = desk.state();
@@ -1205,6 +1259,7 @@ async fn open_app_url_readmission_failure_is_not_a_launch_history_sample() {
     assert_eq!(refused["outcome"], "launch_failed", "{refused}");
     assert_eq!(desk.state().opens.len(), 1);
     assert!(desk.state().opened_urls.is_empty());
+    flush_history(&planes).await;
     assert_eq!(
         std::fs::read(&path).unwrap(),
         recorded,

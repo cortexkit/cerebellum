@@ -973,12 +973,12 @@ async fn a_duplicate_late_watch_registration_forgoes_the_new_restore() {
     let shared = screen(true);
     let releases = Arc::new(AtomicUsize::new(0));
     let terminal = TerminalArbiter::new(request());
+    let held = late_fronting::hold_watch_for_test(Arc::as_ptr(&shared) as usize, TARGET);
     let cell = expired_cell(&terminal, &shared, &releases);
     assert!(matches!(
         cell.decide().restore,
         RestoreStatus::Failed { .. }
     ));
-    let held = late_fronting::hold_watch_for_test(Arc::as_ptr(&shared) as usize, TARGET);
     let outcomes = forgo_recorder(&terminal);
     terminal.start_late_fronting(Some(&cell));
     assert_forgone_without_writing(&cell, &shared, &releases, outcomes).await;

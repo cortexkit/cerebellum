@@ -1,10 +1,4 @@
-//! Short-lock access to the computer audit from blocking workers.
-//!
-//! A worker that runs platform work must not hold the audit lock while that
-//! work runs: one application whose accessibility server hangs would then
-//! stall journaling, and with it every action, on every other application.
-//! The [`AuditToken`] carries a call's reserve, commit and finalize steps and
-//! takes the shared lock only for the moment each step writes the journal.
+//! Audit requests used by synchronous platform workers.
 //!
 //! The commit step is also where an actuation asks the call's
 //! [`MutationGate`]: an intent is committed only while the call has not been
@@ -12,8 +6,8 @@
 //! records that nothing was sent instead of sending it.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use cerebellum_core::journal::redaction::Redactor;
 use cerebellum_core::journal::severity::SeverityTaxonomy;
@@ -22,9 +16,10 @@ use cerebellum_core::journal::{
     ActionObligationId, DispatchCommitmentToken, JournalIdentity, ReservationHandle,
 };
 
+use super::writer::{AuditReply, Claim};
 use super::{
     actuation_outcome_material, ActuationIntent, ActuationOutcome, ComputerAudit,
-    ComputerAuditError, ComputerCapability, ComputerPlaneDescriptor,
+    ComputerAuditError, ComputerCapability, ComputerPlaneDescriptor, SharedAudit,
 };
 use crate::dispatch::{DispatchError, MutationGate, OpenGate};
 use crate::platform::input_route::InputRouteEvidence;
@@ -136,104 +131,50 @@ where
     }
 }
 
-/// A shared audit as the plane holds it.
-pub type SharedAudit<R, T, S> = Arc<Mutex<ComputerAudit<R, T, S>>>;
-
-/// Lock a shared audit for one short journal step.
-///
-/// A panic in another holder leaves the journal binding in whatever state its
-/// own write left it; the binding validates every transition, so continuing
-/// is safer than refusing every later action on every application.
-pub fn lock_audit<R, T, S>(audit: &SharedAudit<R, T, S>) -> MutexGuard<'_, ComputerAudit<R, T, S>>
-where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
-{
-    audit
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// A runtime-owned worker must not wait indefinitely behind a stalled audit
-/// writer: Tokio joins its started blocking work during shutdown.
-pub const AUDIT_LOCK_WAIT_CAP: Duration = Duration::from_secs(2);
-const AUDIT_LOCK_RETRY: Duration = Duration::from_millis(1);
-
-pub(crate) fn lock_audit_until<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
-    audit: &SharedAudit<R, T, S>,
-    deadline: Option<Instant>,
-) -> Result<MutexGuard<'_, ComputerAudit<R, T, S>>, ComputerAuditError> {
-    let cap = Instant::now() + AUDIT_LOCK_WAIT_CAP;
-    let end = deadline.map_or(cap, |deadline| cap.min(deadline));
-    loop {
-        match audit.try_lock() {
-            Ok(audit) => return Ok(audit),
-            Err(std::sync::TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let remaining = end.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(ComputerAuditError::BindingUnavailable);
-                }
-                std::thread::sleep(remaining.min(AUDIT_LOCK_RETRY));
-            }
-        }
-    }
-}
-
-type Cleanup<R, T, S> =
-    Box<dyn FnOnce(&mut ComputerAudit<R, T, S>) -> Result<(), ComputerAuditError> + Send + 'static>;
-type DeferCleanup<R, T, S> =
-    fn(SharedAudit<R, T, S>, Cleanup<R, T, S>) -> Result<(), ComputerAuditError>;
-
-enum Finalization {
-    Recorded,
-    Deferred,
-}
-
-impl Finalization {
-    fn confirmed(&self) -> Result<(), ComputerAuditError> {
-        match self {
-            Self::Recorded => Ok(()),
-            Self::Deferred => Err(ComputerAuditError::BindingUnavailable),
-        }
-    }
-}
-
-/// One call's handle on the shared audit: reserve, commit and finalize, each
-/// under its own short lock, with the commit gated by the call's
+/// One call's handle on the shared audit, with the commit gated by the call's
 /// [`MutationGate`].
 ///
 /// A repeated finalization never queues a second write. An enqueued write
 /// is not yet a durable result, so the caller still gets audit unavailable.
 pub struct AuditToken<R, T, S>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     audit: SharedAudit<R, T, S>,
     gate: Arc<dyn MutationGate>,
     deadline: Option<Instant>,
-    defer_cleanup: Option<DeferCleanup<R, T, S>>,
     reserved_ahead: Option<(ReservationHandle, ComputerPlaneDescriptor)>,
-    finalized: BTreeMap<ActionObligationId, Finalization>,
+    finalized: BTreeMap<ActionObligationId, Result<(), ComputerAuditError>>,
 }
 
-impl<R: Redactor, T: SeverityTaxonomy, S: JournalStorage> Drop for AuditToken<R, T, S> {
+impl<
+        R: Redactor + Send + 'static,
+        T: SeverityTaxonomy + Send + 'static,
+        S: JournalStorage + Send + 'static,
+    > Drop for AuditToken<R, T, S>
+{
     fn drop(&mut self) {
         // A dropped pre-dispatch future did not consume its reservation.
         // Close it as stopped; a committed intent stays the dispatcher's
         // responsibility. Explicit refusal paths can also report the error.
-        let _ = self.release_unused(&DispatchError::DispatchStopped);
+        if let Some((handle, _)) = self.reserved_ahead.take() {
+            self.audit
+                .finalize(handle.action_obligation_id(), None, move |audit, _| {
+                    audit
+                        .finalize_actuation_no_action(handle, &DispatchError::DispatchStopped)
+                        .map(drop)
+                });
+        }
     }
 }
 
 impl<R, T, S> AuditToken<R, T, S>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     /// For callers on standalone threads that can wait for cleanup without
     /// holding up an async runtime's shutdown.
@@ -242,23 +183,18 @@ where
             audit,
             gate,
             deadline: None,
-            defer_cleanup: None,
             reserved_ahead: None,
             finalized: BTreeMap::new(),
         }
     }
 
-    /// A runtime-owned worker can wait for ordinary contention, but must
-    /// hand a stalled finalization to a writer outside the runtime.
-    pub fn on_runtime(
+    pub fn with_deadline(
         audit: SharedAudit<R, T, S>,
         gate: Arc<dyn MutationGate>,
         deadline: Instant,
-        defer_cleanup: DeferCleanup<R, T, S>,
     ) -> Self {
         let mut token = Self::new(audit, gate);
         token.deadline = Some(deadline);
-        token.defer_cleanup = Some(defer_cleanup);
         token
     }
 
@@ -266,14 +202,27 @@ where
         &self.gate
     }
 
-    /// Run one journal step under the shared lock. The closure must not do
-    /// platform work: the lock is shared by every application's actions.
-    pub fn with_audit<X>(
+    fn request_reservation(
         &self,
-        step: impl FnOnce(&mut ComputerAudit<R, T, S>) -> Result<X, ComputerAuditError>,
-    ) -> Result<X, ComputerAuditError> {
-        let mut audit = lock_audit_until(&self.audit, self.deadline)?;
-        step(&mut audit)
+        identity: JournalIdentity,
+        descriptor: ComputerPlaneDescriptor,
+    ) -> AuditReply<Claim<ReservationHandle>> {
+        self.audit
+            .reserve(self.deadline, identity, descriptor, |audit, handle| {
+                audit
+                    .finalize_actuation_no_action(handle, &DispatchError::DispatchStopped)
+                    .map(drop)
+            })
+    }
+
+    pub fn reserve(
+        &self,
+        identity: JournalIdentity,
+        descriptor: ComputerPlaneDescriptor,
+    ) -> Result<ReservationHandle, ComputerAuditError> {
+        self.request_reservation(identity, descriptor)
+            .wait(self.deadline)
+            .map(Claim::take)
     }
 
     fn finish(
@@ -283,29 +232,11 @@ where
             + Send
             + 'static,
     ) -> Result<(), ComputerAuditError> {
-        if let Some(finalization) = self.finalized.get(&id) {
-            return finalization.confirmed();
-        }
-        let finalization = if let Some(defer) = self.defer_cleanup {
-            match lock_audit_until(&self.audit, self.deadline) {
-                Ok(mut audit) => {
-                    step(&mut audit).inspect_err(|_| note_reservation_cleanup_failure())?;
-                    Finalization::Recorded
-                }
-                Err(_) => {
-                    note_reservation_cleanup_failure();
-                    defer(Arc::clone(&self.audit), Box::new(step))?;
-                    Finalization::Deferred
-                }
-            }
-        } else {
-            step(&mut lock_audit(&self.audit))
-                .inspect_err(|_| note_reservation_cleanup_failure())?;
-            Finalization::Recorded
-        };
-        let result = finalization.confirmed();
-        self.finalized.insert(id, finalization);
-        result
+        *self.finalized.entry(id).or_insert_with(|| {
+            self.audit
+                .finalize(id, self.deadline, move |audit, _| step(audit))
+                .wait(self.deadline)
+        })
     }
 
     /// Reserve the actuation's journal entry before the blocking worker
@@ -316,9 +247,26 @@ where
         identity: JournalIdentity,
         descriptor: ComputerPlaneDescriptor,
     ) -> Result<(), ComputerAuditError> {
-        let handle = self.with_audit(|audit| audit.reserve(identity, descriptor.clone()))?;
+        let handle = self.reserve(identity, descriptor.clone())?;
         self.reserved_ahead = Some((handle, descriptor));
         Ok(())
+    }
+
+    pub fn request_reserve_ahead(
+        &self,
+        identity: JournalIdentity,
+        descriptor: ComputerPlaneDescriptor,
+    ) -> AuditReply<Claim<ReservationHandle>> {
+        self.request_reservation(identity, descriptor)
+    }
+
+    pub fn accept_reserved_ahead(
+        &mut self,
+        claim: Claim<ReservationHandle>,
+        descriptor: ComputerPlaneDescriptor,
+    ) {
+        debug_assert!(self.reserved_ahead.is_none());
+        self.reserved_ahead = Some((claim.take(), descriptor));
     }
 
     /// The reservation made ahead that no dispatch consumed, if any. A worker
@@ -337,8 +285,8 @@ where
     }
 
     /// Record a read that may change application state (an accessibility
-    /// opt-in) on its own entry. The read itself runs without the shared
-    /// audit lock; only the reserve, commit and finalize steps take it.
+    /// opt-in) on its own entry. The read runs on the platform worker, not
+    /// on the journal writer.
     pub fn record_accessibility_read<U>(
         &mut self,
         identity: JournalIdentity,
@@ -351,18 +299,16 @@ where
             crate::grounding::ContainmentRung::SemanticElement,
             super::ObservationState::HumanUnobserved,
         );
-        let token = self.with_audit(|audit| {
-            let handle = audit.reserve(identity, descriptor.clone())?;
-            audit.commit_actuation_intent(
-                handle,
-                &descriptor,
-                &ActuationIntent {
-                    element: None,
-                    action: capability.capability_id().to_string(),
-                    grant_identity: grant.clone(),
-                },
-            )
-        })?;
+        let handle = self.reserve(identity, descriptor.clone())?;
+        let token = self.commit_intent(
+            handle,
+            &descriptor,
+            &ActuationIntent {
+                element: None,
+                action: capability.capability_id().to_string(),
+                grant_identity: grant.clone(),
+            },
+        )?;
         let result = read();
         self.finalize_dispatched(
             token,
@@ -379,8 +325,27 @@ where
         descriptor: ComputerPlaneDescriptor,
         rejection_material: Vec<u8>,
     ) -> Result<(), ComputerAuditError> {
-        let handle = self.with_audit(|audit| audit.reserve(identity, descriptor))?;
+        let handle = self.reserve(identity, descriptor)?;
         self.finalize_rejected(handle, rejection_material)
+    }
+
+    pub fn commit_with_stopped_material(
+        &self,
+        handle: ReservationHandle,
+        descriptor: ComputerPlaneDescriptor,
+        intent: ActuationIntent,
+        stopped: Vec<u8>,
+    ) -> Result<DispatchCommitmentToken, ComputerAuditError> {
+        self.audit
+            .commit_intent(
+                self.deadline,
+                handle,
+                move |audit| audit.commit_actuation_intent(handle, &descriptor, &intent),
+                stopped.clone(),
+                stopped,
+            )
+            .wait(self.deadline)
+            .map(Claim::take)
     }
 
     pub fn finalize_dispatched(
@@ -411,9 +376,9 @@ where
 
 impl<R, T, S> ActuationAudit for AuditToken<R, T, S>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     fn reserve_actuation(
         &mut self,
@@ -428,7 +393,7 @@ where
                 if let Some((handle, _)) = ahead {
                     self.finalize_no_action(handle, &DispatchError::InvalidRequest)?;
                 }
-                self.with_audit(|audit| audit.reserve(identity, descriptor))
+                self.reserve(identity, descriptor)
             }
         }
     }
@@ -447,7 +412,13 @@ where
         descriptor: &ComputerPlaneDescriptor,
         intent: &ActuationIntent,
     ) -> Result<DispatchCommitmentToken, ComputerAuditError> {
-        self.with_audit(|audit| audit.commit_actuation_intent(handle, descriptor, intent))
+        let stopped = actuation_outcome_material(
+            &ActuationOutcome::NoAction {
+                refusal: DispatchError::DispatchStopped,
+            },
+            &InputRouteEvidence::default(),
+        )?;
+        self.commit_with_stopped_material(handle, descriptor.clone(), intent.clone(), stopped)
     }
 
     fn finalize_outcome(

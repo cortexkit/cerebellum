@@ -4415,6 +4415,8 @@ mod close_write_tests {
 
     #[test]
     fn audit_full_close_pipe_reaches_kill_within_the_existing_grace_budget() {
+        const GRACE: Duration = Duration::from_millis(100);
+
         let (mut command, blocked_reader) = UnixStream::pair().unwrap();
         command.set_nonblocking(true).unwrap();
         for bytes in [&[0u8; 4096][..], &[0u8; 1][..]] {
@@ -4429,9 +4431,11 @@ mod close_write_tests {
         command.set_nonblocking(false).unwrap();
         let (response, _response_peer) = UnixStream::pair().unwrap();
         let killed = Arc::new(AtomicBool::new(false));
+        let (write_timeout, observed_write_timeouts) = std::sync::mpsc::channel();
         let mut process = FullPipeProcess {
             driver: CdpNavigationDriver::new(
-                UnixCdpPipe::new(command, response).unwrap(),
+                UnixCdpPipe::new_with_write_timeout_observer(command, response, write_timeout)
+                    .unwrap(),
                 crate::cdp::CdpTransport::new(),
                 crate::cdp::CdpFrameDecoder::default(),
             ),
@@ -4439,23 +4443,33 @@ mod close_write_tests {
         };
         let (done, completed) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            done.send(teardown_process_with_grace(
-                &mut process,
-                Duration::from_millis(100),
-            ))
-            .unwrap();
+            done.send(teardown_process_with_grace(&mut process, GRACE))
+                .unwrap();
         });
-        let result = completed.recv_timeout(Duration::from_millis(250));
-        // Always release a broken implementation before asserting, so the
-        // regression cannot leave a blocked teardown thread in the test binary.
+        // The reader stays blocked until teardown finishes, so completion is an
+        // awaited consequence of the close write's own deadline. HANG_GUARD only
+        // releases a broken implementation that would otherwise leave a thread behind.
+        let result = completed.recv_timeout(crate::test_support::HANG_GUARD);
         drop(blocked_reader);
         worker.join().unwrap();
         assert!(
             result.is_ok(),
-            "close write blocked teardown beyond its grace budget"
+            "close write did not reach kill while its reader remained blocked"
         );
         result.unwrap().unwrap();
         assert!(killed.load(Ordering::SeqCst));
+
+        // Inspect the deadline given to the socket instead of measuring wall time:
+        // the latter also measures scheduler delays outside teardown in a full test run.
+        let timeouts: Vec<Duration> = observed_write_timeouts.try_iter().collect();
+        assert!(
+            !timeouts.is_empty(),
+            "close write never configured its deadline"
+        );
+        assert!(
+            timeouts.iter().all(|timeout| *timeout <= GRACE),
+            "close write exceeded the teardown grace budget: {timeouts:?}"
+        );
     }
 }
 

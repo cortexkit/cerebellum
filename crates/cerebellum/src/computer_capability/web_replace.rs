@@ -88,7 +88,11 @@ fn refused() -> Value {
 impl WebReplacement {
     /// Check the addressed field again at the posting boundary. Selection alone
     /// does not prove where keys will land: the target must also retain focus.
-    pub(super) fn select<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+    pub(super) fn select<
+        R: Redactor + Send + 'static,
+        T: SeverityTaxonomy + Send + 'static,
+        S: JournalStorage + Send + 'static,
+    >(
         &self,
         source: &dyn AppStateSource,
         grant: &ProcessGrant,

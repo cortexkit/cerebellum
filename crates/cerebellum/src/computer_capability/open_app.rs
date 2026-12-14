@@ -5,8 +5,9 @@
 use super::*;
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, ExpectedApp, GrantNeed};
 use crate::open_app_history::{AppKey, Observation, Outcome};
-use cerebellum_computer::app_state::source::OpenAppError;
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
+use cerebellum_computer::app_state::source::{OpenAppError, OpenAppRequest, OpenedApp};
+use cerebellum_computer::app_state::LaunchLatch;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::config::AppUse;
 use cerebellum_core::journal::DispatchCommitmentToken;
@@ -249,12 +250,16 @@ where
             return cancelled_before_dispatch();
         }
         let work = super::quarantine::CallWork::current();
+        let latch = arm_launch(&work, &context.cancel);
+        let launch_deadline = work.dispatch_deadline();
         #[cfg(windows)]
         let resume_gate = (native_windows_app(&app) && running.is_none() && request.url.is_none())
             .then(|| {
                 Arc::new(windows::ResumeGate::prepare(
                     work.terminal.clone(),
                     context.cancel.clone(),
+                    latch.clone(),
+                    launch_deadline,
                 ))
             });
         #[cfg(windows)]
@@ -267,7 +272,7 @@ where
         } else {
             rejection
         };
-        let mut reservation =
+        let reservation =
             match reserve_open_app_audit(&self.audit, work.clone(), context.identity, rejection)
                 .await
             {
@@ -284,7 +289,7 @@ where
         let attempted = Arc::new(AtomicBool::new(false));
         let launch_started = attempted.clone();
         let launch_work = work.clone();
-        let launch_deadline = work.dispatch_deadline();
+        let launch_latch = latch.clone();
         let expected = context.consent.expected_app.clone();
         let refusals = crate::ability_runtime::CommitRefusals::current();
         let launch_cancel = context.cancel.clone();
@@ -296,12 +301,14 @@ where
         let restore_admitted = self.windows_background_restore_admitted;
         #[cfg(windows)]
         let launch_resume_gate = resume_gate.clone();
-        let open = move || {
+        let open = move |reservation: &mut OpenAppReservation<R, T, S>| {
             let _ax = launch_work.bound_ax();
             let mut refused_before_launch = false;
             #[cfg(windows)]
             let foreground =
                 (background && launching.windows_entry.is_some()).then(windows::sample);
+            let admit =
+                || start_launch(&launch_latch, &launch_work, &launch_cancel, launch_deadline);
             let launch = || {
                 if let Some(expected) = &expected {
                     // Re-resolve on the launch worker: the selected path or
@@ -332,6 +339,7 @@ where
                 // app. Check again before either launch or URL delivery.
                 if !launch_live(&launch_work, &launch_cancel, launch_deadline) {
                     refused_before_launch = true;
+                    launch_latch.stop();
                     return Err(OpenAppError::Failed);
                 }
                 if let Some(process) = running {
@@ -344,7 +352,12 @@ where
                     // delivery to the selected path and generation, and disclose
                     // any replacement instead of claiming it was already running.
                     return if let Some(url) = url {
-                        source.open_running_app_url(&launching, &process, &url, bounds)
+                        source.open_app_guarded(
+                            &launching,
+                            OpenAppRequest::RunningUrl(&process, &url),
+                            bounds,
+                            &admit,
+                        )
                     } else {
                         source.opened_running_app(&launching, &process)
                     };
@@ -357,13 +370,31 @@ where
                 if let Some(gate) = launch_resume_gate.as_deref() {
                     return source.open_app_with_resume_gate(&launching, bounds, gate);
                 }
-                if let Some(url) = url {
-                    source.open_app_url(&launching, &url, bounds)
-                } else {
-                    source.open_app(&launching, bounds)
-                }
+                let request = url
+                    .as_deref()
+                    .map_or(OpenAppRequest::Launch, OpenAppRequest::Url);
+                source.open_app_guarded(&launching, request, bounds, &admit)
             };
             let opened = launch();
+            launch_latch.complete();
+            #[cfg(windows)]
+            let guarded = launch_resume_gate.is_some();
+            #[cfg(not(windows))]
+            let guarded = false;
+            // Guarded Windows launches carry their own cleanup and resume evidence.
+            refused_before_launch |= !guarded && launch_latch.stopped();
+            if !refused_before_launch {
+                let summary = open_app_summary(&launching, opened_outcome(&opened));
+                #[cfg(windows)]
+                let summary = {
+                    let mut summary = summary;
+                    if let Some(gate) = &launch_resume_gate {
+                        attach_resume_evidence(&mut summary, gate);
+                    }
+                    summary
+                };
+                reservation.known_outcome(&summary);
+            }
             #[cfg(windows)]
             let changed = foreground.and_then(|before| {
                 windows::foreground_change(
@@ -380,25 +411,23 @@ where
             let changed: Option<super::fronting::Fronting> = None;
             (opened, changed, refused_before_launch)
         };
-        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
-        let open = cerebellum_windows::desk_trace::carry(open);
-        let Some((token, opening)) = reservation.submit(&work, &context.cancel, open) else {
-            return reservation.stop(work, &context.cancel).await;
+        let opening = match reservation.submit(latch.clone(), &work, &context.cancel, open) {
+            Ok(opening) => opening,
+            Err(reservation) => return reservation.stop(work, &context.cancel).await,
         };
         #[cfg(windows)]
         let opened = cerebellum_windows::desk_step!("launch.worker.join", opening.await);
         #[cfg(not(windows))]
         let opened = opening.await;
-        let (opened, foreground_change, refused_before_launch) =
-            opened.unwrap_or((Err(OpenAppError::Failed), None, false));
+        let (reservation, (opened, foreground_change, refused_before_launch)) = match opened {
+            Ok((reservation, opened)) => (Some(reservation), opened),
+            Err(_) => (None, (Err(OpenAppError::Failed), None, false)),
+        };
         if refused_before_launch {
-            return OpenAppReservation {
-                audit: self.audit.clone(),
-                token: Some(token),
-                rejection,
-            }
-            .stop(work, &context.cancel)
-            .await;
+            return reservation
+                .expect("stopped launch worker returned its reservation")
+                .stop(work, &context.cancel)
+                .await;
         }
         let mut observation = Observation::default();
         match &opened {
@@ -531,14 +560,17 @@ where
             if opened.already_running || opened.has_window {
                 if let Some(grant) = context.management.process_for_pid(opened.pid) {
                     let front = self
-                        .front_for_foreground(super::fronting::FrontCall {
-                            grant: &grant,
-                            consent: &context.consent,
-                            cancel: &context.cancel,
-                            management: context.management,
-                            conversation_key: &conversation_key,
-                            input_follows: false,
-                        })
+                        .front_for_foreground_with_latch(
+                            super::fronting::FrontCall {
+                                grant: &grant,
+                                consent: &context.consent,
+                                cancel: &context.cancel,
+                                management: context.management,
+                                conversation_key: &conversation_key,
+                                input_follows: false,
+                            },
+                            Some(latch),
+                        )
                         .await;
                     // The launch's own row, reserved before the launch and
                     // finalized below, records the outcome after this front.
@@ -559,22 +591,20 @@ where
         if let Some(change) = foreground_change {
             change.apply(&mut reply);
         }
-        if let (true, Some(key), Some(outcome)) = (
+        let history_advice = if let (true, Some(key), Some(outcome)) = (
             attempted.load(Ordering::Acquire),
             history_key,
             Outcome::from_reply(reply["outcome"].as_str().unwrap_or("")),
         ) {
-            let advice = self.launch_history.advice(&key);
+            // Advice describes completed history, not this launch. The
+            // detached save can run after we return the reply.
+            let usual = self.launch_history.advice(&key).usual_ready_ms;
             let elapsed = observation.first_window_ms;
-            if self.launch_history.record(key, observation, outcome) {
-                if let Some(usual) = advice.usual_ready_ms {
-                    reply["usual_ready_ms"] = json!(usual);
-                    if let Some(elapsed) = elapsed.filter(|elapsed| *elapsed > usual) {
-                        reply["launch_note"] = json!(format!("This launch is slower than usual ({elapsed} ms elapsed; usual readiness {usual} ms)."));
-                    }
-                }
-            }
-        }
+            self.launch_history.queue_record(key, observation, outcome);
+            usual.map(|ms| (ms, elapsed))
+        } else {
+            None
+        };
         if native_windows_app(&app) && opened.as_ref().is_ok_and(|opened| !opened.already_running) {
             let limit =
                 "On Windows, apps opened this way close when Browser and Computer Use restarts.";
@@ -585,34 +615,75 @@ where
         }
         // Record app, outcome and resume evidence, not the path,
         // window content, request text, PID or frontmost state.
-        let summary = json!({"app":{"name":app.name,"bundle_identity":app.bundle_identity},"outcome":reply["outcome"]});
+        let summary = open_app_summary(
+            &app,
+            reply["outcome"]
+                .as_str()
+                .expect("launch reply has an outcome"),
+        );
         #[cfg(windows)]
         let summary = {
             let mut summary = summary;
             // A cancellation can still win after the audit row is finalized.
             // Record the resume evidence regardless of whether stop has won yet.
             if let Some(gate) = &resume_gate {
-                summary["detail"] =
-                    json!({"dispatched": gate.resume_may_have_run(), "step": "dispatch"});
-            }
-            if exit_unconfirmed {
-                crate::terminal_arbiter::windows_launch::mark_exit_unconfirmed(&mut summary);
+                attach_resume_evidence(&mut summary, gate);
             }
             summary
         };
         #[cfg(not(windows))]
         let exit_unconfirmed = false;
-        finish_open_app_audit(
-            &self.audit,
-            work,
-            token,
-            summary,
-            &mut reply,
-            exit_unconfirmed,
-        )
-        .await;
+        if let Some(reservation) = reservation {
+            reservation
+                .finish(
+                    work.dispatch_deadline(),
+                    summary,
+                    &mut reply,
+                    exit_unconfirmed,
+                )
+                .await;
+        } else {
+            apply_open_app_audit(&summary, &mut reply, exit_unconfirmed, false);
+        }
+        if reply["outcome"] != "audit_unavailable" {
+            if let Some((usual, elapsed)) = history_advice {
+                reply["usual_ready_ms"] = json!(usual);
+                if let Some(elapsed) = elapsed.filter(|elapsed| *elapsed > usual) {
+                    let note = format!("This launch is slower than usual ({elapsed} ms elapsed; usual readiness {usual} ms).");
+                    reply["launch_note"] = json!(match reply["launch_note"].as_str() {
+                        Some(limit) => format!("{note} {limit}"),
+                        None => note,
+                    });
+                }
+            }
+        }
         admission.decorate(&mut reply);
         reply
+    }
+}
+
+fn opened_outcome(opened: &Result<OpenedApp, OpenAppError>) -> &'static str {
+    match opened {
+        Ok(opened) if opened.already_running => "already_running",
+        Ok(opened) if opened.has_window => "launched",
+        Ok(_) => "launched_no_window",
+        #[cfg(windows)]
+        Err(OpenAppError::StoppedBeforeResume) => "cancelled",
+        #[cfg(windows)]
+        Err(OpenAppError::ResumeOutcomeUnknown) => "dispatch_outcome_unknown",
+        Err(_) => "launch_failed",
+    }
+}
+
+fn open_app_summary(app: &InstalledApp, outcome: &str) -> Value {
+    json!({"app":{"name":app.name,"bundle_identity":app.bundle_identity},"outcome":outcome})
+}
+
+#[cfg(windows)]
+fn attach_resume_evidence(summary: &mut Value, gate: &windows::ResumeGate) {
+    summary["detail"] = json!({"dispatched": gate.resume_may_have_run(), "step": "dispatch"});
+    if gate.exit_unconfirmed() {
+        crate::terminal_arbiter::windows_launch::mark_exit_unconfirmed(summary);
     }
 }
 
@@ -624,6 +695,8 @@ pub(super) struct OpenAppReservation<
     audit: cerebellum_computer::audit::SharedAudit<R, T, S>,
     token: Option<DispatchCommitmentToken>,
     rejection: &'static [u8],
+    launch: Option<Arc<LaunchLatch>>,
+    known_outcome: Option<Vec<u8>>,
 }
 
 impl<
@@ -633,21 +706,54 @@ impl<
     > OpenAppReservation<R, T, S>
 {
     pub(super) fn submit<U: Send + 'static>(
-        &mut self,
+        mut self,
+        latch: Arc<LaunchLatch>,
         work: &super::quarantine::CallWork,
         cancel: &crate::CancelHandle,
-        launch: impl FnOnce() -> U + Send + 'static,
-    ) -> Option<(DispatchCommitmentToken, tokio::task::JoinHandle<U>)> {
-        let submit = || {
-            if !launch_live(work, cancel, work.dispatch_deadline()) {
-                return None;
-            }
-            Some((self.token.take()?, tokio::task::spawn_blocking(launch)))
-        };
-        match &work.terminal {
-            Some(terminal) => terminal.submit_open_app(submit),
-            None => submit(),
+        launch: impl FnOnce(&mut Self) -> U + Send + 'static,
+    ) -> Result<tokio::task::JoinHandle<(Self, U)>, Self> {
+        self.launch = Some(latch);
+        if !launch_live(work, cancel, work.dispatch_deadline()) {
+            return Err(self);
         }
+        // The worker, not its waiter, owns the durable commitment from here.
+        let run = move || {
+            let result = launch(&mut self);
+            (self, result)
+        };
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        let run = cerebellum_windows::desk_trace::carry(run);
+        Ok(tokio::task::spawn_blocking(run))
+    }
+
+    pub(super) fn known_outcome(&mut self, summary: &Value) {
+        self.known_outcome = Some(summary.to_string().into_bytes());
+    }
+
+    pub(super) async fn finish(
+        mut self,
+        deadline: std::time::Instant,
+        summary: Value,
+        reply: &mut Value,
+        exit_unconfirmed: bool,
+    ) {
+        let token = self.token.take().expect("committed launch reservation");
+        let material = summary.to_string().into_bytes();
+        let finalized = super::audit_thread::wait(
+            deadline,
+            self.audit.finalize(
+                token.action_obligation_id(),
+                Some(deadline),
+                move |audit, _| {
+                    audit
+                        .finalize_dispatched(token, material, Vec::new())
+                        .map(drop)
+                },
+            ),
+        )
+        .await
+        .is_ok();
+        apply_open_app_audit(&summary, reply, exit_unconfirmed, finalized);
     }
 
     pub(super) async fn stop(
@@ -660,15 +766,23 @@ impl<
         } else {
             super::quarantine::stopped_before_dispatch_reply()
         };
-        let audit = Arc::clone(&self.audit);
         if let Some(token) = self.token.take() {
             let rejection = self.rejection;
-            let finalized = on_open_app_audit_thread(move || {
-                let _work = work;
-                write_open_app_audit(&audit, token, rejection.to_vec())
-            })
+            let deadline = work.dispatch_deadline();
+            let finalized = super::audit_thread::wait(
+                deadline,
+                self.audit.finalize(
+                    token.action_obligation_id(),
+                    Some(deadline),
+                    move |audit, _| {
+                        audit
+                            .finalize_dispatched(token, rejection.to_vec(), Vec::new())
+                            .map(drop)
+                    },
+                ),
+            )
             .await
-                == Some(true);
+            .is_ok();
             apply_open_app_audit(
                 &json!({"detail":{"dispatched": false}}),
                 &mut reply,
@@ -690,20 +804,44 @@ impl<
         let Some(token) = self.token.take() else {
             return;
         };
-        let audit = Arc::clone(&self.audit);
-        let rejection = self.rejection;
-        // A dropped oneshot receiver (including a buffered, unread result)
-        // cannot dispatch. Settle its commitment without blocking runtime drop.
-        if spawn_open_app_audit(move || {
-            if !write_open_app_audit(&audit, token, rejection.to_vec()) {
-                cerebellum_computer::audit::note_reservation_cleanup_failure();
+        let material = self.known_outcome.take().unwrap_or_else(|| {
+            if self.launch.as_ref().is_some_and(|launch| launch.started()) {
+                // Unwinding across the native request does not prove that the
+                // application did not run.
+                br#"{"outcome":"dispatch_outcome_unknown","detail":{"dispatched":true}}"#.to_vec()
+            } else {
+                self.rejection.to_vec()
             }
-        })
-        .is_err()
-        {
-            cerebellum_computer::audit::note_reservation_cleanup_failure();
-        }
+        });
+        self.audit
+            .finalize(token.action_obligation_id(), None, move |audit, _| {
+                audit
+                    .finalize_dispatched(token, material, Vec::new())
+                    .map(drop)
+            });
     }
+}
+
+pub(super) fn arm_launch(
+    work: &super::quarantine::CallWork,
+    cancel: &crate::CancelHandle,
+) -> Arc<LaunchLatch> {
+    work.terminal.as_ref().map_or_else(
+        || cancel.arm_standalone_launch(),
+        |terminal| terminal.arm_open_app(),
+    )
+}
+
+pub(super) fn start_launch(
+    latch: &LaunchLatch,
+    work: &super::quarantine::CallWork,
+    cancel: &crate::CancelHandle,
+    deadline: std::time::Instant,
+) -> bool {
+    if !launch_live(work, cancel, deadline) {
+        latch.stop();
+    }
+    latch.start()
 }
 
 pub(super) fn launch_live(
@@ -729,108 +867,111 @@ pub(super) async fn reserve_open_app_audit<
     };
     use cerebellum_computer::grounding::ContainmentRung;
 
-    let audit = Arc::clone(audit);
+    let deadline = work.dispatch_deadline();
     #[cfg(test)]
     let before_ack = OPEN_APP_AUDIT_ACK.try_with(Arc::clone).ok();
-    on_open_app_audit_thread(move || {
-        let shared = Arc::clone(&audit);
-        let mut audit = lock_audit(&audit);
-        let capability = ComputerCapability::OpenApp;
-        // A new process has no pid yet; do not claim pid containment.
-        let rung = ContainmentRung::GlobalNone;
-        let observation = ObservationState::HumanUnobserved;
-        let descriptor = ComputerPlaneDescriptor::new(capability, rung, observation);
-        let reservation = audit
-            .reserve(identity, descriptor)
-            .map_err(|_| read_audit_unavailable_reply())?;
-        // Audit before entering the platform. A new native Windows launch
-        // also checks the boundary before its suspended child can run.
-        if !work.begin_mutation() {
-            if audit
-                .finalize_rejected(reservation, rejection.to_vec())
-                .is_err()
-            {
-                cerebellum_computer::audit::note_reservation_cleanup_failure();
-            }
-            return Err(super::quarantine::stopped_before_dispatch_reply());
-        }
-        let dispatch = TypedCaptureDispatch::new(capability, rung, observation)
-            .dispatch_material(capability.capability_id().as_bytes().to_vec());
-        let commitment = audit
-            .commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)
-            .map_err(|_| read_audit_unavailable_reply())?;
-        #[cfg(test)]
-        if let Some(before_ack) = before_ack {
-            before_ack();
-        }
-        Ok(OpenAppReservation {
-            audit: shared,
-            token: Some(commitment),
-            rejection,
-        })
-    })
+    let capability = ComputerCapability::OpenApp;
+    // A new process has no pid yet; do not claim pid containment.
+    let rung = ContainmentRung::GlobalNone;
+    let observation = ObservationState::HumanUnobserved;
+    let descriptor = ComputerPlaneDescriptor::new(capability, rung, observation);
+    let reservation = super::audit_thread::wait(
+        deadline,
+        audit.reserve(
+            Some(deadline),
+            identity,
+            descriptor,
+            move |audit, reservation| {
+                audit
+                    .finalize_rejected(reservation, rejection.to_vec())
+                    .map(drop)
+            },
+        ),
+    )
     .await
-    .unwrap_or_else(|| Err(read_audit_unavailable_reply()))
+    .map_err(|_| read_audit_unavailable_reply())?
+    .take();
+    if !work.begin_mutation() {
+        super::audit_thread::wait(
+            deadline,
+            audit.finalize(
+                reservation.action_obligation_id(),
+                Some(deadline),
+                move |audit, _| {
+                    audit
+                        .finalize_rejected(reservation, rejection.to_vec())
+                        .map(drop)
+                },
+            ),
+        )
+        .await
+        .map_err(|_| read_audit_unavailable_reply())?;
+        return Err(super::quarantine::stopped_before_dispatch_reply());
+    }
+    let dispatch = TypedCaptureDispatch::new(capability, rung, observation)
+        .dispatch_material(capability.capability_id().as_bytes().to_vec());
+    let commitment = super::audit_thread::wait(
+        deadline,
+        audit.commit_intent(
+            Some(deadline),
+            reservation,
+            move |audit| {
+                let commitment =
+                    audit.commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)?;
+                #[cfg(test)]
+                if let Some(before_ack) = before_ack {
+                    before_ack();
+                }
+                Ok(commitment)
+            },
+            rejection.to_vec(),
+            rejection.to_vec(),
+        ),
+    )
+    .await
+    .map_err(|_| read_audit_unavailable_reply())?
+    .take();
+    Ok(OpenAppReservation {
+        audit: Arc::clone(audit),
+        token: Some(commitment),
+        rejection,
+        launch: None,
+        known_outcome: None,
+    })
 }
 
-pub(super) async fn finish_open_app_audit<
+#[cfg(test)]
+pub(crate) async fn finalize_open_app_audit<
     R: Redactor + Send + 'static,
     T: SeverityTaxonomy + Send + 'static,
     S: JournalStorage + Send + 'static,
 >(
     audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
-    work: super::quarantine::CallWork,
     token: DispatchCommitmentToken,
     summary: Value,
     reply: &mut Value,
     exit_unconfirmed: bool,
 ) {
-    let audit = Arc::clone(audit);
     let material = serde_json::to_vec(&summary).expect("JSON summary");
-    let finalized = on_open_app_audit_thread(move || {
-        // A timed-out call still accounts for its outstanding journal work.
-        let _work = work;
-        write_open_app_audit(&audit, token, material)
-    })
+    let deadline = super::quarantine::CallWork::current().dispatch_deadline();
+    let finalized = super::audit_thread::wait(
+        deadline,
+        audit.finalize(
+            token.action_obligation_id(),
+            Some(deadline),
+            move |audit, _| {
+                audit
+                    .finalize_dispatched(token, material, Vec::new())
+                    .map(drop)
+            },
+        ),
+    )
     .await
-        == Some(true);
+    .is_ok();
     apply_open_app_audit(&summary, reply, exit_unconfirmed, finalized);
 }
 
-async fn on_open_app_audit_thread<T: Send + 'static>(
-    write: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    super::audit_thread::run("open-app-audit", write).await
-}
-
-fn spawn_open_app_audit(write: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    super::audit_thread::spawn("open-app-audit", write)
-}
-
-fn write_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
-    audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
-    token: DispatchCommitmentToken,
-    material: Vec<u8>,
-) -> bool {
-    cerebellum_computer::audit::lock_audit(audit)
-        .finalize_dispatched(token, material, Vec::new())
-        .is_ok()
-}
-
-#[cfg(test)]
-pub(crate) fn finalize_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
-    audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
-    token: DispatchCommitmentToken,
-    summary: Value,
-    reply: &mut Value,
-    exit_unconfirmed: bool,
-) {
-    let material = serde_json::to_vec(&summary).expect("JSON summary");
-    let finalized = write_open_app_audit(audit, token, material);
-    apply_open_app_audit(&summary, reply, exit_unconfirmed, finalized);
-}
-
-fn apply_open_app_audit(
+pub(super) fn apply_open_app_audit(
     summary: &Value,
     reply: &mut Value,
     exit_unconfirmed: bool,
@@ -879,14 +1020,13 @@ pub(super) fn cancelled_before_dispatch() -> Value {
 ))]
 #[test]
 fn open_app_audit_contention_does_not_block_the_worker_or_runtime_drop() {
-    let audit = Arc::new(std::sync::Mutex::new(
+    let audit = cerebellum_computer::audit::AuditWriter::start(
         super::computer_audit(crate::JournalPersistence::Isolated).unwrap(),
-    ));
-    let held = lock_audit(&audit);
-    let audit = Arc::clone(&audit);
+    );
     let (progress, progressed) = std::sync::mpsc::channel();
     let (dropped, runtime_dropped) = std::sync::mpsc::channel();
     let (finished, audit_finished) = std::sync::mpsc::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
     let continued = Arc::new(AtomicBool::new(false));
     let launch = Arc::clone(&continued);
     let owner = std::thread::spawn(move || {
@@ -896,12 +1036,17 @@ fn open_app_audit_contention_does_not_block_the_worker_or_runtime_drop() {
             .unwrap();
         let (entering, entered) = std::sync::mpsc::channel();
         runtime.spawn(async move {
-            on_open_app_audit_thread(move || {
-                entering.send(()).unwrap();
-                drop(lock_audit(&audit));
-                finished.send(()).unwrap();
-            })
-            .await;
+            let _ = audit
+                .request(move |_| {
+                    entering.send(()).unwrap();
+                    stalled
+                        .recv_timeout(crate::test_support::HANG_GUARD)
+                        .unwrap();
+                    finished.send(()).unwrap();
+                    Ok(())
+                })
+                .receive()
+                .await;
             launch.store(true, Ordering::Release);
         });
         entered
@@ -917,15 +1062,15 @@ fn open_app_audit_contention_does_not_block_the_worker_or_runtime_drop() {
     let worker_progress = progressed.recv_timeout(bound);
     let shutdown = worker_progress.and_then(|()| runtime_dropped.recv_timeout(bound));
     // Let even a broken runtime or writer finish before asserting the result.
-    drop(held);
+    release.send(()).unwrap();
     owner.join().unwrap();
     audit_finished.recv_timeout(bound).unwrap();
     assert_eq!(
         worker_progress,
         Ok(()),
-        "the single Tokio worker waited for the audit lock"
+        "the single Tokio worker waited for the audit writer"
     );
-    assert_eq!(shutdown, Ok(()), "runtime drop waited for the audit lock");
+    assert_eq!(shutdown, Ok(()), "runtime drop waited for the audit writer");
     assert!(
         !continued.load(Ordering::Acquire),
         "launch continued after runtime drop"
