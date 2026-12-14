@@ -357,6 +357,9 @@ readonly ATTESTATIONS=(
   CEREBELLUM_ATTENDANCE_CONTRACT_REVISION
 )
 
+# Keep the release workflow's installed version in sync with this pin.
+readonly REVIEWED_RUST_VERSION=1.100.0
+
 release_main() {
 cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -410,6 +413,30 @@ for arg in "$@"; do
       exit 1 ;;
   esac
 done
+# Rustup can find a toolchain file in the checkout or any physical ancestor.
+directory=$PWD
+while :; do
+  for toolchain_file in "${directory%/}/rust-toolchain" "${directory%/}/rust-toolchain.toml"; do
+    if [[ -e $toolchain_file || -L $toolchain_file ]]; then
+      printf 'error: release builds refuse rustup toolchain file: %s\n' "$toolchain_file" >&2
+      exit 1
+    fi
+  done
+  [[ $directory != / ]] || break
+  directory=$(dirname "$directory")
+done
+
+# Let rustup resolve settings.toml overrides itself, including paths as
+# canonicalized by the host. A matching override is forbidden even when it
+# names the same version as the default. PATH and HOME must point to trusted
+# tools and configuration; fresh Cargo downloads require trusted network access.
+if [[ -e $HOME/.rustup/settings.toml || -L $HOME/.rustup/settings.toml ]]; then
+  if ! active_toolchain=$(rustup show active-toolchain) || [[ $active_toolchain != *' (default)' ]]; then
+    printf 'error: release builds refuse rustup directory overrides or an unverifiable default: %s\n' "$active_toolchain" >&2
+    exit 1
+  fi
+fi
+
 # Cargo walks up from the checkout even with an empty Cargo home. Check real
 # parents, probing the literal names to catch case-insensitive lookup too.
 directory=$PWD
@@ -434,10 +461,20 @@ mkdir -- "$CARGO_HOME"
 # Keep compiled build scripts and binaries from earlier builds out of this build.
 cargo_target_dir="$release_tmp/target"
 
+rustc_version=$(rustc -vV)
+if [[ $rustc_version != *$'\n'"release: $REVIEWED_RUST_VERSION"$'\n'* ]]; then
+  printf 'error: release builds require rustc %s, got:\n%s\n' "$REVIEWED_RUST_VERSION" "$rustc_version" >&2
+  exit 1
+fi
 # Compile the same repository walk used by the crate build scripts, without
 # invoking Cargo before the walk has checked the checkout for configuration.
 rustc --edition=2021 scripts/release/check-cargo-config.rs -o "$release_tmp/check-cargo-config"
 "$release_tmp/check-cargo-config"
+cargo_version=$(cargo -V)
+if [[ $cargo_version != "cargo $REVIEWED_RUST_VERSION "* ]]; then
+  printf 'error: release builds require Cargo %s, got: %s\n' "$REVIEWED_RUST_VERSION" "$cargo_version" >&2
+  exit 1
+fi
 
 worktree_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
 if [[ -n $worktree_status ]]; then

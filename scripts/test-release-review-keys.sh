@@ -132,6 +132,41 @@ rm crates/probe/.cargo
 printf '[build]\n' > "$scratch/.cargo/config.toml"
 refuses "release builds refuse ancestor Cargo config: $scratch/.cargo/config.toml"
 rm "$scratch/.cargo/config.toml"
+
+for location in "$PWD" "$scratch"; do
+  for file in rust-toolchain rust-toolchain.toml; do
+    touch "$location/$file"
+    refuses "release builds refuse rustup toolchain file: $location/$file"
+    rm "$location/$file"
+  done
+done
+
+mkdir "$scratch/wrong-cargo"
+printf '#!/bin/sh\necho "cargo 0.0.0 (fixture)"\n' > "$scratch/wrong-cargo/cargo"
+chmod +x "$scratch/wrong-cargo/cargo"
+refuses 'release builds require Cargo 1.100.0' PATH="$scratch/wrong-cargo:$release_path"
+mkdir "$scratch/wrong-rustc"
+cat > "$scratch/wrong-rustc/rustc" <<'EOF'
+#!/usr/bin/env bash
+if [[ $1 == -vV ]]; then printf 'rustc 0.0.0 (fixture)\nrelease: 0.0.0\n'; exit; fi
+EOF
+printf 'exec %q "$@"\n' "$(PATH="$release_path" command -v rustc)" >> "$scratch/wrong-rustc/rustc"
+chmod +x "$scratch/wrong-rustc/rustc"
+refuses 'release builds require rustc 1.100.0' PATH="$scratch/wrong-rustc:$release_path"
+
+rustup_home="$scratch/machine-home/.rustup"
+RUSTUP_HOME="$rustup_home" rustup toolchain link release-fixture "$(dirname "$(dirname "$toolchain_rustc")")"
+RUSTUP_HOME="$rustup_home" rustup default release-fixture >/dev/null
+mkdir "$scratch/sibling"
+RUSTUP_HOME="$rustup_home" rustup override set release-fixture --path "$scratch/sibling"
+accepts 'preflight-reached (<unset>)'
+for location in "$PWD" "$scratch"; do
+  RUSTUP_HOME="$rustup_home" rustup override set release-fixture --path "$location"
+  refuses 'release builds refuse rustup directory override'
+  RUSTUP_HOME="$rustup_home" rustup override unset --path "$location"
+done
+rm -rf "$rustup_home"
+
 touch cached/CACHEDIR.TAG cached/.cargo/config
 git add cached
 git commit -qm 'Fixture cache directory'
