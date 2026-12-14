@@ -414,6 +414,20 @@ if [[ -n ${CARGO_FEATURE_BRIDGE_TEST_IDENTITIES:-} || ${RUSTFLAGS:-} == *bridge-
   exit 1
 fi
 
+# Cargo reads .cargo/config and .cargo/config.toml from the directory it runs
+# in and every parent. Such a file can add rustflags (a feature cfg included),
+# [env] values or a linker that none of the checks above see. The repository
+# needs no Cargo configuration, so a release refuses any, tracked or ignored.
+# The build scripts refuse the same, for a build that skips this script.
+cargo_configs=$(find . \( -name .git -o -name target \) -prune -o \
+  \( -path '*/.cargo/config' -o -path '*/.cargo/config.toml' \) -print)
+if [[ -n $cargo_configs ]]; then
+  while IFS= read -r config; do
+    printf 'error: release builds refuse repository Cargo config: %s\n' "$config" >&2
+  done <<< "$cargo_configs"
+  exit 1
+fi
+
 worktree_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
 if [[ -n $worktree_status ]]; then
   echo 'error: release builds require a clean Git worktree.' >&2

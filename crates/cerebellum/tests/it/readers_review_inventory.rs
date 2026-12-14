@@ -175,6 +175,7 @@ fn every_listed_input_exists() {
         "Cargo.toml",
         "Cargo.lock",
         "crates/cerebellum/src",
+        "crates/release-cargo-config.rs",
         "scripts/check-placed-hardening.sh",
         "scripts/check-repo-path-deps.sh",
         "scripts/lib/release_ci.py",

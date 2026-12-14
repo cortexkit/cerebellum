@@ -14,7 +14,7 @@ cd "$scratch"
 cp -R "$here/../crates" "$here" "$here/../.github" .
 cat > Cargo.toml <<'EOF'
 [workspace]
-members = ["crates/cerebellum"]
+members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim"]
 resolver = "2"
 EOF
 cat > crates/cerebellum/Cargo.toml <<'EOF'
@@ -29,6 +29,22 @@ cat > crates/cerebellum/fixture.rs <<'EOF'
 #[cfg(not(macos_ability_readers_reviewed))]
 compile_error!("the fixture did not bind the reader review key");
 EOF
+for role in fda pim; do
+  cat > "crates/cerebellum-ability-$role/Cargo.toml" <<EOF
+[package]
+name = "cerebellum-ability-$role"
+version = "0.0.0"
+edition = "2021"
+autobins = false
+autolib = false
+[features]
+desk-probe = []
+[[bin]]
+name = "ck-cerebellum-$role"
+path = "fixture.rs"
+EOF
+  printf 'fn main() {}\n' > "crates/cerebellum-ability-$role/fixture.rs"
+done
 printf '/build-output/\n' > .gitignore
 cargo generate-lockfile --offline --quiet
 git init -q
@@ -83,5 +99,48 @@ git restore -- "$identity"
 reader_build --release
 printf 'new workspace toolchain input\n' > rust-toolchain.fixture
 reject_stale_reader_build 'the untracked workspace toolchain input' --release
-echo 'Reader build review key cache: unstaged, staged, committed, untracked and ignored changes refused; shared identity and new release toolchain inputs covered'
+rm rust-toolchain.fixture
+
+helper_build() {
+  local role=$1
+  shift
+  cargo check --target-dir "$PWD/build-output" --release --offline --locked \
+    -p "cerebellum-ability-$role" --bin "ck-cerebellum-$role" "$@"
+}
+helper_build fda
+helper_build pim
+
+failures=0
+expect_refused() {
+  local label=$1 expected=$2 output
+  shift 2
+  if output=$("$@" 2>&1) || [[ $output != *"$expected"* ]]; then
+    printf 'FAIL %s: expected refusal containing %q:\n%s\n' "$label" "$expected" "$output" >&2
+    failures=$((failures + 1))
+  else
+    printf 'ok   %s\n' "$label"
+  fi
+}
+
+for config in .cargo/config.toml crates/cerebellum-ability-pim/.cargo/config; do
+  mkdir -p "$(dirname "$config")"
+  printf '[build]\n' > "$config"
+  git add "$config"
+  git commit -qm 'Add Cargo configuration'
+  key="fixture@$(git rev-parse HEAD)"
+  refusal='release builds refuse repository Cargo config:'
+  expect_refused "cerebellum with $config" "$refusal" reader_build --release
+  expect_refused "FDA helper with $config" "$refusal" helper_build fda
+  expect_refused "PIM helper with $config" "$refusal" helper_build pim
+  git rm -q "$config"
+  git commit -qm 'Remove Cargo configuration'
+done
+
+effective_desk_probe() {
+  CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1ffeature="desk-probe"' helper_build fda
+}
+expect_refused 'FDA helper with effective desk-probe cfg' 'desk-probe pairs this helper' effective_desk_probe
+
+if [ "$failures" -ne 0 ]; then exit 1; fi
+echo 'Reader build review key cache: source, toolchain, Cargo configs and the effective FDA probe cfg checked'
 finished=1

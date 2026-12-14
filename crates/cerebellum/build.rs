@@ -12,8 +12,11 @@
 #[path = "../build-provenance.rs"]
 mod build_provenance;
 mod readers_review_paths;
+#[path = "../release-cargo-config.rs"]
+mod release_cargo_config;
 
 fn main() {
+    release_cargo_config::refuse_repository_cargo_config();
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
