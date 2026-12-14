@@ -288,6 +288,24 @@ fn windows_rebind_does_not_change_the_registry_if_provenance_sync_fails() {
 }
 
 #[test]
+fn windows_rebind_rechecks_profile_dacl_after_provenance_sync() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let profile = fixture.restored.join(&fixture.records[0].target);
+    let before = fixture.bytes();
+    let result = registry.commit_windows_rebind(&provenance(), &preview, |file| {
+        file.sync_all()?;
+        windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&profile)
+    });
+    assert!(
+        matches!(result, Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
 fn windows_rebind_names_the_foreign_owned_root_without_rewriting_security() {
     let fixture = Fixture::new();
     fixture.copy_root();

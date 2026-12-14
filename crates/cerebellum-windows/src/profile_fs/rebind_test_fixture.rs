@@ -10,6 +10,18 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
+pub fn set_fixture_dacl_user_only(path: &Path) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if attributes(&file)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let user = current_process_token_user_sid()?;
+    Descriptor::new(&format!("D:P(A;;FA;;;{user})"))?.apply_dacl(&file)
+}
+
 pub fn set_fixture_owner_to_system(path: &Path) -> io::Result<()> {
     struct Impersonation;
     impl Drop for Impersonation {
