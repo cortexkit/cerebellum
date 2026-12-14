@@ -10,7 +10,8 @@
 //! The press already runs inside a RECORD capture. That capture also
 //! records grab-release requests (core `AllowEvents`, `XIAllowEvents`,
 //! `XAllowDeviceEvents`) from every client, keeping only each request's
-//! opcode, mode byte and client base. When the server delivered a core
+//! opcode, mode byte and client base (the resource-ID prefix that names the
+//! sending X client). When the server delivered a core
 //! press with our press's time to a client other than the target's, that
 //! client holds a grab: wait until it sends a grab-release request that lets
 //! the pointer go (replay or async; a sync mode refreezes on the next event,
