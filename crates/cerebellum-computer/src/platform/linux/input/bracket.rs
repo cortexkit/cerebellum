@@ -840,6 +840,7 @@ pub fn run(
         if target.read_active()? != old || x.client_stack().map_err(|_| FOCUS)? != stack {
             return Err(FOCUS);
         }
+        let labels = late::WindowLabels::capture(target.seat, &target.window, previous.as_ref());
         if target.seat.sample()?.inputs != sample.inputs {
             return Err(PERSON);
         }
@@ -924,6 +925,7 @@ pub fn run(
             epoch: target.epoch.clone(),
             revalidate: target.revalidate.clone(),
             previous,
+            labels,
             above,
             above_id,
             origin,
@@ -1233,6 +1235,7 @@ struct Restore {
     /// A session recheck safe to run under the seat's server grab.
     revalidate: EpochCheck,
     previous: Option<WindowRecord>,
+    labels: late::WindowLabels,
     above: Option<WindowRecord>,
     above_id: Option<u32>,
     origin: Instant,

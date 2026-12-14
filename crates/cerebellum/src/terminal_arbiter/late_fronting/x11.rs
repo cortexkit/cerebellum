@@ -12,8 +12,16 @@ pub(super) fn stop_matching(namespace: usize, matches: impl Fn(crate::egress::Re
     }
 }
 
-pub(super) fn stop_for_app(domain: usize, pid: u32, stopped: &mut Vec<WatchDone>) {
+pub(super) fn stop_for_app(
+    domain: usize,
+    pid: u32,
+    stopped: &mut Vec<WatchDone>,
+    expired: &dyn Fn() -> bool,
+) {
     let watches = WATCHES.lock().unwrap();
+    if expired() {
+        return;
+    }
     let first = ((domain, 0), 0, (0, 0, 0), 0);
     for (&((space, target), _, _, _), watch) in watches.range(first..) {
         if space != domain {
@@ -148,12 +156,12 @@ mod tests {
             drop(pending);
 
             let mut matching = Vec::new();
-            stop_for_app(domain + 1, pid, &mut matching);
-            stop_for_app(domain, 13, &mut matching);
+            stop_for_app(domain + 1, pid, &mut matching, &|| false);
+            stop_for_app(domain, 13, &mut matching, &|| false);
             assert!(matching.is_empty());
             assert_eq!(stop.load(Ordering::Acquire), 0);
 
-            stop_for_app(domain, pid, &mut matching);
+            stop_for_app(domain, pid, &mut matching, &|| false);
             assert_eq!(stop.load(Ordering::Acquire), 1);
             assert_eq!(matching.len(), 1);
             assert!(!*matching[0].0.lock().unwrap());

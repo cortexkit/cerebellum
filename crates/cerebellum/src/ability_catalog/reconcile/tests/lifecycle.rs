@@ -383,6 +383,7 @@ async fn prefetched_wasm_appears_off_beside_native_calendar_only_after_activatio
         assert_eq!(
             entry(&list, PACKAGE),
             &json!({"ability":PACKAGE,"acts":false,"durable":false,
+            "operations":["sample.read"],
             "state":"none","title":"Package sample","version":VERSION})
         );
         assert_eq!(entry(&list, CALENDAR)["version"], "1.0.0");

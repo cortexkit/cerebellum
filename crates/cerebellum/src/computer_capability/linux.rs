@@ -1666,7 +1666,7 @@ where
             return launch_failure("cancelled");
         }
         let work = super::quarantine::CallWork::current();
-        let token = match super::open_app::reserve_open_app_audit(
+        let mut reservation = match super::open_app::reserve_open_app_audit(
             &self.audit,
             work.clone(),
             context.identity,
@@ -1680,26 +1680,44 @@ where
         let session = session.clone();
         let cancel = context.cancel.clone();
         let launch_work = work.clone();
-        let opened = tokio::task::spawn_blocking(move || {
+        let launch_deadline = work.dispatch_deadline();
+        let launch = move || {
+            if !super::open_app::launch_live(&launch_work, &cancel, launch_deadline) {
+                return Err("cancelled");
+            }
             #[cfg(test)]
             if let Some(spawns) = &session.launch_spawns_for_test {
                 spawns.fetch_add(1, AtomicOrdering::Relaxed);
                 return Err("backend_unavailable");
             }
             let runtime = tokio::runtime::Handle::current();
-            launch::release(&snapshot, &identity, &environment,
-                || runtime.block_on(session.check_launch_session(epoch)), || {
-                if cancel.is_cancelled() || launch_work.stopped() { return Err("cancelled"); }
-                Ok(())
-            }, |generation| runtime.block_on(async {
+            launch::release(
+                &snapshot,
+                &identity,
+                &environment,
+                || runtime.block_on(session.check_launch_session(epoch)),
+                || {
+                    if !super::open_app::launch_live(&launch_work, &cancel, launch_deadline) {
+                        return Err("cancelled");
+                    }
+                    Ok(())
+                },
+                |generation| {
+                    runtime.block_on(async {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => Err("cancelled"),
                     result = tokio::time::timeout(Duration::from_secs(3), session.place_scope(generation)) =>
                         result.unwrap_or(Err("launch_scope_unavailable")),
                 }
-            }))
-        }).await.unwrap_or(Err("backend_unavailable"));
+            })
+                },
+            )
+        };
+        let Some((token, opening)) = reservation.submit(&work, &context.cancel, launch) else {
+            return reservation.stop(work, &context.cancel).await;
+        };
+        let opened = opening.await.unwrap_or(Err("backend_unavailable"));
         let mut reply = match opened {
             Ok(child) => launch_settle_reply(child.settle().await),
             Err(reason) => launch_failure(reason),
@@ -1800,7 +1818,7 @@ where
     S: cerebellum_core::journal::JournalStorage + Send + 'static,
 {
     use cerebellum_computer::dispatch::{wait_until_predicate, PlatformPredicatePoller};
-    let mut token = super::AuditToken::new(audit, work.gate());
+    let mut token = super::audit_thread::token(audit, work.gate(), work.dispatch_deadline());
     match tokio::task::spawn_blocking(move || {
         let _ax = work.bound_ax();
         let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);

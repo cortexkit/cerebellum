@@ -60,6 +60,45 @@ pub(super) struct SentBaseline {
     pub(super) restacked: bool,
 }
 
+#[derive(Default)]
+pub(super) struct WindowLabels {
+    target: Option<String>,
+    previous: Option<String>,
+}
+
+impl WindowLabels {
+    pub(super) fn capture(
+        seat: &super::Seat,
+        target: &WindowRecord,
+        previous: Option<&WindowRecord>,
+    ) -> Self {
+        let end = (Instant::now() + super::GRAB_LIMIT).min(x11::operation_deadline());
+        let _scope = x11::bracket_scope(end);
+        let Ok(mut observer) = seat.observer.try_lock() else {
+            return Self::default();
+        };
+        let read = |window: &WindowRecord| {
+            seat.connection
+                .window_label(window.id)
+                .ok()
+                .and_then(|label| plain_label(&label))
+        };
+        let target_label = read(target);
+        let previous_label = previous.and_then(read);
+        // The label reads and destruction notifications use the same X wire.
+        // Drain after reading so we keep a label only if its window ID was
+        // not reused before the read.
+        if seat.consume(&mut observer, None, None).is_err() {
+            return Self::default();
+        }
+        Self {
+            target: target_label.filter(|_| target.observed(&observer).is_some()),
+            previous: previous_label
+                .filter(|_| previous.is_some_and(|window| window.observed(&observer).is_some())),
+        }
+    }
+}
+
 impl History {
     /// Capture the state the return request starts from. Call it under the
     /// server grab that also sends the request.
@@ -467,25 +506,11 @@ impl Restore {
     }
 
     pub(super) fn remedy(&self, confirmed: bool) -> String {
-        let _scope = x11::bracket_scope(Instant::now() + super::GRAB_LIMIT);
-        let observed = &self.seat.connection;
-        // A fresh proven wire can read labels, but cannot recover the input
-        // history needed to confirm or retry the return.
-        let reopened = observed
-            .is_disconnected()
-            .then(|| observed.reopen_proven().ok())
-            .flatten();
-        let wire = reopened.as_ref().unwrap_or(observed);
-        let label = |window: &WindowRecord| {
-            wire.window_label(window.id)
-                .ok()
-                .and_then(|label| plain_label(&label))
-        };
-        let target = label(&self.target).map_or_else(
+        let target = self.labels.target.as_deref().map_or_else(
             || "the requested window".to_owned(),
             |label| format!("\"{label}\""),
         );
-        let previous = self.previous.as_ref().and_then(label).map_or_else(
+        let previous = self.labels.previous.as_deref().map_or_else(
             || "the previous window".to_owned(),
             |label| format!("\"{label}\""),
         );

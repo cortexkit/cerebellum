@@ -710,6 +710,17 @@ impl Desk {
             .unwrap();
     }
 
+    pub fn replace_target_at_same_xid(&self, title: &[u8]) {
+        self.destroy_target();
+        create_window(
+            &self.app,
+            self.target,
+            self.wm.root,
+            x::EventMask::default(),
+        );
+        set_fixture_title(&self.app, self.target, title);
+    }
+
     pub fn destroy_previous(&self) {
         self.app
             .destroy_window(self.previous)

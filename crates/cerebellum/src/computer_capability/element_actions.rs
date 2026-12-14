@@ -47,6 +47,7 @@ use cerebellum_core::journal::{
 use serde_json::{json, Value};
 
 use super::action_effects::{append_lines, ActionEffects};
+use super::audit_thread;
 use super::cursor::{Arrival, BadgeWatch, Landing};
 use super::press_reply_windows::{certify_press_reply_windows, quiet_reply_window_change};
 use crate::computer_grants::{ConsentContext, ConsentRefusal, GrantAdmission};
@@ -998,7 +999,8 @@ where
             );
             return Err(IntentRefused::Stopped);
         }
-        self.audit
+        let token = self
+            .audit
             .with_audit(|audit| {
                 audit.commit_actuation_intent(
                     handle,
@@ -1015,7 +1017,18 @@ where
                     },
                 )
             })
-            .map_err(|_| IntentRefused::AuditUnavailable)
+            .map_err(|_| IntentRefused::AuditUnavailable)?;
+        // The commit can wait for another writer; a stop during that wait
+        // must not let the already-journaled intent reach the application.
+        if self.audit.gate().stopped() {
+            self.recorded = true;
+            let material = self.with_fronting(
+                json!({"outcome": "dispatch_stopped", "role": role, "grant_identity": grant}),
+            );
+            let _ = self.audit.finalize_dispatched(token, material, Vec::new());
+            return Err(IntentRefused::Stopped);
+        }
+        Ok(token)
     }
 
     pub(super) fn outcome(
@@ -1054,7 +1067,7 @@ where
     }
 }
 
-/// Why an element action's intent was not committed.
+/// Why an element action was not sent.
 pub(super) enum IntentRefused {
     /// The journal could not record the intent, so nothing is sent.
     AuditUnavailable,
@@ -2674,7 +2687,7 @@ where
             return refusal;
         }
         let gate = BadgeGate::new(work.gate_for(&grant), watch);
-        let audit = AuditToken::new(self.audit.clone(), gate.clone());
+        let audit = audit_thread::token(self.audit.clone(), gate.clone(), work.dispatch_deadline());
         // The write's own row records any front this call made.
         super::fronting::action_row_started();
         #[cfg(all(test, target_os = "linux"))]
@@ -2990,7 +3003,8 @@ where
                 imaged_window,
                 application_name,
             } => {
-                let mut audit = AuditToken::new(self.audit.clone(), work.gate());
+                let mut audit =
+                    audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
                 let (source, sessions, grant, identity, work) = (
                     source.clone(),
                     sessions.clone(),
@@ -3069,7 +3083,8 @@ where
             let handle = handle.clone();
             let work = work.clone();
             let identity = identity.clone();
-            let audit = AuditToken::new(self.audit.clone(), work.gate());
+            let audit =
+                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
             tokio::task::spawn_blocking(move || {
                 let _ax = work.bound_ax();
                 let _scope = AccessibilityReadScope::new(grant.pid, None);
@@ -3139,7 +3154,8 @@ where
         let mut needs_front = false;
         let admission = self.fronting_admission(consent, false);
         if admission.mode == AppUse::Background && admission.may_front().is_ok() {
-            let mut audit = AuditToken::new(self.audit.clone(), work.gate());
+            let mut audit =
+                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
             let (source, read_grant, identity, work, handle) = (
                 source.clone(),
                 grant.clone(),
@@ -3193,7 +3209,8 @@ where
             // The hit test read the application; journal that read, as a
             // refused hit test does. That row is this action's own.
             super::fronting::action_row_started();
-            let mut audit = AuditToken::new(self.audit.clone(), work.gate());
+            let mut audit =
+                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
             return PressDone::alone(
                 tokio::task::spawn_blocking(move || {
                     let _ax = work.bound_ax();
@@ -3246,7 +3263,7 @@ where
                 })
                 .await;
         }
-        let audit = AuditToken::new(self.audit.clone(), gate.clone());
+        let audit = audit_thread::token(self.audit.clone(), gate.clone(), work.dispatch_deadline());
         let fronting = foreground.map_or_else(
             || super::fronting::Fronting::untouched(admission.mode),
             |front| front.fronting,

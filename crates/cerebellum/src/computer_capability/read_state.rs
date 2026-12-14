@@ -928,6 +928,7 @@ where
             };
             let mut custody = AuditImageCustody {
                 audit: &audit,
+                audit_deadline: Some(work.dispatch_deadline()),
                 identity,
                 now_ms,
                 summary,

@@ -32,9 +32,7 @@ use cerebellum_computer::app_state::source::{
     RawAppState, ReadBounds, RereadTiming,
 };
 use cerebellum_computer::app_state::AuditImageCustody;
-use cerebellum_computer::audit::{
-    lock_audit, AuditToken, ComputerAudit, ComputerCapability, SharedAudit,
-};
+use cerebellum_computer::audit::{lock_audit, ComputerAudit, ComputerCapability, SharedAudit};
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::dispatch::post_condition::PostCondition;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -100,6 +98,7 @@ pub(crate) use crate::terminal_arbiter::late_fronting_journal_failures;
 use crate::terminal_arbiter::note_late_fronting_journal_failure;
 
 mod action_effects;
+mod audit_thread;
 mod wait_reply;
 use wait_reply::*;
 pub(crate) mod ability_reach;
@@ -1155,6 +1154,7 @@ where
             Some(lease),
             Some(Arc::new(permits)),
         )
+        .with_cancel(context.cancel.clone())
         .for_expected_app(&context);
         let disclosures = work.clone();
         let _lane = admitted.lane;
@@ -1373,7 +1373,9 @@ where
         capability: ComputerCapability,
         pending: fronting::PendingFrontRow,
     ) {
-        let mut audit = AuditToken::new(self.audit.clone(), quarantine::CallWork::current().gate());
+        let work = quarantine::CallWork::current();
+        let mut audit =
+            audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
         let _ = tokio::task::spawn_blocking(move || {
             audit.reject(
                 identity,
@@ -1477,7 +1479,8 @@ where
             if let Some(busy) = work.bind(&self.serializer.quarantine, &grant).await {
                 return busy;
             }
-            let mut token = AuditToken::new(self.audit.clone(), work.gate());
+            let mut token =
+                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
             match tokio::task::spawn_blocking(move || {
                 let _ax = work.bound_ax();
                 if !work.process_live(&grant) { return None; }
@@ -2070,7 +2073,11 @@ where
             let selection_grant = grant.clone();
             let selection_work = work.clone();
             let selection_identity = identity.clone();
-            let audit = AuditToken::new(self.audit.clone(), badge_gate.clone());
+            let audit = audit_thread::token(
+                self.audit.clone(),
+                badge_gate.clone(),
+                work.dispatch_deadline(),
+            );
             let selected = tokio::task::spawn_blocking(move || {
                 let _ax = selection_work.bound_ax();
                 let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(
@@ -2096,18 +2103,18 @@ where
                 Err(_) => return unposted(synthetic_dispatch_refusal(&DispatchError::Platform)),
             }
         }
-        let mut token = AuditToken::new(self.audit.clone(), badge_gate.clone());
+        let token = audit_thread::token(
+            self.audit.clone(),
+            badge_gate.clone(),
+            work.dispatch_deadline(),
+        );
         // The keystrokes' own row, reserved next, records any front.
         fronting::action_row_started();
-        if cerebellum_computer::dispatch::reserve_actuation_ahead(
-            &mut token,
-            identity.clone(),
-            &request,
-        )
-        .is_err()
-        {
+        let Some((mut token, request)) =
+            audit_thread::reserve_actuation(token, identity.clone(), request, work.clone()).await
+        else {
             return unposted(synthetic_dispatch_refusal(&DispatchError::AuditUnavailable));
-        }
+        };
         let ticket = self.track_held_input(held_press, &work);
 
         // Posting is synchronous and may take seconds. Keep the frame reader
@@ -2512,11 +2519,7 @@ where
             }
             Err(_) => json!({"app_count":0,"listed":false}),
         };
-        let journaled = tokio::task::spawn_blocking(move || {
-            journal_list_apps(&mut lock_audit(&audit), identity, &summary)
-        })
-        .await
-        .unwrap_or(Err(()));
+        let journaled = audit_thread::list_apps(audit, identity, summary).await;
         if journaled.is_err() {
             return json!({"outcome":"audit_unavailable","remedy":"the module could not record the listing, so it withheld it; retry shortly"});
         }
@@ -2576,56 +2579,6 @@ where
             }
         }
     }
-}
-
-/// One text-free journal row for a `list_apps` call: the capability and the
-/// count of applications listed, never their names, so a journal reader
-/// learns that the list was read and not what was running.
-fn journal_list_apps<R, T, S>(
-    audit: &mut ComputerAudit<R, T, S>,
-    identity: JournalIdentity,
-    summary: &Value,
-) -> Result<(), ()>
-where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
-{
-    use cerebellum_computer::audit::{
-        ComputerPlaneDescriptor, ObservationState, TypedCaptureDispatch,
-    };
-    use cerebellum_computer::grounding::ContainmentRung;
-    // The journal row records how narrowly an action was contained to one
-    // process. Listing reads no process, so its scope is the whole machine.
-    let rung = ContainmentRung::GlobalNone;
-    let descriptor = ComputerPlaneDescriptor::new(
-        ComputerCapability::ListApps,
-        rung,
-        ObservationState::HumanUnobserved,
-    );
-    let reservation = audit.reserve(identity, descriptor).map_err(|_| ())?;
-    let dispatch = TypedCaptureDispatch::new(
-        ComputerCapability::ListApps,
-        rung,
-        ObservationState::HumanUnobserved,
-    )
-    .dispatch_material(
-        ComputerCapability::ListApps
-            .capability_id()
-            .as_bytes()
-            .to_vec(),
-    );
-    let token = audit
-        .commit_dispatched(reservation, &dispatch, b"session_route".to_vec(), None)
-        .map_err(|_| ())?;
-    audit
-        .finalize_dispatched(
-            token,
-            serde_json::to_vec(summary).map_err(|_| ())?,
-            Vec::new(),
-        )
-        .map_err(|_| ())?;
-    Ok(())
 }
 
 /// The platform's application-state reader, or one that refuses where there

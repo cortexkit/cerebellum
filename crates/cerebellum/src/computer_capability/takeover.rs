@@ -46,6 +46,7 @@ use cerebellum_core::clock::MonotonicClock;
 use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
 use serde_json::{json, Value};
 
+use super::audit_thread;
 use crate::computer_grants::{ConsentRefusal, GrantCaller, TakeoverDispatch};
 use crate::management::ManagementPlane;
 use crate::CancelHandle;
@@ -1330,17 +1331,12 @@ where
         // Reserved here under a short lock; the worker commits and finalizes
         // through the token, so no audit lock is held across the posts.
         let work = super::quarantine::CallWork::current();
-        let mut audit =
-            cerebellum_computer::audit::AuditToken::new(self.audit.clone(), work.gate());
-        if cerebellum_computer::dispatch::reserve_actuation_ahead(
-            &mut audit,
-            identity.clone(),
-            &request,
-        )
-        .is_err()
-        {
+        let audit = audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
+        let Some((mut audit, request)) =
+            audit_thread::reserve_actuation(audit, identity.clone(), request, work.clone()).await
+        else {
             return refusal_reply(&DispatchError::AuditUnavailable);
-        }
+        };
         let mode =
             super::app_use::call_mode().unwrap_or(cerebellum_core::config::AppUse::Background);
         let pointer_failure = Arc::new(std::sync::Mutex::new(None));

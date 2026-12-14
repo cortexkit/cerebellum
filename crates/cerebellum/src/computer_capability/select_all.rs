@@ -2,7 +2,7 @@
 
 use super::*;
 use cerebellum_computer::app_state::source::ElementActionError;
-use cerebellum_computer::audit::{AccessibilityReadScope, AuditToken};
+use cerebellum_computer::audit::AccessibilityReadScope;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::config::AppUse;
 
@@ -38,7 +38,7 @@ where
         let sessions = management.app_state_sessions().clone();
         let name = management.application_name(&grant);
         let work = work.clone();
-        let audit = AuditToken::new(self.audit.clone(), work.gate());
+        let audit = audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
         tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
             let _scope = AccessibilityReadScope::new(grant.pid, None);

@@ -1410,15 +1410,14 @@ pub(crate) mod windows_launch;
 mod windows_launch_wire_tests;
 #[cfg(all(test, ability_package_host_reviewed))]
 pub(crate) use consent_execution_tests::approved_app_cards;
-#[cfg(test)]
-pub(crate) use late_fronting::hold_watch_for_test;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) use late_fronting::take_landings;
 pub(crate) use late_fronting::{
     cancel_late_fronting_all, cancel_late_fronting_request, cancel_late_fronting_route,
-    cancel_late_fronting_target, late_fronting_journal_failures,
-    note_late_fronting_journal_failure,
+    late_fronting_journal_failures, note_late_fronting_journal_failure, stop_late_fronting_target,
 };
+#[cfg(test)]
+pub(crate) use late_fronting::{cancel_late_fronting_target, hold_watch_for_test};
 type LateFrontingRecorder = Arc<dyn Fn(Value) + Send + Sync>;
 
 /// One decision shared by the route task and its workers. A worker retains this
@@ -1856,6 +1855,16 @@ impl TerminalArbiter {
 
     pub fn stop(&self, cause: TerminalCause) -> bool {
         self.choose(None, cause)
+    }
+
+    /// Submit an already-audited launch before a terminal can close its gate.
+    /// Only enqueue the worker under this lock; never wait for it or call the OS.
+    pub(crate) fn submit_open_app<T>(&self, submit: impl FnOnce() -> Option<T>) -> Option<T> {
+        let _terminal = self.state.lock().unwrap();
+        if self.gate.stopped() {
+            return None;
+        }
+        submit()
     }
 
     fn complete(&self, frame: Frame) -> bool {

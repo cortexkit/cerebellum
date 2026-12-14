@@ -17,6 +17,11 @@ use std::time::Duration;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::computer_capability) static OPEN_APP_AUDIT_ACK: Arc<dyn Fn() + Send + Sync>;
+}
+
 struct BundleCode {
     source: Arc<dyn AppStateSource>,
     app: InstalledApp,
@@ -262,7 +267,7 @@ where
         } else {
             rejection
         };
-        let token =
+        let mut reservation =
             match reserve_open_app_audit(&self.audit, work.clone(), context.identity, rejection)
                 .await
             {
@@ -279,6 +284,7 @@ where
         let attempted = Arc::new(AtomicBool::new(false));
         let launch_started = attempted.clone();
         let launch_work = work.clone();
+        let launch_deadline = work.dispatch_deadline();
         let expected = context.consent.expected_app.clone();
         let refusals = crate::ability_runtime::CommitRefusals::current();
         let launch_cancel = context.cancel.clone();
@@ -292,6 +298,7 @@ where
         let launch_resume_gate = resume_gate.clone();
         let open = move || {
             let _ax = launch_work.bound_ax();
+            let mut refused_before_launch = false;
             #[cfg(windows)]
             let foreground =
                 (background && launching.windows_entry.is_some()).then(windows::sample);
@@ -307,9 +314,6 @@ where
                         refusals.record_before_input(refusal);
                         return Err(OpenAppError::RunningChanged);
                     }
-                    if launch_cancel.is_cancelled() || launch_work.stopped() {
-                        return Err(OpenAppError::Failed);
-                    }
                 }
                 if let Some(url) = url.as_deref() {
                     // Consent can outlive a bundle update. Re-read the declarations
@@ -323,6 +327,12 @@ where
                         );
                         return Err(OpenAppError::Failed);
                     }
+                }
+                // The worker can itself queue or spend time revalidating the
+                // app. Check again before either launch or URL delivery.
+                if !launch_live(&launch_work, &launch_cancel, launch_deadline) {
+                    refused_before_launch = true;
+                    return Err(OpenAppError::Failed);
                 }
                 if let Some(process) = running {
                     #[cfg(windows)]
@@ -368,19 +378,28 @@ where
             });
             #[cfg(not(windows))]
             let changed: Option<super::fronting::Fronting> = None;
-            (opened, changed)
+            (opened, changed, refused_before_launch)
         };
         #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
         let open = cerebellum_windows::desk_trace::carry(open);
+        let Some((token, opening)) = reservation.submit(&work, &context.cancel, open) else {
+            return reservation.stop(work, &context.cancel).await;
+        };
         #[cfg(windows)]
-        let opened = cerebellum_windows::desk_step!(
-            "launch.worker.join",
-            tokio::task::spawn_blocking(open).await
-        );
+        let opened = cerebellum_windows::desk_step!("launch.worker.join", opening.await);
         #[cfg(not(windows))]
-        let opened = tokio::task::spawn_blocking(open).await;
-        let opened = opened.unwrap_or((Err(OpenAppError::Failed), None));
-        let (opened, foreground_change) = opened;
+        let opened = opening.await;
+        let (opened, foreground_change, refused_before_launch) =
+            opened.unwrap_or((Err(OpenAppError::Failed), None, false));
+        if refused_before_launch {
+            return OpenAppReservation {
+                audit: self.audit.clone(),
+                token: Some(token),
+                rejection,
+            }
+            .stop(work, &context.cancel)
+            .await;
+        }
         let mut observation = Observation::default();
         match &opened {
             Ok(opened) => {
@@ -597,6 +616,104 @@ where
     }
 }
 
+pub(super) struct OpenAppReservation<
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+> {
+    audit: cerebellum_computer::audit::SharedAudit<R, T, S>,
+    token: Option<DispatchCommitmentToken>,
+    rejection: &'static [u8],
+}
+
+impl<
+        R: Redactor + Send + 'static,
+        T: SeverityTaxonomy + Send + 'static,
+        S: JournalStorage + Send + 'static,
+    > OpenAppReservation<R, T, S>
+{
+    pub(super) fn submit<U: Send + 'static>(
+        &mut self,
+        work: &super::quarantine::CallWork,
+        cancel: &crate::CancelHandle,
+        launch: impl FnOnce() -> U + Send + 'static,
+    ) -> Option<(DispatchCommitmentToken, tokio::task::JoinHandle<U>)> {
+        let submit = || {
+            if !launch_live(work, cancel, work.dispatch_deadline()) {
+                return None;
+            }
+            Some((self.token.take()?, tokio::task::spawn_blocking(launch)))
+        };
+        match &work.terminal {
+            Some(terminal) => terminal.submit_open_app(submit),
+            None => submit(),
+        }
+    }
+
+    pub(super) async fn stop(
+        mut self,
+        work: super::quarantine::CallWork,
+        cancel: &crate::CancelHandle,
+    ) -> Value {
+        let mut reply = if cancel.is_cancelled() {
+            cancelled_before_dispatch()
+        } else {
+            super::quarantine::stopped_before_dispatch_reply()
+        };
+        let audit = Arc::clone(&self.audit);
+        if let Some(token) = self.token.take() {
+            let rejection = self.rejection;
+            let finalized = on_open_app_audit_thread(move || {
+                let _work = work;
+                write_open_app_audit(&audit, token, rejection.to_vec())
+            })
+            .await
+                == Some(true);
+            apply_open_app_audit(
+                &json!({"detail":{"dispatched": false}}),
+                &mut reply,
+                false,
+                finalized,
+            );
+        }
+        reply
+    }
+}
+
+impl<
+        R: Redactor + Send + 'static,
+        T: SeverityTaxonomy + Send + 'static,
+        S: JournalStorage + Send + 'static,
+    > Drop for OpenAppReservation<R, T, S>
+{
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let audit = Arc::clone(&self.audit);
+        let rejection = self.rejection;
+        // A dropped oneshot receiver (including a buffered, unread result)
+        // cannot dispatch. Settle its commitment without blocking runtime drop.
+        if spawn_open_app_audit(move || {
+            if !write_open_app_audit(&audit, token, rejection.to_vec()) {
+                cerebellum_computer::audit::note_reservation_cleanup_failure();
+            }
+        })
+        .is_err()
+        {
+            cerebellum_computer::audit::note_reservation_cleanup_failure();
+        }
+    }
+}
+
+pub(super) fn launch_live(
+    work: &super::quarantine::CallWork,
+    cancel: &crate::CancelHandle,
+    deadline: std::time::Instant,
+) -> bool {
+    !cancel.is_cancelled() && !work.stopped() && std::time::Instant::now() < deadline
+}
+
 pub(super) async fn reserve_open_app_audit<
     R: Redactor + Send + 'static,
     T: SeverityTaxonomy + Send + 'static,
@@ -606,14 +723,17 @@ pub(super) async fn reserve_open_app_audit<
     work: super::quarantine::CallWork,
     identity: JournalIdentity,
     rejection: &'static [u8],
-) -> Result<DispatchCommitmentToken, Value> {
+) -> Result<OpenAppReservation<R, T, S>, Value> {
     use cerebellum_computer::audit::{
         ComputerPlaneDescriptor, ObservationState, TypedCaptureDispatch,
     };
     use cerebellum_computer::grounding::ContainmentRung;
 
     let audit = Arc::clone(audit);
+    #[cfg(test)]
+    let before_ack = OPEN_APP_AUDIT_ACK.try_with(Arc::clone).ok();
     on_open_app_audit_thread(move || {
+        let shared = Arc::clone(&audit);
         let mut audit = lock_audit(&audit);
         let capability = ComputerCapability::OpenApp;
         // A new process has no pid yet; do not claim pid containment.
@@ -626,14 +746,28 @@ pub(super) async fn reserve_open_app_audit<
         // Audit before entering the platform. A new native Windows launch
         // also checks the boundary before its suspended child can run.
         if !work.begin_mutation() {
-            let _ = audit.finalize_rejected(reservation, rejection.to_vec());
+            if audit
+                .finalize_rejected(reservation, rejection.to_vec())
+                .is_err()
+            {
+                cerebellum_computer::audit::note_reservation_cleanup_failure();
+            }
             return Err(super::quarantine::stopped_before_dispatch_reply());
         }
         let dispatch = TypedCaptureDispatch::new(capability, rung, observation)
             .dispatch_material(capability.capability_id().as_bytes().to_vec());
-        audit
+        let commitment = audit
             .commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)
-            .map_err(|_| read_audit_unavailable_reply())
+            .map_err(|_| read_audit_unavailable_reply())?;
+        #[cfg(test)]
+        if let Some(before_ack) = before_ack {
+            before_ack();
+        }
+        Ok(OpenAppReservation {
+            audit: shared,
+            token: Some(commitment),
+            rejection,
+        })
     })
     .await
     .unwrap_or_else(|| Err(read_audit_unavailable_reply()))
@@ -666,16 +800,11 @@ pub(super) async fn finish_open_app_audit<
 async fn on_open_app_audit_thread<T: Send + 'static>(
     write: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    let (result, receive) = tokio::sync::oneshot::channel();
-    // Unlike Tokio's blocking pool, this native thread is not joined during
-    // runtime shutdown. Only the async caller can proceed to launch.
-    std::thread::Builder::new()
-        .name("open-app-audit".into())
-        .spawn(crate::thread_entry::protect(move || {
-            let _ = result.send(write());
-        }))
-        .ok()?;
-    receive.await.ok()
+    super::audit_thread::run("open-app-audit", write).await
+}
+
+fn spawn_open_app_audit(write: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    super::audit_thread::spawn("open-app-audit", write)
 }
 
 fn write_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
