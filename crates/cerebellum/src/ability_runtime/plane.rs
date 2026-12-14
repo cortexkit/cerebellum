@@ -546,11 +546,12 @@ impl<'a> PlaneCall<'a> {
             _ => serve().await,
         };
         // Let normal navigation validate the request and authorize the site
-        // before starting anything. `no_session` at admission means no
-        // navigation was dispatched; the call still holds its conversation lane.
+        // before starting anything. A later `no_session` cannot make a call
+        // cold if it arrived while the browser was open.
         if self.inner.is_none()
             && matches!(dispatch, PlaneDispatch::Flat(FlatDispatch::Browser { .. }))
             && capability == browser::BrowserCapability::Navigate
+            && crate::browser_queue::may_cold_navigate()
             && result
                 .as_ref()
                 .is_ok_and(|reply| reply["outcome"] == "no_session")

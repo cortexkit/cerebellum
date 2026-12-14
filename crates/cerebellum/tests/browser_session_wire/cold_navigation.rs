@@ -8,13 +8,26 @@ fn navigate_args() -> Value {
     })
 }
 
+async fn browser_call(planes: &Planes, corr: u64, arguments: Value) -> Value {
+    // Cold-start eligibility is captured by the frame reader, before the tool
+    // handler acquires its conversation lane.
+    let (tx, mut rx) = mpsc::channel(4);
+    cerebellum::handle_frame_for_test(request(corr, "browser_use", arguments), &tx, planes)
+        .await
+        .unwrap();
+    let frame = consent_frame(&mut rx).await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    body(&frame)
+}
+
 #[tokio::test]
 async fn cold_navigate_launches_and_navigates_in_one_call() {
     let launcher = Arc::new(RecordingLauncher::default());
     let planes = recording_planes(&launcher);
     grant_browser(&planes, "https://example.com", Vec::new()).await;
+    response_body(&planes, 1, "browser_use", json!({"action":"status"})).await;
 
-    let reply = response_body(&planes, 1, "browser_use", navigate_args()).await;
+    let reply = browser_call(&planes, 2, navigate_args()).await;
 
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(reply["url_final"], "https://landed.example:8443/final");
@@ -29,7 +42,7 @@ async fn cold_navigate_returns_the_same_refusal_as_launch() {
     grant_browser(&planes, "https://example.com", Vec::new()).await;
 
     let refused = response_body(&planes, 1, "browser_use", json!({"action":"launch"})).await;
-    let reply = response_body(&planes, 2, "browser_use", navigate_args()).await;
+    let reply = browser_call(&planes, 2, navigate_args()).await;
 
     assert_eq!(refused["reason_code"], "browser_launch_recovery_failed");
     assert_eq!(reply, refused);
@@ -39,7 +52,8 @@ async fn cold_navigate_returns_the_same_refusal_as_launch() {
 async fn cold_snapshot_does_not_launch() {
     let launcher = Arc::new(RecordingLauncher::default());
     let planes = recording_planes(&launcher);
-    let reply = response_body(&planes, 1, "browser_use", json!({"action":"snapshot"})).await;
+    response_body(&planes, 1, "browser_use", json!({"action":"status"})).await;
+    let reply = browser_call(&planes, 2, json!({"action":"snapshot"})).await;
 
     assert_eq!(reply["outcome"], "no_session", "{reply}");
     assert_eq!(*launcher.launches.lock().unwrap(), 0);

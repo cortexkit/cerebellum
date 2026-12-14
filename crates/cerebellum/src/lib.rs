@@ -3726,8 +3726,8 @@ async fn handle_frame(
                     browser_arrival,
                     Box::pin(handle_route_request(frame, &proxy, &planes)),
                 ));
-                // Task locals do not cross spawn: carry only the already-claimed
-                // browser continuation's key and consent id to its new guard.
+                // Task locals do not cross spawn: restore the already-claimed
+                // browser continuation, including its original startup eligibility.
                 let dispatch = browser_held::with_context(resumed_browser, dispatch);
                 let dispatch = BROWSER_CONSENT_PARK_LIMIT.scope(browser_park_limit, dispatch);
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

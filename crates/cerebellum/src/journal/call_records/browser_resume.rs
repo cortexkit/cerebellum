@@ -13,6 +13,7 @@ pub(crate) struct BrowserResume {
     pub approved: bool,
     pub ask_id: String,
     pub created: Instant,
+    pub may_cold_navigate: bool,
     pub idle_hold: Option<IdleHold>,
 }
 

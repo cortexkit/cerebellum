@@ -17,6 +17,7 @@ type DispatchEvidence = (
 pub(crate) struct ResumeContext {
     ask_id: String,
     call_key: String,
+    may_cold_navigate: bool,
     dispatch: Arc<std::sync::Mutex<Option<DispatchEvidence>>>,
 }
 
@@ -26,6 +27,10 @@ pub(crate) fn resuming() -> bool {
 
 pub(crate) fn context() -> Option<ResumeContext> {
     RESUMING.try_with(Clone::clone).ok()
+}
+
+pub(crate) fn initial_cold_navigation() -> Option<bool> {
+    RESUMING.try_with(|context| context.may_cold_navigate).ok()
 }
 
 pub(crate) async fn with_context<F: std::future::Future>(
@@ -121,6 +126,7 @@ pub(crate) fn retain(planes: &Planes, facts: &AcceptedBindFacts, call_key: &str,
         approved: false,
         ask_id: String::new(),
         created: std::time::Instant::now(),
+        may_cold_navigate: browser_queue::may_cold_navigate(),
         idle_hold: None,
     });
     if hold.is_none() && resume.is_none() {
