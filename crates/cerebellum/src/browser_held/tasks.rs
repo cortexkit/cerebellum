@@ -358,6 +358,7 @@ async fn execute(
     let context = ResumeContext {
         ask_id: resume.ask_id.clone(),
         call_key: call_key.into(),
+        may_cold_navigate: resume.may_cold_navigate,
         dispatch: Arc::new(Mutex::new(None)),
     };
     let _ = with_context(

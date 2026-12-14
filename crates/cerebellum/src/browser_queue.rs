@@ -273,22 +273,34 @@ fn execution_quarantine(call: &SessionCall, planes: &Planes) -> Option<Quarantin
     )
 }
 
-tokio::task_local! {
-    static ARRIVAL: RefCell<Option<ConversationPosition>>;
+pub(crate) struct Arrival {
+    position: RefCell<Option<ConversationPosition>>,
+    may_cold_navigate: bool,
 }
 
-pub(crate) async fn scope<T>(
-    arrival: Option<ConversationPosition>,
-    future: impl Future<Output = T>,
-) -> T {
-    ARRIVAL.scope(RefCell::new(arrival), future).await
+tokio::task_local! {
+    static ARRIVAL: Option<Arrival>;
+}
+
+pub(crate) async fn scope<T>(arrival: Option<Arrival>, future: impl Future<Output = T>) -> T {
+    ARRIVAL.scope(arrival, future).await
+}
+
+pub(crate) fn may_cold_navigate() -> bool {
+    ARRIVAL
+        .try_with(|arrival| {
+            arrival
+                .as_ref()
+                .is_some_and(|arrival| arrival.may_cold_navigate)
+        })
+        .unwrap_or(false)
 }
 
 /// Reserve in the frame reader without waiting or checking site authority.
 /// Status only reads session state and deliberately bypasses the lane, and so
 /// does a close of a session in execution quarantine: the stuck worker keeps
 /// the lane until it ends, and that close is what ends it.
-pub(crate) fn arrive(frame: &Frame, planes: &Planes) -> Option<ConversationPosition> {
+pub(crate) fn arrive(frame: &Frame, planes: &Planes) -> Option<Arrival> {
     let facts = planes
         .routes
         .get(frame.header.channel, frame.header.epoch)?;
@@ -345,10 +357,25 @@ pub(crate) fn arrive(frame: &Frame, planes: &Planes) -> Option<ConversationPosit
         })
     };
     (queued && !bypass()).then(|| {
-        planes.browser_queue.arrive(
+        // A session that disappears while the request waits must not turn it
+        // into a cold start. A resumed call keeps the original observation.
+        let may_cold_navigate = facts.surface == RouteSurface::Tools
+            && body["name"] == crate::flat_tools::BROWSER_USE
+            && body["arguments"]["action"] == "navigate"
+            && body["arguments"]["browser"] != "user"
+            && crate::browser_held::initial_cold_navigation().unwrap_or_else(|| {
+                !planes
+                    .sessions
+                    .has_open_session(&facts.identity.conversation_key)
+            });
+        let position = planes.browser_queue.arrive(
             facts.identity.conversation_key,
             message_position_from_request_member(body.get("origin")),
-        )
+        );
+        Arrival {
+            position: RefCell::new(Some(position)),
+            may_cold_navigate,
+        }
     })
 }
 
@@ -364,7 +391,7 @@ pub(crate) async fn enter(
     planes: &Planes,
 ) -> Result<Option<BrowserLane>, QueueRefusal> {
     let Some(ticket) = ARRIVAL
-        .try_with(|arrival| arrival.borrow_mut().take())
+        .try_with(|arrival| arrival.as_ref()?.position.borrow_mut().take())
         .ok()
         .flatten()
     else {
@@ -525,7 +552,7 @@ mod tests {
         // Hold the same conversation's browser lane throughout every ability
         // request. The browser control proves the route can reserve tickets.
         let browser = arrive(&request("browser.open_grant"), &planes).unwrap();
-        let (_holder, _) = browser.acquire().await;
+        let (_holder, _) = browser.position.into_inner().unwrap().acquire().await;
         for method in [
             "ability.describe",
             "ability.call",

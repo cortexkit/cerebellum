@@ -28,6 +28,7 @@ struct Page {
     submits: AtomicUsize,
     document_replaced: AtomicUsize,
     private_redirect: std::sync::atomic::AtomicBool,
+    crashed: std::sync::atomic::AtomicBool,
     gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     navigation_started: tokio::sync::Notify,
     url: Mutex<String>,
@@ -180,7 +181,7 @@ impl OwnedBrowserProcess for Browser {
         })
     }
     fn generation_matches(&self) -> bool {
-        true
+        !self.0.crashed.load(Ordering::SeqCst)
     }
     fn request_graceful_termination(&mut self) -> Result<(), ProcessControlFailure> {
         Ok(())
@@ -361,6 +362,75 @@ async fn explicit_close_is_not_blocked_by_held_consent() {
         "{reply}"
     );
     assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn navigation_does_not_relaunch_after_idle_sweep_during_consent() {
+    use crate::cingulate_client::{wire::CONSENT_AWAIT, Reply};
+
+    let (planes, consent, page, _) =
+        fixture_with_consent(false, Planes::short_test_browser_config()).await;
+    planes.lease_clock.pause_for_test();
+    let (called, waiting) = tokio::sync::oneshot::channel();
+    let (approve, reply) = tokio::sync::oneshot::channel();
+    consent
+        .script
+        .then(CONSENT_AWAIT, Reply::Controlled { called, reply });
+    let mut request = navigate_request();
+    request.as_object_mut().unwrap().remove("call_key");
+    let (reply, ()) = tokio::join!(exchange(&planes, 8, 3, request), async {
+        tokio::time::timeout(HANG_GUARD, waiting)
+            .await
+            .expect("navigation is waiting for consent")
+            .unwrap();
+        advance_and_sweep(&planes, idle_timeout(&planes));
+        assert_eq!(session_status(&planes)["terminal_outcome"], "idle_expired");
+        approve.send(answered("browser-card", "allow_30m")).unwrap();
+    });
+    let reply = decode(reply);
+    assert_eq!(reply["outcome"], "no_session", "{reply}");
+    assert_eq!(page.navigation_attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn navigation_does_not_relaunch_after_crash_while_queued() {
+    let (planes, consent, page, _) =
+        fixture_with_consent(false, Planes::short_test_browser_config()).await;
+    consent.script.then(
+        cingulate_client::wire::CONSENT_AWAIT,
+        cingulate_client::Reply::Result(answered("browser-card", "allow_30m")),
+    );
+    let lane = planes
+        .browser_queue
+        .arrive("head-conversation".into(), None)
+        .acquire()
+        .await
+        .0;
+    let mut body = navigate_request();
+    body.as_object_mut().unwrap().remove("call_key");
+    let (writer, mut replies) = mpsc::channel(16);
+    handle_frame_for_test(request(8, 3, body), &writer, &planes)
+        .await
+        .unwrap();
+    page.crashed.store(true, Ordering::SeqCst);
+    let ended = planes
+        .sessions
+        .observe_exits_all(planes.browser_config.as_ref().unwrap());
+    assert_eq!(ended.len(), 1);
+    assert_eq!(
+        session_status(&planes)["terminal_outcome"],
+        "browser_crashed"
+    );
+    drop(lane);
+
+    let reply = decode(
+        tokio::time::timeout(HANG_GUARD, replies.recv())
+            .await
+            .expect("the queued navigation receives a reply")
+            .unwrap(),
+    );
+    assert_eq!(reply["outcome"], "no_session", "{reply}");
+    assert_eq!(page.navigation_attempts.load(Ordering::SeqCst), 0);
 }
 
 /// The approved continuation re-enters the dispatcher with the original
@@ -928,6 +998,7 @@ async fn expired_memory_hold_keeps_approval_for_a_fresh_call_without_running() {
             created: std::time::Instant::now()
                 - journal::call_records::CACHE_MAX_AGE
                 - Duration::from_secs(1),
+            may_cold_navigate: false,
             idle_hold: None,
         }),
         None,
