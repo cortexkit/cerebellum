@@ -27,11 +27,15 @@ impl Drop for Scratch {
 }
 
 fn open_root(path: &Path, create: bool) -> Result<HeldRoot, OpenError> {
-    HeldRoot::open(path, create, require_matching_path)
+    HeldRoot::open_with_alias_reading(path, create, require_matching_path)
 }
 
-fn require_matching_path(requested: &str, observed: &str) -> Result<(), OpenError> {
-    if same_path(requested, observed) || same_path(&read_long_path(requested)?, observed) {
+fn require_matching_path(reading: RootPathReading<'_>) -> Result<(), OpenError> {
+    if same_path(reading.requested(), reading.observed()) {
+        return Ok(());
+    }
+    let ids = reading.read_alias_ids()?;
+    if !ids.is_empty() && ids.iter().all(|(held, reopened)| held == reopened) {
         Ok(())
     } else {
         Err(OpenError::Unstable)
@@ -255,6 +259,26 @@ fn windows_profile_opens_the_environment_temp_root() {
 }
 
 #[test]
+fn windows_profile_alias_reading_does_not_follow_a_junction_to_the_held_root() {
+    let scratch = Scratch::new();
+    let directory = scratch.0.join("long profile root");
+    fs::create_dir(&directory).unwrap();
+    let held = open_root(&directory, false).unwrap();
+    let alias = directory.with_file_name("junction");
+    crate::junction_fixture::create_test_junction(&alias, &directory).unwrap();
+    let requested = checked_path_forms(alias.as_os_str()).unwrap();
+    let reading = RootPathReading {
+        requested: requested.stored(),
+        observed: held.path().to_str().unwrap(),
+        chain: &held.chain,
+    };
+    assert!(matches!(
+        reading.read_alias_ids(),
+        Err(OpenError::ReparsePoint)
+    ));
+}
+
+#[test]
 fn windows_profile_opens_a_short_name_root() {
     let scratch = Scratch::new();
     let path = scratch.0.join("long browser profile root");
@@ -275,8 +299,9 @@ fn windows_profile_opens_a_short_name_root() {
     }
     let held = open_root(&short, false).expect("open the existing directory by its short name");
     assert_eq!(held.path(), fs::canonicalize(&path).unwrap());
-    let security_root = HeldRoot::open_for_security_read(&short, false, require_matching_path)
-        .expect("open the short-name directory with READ_CONTROL");
+    let security_root =
+        HeldRoot::open_for_security_read_with_alias_reading(&short, false, require_matching_path)
+            .expect("open the short-name directory with READ_CONTROL");
     assert_eq!(security_root.path(), held.path());
     assert_eq!(
         security_root.owner_and_dacl().unwrap(),

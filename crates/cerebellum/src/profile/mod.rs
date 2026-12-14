@@ -716,26 +716,27 @@ fn protect_windows_profile(
 
 #[cfg(windows)]
 pub(crate) fn require_windows_root_path(
-    requested: &str,
-    observed: &str,
+    reading: windows_fs::RootPathReading<'_>,
 ) -> Result<(), windows_fs::OpenError> {
     use std::cmp::Ordering;
 
-    if windows_fs::path_order(requested, observed) == Some(Ordering::Equal) {
+    if windows_fs::path_order(reading.requested(), reading.observed()) == Some(Ordering::Equal) {
         return Ok(());
     }
-    // The walker has already opened this component without following a reparse point.
-    // Expand the spelling of that name, not the destination of an arbitrary path.
-    let read = |path| {
-        let long = windows_fs::read_long_path(path)?;
-        let forms = cerebellum_windows::identity::checked_path_forms(std::ffi::OsStr::new(&long))
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        Ok(forms.stored().to_owned())
-    };
-    match cerebellum_windows::read_normalized_path_order(|| read(requested), || read(observed)) {
-        Ok(Ordering::Equal) => Ok(()),
-        _ => Err(windows_fs::OpenError::Unstable),
+    // Keep the handle-derived path and use file IDs to prove an alternate spelling.
+    let observed =
+        cerebellum_windows::identity::checked_path_forms(std::ffi::OsStr::new(reading.observed()))
+            .map_err(|_| windows_fs::OpenError::Unstable)?;
+    if windows_fs::path_order(&reading.requested()[..7], &observed.stored()[..7])
+        != Some(Ordering::Equal)
+    {
+        return Err(windows_fs::OpenError::Unstable);
     }
+    let identities = reading.read_alias_ids()?;
+    if identities.is_empty() || identities.iter().any(|(held, reopened)| held != reopened) {
+        return Err(windows_fs::OpenError::Unstable);
+    }
+    Ok(())
 }
 
 /// A held managed-root directory handle.  The canonical string is only used to
@@ -783,7 +784,11 @@ fn revalidate_directory_identity(
 impl HeldManagedRoot {
     #[cfg(windows)]
     pub(crate) fn open_windows(path: &Path, create_missing: bool) -> Result<Self, RootError> {
-        let native = windows_fs::HeldRoot::open(path, create_missing, require_windows_root_path)?;
+        let native = windows_fs::HeldRoot::open_with_alias_reading(
+            path,
+            create_missing,
+            require_windows_root_path,
+        )?;
         let identity = native.read_identity()?;
         Ok(Self {
             path: native.path().to_owned(),
@@ -828,8 +833,11 @@ impl HeldManagedRoot {
     fn revalidate(&self) -> Result<(), RootError> {
         #[cfg(windows)]
         {
-            let fresh =
-                windows_fs::HeldRoot::open(self.native.path(), false, require_windows_root_path)?;
+            let fresh = windows_fs::HeldRoot::open_with_alias_reading(
+                self.native.path(),
+                false,
+                require_windows_root_path,
+            )?;
             if self.native.read_identity()? != self.identity
                 || fresh.read_identity()? != self.identity
             {
