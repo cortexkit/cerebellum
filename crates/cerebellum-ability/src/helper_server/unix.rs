@@ -27,8 +27,20 @@ impl Transport for UnixTransport {
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.0.set_read_timeout(Some(remaining))?;
-        self.0.read(bytes)
+        match self.0.set_read_timeout(Some(remaining)) {
+            Ok(()) => self.0.read(bytes),
+            // macOS refuses socket options with EINVAL once the peer has
+            // disconnected. A non-blocking read still reports what is left:
+            // buffered bytes, end of stream, or nothing (`WouldBlock`), so
+            // the read stays bounded without a timeout.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                self.0.set_nonblocking(true)?;
+                let read = self.0.read(bytes);
+                self.0.set_nonblocking(false)?;
+                read
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
