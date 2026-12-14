@@ -24,6 +24,15 @@ fn after_network_sandbox(
     serve()
 }
 
+/// The signing identifier of the module this helper serves. A desk build pairs
+/// only with the desk driver, whose identifier no installed helper accepts.
+#[cfg(target_os = "macos")]
+const PEER_IDENTIFIER: &str = if cfg!(feature = "desk-probe") {
+    "ckdev-cerebellum-desk"
+} else {
+    "ck-cerebellum"
+};
+
 #[cfg(target_os = "macos")]
 fn serve() -> ExitCode {
     use cerebellum_ability::helper_server::{Server, SystemClock, UnixTransport};
@@ -46,8 +55,8 @@ fn serve() -> ExitCode {
         open_store,
         || current_process_leaf_sha1(SIGNING_LIMIT).ok(),
         |transport, leaf| {
-            let mut requirement = String::from(
-                "identifier \"ck-cerebellum\" and anchor apple generic and certificate leaf = H\"",
+            let mut requirement = format!(
+                "identifier \"{PEER_IDENTIFIER}\" and anchor apple generic and certificate leaf = H\""
             );
             for byte in leaf {
                 write!(requirement, "{byte:02x}").expect("writing to String cannot fail");

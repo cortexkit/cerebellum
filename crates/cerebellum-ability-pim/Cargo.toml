@@ -6,6 +6,11 @@ license = "MIT"
 publish = false
 description = "macOS Calendar, Reminders and Contacts ability helper"
 
+[features]
+# Desk builds only: the helper accepts the desk driver's identifier instead of
+# ck-cerebellum's. build.rs refuses it in a release build.
+desk-probe = []
+
 [[bin]]
 name = "ck-cerebellum-pim"
 path = "src/main.rs"

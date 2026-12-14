@@ -67,14 +67,17 @@ build_sign_place() (
   local cargo_args=(--locked --profile dev --target "$target" --target-dir "$target_dir")
   CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="desk-check-only/$head" \
     cargo build "${cargo_args[@]}" -p cerebellum --features desk-probe --example "$example"
-  cargo build "${cargo_args[@]}" -p cerebellum-ability-pim --bin "$pim"
-  cargo build "${cargo_args[@]}" -p cerebellum-ability-fda --bin "$fda"
+  # desk-probe makes these helpers accept only the desk driver's identifier,
+  # never ck-cerebellum's, so the desk pair works only with each other.
+  cargo build "${cargo_args[@]}" -p cerebellum-ability-pim --features desk-probe --bin "$pim"
+  cargo build "${cargo_args[@]}" -p cerebellum-ability-fda --features desk-probe --bin "$fda"
 
-  # Match stage.sh's signing identity. The driver needs the module identifier
-  # for the reciprocal helper check, but only the helpers access protected data.
+  # Match stage.sh's signing identity, but not the module's identifier: the
+  # staged and installed helpers accept only ck-cerebellum, so they refuse
+  # this driver. Only the helpers access protected data.
   local IDENTITY="Apple Development: ISMET UFUK ALTINOK (7UX762GU88)"
   local sign_args=(--force --sign "$IDENTITY" --options runtime)
-  codesign "${sign_args[@]}" --identifier ck-cerebellum "$build_dir/examples/$example"
+  codesign "${sign_args[@]}" --identifier ckdev-cerebellum-desk "$build_dir/examples/$example"
   codesign "${sign_args[@]}" --identifier "$pim" \
     --entitlements crates/cerebellum-ability-pim/entitlements.plist "$build_dir/$pim"
   codesign "${sign_args[@]}" --identifier "$fda" "$build_dir/$fda"
@@ -82,11 +85,13 @@ build_sign_place() (
   mkdir -p -- "$desk_root"
   mkdir -m 700 -- "$desk_dir"
   cp -- "$build_dir/examples/$example" "$build_dir/$pim" "$build_dir/$fda" "$desk_dir/"
-  print_desk_commands "$desk_dir/$example" "$desk_dir/$fda"
+  # Leave one signed driver, in the desk directory the last step removes.
+  rm -f -- "$build_dir/examples/$example"
+  print_desk_commands "$desk_dir/$example" "$desk_dir/$fda" "$desk_dir"
 )
 
 print_desk_commands() {
-  local example="$1" fda_path="$2" run
+  local example="$1" fda_path="$2" desk_dir="$3" run
   printf -v run 'CK_DESK_PROBE_APPROVED=1 %q' "$example"
   printf '\nBaseline (if it fails, stop and reset nothing):\n  %s cleanup-check\n' "$run"
   printf '\nSetup (check the prompt attribution and text):\n'
@@ -98,7 +103,13 @@ print_desk_commands() {
   printf '  %s choices mail\n  %s read mail\n' "$run" "$run"
   printf '\nAfter the run, if the baseline passed, reset the desk PIM grants:\n'
   printf '  tccutil reset %s ck-cerebellum-pim\n' Calendar Reminders AddressBook
-  printf 'Remove the desk FDA entry by hand, then verify cleanup:\n  %s cleanup-check\n' "$run"
+  printf '\nRemove the desk Full Disk Access grant. In System Settings > Privacy & Security >\n'
+  printf 'Full Disk Access, select the entry for this file and click the minus button:\n  %s\n' "$fda_path"
+  printf 'Or reset it from a terminal (this also clears the grant of any installed\n'
+  printf 'ck-cerebellum-fda, which has the same identifier and signer):\n'
+  printf '  tccutil reset SystemPolicyAllFiles ck-cerebellum-fda\n'
+  printf 'Then verify cleanup:\n  %s cleanup-check\n' "$run"
+  printf '\nFinally, delete the desk driver and helpers:\n  rm -rf -- %q\n' "$desk_dir"
 }
 
 desk_build_self_test() (

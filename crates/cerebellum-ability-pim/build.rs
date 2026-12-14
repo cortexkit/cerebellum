@@ -6,6 +6,11 @@ use std::{env, path::PathBuf};
 mod build_provenance;
 
 fn main() {
+    assert!(
+        env::var_os("CARGO_FEATURE_DESK_PROBE").is_none()
+            || env::var("PROFILE").as_deref() != Ok("release"),
+        "desk-probe pairs this helper with the desk driver and must not be used in a release build"
+    );
     build_provenance::bind();
     println!("cargo:rerun-if-changed=Info.plist");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
