@@ -17,6 +17,8 @@ use super::kernel_generation;
 
 pub mod bracket;
 pub mod keyboard;
+pub(super) mod late_release;
+pub use late_release::late_release_seats_kept;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod restore_fixture;
@@ -30,6 +32,10 @@ pub const FOCUS: &str = "focus_changed";
 enum ObservationFailure {
     Deadline,
     Unavailable,
+    /// The pointer release's exact echo came only after the drain that
+    /// follows the post, with nothing else in between. The seat stays
+    /// live, but the release is still unverified.
+    LateRelease,
 }
 
 pub struct Seat {
@@ -139,6 +145,18 @@ impl Seat {
             "drain X input and focus events",
             self.connection.drain_input_with_deadline()
         );
+        self.settle_observation(observer, drained, echo, pivot_map)
+    }
+
+    /// Apply one drain's readings to the observer and check them against
+    /// the pending echo. A drain without that echo retires the seat.
+    fn settle_observation(
+        &self,
+        observer: &mut Observer,
+        drained: Result<Vec<InputReading>, InputDrainError>,
+        echo: Option<Echo>,
+        pivot_map: Option<&KeyboardMap>,
+    ) -> Result<Observation, ObservationFailure> {
         let result = drained.and_then(|readings| {
             let button_time = echo.and_then(|echo| match echo.raw {
                 RawInput::Button(..) => readings.iter().find_map(|reading| match *reading {
@@ -174,11 +192,16 @@ impl Seat {
             // as other input rather than crediting it to a different post.
             Err(InputDrainError::SyncDeadline) => Err(ObservationFailure::Deadline),
             Err(_) => {
-                observer.watches.clear();
-                self.live.store(false, Ordering::Release);
+                self.retire(observer);
                 Err(ObservationFailure::Unavailable)
             }
         }
+    }
+
+    /// Stop trusting this seat's observer: its stream may have lost events.
+    fn retire(&self, observer: &mut Observer) {
+        observer.watches.clear();
+        self.live.store(false, Ordering::Release);
     }
 
     pub fn sample(&self) -> Result<Sample, &'static str> {
@@ -394,9 +417,17 @@ impl Seat {
                 }
             }
         };
-        Ok(self
-            .consume_observation(&mut observer, Some(echo), None)
-            .map_err(|_| UNAVAILABLE))
+        let late_release = matches!(echo.raw, RawInput::Button(_, false));
+        let observed = if late_release {
+            // The posting cutoff (the current X11 deadline) still bounds the
+            // extended drain when it comes first.
+            let late_end = Instant::now() + late_release::LATE_RELEASE_DRAIN;
+            let late_end = x11::current_deadline().map_or(late_end, |cutoff| late_end.min(cutoff));
+            self.consume_release_observation(&mut observer, echo, late_end)
+        } else {
+            self.consume_observation(&mut observer, Some(echo), None)
+        };
+        Ok(observed.map_err(|_| UNAVAILABLE))
     }
 
     pub fn record(self: &Arc<Self>, id: u32) -> Result<WindowRecord, &'static str> {

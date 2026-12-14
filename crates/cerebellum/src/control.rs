@@ -535,6 +535,10 @@ async fn send_principal_denied(
 ///   be persisted;
 /// - on Linux, `desktopReaperWaitFailures`, detached desktop child waits that
 ///   failed, including failures after the launch reply was sent;
+/// - on Linux, `x11LateReleaseSeatsKept`, how often an X11 pointer release
+///   whose echo came only after the drain that follows it, with nothing else
+///   in between, kept the seat's input observer live (the call still
+///   reported the release as unknown);
 /// - on Windows, `windowsAppLaunchPendingReaps`, rejected app processes whose
 ///   creation handles are retained because their exit was not confirmed;
 /// - on macOS, `previewCaptureRequests` and `previewFramesWritten`, how many
@@ -638,6 +642,11 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         metrics.insert(
             "desktopReaperWaitFailures".into(),
             json!(cerebellum_linux::desktop_reaper_wait_failures()),
+        );
+        #[cfg(target_os = "linux")]
+        metrics.insert(
+            "x11LateReleaseSeatsKept".into(),
+            json!(cerebellum_computer::platform::linux::input::late_release_seats_kept()),
         );
         #[cfg(windows)]
         metrics.insert(

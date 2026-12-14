@@ -85,6 +85,16 @@ registry_ready() {
         org.a11y.atspi.Accessible GetChildren
 }
 
+start_xvfb() {
+    local dir=$1 display
+    unset DISPLAY WAYLAND_DISPLAY
+    start "$dir/xvfb.log" bash -c 'exec Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp 3>"$1"' _ "$dir/display"
+    await test -s "$dir/display"
+    IFS= read -r display < "$dir/display"
+    [[ $display =~ ^[0-9]+$ ]]
+    export DISPLAY=:$display
+}
+
 gtk_flags=$(pkg-config --cflags --libs gtk4)
 # pkg-config emits shell words for the fixed install under /usr.
 # shellcheck disable=SC2086
@@ -113,12 +123,7 @@ for kind in x11 wayland; do
     IFS= read -r daemon_pid < "$dir/a11y-bus.log"
     [[ $daemon_pid =~ ^[0-9]+$ ]]
     export CK_SEMANTIC_DAEMON_PID=$daemon_pid
-    unset DISPLAY WAYLAND_DISPLAY
-    start "$dir/xvfb.log" bash -c 'exec Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp 3>"$1"' _ "$dir/display"
-    await test -s "$dir/display"
-    IFS= read -r display < "$dir/display"
-    [[ $display =~ ^[0-9]+$ ]]
-    export DISPLAY=:$display
+    start_xvfb "$dir"
     # Openbox publishes _NET_SUPPORTING_WM_CHECK before it is ready to handle
     # map requests. Its startup command runs after the X event handler is ready.
     # The marker path is in the script's mktemp directory and has no spaces.
@@ -171,3 +176,24 @@ for kind in x11 wayland; do
     fi
     cleanup_children
 done
+
+printf '\nNative GTK 4 fixture with Openbox replay held past the wait bound\n'
+dir=$root/x11-delayed-replay
+mkdir -m 0700 "$dir"
+timeout 45s cc -Wall -Wextra -Werror -fPIC -shared "$fixture_dir/delay-replay.c" -ldl -o "$dir/delay-replay.so"
+export XDG_RUNTIME_DIR="$dir" XDG_CONFIG_HOME="$dir/config" XDG_DATA_HOME="$dir/data"
+unset DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
+start_xvfb "$dir"
+# Only Openbox loads the interposer. A fresh display and window manager
+# ensure that the GTK test's click is the first replay on this connection.
+start "$dir/wm.log" env LD_PRELOAD="$dir/delay-replay.so" CK_GTK_REPLAY_DELAY_US=750000 \
+    openbox --sm-disable --startup "touch -- $dir/wm-ready"
+await wm_ready "$dir/wm-ready"
+export CK_GTK_POINTER_STATE="$dir/pointer-gtk4"
+start "$dir/pointer-gtk4.log" env GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
+    "$root/pointer-gtk4" "$CK_GTK_POINTER_STATE"
+await test -s "$CK_GTK_POINTER_STATE"
+await pointer_active 'Native Pointer Fixture (GTK 4)'
+timeout --kill-after=10s 4m cargo test --locked -p cerebellum-computer --lib \
+    platform::linux::pointer::tests::native_x11_gtk4_release_past_the_wait_bound -- --ignored --exact --nocapture
+grep -Fqx 'test hook: allowing first Openbox ReplayPointer' "$dir/wm.log"

@@ -247,6 +247,21 @@ jobs:
           for test in native_x11_takeover_wire_matrix native_x11_unmapped_press_release_containment native_x11_without_record_does_not_complete_a_release; do
             xvfb-run -a bash -c 'export CK_X11_POINTER_DISPLAY="$DISPLAY"; exec cargo test --locked -p cerebellum --lib "$1" -- --ignored --exact --nocapture' _ "$prefix$test"
           done
+          replay_tests=(
+            native_x11_release_waits_for_the_grab_owner_replay
+            native_x11_replay_wait_ends_at_the_bound_and_releases_once
+            native_x11_cancel_during_replay_wait_releases_once
+            native_x11_sync_grab_release_keeps_the_replay_wait_going
+            native_x11_late_release_echo_keeps_the_seat
+            native_x11_late_release_with_button_still_down_retires_the_seat
+            native_x11_late_release_after_queued_xtest_motion_retires_the_seat
+            native_x11_late_release_after_foreign_device_input_retires_the_seat
+            native_x11_late_release_after_device_change_retires_the_seat
+          )
+          prefix=platform::linux::pointer::replay::tests::
+          for test in "${replay_tests[@]}"; do
+            xvfb-run -a -s '-screen 0 1024x768x24 -noreset' bash -c 'export CK_X11_POINTER_DISPLAY="$DISPLAY"; exec cargo test --locked -p cerebellum-computer --lib "$1" -- --ignored --exact --nocapture' _ "$prefix$test"
+          done
           xvfb-run -a -s '-screen 0 1024x768x24 -extension RECORD' cargo test --locked -p cerebellum-linux --lib x11::tests::xvfb_without_record_extension_cannot_open_recorder -- --ignored --exact
           xvfb-run -a cargo test --locked -p cerebellum-linux --lib x11::tests::xvfb_passive_key_probe_clears_activated_core_and_xi_grabs -- --ignored --exact
 
