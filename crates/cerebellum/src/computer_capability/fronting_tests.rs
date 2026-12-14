@@ -3705,9 +3705,9 @@ async fn fronted_press_rows_record_how_the_front_ended() {
     assert_eq!(record.restore, FrontingRecordRestore::Restored);
 }
 
-/// A foreground read's row records its one-way front under `fronting`, and
-/// an ordinary background press, which had no reason to front, writes its
-/// row exactly as before, with no `fronting` member.
+/// A foreground read leaves the app in front and records that in both the
+/// prelude and read summary. A background press that never fronts writes
+/// no `fronting` member.
 #[tokio::test]
 async fn read_and_ordinary_press_rows_record_their_fronting() {
     use cerebellum_computer::audit::{FrontingRecordPurpose, FrontingRecordRestore};
@@ -3715,18 +3715,15 @@ async fn read_and_ordinary_press_rows_record_their_fronting() {
     let reply = rig.read().await;
     assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
     let rows = journal_results(&rig);
-    let read = rows
-        .iter()
-        .find(|row| row.get("element_count").is_some())
-        .unwrap_or_else(|| panic!("no read row in {rows:?}"));
+    let [prelude, read] = rows.as_slice() else {
+        panic!("expected one prelude and one read: {rows:?}");
+    };
+    assert_eq!(prelude["outcome"], "fronted", "{prelude}");
+    assert!(read.get("element_count").is_some(), "{read}");
     let record = row_fronting(read);
     assert!(record.fronted);
     assert_eq!(record.purpose, FrontingRecordPurpose::ForegroundMode);
     assert_eq!(record.restore, FrontingRecordRestore::LeftInFront);
-    assert!(
-        rows.iter().all(|row| row["outcome"] != "fronted"),
-        "the read's own row records the front: {rows:?}"
-    );
 
     let rig = rig_again(AppUse::Background).await;
     let send = rig.send_id().await;
@@ -3772,10 +3769,10 @@ async fn only_foreground_mode_adds_fronting_to_a_reply_that_never_fronted() {
     }
 }
 
-/// A foreground press fronts and then presses: its own row records the
-/// one-way front, and no separate `fronted` row is written for it.
+/// A foreground press records the prelude and the action separately. The
+/// action row still reports how the call used the front of the screen.
 #[tokio::test]
-async fn a_foreground_press_records_its_front_on_its_own_row() {
+async fn a_foreground_press_keeps_both_the_prelude_and_action_rows() {
     use cerebellum_computer::audit::FrontingRecordRestore;
     let rig = rig(AppUse::Background, mail_desk()).await;
     let send = rig.send_id().await;
@@ -3786,18 +3783,85 @@ async fn a_foreground_press_records_its_front_on_its_own_row() {
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert_eq!(reply["fronting"]["restore"], "left_in_front", "{reply}");
     let rows = journal_results(&rig);
-    assert!(
-        rows.iter().all(|row| row["outcome"] != "fronted"),
-        "{rows:?}"
-    );
-    let pressed = rows
+    let fronted: Vec<_> = rows
         .iter()
-        .find(|row| row["outcome"] == "completed")
+        .enumerate()
+        .filter(|(_, row)| row["outcome"] == "fronted")
+        .collect();
+    assert_eq!(fronted.len(), 1, "{rows:?}");
+    let (index, pressed) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row["outcome"] == "completed")
         .unwrap_or_else(|| panic!("no press row in {rows:?}"));
+    assert!(fronted[0].0 < index, "{rows:?}");
+    assert_eq!(
+        row_fronting(fronted[0].1).restore,
+        FrontingRecordRestore::LeftInFront
+    );
     assert_eq!(
         row_fronting(pressed).restore,
         FrontingRecordRestore::LeftInFront
     );
+}
+
+#[tokio::test]
+async fn restarting_during_a_granted_foreground_front_preserves_an_unknown_outcome() {
+    use crate::test_support::HANG_GUARD;
+    use cerebellum_computer::audit::{AuditWriter, ComputerTerminalKind};
+    use cerebellum_core::journal::{InMemoryJournalStorage, JournalStorage};
+
+    for action in ["read_state", "write_text", "press_element"] {
+        let desk = if action == "write_text" {
+            support::focused_text_desk()
+        } else {
+            mail_desk()
+        };
+        let mut rig = rig(AppUse::Background, desk).await;
+        let storage = InMemoryJournalStorage::new();
+        Arc::get_mut(&mut rig.plane).unwrap().audit =
+            AuditWriter::start(support::audit_with_storage(storage.clone()));
+        let args = match action {
+            "read_state" => json!({"target": support::TARGET_BUNDLE_ID}),
+            "press_element" => json!({"element_id": rig.send_id().await}),
+            _ => {
+                let shown = rig.read().await;
+                let id = shown["state_text"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .nth(2)
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                json!({"element_id": id, "text": "hi", "write_mode": "replace_value"})
+            }
+        };
+        let sequence = rig.plane.journal_entry_count().await;
+        let rig = rig.with_mode(AppUse::Foreground);
+        let (ready, recovered) = std::sync::mpsc::channel();
+        rig.screen.state().after_granted_front = Some(support::DeskHook(Arc::new(move || {
+            let snapshot = InMemoryJournalStorage::from_snapshot(storage.load().unwrap());
+            let mut reopened = support::audit_with_storage(snapshot);
+            reopened.startup_reconcile(11).unwrap();
+            ready
+                .send(
+                    reopened
+                        .read_computer_audit_record(sequence)
+                        .ok()
+                        .and_then(|entry| entry.terminal_kind),
+                )
+                .unwrap();
+        })));
+        let reply = rig.call(&format!("computer.{action}"), args).await;
+        assert_eq!(rig.screen.log(), ["front:4242"], "{action}: {reply}");
+        assert_eq!(
+            recovered.recv_timeout(HANG_GUARD).unwrap(),
+            Some(ComputerTerminalKind::DispatchOutcomeUnknown),
+            "{action}: the foreground request must have a recoverable row"
+        );
+    }
 }
 
 /// A foreground front followed by a refusal before the action wrote any row

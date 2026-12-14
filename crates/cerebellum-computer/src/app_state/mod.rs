@@ -153,7 +153,7 @@ where
         abandoned["image_returned"] = serde_json::json!(false);
         let claim = self
             .audit
-            .commit_capture(
+            .commit_app_grant_dispatch(
                 self.audit_deadline,
                 *reservation,
                 dispatch,

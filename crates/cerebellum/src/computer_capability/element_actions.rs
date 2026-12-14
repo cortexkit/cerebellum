@@ -2654,16 +2654,28 @@ where
                 );
             }
         }
-        let foreground = self
-            .front_for_foreground(super::fronting::FrontCall {
-                grant: &grant,
-                consent: &consent,
-                cancel: &cancel,
-                management,
-                conversation_key: &conversation_key,
-                input_follows: true,
-            })
-            .await;
+        let foreground = match self
+            .front_for_foreground_audited(
+                super::fronting::FrontCall {
+                    grant: &grant,
+                    consent: &consent,
+                    cancel: &cancel,
+                    management,
+                    conversation_key: &conversation_key,
+                    input_follows: true,
+                },
+                ComputerCapability::WriteText,
+                identity.clone(),
+            )
+            .await
+        {
+            Ok(front) => front,
+            Err(requested) => {
+                let mut reply = audit_unavailable_reply(requested);
+                admission.decorate(&mut reply);
+                return reply;
+            }
+        };
         if let Some(mut refusal) =
             foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
         {
@@ -3138,16 +3150,24 @@ where
         if let Some(refusal) = preflight {
             return PressDone::alone(refusal);
         }
-        let foreground = self
-            .front_for_foreground(super::fronting::FrontCall {
-                grant: &grant,
-                consent,
-                cancel,
-                management,
-                conversation_key: &identity.conversation_key,
-                input_follows: true,
-            })
-            .await;
+        let foreground = match self
+            .front_for_foreground_audited(
+                super::fronting::FrontCall {
+                    grant: &grant,
+                    consent,
+                    cancel,
+                    management,
+                    conversation_key: &identity.conversation_key,
+                    input_follows: true,
+                },
+                capability,
+                identity.clone(),
+            )
+            .await
+        {
+            Ok(front) => front,
+            Err(requested) => return PressDone::alone(audit_unavailable_reply(requested)),
+        };
         if let Some(refusal) =
             foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
         {
