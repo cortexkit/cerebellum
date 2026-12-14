@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use super::{check_guide, parse_inventory, Pin, VerifyError, GUIDE_FIELD, MAX_GUIDE_BYTES};
 
 // Verbatim test-vectors/ck-catalog-v1/ability-package.json from the catalog
-// contract at tag ck-catalog-v1-ability-namespace.
+// contract, as tagged when the ability namespace (section 28) was added.
 fn cases() -> Vec<Value> {
     let vectors: Value =
         serde_json::from_str(include_str!("ck-catalog-v1-ability-package.json")).unwrap();

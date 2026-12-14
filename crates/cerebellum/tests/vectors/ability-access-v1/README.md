@@ -35,7 +35,8 @@ declares `browser_use`, the name of a tool. `list.foreign-agent` shows a run
 asking for another agent: it gets `operator_authority_required`, which
 Automations treats as no abilities. A run may call no other `ability_access`
 method. The `guides` sample comes from the same Alfonso. These samples are
-recorded with the built-in rows for Linux and the host review key set.
+recorded with the built-in rows for Linux and the host review key set, so the
+installed rows are not marked `ability_host_unavailable`.
 
 Each `list` row and successful `choices` reply includes the ability's manifest
 `title`, exactly as it appears in `target.label` on the confirmation card shown
