@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { release, setup, turn } from "./harness.mjs";
+import { release, route, setup, turn } from "./harness.mjs";
+import { deferred } from "./fake-chrome.mjs";
 import { BrowserEvents } from "../events.mjs";
 import { OBSERVED_INPUT_EVENTS } from "../epochs.mjs";
 
@@ -87,7 +88,7 @@ test("only a download matching the dispatched click's navigation leaves the inte
     if (scenario.endsWith("-first")) {
       const clicked = await f.run(f.input(epoch));
       assert.equal(clicked.interaction_epoch, 0);
-      assert.deepEqual(clicked.download, { suggested_filename: "report.txt" });
+      assert.deepEqual(clicked.download, { url });
     } else {
       await assert.rejects(f.run(f.input(epoch)), { reason: "interaction_epoch_changed" }, scenario);
       const later = await f.run(f.cdp([metadata]));
@@ -117,9 +118,40 @@ test("a download event without webNavigation is reported, but empty CDP acknowle
     const clicked = await f.run(f.input(epoch));
     assert.deepEqual(clicked.results, [{ result: {} }, { result: {} }]);
     assert.equal(clicked.interaction_epoch, epoch);
-    assert.deepEqual(clicked.download, observed ? { suggested_filename: "report.txt" } : undefined);
+    assert.deepEqual(clicked.download, observed ? { url: "https://example.com/attachments/report" } : undefined);
     assert.equal(clicked.download_observation, observed ? "event_only" : "no_signal");
   }
+});
+
+test("a popup from the person during the download tail does not inherit the click's route", async () => {
+  const f = await setup();
+  const events = new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent);
+  events.listen();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const url = "https://example.com/attachments/report";
+  const send = f.chrome.debugger.sendCommand;
+  let releaseRoute;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === release.method && params.type === release.params.type) {
+      releaseRoute = f.agent.inputRoute(2);
+      f.chrome.webNavigation.onBeforeNavigate.emit({ tabId: 2, frameId: 0, url });
+    }
+    return send(target, method, params);
+  };
+  const tail = deferred();
+  const wait = f.agent.waitForClickDownload.bind(f.agent);
+  f.agent.waitForClickDownload = state => {
+    const pending = wait(state);
+    tail.resolve();
+    return pending;
+  };
+  const click = f.run(f.input(epoch));
+  await Promise.race([tail.promise, click]);
+  const popupOwner = events.popupOwner(9, 2);
+  f.chrome.debugger.onEvent.emit({ tabId: 2 }, "Page.downloadWillBegin", { frameId: "root", url });
+  await click;
+  assert.equal(releaseRoute, `${route.channel}:${route.epoch}`);
+  assert.equal(popupOwner, null);
 });
 
 test("a person's key press between the agent's plans still counts", async () => {

@@ -181,7 +181,7 @@ export class Agent {
   // input is in flight is the person's own action.
   inputRoute(tabId) {
     for (const state of this.active) {
-      if (state.tabId === tabId && state.input && state.attached && this.claims.get(tabId) === state.route) return state.route;
+      if (state.tabId === tabId && state.input && !state.popupAttributionEnded && state.attached && this.claims.get(tabId) === state.route) return state.route;
     }
     return null;
   }
@@ -203,7 +203,7 @@ export class Agent {
   noteClickDownload(source, params) {
     const click = this.clickObservation(source.tabId);
     if (!click || click.session !== source.sessionId || click.frame !== params.frameId || click.download || !params.url) return;
-    click.download = { url: params.url, filename: params.suggestedFilename };
+    click.download = { url: params.url };
     click.wake?.();
   }
 
@@ -229,8 +229,9 @@ export class Agent {
     // A Chrome download event on the released button's session and frame
     // is positive evidence even when Chrome sent no navigation notification.
     if (!click.download) return;
-    const basename = typeof click.download.filename === "string" && click.download.filename.split(/[\\/]/).at(-1);
-    state.download = basename && !/[\u0000-\u001f\u007f]/.test(basename) ? { suggested_filename: basename.slice(0, 240) } : {};
+    // A server-selected basename can contain secrets that have no DOM field
+    // metadata to mask them. Do not send it to the native adapter.
+    state.download = click.download;
   }
 
   async waitForClickDownload(state) {
@@ -578,6 +579,17 @@ export class Agent {
           this.blankNavigations.delete(state.tabId);
           this.navigation.set(state.tabId, { state, frameId, started: false, url: command.params.url, deadline: Date.now() + 30000 });
         }
+        if (command.method === "Input.dispatchMouseEvent" && command.params.clickTarget) {
+          const { clickTarget, ...params } = command.params;
+          const { mappings } = await state.frames.read();
+          await new FrameGeometry(state.frames, mappings).hit({ x: params.x, y: params.y }, scope.frame, clickTarget);
+          // Do not add a round trip after the renderer comparison. The renderer
+          // can still change between the check and Chrome receiving the press.
+          this.alive(state);
+          if (this.claims.get(state.tabId) !== state.route || this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+          if (this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
+          command = { ...command, params };
+        }
         if (checkPaint) state.actionWindow = this.epochs.beginAction(state.tabId);
         if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;
         // A press or key-down owes its release from before it is sent until
@@ -595,10 +607,14 @@ export class Agent {
           frameMappings = observed.mappings;
         } else if (command.method === "DOM.getNodeForLocation") {
           const { mappings } = await state.frames.read();
-          result = await new FrameGeometry(state.frames, mappings).hit({ x: command.params.x, y: command.params.y }, scope?.frame, command.params);
+          result = await new FrameGeometry(state.frames, mappings).hit({ x: command.params.x, y: command.params.y }, scope?.frame);
         } else {
           if (click) state.clickObservation = click;
-          result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");
+          try {
+            result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");
+          } finally {
+            if (discharged?.startsWith("mouse:")) state.popupAttributionEnded = true;
+          }
           if (focusPreparation) {
             // Person input during the bounded wait is not debugger input.
             this.epochs.endAction(state.actionWindow);

@@ -24,9 +24,9 @@ test("frame geometry does not widen the caller runtime or target vocabulary", ()
   }
 });
 
-function fixture(overlay = false, scroll = 0) {
+function fixture(overlay = false, scroll = 0, sameSession = false) {
   const root = { frame_id: "root", session_id: "root" };
-  const child = { frame_id: "child", parent_id: "root", session_id: "target-child" };
+  const child = { frame_id: "child", parent_id: "root", session_id: sameSession ? "root" : "target-child" };
   const calls = [];
   const frames = { state: { tabId: 2 }, sessions: new Map([["target-child", { tabId: 2, sessionId: "fresh-session" }]]),
     async send(target, method, params) {
@@ -34,57 +34,68 @@ function fixture(overlay = false, scroll = 0) {
       if (method === "Page.getLayoutMetrics") return { cssVisualViewport: { offsetX: 0, offsetY: 0, pageX: 0, pageY: target.sessionId ? scroll * 2 : scroll, clientWidth: 800, clientHeight: 600 } };
       if (method === "DOM.getFrameOwner") return { backendNodeId: 6 };
       if (method === "DOM.getBoxModel") return { model: { content: geometry.quad } };
-      if (method === "Page.createIsolatedWorld") return { executionContextId: 12 };
+      if (method === "Page.createIsolatedWorld") return { executionContextId: params.frameId === "child" ? 13 : 12 };
       if (method === "DOM.resolveNode") return { object: { objectId: "same-attachment-object" } };
       if (method === "Runtime.callFunctionOn") return { result: { value: { width: 200, height: 100 } } };
-      if (method === "DOM.getNodeForLocation") return target.sessionId ? { frameId: "child", backendNodeId: 9 } : { frameId: "root", backendNodeId: overlay ? 77 : 6 };
+      if (method === "Runtime.evaluate") return { result: { objectId: params.contextId === 13 ? "child" : "root" } };
+      if (method === "DOM.describeNode") return { node: params.objectId === "child"
+        ? { backendNodeId: 9, localName: "button" } : overlay ? { backendNodeId: 77, localName: "div" } : { backendNodeId: 6, localName: "iframe" } };
       throw new Error(`unexpected geometry method: ${method}`);
     } };
   return { helper: new FrameGeometry(frames, [root, child]), child, calls };
 }
 
-test("OOPIF ref hit tests root occlusion before descending into the child renderer", async () => {
+const hitPoints = calls => calls.filter(call => call.method === "Runtime.evaluate").map(call =>
+  [call.target.sessionId ?? "root", ...call.params.expression.match(/\)\(([^,]+),([^,]+)\)$/).slice(1).map(Number)]);
+
+test("OOPIF ref hit tests root occlusion before descending with the fractional press point", async () => {
   const f = fixture();
-  const hit = await f.helper.hit({ x: 20, y: 30 }, f.child, {});
+  const hit = await f.helper.hit({ x: 20.25, y: 30.125 }, f.child);
   assert.equal(hit.frameId, "child");
-  assert.deepEqual(hit.frame_point, { x: 20, y: 30 });
-  const hits = f.calls.filter(call => call.method === "DOM.getNodeForLocation");
-  assert.deepEqual(hits.map(call => [call.target.sessionId ?? "root", call.params.x, call.params.y]), [["root", 140, 110], ["fresh-session", 20, 30]]);
+  assert.deepEqual(hit.frame_point, { x: 20.25, y: 30.125 });
+  assert.deepEqual(hitPoints(f.calls), [["root", 140.5, 110.25], ["fresh-session", 20.25, 30.125]]);
 });
 
 test("an overlay in the root renderer cannot be bypassed by a child ref", async () => {
   const f = fixture(true);
-  const hit = await f.helper.hit({ x: 20, y: 30 }, f.child, {});
+  const hit = await f.helper.hit({ x: 20, y: 30 }, f.child);
   assert.equal(hit.backendNodeId, 77);
   assert.equal(hit.frameId, "root");
-  assert.equal(f.calls.filter(call => call.method === "DOM.getNodeForLocation").length, 1);
+  assert.equal(hitPoints(f.calls).length, 1);
 });
 
 test("screenshot hit tests return child-local coordinates for subsequent input", async () => {
   const f = fixture();
-  const hit = await f.helper.hit({ x: 140, y: 110 }, null, {});
+  const hit = await f.helper.hit({ x: 140, y: 110 });
   assert.equal(hit.frameId, "child");
   assert.deepEqual(hit.frame_point, { x: 20, y: 30 });
 });
 
-test("root and child hit tests use their own document scroll offsets", async () => {
+test("root and child DOM hits use viewport coordinates even when scrolled", async () => {
   const f = fixture(false, 30);
-  const hit = await f.helper.hit({ x: 20, y: 30 }, f.child, {});
+  const hit = await f.helper.hit({ x: 20, y: 30 }, f.child);
   assert.deepEqual(hit.frame_point, { x: 20, y: 30 });
-  const hits = f.calls.filter(call => call.method === "DOM.getNodeForLocation");
-  assert.deepEqual(hits.map(call => [call.params.x, call.params.y]), [[140, 140], [20, 90]]);
+  assert.deepEqual(hitPoints(f.calls), [["root", 140, 110], ["fresh-session", 20, 30]]);
+});
+
+test("a same-process iframe hit keeps its parent session's fractional mouse point", async () => {
+  const f = fixture(false, 30, true);
+  const hit = await f.helper.hit({ x: 140.5, y: 110.25 });
+  assert.equal(hit.frameId, "child");
+  assert.deepEqual(hit.frame_point, { x: 140.5, y: 110.25 });
+  assert.deepEqual(hitPoints(f.calls), [["root", 140.5, 110.25], ["root", 20.25, 30.125]]);
 });
 
 test("point and ref hit tests preserve an omitted child's ambiguity refusal", async () => {
   for (const scoped of [false, true]) {
     const f = fixture();
     f.child.unreadable_reason = "ambiguous";
-    await assert.rejects(f.helper.hit(scoped ? { x: 20, y: 30 } : { x: 140, y: 110 }, scoped ? f.child : null, {}), { reason: "frame_ambiguous" });
+    await assert.rejects(f.helper.hit(scoped ? { x: 20, y: 30 } : { x: 140, y: 110 }, scoped ? f.child : null), { reason: "frame_ambiguous" });
     assert(!f.calls.some(call => call.target.sessionId));
   }
 });
 
-test("background tab hit testing uses CSS viewport bounds and adds document scroll exactly once", async () => {
+test("background tab hits use CSS viewport bounds without adding document scroll", async () => {
   const chrome = fakeChrome();
   assert.equal(chrome.tabData.get(2).active, false);
   const root = { frame_id: "root", session_id: "root" };
@@ -98,13 +109,15 @@ test("background tab hit testing uses CSS viewport bounds and adds document scro
       cssLayoutViewport: { clientWidth: 600, clientHeight: 400, pageX: 0, pageY: 900 },
       cssVisualViewport: { clientWidth: 600, clientHeight: 400, offsetX: 0, offsetY: 0, pageX: 0, pageY: 900, scale: 1 },
     };
-    if (method === "DOM.getNodeForLocation") return { frameId: "root", backendNodeId: 9 };
+    if (method === "Page.createIsolatedWorld") return { executionContextId: 12 };
+    if (method === "Runtime.evaluate") return { result: { objectId: "button" } };
+    if (method === "DOM.describeNode") return { node: { backendNodeId: 9, localName: "button" } };
     throw new Error(`unexpected method: ${method}`);
   } };
   const helper = new FrameGeometry(frames, [root]);
-  const hit = await helper.hit({ x: 300, y: 210 }, root, {});
+  const hit = await helper.hit({ x: 300, y: 210 }, root);
   assert.deepEqual(hit.frame_point, { x: 300, y: 210 });
-  assert.deepEqual(calls.at(-1).params, { x: 300, y: 1110 });
-  await assert.rejects(helper.hit({ x: 900, y: 210 }, root, {}), { reason: "point_outside_viewport" });
+  assert.deepEqual(hitPoints(calls), [["root", 300, 210]]);
+  await assert.rejects(helper.hit({ x: 900, y: 210 }, root), { reason: "point_outside_viewport" });
   assert.equal(chrome.tabData.get(2).active, false);
 });

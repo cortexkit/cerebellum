@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::VecDeque;
 
 const NATIVE: &str = "iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoAQAAAACuJVgHAAABCklEQVR42u3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwLcB1KUAAeq0Fz8AAAAASUVORK5CYII=";
 const SCALED: &str = "iVBORw0KGgoAAAANSUhEUgAABdwAAALuAQAAAACcW+nhAAAAoElEQVR42u3BMQEAAADCoPVPbQsvoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+Bkp1AABPcSbcQAAAABJRU5ErkJggg==";
@@ -56,4 +57,58 @@ async fn oversized_user_frame_and_a_region_both_hit_the_same_css_point() {
         assert_eq!(press["params"]["x"], expected);
         assert_eq!(press["params"]["y"], expected);
     }
+    let hits: Vec<_> = steps
+        .iter()
+        .filter(|step| step["method"] == "DOM.getNodeForLocation")
+        .map(|step| {
+            (
+                step["params"]["x"].as_f64().unwrap(),
+                step["params"]["y"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hits,
+        [
+            (50.328125, 50.328125),
+            (50.328125, 50.328125),
+            (50.25, 50.25),
+            (50.25, 50.25)
+        ]
+    );
+}
+
+pub(super) fn screenshot_reply(images: &mut VecDeque<String>, command: &Value) -> Value {
+    let mismatch = images
+        .front()
+        .is_some_and(|image| image == "mismatching-clip");
+    let mut reply = json!({"data":images.pop_front().unwrap_or_else(|| "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into())});
+    if mismatch {
+        reply["data"] = json!(REGION);
+        reply["clip"] = command["params"]["clip"].clone();
+        reply["clip"]["x"] = json!(reply["clip"]["x"].as_f64().unwrap() + 0.25);
+    }
+    reply
+}
+
+#[tokio::test]
+async fn a_displaced_clip_echo_does_not_issue_a_screenshot_stamp() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (image, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"screenshot","tab":tab}),
+            "allow_30m",
+        )
+        .await;
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .screenshot_images
+        .push_back("mismatching-clip".into());
+    let (region, _) = fixture.call(1, json!({"browser":"user","action":"screenshot","tab":tab,"snapshot_id":image["snapshot_id"],"region":{"x":0,"y":0,"width":1,"height":1}}), "allow_30m").await;
+    assert_eq!(region["reason"], "screenshot_not_ready", "{region}");
+    assert!(region.get("snapshot_id").is_none());
 }

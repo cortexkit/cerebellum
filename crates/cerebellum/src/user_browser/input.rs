@@ -42,6 +42,7 @@ async fn input_inner(
         return Err(read_again(false));
     }
     let (mut identity, frame, position) = if action == "click_point" {
+        require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
         let image = snapshot
             .image
             .as_ref()
@@ -67,7 +68,16 @@ async fn input_inner(
             crate::coordinate::map_pixel_center(image.frame, width as u32, height as u32, x, y)
                 .map_err(|_| refusal("invalid_coordinates"))?;
         let (x, y) = mapped.tuple();
-        let hit = context.cdp(tab, Some(snapshot.interaction), vec![command("DOM.getNodeForLocation", json!({"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}))]).await?;
+        let hit = context
+            .cdp(
+                tab,
+                Some(snapshot.interaction),
+                vec![command(
+                    "DOM.getNodeForLocation",
+                    json!({"x":x,"y":y,"includeUserAgentShadowDOM":false}),
+                )],
+            )
+            .await?;
         let frame_id = hit.results[0]["frameId"].as_str().ok_or_else(|| {
             classification_failure(
                 "click_point.hit_frame",
@@ -161,6 +171,11 @@ async fn input_inner(
         snapshot.interaction,
         "input.classify_flattened_document",
     )?;
+    let click_destination = (!keyboard)
+        .then(|| {
+            crate::browser::navigation::click_destination(dom_object, &classification, &frame.url)
+        })
+        .flatten();
     let native_option = action == "click"
         && crate::browser::navigation::native_select::target_from_capture(
             dom_object,
@@ -314,6 +329,7 @@ async fn input_inner(
                 &context.cancel,
                 "open_tab",
                 json!({"url":url,"opener_tab":tab}),
+                Some(context.connection),
             )
             .await?;
             let opened: Claimed = decode("tab_reply", raw)?;
@@ -338,6 +354,11 @@ async fn input_inner(
                 classification.effective_input_type.as_deref(),
                 Some("number" | "email")
             ));
+    if keyboard {
+        require_revision(context, revision::PAINT_INPUT_MIN_REVISION).await?;
+    } else if action == "click" && physical_input {
+        require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
+    }
     if physical_input {
         input_document(context, tab, &snapshot, false).await?;
         // The extension waits for this document's first paint on a focus-only
@@ -424,7 +445,7 @@ async fn input_inner(
     let mut after_focus = false;
     let mut selected = None;
     let mut steps = steps.into_iter();
-    while let Some(step) = steps.next() {
+    while let Some(mut step) = steps.next() {
         let just_focused = std::mem::take(&mut after_focus);
         if !context.granted(&input_origin, severity, &hazards, Some(&once))
             || destinations.iter().flatten().any(|destination| {
@@ -482,13 +503,13 @@ async fn input_inner(
             .map_err(|reply| prior_input(reply, dispatched))?;
         }
         if let Some((x, y)) = position {
-            verify_click_position(
+            step["params"]["clickTarget"] = verify_click_position(
                 context,
                 tab,
                 &snapshot,
                 &frame,
                 &identity,
-                &classification,
+                (&classification, click_destination.as_deref()),
                 (x, y),
             )
             .await
@@ -694,17 +715,23 @@ async fn input_inner(
         reply["popup_activated_briefly"] = json!(true);
     }
     if let Some(download) = download {
-        let filename = download.suggested_filename.as_deref().filter(|name| {
-            !name.trim().is_empty()
-                && name.chars().count() <= 240
-                && !name
-                    .chars()
-                    .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+        let attributed = origin(&download.url).is_ok_and(|download_origin| {
+            let exact = click_destination
+                .as_deref()
+                .is_some_and(|declared| download_url_matches(declared, &download.url));
+            (download_origin == input_origin || exact)
+                && context.granted(
+                    &download_origin,
+                    severity,
+                    &hazards,
+                    destination_grants.get(&download_origin).or(Some(&once)),
+                )
         });
-        reply["remedy"] = json!(filename.map_or_else(
-            || "Chrome started a download.".into(),
-            |name| format!("Chrome started downloading {name:?}.")
-        ));
+        reply["remedy"] = json!(if attributed {
+            "Chrome started a download."
+        } else {
+            "Chrome started a download from a site this action wasn't approved for, so it isn't counted as this click's result."
+        });
     }
     if dispatched {
         Box::pin(settle::readback(
@@ -718,6 +745,33 @@ async fn input_inner(
         .await;
     }
     Ok(reply)
+}
+
+async fn require_revision(context: &Context<'_>, required: u64) -> Result<(), Value> {
+    // The following plans are bound to this same bridge connection. A reload
+    // between this read and input cannot substitute an older extension.
+    let (status, _) = invoke(
+        context.bridge(),
+        context.route,
+        &context.cancel,
+        "status",
+        json!({}),
+        Some(context.connection),
+    )
+    .await?;
+    let found = status["extension_revision"].as_u64();
+    if !found.is_some_and(|revision| revision >= required) {
+        return Err(extension_revision_mismatch(found, Some(false), required));
+    }
+    Ok(())
+}
+
+fn download_url_matches(declared: &str, observed: &str) -> bool {
+    // Chrome reports the request URL without its fragment.
+    let request_url = |url: &str| {
+        crate::network::url::CanonicalUrl::parse(url.split('#').next().unwrap_or_default()).ok()
+    };
+    request_url(declared).is_some_and(|declared| request_url(observed) == Some(declared))
 }
 
 fn focus_emulation() -> Value {

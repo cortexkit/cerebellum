@@ -3,6 +3,27 @@ import { Refusal } from "./errors.mjs";
 // This declaration is internal, never caller supplied. Use an isolated world so
 // page scripts cannot replace computed-style getters used for frame dimensions.
 const DIMENSIONS = "function(){const s=getComputedStyle(this);let w=parseFloat(s.width),h=parseFloat(s.height);if(s.boxSizing==='border-box'){w-=parseFloat(s.borderLeftWidth)+parseFloat(s.borderRightWidth)+parseFloat(s.paddingLeft)+parseFloat(s.paddingRight);h-=parseFloat(s.borderTopWidth)+parseFloat(s.borderBottomWidth)+parseFloat(s.paddingTop)+parseFloat(s.paddingBottom);}return {width:w,height:h};}";
+// DOM.getNodeForLocation takes integer document coordinates. An isolated DOM
+// hit takes the same fractional viewport coordinates as the mouse command.
+const ELEMENT_AT = `function(x, y) {
+  let node = document.elementFromPoint(x, y);
+  for (let depth = 0; node?.shadowRoot && depth < 64; depth++) {
+    const inner = node.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === node) break;
+    node = inner;
+  }
+  return node;
+}`;
+
+const MATCHES_AT = `function(x, y, ...ancestors) {
+  if (!this.isConnected || (${ELEMENT_AT})(x, y) !== this) return false;
+  let node = this;
+  for (const ancestor of ancestors) {
+    if (node.assignedSlot || node.parentNode !== ancestor) return false;
+    node = ancestor;
+  }
+  return true;
+}`;
 
 export function transformPoint(point, geometry, inverse = false) {
   const { quad: q, width, height } = geometry;
@@ -25,6 +46,18 @@ export class FrameGeometry {
 
   async owner(parent, child) {
     return (await this.send(parent, "DOM.getFrameOwner", { frameId: child.frame_id })).backendNodeId;
+  }
+
+  async world(frame) {
+    const { executionContextId } = await this.send(frame, "Page.createIsolatedWorld", { frameId: frame.frame_id, worldName: "cortexkit-frame-geometry" });
+    if (!Number.isSafeInteger(executionContextId) || executionContextId <= 0) throw new Refusal("frame_geometry_unavailable");
+    return executionContextId;
+  }
+
+  async object(frame, context, backendNodeId) {
+    const { object } = await this.send(frame, "DOM.resolveNode", { backendNodeId, ...(context === undefined ? {} : { executionContextId: context }) });
+    if (!object?.objectId) throw new Refusal("element_intercepted");
+    return object.objectId;
   }
 
   async geometry(parent, backendNodeId) {
@@ -50,7 +83,8 @@ export class FrameGeometry {
     return point;
   }
 
-  async hit(point, scope, params) {
+  async hit(point, scope, expected) {
+    const scopedPoint = point;
     const root = this.mappings.find(frame => !frame.parent_id);
     if (!root) throw new Refusal("frame_stale");
     if (scope) {
@@ -61,24 +95,60 @@ export class FrameGeometry {
     if (scope) point = await this.globalPoint(scope, point);
     const viewport = (await this.send(root, "Page.getLayoutMetrics", {})).cssVisualViewport;
     if (!viewport || ![viewport.offsetX, viewport.offsetY, viewport.clientWidth, viewport.clientHeight].every(Number.isFinite) || point.x < viewport.offsetX || point.y < viewport.offsetY || point.x >= viewport.offsetX + viewport.clientWidth || point.y >= viewport.offsetY + viewport.clientHeight) throw new Refusal("point_outside_viewport");
-    let session = root;
+    let frame = root;
+    let localPoint = point;
     for (let depth = 0; depth < 64; depth++) {
-      const visual = session === root ? viewport : (await this.send(session, "Page.getLayoutMetrics", {})).cssVisualViewport;
-      if (!visual || ![visual.pageX, visual.pageY, visual.offsetX, visual.offsetY].every(Number.isFinite)) throw new Refusal("frame_geometry_unavailable");
-      // Mouse input is viewport-relative; DOM hit testing is document-relative.
-      // Each renderer has its own scroll offset, including nested child pages.
-      const hit = await this.send(session, "DOM.getNodeForLocation", { ...params, x: Math.round(point.x + visual.pageX - visual.offsetX), y: Math.round(point.y + visual.pageY - visual.offsetY) });
-      const parent = this.mappings.find(frame => frame.frame_id === hit.frameId && frame.session_id === session.session_id);
-      if (!parent) throw new Refusal("frame_stale");
-      if (parent.unreadable_reason) throw new Refusal(`frame_${parent.unreadable_reason}`, "read again");
-      let next;
-      for (const child of this.mappings.filter(frame => frame.parent_id === parent.frame_id && frame.session_id !== parent.session_id)) {
-        if (await this.owner(parent, child) === hit.backendNodeId) { next = child; break; }
+      if (frame.unreadable_reason) throw new Refusal(`frame_${frame.unreadable_reason}`, "read again");
+      const contextId = await this.world(frame);
+      if (expected && frame.frame_id === scope.frame_id) {
+        const objectId = await this.object(frame, contextId, expected.backendNodeId);
+        const { node } = await this.send(frame, "DOM.describeNode", { objectId, depth: 0 });
+        if (node?.backendNodeId !== expected.backendNodeId || node.shadowRoots?.some(root => root.shadowRootType === "closed")) throw new Refusal("element_intercepted");
+        const ancestors = [];
+        for (const backend of expected.rowAncestors ?? []) ancestors.push(await this.object(frame, contextId, backend));
+        // A registered listener below the row is a separate action the DOM
+        // classifier cannot admit as passive. A delegated handler at or above
+        // the row can still branch on the hit child; script intent is no more
+        // observable there than on a directly hit element with a handler.
+        for (const backend of ancestors.length ? [expected.backendNodeId, ...expected.rowAncestors.slice(0, -1)] : []) {
+          // Inspect the page's main-world wrapper, but run no page-world code.
+          const node = await this.object(frame, undefined, backend);
+          const { listeners } = await this.send(frame, "DOMDebugger.getEventListeners", { objectId: node, depth: 1, pierce: false });
+          if (!Array.isArray(listeners) || listeners.length) throw new Refusal("element_intercepted");
+        }
+        const check = await this.send(frame, "Runtime.callFunctionOn", {
+          objectId, functionDeclaration: MATCHES_AT, returnByValue: true,
+          arguments: [{ value: localPoint.x }, { value: localPoint.y }, ...ancestors.map(objectId => ({ objectId }))],
+        });
+        if (check.exceptionDetails || check.result?.value !== true) throw new Refusal("element_intercepted");
+        return;
       }
-      if (!next) return { ...hit, frame_point: point };
+      const result = await this.send(frame, "Runtime.evaluate", { contextId, expression: `(${ELEMENT_AT})(${localPoint.x},${localPoint.y})` });
+      if (result.exceptionDetails || !result.result?.objectId) throw new Refusal("element_intercepted");
+      const { node } = await this.send(frame, "DOM.describeNode", { objectId: result.result.objectId, depth: 0 });
+      const backendNodeId = node?.backendNodeId;
+      if (!Number.isSafeInteger(backendNodeId) || node.shadowRoots?.some(root => root.shadowRootType === "closed")) throw new Refusal("element_intercepted");
+      let next;
+      if (["iframe", "frame"].includes(node.localName)) {
+        for (const child of this.mappings.filter(candidate => candidate.parent_id === frame.frame_id)) {
+          if (await this.owner(frame, child) === backendNodeId) { next = child; break; }
+        }
+        if (!next) throw new Refusal("frame_stale");
+      }
+      if (!next) {
+        if (expected) throw new Refusal("element_intercepted");
+        return { backendNodeId, frameId: frame.frame_id, frame_point: point };
+      }
       if (next.unreadable_reason) throw new Refusal(`frame_${next.unreadable_reason}`, "read again");
-      point = transformPoint(point, await this.geometry(parent, hit.backendNodeId), true);
-      session = next;
+      localPoint = transformPoint(point, await this.geometry(frame, backendNodeId), true);
+      if (next.session_id !== frame.session_id && next.session_id === scope?.session_id) {
+        // Check the forward and reverse mappings agreed, but use the original
+        // press coordinate rather than its floating-point round trip.
+        if (Math.abs(localPoint.x - scopedPoint.x) > 1e-7 || Math.abs(localPoint.y - scopedPoint.y) > 1e-7) throw new Refusal("frame_geometry_unavailable");
+        localPoint = scopedPoint;
+      }
+      if (next.session_id !== frame.session_id) point = localPoint;
+      frame = next;
     }
     throw new Refusal("frame_limit");
   }

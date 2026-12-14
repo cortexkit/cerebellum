@@ -308,7 +308,7 @@ struct PlanReply {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DownloadStarted {
-    suggested_filename: Option<String>,
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -1300,6 +1300,7 @@ async fn invoke(
     cancel: &CancelHandle,
     action: &str,
     mut command: Value,
+    connection: Option<u64>,
 ) -> Result<(Value, Option<bool>), Value> {
     command["version"] = json!(2);
     command["action"] = json!(action);
@@ -1323,7 +1324,9 @@ async fn invoke(
     let compatible = |revision: Option<u64>| {
         revision.is_some_and(|revision| (minimum_revision..=EXTENSION_REVISION).contains(&revision))
     };
-    let outcome = bridge.invoke(route, command, cancel.clone()).await;
+    let outcome = bridge
+        .invoke_on_connection(route, command, cancel.clone(), connection)
+        .await;
     if outcome.terminal == Terminal::Completed {
         let mut result = outcome
             .result
@@ -1471,7 +1474,8 @@ async fn plan(
     if let Some(epoch) = interaction {
         command["interaction_epoch"] = json!(epoch);
     }
-    let (raw, input_acknowledged) = invoke(bridge, route, cancel, "cdp", command).await?;
+    let (raw, input_acknowledged) =
+        invoke(bridge, route, cancel, "cdp", command, Some(connection)).await?;
     // The extension prepares and sends native selection in one step. If the
     // step fails, only its final reply can confirm that no input was sent.
     let mut dispatched = input_acknowledged != Some(false)
@@ -2616,7 +2620,15 @@ async fn serve_inner(
         key: request_key(action, args),
     };
     if action == "status" {
-        let (mut raw, _) = invoke(bridge, route, &context.cancel, "status", json!({})).await?;
+        let (mut raw, _) = invoke(
+            bridge,
+            route,
+            &context.cancel,
+            "status",
+            json!({}),
+            Some(context.connection),
+        )
+        .await?;
         let running = raw
             .as_object_mut()
             .and_then(|raw| raw.remove("extension_revision"));
@@ -2652,7 +2664,15 @@ async fn serve_inner(
         );
     }
     if action == "close" {
-        let result = invoke(bridge, route, &context.cancel, "close", json!({})).await;
+        let result = invoke(
+            bridge,
+            route,
+            &context.cancel,
+            "close",
+            json!({}),
+            Some(context.connection),
+        )
+        .await;
         target.release(route);
         result?;
         return Ok(json!({"browser":"user","outcome":"closed","input_dispatched":false}));
@@ -2710,7 +2730,15 @@ async fn serve_inner(
             )
             .await
             .map_err(|_| refusal("journal_unavailable"))?;
-        let (raw, _) = invoke(bridge, route, &context.cancel, action, command.clone()).await?;
+        let (raw, _) = invoke(
+            bridge,
+            route,
+            &context.cancel,
+            action,
+            command.clone(),
+            Some(context.connection),
+        )
+        .await?;
         let claimed: Claimed = decode("tab_reply", raw)?;
         if claimed.connection_epoch != connection || bridge.connected_epoch() != Some(connection) {
             return Err(read_again(false));
@@ -4501,14 +4529,28 @@ async fn verify_click_position(
     snapshot: &Snapshot,
     frame: &FrameDocument,
     requested: &BackendNodeIdentity,
-    expected: &NonTypeClassificationRecord,
+    expected: (&NonTypeClassificationRecord, Option<&str>),
     position: (f64, f64),
-) -> Result<(), Value> {
+) -> Result<Value, Value> {
+    let (expected, destination) = expected;
     let (x, y) = position;
     // User-agent shadow roots are excluded for the reason given at the own
     // browser's `document_hit_params`: an input button's centre would resolve
     // to its internal shadow root, which the flattened document never lists.
-    let result = context.cdp_frame(tab, Some(snapshot.interaction), frame, vec![command("Page.getLayoutMetrics", json!({})), command("DOM.getNodeForLocation", json!({"x":x.round() as i64,"y":y.round() as i64,"includeUserAgentShadowDOM":false}))]).await?;
+    let result = context
+        .cdp_frame(
+            tab,
+            Some(snapshot.interaction),
+            frame,
+            vec![
+                command("Page.getLayoutMetrics", json!({})),
+                command(
+                    "DOM.getNodeForLocation",
+                    json!({"x":x,"y":y,"includeUserAgentShadowDOM":false}),
+                ),
+            ],
+        )
+        .await?;
     let viewport = &result.results[0]["cssVisualViewport"];
     if let Some(image) = &snapshot.image {
         // The image covers the top-level viewport; a child has its own bounds.
@@ -4548,7 +4590,7 @@ async fn verify_click_position(
     let dom = context
         .cdp_frame(tab, Some(snapshot.interaction), frame, flattened_document())
         .await?;
-    let (capture, record) = classify_frame_capture(
+    let (capture, mut record) = classify_frame_capture(
         dom.results.last(),
         &identity,
         frame,
@@ -4556,24 +4598,42 @@ async fn verify_click_position(
         CLICK_HIT_CLASSIFICATION_STEP,
     )?;
     if record.activation_target_identity == expected.activation_target_identity {
-        return Ok(());
+        // A label or child can resolve to the admitted activation target. The
+        // node itself needn't match, but every field describing its effect must.
+        record.node_identity.clone_from(&expected.node_identity);
+        if record != *expected {
+            return Err(classification_changed(
+                expected,
+                &record,
+                InputCheck::PreDispatch,
+            ));
+        }
+        if crate::browser::navigation::click_destination(capture, &record, &frame.url).as_deref()
+            != destination
+        {
+            let mut reply = refusal("classification_changed");
+            reply["remedy"] = json!("The destination at the click position changed. Take a fresh snapshot before choosing what to click.");
+            return Err(reply);
+        }
+        return Ok(json!({"backendNodeId":backend,"rowAncestors":[]}));
     }
     let hit = crate::browser::navigation::ClickHit::from_capture(
         capture,
         backend,
         requested.backend_node_id,
     );
-    if !hit
+    if let Some(path) = hit
         .as_ref()
-        .is_some_and(|hit| hit.reaches(expected, &record))
+        .and_then(|hit| hit.row_ancestors(capture, &identity, expected, &record))
     {
+        Ok(json!({"backendNodeId":backend,"rowAncestors":path}))
+    } else {
         let mut reply = refusal("element_intercepted");
         if let Some(hit) = hit {
             reply["remedy"] = json!(format!("{} is at the click position. Take a fresh snapshot and choose a ref with a clear click position.", hit.description));
         }
-        return Err(reply);
+        Err(reply)
     }
-    Ok(())
 }
 
 fn prior_input(mut reply: Value, dispatched: bool) -> Value {

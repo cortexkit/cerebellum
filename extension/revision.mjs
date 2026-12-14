@@ -10,6 +10,7 @@
 // revision 10 diagnoses observer failures and retries a dropped sample;
 // revision 11 adds bounded page settlement and waits for a tab's first paint
 // before mouse or key input, since an unpainted tab drops input Chrome acks.
+// Revision 13 checks the fractional click point again immediately before input.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 11;
+export const EXTENSION_REVISION = 13;

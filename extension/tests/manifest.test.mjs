@@ -54,7 +54,7 @@ test("documented Runtime pins match the executable list", async () => {
 
 test("the exact admitted CDP subset excludes broader driver commands", () => {
   for (const method of ["Page.getNavigationHistory", "Page.getFrameTree", "Page.getLayoutMetrics", "Page.captureScreenshot", "Accessibility.enable", "Accessibility.getFullAXTree", "DOM.enable", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "DOM.getContentQuads", "DOM.getNodeForLocation", "DOM.resolveNode", "Runtime.enable", "Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "DOM.focus"]) {
-    assert.ok(["read", "input"].includes(classifyCommand({ method, params: {} })));
+    assert.ok(["read", "input"].includes(classifyCommand({ method, params: method === "DOM.getNodeForLocation" ? { x: 1.25, y: 1.25 } : {} })));
   }
   assert.equal(classifyCommand({ method: "Page.navigate", params: { url: "http://localhost/" } }), "navigate");
   assert.equal(classifyCommand({ method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } }), "input");
@@ -104,7 +104,7 @@ test("terminal read accounting covers frame queries without admitting target mut
   const readOnly = JSON.parse(await readFile(new URL("../terminal-read-only-methods.json", import.meta.url), "utf8"));
   for (const method of ["Accessibility.enable", "DOM.enable", "Runtime.enable", "DOM.getFrameOwner", "DOM.getOuterHTML", "DOM.getContentQuads", "DOM.getNodeForLocation"]) {
     assert.ok(readOnly.includes(method), `${method} must not mark a child read dispatched`);
-    assert.equal(classifyCommand({ method, params: {} }), "read");
+    assert.equal(classifyCommand({ method, params: method === "DOM.getNodeForLocation" ? { x: 1.25, y: 1.25 } : {} }), "read");
   }
   for (const method of ["Input.dispatchMouseEvent", "Input.insertText", "DOM.focus", "DOM.scrollIntoViewIfNeeded", "Extension.wait", "Extension.chooseNativeOption", "Runtime.callFunctionOn", "Target.setAutoAttach", "Page.createIsolatedWorld", "DOM.newReadMethod"]) {
     assert.ok(!readOnly.includes(method), `${method} must not become unconditionally read-only`);

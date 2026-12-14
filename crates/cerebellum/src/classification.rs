@@ -307,6 +307,9 @@ pub struct NonTypeClassificationRecord {
     /// Native select tag from the DOM capture, used only for key safety.
     #[serde(skip)]
     pub(crate) native_select: bool,
+    /// Ephemeral backend id used to resolve the exact destination in the DOM capture.
+    #[serde(skip)]
+    pub(crate) activation_backend_node_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -836,6 +839,7 @@ pub fn classify_non_type(
         login_field: None,
         implicit_submit: None,
         native_select: false,
+        activation_backend_node_id: activation_target.identity.backend_node_id,
     };
     record.validate().map_err(|error| match error {
         ClassificationError::CanonicalRecordOutOfBounds => error,

@@ -63,6 +63,36 @@ pub(super) struct DomClassificationBatch {
     work: Work,
 }
 impl DomClassificationBatch {
+    pub(super) fn click_destination(&self, backend: u64, url: &str) -> Option<String> {
+        let document = self
+            .documents
+            .get(self.roots_by_backend.get(&backend)?)?
+            .as_ref()
+            .ok()?;
+        let target = *document.by_backend.get(&backend)?;
+        let node = &document.nodes[target];
+        let declared = match node.local_name.as_str() {
+            "a" | "area" => node.attributes.get("href"),
+            "button" | "input" => node.attributes.get("formaction").or_else(|| {
+                document.indexes.form_owners[target]
+                    .and_then(|owner| document.nodes[owner].attributes.get("action"))
+            }),
+            _ => None,
+        }?;
+        if declared.trim().is_empty() && matches!(node.local_name.as_str(), "button" | "input") {
+            return Some(url.to_owned());
+        }
+        let base = document
+            .indexes
+            .base_href
+            .as_deref()
+            .map(|base| state_text::resolve_href(base, url));
+        Some(state_text::resolve_href(
+            declared,
+            base.as_deref().unwrap_or(url),
+        ))
+    }
+
     pub(super) fn checkable_label(&self, backend: u64) -> Option<u64> {
         let document = self
             .documents

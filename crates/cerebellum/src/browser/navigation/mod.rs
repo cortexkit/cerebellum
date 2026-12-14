@@ -6,7 +6,7 @@ mod classification_index;
 mod fill;
 mod frames;
 mod hit;
-pub(crate) use hit::{checkable_label_from_capture, ClickHit};
+pub(crate) use hit::{checkable_label_from_capture, click_destination, ClickHit};
 mod implicit_submit;
 pub(crate) mod native_select;
 mod peers;

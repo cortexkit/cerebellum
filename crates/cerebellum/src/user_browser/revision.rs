@@ -13,9 +13,11 @@ use super::refusal;
 /// running an old unpacked copy that reports the same `version`, and replies
 /// from such a copy must refuse with a reload remedy instead of failing to
 /// decode.
-pub(crate) const EXTENSION_REVISION: u64 = 11;
+pub(crate) const EXTENSION_REVISION: u64 = 13;
 
 pub(super) const SETTLE_MIN_REVISION: u64 = 11;
+pub(super) const PAINT_INPUT_MIN_REVISION: u64 = 11;
+pub(super) const VERIFIED_CLICK_MIN_REVISION: u64 = 13;
 
 /// The oldest revision whose replies existing actions still decode.
 pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;
