@@ -417,7 +417,9 @@ POPUP_PAINT_STATE = """({visibility: document.visibilityState,
 
 
 def poll_popup_paint(call, root, base):
-    for case in ("direct", "hop"):
+    from navigation_site import POPUP_CASES
+
+    for case in POPUP_CASES:
         painted = root / f"popup-{case}-painted"
         if not (root / f"popup-{case}-presented").is_file() or painted.exists():
             continue
@@ -840,8 +842,13 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
                 assert (root / f"served-{case}-redirect").exists(), f"no {case} redirect was requested"
                 assert not (root / f"blocked-{case}").exists(), f"an unapproved {case} request reached the server"
             assert not (root / "blocked-popup-direct").exists(), "an unapproved direct popup request reached the server"
-            for case in ("direct", "hop"):
+            from navigation_site import POPUP_CASES
+
+            for case in POPUP_CASES:
                 assert (root / f"opened-popup-{case}").exists(), f"the {case} popup was never opened"
+            for case in ("meta", "script"):
+                assert (root / f"served-popup-{case}").exists(), f"the {case} popup did not reach its granted landing"
+                assert not (root / f"blocked-popup-{case}").exists(), f"the {case} popup left its granted landing"
             target = attach_target(call, fixture_target(call, "page", f"{base}/frame-trigger"))
             call("Page.navigate", {"url": f"{denied}/person-control"}, session_id=target)
             wait_for("outside-plan navigation to the same origin", (root / "person-control").exists, exited, 5)

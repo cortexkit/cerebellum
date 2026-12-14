@@ -100,7 +100,7 @@ pub(super) async fn blocks_unapproved_document_requests(
     })
     .await
     .expect("the person's pre-existing tab did not install its test listener");
-    for case in ["direct", "hop"] {
+    for case in ["direct", "hop", "meta", "script"] {
         let tab = open(bridge).await;
         let loaded = invoke(
             bridge,

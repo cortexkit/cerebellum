@@ -42,7 +42,9 @@ class Scope {
     this.owner = owner;
     this.tabId = tabId;
     this.origins = exactOrigins(policy.origins);
-    this.hosts = new Set();
+    // A granted popup can immediately initiate a new navigation without a
+    // debugger attached to its tab. Guard its host before the opener can run.
+    this.hosts = new Set(this.origins.map(webHost));
     this.ids = [];
     this.pending = owner.ready;
   }

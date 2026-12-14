@@ -30,7 +30,7 @@ test("pre-request popup rules are installed before input and removed after settl
     ...policy, origins: [...policy.origins, "http://127.0.0.1:8080", "https://*.example.net"], domains: ["granted.example"],
     public_sites: { rules: "com\n", excluded_suffixes: [] },
   } });
-  const condition = { initiatorDomains: ["example.com"], resourceTypes: ["main_frame", "sub_frame"], excludedTabIds: [1, 3] };
+  const condition = { initiatorDomains: ["127.0.0.1", "example.com"], resourceTypes: ["main_frame", "sub_frame"], excludedTabIds: [1, 3] };
   assert.deepEqual(rulesDuringInput, [
     { id: 1, priority: 1, action: { type: "block" }, condition },
     { id: 2, priority: 2, action: { type: "allow" }, condition: { ...condition, urlFilter: "|https://example.com/", isUrlFilterCaseSensitive: true } },
@@ -89,7 +89,7 @@ test("a granted document host joins the popup scope before its request continues
     if (method === "Fetch.continueRequest" && params.requestId === "new-document") continuedWith = await f.chrome.declarativeNetRequest.getSessionRules();
     return send(target, method, params);
   };
-  await f.run({ ...f.input(epoch), navigation_guard: { ...policy, origins: [...policy.origins, "https://granted.example"] } });
+  await f.run({ ...f.input(epoch), navigation_guard: { ...policy, domains: ["granted.example"] } });
   assert.deepEqual(continuedWith.find(rule => rule.action.type === "block").condition.initiatorDomains, ["example.com", "granted.example"]);
   assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), []);
 });
@@ -113,7 +113,7 @@ test("if Chrome declines a scope update the paused document is failed and existi
     }
     return send(target, method, params);
   };
-  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: { ...policy, origins: [...policy.origins, "https://granted.example"] } }), { reason: "cdp_error" });
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: { ...policy, domains: ["granted.example"] } }), { reason: "cdp_error" });
   assert.deepEqual(f.chrome.calls.filter(call => call[3]?.requestId === "uncovered-initiator").map(call => call[2]), ["Fetch.failRequest"]);
   assert.deepEqual(await dnr.getSessionRules(), []);
 });

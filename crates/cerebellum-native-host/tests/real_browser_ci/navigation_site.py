@@ -5,6 +5,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 
 
+POPUP_CASES = ("direct", "hop", "meta", "script")
+
+
 @contextlib.contextmanager
 def serve(handler):
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
@@ -22,7 +25,8 @@ def navigation_site(root):
     class Denied(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path in ("/blocked-main", "/blocked-frame", "/blocked-new-tab", "/person-control",
-                             "/blocked-popup-direct", "/blocked-popup-hop", "/person-during-popup"):
+                              "/blocked-popup-direct", "/blocked-popup-hop", "/person-during-popup",
+                              "/blocked-popup-meta", "/blocked-popup-script"):
                 (root / self.path[1:]).touch()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -34,7 +38,7 @@ def navigation_site(root):
 
         class Allowed(BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path in ("/ready-person", "/opened-popup-direct", "/opened-popup-hop"):
+                if self.path == "/ready-person" or self.path in {f"/opened-popup-{case}" for case in POPUP_CASES}:
                     (root / self.path[1:]).touch()
                     self.send_response(204)
                     self.end_headers()
@@ -62,9 +66,20 @@ const channel = new BroadcastChannel('popup-fixture');
 channel.onmessage = () => {{ location.href = '{denied}/person-during-popup'; }};
 fetch('/ready-person');
 </script>'''
-                elif self.path in ("/popup-page-direct", "/popup-page-hop"):
+                elif self.path == "/popup-landing-meta":
+                    (root / "served-popup-meta").touch()
+                    body = f'''<!doctype html><meta http-equiv="refresh" content="0;url={denied}/blocked-popup-meta">'''
+                elif self.path == "/popup-landing-script":
+                    (root / "served-popup-script").touch()
+                    body = f"<!doctype html><script>location.replace('{denied}/blocked-popup-script')</script>"
+                elif self.path in {f"/popup-page-{case}" for case in POPUP_CASES}:
                     case = self.path.rsplit("-", 1)[1]
-                    popup = f"{denied}/blocked-popup-direct" if case == "direct" else "/popup-hop-redirect"
+                    popup = {
+                        "direct": f"{denied}/blocked-popup-direct",
+                        "hop": "/popup-hop-redirect",
+                        "meta": f"http://localhost:{self.server.server_port}/popup-landing-meta",
+                        "script": f"http://localhost:{self.server.server_port}/popup-landing-script",
+                    }[case]
                     body = f'''<!doctype html><title>Popup trigger</title>
 <button style="position:fixed;left:8px;top:8px;width:144px;height:60px">Open popup</button>
 <script>
