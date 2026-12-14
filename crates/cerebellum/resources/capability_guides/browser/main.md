@@ -77,7 +77,7 @@ You rarely need to ask ahead: a call usually asks and waits for the exact grant 
 
 A grant for one origin never covers another. A page you land on after a redirect or a click is a new origin: the click reply's `landing_origin_granted` is false when reading there would refuse. Input inside a frame from another site needs that frame's own site grant.
 
-In the person's Chrome, during input or navigation and its settle window, Chrome blocks page and embedded-frame requests (including redirects) outside your grant, but not ones a script starts after that window. On a blocked navigation, ask the person to approve the named site and read again before retrying. The input may already have taken effect.
+In the person's Chrome, the guard blocks page and frame navigations outside your grant, including redirects, during input or navigation and the wait for traffic to quiet down. It does not cover page popups, prerenders, fetch, XHR, beacons or images. If blocked, ask the person to approve the named site and read again; input may already have taken effect.
 
 ### What the person sees
 

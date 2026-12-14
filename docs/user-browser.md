@@ -18,15 +18,19 @@ The first visit to each site asks for permission to use **your own Chrome, signe
 in as you**. Choose allow on this site for 30 minutes, always on this site, or
 don't allow. There is no
 all-sites grant. Grants for the agent's own browser do not authorize the user
-browser, and vice versa. During an agent's input or navigation and the ensuing
-settle window, Chrome blocks document requests to unapproved sites, including
-redirects and embedded frames. If a page script navigates or loads a frame after
-that window ends, the guard does not block the request. Reading or acting on the
+browser, and vice versa. During input or navigation and until the page and its
+network traffic quiet down or the wait times out, the guard blocks page and frame
+navigations to unapproved sites, including redirects. It does not cover popups
+opened by the page, prerendering, fetch, XHR, beacons, or images. On cancellation
+the guard rejects navigations still waiting for its approval before detaching.
+Loads that start after it detaches are not stopped. Reading or acting on the
 resulting page or frame still requires its site's permission.
 An embedded frame needs its own site's permission for reading or input. Reads
 name an unapproved embedded site in place of its content. Pictures blank those
-frames or refuse if Chrome cannot verify their bounds. Text reads mask some
-field values as a help, not a promise: a picture can still show them.
+frames or refuse if Chrome cannot verify their bounds. Geometry samples are not
+atomic with a screenshot: a page that deliberately moves an embedded frame in
+sync with the capture can still show it. Text reads mask some field values as a
+help, not a promise: a picture can still show them.
 Ambiguous or stale embedded frames are omitted from reads, with an
 `[embedded frame not readable: ambiguous|stale]` marker and a partial-snapshot
 flag; the top page and other readable frames remain available. Input into those
