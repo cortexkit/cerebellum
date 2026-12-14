@@ -19,12 +19,23 @@ in as you**. Choose allow on this site for 30 minutes, always on this site, or
 don't allow. There is no
 all-sites grant. Grants for the agent's own browser do not authorize the user
 browser, and vice versa. During input or navigation and until the page and its
-network traffic quiet down or the wait times out, the guard blocks page and frame
-navigations to unapproved sites, including redirects. It does not cover popups
-opened by the page, prerendering, fetch, XHR, beacons, or images. On cancellation
-the guard rejects navigations still waiting for its approval before detaching.
-Loads that start after it detaches are not stopped. Reading or acting on the
-resulting page or frame still requires its site's permission.
+network traffic quiet down or the wait times out, the guard blocks page, frame,
+and popup navigations to unapproved sites, including redirects. Popup rules match
+the request initiator's host against the agent-controlled page and its frames
+(including their subdomains), not against a specific opener. They only allow
+exact granted origins: destinations covered only by a domain or public-site
+grant can still be blocked. Other tabs
+already open when the guard starts are excluded. For that brief window a new
+tab you open from the same host can be affected too.
+The guard does not cover popup requests for which Chrome reports no matching
+initiator, prerendering, fetch, XHR, beacons, or images. On cancellation the guard
+rejects debugger-paused navigations still waiting for its approval before
+detaching. Loads that start after it detaches are not stopped. Reading or acting
+on the resulting page or frame still requires its site's permission.
+
+After updating to extension revision 16, open **`chrome://extensions`** and
+accept the new permission once. Chrome needs it to block unapproved requests
+from popups during an agent's action.
 An embedded frame needs its own site's permission for reading or input. Reads
 name an unapproved embedded site in place of its content. Pictures blank those
 frames or refuse if Chrome cannot verify their bounds. Geometry samples are not

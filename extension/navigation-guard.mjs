@@ -8,8 +8,8 @@ const suffixOf = (host, suffix) => host === suffix || host.endsWith(`.${suffix}`
 export function validateNavigationPolicy(policy) {
   const pub = policy?.public_sites;
   const settle = policy?.settle;
-  if (!fields(policy, ["origins", "domains", "public_sites", "settle", "fail_closed_on_cancel"])
-      || policy.fail_closed_on_cancel !== true
+  if (!fields(policy, ["origins", "domains", "public_sites", "settle", "fail_closed_on_cancel", "guard_popups"])
+      || policy.fail_closed_on_cancel !== true || policy.guard_popups !== true
       || !strings(policy.origins) || !strings(policy.domains)
       || (pub !== undefined && (!fields(pub, ["rules", "excluded_suffixes"]) || typeof pub.rules !== "string"
         || pub.rules.length > 512 * 1024 || !strings(pub.excluded_suffixes)))
@@ -55,24 +55,34 @@ export function navigationMatcher({ origins, domains, public_sites: sites }) {
 }
 
 export class NavigationGuard {
-  constructor(chrome, tabId, policy) {
+  constructor(chrome, tabId, policy, popupRules) {
     this.chrome = chrome;
     this.tabId = tabId;
     this.covered = navigationMatcher(policy);
+    this.popups = popupRules.reserve(tabId, policy);
     this.sessions = new Map();
     this.pending = new Set();
     this.listener = (source, method, params) => {
       if (source.tabId !== tabId || method !== "Fetch.requestPaused" || !this.sessions.has(source.sessionId)) return;
       const url = webOrigin(params.request?.url);
-      const allow = !this.cancelled && this.covered(url);
       // Fetch sees each redirect hop as a new request. As with the first
       // request, a denied hop is never continued, even on a CDP error.
-      const task = this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
-        requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
-      }).then(() => {
-        if (!allow && url) this.blocked ??= url.origin;
+      const task = (async () => {
+        const covered = this.covered(url);
+        let scopeFailed = false;
+        if (covered && !this.cancelled) {
+          // A new document can open a popup as soon as it runs. Add its host
+          // before continuing the request, not after a commit notification.
+          try { await this.popups.include(url.hostname); }
+          catch { scopeFailed = this.failed = true; }
+        }
+        const allow = !this.cancelled && covered && !scopeFailed;
+        await this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
+          requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
+        });
+        if (!allow && !scopeFailed && url) this.blocked ??= url.origin;
         if (!allow && !url) this.failed = true;
-      }).catch(() => {
+      })().catch(() => {
         if (this.sessions.has(source.sessionId) && !this.stopping) this.failed = true;
       }).finally(() => this.pending.delete(task));
       this.pending.add(task);
@@ -125,10 +135,14 @@ export class NavigationGuard {
           catch { if (this.sessions.has(sessionId)) this.failed = true; }
         }));
         await this.drain();
-      } finally { this.close(); }
+      } finally { await this.close(); }
     })();
     return this.finishing;
   }
 
-  close() { this.chrome.debugger.onEvent.removeListener(this.listener); }
+  close() {
+    this.stopping = true;
+    this.chrome.debugger.onEvent.removeListener(this.listener);
+    return this.popups.close();
+  }
 }

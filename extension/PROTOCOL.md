@@ -284,16 +284,21 @@ not send input or establish a new interaction baseline.
 
 For input and navigation plans, the adapter sends `navigation_guard` with
 `origins` and `domains` arrays, a `settle:{ms,quiet_ms}` bound,
-`fail_closed_on_cancel:true` to reject extensions that release unchecked pauses
-during cancellation, and optionally
+`fail_closed_on_cancel:true` and `guard_popups:true` so an older extension
+cannot dispatch a plan with weaker protection, and optionally
 `public_sites:{rules,excluded_suffixes}`. The latter supplies the adapter's
 pinned public suffix rules and excluded DNS suffixes for an AllSites grant.
 The extension enables request-stage CDP `Fetch` for `Document` on that tab
 and its iframe targets before dispatch. Each redirect hop is checked
 independently. On cancellation the guard fails paused requests it has not
 already approved until the debugger detaches, without waiting for settle.
-The reply reports `navigation_settled`; a confirmed block instead refuses with
-`navigation_blocked` and the target's HTTP(S) `origin`, never its URL path.
+Revision 16 also installs Chrome session rules for popup and frame document
+requests during the plan. They exclude the other tabs already open, match
+initiator hosts from the tab's frame inventory and continued document requests,
+and allow only explicit granted origins. A Chrome rule block need not report
+the blocked URL to the extension. The reply reports `navigation_settled`; a
+confirmed debugger block instead refuses with `navigation_blocked` and the
+target's HTTP(S) `origin`, never its URL path.
 
 `Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved

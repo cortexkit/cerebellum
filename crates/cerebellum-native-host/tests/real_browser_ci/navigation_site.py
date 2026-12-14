@@ -21,7 +21,8 @@ def serve(handler):
 def navigation_site(root):
     class Denied(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path in ("/blocked-main", "/blocked-frame", "/blocked-new-tab", "/person-control"):
+            if self.path in ("/blocked-main", "/blocked-frame", "/blocked-new-tab", "/person-control",
+                             "/blocked-popup-direct", "/blocked-popup-hop", "/person-during-popup"):
                 (root / self.path[1:]).touch()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -33,7 +34,12 @@ def navigation_site(root):
 
         class Allowed(BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path in ("/main-redirect", "/frame-redirect", "/new-tab-redirect"):
+                if self.path in ("/ready-person", "/opened-popup-direct", "/opened-popup-hop"):
+                    (root / self.path[1:]).touch()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path in ("/main-redirect", "/frame-redirect", "/new-tab-redirect", "/popup-hop-redirect"):
                     case = self.path[1:].removesuffix("-redirect")
                     (root / f"served-{case}-redirect").touch()
                     self.send_response(302)
@@ -49,6 +55,25 @@ def navigation_site(root):
                 elif self.path == "/frame-host":
                     body = """<!doctype html><title>Cross-site fixture frame</title>
 <script>addEventListener('message', event => { if (event.data === 'go') location.href = '/frame-redirect'; });</script>"""
+                elif self.path == "/person-before-popup":
+                    body = f'''<!doctype html><title>Person's existing tab</title>
+<script>
+const channel = new BroadcastChannel('popup-fixture');
+channel.onmessage = () => {{ location.href = '{denied}/person-during-popup'; }};
+fetch('/ready-person');
+</script>'''
+                elif self.path in ("/popup-page-direct", "/popup-page-hop"):
+                    case = self.path.rsplit("-", 1)[1]
+                    popup = f"{denied}/blocked-popup-direct" if case == "direct" else "/popup-hop-redirect"
+                    body = f'''<!doctype html><title>Popup trigger</title>
+<button style="position:fixed;left:8px;top:8px;width:144px;height:60px">Open popup</button>
+<script>
+const channel = new BroadcastChannel('popup-fixture');
+document.querySelector('button').onclick = () => {{
+  if ('{case}' === 'direct') channel.postMessage('go');
+  if (window.open('{popup}')) fetch('/opened-popup-{case}', {{keepalive:true}});
+}};
+</script>'''
                 else:
                     self.send_error(404)
                     return

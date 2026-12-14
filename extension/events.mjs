@@ -121,11 +121,15 @@ export class BrowserEvents {
       for (const state of this.agent.active) {
         if (state.tabId !== source.tabId) continue;
         state.attached = false;
+        if (!state.detaching) {
+          state.cancelled = true;
+          state.cancelWait?.();
+          state.navigationGuard?.cancel();
+        }
         state.frames?.close();
-        state.navigationGuard?.close();
+        void state.navigationGuard?.close().catch(() => {});
         state.navigationNetwork?.close();
         this.epochs.endAction(state.actionWindow);
-        if (!state.detaching) state.cancelled = true;
       }
     });
     console.info("Agent group listeners registered: tabs.onUpdated, tabs.onMoved, tabGroups.onUpdated; status reconciliation enabled");

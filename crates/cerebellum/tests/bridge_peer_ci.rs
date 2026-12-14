@@ -53,7 +53,7 @@ async fn signed_listener_round_trips_with_real_extension() {
     // host_accepted; it ignores attach and dispatch frames until then.
     println!("host_accepted epoch={epoch}; extension status round trip completed");
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_NAVIGATION_URL") {
-        navigation_guard::blocks_unapproved_document_requests(&bridge, &url).await;
+        navigation_guard::blocks_unapproved_document_requests(&bridge, &url, &coord).await;
     }
     #[cfg(target_os = "linux")]
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_DOWNLOAD_URL") {

@@ -1,6 +1,7 @@
 use cerebellum::user_browser_bridge::{ActionOutcome, Route, Terminal, UserBrowserBridge};
 use cerebellum::CancelHandle;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::time::Duration;
 
 async fn invoke(bridge: &UserBrowserBridge, command: Value) -> ActionOutcome {
@@ -30,10 +31,14 @@ fn assert_blocked(reply: ActionOutcome, denied_origin: &str, input: bool) {
     assert_eq!(refusal["origin"], denied_origin, "{refusal}");
 }
 
-pub(super) async fn blocks_unapproved_document_requests(bridge: &UserBrowserBridge, base: &str) {
+pub(super) async fn blocks_unapproved_document_requests(
+    bridge: &UserBrowserBridge,
+    base: &str,
+    coord: &Path,
+) {
     let denied = std::env::var("CK_BRIDGE_CI_NAVIGATION_DENIED").unwrap();
     let child = base.replace("127.0.0.1", "localhost");
-    let guard = json!({"origins":[base,child],"domains":[],"settle":{"ms":3000,"quiet_ms":500},"fail_closed_on_cancel":true});
+    let guard = json!({"origins":[base,child],"domains":[],"settle":{"ms":3000,"quiet_ms":500},"fail_closed_on_cancel":true,"guard_popups":true});
 
     let tab = open(bridge).await;
     let hop = invoke(
@@ -77,7 +82,61 @@ pub(super) async fn blocks_unapproved_document_requests(bridge: &UserBrowserBrid
     // Focus triggers a script navigation from an existing out-of-process
     // child. No simulated Chrome events or request interception are supplied
     // by the test. The launcher checks both HTTP servers' request markers.
-    let (fresh, backend) = tokio::time::timeout(Duration::from_secs(8), async {
+    let (fresh, backend) = read_control(bridge, &tab, "INPUT").await;
+    let focus = invoke(bridge, json!({
+        "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
+        "commands":[{"method":"DOM.enable","params":{}},{"method":"DOM.focus","params":{"backendNodeId":backend}}]
+    })).await;
+    assert_blocked(focus, &denied, true);
+    println!(
+        "blocks_unapproved_document_requests passed for main and out-of-process frame redirects"
+    );
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !coord.join("ready-person").exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the person's pre-existing tab did not install its test listener");
+    for case in ["direct", "hop"] {
+        let tab = open(bridge).await;
+        let loaded = invoke(
+            bridge,
+            json!({
+                "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+                "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/popup-page-{case}")}}]
+            }),
+        )
+        .await;
+        assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+        let presented = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
+        assert_eq!(presented.terminal, Terminal::Completed, "{presented:?}");
+        let (fresh, _) = read_control(bridge, &tab, "BUTTON").await;
+        let clicked = invoke(bridge, json!({
+            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+            "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
+            "commands":[
+                {"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":40,"y":40,"button":"left","clickCount":1}},
+                {"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":40,"y":40,"button":"left","clickCount":1}},
+                {"method":"Extension.wait","params":{"ms":2000}}
+            ]
+        })).await;
+        assert_eq!(clicked.terminal, Terminal::Completed, "{clicked:?}");
+        assert_eq!(clicked.input_dispatched, Some(true), "{clicked:?}");
+        assert!(
+            coord.join(format!("opened-popup-{case}")).exists(),
+            "the click did not open the {case} popup"
+        );
+        if case == "direct" {
+            assert!(coord.join("person-during-popup").exists(), "the existing tab's same-initiator navigation did not reach the server during the plan");
+        }
+    }
+}
+
+async fn read_control(bridge: &UserBrowserBridge, tab: &Value, node_name: &str) -> (Value, u64) {
+    tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let read = invoke(
                 bridge,
@@ -97,7 +156,7 @@ pub(super) async fn blocks_unapproved_document_requests(bridge: &UserBrowserBrid
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .find(|node| node["nodeName"] == "INPUT")
+                    .find(|node| node["nodeName"] == node_name)
                     .and_then(|node| node["backendNodeId"].as_u64())
                 {
                     break (result, backend);
@@ -107,14 +166,5 @@ pub(super) async fn blocks_unapproved_document_requests(bridge: &UserBrowserBrid
         }
     })
     .await
-    .expect("the frame trigger never became readable");
-    let focus = invoke(bridge, json!({
-        "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
-        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
-        "commands":[{"method":"DOM.enable","params":{}},{"method":"DOM.focus","params":{"backendNodeId":backend}}]
-    })).await;
-    assert_blocked(focus, &denied, true);
-    println!(
-        "blocks_unapproved_document_requests passed for main and out-of-process frame redirects"
-    );
+    .expect("the fixture control never became readable")
 }

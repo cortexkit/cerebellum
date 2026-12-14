@@ -884,9 +884,10 @@ fn execute(
         .clone()
         .unwrap_or_else(|| tab.url.clone());
     let commands = command["commands"].as_array().unwrap();
-    if command.get("navigation_guard").is_some()
-        && matches!(state.extension_revision, Some(Some(revision)) if revision < 15)
-    {
+    if command.get("navigation_guard").is_some_and(|policy| {
+        matches!(state.extension_revision, Some(Some(revision)) if revision < 15
+            || revision == 15 && policy.get("guard_popups").is_some())
+    }) {
         return Err("invalid_plan".into());
     }
     let native_selection = commands

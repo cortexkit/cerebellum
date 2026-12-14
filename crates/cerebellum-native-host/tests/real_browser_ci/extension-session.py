@@ -798,6 +798,8 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
         trace = None
         if download_url:
             trace = DownloadInputTrace(call, root, download_url, pid)
+        base, denied = navigation
+        call("Target.createTarget", {"url": f"{base}/person-before-popup", "background": True})
 
         def finished():
             if refusal.exists() and refusal.stat().st_size:
@@ -816,10 +818,12 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
                 own_style_control(trace.call, trace.url, exited)
             assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
             assert call is not None, "the navigation fixture needs the launcher's CDP pipe"
-            base, denied = navigation
-            for case in ("main", "frame", "new-tab"):
+            for case in ("main", "frame", "new-tab", "popup-hop"):
                 assert (root / f"served-{case}-redirect").exists(), f"no {case} redirect was requested"
                 assert not (root / f"blocked-{case}").exists(), f"an unapproved {case} request reached the server"
+            assert not (root / "blocked-popup-direct").exists(), "an unapproved direct popup request reached the server"
+            for case in ("direct", "hop"):
+                assert (root / f"opened-popup-{case}").exists(), f"the {case} popup was never opened"
             target = attach_target(call, fixture_target(call, "page", f"{base}/frame-trigger"))
             call("Page.navigate", {"url": f"{denied}/person-control"}, session_id=target)
             wait_for("outside-plan navigation to the same origin", (root / "person-control").exists, exited, 5)

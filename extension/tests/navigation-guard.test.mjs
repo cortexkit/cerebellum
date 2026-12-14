@@ -1,10 +1,122 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { navigationMatcher, webOrigin } from "../navigation-guard.mjs";
-import { route, setup } from "./harness.mjs";
+import { BrowserEvents } from "../events.mjs";
+import { PopupNavigationRules } from "../popup-navigation-rules.mjs";
+import { route, setup, turn } from "./harness.mjs";
 import { deferred } from "./fake-chrome.mjs";
 
-const policy = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true };
+const policy = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true, guard_popups: true };
+
+test("pre-request popup rules are installed before input and removed after settle", async () => {
+  const f = await setup();
+  f.chrome.tabData.get(2).status = "complete";
+  const epoch = (await f.fresh()).interaction_epoch;
+  const dnr = f.chrome.declarativeNetRequest;
+  f.chrome.tabData.set(3, { id: 3, url: "https://example.com/another-page", windowId: 5 });
+  const send = f.chrome.debugger.sendCommand;
+  const get = f.chrome.tabs.get;
+  let rulesDuringInput;
+  let rulesDuringSettle;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") rulesDuringInput = await dnr.getSessionRules();
+    return send(target, method, params);
+  };
+  f.chrome.tabs.get = async id => {
+    if (rulesDuringInput && !rulesDuringSettle) rulesDuringSettle = await dnr.getSessionRules();
+    return get(id);
+  };
+  await f.run({ ...f.input(epoch), navigation_guard: {
+    ...policy, origins: [...policy.origins, "http://127.0.0.1:8080"], domains: ["granted.example"],
+    public_sites: { rules: "com\n", excluded_suffixes: [] },
+  } });
+  const condition = { initiatorDomains: ["example.com"], resourceTypes: ["main_frame", "sub_frame"], excludedTabIds: [1, 3] };
+  assert.deepEqual(rulesDuringInput, [
+    { id: 1, priority: 1, action: { type: "block" }, condition },
+    { id: 2, priority: 2, action: { type: "allow" }, condition: { ...condition, urlFilter: "|https://example.com/", isUrlFilterCaseSensitive: true } },
+    { id: 3, priority: 2, action: { type: "allow" }, condition: { ...condition, urlFilter: "|http://127.0.0.1:8080/", isUrlFilterCaseSensitive: true } },
+  ]);
+  assert.deepEqual(rulesDuringSettle, rulesDuringInput);
+  assert.deepEqual(await dnr.getSessionRules(), []);
+});
+
+test("arm reads initiator hosts from both the page and its current frames", async () => {
+  const { chrome } = await setup();
+  chrome.webNavigation.getAllFrames = async () => [
+    { frameId: 0, url: "https://example.com/page" },
+    { frameId: 17, url: "https://iframe.example:33/child" },
+  ];
+  const scope = new PopupNavigationRules(chrome).reserve(2, policy);
+  await scope.arm();
+  try {
+    const rules = await chrome.declarativeNetRequest.getSessionRules();
+    assert.deepEqual(rules[0].condition.initiatorDomains, ["example.com", "iframe.example"]);
+  } finally { await scope.close(); }
+});
+
+test("worker startup removes abandoned session rules", async () => {
+  const { chrome } = await setup();
+  const dnr = chrome.declarativeNetRequest;
+  await dnr.updateSessionRules({ addRules: [{ id: 101, action: { type: "block" }, condition: { initiatorDomains: ["old.example"] } }] });
+  await new PopupNavigationRules(chrome).ready;
+  assert.deepEqual(await dnr.getSessionRules(), []);
+});
+
+test("an exhausted session quota refuses before input without removing existing rules", async () => {
+  const f = await setup();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const dnr = f.chrome.declarativeNetRequest;
+  dnr.MAX_NUMBER_OF_SESSION_RULES = 2;
+  const existing = [{ id: 10, action: { type: "block" }, condition: { initiatorDomains: ["other.example"] } }];
+  await dnr.updateSessionRules({ addRules: existing });
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: policy }), { reason: "cdp_error" });
+  assert.ok(!f.chrome.calls.some(call => call[2] === "Input.dispatchMouseEvent"));
+  assert.deepEqual(await dnr.getSessionRules(), existing);
+});
+
+test("a granted document host joins the popup scope before its request continues", async () => {
+  const f = await setup();
+  f.chrome.tabData.get(2).status = "complete";
+  const epoch = (await f.fresh()).interaction_epoch;
+  const send = f.chrome.debugger.sendCommand;
+  let continuedWith;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+      f.chrome.debugger.onEvent.emit(target, "Fetch.requestPaused", {
+        requestId: "new-document", request: { url: "https://granted.example/" }, resourceType: "Document",
+      });
+    }
+    if (method === "Fetch.continueRequest" && params.requestId === "new-document") continuedWith = await f.chrome.declarativeNetRequest.getSessionRules();
+    return send(target, method, params);
+  };
+  await f.run({ ...f.input(epoch), navigation_guard: { ...policy, origins: [...policy.origins, "https://granted.example"] } });
+  assert.deepEqual(continuedWith.find(rule => rule.action.type === "block").condition.initiatorDomains, ["example.com", "granted.example"]);
+  assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), []);
+});
+
+test("if Chrome declines a scope update the paused document is failed and existing rules are removed", async () => {
+  const f = await setup();
+  f.chrome.tabData.get(2).status = "complete";
+  const epoch = (await f.fresh()).interaction_epoch;
+  const dnr = f.chrome.declarativeNetRequest;
+  const update = dnr.updateSessionRules;
+  dnr.updateSessionRules = async change => {
+    if (change.addRules?.[0].condition.initiatorDomains.includes("granted.example")) throw new Error("rule update rejected");
+    return update(change);
+  };
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+      f.chrome.debugger.onEvent.emit(target, "Fetch.requestPaused", {
+        requestId: "uncovered-initiator", request: { url: "https://granted.example/" }, resourceType: "Document",
+      });
+    }
+    return send(target, method, params);
+  };
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: { ...policy, origins: [...policy.origins, "https://granted.example"] } }), { reason: "cdp_error" });
+  assert.deepEqual(f.chrome.calls.filter(call => call[3]?.requestId === "uncovered-initiator").map(call => call[2]), ["Fetch.failRequest"]);
+  assert.deepEqual(await dnr.getSessionRules(), []);
+});
 
 test("the grant matcher uses exact origins, HTTPS domain boundaries and listed public names", () => {
   const allows = url => navigationMatcher({
@@ -108,6 +220,7 @@ test("cancel fails a document paused in cleanup instead of releasing it to the n
     ["cancelled-document", "Fetch.failRequest"],
     ["unchecked-document", "Fetch.failRequest"],
   ]);
+  assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), []);
 });
 
 test("Fetch setup failure refuses before input", async () => {
@@ -119,6 +232,76 @@ test("Fetch setup failure refuses before input", async () => {
   await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: policy }), { reason: "cdp_error" });
   assert.ok(!f.chrome.calls.some(call => call[2] === "Input.dispatchMouseEvent"));
   assert.equal(f.agent.active.size, 0);
+  assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), []);
+});
+
+test("cancel waits for a pending rule install and removes its rules", async () => {
+  const f = await setup();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const dnr = f.chrome.declarativeNetRequest;
+  const update = dnr.updateSessionRules;
+  const installing = deferred();
+  const install = deferred();
+  dnr.updateSessionRules = async change => {
+    if (change.addRules) { installing.resolve(); await install.promise; }
+    return update(change);
+  };
+  const state = await f.agent.prepare(route, { ...f.input(epoch), navigation_guard: policy }, 50);
+  const execution = assert.rejects(f.agent.execute(state), { reason: "cancelled" });
+  await installing.promise;
+  const cancel = f.agent.cancel(state);
+  await turn();
+  install.resolve();
+  await Promise.all([cancel, execution]);
+  assert.ok(!f.chrome.calls.some(call => call[2] === "Input.dispatchMouseEvent"));
+  assert.deepEqual(await dnr.getSessionRules(), []);
+});
+
+test("Chrome detaching the root debugger removes the rules during the plan", async () => {
+  const f = await setup();
+  new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const dnr = f.chrome.declarativeNetRequest;
+  const released = deferred();
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") released.resolve();
+    return send(target, method, params);
+  };
+  const plan = f.input(epoch);
+  plan.commands.push({ method: "Extension.wait", params: { ms: 2000 } });
+  const execution = assert.rejects(f.run({ ...plan, navigation_guard: policy }), { reason: "cancelled" });
+  await released.promise;
+  await turn();
+  assert.notEqual((await dnr.getSessionRules()).length, 0);
+  f.chrome.debugger.onDetach.emit({ tabId: 2 });
+  await execution;
+  assert.deepEqual(await dnr.getSessionRules(), []);
+});
+
+test("an unsuccessful debugger detach still removes the rules on cancellation", async () => {
+  const f = await setup();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const dnr = f.chrome.declarativeNetRequest;
+  const pressed = deferred();
+  const press = deferred();
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+      pressed.resolve();
+      return press.promise;
+    }
+    return send(target, method, params);
+  };
+  f.chrome.debugger.detach = async () => { throw new Error("debugger detach failed"); };
+  const state = await f.agent.prepare(route, { ...f.input(epoch), navigation_guard: policy }, 50);
+  const execution = assert.rejects(f.agent.execute(state), { reason: "cancelled" });
+  await pressed.promise;
+  assert.notEqual((await dnr.getSessionRules()).length, 0);
+  await assert.rejects(f.agent.cancel(state), /debugger detach failed/);
+  press.resolve({});
+  await execution;
+  assert.deepEqual(await dnr.getSessionRules(), []);
 });
 
 test("present has its own fields without displacing a guarded frame-aware CDP plan", async () => {

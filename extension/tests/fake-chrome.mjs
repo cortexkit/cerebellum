@@ -22,6 +22,7 @@ export function fakeChrome() {
   const observations = new Map();
   const sentinels = new Map();
   const autoAttach = new Map();
+  const sessionRules = new Map();
   const targetKey = target => JSON.stringify([target.tabId, target.sessionId]);
   let nextDocument = 0;
   let nextTab = 10;
@@ -54,11 +55,21 @@ export function fakeChrome() {
     // disabled, and when the browser restarts; storage.local stays.
     clearSession() { for (const key of Object.keys(store)) delete store[key]; },
     permissions: { async contains(options) { calls.push(["hostPermission", options]); return true; } },
+    declarativeNetRequest: {
+      MAX_NUMBER_OF_SESSION_RULES: 5000,
+      async getSessionRules() { return structuredClone([...sessionRules.values()]); },
+      async updateSessionRules({ removeRuleIds = [], addRules = [] }) {
+        calls.push(["sessionRules", removeRuleIds, addRules]);
+        for (const id of removeRuleIds) sessionRules.delete(id);
+        for (const rule of addRules) sessionRules.set(rule.id, structuredClone(rule));
+      },
+    },
     tabs: {
       onUpdated: new Event(), onMoved: new Event(), onRemoved: new Event(), onReplaced: new Event(), onActivated: new Event(), onCreated: new Event(),
       async get(id) { calls.push(["get", id]); if (!tabData.has(id)) throw new Error("closed"); return { ...tabData.get(id) }; },
       async query(query) {
         if (query.active === true && query.lastFocusedWindow === true) return [...tabData.values()].filter(tab => tab.active).map(({ id, windowId }) => ({ id, windowId }));
+        if (Object.keys(query).length === 0) return [...tabData.keys()].map(id => ({ id }));
         if (!Number.isInteger(query.groupId)) throw new Error("outside enumeration forbidden");
         calls.push(["query", query]);
         return [...tabData.values()].filter(tab => tab.groupId === query.groupId && (query.windowId === undefined || tab.windowId === query.windowId)).map(tab => ({ ...tab }));

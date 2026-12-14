@@ -10,6 +10,7 @@ import { FOCUS_EMULATION, FRAME_INPUT_METHODS, requirePaintedFrame } from "./inp
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, watchNetwork } from "./settle.mjs";
 import { NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
+import { PopupNavigationRules } from "./popup-navigation-rules.mjs";
 
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -90,6 +91,7 @@ export class Agent {
     this.active = new Set();
     this.connectionEpoch = null;
     this.navigation = new Map();
+    this.popupNavigationRules = new PopupNavigationRules(chrome);
     this.popupFlags = new Set();
     this.pendingAttaches = new Set();
   }
@@ -355,9 +357,9 @@ export class Agent {
 
   async detach(state) {
     state.cancelWait?.();
-    if (!state.attached) return;
     if (state.cancelled) state.navigationGuard?.cancel();
     if (state.detaching) return state.detaching;
+    if (!state.attached) return state.navigationGuard?.close();
     state.detaching = Promise.resolve().then(async () => {
       try {
         try { await this.releaseHeld(state); } finally {
@@ -372,15 +374,17 @@ export class Agent {
         // Keep the window open until Chrome actually detaches, even if the
         // caller's deadline expires before the detach promise settles.
         probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_start" });
-        const pending = this.chrome.debugger.detach({ tabId: state.tabId }).then(() => {
-          probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_done" });
-          state.attached = false;
-          state.navigationGuard?.close();
-          state.frames?.close();
-          this.epochs.endAction(state.actionWindow);
-          if (state.cancelled) this.active.delete(state);
-        });
-        await bounded(pending, "cancel");
+        try {
+          const pending = this.chrome.debugger.detach({ tabId: state.tabId }).then(() => {
+            probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_done" });
+            state.attached = false;
+            state.frames?.close();
+            this.epochs.endAction(state.actionWindow);
+            if (state.cancelled) this.active.delete(state);
+            return state.navigationGuard?.close();
+          });
+          await bounded(pending, "cancel");
+        } finally { await state.navigationGuard?.popups.close(); }
       }
     }).finally(() => { state.detaching = null; });
     return state.detaching;
@@ -530,9 +534,10 @@ export class Agent {
     const policy = state.plan.navigation_guard;
     if (!policy || state.navigationGuard) return;
     const root = { tabId: state.tabId };
-    state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy);
+    state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, this.popupNavigationRules);
     state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
     try {
+      await state.navigationGuard.popups.arm();
       await state.frames.guardNavigations(state.navigationGuard);
       state.navigationNetwork = watchNetwork(this.chrome, root, true);
       await state.navigationNetwork.ready();
