@@ -110,21 +110,34 @@ pub(crate) const CHAT_BY_GUID: &str = chats!(
 pub(crate) const MAILBOX_CHOICES: &str = "SELECT url FROM main.mailboxes";
 pub(crate) const MAILBOX_BY_URL: &str =
     "SELECT url FROM main.mailboxes WHERE url = ?1 COLLATE BINARY";
+pub(crate) const CHAT_GUID_EXISTS: &str =
+    "SELECT guid FROM main.chat WHERE guid = ?1 COLLATE BINARY LIMIT 2";
 
 pub const MESSAGES_IN_CHAT: &str =
-    "SELECT m.guid, m.date, m.is_from_me, h.id, m.text, m.attributedBody
+    "SELECT m.guid, m.date, m.is_from_me, h.id, m.text, m.attributedBody, c.guid
     FROM main.chat c
     JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
     JOIN main.message m ON m.ROWID = cm.message_id
     LEFT JOIN main.handle h ON h.ROWID = m.handle_id
     WHERE c.guid = ?1 COLLATE BINARY";
 
-pub const MAIL_SUMMARY_COLUMNS_AND_JOINS: &str = "SELECT m.ROWID, b.url, m.date_received,
+macro_rules! mail_summaries {
+    ($where:literal) => {
+        concat!(
+            "SELECT m.ROWID, b.url, m.date_received,
         a.address, a.comment, s.subject, m.read, m.flagged
     FROM main.messages m
     JOIN main.mailboxes b ON b.ROWID = m.mailbox
     LEFT JOIN main.addresses a ON a.ROWID = m.sender
-    LEFT JOIN main.subjects s ON s.ROWID = m.subject";
+    LEFT JOIN main.subjects s ON s.ROWID = m.subject
+    WHERE b.url = ?1 COLLATE BINARY",
+            $where
+        )
+    };
+}
+
+pub(crate) const MAIL_IN_MAILBOX: &str = mail_summaries!("");
+pub(crate) const MAIL_BY_ID_IN_MAILBOX: &str = mail_summaries!(" AND m.ROWID = ?2");
 
 // Recipient type 0 is To, 1 is Cc. No Bcc data is returned by the reader.
 pub const MAIL_RECIPIENTS: &str = "SELECT r.type, a.address, a.comment FROM main.recipients r
