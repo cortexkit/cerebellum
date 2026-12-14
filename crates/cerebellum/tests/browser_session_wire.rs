@@ -3683,6 +3683,10 @@ fn recording_planes(launcher: &Arc<RecordingLauncher>) -> Planes {
     planes
 }
 
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // Uses the agent browser surface.
+#[path = "browser_session_wire/cold_navigation.rs"]
+mod cold_navigation;
+
 // Closing a browser marks the conversation's page context ended. A later
 // launch on the same conversation is a new browser, and its pages must be
 // readable: before, the ended context survived the relaunch and every read on
