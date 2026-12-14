@@ -79,6 +79,33 @@ pub fn local_socket_peer_pid(socket: &impl AsFd) -> io::Result<u32> {
     Ok(pid as u32)
 }
 
+/// Read the connected peer's kernel audit token, including its pid version.
+/// Keep the full token when passing it to Security.framework; a PID alone
+/// does not identify a process across exec or PID reuse.
+pub fn local_socket_peer_audit_token(socket: &impl AsFd) -> io::Result<[u32; 8]> {
+    const LOCAL_PEERTOKEN: c_int = 6;
+    let mut token = [0u32; 8];
+    let mut size = std::mem::size_of_val(&token) as u32;
+    // SAFETY: Darwin returns an audit_token_t (eight u32s) at this socket
+    // option, and the borrowed descriptor and sized output buffer are live.
+    let status = unsafe {
+        getsockopt(
+            socket.as_fd().as_raw_fd(),
+            SOL_LOCAL,
+            LOCAL_PEERTOKEN,
+            token.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size as usize != std::mem::size_of_val(&token) {
+        return Err(io::Error::other("wrong LOCAL_PEERTOKEN size"));
+    }
+    Ok(token)
+}
+
 /// The process failed a code-signing requirement, or its pid and start time
 /// could not be confirmed unchanged across the check.
 #[derive(Debug)]

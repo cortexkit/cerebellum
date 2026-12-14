@@ -235,6 +235,41 @@ async fn reads_every_helper_page_and_disambiguates_across_page_boundaries() {
 }
 
 #[tokio::test]
+async fn desktop_fda_pick_needs_setup_until_permission_is_granted() {
+    let (planes, fake) = fixture_helper(Config {
+        status: PermissionStatus::PermissionMissing,
+        result: json!({"choices":[{"id":"inbox","label":"Inbox"}]}),
+        ..Config::default()
+    });
+    let facts = facts("prefrontal");
+    let pick = || {
+        planes.management.abilities.offer_choices(
+            &planes.browser,
+            &facts,
+            Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
+            Token::Mail,
+            PickRequest::DesktopChoices,
+        )
+    };
+    let refusal = pick().await.unwrap_err();
+    assert_eq!(
+        refusal,
+        PickError::StoreUnavailable {
+            token: Token::Mail.as_str().into(),
+            reason: "setup_needed",
+        }
+    );
+    assert_eq!(methods(&fake), ["status", "setup"]);
+
+    fake.config.lock().unwrap().status = PermissionStatus::Granted;
+    let choices = pick().await.unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].id, "inbox");
+    assert_eq!(choices[0].label, "Inbox");
+    assert_eq!(methods(&fake), ["status", "setup", "status", "choices"]);
+}
+
+#[tokio::test]
 async fn only_attended_calls_and_desktop_choices_may_run_setup() {
     for mode in [
         PickRequest::AttendedCall,
