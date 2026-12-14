@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
@@ -40,7 +40,6 @@ static UNSETTLED_RELEASE_LOCKS: Mutex<UnsettledReleases> = Mutex::new(UnsettledR
     total: 0,
 });
 static RESTORE_FORGONE: AtomicU64 = AtomicU64::new(0);
-static DECIDING_RESTORES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 
 /// Active locks, wall-clock milliseconds since the oldest began waiting
 /// past the reply, and the total number of replies sent before release.
@@ -64,44 +63,9 @@ fn unsettled_release_lock_ended(since_ms: u64) {
     }
 }
 
+/// Counts restore obligations closed as forgone and late watches that could not start or unwound.
 pub(crate) fn restore_forgone() -> u64 {
     RESTORE_FORGONE.load(Ordering::Relaxed)
-}
-
-/// Active owner decisions and the monotonic age of the oldest, in milliseconds.
-pub(crate) fn deciding_restores() -> (usize, Option<u64>) {
-    let active = DECIDING_RESTORES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let oldest_age = active
-        .iter()
-        .min()
-        .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
-    (active.len(), oldest_age)
-}
-
-struct DecidingRestore(Instant);
-
-impl DecidingRestore {
-    fn begin() -> Self {
-        let started = Instant::now();
-        DECIDING_RESTORES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(started);
-        Self(started)
-    }
-}
-
-impl Drop for DecidingRestore {
-    fn drop(&mut self) {
-        let mut active = DECIDING_RESTORES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = active.iter().position(|at| *at == self.0) {
-            active.swap_remove(index);
-        }
-    }
 }
 
 /// Tracks whether ordinary external mutations may start. Once a terminal
@@ -712,7 +676,7 @@ impl RestoreCell {
             FrontAttemptState::Dispatching { front_instant_ms }
             | FrontAttemptState::Dispatched { front_instant_ms } => front_instant_ms,
         };
-        let (confirmed, mut host) = match self.take_host_to_decide() {
+        let (_claim, confirmed, mut host) = match self.take_host_to_decide() {
             Ok(claim) => claim,
             Err(decided) => return decided,
         };
@@ -848,16 +812,18 @@ impl RestoreCell {
         }
     }
 
-    fn take_host_to_decide(&self) -> Result<(bool, Box<dyn RestoreHost>), RestoreDecided> {
+    fn take_host_to_decide(&self) -> Result<ClaimedRestore<'_>, RestoreDecided> {
         let mut inner = self.inner();
         if let Some(decided) = inner.decided {
             return Err(decided);
         }
         let Some(host) = inner.host.take() else {
-            return Err(self.failed());
+            // Only the owner calls this. A retry during its unwind cannot
+            // restore without the host and must settle the cell for waiters.
+            return Err(self.forgo_locked(inner));
         };
         inner.deciding = Some(DecidingRestore::begin());
-        Ok((inner.front_confirmed, host))
+        Ok((ForgoClaimOnUnwind(self), inner.front_confirmed, host))
     }
 
     /// Record a decision the owner made: a first request refused at the
@@ -968,8 +934,8 @@ impl RestoreCell {
             FrontAttemptState::Dispatching { front_instant_ms }
             | FrontAttemptState::Dispatched { front_instant_ms } => front_instant_ms,
         };
-        let mut host = match self.take_host_to_decide() {
-            Ok((_, host)) => host,
+        let (_claim, _, mut host) = match self.take_host_to_decide() {
+            Ok(claim) => claim,
             Err(decided) => return decided,
         };
         #[cfg(target_os = "linux")]
@@ -1427,6 +1393,9 @@ mod consent_execution;
 mod late_fronting;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) mod probe_timing;
+mod restore_claim;
+pub(crate) use restore_claim::deciding_restores;
+use restore_claim::{ClaimedRestore, DecidingRestore, ForgoClaimOnUnwind};
 pub(crate) mod restore_preparation;
 #[cfg(any(windows, test))]
 pub(crate) mod windows_launch;

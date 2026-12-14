@@ -594,7 +594,8 @@ async fn send_principal_denied(
 ///   stays is a stuck release, and no app is brought forward meanwhile.
 ///   `total` counts replies sent before release settled since process start;
 /// - `frontingRestoreForgone`, restore obligations closed as forgone after
-///   a front was attempted, since process start;
+///   a front was attempted, since process start. This includes a late watch
+///   that could not start or unwound before deciding;
 /// - `frontingRestoreInProgress`, owner restore decisions in progress (`count`)
 ///   and the age of the oldest (`oldest_age_ms`, or `null`). A stuck native
 ///   call can keep other fronts from taking the lock;

@@ -26,8 +26,7 @@ pub(super) fn prepare(
     request: crate::egress::RequestId,
     namespace: usize,
     stop: Arc<AtomicU8>,
-    recorder: Option<LateFrontingRecorder>,
-) -> impl FnOnce() + Send + 'static {
+) -> impl FnOnce() -> Option<Value> + Send + 'static {
     let key = (namespace, request);
     WATCHES.lock().unwrap().insert(key, Arc::clone(&stop));
     // New requests may supersede this watch while it waits. The X11 host
@@ -43,7 +42,7 @@ pub(super) fn prepare(
         // observer connection alive after the watch ends.
         drop(host);
         drop(registered);
-        if let (Some(record), Some(result)) = (recorder, result) {
+        result.map(|result| {
             use LateRestoreStatus::*;
             let status = match result.status {
                 Restored => "restored",
@@ -53,9 +52,9 @@ pub(super) fn prepare(
                 Stale => "skipped_stale",
                 WmRefused => "failed",
             };
-            record(json!({"cleanup": "restore", "target_xid": result.target,
+            json!({"cleanup": "restore", "target_xid": result.target,
                 "previous_xid": result.previous, "restore": status,
-                "person_input_during_fronting": matches!(result.status, Person | SentWithInputObserved)}));
-        }
+                "person_input_during_fronting": matches!(result.status, Person | SentWithInputObserved)})
+        })
     }
 }

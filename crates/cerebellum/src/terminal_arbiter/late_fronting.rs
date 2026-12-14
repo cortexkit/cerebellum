@@ -5,6 +5,7 @@
 use super::*;
 use crate::computer::dispatch::FrontingBracketHost;
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -212,10 +213,65 @@ enum Run {
     Cleanup,
 }
 
-fn launch(delivery: Option<Delivery>, remaining_ms: u64, job: impl FnOnce(Run) + Send + 'static) {
+#[derive(Clone)]
+struct LateRecord {
+    recorder: Option<LateFrontingRecorder>,
+    target: u32,
+    previous: u32,
+}
+
+impl LateRecord {
+    fn write(&self, outcome: Option<Value>) {
+        if let (Some(record), Some(outcome)) = (&self.recorder, outcome) {
+            record(outcome);
+        }
+    }
+
+    fn forgo(&self) {
+        RESTORE_FORGONE.fetch_add(1, Ordering::Relaxed);
+        self.write(Some(
+            json!({"cleanup": "restore", "target_pid": self.target,
+            "previous_pid": self.previous, "restore": "failed",
+            "person_input_during_fronting": false, "activation_latency_ms": null}),
+        ));
+    }
+}
+
+fn start_with(
+    record: LateRecord,
+    job: impl FnOnce() -> Option<Value> + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    let worker_record = record.clone();
+    let started = spawn(Box::new(move || {
+        // The job releases its host and registration before recording, even
+        // on unwind. Audit persistence must not hold up the next front.
+        match catch_unwind(AssertUnwindSafe(job)) {
+            Ok(outcome) => worker_record.write(outcome),
+            Err(_) => worker_record.forgo(),
+        }
+    }));
+    if started.is_err() {
+        record.forgo();
+    }
+}
+
+fn launch(
+    delivery: Option<Delivery>,
+    remaining_ms: u64,
+    record: LateRecord,
+    job: impl FnOnce(Run) -> Option<Value> + Send + 'static,
+) {
+    let start = move |run| {
+        start_with(
+            record,
+            move || job(run),
+            |work| std::thread::Builder::new().spawn(work).map(drop),
+        );
+    };
     let Some(Delivery { runtime, flushed }) = delivery else {
         // A worker that finishes without choosing a reply has no flush to await.
-        std::thread::spawn(move || job(Run::Watch));
+        start(Run::Watch);
         return;
     };
     let cleanup_at = {
@@ -231,13 +287,13 @@ fn launch(delivery: Option<Delivery>, remaining_ms: u64, job: impl FnOnce(Run) +
             tokio::time::timeout_at(cleanup_at, flushed).await,
             Ok(Ok(()))
         ) {
-            std::thread::spawn(move || job(Run::Watch));
+            start(Run::Watch);
         } else {
             // A failed send still owes cleanup. A stalled flush also yields
             // to cleanup before the original cutoff: returning the person's
             // focus takes precedence over waiting for the reply. Both paths
             // consume the same job, so a later flush cannot restore again.
-            tokio::task::spawn_blocking(move || job(Run::Cleanup));
+            start(Run::Cleanup);
         }
     });
 }
@@ -270,17 +326,32 @@ pub(super) fn handoff(
         Some(TerminalCause::Cancelled) => request_stop(&stop, 1),
         _ => {}
     }
+    let target = cell.target_pid;
+    let previous = cell.previous_pid;
+    let record = LateRecord {
+        recorder,
+        target,
+        previous,
+    };
     let remaining_ms = if delivery.is_some() {
-        budgets::LATE_ACTIVATION_WATCH_MS.saturating_sub(host.now_ms().saturating_sub(since))
+        match catch_unwind(AssertUnwindSafe(|| host.now_ms())) {
+            Ok(now) => budgets::LATE_ACTIVATION_WATCH_MS.saturating_sub(now.saturating_sub(since)),
+            Err(_) => {
+                drop(host);
+                drop(lock);
+                record.forgo();
+                return;
+            }
+        }
     } else {
         0
     };
     #[cfg(target_os = "linux")]
     if is_x11 {
-        let restore = x11::prepare(host, lock, request, route_namespace, stop, recorder);
+        let restore = x11::prepare(host, lock, request, route_namespace, stop);
         // X11 uses one bounded routine for both modes. Its saved state decides
         // whether to issue a restore or only confirm an earlier request.
-        launch(delivery, remaining_ms, move |_| restore());
+        launch(delivery, remaining_ms, record, move |_| restore());
         return;
     }
     let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -304,8 +375,6 @@ pub(super) fn handoff(
     // The handoff owns the host and lock even while delivery is pending.
     // Only now may the reply say the restore was handed off.
     cell.inner().watch_holds = true;
-    let target = cell.target_pid;
-    let previous = cell.previous_pid;
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     let probe_timing = cell.probe_timing.clone();
     let registered = RegisteredWatch {
@@ -313,7 +382,7 @@ pub(super) fn handoff(
         stop: Arc::clone(&stop),
         done,
     };
-    launch(delivery, remaining_ms, move |run| {
+    launch(delivery, remaining_ms, record, move |run| {
         #[cfg(windows)]
         subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
         let _lock = lock;
@@ -373,13 +442,11 @@ pub(super) fn handoff(
         // not extend the fronting lock or hold up a new call on this app.
         drop(_lock);
         drop(registered);
-        if let Some(record) = recorder {
-            let status = recorded_restore(restore, coverage_lost);
-            record(json!({"cleanup": "restore", "target_pid": target,
-                "previous_pid": previous, "restore": status,
-                "person_input_during_fronting": input,
-                "activation_latency_ms": latency}));
-        }
+        let status = recorded_restore(restore, coverage_lost);
+        Some(json!({"cleanup": "restore", "target_pid": target,
+            "previous_pid": previous, "restore": status,
+            "person_input_during_fronting": input,
+            "activation_latency_ms": latency}))
     });
 }
 
@@ -433,6 +500,55 @@ pub(crate) fn hold_watch_for_test(domain: usize, pid: u32) -> HeldWatchForTest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_watch_creation_failure_records_one_forgo_and_drops_registration() {
+        assert_watch_failure_is_recorded((usize::MAX - 2, u32::MAX - 2), true);
+    }
+
+    #[test]
+    fn late_watch_unwind_records_one_forgo_and_drops_registration() {
+        assert_watch_failure_is_recorded((usize::MAX - 3, u32::MAX - 3), false);
+    }
+
+    fn assert_watch_failure_is_recorded(key: (usize, u32), refuse_creation: bool) {
+        let held = hold_watch_for_test(key.0, key.1);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_in_worker = Arc::clone(&ran);
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&outcomes);
+        let before = restore_forgone();
+        start_with(
+            LateRecord {
+                target: key.1,
+                previous: 100,
+                recorder: Some(Arc::new(move |outcome| {
+                    assert!(!WATCHES.lock().unwrap().contains_key(&key));
+                    recorded.lock().unwrap().push(outcome);
+                })),
+            },
+            move || {
+                let _held = held;
+                ran_in_worker.store(true, Ordering::Relaxed);
+                panic!("injected panic in late watch");
+            },
+            |work| {
+                if refuse_creation {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                work();
+                Ok(())
+            },
+        );
+        assert_eq!(ran.load(Ordering::Relaxed), !refuse_creation);
+        assert!(restore_forgone() > before);
+        assert_eq!(
+            *outcomes.lock().unwrap(),
+            [json!({"cleanup": "restore",
+            "target_pid": key.1, "previous_pid": 100, "restore": "failed",
+            "person_input_during_fronting": false, "activation_latency_ms": null})]
+        );
+    }
 
     #[test]
     fn late_watch_cancellation_is_scoped_to_request_route_and_fronting_domain() {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 pub(super) struct PicturePlan {
     end: Instant,
     fallback: Option<Result<(), FrontingStop>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     hooks: Option<fronting::CellHooks>,
 }
 
@@ -21,20 +21,25 @@ impl PicturePlan {
         Self {
             end,
             fallback,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             hooks: None,
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(super) fn prepare(
         &mut self,
         prepared: Result<fronting::ObligationParts, fronting::PrepareStop>,
     ) {
         match prepared {
-            Ok(parts) => self.hooks = Some(fronting::CellHooks::new(parts)),
+            Ok(parts) => self.hooks = Some(fronting::CellHooks::windows_picture(parts)),
             Err(refusal) => self.fallback = Some(Err(refusal.stop)),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hooks_for_test(&self) -> &fronting::CellHooks {
+        self.hooks.as_ref().unwrap()
     }
 
     fn background_end(&self) -> Instant {
@@ -91,7 +96,7 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
         _ => (),
     }
     if let Some(stop) = plan.fallback_stop(Instant::now()) {
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         if let Some(hooks) = &plan.hooks {
             return capture_fronted(backend, grant, plan.end, hooks, active, trace, _make_driver);
         }
@@ -107,7 +112,7 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
     Err(ImageUnavailable::CaptureFailed)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn capture_fronted<B: CaptureBackend, D: PlatformDriver>(
     mut backend: B,
     grant: &ProcessGrant,
@@ -121,6 +126,7 @@ fn capture_fronted<B: CaptureBackend, D: PlatformDriver>(
     use cerebellum_computer::dispatch::{BracketStop, RestoreStatus};
     use cerebellum_core::config::AppUse;
 
+    let _front_unwind = fronting::ForgoFrontOnUnwind(Some(hooks));
     let bound = crate::budgets::FRONTING_READ_MS;
     trace.fronting_bound_ms.set(Some(bound));
     let mut driver = make_driver();

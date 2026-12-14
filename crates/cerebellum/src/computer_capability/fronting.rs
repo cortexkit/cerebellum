@@ -762,6 +762,11 @@ pub(crate) fn decide_with_restore_budget(cell: &RestoreCell) -> RestoreDecided {
     with_restore_budget(cell, RestoreCell::decide_entered)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static REFUSE_NEXT_RESTORE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn with_restore_budget(
     cell: &RestoreCell,
     decide: impl Fn(&RestoreCell, Instant) -> RestoreDecided + Sync,
@@ -770,7 +775,7 @@ fn with_restore_budget(
     #[cfg(test)]
     let clock = cerebellum_computer::fronting_clock::FakeClock::current();
     std::thread::scope(|scope| {
-        let owner = std::thread::Builder::new().spawn_scoped(scope, || {
+        let task = || {
             #[cfg(windows)]
             subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
             // A fresh thread carries no outer deadline: only the
@@ -787,7 +792,16 @@ fn with_restore_budget(
                 return clock.run(decide);
             }
             decide()
-        });
+        };
+        let spawn = || std::thread::Builder::new().spawn_scoped(scope, task);
+        #[cfg(not(test))]
+        let owner = spawn();
+        #[cfg(test)]
+        let owner = if REFUSE_NEXT_RESTORE_THREAD.replace(false) {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        } else {
+            spawn()
+        };
         // Without a fresh thread the restore cannot get its own accessibility
         // budget. Forgo rather than retry on the caller's thread or panic.
         match owner {
@@ -875,6 +889,8 @@ impl ObligationParts {
 
 #[derive(Default)]
 struct HooksState {
+    #[cfg(any(windows, test))]
+    windows_picture: bool,
     report: Option<cerebellum_computer::dispatch::BracketReport>,
     parts: Option<ObligationParts>,
     cell: Option<Arc<RestoreCell>>,
@@ -895,8 +911,8 @@ struct HooksState {
 #[derive(Clone)]
 pub(crate) struct CellHooks(Arc<StdMutex<HooksState>>);
 
-/// A synthetic worker that unwinds before settling its deferred restore
-/// cannot prove that all input is up. Close the obligation without a write.
+/// If a fronting worker unwinds without settling its obligation, close the
+/// cell without writing focus. A restore already recorded is left alone.
 pub(super) struct ForgoFrontOnUnwind<'a>(pub(super) Option<&'a CellHooks>);
 
 impl Drop for ForgoFrontOnUnwind<'_> {
@@ -931,6 +947,13 @@ impl CellHooks {
             parts: Some(parts),
             ..HooksState::default()
         })))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn windows_picture(parts: ObligationParts) -> Self {
+        let hooks = Self::new(parts);
+        hooks.state().windows_picture = true;
+        hooks
     }
 
     #[cfg(windows)]
@@ -985,12 +1008,16 @@ impl CellHooks {
                 restore_ms: None,
             };
         };
-        #[cfg(not(windows))]
-        let decided = decide_with_restore_budget(&cell);
-        // Windows has no thread-local accessibility budget to reset. The
-        // bracket's owner can restore on the thread that requested the front.
-        #[cfg(windows)]
-        let decided = cell.decide_entered(crate::terminal_arbiter::fronting_now());
+        // The Windows picture owner joins a restore worker so a failed
+        // restore is recorded instead of unwinding the capture.
+        let scoped = !cfg!(windows);
+        #[cfg(any(windows, test))]
+        let scoped = scoped || self.state().windows_picture;
+        let decided = if scoped {
+            decide_with_restore_budget(&cell)
+        } else {
+            cell.decide_entered(crate::terminal_arbiter::fronting_now())
+        };
         self.state().decided = Some(decided);
         HookedRestore {
             restore: decided.restore,
