@@ -9,7 +9,8 @@
 
 use serde_json::{json, Value};
 use subc_protocol::{
-    scope::{ScopeAttributes, ScopeKind, ScopeStamp},
+    call_mode::CallMode,
+    scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp},
     BindIdentity, Frame, FrameType, Principal, RouteTarget,
 };
 use tokio::{sync::mpsc, time::Duration};
@@ -84,6 +85,53 @@ fn automation_facts(agent: &str) -> AcceptedBindFacts {
     facts.acts_as_agent = true;
     assert_eq!(crate::ability_use::agent(&facts), Some(agent));
     facts
+}
+
+fn codemode_facts(head_module: &str) -> AcceptedBindFacts {
+    let owner = Principal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    let head = AcceptedBindFacts::from_bind(
+        &BindIdentity::new("test", "catalog"),
+        Some(Principal::Reserved {
+            module_id: head_module.into(),
+        }),
+        None,
+        None,
+        &RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+    )
+    .with_scope(Some(
+        ScopeStamp::new(owner.clone(), "catalog-head", 1, ScopeKind::Head)
+            .with_owner_authorized(true)
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into()))),
+    ));
+    let mut run = AcceptedBindFacts::from_bind(
+        &BindIdentity::new("test", "catalog"),
+        Some(Principal::Reserved {
+            module_id: "basal".into(),
+        }),
+        None,
+        None,
+        &RouteTarget::ManagementSurface {
+            module_id: "cerebellum".into(),
+        },
+    )
+    .with_scope(Some(
+        ScopeStamp::new(owner.clone(), "catalog-run", 1, ScopeKind::Ephemeral)
+            .with_owner_authorized(true)
+            .with_attributes(
+                ScopeAttributes::new()
+                    .with_agent_id(Some(AGENT.into()))
+                    .with_run_id(Some("catalog-run".into())),
+            )
+            .with_parent(Some(ScopeParent::new(owner, "catalog-head", 1)))
+            .with_parent_state(Some(ParentState::Linked)),
+    ))
+    .with_codemode_head(&head);
+    run.call_mode = CallMode::Codemode;
+    run
 }
 
 /// Send one management request body on a route, returning the request bytes
@@ -248,6 +296,89 @@ async fn automations_and_guides_match_the_recorded_sample() {
     .unwrap();
     write_or_compare("guides.request", &frame_json(&request), write);
     write_or_compare("guides.reply", &frame_json(&frame.body), write);
+}
+
+#[tokio::test]
+async fn codemode_lists_its_own_agent_and_matches_the_recorded_sample() {
+    let write = std::env::var(WRITE_VECTORS).is_ok_and(|value| value == "1");
+    let home = Home::new();
+    let (_install, planes) = sample_planes(&home).await;
+    let facts = codemode_facts("prefrontal");
+    assert!(facts.flow_id.is_none());
+    assert_eq!(crate::ability_use::agent(&facts), Some(AGENT));
+    let (request, reply) = send(
+        &planes,
+        facts,
+        json!({"method": "ability_access.list", "params": {"agent_id": AGENT}}),
+    )
+    .await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+    let listed: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert!(listed["result"]["abilities"].is_array(), "{listed}");
+    write_or_compare("list.codemode.request", &frame_json(&request), write);
+    write_or_compare("list.codemode.reply", &frame_json(&reply.body), write);
+}
+
+#[tokio::test]
+async fn codemode_refuses_foreign_agents_and_non_list_methods() {
+    let home = Home::new();
+    let (_install, planes) = sample_planes(&home).await;
+    let facts = codemode_facts("prefrontal");
+    assert_eq!(crate::ability_use::agent(&facts), Some(AGENT));
+    for (method, params) in [
+        ("ability_access.list", json!({"agent_id": "another-agent"})),
+        ("ability_access.guides", json!({"agent_id": AGENT})),
+        (
+            "ability_access.get",
+            json!({"agent_id": AGENT, "ability": CALENDAR}),
+        ),
+        (
+            "ability_access.choices",
+            json!({"agent_id": AGENT, "ability": CALENDAR}),
+        ),
+        (
+            "ability_access.grant",
+            json!({"agent_id": AGENT, "ability": CALENDAR, "reach_digest": "sha256:test", "picks": {"calendar": ["picked"]}}),
+        ),
+        (
+            "ability_access.revoke",
+            json!({"agent_id": AGENT, "ability": CALENDAR}),
+        ),
+    ] {
+        let (_, reply) = send(
+            &planes,
+            facts.clone(),
+            json!({"method": method, "params": params}),
+        )
+        .await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap(),
+            json!({"outcome": "operator_authority_required"}),
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codemode_refuses_a_head_ineligible_for_ability_use() {
+    let home = Home::new();
+    let (_install, planes) = sample_planes(&home).await;
+    let facts = codemode_facts("broca");
+    // The runner may carry this head, but the stamp does not delegate agent authority.
+    assert!(facts.head_context().is_runner_head_route());
+    assert_eq!(crate::ability_use::agent(&facts), None);
+    let (_, reply) = send(
+        &planes,
+        facts,
+        json!({"method": "ability_access.list", "params": {"agent_id": AGENT}}),
+    )
+    .await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body).unwrap(),
+        json!({"outcome": "operator_authority_required"})
+    );
 }
 
 #[tokio::test]

@@ -62,17 +62,16 @@ enum Caller {
     Desktop,
     Phone,
     Prefrontal,
-    /// An Automations run, which may list only its own agent's abilities.
-    Automation,
+    /// A flow or codemode program run, which may list only its own agent's abilities.
+    AgentRun,
 }
 
 fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
-    // Automations admits a flow route the same way `ability_use` does: the
-    // daemon's scope stamp names the run's agent. `handle` then refuses a list
-    // for any other agent.
-    if facts.flow_id.is_some() {
+    // Use the same agent authority as `ability_use` without borrowing the
+    // linked head's operator authority. `handle` checks the requested agent.
+    if facts.flow_id.is_some() || facts.codemode_head.is_some() {
         return (method == LIST && crate::ability_use::agent(facts).is_some())
-            .then_some(Caller::Automation);
+            .then_some(Caller::AgentRun);
     }
     if facts
         .scope
@@ -81,7 +80,6 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
         || facts.acts_as_agent
         || facts.agent_project_id_attested
         || facts.call_mode != CallMode::Classic
-        || facts.codemode_head.is_some()
     {
         return None;
     }
@@ -372,7 +370,7 @@ pub(super) async fn handle(
         Some(caller) => match Params::parse(method, request) {
             Err(error) => Some(error),
             Ok(params)
-                if matches!(caller, Caller::Automation)
+                if matches!(caller, Caller::AgentRun)
                     && crate::ability_use::agent(facts) != Some(params.agent_id) =>
             {
                 // Another agent's abilities are as closed to a run as to any
@@ -518,8 +516,8 @@ async fn dispatch(
     let request = match caller {
         Caller::Desktop => PickRequest::DesktopChoices,
         Caller::Phone => PickRequest::PhoneChoices,
-        Caller::Prefrontal | Caller::Automation => {
-            unreachable!("prefrontal and automations are not admitted to choices")
+        Caller::Prefrontal | Caller::AgentRun => {
+            unreachable!("prefrontal and agent runs are not admitted to choices")
         }
     };
     let offer =
