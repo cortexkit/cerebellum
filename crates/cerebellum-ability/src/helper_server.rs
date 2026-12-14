@@ -1,4 +1,14 @@
-//! Wire contract shared by the host and the out-of-process ability helpers.
+//! Wire contract and synchronous dispatcher for the out-of-process ability helpers.
+
+mod dispatch;
+mod framing;
+#[cfg(unix)]
+mod unix;
+
+pub use dispatch::{Clock, Server, Setup, Store, SystemClock, STORE_LIMIT};
+pub use framing::{Transport, IDLE_LIMIT, REPLY_MAX, REQUEST_MAX};
+#[cfg(unix)]
+pub use unix::UnixTransport;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

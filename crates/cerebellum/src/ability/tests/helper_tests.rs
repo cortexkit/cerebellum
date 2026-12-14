@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
+    future::Future,
     io,
     path::Path,
     pin::Pin,
@@ -22,6 +23,8 @@ use tokio::{
 
 #[path = "helper_tests/offers.rs"]
 mod offers;
+#[path = "helper_tests/server.rs"]
+mod server;
 #[path = "helper_tests/wire.rs"]
 mod wire;
 
@@ -38,14 +41,18 @@ struct Config {
     commit: &'static str,
     start_error: bool,
     status: PermissionStatus,
+    status_delay: Duration,
     prompting: bool,
     hang: bool,
+    hang_call: bool,
     hang_after_proceed: bool,
     setup_status: Option<PermissionStatus>,
     fault: Fault,
     unverified_at: Option<&'static str>,
+    timeout_at: Option<&'static str>,
     result: Value,
     choice_replies: VecDeque<Option<Value>>,
+    choice_delay: Duration,
     stop_at_prompt: Option<Arc<TerminalArbiter>>,
 }
 
@@ -55,14 +62,18 @@ impl Default for Config {
             commit: "same-commit",
             start_error: false,
             status: PermissionStatus::Granted,
+            status_delay: Duration::ZERO,
             prompting: false,
             hang: false,
+            hang_call: false,
             hang_after_proceed: false,
             setup_status: None,
             fault: Fault::None,
             unverified_at: None,
+            timeout_at: None,
             result: json!({"items":[]}),
             choice_replies: VecDeque::new(),
+            choice_delay: Duration::ZERO,
             stop_at_prompt: None,
         }
     }
@@ -113,6 +124,7 @@ impl Launcher for FakeLauncher {
                 input: vec![],
                 output: VecDeque::new(),
                 eof: false,
+                reply_delay: None,
                 stop_after_read: None,
             };
             channel.reply(Reply::Hello {
@@ -164,6 +176,7 @@ struct FakeChannel {
     input: Vec<u8>,
     output: VecDeque<u8>,
     eof: bool,
+    reply_delay: Option<Pin<Box<tokio::time::Sleep>>>,
     stop_after_read: Option<Arc<TerminalArbiter>>,
 }
 impl FakeChannel {
@@ -171,6 +184,12 @@ impl FakeChannel {
         let body = serde_json::to_vec(&reply).unwrap();
         self.output.extend((body.len() as u32).to_be_bytes());
         self.output.extend(body);
+    }
+
+    fn delay_reply(&mut self, delay: Duration) {
+        if !delay.is_zero() {
+            self.reply_delay = Some(Box::pin(tokio::time::sleep(delay)));
+        }
     }
 
     fn request(&mut self, request: Value) {
@@ -198,8 +217,15 @@ impl FakeChannel {
             });
             return;
         }
+        if config.timeout_at == Some(method) {
+            self.reply(Reply::Error {
+                code: ErrorCode::AbilitySourceTimeout,
+            });
+            return;
+        }
         match method {
             "status" if !config.hang => {
+                self.delay_reply(config.status_delay);
                 let tokens: Vec<Token> = serde_json::from_value(request["tokens"].clone()).unwrap();
                 self.reply(Reply::Status {
                     tokens: tokens
@@ -229,10 +255,11 @@ impl FakeChannel {
             "choices" => {
                 let result = self.fake.config.lock().unwrap().choice_replies.pop_front();
                 if let Some(value) = result.unwrap_or(Some(config.result)) {
+                    self.delay_reply(config.choice_delay);
                     self.reply(Reply::Result { value });
                 }
             }
-            "call" => self.reply(Reply::Result {
+            "call" if !config.hang_call => self.reply(Reply::Result {
                 value: config.result,
             }),
             _ => {}
@@ -243,11 +270,17 @@ impl FakeChannel {
 impl AsyncRead for FakeChannel {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if self.fake.hold_reply.load(Ordering::SeqCst) {
             return Poll::Pending;
+        }
+        if let Some(delay) = self.reply_delay.as_mut() {
+            if delay.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.reply_delay = None;
         }
         if self.output.is_empty() {
             return if self.eof {
@@ -1022,6 +1055,97 @@ async fn helper_choices_repage_with_accounts_and_fail_closed_on_invalid_pages() 
     let response = body(&reserved(&planes, request).await);
     assert_eq!(response["code"], "ability_source_timeout");
     assert!(response.get("choices").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_slow_preflight_leaves_only_the_remaining_source_budget_for_a_stalled_call() {
+    let (planes, fake) = fixture_helper(Config {
+        status_delay: Duration::from_secs(7),
+        hang_call: true,
+        ..Default::default()
+    });
+    let before = Instant::now();
+    assert_refusal(
+        &reserved(&planes, list(Token::Contacts, 10)).await,
+        "ability_source_timeout",
+    );
+    assert_eq!(Instant::now() - before, SOURCE_LIMIT);
+    let frames = fake.frames.lock().unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["method"], "status");
+    assert_eq!(frames[1]["method"], "call");
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_delayed_choice_pages_share_one_source_budget() {
+    use cerebellum_ability::page::{build_choices_page, ScopeChoice};
+
+    let token = Token::Contacts;
+    let choices = ["a", "b"].map(|id| ScopeChoice {
+        id: id.into(),
+        label: id.into(),
+        kind: Some(cerebellum_ability::items::GroupKind::Group),
+        account: None,
+    });
+    let first = build_choices_page(token, "group", Some(1), None, choices.clone()).unwrap();
+    let cursor = first.next_cursor.clone().unwrap();
+    let second = build_choices_page(token, "group", Some(1), Some(&cursor), choices).unwrap();
+    let (planes, fake) = fixture_helper(Config {
+        choice_replies: [
+            Some(serde_json::to_value(first).unwrap()),
+            Some(serde_json::to_value(second).unwrap()),
+        ]
+        .into(),
+        choice_delay: Duration::from_secs(6),
+        ..Default::default()
+    });
+    let before = Instant::now();
+    let request = json!({"method":SCOPE_CHOICES,"params":{"token":token,"key":"group"}});
+    assert_refusal(&reserved(&planes, request).await, "ability_source_timeout");
+    assert_eq!(Instant::now() - before, SOURCE_LIMIT);
+    let frames = fake.frames.lock().unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["method"], "status");
+    assert_eq!(frames[1]["method"], "choices");
+    assert_eq!(frames[1]["cursor"], Value::Null);
+    assert_eq!(frames[2]["method"], "choices");
+    assert_eq!(frames[2]["cursor"], cursor);
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_timeout_retires_the_channel_and_the_next_request_requires_a_fresh_hello() {
+    let (planes, fake) = fixture_helper(Config {
+        timeout_at: Some("call"),
+        ..Default::default()
+    });
+    assert_refusal(
+        &reserved(&planes, list(Token::Contacts, 10)).await,
+        "ability_source_timeout",
+    );
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.kills.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.reaps.load(Ordering::SeqCst), 1);
+    {
+        let mut config = fake.config.lock().unwrap();
+        config.timeout_at = None;
+        config.commit = "different-build";
+    }
+    assert_refusal(
+        &reserved(&planes, setup_request(Token::Contacts)).await,
+        "helper_revision_mismatch",
+    );
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        fake.frames.lock().unwrap().len(),
+        2,
+        "new hello must pass before dispatch"
+    );
+    *fake.config.lock().unwrap() = Config::default();
+    assert_eq!(
+        body(&reserved(&planes, setup_request(Token::Contacts)).await),
+        json!({"state":"granted"})
+    );
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

@@ -13,12 +13,9 @@ use tokio::{
 use crate::{ability_source::UnitKind, terminal_arbiter::TerminalArbiter};
 
 pub use cerebellum_ability::helper_server::{
-    ErrorCode, PermissionStatus, Reply, Request, TokenStatus,
+    ErrorCode, PermissionStatus, Reply, Request, TokenStatus, IDLE_LIMIT, REPLY_MAX, REQUEST_MAX,
 };
 
-pub const REQUEST_MAX: usize = 256 * 1024;
-pub const REPLY_MAX: usize = 4 * 1024 * 1024;
-pub const IDLE_LIMIT: Duration = Duration::from_secs(30);
 const STOP_POLL: Duration = Duration::from_millis(250);
 
 pub type HelperFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
