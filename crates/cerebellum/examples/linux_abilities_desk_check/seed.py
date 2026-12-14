@@ -1,8 +1,13 @@
 """Embedded fixture writer; only the approved Rust probe starts this helper."""
 
+import os
 import re
 import sys
 from threading import Timer
+
+# Running this file directly would bypass the Rust probe's cleanup guard.
+if sys.argv[0] != "-c" or os.environ.get("CK_DESK_PROBE_APPROVED") != "1":
+    sys.exit(2)
 
 try:
     import gi
