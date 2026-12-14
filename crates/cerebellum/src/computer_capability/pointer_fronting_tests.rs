@@ -949,26 +949,79 @@ async fn pointer_audit_missing_terminal_closes_reservation_without_posts() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pointer_audit_lock_timeout_closes_reservation_without_posts() {
-    let (rig, image_id) = fixture().await;
-    let lock = rig
+async fn pointer_audit_stalled_writer_closes_timed_out_reservation_without_posts() {
+    use crate::test_support::HANG_GUARD;
+    use cerebellum_computer::audit::{AuditShutdown, AuditWriter};
+    use cerebellum_core::journal::LifecycleState;
+
+    let (mut rig, image_id) = fixture().await;
+    let shutdown = Arc::new(AuditShutdown::default());
+    Arc::get_mut(&mut rig.plane).unwrap().audit =
+        AuditWriter::with_shutdown(support::audit(), shutdown.clone());
+    let _lock = rig
         .lock
         .take(&crate::CancelHandle::pending())
         .await
         .unwrap();
-    let reply = rig
-        .call_under(
-            &under_terminal(),
-            "computer.takeover_click",
-            json!({"image_id":image_id,"x":10,"y":20}),
-        )
-        .await;
+    // Keep virtual time still until the native writer has acknowledged the
+    // reserve and reached the next job. Otherwise a timer can beat either one.
+    let (ready, setup) = std::sync::mpsc::channel::<()>();
+    let clock_hold = tokio::task::spawn_blocking(move || setup.recv_timeout(HANG_GUARD));
+    let caller = rig.clone();
+    let call = tokio::spawn(async move {
+        caller
+            .call_under(
+                &under_terminal(),
+                "computer.takeover_click",
+                json!({"image_id":image_id,"x":10,"y":20}),
+            )
+            .await
+    });
+    wait_for_one_pre_dispatch_reservation(&rig).await;
+    let (entering, entered) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let barrier = rig.plane.audit.request(move |audit| {
+        entering.send(audit.journal().next_sequence() - 1).unwrap();
+        stalled.recv_timeout(HANG_GUARD).unwrap();
+        Ok(())
+    });
+    let reserved_id = tokio::time::timeout(HANG_GUARD, entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // End the native acknowledgment wait, but leave the writer blocked as
+    // the fronting lock times out and queues the reservation's rejection.
+    shutdown.stop_waiting();
+    ready.send(()).unwrap();
+    clock_hold.await.unwrap().unwrap();
+    let reply = tokio::time::timeout(HANG_GUARD, call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["outcome"], "audit_unavailable", "{reply}");
+    assert!(rig.screen.log().is_empty());
+
+    release.send(()).unwrap();
+    barrier.receive().await.unwrap();
+    let (reserved, committed, lifecycle) = rig
+        .plane
+        .audit
+        .request(move |audit| {
+            Ok((
+                audit.journal().active_pre_dispatch_count(),
+                audit.journal().unfinalized_dispatch_count(),
+                audit.read_obligation_audit(reserved_id)?.lifecycle,
+            ))
+        })
+        .receive()
+        .await
+        .unwrap();
     assert_eq!(
-        reply["fronting"]["not_fronted_reason"], "fronting_busy",
-        "{reply}"
+        (reserved, committed, lifecycle),
+        (0, 0, LifecycleState::Rejected)
     );
-    assert_no_action_reservation(&rig);
-    drop(lock);
+    assert!(rig.screen.log().is_empty());
 }
 
 #[tokio::test]
@@ -1038,7 +1091,7 @@ async fn wait_for_one_pre_dispatch_reservation(rig: &Rig) {
             .unwrap()
             != 1
         {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
