@@ -87,6 +87,13 @@ On Windows, a program running as you can also open some of Chrome's and
 cerebellum's own background threads, the ones Windows and its libraries start,
 and change what they run.
 
+Windows browser-profile re-approval relies on the local saved consent card and
+pending preview. A program running as you, including in another logon session
+of your account, can change both files. The preview digest detects a mismatch
+between the files; it does not authenticate them against your own account,
+which can already rewrite the profile registry. The permission checks are a
+boundary between accounts, not between logon sessions of the same account.
+
 ### Mouse takeover on Linux (X11)
 
 When you approve a takeover click, drag or scroll on an X11 desktop, two limits
