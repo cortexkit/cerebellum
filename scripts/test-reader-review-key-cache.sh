@@ -9,7 +9,9 @@ trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 # Use the real build script in a small Cargo workspace so this checks Cargo's
 # cached build-script output, not just a fresh invocation of its stale check.
 cd "$scratch"
-cp -R "$here/../crates" "$here" .
+# The build script's reviewed paths include .github/workflows/release.yml;
+# Cargo reruns a build script on every build while a watched path is missing.
+cp -R "$here/../crates" "$here" "$here/../.github" .
 cat > Cargo.toml <<'EOF'
 [workspace]
 members = ["crates/cerebellum"]

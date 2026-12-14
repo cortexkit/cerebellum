@@ -49,8 +49,12 @@ fn bind_macos_ability_readers_review() {
 
 /// The paths the macOS readers review covers. A change to any of them after
 /// the reviewed commit makes the key stale: the build refuses it until the
-/// changed code is reviewed and a new key is minted.
+/// changed code is reviewed and a new key is minted. The cerebellum
+/// integration test `readers_review_inventory` derives the files that can
+/// change the readers from the code and fails unless each is listed here or
+/// exempted there with a reason.
 const READERS_REVIEWED_PATHS: &[&str] = &[
+    ".github/workflows/release.yml",
     "Cargo.toml",
     "Cargo.lock",
     "crates/build-provenance.rs",
@@ -74,10 +78,20 @@ const READERS_REVIEWED_PATHS: &[&str] = &[
     "crates/cerebellum/src/ability_helper.rs",
     "crates/cerebellum/src/ability_helper",
     "crates/cerebellum/src/ability_source.rs",
+    "crates/cerebellum/src/ability_use.rs",
+    "crates/cerebellum/src/ability_use",
+    "crates/cerebellum/src/grant_enforcement.rs",
+    "crates/cerebellum/src/management_dispatch/ability_access.rs",
+    "crates/cerebellum/src/management_dispatch/ability_access",
+    "crates/cerebellum/src/planes.rs",
     "crates/cerebellum/src/terminal_arbiter.rs",
     "crates/cerebellum/src/terminal_arbiter",
     "scripts/desk-build-abilities.sh",
     "scripts/release-build.sh",
+    "scripts/release/check-helper-image.sh",
+    "scripts/release/helper-cargo-tree-fda.txt",
+    "scripts/release/helper-cargo-tree-pim.txt",
+    "scripts/release/macos-sign-notarize.sh",
     "scripts/release/verify-assets.sh",
     "scripts/stage.sh",
 ];
