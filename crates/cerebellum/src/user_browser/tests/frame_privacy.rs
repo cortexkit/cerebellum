@@ -29,6 +29,44 @@ pub(super) fn picture_rects(command: &Value, moving: bool, result_index: usize) 
 }
 
 #[tokio::test]
+async fn revision_thirteen_refuses_before_reading_hidden_frame_rectangles() {
+    let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
+    let tab = fixture.claim(1).await;
+    fixture.state.lock().unwrap().extension_revision = Some(Some(13));
+
+    let (reply, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"screenshot","tab":tab}),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+    assert_eq!(reply["detail"]["extension_revision"], 13, "{reply}");
+    assert_eq!(reply["detail"]["required_revision"], 14, "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(
+        reply["remedy"].as_str().unwrap().contains("reload"),
+        "{reply}"
+    );
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(
+        state
+            .commands
+            .iter()
+            .filter(|plan| plan["action"] == "status")
+            .count(),
+        1
+    );
+    assert!(state.commands.iter().all(|plan| {
+        plan["commands"].as_array().into_iter().flatten().all(|step| {
+            step["method"] != "Extension.frameRects"
+        })
+    }));
+}
+
+#[tokio::test]
 async fn unapproved_frame_is_hidden_across_text_modes_and_filters() {
     let fixture = Fixture::new();
     {

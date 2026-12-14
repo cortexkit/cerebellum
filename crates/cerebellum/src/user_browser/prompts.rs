@@ -73,6 +73,7 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
             );
         }
     }
+    revision::require_revision(context, revision::PRESENT_MIN_REVISION).await?;
     context
         .planes
         .browser

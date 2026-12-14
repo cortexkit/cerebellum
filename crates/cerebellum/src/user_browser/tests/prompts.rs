@@ -81,6 +81,25 @@ async fn reads_report_visible_top_document_credential_prompts() {
 }
 
 #[tokio::test]
+async fn revision_thirteen_refuses_present_before_dispatch() {
+    let f = Fixture::new();
+    let tab = f.claim(1).await;
+    f.state.lock().unwrap().extension_revision = Some(Some(13));
+
+    let reply = call(&f, &tab, "present").await;
+    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+    assert_eq!(reply["detail"]["extension_revision"], 13, "{reply}");
+    assert_eq!(reply["detail"]["required_revision"], 14, "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(
+        reply["remedy"].as_str().unwrap().contains("reload"),
+        "{reply}"
+    );
+    assert!(sent(&f, "present").is_empty());
+    assert_eq!(sent(&f, "status").len(), 1);
+}
+
+#[tokio::test]
 async fn explicit_handoff_blocks_only_actions_until_resumed_or_the_prompt_clears() {
     let f = Fixture::new();
     let tab = f.claim(1).await;

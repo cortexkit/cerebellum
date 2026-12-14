@@ -44,7 +44,7 @@ async fn input_inner(
         return Err(read_again(false));
     }
     let (mut identity, frame, position) = if action == "click_point" {
-        require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
+        revision::require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
         let image = snapshot
             .image
             .as_ref()
@@ -412,9 +412,9 @@ async fn input_inner(
                 Some("number" | "email")
             ));
     if keyboard {
-        require_revision(context, revision::PAINT_INPUT_MIN_REVISION).await?;
+        revision::require_revision(context, revision::PAINT_INPUT_MIN_REVISION).await?;
     } else if action == "click" && physical_input {
-        require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
+        revision::require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
     }
     if physical_input {
         input_document(context, tab, &snapshot, false).await?;
@@ -813,25 +813,6 @@ async fn input_inner(
         }
     }
     Ok(reply)
-}
-
-async fn require_revision(context: &Context<'_>, required: u64) -> Result<(), Value> {
-    // The following plans are bound to this same bridge connection. A reload
-    // between this read and input cannot substitute an older extension.
-    let (status, _) = invoke(
-        context.bridge(),
-        context.route,
-        &context.cancel,
-        "status",
-        json!({}),
-        Some(context.connection),
-    )
-    .await?;
-    let found = status["extension_revision"].as_u64();
-    if !found.is_some_and(|revision| revision >= required) {
-        return Err(extension_revision_mismatch(found, Some(false), required));
-    }
-    Ok(())
 }
 
 fn download_url_matches(declared: &str, observed: &str) -> bool {

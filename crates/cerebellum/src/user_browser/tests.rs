@@ -881,6 +881,11 @@ fn execute(
         .clone()
         .unwrap_or_else(|| tab.url.clone());
     let commands = command["commands"].as_array().unwrap();
+    if command.get("navigation_guard").is_some()
+        && matches!(state.extension_revision, Some(Some(revision)) if revision < 14)
+    {
+        return Err("invalid_plan".into());
+    }
     let native_selection = commands
         .iter()
         .any(|command| command["method"] == input::NATIVE_SELECT_METHOD);

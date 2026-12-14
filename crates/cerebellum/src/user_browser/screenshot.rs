@@ -30,6 +30,7 @@ pub(super) async fn capture(
         .iter()
         .filter_map(|(id, name)| name.as_ref().map(|_| id))
         .collect();
+    revision::require_revision(context, revision::FRAME_RECTS_MIN_REVISION).await?;
     let rect_params = json!({
         "frames":document.frames.iter().map(|frame| (&frame.frame_id, &frame.loader_id)).collect::<Vec<_>>(),
         "hidden":roots,
