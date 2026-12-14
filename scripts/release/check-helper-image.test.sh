@@ -8,7 +8,8 @@ root=$(cd "$here/../.." && pwd)
 cd "$root"
 checker="$here/check-helper-image.sh"
 scratch=$(mktemp -d /tmp/ckdev-helper-image.XXXXXX)
-trap 'rm -rf -- "$scratch"' EXIT
+source "$here/../lib/fail-closed-exit.sh"
+trap 'fail_closed_exit rm -rf -- "$scratch"' EXIT
 
 printf 'fn main() {}\n' > "$scratch/fixture.rs"
 pim_info="$root/crates/cerebellum-ability-pim/Info.plist"
