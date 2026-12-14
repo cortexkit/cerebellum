@@ -71,7 +71,7 @@ function debuggerPipe(browser, navigation) {
   };
 }
 
-test("Chrome cross-origin iframe has verified screenshot pixels and rejects a transform", { timeout: 25_000 }, async t => {
+test("Chrome masks cross-origin iframe border boxes and refuses animation or oscillation", { timeout: 25_000 }, async t => {
   assert.equal(process.env.GITHUB_ACTIONS, "true");
   assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
   const fixture = process.env.CK_FRAME_MASK_FIXTURE;
@@ -115,7 +115,30 @@ test("Chrome cross-origin iframe has verified screenshot pixels and rejects a tr
   const whole = (await shot(0, 0, 100)).data;
   const region = (await shot(45, 45, 50)).data;
   assert.deepEqual(await screenshotFrameRects(frames, expected), before);
-  await send("Runtime.evaluate", { expression: "document.querySelector('iframe').style.transform='rotate(5deg)'" });
+  await send("Runtime.evaluate", { expression: "document.querySelector('iframe').style.transform='translateX(15px)'" });
+  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, [[35, 20, 85, 70]]);
+  await screenshotFrameRects(frames, expected);
+
+  await send("Runtime.evaluate", { expression: "{ const animation = document.querySelector('iframe').animate([{opacity:1},{opacity:0}], 30000); animation.pause(); globalThis.fixtureAnimation = animation; }" });
   await assert.rejects(screenshotFrameRects(frames, expected), { reason: "screenshot_not_ready" });
+  await send("Runtime.evaluate", { expression: `{
+    globalThis.fixtureAnimation.cancel();
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('iframe { left: 20px !important; }');
+    document.adoptedStyleSheets = [sheet];
+    const rule = sheet.cssRules[0];
+    let right = false;
+    function move() {
+      right = !right;
+      rule.style.setProperty('left', right ? '20px' : '90px', 'important');
+      requestAnimationFrame(move);
+    }
+    requestAnimationFrame(move);
+  }` });
+  await assert.rejects(async () => {
+    await screenshotFrameRects(frames, expected);
+    await shot(0, 0, 150);
+    await screenshotFrameRects(frames, expected);
+  }, { reason: "screenshot_not_ready" });
   await writeFile(fixture, JSON.stringify({ whole, region }));
 });

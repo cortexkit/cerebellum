@@ -10,7 +10,7 @@ const mappings = [
 ];
 const expected = { frames: mappings.map(frame => [frame.frame_id, frame.loader_id]), hidden: ["child"] };
 
-function fixture({ complete = true, unknownOwner = false, unverifiable = false, rotated = false } = {}) {
+function fixture({ complete = true, unknownOwner = false, unverifiable = false, rotated = false, animated = false } = {}) {
   return {
     state: { tabId: 7 },
     sessions: new Map([["oop", { tabId: 7, sessionId: "oop" }]]),
@@ -18,6 +18,8 @@ function fixture({ complete = true, unknownOwner = false, unverifiable = false, 
     guard: async () => {},
     async send(target, method, params) {
       switch (method) {
+        case "Animation.enable": return {};
+        case "Runtime.evaluate": return { result: { value: !animated } };
         case "DOM.enable": return {};
         case "DOM.getFrameOwner": return { backendNodeId: params.frameId === "parent" ? 81 : 82 };
         case "DOM.getFlattenedDocument": return { nodes: [
@@ -28,7 +30,7 @@ function fixture({ complete = true, unknownOwner = false, unverifiable = false, 
         case "Page.createIsolatedWorld": return { executionContextId: 44 };
         case "DOM.resolveNode": return { object: { objectId: String(params.backendNodeId) } };
         case "Runtime.callFunctionOn": return { result: { value: unverifiable ? null : params.objectId === "81"
-          ? [10, 20, 200, 300, 12, 23] : [1, 2, 45, 50, 1, 2] } };
+          ? [10, 20, 200, 300, 12, 23, rotated] : [1, 2, 45, 50, 1, 2, false] } };
         default: assert.fail(method);
       }
     },
@@ -41,10 +43,16 @@ test("frame rectangles translate nested layout coordinates across debugger sessi
 });
 
 test("screenshot geometry refuses incomplete, changed, or unverifiable frames", async () => {
-  for (const options of [{ complete: false }, { unknownOwner: true }, { unverifiable: true }, { rotated: true }]) {
+  for (const options of [{ complete: false }, { unknownOwner: true }, { unverifiable: true }]) {
     await assert.rejects(screenshotFrameRects(fixture(options), expected), { reason: "screenshot_not_ready" });
   }
   await assert.rejects(screenshotFrameRects(fixture(), { ...expected, frames: [["root", "r"]] }), { reason: "screenshot_not_ready" });
+});
+
+test("masked geometry checks for paused activity and masks the full transformed outer owner", async () => {
+  await assert.rejects(screenshotFrameRects(fixture({ animated: true }), expected), { reason: "screenshot_not_ready" });
+  const { rects } = await screenshotFrameRects(fixture({ rotated: true }), expected);
+  assert.deepEqual(rects, [[10, 20, 200, 300]]);
 });
 
 test("the screenshot geometry command admits only frame identities", () => {

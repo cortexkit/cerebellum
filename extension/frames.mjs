@@ -45,9 +45,11 @@ export class Frames {
     this.pending = new Set();
     this.failures = new Set();
     this.layoutRevision = 0;
+    this.animationRevision = 0;
     this.listener = (source, method, params) => {
       if (source.tabId !== state.tabId || source.sessionId && ![...this.sessions.values()].some(session => session.sessionId === source.sessionId)) return;
       if (layoutChanges.has(method)) this.layoutRevision++;
+      if (method === "Animation.animationStarted") this.animationRevision++;
       if (method === "Target.detachedFromTarget") {
         this.navigationGuard?.forget(params.sessionId);
         for (const [id, session] of this.sessions) if (session.sessionId === params.sessionId) this.sessions.delete(id);

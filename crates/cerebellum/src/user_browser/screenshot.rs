@@ -122,14 +122,7 @@ pub(super) async fn capture(
         for read in [&capture.results[0], &capture.results[4]] {
             check_screenshot_viewport(viewport, &read["cssVisualViewport"])?;
         }
-        if capture.results[1] != capture.results[3] {
-            return Err(geometry_unavailable());
-        }
-        let rects: Vec<[f64; 4]> = serde_json::from_value(capture.results[1]["rects"].clone())
-            .map_err(|_| geometry_unavailable())?;
-        if rects.len() != roots.len() {
-            return Err(geometry_unavailable());
-        }
+        let rects = masking_rects(&capture.results[1], &capture.results[3], roots.len())?;
         // Chrome normally returns PNG data without a CSS rectangle; the bitmap
         // alone cannot prove its offset. If a rectangle is supplied it must
         // describe the requested clip, independent of the PNG's resolution.
@@ -197,6 +190,31 @@ pub(super) async fn capture(
         ));
     }
     Ok(reply)
+}
+
+pub(super) fn masking_rects(
+    before: &Value,
+    after: &Value,
+    count: usize,
+) -> Result<Vec<[f64; 4]>, Value> {
+    if before["mappings"] != after["mappings"]
+        || before["layout_revision"] != after["layout_revision"]
+    {
+        return Err(geometry_unavailable());
+    }
+    let read = |reply: &Value| {
+        let rects: Vec<[f64; 4]> =
+            serde_json::from_value(reply["rects"].clone()).map_err(|_| geometry_unavailable())?;
+        if rects.len() != count {
+            return Err(geometry_unavailable());
+        }
+        Ok(rects)
+    };
+    let mut rectangles = read(before)?;
+    // Both samples may cover different pixels. Paint their union; neither
+    // endpoint is a compositor observation of the capture itself.
+    rectangles.extend(read(after)?);
+    Ok(rectangles)
 }
 
 fn paint_png(

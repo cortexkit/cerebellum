@@ -284,7 +284,8 @@ not send input or establish a new interaction baseline.
 
 For input and navigation plans, the adapter sends `navigation_guard` with
 `origins` and `domains` arrays, a `settle:{ms,quiet_ms}` bound,
-`fail_closed_on_cancel:true` (required as of revision 15), and optionally
+`fail_closed_on_cancel:true` to reject extensions that release unchecked pauses
+during cancellation, and optionally
 `public_sites:{rules,excluded_suffixes}`. The latter supplies the adapter's
 pinned public suffix rules and excluded DNS suffixes for an AllSites grant.
 The extension enables request-stage CDP `Fetch` for `Document` on that tab
@@ -298,9 +299,11 @@ the debugger detaches, without waiting for settle. The reply reports
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved
 iframe in each hidden branch. The adapter verifies its live frame inventory and
 layout owners, then returns top-viewport CSS rectangles for the named frames.
-The paired reads around screenshot capture must agree, including the observed
-DOM mutation counter. Cerebellum paints the returned rectangles on the PNG.
-The adapter does not hide or alter elements in the person's tab.
+For a masked screenshot the adapter checks for animation and samples frame
+geometry across the capture. The two frame maps and observed DOM mutation
+counters must agree. Cerebellum paints both sets of border boxes on the PNG.
+The adapter does not hide or alter page elements, and a geometry sample is not
+atomic with the composited image.
 
 User-browser scroll plans enable focus emulation immediately before
 `DOM.scrollIntoViewIfNeeded`, then wait 2,000 ms before reading layout metrics.

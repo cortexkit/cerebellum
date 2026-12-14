@@ -16,6 +16,7 @@
 // Revision 14 presents a claimed tab to the person.
 // Revision 14 verifies connected public peers for all-public-sites grants.
 // Revision 15 keeps checking paused document requests during cancel cleanup.
+// Revision 15 samples hidden iframe bounds across screenshot capture.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 15;

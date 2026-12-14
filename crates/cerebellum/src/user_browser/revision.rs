@@ -19,7 +19,7 @@ pub(super) const SETTLE_MIN_REVISION: u64 = 11;
 pub(super) const PAINT_INPUT_MIN_REVISION: u64 = 11;
 pub(super) const VERIFIED_CLICK_MIN_REVISION: u64 = 13;
 pub(super) const NAVIGATION_GUARD_MIN_REVISION: u64 = 15;
-pub(super) const FRAME_RECTS_MIN_REVISION: u64 = 14;
+pub(super) const FRAME_RECTS_MIN_REVISION: u64 = 15;
 pub(super) const PRESENT_MIN_REVISION: u64 = 14;
 pub(super) const DOCUMENT_PEERS_MIN_REVISION: u64 = 14;
 
