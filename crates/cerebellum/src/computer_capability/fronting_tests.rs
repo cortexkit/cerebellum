@@ -2790,20 +2790,22 @@ async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::Terminal
     let desk = installed_desk(true);
     let mut second_copy = desk.state().installed.apps[0].clone();
     second_copy.path = "/Users/fixture/Applications/Safari.app".into();
+    let executable_path = second_copy.path.join("Contents/MacOS/Safari");
     desk.state().installed.apps.push(second_copy);
     desk.state().running_instances = vec![RunningAppInstance {
         process: support::grant(),
-        executable_path: PathBuf::from("/Applications/Safari.app/Contents/MacOS/Safari"),
+        executable_path,
     }];
     let rig = rig_with(AppUse::Foreground, desk, management);
     let stopping = terminal.clone();
     rig.screen.state().after_granted_front = Some(support::DeskHook(Arc::new(move || {
         assert!(stopping.stop(crate::TerminalCause::Cancelled));
     })));
-    rig.call_under(&terminal, "computer.open_app", json!({"target":"Safari"}))
+    let work_reply = rig
+        .call_under(&terminal, "computer.open_app", json!({"target":"Safari"}))
         .await;
 
-    assert_eq!(rig.screen.log(), ["front:4242"]);
+    assert_eq!(rig.screen.log(), ["front:4242"], "{work_reply}");
     assert!(rig.desk.state().opens.is_empty());
     let reply = terminal.chosen_body_for_test().unwrap();
     assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
