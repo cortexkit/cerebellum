@@ -16,7 +16,8 @@ const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/computer_capability/linux_p
 const MACOS_PEER_TEST: &str = "cerebellum-macos/src/peer_attestation.rs";
 const HARDENED_PEER_SIGN: &str = r#"
     Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-", "--options", "runtime"])
+        .args(["--force", "--sign", "-", "--options", "runtime", "--entitlements",])
+        .arg(&plist)
         .arg(&signed)
         .output()
 "#;
@@ -601,9 +602,11 @@ fn macos_peer_fixture_approval_is_tied_to_its_own_copied_image() {
         if hardened {
             let signed = directory.join("hardened-peer");
             std::fs::copy(&executable, &signed).unwrap();
+            let plist = directory.join("entitlements.plist");
+            std::fs::write(&plist, entitlements).unwrap();
             let output = Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-", "--options", "runtime"])
-                .arg(&signed).output().unwrap();
+                .args(["--force", "--sign", "-", "--options", "runtime", "--entitlements",])
+                .arg(&plist).arg(&signed).output().unwrap();
             executable = signed;
         }
         Command::new(executable).args([

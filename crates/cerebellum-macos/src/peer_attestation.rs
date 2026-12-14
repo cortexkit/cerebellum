@@ -913,7 +913,7 @@ mod tests {
     /// version must fail even when its PID still names a live process.
     #[test]
     fn this_macos_passes_the_audit_token_code_status_canary() {
-        let mut peer = SocketPeer::start_with_runtime(true);
+        let mut peer = SocketPeer::start_with_runtime(true, NO_ENTITLEMENTS);
         let token = local_socket_peer_audit_token(&peer.stream).unwrap();
         assert_eq!(token[TOKEN_PID], peer.child.id());
         let flags = code_status_flags(token).unwrap();
@@ -928,6 +928,52 @@ mod tests {
         peer.child.kill().unwrap();
         peer.child.wait().unwrap();
         assert!(code_status_flags(token).is_err());
+    }
+
+    const NO_ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict/></plist>
+"#;
+    const GET_TASK_ALLOW_ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>
+"#;
+
+    /// The get-task-allow refusal is checked against the kernel, not against
+    /// a value the test shares with the code. A hardened copy signed with the
+    /// entitlement must report bit 0x4 (xnu's CS_GET_TASK_ALLOW) and be
+    /// refused; the same copy signed without it must pass the flag checks.
+    /// Revalidate with the other code-status canaries on each macOS version.
+    #[test]
+    fn this_macos_reports_get_task_allow_and_the_parent_check_refuses_it() {
+        let live_flags = |entitlements| {
+            let peer = SocketPeer::start_with_runtime(true, entitlements);
+            let peer_token = local_socket_peer_audit_token(&peer.stream).unwrap();
+            assert_eq!(peer_token[TOKEN_PID], peer.child.id());
+            code_status_flags(peer_token).unwrap()
+        };
+        let parent = |flags| {
+            parent_check_with_flags(
+                OWN,
+                &[42, 42],
+                Ok(token(42, 5)),
+                Ok(flags),
+                Ok(RequirementCheck::Satisfied),
+            )
+        };
+
+        let debuggable = live_flags(GET_TASK_ALLOW_ENTITLEMENTS);
+        assert_ne!(debuggable & 0x4, 0, "{debuggable:#x}");
+        assert_ne!(debuggable & CS_RUNTIME, 0, "{debuggable:#x}");
+        assert_eq!(debuggable & CS_DEBUGGED, 0, "{debuggable:#x}");
+        assert!(matches!(
+            parent(debuggable),
+            (Err(ParentPeerError::GetTaskAllow), false)
+        ));
+
+        let plain = live_flags(NO_ENTITLEMENTS);
+        assert_eq!(plain & 0x4, 0, "{plain:#x}");
+        assert!(matches!(parent(plain), (Ok(()), true)));
     }
 
     /// The live flag reading works on this macOS. Cargo leaves this test
@@ -1002,10 +1048,12 @@ mod tests {
 
     impl SocketPeer {
         fn start() -> Self {
-            Self::start_with_runtime(false)
+            Self::start_with_runtime(false, NO_ENTITLEMENTS)
         }
 
-        fn start_with_runtime(hardened: bool) -> Self {
+        /// `entitlements` is the plist signed into the hardened copy; it is
+        /// unused when `hardened` is false.
+        fn start_with_runtime(hardened: bool, entitlements: &str) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             // A short path avoids sockaddr_un's small path limit on macOS.
             let directory = PathBuf::from(format!(
@@ -1025,8 +1073,18 @@ mod tests {
             if hardened {
                 let signed = directory.join("hardened-peer");
                 std::fs::copy(&executable, &signed).unwrap();
+                let plist = directory.join("entitlements.plist");
+                std::fs::write(&plist, entitlements).unwrap();
                 let output = Command::new("/usr/bin/codesign")
-                    .args(["--force", "--sign", "-", "--options", "runtime"])
+                    .args([
+                        "--force",
+                        "--sign",
+                        "-",
+                        "--options",
+                        "runtime",
+                        "--entitlements",
+                    ])
+                    .arg(&plist)
                     .arg(&signed)
                     .output()
                     .unwrap();
