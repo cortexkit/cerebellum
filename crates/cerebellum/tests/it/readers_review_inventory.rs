@@ -122,9 +122,13 @@ fn workspace_closure(root: &Path, graph: &Metadata) -> BTreeSet<PathBuf> {
             graph.workspace_members.contains(&package.id) && seen.contains(package.id.as_str())
         })
         .map(|package| {
+            // `root` is canonical; on Windows that adds the `\\?\` prefix
+            // Cargo's paths lack, so compare canonical forms.
             package
                 .manifest_path
                 .parent()
+                .unwrap()
+                .canonicalize()
                 .unwrap()
                 .strip_prefix(root)
                 .unwrap()
