@@ -741,6 +741,53 @@ mod tests {
     }
 
     #[test]
+    fn windows_walk_refuses_an_open_directory_replaced_by_a_junction() {
+        let fixture = Scratch::new();
+        let original = fixture.image("checked-parent");
+        let parent = original.parent().unwrap();
+        let elsewhere = fixture.0.join("moved-parent");
+        let mut swaps = 0;
+        let opened = HeldExecutable::walk(&original, |name| {
+            if name == "checked-parent" {
+                fs::rename(parent, &elsewhere).expect("move the checked directory");
+                crate::junction_fixture::create_test_junction(parent, &elsewhere)
+                    .expect("replace the original name with a junction to the same image");
+                swaps += 1;
+            }
+        });
+        assert_eq!(swaps, 1);
+        assert_eq!(opened.unwrap_err(), OpenExecutableError::UnstablePath);
+    }
+
+    #[test]
+    fn windows_walk_opens_a_real_short_name() {
+        let fixture = Scratch::new();
+        let long = fixture.image("Long Chrome Installation Directory");
+        let dir = long.parent().unwrap();
+        let input: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut wide = [0; 264];
+        // The input is NUL-terminated and the output has the specified capacity.
+        let len = unsafe { GetShortPathNameW(input.as_ptr(), wide.as_mut_ptr(), wide.len() as u32) }
+            as usize;
+        assert_ne!(len, 0, "GetShortPathNameW: {}", io::Error::last_os_error());
+        assert!(len < wide.len());
+        let short = PathBuf::from(OsString::from_wide(&wide[..len]));
+        let short_name = short.file_name().unwrap();
+        if ordinal_eq_ignore_case(short_name, dir.file_name().unwrap()) {
+            eprintln!("skipping 8.3 alias test: the temp volume did not assign a short name");
+            return;
+        }
+
+        let alias = fixture.0.join(short_name).join(long.file_name().unwrap());
+        let held = HeldExecutable::open(&alias).expect("open the image through a real 8.3 alias");
+        assert_eq!(Path::new(held.paths().stored()), long);
+        assert_eq!(
+            crate::file_identity(held.image()).unwrap(),
+            crate::file_identity(&File::open(&long).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
     fn windows_walker_reports_sharing_violation_as_unstable() {
         let fixture = Scratch::new();
         let image = fixture.image("Application");
