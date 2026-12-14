@@ -5,11 +5,16 @@ use crate::{Frame, ModuleError, Planes};
 use cortexkit_role_tool_provider::result::{self, ContentPart, ImageContent, ToolResult};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod plain;
 
 const GENERIC_SUCCESS_FALLBACK: &str = "Done.";
 const UNDESCRIBABLE_REPLY_FALLBACK: &str = "The tool returned a reply this module cannot describe.";
+// A fixed body is the last resort: using it cannot repeat a serialization or
+// validation failure. Its unit test decodes and validates these exact bytes.
+const OUTCOME_UNKNOWN_TOOL_RESULT: &[u8] = br#"{"content":[{"type":"text","text":"Outcome unknown."}],"structuredContent":{"outcome":"outcome_unknown"},"isError":true,"errorCode":"outcome_unknown"}"#;
+static TOOL_RESULT_ENCODING_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 // Closing a session has no useful continuing state; other actions must describe their result.
 #[cfg(test)]
 const GENERIC_FALLBACK_ACTION_ALLOWLIST: &[&str] = &["close"];
@@ -321,20 +326,47 @@ pub(crate) fn finish_arbitrated_response(
     if !negotiated {
         return response;
     }
-    if let Ok(result) = serde_json::from_slice::<ToolResult>(&response.body) {
-        if result::validate(&result).is_ok() {
-            return response;
-        }
+
+    let reply = match serde_json::from_slice::<Value>(&response.body) {
+        Ok(reply) => reply,
+        Err(_) => return encoding_fallback(response),
+    };
+    if reply.get("content").is_some()
+        || reply.get("structuredContent").is_some()
+        || reply.get("held").is_some()
+    {
+        return match serde_json::from_value::<ToolResult>(reply) {
+            Ok(result) if result::validate(&result).is_ok() => response,
+            _ => encoding_fallback(response),
+        };
     }
 
-    let reply = serde_json::from_slice::<Value>(&response.body)
-        .unwrap_or_else(|_| json!({"outcome":"outcome_unknown"}));
-    let reply = reply.get("structuredContent").cloned().unwrap_or(reply);
-    response.body = encode(reply).expect("a terminal reply projects to tool-result/v1");
-    let result: ToolResult = serde_json::from_slice(&response.body)
-        .expect("the encoded terminal reply decodes as tool-result/v1");
-    result::validate(&result).expect("the encoded terminal reply is valid tool-result/v1");
+    let body = match encode(reply) {
+        Ok(body) => body,
+        Err(_) => return encoding_fallback(response),
+    };
+    match serde_json::from_slice::<ToolResult>(&body) {
+        Ok(result) if result::validate(&result).is_ok() => {
+            response.body = body;
+            response
+        }
+        _ => encoding_fallback(response),
+    }
+}
+
+/// Use a non-fallible, known-good reply when the negotiated envelope itself is
+/// broken. The health count makes this otherwise invisible last resort audible.
+fn encoding_fallback(mut response: Frame) -> Frame {
+    TOOL_RESULT_ENCODING_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    response.body = OUTCOME_UNKNOWN_TOOL_RESULT.to_vec();
     response
+}
+
+pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
+    metrics.insert(
+        "toolResultEncodingFallbacks".into(),
+        json!(TOOL_RESULT_ENCODING_FALLBACKS.load(Ordering::Relaxed)),
+    );
 }
 
 pub(crate) fn encode_with_held(
@@ -462,6 +494,16 @@ pub(crate) fn model_view_problems_for_action(result: &Value, action: &str) -> Ve
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outcome_unknown_encoding_fallback_is_known_good() {
+        let result: ToolResult = serde_json::from_slice(OUTCOME_UNKNOWN_TOOL_RESULT).unwrap();
+        result::validate(&result).unwrap();
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["outcome"],
+            "outcome_unknown"
+        );
+    }
+
     #[test]
     fn internal_failure_text_names_stage_or_reason_code() {
         for (reply, expected) in [
