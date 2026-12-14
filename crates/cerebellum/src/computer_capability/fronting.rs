@@ -770,27 +770,30 @@ fn with_restore_budget(
     #[cfg(test)]
     let clock = cerebellum_computer::fronting_clock::FakeClock::current();
     std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                #[cfg(windows)]
-                subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
-                // A fresh thread carries no outer deadline: only the
-                // restore's own budget caps its accessibility messages.
-                #[cfg(target_os = "macos")]
-                let _ax = cerebellum_macos::ax_budget::bound_messages_until(
-                    Instant::now() + Duration::from_millis(RESTORE_AX_MS),
-                );
-                #[cfg(not(target_os = "macos"))]
-                let _ = RESTORE_AX_MS;
-                let decide = || decide(cell, entered);
-                #[cfg(test)]
-                if let Some(clock) = &clock {
-                    return clock.run(decide);
-                }
-                decide()
-            })
-            .join()
-            .unwrap_or_else(|_| cell.forgo())
+        let owner = std::thread::Builder::new().spawn_scoped(scope, || {
+            #[cfg(windows)]
+            subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
+            // A fresh thread carries no outer deadline: only the
+            // restore's own budget caps its accessibility messages.
+            #[cfg(target_os = "macos")]
+            let _ax = cerebellum_macos::ax_budget::bound_messages_until(
+                Instant::now() + Duration::from_millis(RESTORE_AX_MS),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let _ = RESTORE_AX_MS;
+            let decide = || decide(cell, entered);
+            #[cfg(test)]
+            if let Some(clock) = &clock {
+                return clock.run(decide);
+            }
+            decide()
+        });
+        // Without a fresh thread the restore cannot get its own accessibility
+        // budget. Forgo rather than retry on the caller's thread or panic.
+        match owner {
+            Ok(owner) => owner.join().unwrap_or_else(|_| cell.forgo()),
+            Err(_) => cell.forgo(),
+        }
     })
 }
 
@@ -891,6 +894,22 @@ struct HooksState {
 /// happened afterwards.
 #[derive(Clone)]
 pub(crate) struct CellHooks(Arc<StdMutex<HooksState>>);
+
+/// A synthetic worker that unwinds before settling its deferred restore
+/// cannot prove that all input is up. Close the obligation without a write.
+pub(super) struct ForgoFrontOnUnwind<'a>(pub(super) Option<&'a CellHooks>);
+
+impl Drop for ForgoFrontOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = std::panic::catch_unwind(|| {
+                if let Some(cell) = self.0.and_then(CellHooks::cell) {
+                    cell.forgo();
+                }
+            });
+        }
+    }
+}
 
 /// What the call learns from its hooks once the bracket returned.
 pub(crate) struct HookedEnd {

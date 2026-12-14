@@ -1606,6 +1606,7 @@ where
             } else {
                 begin_posting()
             };
+            let _front_unwind = super::fronting::ForgoFrontOnUnwind(worker_hooks.as_ref());
             let dispatched = dispatcher.dispatch(&mut audit, identity, request);
             own_input.end_posting(posting);
             let held = super::settle_held_input(ticket, &dispatched, make_driver.as_ref(), None);

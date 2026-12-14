@@ -64,22 +64,31 @@
 //!   handed off only once the watch holds it. The watch puts the previous
 //!   application back only while the target is still in front and continuous
 //!   input observation shows no person input.
+//! - **Our own work overruns the reserve**: winding down the bracket or
+//!   preparing the restore can take longer than the reserve allowed. A miss
+//!   attributed to our own work (`frontingRestoreExpiredAtWriteInternal`)
+//!   also refuses the timed write and hands it to the late watch.
 //! - **A key release that has not settled**: the restore waits for it, since
 //!   restoring under a held key would hand that key to the previous
 //!   application. A release that settles before the deadline is followed by
 //!   the restore under the deadline. One still unsettled at the
 //!   deadline keeps the fronting lock held, and the restore follows the
 //!   confirmed release without a deadline; an unconfirmed release restores
-//!   nothing. Health tracks locks still held after the reply in
-//!   `frontingLockHeldForUnsettledRelease`. For app-use fronts taking the
-//!   ordinary restore path without a deadline, `frontingRestoreAfterHeldRelease`
-//!   counts decisions with or without evidence of a native overrun.
+//!   nothing. Health tracks both locks still held after the reply and a
+//!   cumulative count in `frontingLockHeldForUnsettledRelease`. For app-use
+//!   fronts taking the ordinary restore path without a deadline,
+//!   `frontingRestoreAfterHeldRelease` counts decisions with or without
+//!   evidence of a native overrun.
+//! - **The owner cannot safely run the restore**: a panic with input
+//!   possibly held, an unconfirmed release, or failure to start the
+//!   restore thread can end the obligation without restoring. Health
+//!   counts forgone obligations in `frontingRestoreForgone`.
 //!
-//! Neither exception assumes focus or input is safe merely because time has
-//! passed. Clock measurements cannot distinguish preemption inside our code
-//! from its own work, so an overrun is attributed to a native stall only
-//! when a native call was still running at the deadline and our own work
-//! since stayed within its allowance.
+//! None of these exceptions assumes focus or input is safe merely because
+//! time has passed. Clock measurements cannot distinguish preemption inside
+//! our code from its own work, so an overrun is attributed to a native stall
+//! only when a native call was still running at the deadline and our own
+//! work since stayed within its allowance.
 //!
 //! Everything platform-specific is behind [`FrontingBracketHost`], so the
 //! ordering, the chunking and the bound are driven by a fake clock in tests.

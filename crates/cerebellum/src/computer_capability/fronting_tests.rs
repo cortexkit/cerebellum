@@ -508,6 +508,7 @@ struct ScreenState {
     /// `post-done` and returning.
     post_blocks_ms: u64,
     panic_during_post: bool,
+    panic_during_release: bool,
     /// Whether the paired release of held keys returns.
     release_ok: bool,
     /// These elements of the desk read enabled while the target is
@@ -596,6 +597,7 @@ impl Screen {
                 post_cost_ms: 0,
                 post_blocks_ms: 0,
                 panic_during_post: false,
+                panic_during_release: false,
                 release_ok: true,
                 enable_on_front: Vec::new(),
                 hold_until_stopped: None,
@@ -1094,11 +1096,12 @@ impl PlatformDriver for FakeDriver {
         _target: &ProcessGrant,
         _action: &SyntheticAction,
     ) -> Result<u64, DriverError> {
-        let (ok, releasing, ends_call, until_stopped, until) = {
+        let (ok, panic, releasing, ends_call, until_stopped, until) = {
             let mut state = self.screen.state();
             state.log.push("release".into());
             (
                 state.release_ok,
+                state.panic_during_release,
                 state.releasing.take(),
                 state.release_ends_call.take(),
                 state.release_until_stopped.clone(),
@@ -1108,6 +1111,7 @@ impl PlatformDriver for FakeDriver {
         if let Some(releasing) = releasing {
             releasing.notify_one();
         }
+        assert!(!panic, "injected panic in the deferred release");
         if let Some((terminal, cause)) = ends_call {
             terminal.stop(cause);
         }
@@ -2398,6 +2402,70 @@ async fn a_panicking_front_owner_restores_unless_input_may_be_held() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panicking_deferred_release_forgoes_without_leaving_cleanup_pending() {
+    let rig = rig(AppUse::Background, mail_desk()).await;
+    rig.read().await;
+    let releasing = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut state = rig.screen.state();
+        state.post_unknown = true;
+        state.releasing = Some(Arc::clone(&releasing));
+        state.panic_during_release = true;
+    }
+    let mut call = routed(
+        &rig,
+        "computer.keys",
+        command_chord(),
+        |_, _| {},
+        Some(releasing),
+    )
+    .await;
+    call.worker_finished_silently().await;
+    assert_eq!(
+        call.reply["fronting"]["restore"], "failed",
+        "{}",
+        call.reply
+    );
+    assert!(
+        !call.reply.to_string().contains("still running"),
+        "{}",
+        call.reply
+    );
+    assert_eq!(rig.screen.log(), ["front:4242", "post", "release"]);
+    assert!(!rig.lock.held());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panicking_needs_front_press_restores_once() {
+    let rig = rig(AppUse::Background, mail_desk()).await;
+    let send = rig.send_id().await;
+    rig.desk.state().elements.get_mut(&10).unwrap().enabled = Some(false);
+    rig.screen.state().enable_on_front = vec![10];
+    let pressing = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::clone(&pressing);
+    rig.desk.state().on_press = Some(support::DeskHook(Arc::new(move || {
+        entered.notify_one();
+        panic!("injected panic in the fronted AX press");
+    })));
+    let mut call = routed(
+        &rig,
+        "computer.press_element",
+        json!({"element_id": send}),
+        |_, _| {},
+        Some(pressing),
+    )
+    .await;
+    call.worker_finished_silently().await;
+    assert_eq!(
+        call.reply["fronting"]["restore"], "restored",
+        "{}",
+        call.reply
+    );
+    assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
+    assert!(!rig.lock.held());
+}
+
 /// Serve a Command chord on a route whose post stays in flight with its
 /// keys down, cancel the route once the post has begun, and return the
 /// wire reply's body.
@@ -2414,6 +2482,17 @@ async fn chord_cancelled_mid_post(rig: &Rig) -> Value {
     )
     .await
     .reply
+}
+
+fn fronting_health() -> Value {
+    let crate::ModuleControlResponse::HealthCheck {
+        metrics: Some(metrics),
+        ..
+    } = crate::with_process_gauges(crate::HealthState::new().report())
+    else {
+        panic!("expected a health report with metrics");
+    };
+    metrics
 }
 
 /// A cancel while a chord holds Command in front of a background
@@ -2441,6 +2520,9 @@ async fn under_cancel_a_held_command_is_released_before_the_restore() {
 async fn under_cancel_an_unconfirmed_release_requests_no_restore() {
     let rig = rig(AppUse::Background, mail_desk()).await;
     rig.screen.state().release_ok = false;
+    let before = fronting_health()["frontingRestoreForgone"]
+        .as_u64()
+        .unwrap_or(0);
     let reply = chord_cancelled_mid_post(&rig).await;
     assert_eq!(
         rig.screen.log(),
@@ -2455,6 +2537,9 @@ async fn under_cancel_an_unconfirmed_release_requests_no_restore() {
         .unwrap()
         .contains("was left in front"));
     assert!(!rig.lock.held(), "terminal cleanup released the lock");
+    assert!(fronting_health()["frontingRestoreForgone"]
+        .as_u64()
+        .is_some_and(|count| count > before));
 }
 
 /// This module's own front is written into what the agent was shown at the
@@ -2974,6 +3059,9 @@ async fn the_deadline_passing_during_the_release_restores_only_after_it() {
 /// and only then is the fronting lock released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_release_that_settles_after_the_reply_still_restores() {
+    let before = fronting_health()["frontingLockHeldForUnsettledRelease"]["total"]
+        .as_u64()
+        .unwrap_or(0);
     let rig = rig(AppUse::Background, mail_desk()).await;
     rig.read().await;
     let finish_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2998,7 +3086,8 @@ async fn a_release_that_settles_after_the_reply_still_restores() {
     assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
     assert_eq!(rig.screen.log(), ["front:4242", "post", "release"]);
     assert!(rig.lock.held(), "kept while the release may still settle");
-    let (held_for_releases, oldest) = crate::terminal_arbiter::unsettled_release_fronting_locks();
+    let (held_for_releases, oldest, _) =
+        crate::terminal_arbiter::unsettled_release_fronting_locks();
     assert!(
         held_for_releases >= 1 && oldest.is_some(),
         "module health shows the lock kept for the unsettled release"
@@ -3015,6 +3104,11 @@ async fn a_release_that_settles_after_the_reply_still_restores() {
         "the restore ran once the release was confirmed"
     );
     assert!(!rig.lock.held());
+    assert!(
+        fronting_health()["frontingLockHeldForUnsettledRelease"]["total"]
+            .as_u64()
+            .is_some_and(|total| total > before)
+    );
 }
 
 /// A cancel arriving while the worker settles the held key races its normal

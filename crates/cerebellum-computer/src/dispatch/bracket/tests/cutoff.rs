@@ -119,17 +119,13 @@ fn only_a_native_call_still_running_at_the_deadline_is_kept() {
     let plus = |ms| start + Duration::from_millis(ms);
     gate.set_bound(plus(30), plus(50));
     gate.native_call(plus(1), plus(40));
-    assert_eq!(
-        gate.native_overrun_until(),
-        None,
-        "returned before the deadline"
-    );
+    assert_eq!(gate.native_overrun(), None, "returned before the deadline");
     gate.native_call(plus(45), plus(70));
-    assert_eq!(gate.native_overrun_until(), Some(plus(70)));
+    assert_eq!(gate.native_overrun(), Some((plus(45), plus(70))));
     gate.native_call(plus(71), plus(90));
     assert_eq!(
-        gate.native_overrun_until(),
-        Some(plus(70)),
+        gate.native_overrun(),
+        Some((plus(45), plus(70))),
         "a later call that began after the deadline is our own lateness"
     );
 }

@@ -588,6 +588,12 @@ async fn send_principal_denied(
 ///   wall-clock milliseconds, or `null`). Such a lock has no time bound: it
 ///   is released only when that release settles, so a nonzero count that
 ///   stays is a stuck release, and no app is brought forward meanwhile.
+///   `total` counts replies sent before release settled since process start;
+/// - `frontingRestoreForgone`, restore obligations closed as forgone after
+///   a front was attempted, since process start;
+/// - `frontingRestoreInProgress`, owner restore decisions in progress (`count`)
+///   and the age of the oldest (`oldest_age_ms`, or `null`). A stuck native
+///   call can keep other fronts from taking the lock;
 /// - on Windows with the agent browser built in, the launch counts that show
 ///   the weaker Chrome install guarantee is in force (see
 ///   `windows_launch::writability::insert_health_metrics`):
@@ -764,10 +770,20 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             observer
         };
         metrics.insert("hardwareInputObserver".to_string(), observer);
-        let (count, oldest_since_ms) = crate::terminal_arbiter::unsettled_release_fronting_locks();
+        let (count, oldest_since_ms, total) =
+            crate::terminal_arbiter::unsettled_release_fronting_locks();
         metrics.insert(
             "frontingLockHeldForUnsettledRelease".to_string(),
-            json!({"count": count, "oldest_since_ms": oldest_since_ms}),
+            json!({"count": count, "oldest_since_ms": oldest_since_ms, "total": total}),
+        );
+        metrics.insert(
+            "frontingRestoreForgone".to_string(),
+            json!(crate::terminal_arbiter::restore_forgone()),
+        );
+        let (count, oldest_age_ms) = crate::terminal_arbiter::deciding_restores();
+        metrics.insert(
+            "frontingRestoreInProgress".to_string(),
+            json!({"count": count, "oldest_age_ms": oldest_age_ms}),
         );
         let (native, other) = crate::terminal_arbiter::restore_preparation::held_release_counts();
         metrics.insert(

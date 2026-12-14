@@ -2147,6 +2147,7 @@ where
             dispatch_work.publish_posting(&own_input, &posting);
             let mut effects =
                 action_effects::ActionEffects::before(input_source.as_ref(), &effect_grant);
+            let _front_unwind = fronting::ForgoFrontOnUnwind(driver_hooks.as_ref());
             #[cfg(target_os = "linux")]
             let dispatched = {
                 let (dispatched, focused) =
