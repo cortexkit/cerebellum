@@ -1,8 +1,22 @@
+export const address = view.completion.site ?? view.record.site ?? (view.record == null && view.completion == null ? input.url : null) ?? ""
+
+export const authority = StartsWith(address, "https://") || StartsWith(address, "http://") ? First(Slice(Split(address, "/"), 2, 3)) : ""
+
+export const hostPort = Last(Split(First(Split(First(Split(First(Split(authority, "?")), "#")), "\\")), "@"))
+
+export const host = StartsWith(hostPort, "[") && Contains(hostPort, "]") ? First(Split(hostPort, "]")) + "]" : First(Split(hostPort, ":")) ?? ""
+
+export const outcome = view.completion.outcome ?? view.record.outcome
+
+export const reason = view.completion.outcome == null ? view.record.reason : view.completion.reason
+
+<Slot width="fill">
 <ToolHeader icon="globe"
   title={input.action == "snapshot" ? "Read page" : input.action == "navigate" ? "Navigate" : input.action == "click" || input.action == "click_point" ? "Click" : input.action == "type" ? "Type" : input.action == "press_key" ? "Press key" : input.action == "screenshot" ? "Screenshot" : input.action == "open_tab" ? "Open tab" : input.action == "claim_tab" ? "Use tab" : input.action == "fill_login" ? "Fill login" : input.action == "open_grant" ? "Request approval" : input.action == "present" ? "Sign in" : input.action == "resume" ? "Resume" : input.action == "import_login" ? "Import login" : input.action == "capture_login" ? "Save login" : input.action == "revoke_access" ? "Revoke access" : input.action == "launch" ? "Open browser" : input.action == "close" ? "Close browser" : input.action == "scroll" ? "Scroll" : input.action == "status" ? "Status" : Replace(input.action ?? "Browser use", "_", " ")}
-  subtitle={StartsWith(input.url, "https://") || StartsWith(input.url, "http://") ? Last(Split(First(Split(First(Split(First(Split(First(Slice(Split(input.url, "/"), 2, 3)), "?")), "#")), "\\")), "@")) ?? "" : ""}
-  failed={(view.completion.outcome ?? view.record.outcome) == "error"}>
-<Slot width="short" needs={view.record}>
-{(view.completion.outcome ?? view.record.outcome) == "held" ? <Badge text={(view.completion.outcome == null ? view.record.reason : view.completion.reason) == "login_handoff" ? "Sign in" : "Asked you"} tone="neutral" /> : (view.completion.outcome ?? view.record.outcome) == "error" ? <Badge text="Refused" tone="danger" /> : (view.completion.outcome ?? view.record.outcome) == "partial" ? <Badge text={(view.completion.outcome == null ? view.record.reason : view.completion.reason) == "outcome_unknown" ? "Unknown" : "Partial"} tone="warning" /> : (view.completion.outcome ?? view.record.outcome) == "success" ? <Badge text="Done" tone="neutral" /> : null}
+  subtitle={host}
+  failed={outcome == "error"}>
+<Slot width="short" needs={outcome}>
+{outcome == "held" ? <Badge text={reason == "login_handoff" ? "Sign in" : "Asked you"} tone="neutral" /> : outcome == "error" ? <Badge text="Refused" tone="danger" /> : outcome == "partial" ? <Badge text={reason == "outcome_unknown" ? "Unknown" : "Partial"} tone="warning" /> : outcome == "success" ? <Badge text="Done" tone="neutral" /> : null}
 </Slot>
 </ToolHeader>
+</Slot>

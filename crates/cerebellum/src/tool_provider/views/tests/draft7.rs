@@ -1,4 +1,9 @@
 use super::*;
+use occipital_lang::{
+    evaluate_template, CatalogVersion, CheckContext, HostProjection, HostValues, MarkdownKind,
+    Profile, Severity, ToolInputs, TreeNode, TreeValue,
+};
+use occipital_registry::view::{check_view, input, row_heights, tool_catalog_digest, view};
 
 const BROWSER_ROW: &str = include_str!("../../../../resources/tool-views/draft7/browser-row.ui");
 const BROWSER_PAGE: &str = include_str!("../../../../resources/tool-views/draft7/browser-page.ui");
@@ -6,7 +11,7 @@ const COMPUTER_ROW: &str = include_str!("../../../../resources/tool-views/draft7
 const COMPUTER_PAGE: &str =
     include_str!("../../../../resources/tool-views/draft7/computer-page.ui");
 const CATALOG_DIGEST: &str =
-    "sha256:ec7d53365fa0d805076e5d8b4e73a09f62b9368395459a1c4ebbc2f44bec4296";
+    "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1";
 
 // Build candidates from the kept manifests so the catalog transition replaces
 // only templates. The provider keeps serving the previous catalog until the
@@ -38,7 +43,7 @@ fn candidate(mut kept: ViewManifest) -> ViewManifest {
 }
 
 fn browser_samples() -> Vec<Value> {
-    let input = json!({"action":"navigate","url":"https://demo:private-password@example.test:8443/private-path?q=private-query#private-fragment"});
+    let input = json!({"action":"navigate","url":"https://demo:private-password@requested.example.test:8443/private-path?q=private-query#private-fragment"});
     let record = |outcome: &str, reason: Option<&str>| {
         let mut record = json!({
             "plane":"browser", "action":"navigate", "site":"https://example.test:8443",
@@ -59,7 +64,7 @@ fn browser_samples() -> Vec<Value> {
         json!({"input":input,"record":record("held",Some("consent")),
                "completion":{"outcome":"error","reason":"consent_declined"}}),
         json!({"input":input,"record":record("held",Some("login_handoff")),
-               "completion":{"outcome":"success","site":"https://example.test"}}),
+               "completion":{"outcome":"success","site":"https://signed-in.example.test"}}),
         json!({"input":{"action":"type","text":"private-typed-text"},
                "record":{"plane":"browser","action":"type","outcome":"success","durationMs":55,"queuedMs":0}}),
     ]
@@ -83,7 +88,7 @@ fn computer_samples() -> Vec<Value> {
     });
     vec![
         json!({"input":input,"output":"Pressed the requested element.\nThe app replied."}),
-        json!({"input":{"action":"read_state","target":"Finder"},"record":success,"output":"private-screen-text"}),
+        json!({"input":{"action":"read_state","target":"Other App"},"record":success,"output":"private-screen-text"}),
         json!({"input":input,"record":record("held",Some("consent"))}),
         json!({"input":input,"record":record("error",Some("screen_locked"))}),
         json!({"input":input,"record":record("partial",Some("outcome_unknown"))}),
@@ -92,6 +97,103 @@ fn computer_samples() -> Vec<Value> {
         json!({"input":{"action":"write_text","text":"private-typed-text","element_id":"element-1"},
                "record":{"plane":"computer","action":"write_text","outcome":"success","durationMs":55,"queuedMs":0}}),
     ]
+}
+
+fn samples(tool: &str) -> (&'static str, Vec<Value>) {
+    match tool {
+        flat_tools::BROWSER_USE => ("browser", browser_samples()),
+        flat_tools::COMPUTER_USE => ("computer", computer_samples()),
+        _ => panic!("no draft view samples for {tool}"),
+    }
+}
+
+fn render(candidate: &ViewManifest, profile: Profile, sample: &Value) -> Vec<Value> {
+    let is_page = profile == Profile::ToolPage;
+    let slot = if is_page { "page" } else { "row" };
+    let template = &candidate.template[slot];
+    let tool = candidate.tool.as_ref().unwrap();
+    let mut snapshot = json!({
+        "call": {
+            "phase": "answered", "startedAtMs": null, "finishedAtMs": null,
+            "isError": null, "outputBytes": null, "unanswered": null,
+        },
+        "start": null,
+        "record": sample["record"], "completion": sample["completion"],
+    });
+    if is_page {
+        snapshot["output"] = sample["output"].clone();
+        snapshot["detail"] = Value::Null;
+        snapshot["live"] = Value::Null;
+        snapshot["reads"] = Value::Null;
+        snapshot["media"] = json!([]);
+    }
+    let mut context = CheckContext::new(profile);
+    context.catalog = CatalogVersion::Tool1_1;
+    context.execution_dialect = template["executionDialect"].as_str().unwrap().into();
+    context.tool = Some(ToolInputs {
+        input: HostProjection {
+            value: sample["input"].clone(),
+            schema: input(&tool.input_schema),
+        },
+        view: HostProjection {
+            value: snapshot,
+            schema: view(&candidate.record_schema, profile),
+        },
+        truncated: false,
+        truncated_fields: vec![],
+    });
+    let evaluated = evaluate_template(
+        template["source"].as_str().unwrap().as_bytes(),
+        &context,
+        &HostValues::default(),
+    )
+    .unwrap_or_else(|error| panic!("{} {slot}: {error:?}; sample: {sample}", tool.name));
+    assert!(evaluated.abort.is_none(), "{evaluated:?}");
+    assert!(
+        evaluated
+            .diagnostics
+            .iter()
+            .all(|d| d.severity() != Severity::Error),
+        "{} {slot}: {:?}; sample: {sample}",
+        tool.name,
+        evaluated.diagnostics,
+    );
+    components(&evaluated.tree.unwrap().blocks)
+}
+
+fn components(nodes: &[TreeNode]) -> Vec<Value> {
+    // The sample lists components, not the source's line breaks between them.
+    nodes
+        .iter()
+        .filter(|node| {
+            !matches!(node, TreeNode::Markdown { kind: MarkdownKind::SoftBreak, children } if children.is_empty())
+        })
+        .map(component)
+        .collect()
+}
+
+fn component(node: &TreeNode) -> Value {
+    let TreeNode::Component {
+        name,
+        props,
+        children,
+    } = node
+    else {
+        panic!("expected a component, got {node:?}");
+    };
+    let props = props
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                TreeValue::Null => Value::Null,
+                TreeValue::String(text) => json!(text),
+                TreeValue::Boolean(flag) => json!(flag),
+                _ => panic!("unexpected {name:?}.{key:?}: {value:?}"),
+            };
+            (key.as_str().to_owned(), value)
+        })
+        .collect::<Map<_, _>>();
+    json!({"name": name, "props": props, "children": components(children)})
 }
 
 #[test]
@@ -120,6 +222,102 @@ fn candidates_replace_only_templates_on_every_kept_pin() {
     }
 }
 
+#[test]
+fn candidates_pass_the_registry_and_render_without_private_data() {
+    assert_eq!(tool_catalog_digest(), CATALOG_DIGEST);
+    for (pin, kept) in published() {
+        let next = candidate(kept);
+        let tool = next.tool.as_ref().unwrap();
+        let schema = &tool.input_schema;
+        let reports = check_view(&next.template, &next.record_schema, schema).unwrap();
+        assert_eq!(reports.len(), 2, "{pin}");
+        for report in reports {
+            assert!(report.passed(), "{pin}: {report:?}");
+        }
+
+        let (_, samples) = samples(&tool.name);
+        let empty = json!({"input": samples[0]["input"]});
+        let page = render(&next, Profile::ToolPage, &empty);
+        assert_eq!(page.len(), 1, "{pin}: {page:?}");
+        assert_eq!(page[0]["name"], "CardHeader", "{pin}");
+
+        for sample in samples {
+            let heights = row_heights(
+                &next.template["row"],
+                &next.record_schema,
+                schema,
+                &sample["input"],
+                sample.get("record"),
+                sample.get("completion"),
+            )
+            .unwrap_or_else(|error| panic!("{pin}: {error}; sample: {sample}"));
+            for height in heights {
+                assert_eq!(
+                    height.waiting, height.filled,
+                    "{pin}: width {}",
+                    height.width
+                );
+            }
+            let row = render(&next, Profile::ToolRow, &sample);
+            let page = render(&next, Profile::ToolPage, &sample);
+            assert_eq!(row.len(), 1, "{pin}: {row:?}");
+            assert_eq!(row[0]["name"], "Slot", "{pin}");
+            let header = &row[0]["children"][0];
+            assert_eq!(header["name"], "ToolHeader", "{pin}: {row:?}");
+            assert_eq!(page[0]["name"], "CardHeader", "{pin}");
+            let rendered = json!([row, page]).to_string();
+            assert!(!rendered.contains("private-"), "{pin}: {rendered}");
+            if sample["record"].is_null() {
+                assert_eq!(page.len(), 2, "{pin}: {page:?}");
+                assert_eq!(page[1]["name"], "ToolText", "{pin}");
+                assert_eq!(page[1]["props"]["text"], sample["output"], "{pin}");
+                continue;
+            }
+            assert!(!rendered.contains("ToolText"), "{pin}: {rendered}");
+            assert!(!rendered.contains("Picture"), "{pin}: {rendered}");
+            let facts = facts(&page);
+            if sample["record"]["plane"] == "browser" && !sample["record"]["site"].is_null() {
+                let (host, origin) = if sample["completion"]["site"].is_null() {
+                    ("example.test", "https://example.test:8443")
+                } else {
+                    ("signed-in.example.test", "https://signed-in.example.test")
+                };
+                assert_eq!(header["props"]["subtitle"], host, "{pin}");
+                assert_eq!(facts["In"]["value"], host, "{pin}");
+                assert_eq!(facts["In"]["detail"], origin, "{pin}");
+            } else if sample["record"]["app"] == "com.apple.finder" {
+                assert_eq!(header["props"]["subtitle"], "Finder", "{pin}");
+                assert_eq!(facts["In"]["value"], "Finder", "{pin}");
+                assert_eq!(facts["In"]["detail"], "com.apple.finder", "{pin}");
+            }
+            if sample["record"]["reason"] == "screen_locked" {
+                assert_eq!(page[1]["name"], "Callout", "{pin}");
+                assert_eq!(
+                    page[1]["props"]["title"], "Refused: the screen is locked",
+                    "{pin}"
+                );
+                assert_eq!(
+                    facts["Ended"]["value"], "Refused before anything was sent",
+                    "{pin}"
+                );
+                assert_eq!(facts["Ended"]["detail"], "screen_locked", "{pin}");
+            }
+        }
+    }
+}
+
+fn facts(page: &[Value]) -> BTreeMap<&str, &Value> {
+    page.iter().find(|node| node["name"] == "Facts").unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fact| {
+            let props = &fact["props"];
+            (props["label"].as_str().unwrap(), props)
+        })
+        .collect()
+}
+
 /// Write one checker document for each exact pin, including the historical
 /// schemas. The document name is only an index; use its `pin` to tag samples.
 #[test]
@@ -131,11 +329,17 @@ fn export_draft7_checker_inputs() {
     for (index, (pin, kept)) in published().into_iter().enumerate() {
         let view = candidate(kept);
         let tool = view.tool.as_ref().unwrap();
-        let (plane, samples) = match tool.name.as_str() {
-            flat_tools::BROWSER_USE => ("browser", browser_samples()),
-            flat_tools::COMPUTER_USE => ("computer", computer_samples()),
-            _ => unreachable!(),
-        };
+        let (plane, samples) = samples(&tool.name);
+        let rendered = samples
+            .iter()
+            .map(|sample| {
+                json!({
+                    "sample": sample,
+                    "row": render(&view, Profile::ToolRow, sample),
+                    "page": render(&view, Profile::ToolPage, sample),
+                })
+            })
+            .collect::<Vec<_>>();
         let check = json!({
             "input_schema": tool.input_schema,
             "pin": pin,
@@ -145,6 +349,12 @@ fn export_draft7_checker_inputs() {
         std::fs::write(
             output.join(format!("{plane}-{index}-check.json")),
             format!("{}\n", serde_json::to_string_pretty(&check).unwrap()),
+        )
+        .unwrap();
+        let rendered = json!({"pin": pin, "rendered": rendered});
+        std::fs::write(
+            output.join(format!("{plane}-{index}-rendered.json")),
+            format!("{}\n", serde_json::to_string_pretty(&rendered).unwrap()),
         )
         .unwrap();
     }

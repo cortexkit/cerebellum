@@ -5,7 +5,7 @@ export const recorded = view.record != null || view.completion != null
 export const app = view.completion.app ?? view.record.app
 export const target = recorded ? app ?? "" : input.target ?? input.app ?? ""
 export const name = Lower(target) == "com.apple.finder" ? "Finder" : !Contains(target, " ") && Contains(target, ".") ? Last(Split(target, ".")) ?? "" : target
-export const place = app == null ? null : app == name ? Text(app) : name + " · " + Text(app)
+export const place = app == null ? null : Text(name)
 export const outcome = view.completion.outcome ?? view.record.outcome
 export const reason = view.completion.outcome == null ? view.record.reason : view.completion.reason
 export const duration = view.completion.outcome == null ? view.record.durationMs : view.completion.durationMs
@@ -14,15 +14,15 @@ export const held = view.completion.heldMs ?? view.record.heldMs
 export const waited = queued == null && held == null ? null : (queued ?? 0) > 0 && (held ?? 0) > 0 ? FormatDuration(queued ?? 0, "compact") + " in line · " + FormatDuration(held ?? 0, "compact") + " for you" : (queued ?? 0) > 0 ? FormatDuration(queued ?? 0, "compact") + " in line" : (held ?? 0) > 0 ? FormatDuration(held ?? 0, "compact") + " for you" : "Not at all"
 export const screenLocked = outcome == "error" && reason == "screen_locked"
 export const status = outcome == "success" ? "Done" : outcome == "held" ? "Approval asked" : screenLocked ? "Refused before anything was sent" : outcome == "error" ? "Refused" : outcome == "partial" ? (reason == "outcome_unknown" ? "Outcome unknown" : "Partial result") : "No outcome kept"
-export const ended = status + (outcome == "success" && duration != null ? ", after " + FormatDuration(duration ?? 0, "compact") : "") + (reason != null && outcome != "held" ? " · " + (reason ?? "") : "")
+export const ended = status + (outcome == "success" && duration != null ? ", after " + FormatDuration(duration ?? 0, "compact") : "")
 export const refusalTitle = screenLocked ? "Refused: the screen is locked" : reason == "consent_declined" ? "Refused: approval declined" : reason == "consent_expired" ? "Refused: approval expired" : "Refused"
 
 <CardHeader title={action} subtitle={name} />
 {outcome == "error" ? <Callout tone="danger" title={refusalTitle} description={screenLocked ? "Nothing reached the app. Desktop control acts only while the screen is unlocked." : null} /> : null}
 {recorded ? <Facts>
 <Fact label="Did" value={did} />
-<Fact label="In" value={place} />
-<Fact label="Ended" value={ended} />
+<Fact label="In" value={place} detail={app == name ? null : app} />
+<Fact label="Ended" value={ended} detail={outcome == "held" ? null : reason} />
 <Fact label="Waited" value={waited} />
 </Facts> : null}
 {recorded ? <Hint text="Cerebellum keeps what was done and how it ended, never what was on the screen. What the Alfonso got back is under Raw." /> : null}
