@@ -41,6 +41,8 @@ tests=(
     native_x11_late_front_leaves_focus_alone_after_motion
     native_x11_late_front_leaves_focus_alone_after_button_input
     native_x11_late_front_yields_to_a_new_request_for_target_xid
+    native_x11_unfronted_read_stops_the_live_watch
+    native_x11_binding_during_revalidation_stops_the_return_write
     native_x11_late_front_checks_cancellation_inside_the_grab
     native_x11_late_front_records_an_early_observer_disconnect
     native_x11_late_front_leaves_focus_alone_after_person_input
@@ -66,6 +68,7 @@ tests=(
     native_x11_return_request_needs_keyboard_focus_on_the_target
     native_x11_failed_return_request_snapshot_hands_off
     native_x11_none_before_a_failed_confirmation_snapshot_reaches_the_watch
+    native_x11_sent_return_with_a_dead_confirmation_wire_names_both_windows
     native_x11_restored_needs_the_confirmation_wait_still_open
     native_x11_restack_rechecks_the_session_before_its_deadline
     native_x11_grab_safe_session_recheck_rereads_the_published_serial

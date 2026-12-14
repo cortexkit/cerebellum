@@ -414,6 +414,8 @@ struct RestoreCellInner {
     #[cfg(target_os = "linux")]
     x11_remedy: Option<String>,
     #[cfg(target_os = "linux")]
+    x11_return_sent: bool,
+    #[cfg(target_os = "linux")]
     x11_late_pending: bool,
     /// Picture reads still running while the target may be in front. The
     /// fronting lock is kept until the last one returns, even when the
@@ -453,6 +455,8 @@ impl RestoreCell {
                 #[cfg(target_os = "linux")]
                 x11_remedy: None,
                 #[cfg(target_os = "linux")]
+                x11_return_sent: false,
+                #[cfg(target_os = "linux")]
                 x11_late_pending: false,
                 reads_in_flight: 0,
                 release_wait: None,
@@ -464,6 +468,7 @@ impl RestoreCell {
             pending_watch: late_fronting::register_pending(
                 domain,
                 obligation.target_pid,
+                obligation.previous_pid,
                 namespace,
                 request,
             ),
@@ -980,6 +985,7 @@ impl RestoreCell {
     ) -> RestoreDecided {
         let mut inner = self.inner();
         inner.x11_remedy = decision.remedy;
+        inner.x11_return_sent = decision.return_sent;
         if decision.late && host.is_some() {
             // The X11 host keeps its own request instant for the watch bound.
             inner.pending_since = Some(0);
@@ -1102,16 +1108,11 @@ impl RestoreCell {
             let late_remedy = crate::computer::dispatch::LATE_RESTORE_REMEDY;
             #[cfg(target_os = "linux")]
             let (late_cleanup, remedy) = if inner.x11_late_pending || inner.x11_remedy.is_some() {
-                // An unconfirmed X11 front can have a window-specific remedy
-                // even while its watch is pending. A sent return request may
-                // supply the late wording itself; both paths require continuous input observation.
-                let window_remedy = inner.x11_remedy.as_deref();
+                // Keep the window names even when lost input coverage makes
+                // the general late-watch advice inappropriate.
                 (
-                    (inner.x11_late_pending && inner.front_confirmed)
-                        || window_remedy == Some(late_remedy),
-                    window_remedy
-                        .filter(|text| *text != late_remedy)
-                        .map_or(remedy, str::to_owned),
+                    inner.x11_late_pending && (inner.front_confirmed || inner.x11_return_sent),
+                    inner.x11_remedy.as_deref().map_or(remedy, str::to_owned),
                 )
             } else {
                 (late_cleanup, remedy)
@@ -1395,6 +1396,8 @@ type TerminalHook = Box<dyn FnOnce() + Send>;
 mod ability_blocks;
 mod consent_execution;
 mod late_fronting;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use late_fronting::x11_watch_stop_for_test;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) mod probe_timing;
 mod restore_claim;

@@ -79,6 +79,7 @@ impl RestoreHost for FakeHost {
                     restore_ms: None,
                 },
                 late: true,
+                return_sent: false,
                 remedy: None,
             }
         })
@@ -403,7 +404,7 @@ async fn queue_late_reply(
 
 #[tokio::test]
 async fn a_queued_terminal_reply_does_not_start_the_late_restore_until_flushed() {
-    assert_restore_waits_for_flush(screen(true), "The previous app wasn't fully restored during the action. Browser and Computer Use may try once more while the person isn't using the computer, and may already have done so; a new call to that app ends that try. Check which app is in front before sending more input.").await;
+    assert_restore_waits_for_flush(screen(true), "The previous app wasn't confirmed back in front during the action. Browser and Computer Use may keep trying to bring it back for a few seconds while the person isn't using the computer, and may already have done so. Check which app is in front before sending more input.").await;
 }
 
 #[cfg(target_os = "linux")]
@@ -702,6 +703,7 @@ fn x11_late_replies_keep_named_remedies_for_an_unconfirmed_front_or_lost_coverag
                     restore_ms: None,
                 },
                 late: true,
+                return_sent: confirmed,
                 remedy: Some(remedy.into()),
             },
             Some(host),
@@ -900,6 +902,70 @@ async fn arbiter_abort_keeps_the_deciding_owners_lock_then_forgoes_its_late_rest
         host,
     );
     assert_forgone_without_writing(&cell, &shared, &releases, outcomes).await;
+}
+
+#[tokio::test]
+async fn binding_the_previous_app_stops_a_watch_holding_the_lease_or_about_to_write() {
+    for at_write in [false, true] {
+        let shared = screen(true);
+        let releases = Arc::new(AtomicUsize::new(0));
+        let terminal = TerminalArbiter::new(request());
+        let cell = expired_cell(&terminal, &shared, &releases);
+        assert!(matches!(
+            cell.decide().restore,
+            RestoreStatus::Failed { .. }
+        ));
+        let mut outcomes = forgo_recorder(&terminal);
+        let (entered, watching) = tokio::sync::oneshot::channel();
+        let (resume, permit_check) = std::sync::mpsc::channel();
+        if at_write {
+            shared.lock().unwrap().before_native_restore = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                permit_check
+                    .recv_timeout(crate::test_support::HANG_GUARD)
+                    .unwrap();
+            }));
+        } else {
+            let (ready, wait) = std::sync::mpsc::channel();
+            shared.lock().unwrap().focus_gate = Some((ready, permit_check));
+            tokio::task::spawn_blocking(move || {
+                wait.recv_timeout(crate::test_support::HANG_GUARD).unwrap();
+                entered.send(()).unwrap();
+            });
+        }
+        terminal.start_late_fronting(Some(&cell));
+        tokio::time::timeout(crate::test_support::HANG_GUARD, watching)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(releases.load(SeqCst), 0);
+        let domain = Arc::as_ptr(&shared) as usize;
+        let binding =
+            tokio::task::spawn_blocking(move || cancel_late_fronting_target(domain, PREVIOUS));
+        let marked = tokio::time::timeout(Duration::from_secs(1), async {
+            while !cell.pending_watch.stopped() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let still_waiting = !binding.is_finished();
+        resume.send(()).unwrap();
+        assert!(binding.await.unwrap());
+        marked.expect("binding the previous app did not mark the watch");
+        assert!(
+            still_waiting,
+            "binding finished before the watch released its lease"
+        );
+        assert_eq!(releases.load(SeqCst), 1);
+        tokio::time::timeout(crate::test_support::HANG_GUARD, outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            shared.lock().unwrap().requests.is_empty(),
+            "the stopped watch wrote a return"
+        );
+    }
 }
 
 #[tokio::test]

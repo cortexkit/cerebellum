@@ -255,46 +255,20 @@ where
         #[cfg(windows)]
         let guarded_windows_launch = resume_gate.is_some();
         let conversation_key = context.identity.conversation_key.clone();
-        let token = {
-            use cerebellum_computer::audit::{
-                ComputerPlaneDescriptor, ObservationState, TypedCaptureDispatch,
-            };
-            use cerebellum_computer::grounding::ContainmentRung;
-            // A short lock for the journal steps only; it is released before
-            // the launch below.
-            let mut audit = cerebellum_computer::audit::lock_audit(&self.audit);
-            let capability = ComputerCapability::OpenApp;
-            // A new process has no pid yet; do not claim pid containment for
-            // the LaunchServices request that creates it.
-            let rung = ContainmentRung::GlobalNone;
-            let descriptor =
-                ComputerPlaneDescriptor::new(capability, rung, ObservationState::HumanUnobserved);
-            let reservation = match audit.reserve(context.identity, descriptor) {
-                Ok(reservation) => reservation,
-                Err(_) => return read_audit_unavailable_reply(),
-            };
-            // Audit the launch before entering the platform. For a new native
-            // Windows launch, a second boundary protects the suspended child's
-            // transition to a runnable application.
-            if !work.begin_mutation() {
-                let summary: &[u8] = br#"{"outcome":"dispatch_stopped"}"#;
-                #[cfg(windows)]
-                let summary = if guarded_windows_launch {
-                    &br#"{"outcome":"dispatch_stopped","detail":{"dispatched":false,"step":"dispatch"}}"#[..]
-                } else {
-                    summary
-                };
-                let _ = audit.finalize_rejected(reservation, summary.to_vec());
-                return super::quarantine::stopped_before_dispatch_reply();
-            }
-            let dispatch =
-                TypedCaptureDispatch::new(capability, rung, ObservationState::HumanUnobserved)
-                    .dispatch_material(capability.capability_id().as_bytes().to_vec());
-            match audit.commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None) {
-                Ok(token) => token,
-                Err(_) => return read_audit_unavailable_reply(),
-            }
+        let rejection: &[u8] = br#"{"outcome":"dispatch_stopped"}"#;
+        #[cfg(windows)]
+        let rejection = if guarded_windows_launch {
+            &br#"{"outcome":"dispatch_stopped","detail":{"dispatched":false,"step":"dispatch"}}"#[..]
+        } else {
+            rejection
         };
+        let token =
+            match reserve_open_app_audit(&self.audit, work.clone(), context.identity, rejection)
+                .await
+            {
+                Ok(token) => token,
+                Err(reply) => return reply,
+            };
         let source = self.app_state_source.clone();
         let launching = app.clone();
         let url = request.url.clone();
@@ -609,12 +583,112 @@ where
         };
         #[cfg(not(windows))]
         let exit_unconfirmed = false;
-        finalize_open_app_audit(&self.audit, token, summary, &mut reply, exit_unconfirmed);
+        finish_open_app_audit(
+            &self.audit,
+            work,
+            token,
+            summary,
+            &mut reply,
+            exit_unconfirmed,
+        )
+        .await;
         admission.decorate(&mut reply);
         reply
     }
 }
 
+pub(super) async fn reserve_open_app_audit<
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+>(
+    audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
+    work: super::quarantine::CallWork,
+    identity: JournalIdentity,
+    rejection: &'static [u8],
+) -> Result<DispatchCommitmentToken, Value> {
+    use cerebellum_computer::audit::{
+        ComputerPlaneDescriptor, ObservationState, TypedCaptureDispatch,
+    };
+    use cerebellum_computer::grounding::ContainmentRung;
+
+    let audit = Arc::clone(audit);
+    on_open_app_audit_thread(move || {
+        let mut audit = lock_audit(&audit);
+        let capability = ComputerCapability::OpenApp;
+        // A new process has no pid yet; do not claim pid containment.
+        let rung = ContainmentRung::GlobalNone;
+        let observation = ObservationState::HumanUnobserved;
+        let descriptor = ComputerPlaneDescriptor::new(capability, rung, observation);
+        let reservation = audit
+            .reserve(identity, descriptor)
+            .map_err(|_| read_audit_unavailable_reply())?;
+        // Audit before entering the platform. A new native Windows launch
+        // also checks the boundary before its suspended child can run.
+        if !work.begin_mutation() {
+            let _ = audit.finalize_rejected(reservation, rejection.to_vec());
+            return Err(super::quarantine::stopped_before_dispatch_reply());
+        }
+        let dispatch = TypedCaptureDispatch::new(capability, rung, observation)
+            .dispatch_material(capability.capability_id().as_bytes().to_vec());
+        audit
+            .commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)
+            .map_err(|_| read_audit_unavailable_reply())
+    })
+    .await
+    .unwrap_or_else(|| Err(read_audit_unavailable_reply()))
+}
+
+pub(super) async fn finish_open_app_audit<
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+>(
+    audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
+    work: super::quarantine::CallWork,
+    token: DispatchCommitmentToken,
+    summary: Value,
+    reply: &mut Value,
+    exit_unconfirmed: bool,
+) {
+    let audit = Arc::clone(audit);
+    let material = serde_json::to_vec(&summary).expect("JSON summary");
+    let finalized = on_open_app_audit_thread(move || {
+        // A timed-out call still accounts for its outstanding journal work.
+        let _work = work;
+        write_open_app_audit(&audit, token, material)
+    })
+    .await
+        == Some(true);
+    apply_open_app_audit(&summary, reply, exit_unconfirmed, finalized);
+}
+
+async fn on_open_app_audit_thread<T: Send + 'static>(
+    write: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (result, receive) = tokio::sync::oneshot::channel();
+    // Unlike Tokio's blocking pool, this native thread is not joined during
+    // runtime shutdown. Only the async caller can proceed to launch.
+    std::thread::Builder::new()
+        .name("open-app-audit".into())
+        .spawn(crate::thread_entry::protect(move || {
+            let _ = result.send(write());
+        }))
+        .ok()?;
+    receive.await.ok()
+}
+
+fn write_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+    audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
+    token: DispatchCommitmentToken,
+    material: Vec<u8>,
+) -> bool {
+    cerebellum_computer::audit::lock_audit(audit)
+        .finalize_dispatched(token, material, Vec::new())
+        .is_ok()
+}
+
+#[cfg(test)]
 pub(crate) fn finalize_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
     audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
     token: DispatchCommitmentToken,
@@ -622,20 +696,24 @@ pub(crate) fn finalize_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: Journ
     reply: &mut Value,
     exit_unconfirmed: bool,
 ) {
+    let material = serde_json::to_vec(&summary).expect("JSON summary");
+    let finalized = write_open_app_audit(audit, token, material);
+    apply_open_app_audit(&summary, reply, exit_unconfirmed, finalized);
+}
+
+fn apply_open_app_audit(
+    summary: &Value,
+    reply: &mut Value,
+    exit_unconfirmed: bool,
+    finalized: bool,
+) {
     if let Some(dispatched) = summary["detail"]["dispatched"].as_bool() {
         reply["detail"]["dispatched"] = json!(dispatched);
     }
     if exit_unconfirmed {
         reply["detail"]["exit_confirmed"] = json!(false);
     }
-    if cerebellum_computer::audit::lock_audit(audit)
-        .finalize_dispatched(
-            token,
-            serde_json::to_vec(&summary).expect("JSON summary"),
-            Vec::new(),
-        )
-        .is_err()
-    {
+    if !finalized {
         let remedy = if reply["detail"]["dispatched"] == false {
             "The application was not resumed, but the result could not be journaled; list_apps before retrying."
         } else {
@@ -664,6 +742,65 @@ fn open_app_consent_refusal(refusal: ConsentRefusal, bundle_identity: &str) -> V
 
 pub(super) fn cancelled_before_dispatch() -> Value {
     json!({"outcome":"cancelled", "detail":{"dispatched":false}})
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+#[test]
+fn open_app_audit_contention_does_not_block_the_worker_or_runtime_drop() {
+    let audit = Arc::new(std::sync::Mutex::new(
+        super::computer_audit(crate::JournalPersistence::Isolated).unwrap(),
+    ));
+    let held = lock_audit(&audit);
+    let audit = Arc::clone(&audit);
+    let (progress, progressed) = std::sync::mpsc::channel();
+    let (dropped, runtime_dropped) = std::sync::mpsc::channel();
+    let (finished, audit_finished) = std::sync::mpsc::channel();
+    let continued = Arc::new(AtomicBool::new(false));
+    let launch = Arc::clone(&continued);
+    let owner = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (entering, entered) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            on_open_app_audit_thread(move || {
+                entering.send(()).unwrap();
+                drop(lock_audit(&audit));
+                finished.send(()).unwrap();
+            })
+            .await;
+            launch.store(true, Ordering::Release);
+        });
+        entered
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        runtime.block_on(runtime.spawn(async {})).unwrap();
+        progress.send(()).unwrap();
+        drop(runtime);
+        dropped.send(()).unwrap();
+    });
+
+    let bound = std::time::Duration::from_secs(5);
+    let worker_progress = progressed.recv_timeout(bound);
+    let shutdown = worker_progress.and_then(|()| runtime_dropped.recv_timeout(bound));
+    // Let even a broken runtime or writer finish before asserting the result.
+    drop(held);
+    owner.join().unwrap();
+    audit_finished.recv_timeout(bound).unwrap();
+    assert_eq!(
+        worker_progress,
+        Ok(()),
+        "the single Tokio worker waited for the audit lock"
+    );
+    assert_eq!(shutdown, Ok(()), "runtime drop waited for the audit lock");
+    assert!(
+        !continued.load(Ordering::Acquire),
+        "launch continued after runtime drop"
+    );
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ fn client_extents(x: &x11::Connection, xid: u32) -> (i32, i32, i32, i32) {
 
 /// The late-restore remedy, written out here so a change to the product
 /// wording fails these tests.
-const HANDED_OFF: &str = "The previous app wasn't fully restored during the action. Browser and Computer Use may try once more while the person isn't using the computer, and may already have done so; a new call to that app ends that try. Check which app is in front before sending more input.";
+const HANDED_OFF: &str = "The previous app wasn't confirmed back in front during the action. Browser and Computer Use may keep trying to bring it back for a few seconds while the person isn't using the computer, and may already have done so. Check which app is in front before sending more input.";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_keyboard_matrix() {
@@ -905,6 +905,25 @@ async fn native_x11_none_before_a_failed_confirmation_snapshot_reaches_the_watch
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
+async fn native_x11_sent_return_with_a_dead_confirmation_wire_names_both_windows() {
+    let rig = KeyboardRig::start().await;
+    rig.background_focus(KeyboardFocus::Entry).await;
+    let (_, seat) = rig.live_seat().await;
+    let peer = rig.listener.reopen_proven().unwrap();
+    restore_fixture::at(&seat, Checkpoint::ReturnRequested, move |wire| {
+        cerebellum_linux::x11::fixture::keyboard::disconnect_observer(wire, &peer);
+    });
+
+    let reply = rig.type_text("a").await;
+    assert_eq!(reply["fronting"]["restore"], "failed", "{reply}");
+    // The failed synchronous confirmation left a sent return with the watch.
+    rig.late_cleanup("skipped_coverage").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target, rig.desk.previous]);
+    assert_eq!(reply["remedy"], "Could not confirm a return from \"Editor window\" to \"Terminal window\"; switch back to \"Terminal window\" if needed", "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
 async fn native_x11_restored_needs_the_confirmation_wait_still_open() {
     let rig = KeyboardRig::start().await;
     rig.desk.hold_stack_on_next_front(rig.desk.previous);
@@ -1426,6 +1445,82 @@ async fn native_x11_late_front_yields_to_a_new_request_for_target_xid() {
     .await
     .unwrap();
     assert!(desk.key_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_unfronted_read_stops_the_live_watch() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let domain = rig.wire.computer.as_ref().unwrap().fronting_lock.domain();
+    let (watching, started) = tokio::sync::oneshot::channel();
+    restore_fixture::at(&seat, Checkpoint::WatchStart, move |_| {
+        watching.send(()).unwrap();
+        await_x11_watch_stop(domain, Duration::from_secs(1));
+    });
+    let (release, _) = blocked_activation(&rig).await;
+    tokio::time::timeout(Duration::from_secs(1), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = wire(
+        &rig.wire,
+        "read_state",
+        json!({"target":"Keyboard Fixture"}),
+    )
+    .await;
+    assert!(state_text(&reply).contains("button Apply"), "{reply}");
+    rig.late_cleanup("skipped_stale").await;
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+    release_without_restore(&rig, release).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a private Xvfb display"]
+async fn native_x11_binding_during_revalidation_stops_the_return_write() {
+    let rig = KeyboardRig::start().await;
+    let (_, seat) = rig.live_seat().await;
+    let plane = rig.wire.computer.as_ref().unwrap();
+    let domain = plane.fronting_lock.domain();
+    let (grant, _) = rig.session().select("Keyboard Fixture").await.unwrap();
+    let call = Arc::new(crate::TerminalArbiter::new(request(
+        90,
+        "computer.read_state",
+        json!({}),
+    )));
+    call.fronting_domain.store(domain, AtomicOrdering::Release);
+    let lease = plane
+        .serializer
+        .quarantine
+        .enter(None, "computer.read_state", Some(call));
+    let (bind, binding) = std::sync::mpsc::channel();
+    let binder = tokio::task::spawn_blocking(move || {
+        binding
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        lease.bind(&grant);
+    });
+    restore_fixture::at(&seat, Checkpoint::LateRestoreRevalidated, move |_| {
+        bind.send(()).unwrap();
+        await_x11_watch_stop(domain, Duration::from_millis(50));
+    });
+    let (release, _) = blocked_activation(&rig).await;
+    release.send(()).unwrap();
+    rig.late_cleanup("skipped_stale").await;
+    binder.await.unwrap();
+    assert_eq!(rig.desk.requests(), [rig.desk.target]);
+}
+
+fn await_x11_watch_stop(domain: usize, bound: Duration) {
+    let stop = crate::terminal_arbiter::x11_watch_stop_for_test(domain).expect("live X11 watch");
+    let end = Instant::now() + bound;
+    while stop.load(AtomicOrdering::Acquire) == 0 {
+        assert!(
+            Instant::now() < end,
+            "the new call did not mark the live X11 watch"
+        );
+        std::thread::yield_now();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

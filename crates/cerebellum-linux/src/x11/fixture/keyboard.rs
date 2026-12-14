@@ -271,7 +271,7 @@ impl PeerWindow {
                 | x::EventMask::BUTTON_PRESS
                 | x::EventMask::BUTTON_RELEASE,
         );
-        set_fixture_title(&app, window);
+        set_fixture_title(&app, window, b"Editor window");
         if parent.is_some() {
             app.map_window(window).unwrap().check().unwrap();
         }
@@ -457,7 +457,8 @@ impl Desk {
         let target = create();
         let atom = |name| x.intern_atom(false, name).unwrap().reply().unwrap().atom;
         let active = atom(b"_NET_ACTIVE_WINDOW");
-        set_fixture_title(&app, target);
+        set_fixture_title(&app, target, b"Editor window");
+        set_fixture_title(&app, previous, b"Terminal window");
         let clients = atom(b"_NET_CLIENT_LIST");
         let stack = atom(b"_NET_CLIENT_LIST_STACKING");
         let restack = atom(b"_NET_RESTACK_WINDOW");
@@ -1129,14 +1130,14 @@ fn window(c: &RustConnection, parent: u32, mask: x::EventMask) -> u32 {
     id
 }
 
-fn set_fixture_title(app: &RustConnection, window: u32) {
+fn set_fixture_title(app: &RustConnection, window: u32, title: &[u8]) {
     let atom = |name| app.intern_atom(false, name).unwrap().reply().unwrap().atom;
     app.change_property8(
         x::PropMode::REPLACE,
         window,
         atom(b"_NET_WM_NAME"),
         atom(b"UTF8_STRING"),
-        b"Editor window",
+        title,
     )
     .unwrap()
     .check()
