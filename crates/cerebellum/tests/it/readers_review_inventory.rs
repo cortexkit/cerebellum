@@ -403,54 +403,102 @@ mod dep_info {
     }
 
     /// Cargo can expose a build script through an un-hashed executable in its
-    /// build directory while rustc writes hashed output, including dep-info,
-    /// in the profile's `deps` directory. The build directory and hashed output
-    /// carry the same hash.
-    fn hashed_build_script_dep_info(output: &Path) -> Option<PathBuf> {
+    /// build directory while rustc names dep-info with the unit's hash, either
+    /// beside that executable or in the profile's `deps` directory.
+    fn hashed_build_script_dep_info(output: &Path) -> Option<[PathBuf; 2]> {
         if output.file_name()?.to_str()? != "build-script-build" {
             return None;
         }
-        let build_dir = output.parent()?;
-        let (_, hash) = build_dir.file_name()?.to_str()?.rsplit_once('-')?;
+        let output_dir = output.parent()?;
+        let unit_dir = if output_dir.file_name()?.to_str()? == "out" {
+            output_dir.parent()?
+        } else {
+            output_dir
+        };
+        let unit_name = unit_dir.file_name()?.to_str()?;
+        let unit_parent = unit_dir.parent()?;
+        let (hash, build_parent) = if unit_parent.file_name()?.to_str()? == "build" {
+            (unit_name.rsplit_once('-')?.1, unit_parent)
+        } else {
+            (unit_name, unit_parent.parent()?)
+        };
         if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        let build_parent = build_dir.parent()?;
         if build_parent.file_name()?.to_str()? != "build" {
             return None;
         }
-        Some(
-            build_parent
-                .parent()?
-                .join("deps")
-                .join(format!("build_script_build-{hash}.d")),
-        )
+        let name = format!("build_script_build-{hash}.d");
+        Some([
+            output_dir.join(&name),
+            build_parent.parent()?.join("deps").join(name),
+        ])
     }
 
-    /// A cache can restore a fresh registry build script without the dep-info
-    /// Cargo did not retain. Skip only that case, and only when every reported
-    /// artifact is under this check's isolated target directory. The registry
-    /// source check excludes every in-repository crate; the target check avoids
-    /// treating Cargo's broader `build` directory layout as an exemption.
-    /// In-repository units always fail without dep-info, including build
-    /// scripts that compile build-provenance.rs and release-cargo-config.rs
-    /// through `#[path]`. Any registry dep-info that exists is read normally.
-    fn can_omit_dep_info(target_dir: &Path, message: &Message) -> bool {
-        message.fresh
-            && message.package_id.starts_with("registry+")
-            && message
+    fn cargo_registry_sources(root: &Path) -> Option<PathBuf> {
+        let home = std::env::var_os("CARGO_HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))?;
+        root.join(home).join("registry/src").canonicalize().ok()
+    }
+
+    /// A cache can restore a fresh registry build script without its dep-info.
+    /// The readers review key binds Cargo.lock, which pins registry sources
+    /// by checksum. The exception assumes these sources contain no absolute
+    /// rustc includes into this checkout. Require an external registry manifest,
+    /// artifacts under the isolated target, and recorded rerun paths that all
+    /// resolve outside the repository. Never exempt in-repository units.
+    fn can_omit_dep_info(
+        root: &Path,
+        target_dir: &Path,
+        registry_sources: Option<&Path>,
+        manifest: Option<&Path>,
+        script_runs: Option<&[PathBuf]>,
+        message: &Message,
+    ) -> bool {
+        if !message.fresh
+            || !message.package_id.starts_with("registry+")
+            || !message
                 .target
                 .kind
                 .iter()
                 .any(|kind| kind == "custom-build")
-            && !message.filenames.is_empty()
-            && message
-                .filenames
-                .iter()
-                .all(|path| path.starts_with(target_dir))
+            || message.filenames.is_empty()
+            || !message.filenames.iter().all(|path| {
+                path.canonicalize()
+                    .is_ok_and(|path| path.starts_with(target_dir))
+            })
+        {
+            return false;
+        }
+        let Some((registry, manifest)) = registry_sources.zip(manifest) else {
+            return false;
+        };
+        let Ok(manifest) = manifest.canonicalize() else {
+            return false;
+        };
+        if manifest.starts_with(root) || !manifest.starts_with(registry) {
+            return false;
+        }
+        let package_root = manifest.parent().unwrap();
+        script_runs.is_some_and(|runs| {
+            !runs.is_empty()
+                && runs.iter().all(|out_dir| {
+                    recorded_rerun_paths(out_dir, package_root).is_ok_and(|paths| {
+                        paths.into_iter().all(|path| {
+                            path.canonicalize()
+                                .is_ok_and(|path| !path.starts_with(root))
+                        })
+                    })
+                })
+        })
     }
 
-    fn dep_info_for_artifact(target_dir: &Path, message: &Message) -> Result<Vec<PathBuf>, String> {
+    fn dep_info_for_artifact(
+        message: &Message,
+        can_omit: impl FnOnce() -> bool,
+    ) -> Result<Vec<PathBuf>, String> {
         let mut candidates = Vec::new();
         for output in &message.filenames {
             // rustc writes <crate>-<hash>.d beside the unit's output, which
@@ -460,7 +508,12 @@ mod dep_info {
             for stem in [stem, stem.strip_prefix("lib").unwrap_or(stem)] {
                 candidates.push(output.with_file_name(format!("{stem}.d")));
             }
-            candidates.extend(hashed_build_script_dep_info(output));
+            if stem == "build-script-build" {
+                candidates.push(output.with_file_name("build_script_build.d"));
+            }
+            if let Some(paths) = hashed_build_script_dep_info(output) {
+                candidates.extend(paths);
+            }
         }
         candidates.sort_unstable();
         candidates.dedup();
@@ -468,7 +521,7 @@ mod dep_info {
             .into_iter()
             .filter(|candidate| candidate.is_file())
             .collect();
-        if found.is_empty() && !can_omit_dep_info(target_dir, message) {
+        if found.is_empty() && !can_omit() {
             return Err(format!(
                 "no dependency file beside or in deps for {:?}",
                 message.filenames
@@ -527,68 +580,90 @@ mod dep_info {
             .into_iter()
             .map(|package| (package.id, package.manifest_path))
             .collect();
-        let mut release = ReleaseInputs::default();
+        let registry_sources = cargo_registry_sources(root);
+        let mut script_runs = BTreeMap::<_, Vec<_>>::new();
+        let mut artifacts = Vec::new();
         for line in String::from_utf8(output.stdout).unwrap().lines() {
             let message: Message = serde_json::from_str(line).unwrap();
-            if message.reason == "build-script-executed" {
-                let manifest = manifests
-                    .get(&message.package_id)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "build-script package absent from metadata: {}",
-                            message.package_id
-                        )
-                    })
-                    .canonicalize()
-                    .unwrap_or_else(|error| {
-                        panic!("{}: {error}", manifests[&message.package_id].display())
-                    });
-                if !manifest.starts_with(root) {
-                    continue;
-                }
-                let out_dir = message
-                    .out_dir
-                    .as_ref()
-                    .expect("in-repository build-script execution without OUT_DIR");
-                let run_dir = out_dir.parent().expect("build-script OUT_DIR parent");
-                let output = [
-                    run_dir.join("output"),
-                    run_dir.join("stdout"),
-                    run_dir.join("run/output"),
-                    run_dir.join("run/stdout"),
-                ]
-                .into_iter()
-                .find(|path| path.is_file())
-                .unwrap_or_else(|| panic!("no build-script output beside {}", out_dir.display()));
-                release.build_script.extend(rerun_inputs(
-                    &output,
-                    manifest.parent().expect("package manifest parent"),
-                ));
+            match message.reason.as_str() {
+                "compiler-artifact" => artifacts.push(message),
+                "build-script-executed" => script_runs.entry(message.package_id).or_default().push(
+                    message
+                        .out_dir
+                        .expect("build-script execution without OUT_DIR"),
+                ),
+                _ => {}
+            }
+        }
+        let mut release = ReleaseInputs::default();
+        for (package_id, runs) in &script_runs {
+            let manifest = manifests.get(package_id).unwrap_or_else(|| {
+                panic!("build-script package absent from metadata: {package_id}")
+            });
+            let manifest = manifest
+                .canonicalize()
+                .unwrap_or_else(|error| panic!("{}: {error}", manifest.display()));
+            if !manifest.starts_with(root) {
                 continue;
             }
-            if message.reason != "compiler-artifact" {
-                continue;
+            for out_dir in runs {
+                release
+                    .build_script
+                    .extend(rerun_inputs(out_dir, manifest.parent().unwrap()));
             }
+        }
+        for message in artifacts {
             release.dep_info.extend(
-                dep_info_for_artifact(Path::new(target_dir), &message)
-                    .unwrap_or_else(|error| panic!("{error}")),
+                dep_info_for_artifact(&message, || {
+                    can_omit_dep_info(
+                        root,
+                        Path::new(target_dir),
+                        registry_sources.as_deref(),
+                        manifests.get(&message.package_id).map(PathBuf::as_path),
+                        script_runs.get(&message.package_id).map(Vec::as_slice),
+                        &message,
+                    )
+                })
+                .unwrap_or_else(|error| panic!("{}: {error}", message.package_id)),
             );
         }
         release
     }
 
-    /// Files a build script asked Cargo to watch. Relative paths belong to the
-    /// package, not the workspace. A directory is only a freshness watch and
-    /// names no particular runtime file input; file entries are exact inputs.
-    fn rerun_inputs(output: &Path, package_root: &Path) -> Vec<PathBuf> {
-        fs::read_to_string(output)
-            .unwrap_or_else(|error| panic!("{}: {error}", output.display()))
-            .lines()
-            .filter_map(|line| {
-                line.strip_prefix("cargo:rerun-if-changed=")
-                    .or_else(|| line.strip_prefix("cargo::rerun-if-changed="))
-            })
-            .map(|path| package_root.join(path))
+    /// Cargo retains build-script stdout on fresh runs. The older layout calls
+    /// the file `output`; the build-unit layout uses `stdout` in the run dir.
+    /// Cargo resolves relative rerun paths from the package directory.
+    fn recorded_rerun_paths(out_dir: &Path, package_root: &Path) -> Result<Vec<PathBuf>, String> {
+        let run_dir = out_dir
+            .parent()
+            .ok_or_else(|| format!("build-script OUT_DIR has no parent: {}", out_dir.display()))?;
+        for output in ["output", "stdout", "run/stdout"].map(|name| run_dir.join(name)) {
+            match fs::read_to_string(&output) {
+                Ok(stdout) => {
+                    return Ok(stdout
+                        .lines()
+                        .filter_map(|line| {
+                            line.strip_prefix("cargo:rerun-if-changed=")
+                                .or_else(|| line.strip_prefix("cargo::rerun-if-changed="))
+                        })
+                        .map(|path| package_root.join(path))
+                        .collect());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("{}: {error}", output.display())),
+            }
+        }
+        Err(format!(
+            "no build-script output beside {}",
+            out_dir.display()
+        ))
+    }
+
+    /// Directory watches invalidate the cache but do not name a file input.
+    fn rerun_inputs(out_dir: &Path, package_root: &Path) -> Vec<PathBuf> {
+        recorded_rerun_paths(out_dir, package_root)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .into_iter()
             .filter(|path| {
                 let kind = fs::metadata(path)
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
@@ -613,8 +688,9 @@ mod dep_info {
     }
 
     #[test]
-    fn build_script_dep_info_is_found_in_the_hashed_deps_layout() {
-        let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("readers-dep-info-layout");
+    fn build_script_dep_info_is_found_in_both_hashed_layouts() {
+        let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("readers-dep-info-layout-{}", std::process::id()));
         let build_dir = target_dir.join("release/build/serde_json-b7481ffeed50cc5e");
         let deps_dir = target_dir.join("release/deps");
         fs::create_dir_all(&build_dir).unwrap();
@@ -633,9 +709,26 @@ mod dep_info {
         );
 
         assert_eq!(
-            dep_info_for_artifact(&target_dir, &message).unwrap(),
-            vec![dep_info]
+            dep_info_for_artifact(&message, || false).unwrap(),
+            vec![dep_info.clone()]
         );
+        let beside_executable = build_dir.join(dep_info.file_name().unwrap());
+        fs::rename(dep_info, &beside_executable).unwrap();
+        assert_eq!(
+            dep_info_for_artifact(&message, || false).unwrap(),
+            vec![beside_executable.clone()]
+        );
+        let unit_output = target_dir.join("release/build/serde_json/b7481ffeed50cc5e/out");
+        fs::create_dir_all(&unit_output).unwrap();
+        let unit_dep_info = unit_output.join("build_script_build-b7481ffeed50cc5e.d");
+        fs::rename(beside_executable, &unit_dep_info).unwrap();
+        let mut unit = message;
+        unit.filenames = vec![unit_output.join("build-script-build")];
+        assert_eq!(
+            dep_info_for_artifact(&unit, || false).unwrap(),
+            vec![unit_dep_info.clone()]
+        );
+        fs::remove_file(unit_dep_info).unwrap();
     }
 
     fn artifact_message(package_id: &str, kind: &str, fresh: bool, output: PathBuf) -> Message {
@@ -653,43 +746,83 @@ mod dep_info {
 
     #[test]
     fn only_cached_registry_build_scripts_under_the_target_can_omit_dep_info() {
-        let target_dir = Path::new("/check-target");
-        let output = |package: &str| {
-            target_dir.join(format!(
-                "release/build/{package}-b7481ffeed50cc5e/build-script-build"
-            ))
+        let fixture = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("readers-dep-info-cache-{}", std::process::id()));
+        fs::create_dir_all(&fixture).unwrap();
+        let fixture = fixture.canonicalize().unwrap();
+        let root = fixture.join("repo");
+        let target_dir = fixture.join("check-target");
+        let registry = fixture.join("cargo-home/registry/src");
+        let package = registry.join("index/serde_json-1.0.0");
+        let run_dir = target_dir.join("release/build/serde_json-run");
+        let runs = [run_dir.join("out")];
+        for dir in [&root, &package, &runs[0]] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let manifest = package.join("Cargo.toml");
+        let repo_file = root.join("Cargo.toml");
+        fs::write(&manifest, "").unwrap();
+        fs::write(&repo_file, "").unwrap();
+        fs::write(
+            run_dir.join("output"),
+            "cargo:rerun-if-changed=Cargo.toml\n",
+        )
+        .unwrap();
+        let output = |base: &Path, package: &str| {
+            let dir = base.join(format!("release/build/{package}-b7481ffeed50cc5e"));
+            fs::create_dir_all(&dir).unwrap();
+            let binary = dir.join("build-script-build");
+            fs::write(&binary, "").unwrap();
+            binary
         };
+        let check = |message: &Message, manifest, runs| {
+            dep_info_for_artifact(message, || {
+                can_omit_dep_info(&root, &target_dir, Some(&registry), manifest, runs, message)
+            })
+        };
+        let artifact = output(&target_dir, "serde_json");
         let registry_id = "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.0";
-        let cached_registry =
-            artifact_message(registry_id, "custom-build", true, output("serde_json"));
-        assert!(dep_info_for_artifact(target_dir, &cached_registry)
+        let cached_registry = artifact_message(registry_id, "custom-build", true, artifact.clone());
+        assert!(check(&cached_registry, Some(&manifest), Some(&runs))
             .unwrap()
             .is_empty());
+        assert!(check(&cached_registry, Some(&repo_file), Some(&runs)).is_err());
+        assert!(check(&cached_registry, Some(&manifest), None).is_err());
+        let non_registry_manifest = fixture.join("Cargo.toml");
+        fs::write(&non_registry_manifest, "").unwrap();
+        assert!(check(&cached_registry, Some(&non_registry_manifest), Some(&runs)).is_err());
 
         let in_repo = artifact_message(
             "path+file:///repository#in-repo@0.0.0",
             "custom-build",
             true,
-            output("in-repo"),
+            output(&target_dir, "in-repo"),
         );
         let outside_target = artifact_message(
             registry_id,
             "custom-build",
             true,
-            PathBuf::from(
-                "/elsewhere/release/build/serde_json-b7481ffeed50cc5e/build-script-build",
-            ),
+            output(&fixture.join("elsewhere"), "serde_json"),
         );
-        let just_compiled =
-            artifact_message(registry_id, "custom-build", false, output("serde_json"));
-        let registry_library = artifact_message(registry_id, "lib", true, output("serde_json"));
+        let just_compiled = artifact_message(registry_id, "custom-build", false, artifact.clone());
+        let registry_library = artifact_message(registry_id, "lib", true, artifact);
         for message in [in_repo, outside_target, just_compiled, registry_library] {
             assert!(
-                dep_info_for_artifact(target_dir, &message).is_err(),
+                check(&message, Some(&manifest), Some(&runs)).is_err(),
                 "missing dep-info was accepted for {}",
                 message.package_id
             );
         }
+        let second_run = target_dir.join("release/build/serde_json-other-run");
+        fs::create_dir_all(&second_run).unwrap();
+        let runs = [runs[0].clone(), second_run.join("out")];
+        assert!(check(&cached_registry, Some(&manifest), Some(&runs)).is_err());
+        fs::write(
+            second_run.join("output"),
+            format!("cargo::rerun-if-changed={}\n", repo_file.display()),
+        )
+        .unwrap();
+        assert!(check(&cached_registry, Some(&manifest), Some(&runs)).is_err());
     }
 
     #[test]
@@ -701,23 +834,25 @@ mod dep_info {
         fs::create_dir_all(&run_dir).unwrap();
         fs::write(package.join("probe-bs.txt"), "read by the build script\n").unwrap();
         fs::write(package.join("absolute.txt"), "also read\n").unwrap();
-        let output = run_dir.join("output");
-        fs::write(
-            &output,
-            format!(
-                "cargo:rerun-if-changed=probe-bs.txt\n\
-                 cargo::rerun-if-changed={}\n\
-                 cargo:rerun-if-changed=src\n\
-                 cargo:rerun-if-env-changed=IGNORED\n",
-                package.join("absolute.txt").display()
-            ),
-        )
-        .unwrap();
-
-        assert_eq!(
-            rerun_inputs(&output, &package),
-            vec![package.join("probe-bs.txt"), package.join("absolute.txt")]
-        );
+        fs::create_dir_all(run_dir.join("run")).unwrap();
+        for output in ["output", "stdout", "run/stdout"].map(|name| run_dir.join(name)) {
+            fs::write(
+                &output,
+                format!(
+                    "cargo:rerun-if-changed=probe-bs.txt\n\
+                     cargo::rerun-if-changed={}\n\
+                     cargo:rerun-if-changed=src\n\
+                     cargo:rerun-if-env-changed=IGNORED\n",
+                    package.join("absolute.txt").display()
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                rerun_inputs(&run_dir.join("out"), &package),
+                vec![package.join("probe-bs.txt"), package.join("absolute.txt")]
+            );
+            fs::remove_file(output).unwrap();
+        }
     }
 
     fn repository_input(root: &Path, target_dir: &Path, input: &Path) -> Option<PathBuf> {
@@ -767,7 +902,11 @@ mod dep_info {
             );
             for input in release.build_script {
                 if let Some(input) = repository_input(&root, &target_dir, &input) {
-                    repository_inputs.insert(input);
+                    // Provenance watches Git's HEAD and index for freshness;
+                    // Git metadata is not source content bound by the review.
+                    if !input.starts_with(".git") {
+                        repository_inputs.insert(input);
+                    }
                 }
             }
             for file in release.dep_info {
@@ -782,10 +921,14 @@ mod dep_info {
             "crates/cerebellum-ability-fda/src/main.rs",
             "crates/cerebellum/src/lib.rs",
             "engram-catalog.json",
+            // These are named by the helpers' build scripts, not by rustc's
+            // dep-info: the build scripts pass the plists to the macOS linker.
+            "crates/cerebellum-ability-fda/Info.plist",
+            "crates/cerebellum-ability-pim/Info.plist",
         ] {
             assert!(
                 repository_inputs.contains(Path::new(known)),
-                "the dependency files did not list {known}; is the reading broken?"
+                "the compiler and build-script input inventory did not list {known}"
             );
         }
         let unbound: Vec<_> = repository_inputs
