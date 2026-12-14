@@ -383,7 +383,15 @@ mod dep_info {
         #[serde(default)]
         package_id: String,
         #[serde(default)]
+        out_dir: Option<PathBuf>,
+        #[serde(default)]
         target: ArtifactTarget,
+    }
+
+    #[derive(Default)]
+    struct ReleaseInputs {
+        dep_info: Vec<PathBuf>,
+        build_script: Vec<PathBuf>,
     }
 
     fn darwin_target() -> &'static str {
@@ -469,7 +477,7 @@ mod dep_info {
         Ok(found)
     }
 
-    /// The dependency files rustc wrote for every unit of one release check.
+    /// The compiler and build-script runtime inputs from one release check.
     #[allow(
         clippy::disallowed_methods,
         reason = "the test type-checks the release packages to read rustc's dependency files; it runs only their build scripts"
@@ -480,7 +488,7 @@ mod dep_info {
         package: &str,
         binary: &str,
         target: &str,
-    ) -> Vec<PathBuf> {
+    ) -> ReleaseInputs {
         let mut command = Command::new(env!("CARGO"));
         command.current_dir(root).args([
             "check",
@@ -514,18 +522,80 @@ mod dep_info {
             "release check of {package} on {target}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let mut files = Vec::new();
+        let manifests: BTreeMap<_, _> = metadata(root, package, target)
+            .packages
+            .into_iter()
+            .map(|package| (package.id, package.manifest_path))
+            .collect();
+        let mut release = ReleaseInputs::default();
         for line in String::from_utf8(output.stdout).unwrap().lines() {
             let message: Message = serde_json::from_str(line).unwrap();
+            if message.reason == "build-script-executed" {
+                let manifest = manifests
+                    .get(&message.package_id)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "build-script package absent from metadata: {}",
+                            message.package_id
+                        )
+                    })
+                    .canonicalize()
+                    .unwrap_or_else(|error| {
+                        panic!("{}: {error}", manifests[&message.package_id].display())
+                    });
+                if !manifest.starts_with(root) {
+                    continue;
+                }
+                let out_dir = message
+                    .out_dir
+                    .as_ref()
+                    .expect("in-repository build-script execution without OUT_DIR");
+                let run_dir = out_dir.parent().expect("build-script OUT_DIR parent");
+                let output = [
+                    run_dir.join("output"),
+                    run_dir.join("stdout"),
+                    run_dir.join("run/output"),
+                    run_dir.join("run/stdout"),
+                ]
+                .into_iter()
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| panic!("no build-script output beside {}", out_dir.display()));
+                release.build_script.extend(rerun_inputs(
+                    &output,
+                    manifest.parent().expect("package manifest parent"),
+                ));
+                continue;
+            }
             if message.reason != "compiler-artifact" {
                 continue;
             }
-            files.extend(
+            release.dep_info.extend(
                 dep_info_for_artifact(Path::new(target_dir), &message)
                     .unwrap_or_else(|error| panic!("{error}")),
             );
         }
-        files
+        release
+    }
+
+    /// Files a build script asked Cargo to watch. Relative paths belong to the
+    /// package, not the workspace. A directory is only a freshness watch and
+    /// names no particular runtime file input; file entries are exact inputs.
+    fn rerun_inputs(output: &Path, package_root: &Path) -> Vec<PathBuf> {
+        fs::read_to_string(output)
+            .unwrap_or_else(|error| panic!("{}: {error}", output.display()))
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("cargo:rerun-if-changed=")
+                    .or_else(|| line.strip_prefix("cargo::rerun-if-changed="))
+            })
+            .map(|path| package_root.join(path))
+            .filter(|path| {
+                let kind = fs::metadata(path)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+                    .file_type();
+                kind.is_file()
+            })
+            .collect()
     }
 
     /// The input files in one rustc dependency file. After the first rule,
@@ -574,6 +644,7 @@ mod dep_info {
             filenames: vec![output],
             fresh,
             package_id: package_id.to_owned(),
+            out_dir: None,
             target: ArtifactTarget {
                 kind: vec![kind.to_owned()],
             },
@@ -621,6 +692,49 @@ mod dep_info {
         }
     }
 
+    #[test]
+    fn build_script_rerun_files_are_runtime_inputs() {
+        let fixture = Path::new(env!("CARGO_TARGET_TMPDIR")).join("readers-rerun-inputs");
+        let package = fixture.join("crates/probe");
+        let run_dir = fixture.join("target/release/build/probe-hash");
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(package.join("probe-bs.txt"), "read by the build script\n").unwrap();
+        fs::write(package.join("absolute.txt"), "also read\n").unwrap();
+        let output = run_dir.join("output");
+        fs::write(
+            &output,
+            format!(
+                "cargo:rerun-if-changed=probe-bs.txt\n\
+                 cargo::rerun-if-changed={}\n\
+                 cargo:rerun-if-changed=src\n\
+                 cargo:rerun-if-env-changed=IGNORED\n",
+                package.join("absolute.txt").display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            rerun_inputs(&output, &package),
+            vec![package.join("probe-bs.txt"), package.join("absolute.txt")]
+        );
+    }
+
+    fn repository_input(root: &Path, target_dir: &Path, input: &Path) -> Option<PathBuf> {
+        // Cargo passes workspace sources to rustc relative to the workspace
+        // root. Build-script inputs have already been resolved to their package.
+        let input = root
+            .join(input)
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("{}: {error}", input.display()));
+        // Build-script output generated under the target directory is derived
+        // from the compiler and runtime inputs checked here.
+        if input.starts_with(target_dir) {
+            return None;
+        }
+        input.strip_prefix(root).ok().map(Path::to_owned)
+    }
+
     fn covered(input: &Path) -> bool {
         let bound = readers_review_paths::reviewed_paths().any(|path| input.starts_with(path))
             || input.parent() == Some(Path::new(""))
@@ -644,28 +758,22 @@ mod dep_info {
         let target_dir = target_dir.canonicalize().unwrap();
         let mut repository_inputs = BTreeSet::new();
         for (package, binary) in RELEASE_BINARIES {
-            let dep_info = release_dep_info(
+            let release = release_dep_info(
                 &root,
                 target_dir.to_str().unwrap(),
                 package,
                 binary,
                 darwin_target(),
             );
-            for file in dep_info {
+            for input in release.build_script {
+                if let Some(input) = repository_input(&root, &target_dir, &input) {
+                    repository_inputs.insert(input);
+                }
+            }
+            for file in release.dep_info {
                 for input in inputs(&file) {
-                    // Cargo passes workspace sources to rustc relative to
-                    // the workspace root and others as absolute paths.
-                    let input = root
-                        .join(&input)
-                        .canonicalize()
-                        .unwrap_or_else(|error| panic!("{}: {error}", input.display()));
-                    // Build-script output generated under the target directory
-                    // is derived from the inputs checked here.
-                    if input.starts_with(&target_dir) {
-                        continue;
-                    }
-                    if let Ok(relative) = input.strip_prefix(&root) {
-                        repository_inputs.insert(relative.to_owned());
+                    if let Some(input) = repository_input(&root, &target_dir, &input) {
+                        repository_inputs.insert(input);
                     }
                 }
             }
