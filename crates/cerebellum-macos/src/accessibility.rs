@@ -211,7 +211,8 @@ pub struct AxElementReadback {
     pub focused: Option<bool>,
     pub enabled: Option<bool>,
     pub value: Option<String>,
-    /// Descendant parts the search could not inspect before reaching its bound.
+    /// Descendant parts the search could not inspect, at least one if the
+    /// search stopped before it could count the remaining branches.
     pub unreadable_subtrees: usize,
 }
 
@@ -1204,6 +1205,15 @@ fn read_element_from<Source: ActionSource>(
     };
     match find_action_target(source, &root, 0, &mut Vec::new(), &mut search) {
         Ok(()) => {}
+        Err(ActionSearchError::Read(
+            AxReadError::DepthLimitExceeded { .. }
+            | AxReadError::ElementLimitExceeded { .. }
+            | AxReadError::DeadlineExceeded { .. },
+        )) if attribute == AxReadbackAttribute::Presence && search.match_count > 0 => {
+            // A match already read proves presence. The bound skipped at least
+            // one branch, so the read cannot prove absence or uniqueness.
+            search.unreadable_subtrees += 1;
+        }
         Err(ActionSearchError::Read(error)) => return Err(error.into()),
     }
     if attribute == AxReadbackAttribute::Presence {
@@ -2544,6 +2554,52 @@ mod tests {
         .expect("a partial search returns its completeness rather than claiming absence");
         assert!(!not_found.present);
         assert_eq!(not_found.unreadable_subtrees, 1);
+    }
+
+    #[test]
+    fn a_scoped_read_keeps_a_match_seen_before_the_node_limit() {
+        // The middle branch fits when its children are fetched, but visiting
+        // them uses the remaining budget before the last root child is read.
+        let last_child = 100;
+        let mut nodes = vec![
+            action_node(None, &[], vec![1, 2, last_child]),
+            action_node(Some("ready"), &[], Vec::new()),
+            action_node(None, &[], (3..last_child).collect()),
+        ];
+        nodes.resize_with(last_child, || action_node(None, &[], Vec::new()));
+        nodes.push(action_node(Some("beyond-bound"), &[], Vec::new()));
+        let mut source = FakeSource::with_nodes(nodes);
+
+        let readback = read_element_from(
+            &mut source,
+            42,
+            &element_name("ready"),
+            AxReadbackAttribute::Presence,
+            options(4, 100),
+        )
+        .expect("a match already seen survives a later node-limit cut");
+        assert!(readback.present);
+        assert_eq!(readback.unreadable_subtrees, 1);
+        assert_eq!(source.action_search_calls, 100);
+
+        for (name, attribute) in [
+            ("beyond-bound", AxReadbackAttribute::Presence),
+            ("ready", AxReadbackAttribute::Enabled),
+        ] {
+            let result = read_element_from(
+                &mut source,
+                42,
+                &element_name(name),
+                attribute,
+                options(4, 100),
+            );
+            assert!(matches!(
+                result,
+                Err(AxElementReadError::Read(
+                    AxReadError::ElementLimitExceeded { .. }
+                ))
+            ));
+        }
     }
 
     fn identifier_outcome(

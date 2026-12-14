@@ -12,14 +12,32 @@ pub(super) fn wait_wire_reply(result: WaitResult) -> Value {
         WaitOutcome::Indeterminate => "indeterminate",
         WaitOutcome::Cancelled => "cancelled",
     };
-    json!({
+    let mut reply = json!({
         "outcome": outcome,
         // Count the reads actually attempted for this predicate.
         "attempts": result.attempts,
         "evidence": serde_json::to_string(&result.evidence)
             .expect("the closed wait evidence type serializes"),
         "settle_path": "poll_with_deadline",
-    })
+    });
+    if let WaitEvidence::Indeterminate { reason, .. } = &result.evidence {
+        let remedy = match reason.as_str() {
+            "search_bound_exceeded" => Some(
+                "The window was too large to check fully. Try a view with fewer items or close other windows in the app, then retry.",
+            ),
+            "read_deadline_exceeded" => Some(
+                "The window could not be checked fully before the read deadline. Try a view with fewer items, then retry.",
+            ),
+            "partial_accessibility_tree" => Some(
+                "Only part of the window could be checked. It may be too large or contain unreadable controls. Use read_state to see what is readable, or retry with a view that contains fewer items.",
+            ),
+            _ => None,
+        };
+        if let Some(remedy) = remedy {
+            reply["remedy"] = json!(remedy);
+        }
+    }
+    reply
 }
 
 pub(super) fn wait_indeterminate_reply(predicate: Option<PostCondition>, reason: Value) -> Value {
@@ -58,4 +76,53 @@ pub(super) fn cancelled_before_polling_reply(predicate: PostCondition) -> Value 
             .expect("the closed wait evidence type serializes"),
         "settle_path": "poll_with_deadline",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cerebellum_computer::dispatch::post_condition::ObservedElement;
+    use cerebellum_computer::platform::vocabulary::validate_capability_result;
+    use cerebellum_computer::platform::AccessibilityElementName;
+
+    #[test]
+    fn incomplete_wait_replies_explain_how_to_retry_without_changing_the_evidence() {
+        for (reason, explanation) in [
+            ("search_bound_exceeded", "too large to check fully"),
+            ("read_deadline_exceeded", "before the read deadline"),
+            ("partial_accessibility_tree", "Only part of the window"),
+            ("target_gone", ""),
+        ] {
+            let evidence = WaitEvidence::Indeterminate {
+                predicate: PostCondition::ElementAbsent {
+                    element: AccessibilityElementName::identifier("ready"),
+                },
+                readback: (reason == "partial_accessibility_tree").then(|| ObservedElement {
+                    unreadable_subtrees: 1,
+                    ..ObservedElement::absent()
+                }),
+                reason: reason.into(),
+            };
+            let reply = wait_wire_reply(WaitResult {
+                outcome: WaitOutcome::Indeterminate,
+                evidence: evidence.clone(),
+                attempts: 2,
+            });
+
+            assert_eq!(reply["outcome"], "indeterminate");
+            assert_eq!(reply["attempts"], 2);
+            assert_eq!(
+                serde_json::from_str::<WaitEvidence>(reply["evidence"].as_str().unwrap()).unwrap(),
+                evidence,
+            );
+            if explanation.is_empty() {
+                assert!(reply.get("remedy").is_none(), "{reply}");
+            } else {
+                let remedy = reply["remedy"].as_str().unwrap();
+                assert!(remedy.contains(explanation), "{reply}");
+                assert!(remedy.contains("retry"), "{reply}");
+            }
+            validate_capability_result("computer.wait", &reply).unwrap();
+        }
+    }
 }
