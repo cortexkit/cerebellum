@@ -415,7 +415,53 @@ mod tests {
 
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     #[test]
-    fn windows_launch_owns_cleanup_when_create_trace_completion_panics() {
+    fn windows_launch_trace_completion_panic_isolated() {
+        const CHILD: &str = "CEREBELLUM_WINDOWS_LAUNCH_TRACE_PANIC_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_trace_completion_panic_cleanup();
+            return;
+        }
+
+        // Trace completion panics inside the process-wide spawn lock. Only
+        // the child test process may poison that lock.
+        let scratch = std::path::Path::new("/tmp").join(format!(
+            "cerebellum-launch-trace-panic-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all("/tmp").unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        let executable = scratch.join("trace-panic-test.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let mut command = std::process::Command::new(&executable);
+        command
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::windows_launch_trace_completion_panic_isolated"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = cerebellum_windows::spawn::spawn_command(&mut command)
+            .and_then(std::process::Child::wait_with_output);
+        std::fs::remove_dir_all(scratch).unwrap();
+        let output = output.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the child did not pass the cleanup fixture:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn assert_trace_completion_panic_cleanup() {
         let queue = ReapQueue::default();
         let slot = queue.reserve().unwrap();
         let image = cerebellum_windows::windows_system_directory()

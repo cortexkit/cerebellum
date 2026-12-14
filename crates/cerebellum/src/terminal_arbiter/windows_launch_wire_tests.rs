@@ -87,6 +87,7 @@ async fn audit_failure(
     let worker = async move {
         let terminal = TerminalArbiter::current().unwrap();
         let (audit, storage) = audit_fixture();
+        let permit = terminal.prepare_windows_launch();
         let token = {
             let mut audit = cerebellum_computer::audit::lock_audit(&audit);
             let capability = ComputerCapability::OpenApp;
@@ -108,7 +109,6 @@ async fn audit_failure(
                     ),
                 )
                 .unwrap();
-            terminal.prepare_windows_launch();
             assert!(terminal.gate.begin_mutation());
             let dispatch = TypedCaptureDispatch::new(
                 capability,
@@ -120,12 +120,15 @@ async fn audit_failure(
                 .commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)
                 .unwrap()
         };
-        assert!(terminal.begin_windows_creation());
-        assert_eq!(terminal.resume_windows_launch(|| native), Some(native));
+        assert!(terminal.begin_windows_creation(permit));
+        assert_eq!(
+            terminal.resume_windows_launch(permit, || native),
+            Some(native)
+        );
         if exit_unconfirmed {
-            terminal.note_unconfirmed_windows_exit();
+            terminal.note_unconfirmed_windows_exit(permit);
         } else {
-            terminal.release_windows_creation();
+            terminal.release_windows_creation(permit);
         }
         let mut reply = match native {
             Ok(()) => json!({"outcome":"launched_no_window","pid":1,"has_window":false}),

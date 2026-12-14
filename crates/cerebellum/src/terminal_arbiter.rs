@@ -52,8 +52,12 @@ fn unsettled_release_lock_ended(since_ms: u64) {
 pub struct DispatchGate(
     std::sync::atomic::AtomicU8,
     std::sync::Mutex<Option<Arc<crate::grant_enforcement::CallGrants>>>,
-    std::sync::Mutex<Vec<(Arc<crate::cingulate_client::desk::ConsentDesk>, String)>>,
+    std::sync::Mutex<consent_execution::Cards>,
 );
+
+const MUTATION_BEGUN: u8 = 1;
+const DISPATCH_STOPPED: u8 = 2;
+const BLOCK_MUTATION_BEGUN: u8 = 4;
 
 impl DispatchGate {
     pub(crate) fn bind_grants(&self, grants: Arc<crate::grant_enforcement::CallGrants>) {
@@ -85,10 +89,15 @@ impl DispatchGate {
         }
         let mut bits = self.0.load(SeqCst);
         loop {
-            if bits & 2 != 0 {
+            if bits & DISPATCH_STOPPED != 0 {
                 return false;
             }
-            match self.0.compare_exchange(bits, bits | 1, SeqCst, SeqCst) {
+            match self.0.compare_exchange(
+                bits,
+                bits | MUTATION_BEGUN | BLOCK_MUTATION_BEGUN,
+                SeqCst,
+                SeqCst,
+            ) {
                 Ok(_) => return true,
                 Err(current) => bits = current,
             }
@@ -96,11 +105,14 @@ impl DispatchGate {
     }
 
     pub fn stopped(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst) & 2 != 0
+        self.0.load(std::sync::atomic::Ordering::SeqCst) & DISPATCH_STOPPED != 0
     }
 
     fn stop(&self) -> bool {
-        self.0.fetch_or(2, std::sync::atomic::Ordering::SeqCst) & 1 != 0
+        self.0
+            .fetch_or(DISPATCH_STOPPED, std::sync::atomic::Ordering::SeqCst)
+            & MUTATION_BEGUN
+            != 0
     }
 }
 
@@ -1301,6 +1313,10 @@ pub(crate) struct TerminalState {
     windows_launch: windows_launch::WindowsLaunch,
     #[cfg(any(windows, test))]
     creation_cleanup: windows_launch::CreationCleanup,
+    #[cfg(any(windows, test))]
+    launch_generation: u64,
+    #[cfg(ability_package_host_reviewed)]
+    ability_blocks: Option<ability_blocks::Blocks>,
     reply_finalized: bool,
     step: CallStep,
     release: Option<ReleaseJob>,
@@ -1320,6 +1336,9 @@ pub(crate) struct TerminalState {
 }
 
 type TerminalHook = Box<dyn FnOnce() + Send>;
+#[cfg(ability_package_host_reviewed)]
+mod ability_blocks;
+mod consent_execution;
 mod late_fronting;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) mod probe_timing;
@@ -1328,6 +1347,8 @@ pub(crate) mod restore_preparation;
 pub(crate) mod windows_launch;
 #[cfg(test)]
 mod windows_launch_wire_tests;
+#[cfg(all(test, ability_package_host_reviewed))]
+pub(crate) use consent_execution_tests::approved_app_cards;
 #[cfg(test)]
 pub(crate) use late_fronting::hold_watch_for_test;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -1381,6 +1402,10 @@ impl TerminalArbiter {
                 windows_launch: windows_launch::WindowsLaunch::OtherCall,
                 #[cfg(any(windows, test))]
                 creation_cleanup: windows_launch::CreationCleanup::NotStarted,
+                #[cfg(any(windows, test))]
+                launch_generation: 0,
+                #[cfg(ability_package_host_reviewed)]
+                ability_blocks: None,
                 reply_finalized: false,
                 step: CallStep::Admission,
                 release: None,
@@ -1515,107 +1540,6 @@ impl TerminalArbiter {
             .clone()
     }
 
-    /// Grant application is not execution. Retain the answered card until the
-    /// action's single terminal decision establishes what actually happened.
-    pub(crate) fn track_consent(
-        &self,
-        desk: Arc<crate::cingulate_client::desk::ConsentDesk>,
-        id: &str,
-    ) {
-        if !desk
-            .raised(id)
-            .is_some_and(|card| card.lifecycle.answered && card.lifecycle.final_report.is_none())
-        {
-            return;
-        }
-        let mut cards = self.gate.2.lock().unwrap();
-        if !cards.iter().any(|(_, existing)| existing == id) {
-            cards.push((desk, id.to_string()));
-        }
-    }
-
-    pub(crate) fn track_grant_consent(&self, id: &str) {
-        if let Some(desk) = self.consent_desk.lock().unwrap().clone() {
-            self.track_consent(desk, id);
-        }
-    }
-
-    fn finish_consent(&self, reply: &Frame) {
-        use crate::cingulate_client::wire::{Execution, ExecutionReason};
-        let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-        let state = self.state.lock().unwrap();
-        let dispatched = state.possibly_dispatched
-            || self.gate.0.load(std::sync::atomic::Ordering::SeqCst) & 1 != 0;
-        #[cfg(any(windows, test))]
-        let dispatched = state
-            .windows_launch
-            .may_have_resumed()
-            .unwrap_or(dispatched);
-        #[cfg(any(windows, test))]
-        let launch_execution = state.windows_launch.execution();
-        #[cfg(not(any(windows, test)))]
-        let launch_execution = None;
-        drop(state);
-        let outcome = body["outcome"].as_str().unwrap_or_default();
-        if outcome == "consent_pending" && !dispatched {
-            // A grant can authorize classification before the action needs a
-            // second permission. Waiting for that answer is not a refusal of
-            // the earlier grant; its card still belongs to a future retry.
-            return;
-        }
-        let refused_before_dispatch =
-            body["input_dispatched"] == false || body["detail"]["dispatched"] == false;
-        let success = reply.header.ty == FrameType::Response
-            && matches!(
-                outcome,
-                "ok" | "completed"
-                    | "launched"
-                    | "launched_no_window"
-                    | "already_running"
-                    | "navigated"
-                    | "opened"
-                    | "clicked"
-                    | "typed"
-                    | "snapshot"
-                    | "screenshot"
-                    | "read"
-            );
-        if success
-            && serde_json::from_slice::<Value>(&self.request.body)
-                .ok()
-                .is_some_and(|request| {
-                    request["name"] == "browser_use"
-                        && request["arguments"]["action"] == "open_grant"
-                })
-        {
-            // Saving or checking permission does not run the browser action
-            // that will eventually consume it.
-            return;
-        }
-        let execution = if let Some(execution) = launch_execution {
-            execution
-        } else if matches!(outcome, "dispatch_outcome_unknown" | "outcome_unknown") {
-            Execution::OutcomeUnknown
-        } else if body["effect_status"] == "not_dispatched" {
-            Execution::ApprovedNotExecuted
-        } else if success {
-            Execution::Executed
-        } else if refused_before_dispatch {
-            Execution::ApprovedNotExecuted
-        } else if dispatched {
-            Execution::Executed
-        } else {
-            Execution::ApprovedNotExecuted
-        };
-        let reason = (execution == Execution::ApprovedNotExecuted).then(|| {
-            crate::computer_grants::execution_refusal_reason(&body)
-                .unwrap_or(ExecutionReason::RefusedAtDispatch)
-        });
-        for (desk, id) in self.gate.2.lock().unwrap().iter() {
-            let _ = desk.finish_execution(id, execution, reason);
-        }
-    }
-
     /// Accounting guards can outlive a reply during worker cleanup, but may
     /// no longer authorize a new consent route or card once it is finalized.
     pub(crate) fn consent_call_held(&self) -> bool {
@@ -1744,12 +1668,18 @@ impl TerminalArbiter {
         // audited act even though it has not yet run the application.
         #[cfg(any(windows, test))]
         let possible = state.windows_launch.may_have_resumed().unwrap_or(possible);
+        #[cfg(ability_package_host_reviewed)]
+        let possible = state
+            .ability_blocks
+            .as_ref()
+            .map_or(possible, |blocks| blocks.may_have_acted(&state, &self.gate));
         state.possibly_dispatched = possible;
         state.chosen = Some(result.unwrap_or_else(|| {
             #[cfg(any(windows, test))]
-            let launch_refusal = matches!(cause, TerminalCause::Cancelled)
-                .then(|| state.windows_launch.refusal_reply())
-                .flatten();
+            let launch_refusal = (!self.packaged_invocation()
+                && matches!(cause, TerminalCause::Cancelled))
+            .then(|| state.windows_launch.refusal_reply())
+            .flatten();
             #[cfg(not(any(windows, test)))]
             let launch_refusal: Option<Value> = None;
             let body = if let Some(refusal) = launch_refusal {
@@ -1864,7 +1794,8 @@ impl TerminalArbiter {
             return;
         }
         #[cfg(any(windows, test))]
-        if matches!(cause, TerminalCause::Cancelled)
+        if !self.packaged_invocation()
+            && matches!(cause, TerminalCause::Cancelled)
             && matches!(
                 state.windows_launch,
                 windows_launch::WindowsLaunch::ImageRefused
@@ -1916,6 +1847,15 @@ impl TerminalArbiter {
                 || (request["name"] == flat_tools::COMPUTER_USE
                     && request["arguments"]["action"] == "open_app")
         })
+    }
+}
+
+impl TerminalState {
+    fn launch_execution(&self) -> Option<crate::cingulate_client::wire::Execution> {
+        #[cfg(any(windows, test))]
+        return self.windows_launch.execution();
+        #[cfg(not(any(windows, test)))]
+        None
     }
 }
 
@@ -2114,7 +2054,11 @@ pub(crate) async fn run_arbitrated_route(
         let open_app_stop = {
             let mut state = terminal.state.lock().unwrap();
             #[cfg(any(windows, test))]
-            windows_launch::finalize_stop(&mut state, cooperative_end);
+            windows_launch::finalize_stop(
+                &mut state,
+                cooperative_end,
+                terminal.packaged_invocation(),
+            );
             state.reply_finalized = true;
             if let Some(reply) = &state.chosen {
                 chosen = reply.clone();
@@ -2336,26 +2280,34 @@ mod consent_execution_tests {
     }
 
     pub(super) fn approved_launch_card() -> Arc<ConsentDesk> {
+        approved_app_cards(&[("el_launch", "target")])
+    }
+
+    pub(crate) fn approved_app_cards(apps: &[(&str, &str)]) -> Arc<ConsentDesk> {
         Arc::new(ConsentDesk::with_store(
             Arc::new(ScriptedCingulate::new()),
-            Arc::new(Saved(std::sync::Mutex::new(vec![RaisedCard {
-                elicitation_id: "el_launch".into(),
-                session: SessionKey {
-                    owner: "owner".into(),
-                    scope_ref: "scope".into(),
-                    scope_epoch: 1,
-                },
-                kind: CardKind::AppControl,
-                subject: "target".into(),
-                grant_ids: vec!["allow_30m".into()],
-                decline_id: "deny".into(),
-                next_steps: Default::default(),
-                applied: true,
-                lifecycle: CardLifecycle {
-                    answered: true,
-                    ..Default::default()
-                },
-            }]))),
+            Arc::new(Saved(std::sync::Mutex::new(
+                apps.iter()
+                    .map(|&(id, app)| RaisedCard {
+                        elicitation_id: id.into(),
+                        session: SessionKey {
+                            owner: "owner".into(),
+                            scope_ref: "scope".into(),
+                            scope_epoch: 1,
+                        },
+                        kind: CardKind::AppControl,
+                        subject: app.into(),
+                        grant_ids: vec!["allow_30m".into()],
+                        decline_id: "deny".into(),
+                        next_steps: Default::default(),
+                        applied: true,
+                        lifecycle: CardLifecycle {
+                            answered: true,
+                            ..Default::default()
+                        },
+                    })
+                    .collect(),
+            ))),
         ))
     }
 
@@ -2787,22 +2739,22 @@ mod arbiter_egress_tests {
             Box::pin(async move {
                 let terminal = TerminalArbiter::current().unwrap();
                 terminal.track_consent(desk, "el_launch");
-                terminal.prepare_windows_launch();
+                let permit = terminal.prepare_windows_launch();
                 assert!(terminal.gate.begin_mutation());
                 if !before_create {
-                    assert!(terminal.begin_windows_creation());
+                    assert!(terminal.begin_windows_creation(permit));
                 }
                 ready.send(()).unwrap();
                 let _ = finished.await;
                 if before_create {
                     assert!(
-                        !terminal.begin_windows_creation(),
+                        !terminal.begin_windows_creation(permit),
                         "Cancel won before native create"
                     );
                 } else if queued {
-                    terminal.note_unconfirmed_windows_exit();
+                    terminal.note_unconfirmed_windows_exit(permit);
                 } else {
-                    terminal.release_windows_creation();
+                    terminal.release_windows_creation(permit);
                 }
             })
         }));

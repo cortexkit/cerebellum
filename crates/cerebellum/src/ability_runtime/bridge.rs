@@ -172,7 +172,7 @@ impl Invocation<'_> {
                         answer: Answer::error("internal_failure", "the inner call worker did not finish"),
                         delivered: None,
                     });
-                     job.record_reply_progress(progress, result.dispatched);
+                    job.record_result(Some(&self.terminal), progress, &result);
                     if let Some(slot) = job.slot.take() {
                         ending = complete_slot(&self.guard, slot, result.answer);
                          if let (None, Some((identity, plane, value))) = (&ending, result.delivered) {
@@ -204,7 +204,7 @@ impl Invocation<'_> {
             request.slot.abort("ability_suppressed");
         }
         let grace_expired = match pending {
-            Some(job) => job.finish(progress).await,
+            Some(job) => job.finish(Some(&self.terminal), progress).await,
             None => false,
         };
         browser.finish(&self.terminal, grace_expired).await;
@@ -271,6 +271,12 @@ impl Invocation<'_> {
             facts.identity = browser.identity.clone();
         }
         facts.identity.witness = facts.identity.witness.linked();
+        if !self
+            .terminal
+            .begin_ability_block(facts.identity.witness.clone())
+        {
+            return Err((slot, Ending::from_code("cancelled")));
+        }
         let commit = Arc::new(CommitFacts::default());
         let terminal = Arc::clone(&self.terminal);
         let guard = Arc::clone(&self.guard);
@@ -286,6 +292,8 @@ impl Invocation<'_> {
         let computer_park_limit = crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST
             .try_with(|limit| *limit)
             .ok();
+        #[cfg(test)]
+        let fake_windows_launch = tests::FAKE_WINDOWS_LAUNCH.try_with(Arc::clone).ok();
         let job = crate::grant_enforcement::inherit(crate::CALL_TERMINAL.scope(
             Arc::clone(&terminal),
             BLOCK_COMMIT.scope(
@@ -296,6 +304,10 @@ impl Invocation<'_> {
                             Box::pin(store(&planes, &facts, terminal, &guard, &args)).await,
                         ),
                         CallKind::Computer | CallKind::Browser => {
+                            #[cfg(test)]
+                            if let Some(fake) = fake_windows_launch {
+                                return fake(args, facts.identity).await;
+                            }
                             let kind = if matches!(kind, CallKind::Computer) {
                                 Kind::Computer
                             } else {
@@ -391,6 +403,20 @@ impl BlockReply {
             delivered: None,
         }
     }
+
+    fn body(&self) -> Option<&Value> {
+        self.delivered
+            .as_ref()
+            .map(|(_, _, value)| value)
+            .or(match &self.answer {
+                Answer::Ok(value)
+                | Answer::Abort(Ending {
+                    failure: Failure::Reply(value),
+                    ..
+                }) => Some(value),
+                _ => None,
+            })
+    }
 }
 
 struct Pending {
@@ -401,30 +427,60 @@ struct Pending {
 }
 
 impl Pending {
-    fn record_reply_progress(&self, progress: &mut Progress, dispatched: bool) {
-        progress.acted |= self.acting
-            && if self.slot.is_some() {
-                dispatched
-            } else {
-                self.commit.mutation_committed()
-            };
+    fn record_progress(&self, progress: &mut Progress, dispatched: bool, guarded_launch: bool) {
+        // Admission groups open_app with reads, but a runnable child is
+        // still an effect the caller must know about.
+        progress.acted |= (self.acting || guarded_launch) && dispatched;
+    }
+
+    fn record_result(
+        &self,
+        terminal: Option<&TerminalArbiter>,
+        progress: &mut Progress,
+        result: &BlockReply,
+    ) {
+        let dispatched = if self.slot.is_some() {
+            result.dispatched
+        } else {
+            self.commit.mutation_committed()
+        };
+        let (dispatched, guarded_launch) = terminal.map_or((dispatched, false), |terminal| {
+            terminal.finish_ability_block(result.body(), dispatched)
+        });
+        self.record_progress(progress, dispatched, guarded_launch);
     }
 
     async fn join(pending: &mut Option<Self>) -> Result<BlockReply, tokio::task::JoinError> {
         (&mut pending.as_mut().expect("in-flight call").task).await
     }
 
-    async fn finish(mut self, progress: &mut Progress) -> bool {
+    async fn finish(mut self, terminal: Option<&TerminalArbiter>, progress: &mut Progress) -> bool {
         if let Some(slot) = self.slot.take() {
             slot.abort("ability_suppressed");
         }
-        let grace_expired = tokio::time::timeout(INFLIGHT_GRACE, &mut self.task)
-            .await
-            .is_err();
         // The journal can commit before the final target and lifetime checks.
         // Only a mutation that crossed its last guard counts for a still-held slot.
-        progress.acted |= self.acting && self.commit.mutation_committed();
-        grace_expired
+        match tokio::time::timeout(INFLIGHT_GRACE, &mut self.task).await {
+            Ok(Ok(reply)) => self.record_result(terminal, progress, &reply),
+            Ok(Err(_)) => self.record_result(
+                terminal,
+                progress,
+                &BlockReply::answer(Answer::error(
+                    "internal_failure",
+                    "the inner call worker did not finish",
+                )),
+            ),
+            Err(_) => {
+                let launch = terminal.and_then(TerminalArbiter::ability_launch_dispatch);
+                self.record_progress(
+                    progress,
+                    launch.unwrap_or_else(|| self.commit.mutation_committed()),
+                    launch.is_some(),
+                );
+                return true;
+            }
+        }
+        false
     }
 }
 

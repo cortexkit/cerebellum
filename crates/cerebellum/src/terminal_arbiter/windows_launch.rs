@@ -71,7 +71,7 @@ pub(crate) fn mark_exit_unconfirmed(body: &mut Value) {
     body["detail"]["exit_confirmed"] = json!(false);
 }
 
-pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>) {
+pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>, inner: bool) {
     let (Some(cause), Some(reply)) = (state.cause, &mut state.chosen) else {
         return;
     };
@@ -83,7 +83,7 @@ pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>
         }
     };
     if acknowledged {
-        if matches!(state.creation_cleanup, CreationCleanup::Queued(_)) {
+        if !inner && matches!(state.creation_cleanup, CreationCleanup::Queued(_)) {
             *reply = rebuild_body(reply.clone(), mark_exit_unconfirmed);
         }
     } else if !state.possibly_dispatched {
@@ -99,17 +99,24 @@ pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>
     }
 }
 
+/// A blocking launch worker can return after its host block ends. Its cleanup
+/// acknowledgment must not update a later block's handshake.
+#[derive(Clone, Copy)]
+pub(crate) struct LaunchPermit(u64);
+
 impl TerminalArbiter {
-    pub(crate) fn prepare_windows_launch(&self) {
+    pub(crate) fn prepare_windows_launch(&self) -> LaunchPermit {
         let mut state = self.state.lock().unwrap();
         if state.chosen.is_none() && state.windows_launch == WindowsLaunch::OtherCall {
             state.windows_launch = WindowsLaunch::Preparing;
         }
+        LaunchPermit(state.launch_generation)
     }
 
-    pub(crate) fn begin_windows_creation(&self) -> bool {
+    pub(crate) fn begin_windows_creation(&self, permit: LaunchPermit) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.chosen.is_some()
+        if state.launch_generation != permit.0
+            || state.chosen.is_some()
             || self.gate.stopped()
             || state.windows_launch != WindowsLaunch::Preparing
             || state.creation_cleanup != CreationCleanup::NotStarted
@@ -120,15 +127,18 @@ impl TerminalArbiter {
         true
     }
 
-    pub(crate) fn refuse_windows_launch_image(&self) {
+    pub(crate) fn refuse_windows_launch_image(&self, permit: LaunchPermit) {
         let mut state = self.state.lock().unwrap();
-        if state.windows_launch != WindowsLaunch::Preparing || state.reply_finalized {
+        if state.launch_generation != permit.0
+            || state.windows_launch != WindowsLaunch::Preparing
+            || state.reply_finalized
+        {
             return;
         }
         state.windows_launch = WindowsLaunch::ImageRefused;
         // A pre-resume stop can race the image check. While the route waits
         // for cleanup, retain the more specific proof that the app did not run.
-        if matches!(state.cause, Some(TerminalCause::Cancelled)) {
+        if !self.packaged_invocation() && matches!(state.cause, Some(TerminalCause::Cancelled)) {
             if let Some(reply) = &mut state.chosen {
                 *reply = rebuild_body(reply.clone(), |body| *body = image_refusal_reply());
             }
@@ -137,10 +147,12 @@ impl TerminalArbiter {
 
     pub(crate) fn resume_windows_launch(
         &self,
+        permit: LaunchPermit,
         resume: impl FnOnce() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
         let mut state = self.state.lock().unwrap();
-        if state.chosen.is_some()
+        if state.launch_generation != permit.0
+            || state.chosen.is_some()
             || self.gate.stopped()
             || state.windows_launch != WindowsLaunch::Preparing
             || state.creation_cleanup != CreationCleanup::Pending
@@ -159,12 +171,19 @@ impl TerminalArbiter {
         Some(result)
     }
 
-    pub(crate) fn note_unconfirmed_windows_exit(&self) {
-        self.state.lock().unwrap().creation_cleanup = CreationCleanup::Queued(Instant::now());
+    pub(crate) fn note_unconfirmed_windows_exit(&self, permit: LaunchPermit) {
+        self.acknowledge_windows_creation(permit, CreationCleanup::Queued(Instant::now()));
     }
 
-    pub(crate) fn release_windows_creation(&self) {
-        self.state.lock().unwrap().creation_cleanup = CreationCleanup::Released(Instant::now());
+    pub(crate) fn release_windows_creation(&self, permit: LaunchPermit) {
+        self.acknowledge_windows_creation(permit, CreationCleanup::Released(Instant::now()));
+    }
+
+    fn acknowledge_windows_creation(&self, permit: LaunchPermit, cleanup: CreationCleanup) {
+        let mut state = self.state.lock().unwrap();
+        if state.launch_generation == permit.0 {
+            state.creation_cleanup = cleanup;
+        }
     }
 }
 
@@ -174,7 +193,7 @@ mod tests {
     use crate::{control_flags, CancelHandle, Frame, FrameType, PROTOCOL_VERSION};
     use std::sync::Arc;
 
-    fn prepared() -> (Arc<TerminalArbiter>, CancelHandle) {
+    fn prepared() -> (Arc<TerminalArbiter>, CancelHandle, LaunchPermit) {
         let frame = Frame::build_with_version(
             PROTOCOL_VERSION,
             FrameType::Request,
@@ -190,11 +209,11 @@ mod tests {
         let terminal = Arc::new(TerminalArbiter::new(frame));
         let cancel = CancelHandle::pending();
         *cancel.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
-        terminal.prepare_windows_launch();
+        let permit = terminal.prepare_windows_launch();
         assert!(terminal.gate.begin_mutation());
         terminal.witness.mark_committed();
-        assert!(terminal.begin_windows_creation());
-        (terminal, cancel)
+        assert!(terminal.begin_windows_creation(permit));
+        (terminal, cancel, permit)
     }
 
     fn reply(terminal: &TerminalArbiter) -> Value {
@@ -204,9 +223,12 @@ mod tests {
 
     #[test]
     fn windows_launch_cancel_before_resume_is_definite_even_after_audit_commit() {
-        let (terminal, cancel) = prepared();
+        let (terminal, cancel, permit) = prepared();
         cancel.cancel();
-        assert_eq!(terminal.resume_windows_launch(|| panic!("stop won")), None);
+        assert_eq!(
+            terminal.resume_windows_launch(permit, || panic!("stop won")),
+            None
+        );
         assert_eq!(
             reply(&terminal),
             json!({"outcome":"cancelled", "detail":{"dispatched":false}})
@@ -219,15 +241,18 @@ mod tests {
     #[test]
     fn windows_launch_cancel_preserves_negative_image_on_either_side_of_cleanup() {
         for cancel_first in [false, true] {
-            let (terminal, cancel) = prepared();
+            let (terminal, cancel, permit) = prepared();
             if cancel_first {
                 cancel.cancel();
-                terminal.refuse_windows_launch_image();
+                terminal.refuse_windows_launch_image(permit);
             } else {
-                terminal.refuse_windows_launch_image();
+                terminal.refuse_windows_launch_image(permit);
                 cancel.cancel();
             }
-            assert_eq!(terminal.resume_windows_launch(|| panic!("stop won")), None);
+            assert_eq!(
+                terminal.resume_windows_launch(permit, || panic!("stop won")),
+                None
+            );
             let body = reply(&terminal);
             assert_eq!(body["outcome"], "launch_failed", "{body}");
             assert_eq!(body["detail"]["reason"], "identity_indeterminate", "{body}");
@@ -237,10 +262,13 @@ mod tests {
 
     #[test]
     fn windows_launch_cancel_after_successful_resume_stays_indeterminate() {
-        let (terminal, cancel) = prepared();
-        assert_eq!(terminal.resume_windows_launch(|| Ok(())), Some(Ok(())));
+        let (terminal, cancel, permit) = prepared();
+        assert_eq!(
+            terminal.resume_windows_launch(permit, || Ok(())),
+            Some(Ok(()))
+        );
         cancel.cancel();
-        terminal.refuse_windows_launch_image();
+        terminal.refuse_windows_launch_image(permit);
         let body = reply(&terminal);
         assert_eq!(body["outcome"], "dispatch_outcome_unknown", "{body}");
         assert_eq!(body["detail"]["dispatched"], true, "{body}");
@@ -250,13 +278,13 @@ mod tests {
     fn stop_during_resume(native_success: bool) -> (bool, Value) {
         use std::sync::mpsc::{channel, sync_channel, TryRecvError};
 
-        let (terminal, cancel) = prepared();
+        let (terminal, cancel, permit) = prepared();
         std::thread::scope(|scope| {
             let (entered, in_resume) = sync_channel(0);
             let (release, can_return) = sync_channel(0);
             let running = terminal.clone();
             let worker = scope.spawn(move || {
-                running.resume_windows_launch(|| {
+                running.resume_windows_launch(permit, || {
                     entered.send(()).unwrap();
                     can_return.recv().unwrap();
                     native_success
@@ -287,8 +315,8 @@ mod tests {
             assert_eq!(returned_during_resume, Err(TryRecvError::Empty));
             cancel_returned.try_recv().unwrap();
             if !native_success {
-                terminal.note_unconfirmed_windows_exit();
-                finalize_stop(&mut terminal.state.lock().unwrap(), None);
+                terminal.note_unconfirmed_windows_exit(permit);
+                finalize_stop(&mut terminal.state.lock().unwrap(), None, false);
             }
             (locked_during_resume, reply(&terminal))
         })

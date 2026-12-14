@@ -1,5 +1,6 @@
 use super::{AppStateSource, InstalledApp, ResolvedInstalled, Value};
 use crate::computer_capability::{fronting::Fronting, target_resolution::names_in_part};
+use crate::terminal_arbiter::windows_launch::LaunchPermit;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, RunningAppInstance, WindowsLaunchGate, WindowsResumeFailure,
 };
@@ -13,7 +14,7 @@ use std::time::Instant;
 const SESSION_WRITABLE_REMEDY: &str = "Can't be opened from the app list. Ask the person to start it; once it runs, it can be approved for this session.";
 
 pub(super) struct ResumeGate {
-    terminal: Option<Arc<crate::TerminalArbiter>>,
+    terminal: Option<(Arc<crate::TerminalArbiter>, LaunchPermit)>,
     cancel: crate::CancelHandle,
     exit_unconfirmed: AtomicBool,
     resume_may_have_run: AtomicBool,
@@ -24,9 +25,10 @@ impl ResumeGate {
         terminal: Option<Arc<crate::TerminalArbiter>>,
         cancel: crate::CancelHandle,
     ) -> Self {
-        if let Some(terminal) = &terminal {
-            terminal.prepare_windows_launch();
-        }
+        let terminal = terminal.map(|terminal| {
+            let permit = terminal.prepare_windows_launch();
+            (terminal, permit)
+        });
         Self {
             terminal,
             cancel,
@@ -50,12 +52,12 @@ impl WindowsLaunchGate for ResumeGate {
             && self
                 .terminal
                 .as_ref()
-                .is_none_or(|terminal| terminal.begin_windows_creation())
+                .is_none_or(|(terminal, permit)| terminal.begin_windows_creation(*permit))
     }
 
     fn refuse_image(&self) {
-        if let Some(terminal) = &self.terminal {
-            terminal.refuse_windows_launch_image();
+        if let Some((terminal, permit)) = &self.terminal {
+            terminal.refuse_windows_launch_image(*permit);
         }
     }
 
@@ -66,8 +68,8 @@ impl WindowsLaunchGate for ResumeGate {
         if self.cancel.is_cancelled() {
             return None;
         }
-        let result = if let Some(terminal) = &self.terminal {
-            terminal.resume_windows_launch(native)
+        let result = if let Some((terminal, permit)) = &self.terminal {
+            terminal.resume_windows_launch(*permit, native)
         } else {
             Some(native())
         };
@@ -79,14 +81,14 @@ impl WindowsLaunchGate for ResumeGate {
 
     fn unconfirmed_exit(&self) {
         self.exit_unconfirmed.store(true, Ordering::Release);
-        if let Some(terminal) = &self.terminal {
-            terminal.note_unconfirmed_windows_exit();
+        if let Some((terminal, permit)) = &self.terminal {
+            terminal.note_unconfirmed_windows_exit(*permit);
         }
     }
 
     fn creation_released(&self) {
-        if let Some(terminal) = &self.terminal {
-            terminal.release_windows_creation();
+        if let Some((terminal, permit)) = &self.terminal {
+            terminal.release_windows_creation(*permit);
         }
     }
 }
