@@ -388,11 +388,19 @@ jobs:
         shell: bash
         run: |
           mkdir assets
-          for binary in ck-cerebellum ck-cerebellum-native-host ck-cerebellum-fda; do
+          binaries=(ck-cerebellum ck-cerebellum-native-host)
+          # The reader helpers ship only from a build that carries the readers key.
+          readers=$(bash scripts/release-build.sh --readers-bound)
+          if [[ "$readers" == yes ]]; then
+            binaries+=(ck-cerebellum-fda)
+          fi
+          for binary in "${binaries[@]}"; do
             bash scripts/release/macos-sign-notarize.sh "target/release/$binary" "assets/$binary-$PLATFORM.zip"
           done
-          bash scripts/release/macos-sign-notarize.sh target/release/ck-cerebellum-pim \
-            "assets/ck-cerebellum-pim-$PLATFORM.zip" crates/cerebellum-ability-pim/entitlements.plist
+          if [[ "$readers" == yes ]]; then
+            bash scripts/release/macos-sign-notarize.sh target/release/ck-cerebellum-pim \
+              "assets/ck-cerebellum-pim-$PLATFORM.zip" crates/cerebellum-ability-pim/entitlements.plist
+          fi
 
       - name: Remove temporary macOS signing credentials
         if: ${{ always() && runner.os == 'macOS' && github.event_name == 'push' }}
@@ -414,7 +422,10 @@ jobs:
             binaries+=(ck-cerebellum-native-host)
           fi
           if [[ "$RUNNER_OS" == macOS ]]; then
-            binaries+=(ck-cerebellum-pim ck-cerebellum-fda)
+            readers=$(bash scripts/release-build.sh --readers-bound)
+            if [[ "$readers" == yes ]]; then
+              binaries+=(ck-cerebellum-pim ck-cerebellum-fda)
+            fi
           fi
           for binary in "${binaries[@]}"; do
             archive="assets/$binary-$PLATFORM.zip"

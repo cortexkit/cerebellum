@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build, sign, and stage ck-cerebellum and its three companion binaries for placement.
+# Build, sign, and stage ck-cerebellum and its companion binaries for placement:
+# the native host, and the two reader helpers when the readers key is bound.
 #
 # WHAT THIS EXISTS TO PREVENT, and both have happened in this fleet:
 #
@@ -73,7 +74,16 @@ DEPLOYED_NAME="ck-cerebellum"
 HOST_NAME="ck-cerebellum-native-host"
 PIM_NAME="ck-cerebellum-pim"
 FDA_NAME="ck-cerebellum-fda"
-BINARIES=("$DEPLOYED_NAME" "$HOST_NAME" "$PIM_NAME" "$FDA_NAME")
+# The reader helpers ship only in a build that carries the macOS readers key,
+# the same rule release-build.sh applies when it builds them. A staged helper
+# the module never launches would only invite a Full Disk Access grant.
+HELPERS=()
+# A plain assignment, so set -e stops here if the script itself fails.
+READERS_BOUND="$(./scripts/release-build.sh --readers-bound)"
+if [ "$READERS_BOUND" = yes ]; then
+  HELPERS=("$PIM_NAME" "$FDA_NAME")
+fi
+BINARIES=("$DEPLOYED_NAME" "$HOST_NAME" ${HELPERS[@]+"${HELPERS[@]}"})
 
 # A dirty tree produces bytes that no commit describes: the rev the binary
 # reports would name a commit that does not contain them. Refused here rather
@@ -118,7 +128,7 @@ for binary in "${BINARIES[@]}"; do
     exit 1
   fi
 done
-for binary in "$PIM_NAME" "$FDA_NAME"; do
+for binary in ${HELPERS[@]+"${HELPERS[@]}"}; do
   if [ "$RELEASE_DIR/$DEPLOYED_NAME" -nt "$RELEASE_DIR/$binary" ]; then
     echo "REFUSING TO STAGE: $RELEASE_DIR/$binary is older than $DEPLOYED_NAME." >&2
     echo "Rebuild from a fresh CARGO_TARGET_DIR before staging." >&2
@@ -281,14 +291,14 @@ if ! requirement="$(read_identity_requirement "$DEPLOYED_NAME")"; then
   rm -rf "$STAGE"
   exit 1
 fi
-for binary in "$HOST_NAME" "$PIM_NAME" "$FDA_NAME"; do
+for binary in "$HOST_NAME" ${HELPERS[@]+"${HELPERS[@]}"}; do
   read_identity_requirement "$binary" >/dev/null || {
     rm -rf "$STAGE"
     exit 1
   }
 done
 
-for binary in "$PIM_NAME" "$FDA_NAME"; do
+for binary in ${HELPERS[@]+"${HELPERS[@]}"}; do
   ./scripts/release/check-helper-image.sh "$STAGE/$binary" "${binary##*-}"
   dev_name="ckdev-${binary#ck-}"
   ln "$STAGE/$binary" "$STAGE/$dev_name"
@@ -329,7 +339,7 @@ FLEET_STAGING="$HOME/.local/share/cortexkit/staging"
 SHORT_REV="${HEAD_REV:0:8}"
 CARD="$DEPLOYED_NAME.$SHORT_REV"
 mkdir -p "$FLEET_STAGING"
-for binary in "$HOST_NAME" "$PIM_NAME" "$FDA_NAME" "$DEPLOYED_NAME"; do
+for binary in "$HOST_NAME" ${HELPERS[@]+"${HELPERS[@]}"} "$DEPLOYED_NAME"; do
   cp "$STAGE/$binary" "$FLEET_STAGING/$binary.$SHORT_REV"
 done
 cp "$STAGE/format-versions.json" "$FLEET_STAGING/$CARD.format-versions.json"
@@ -364,7 +374,7 @@ echo "    lc_uuid:     $(dwarfdump --uuid "$STAGE/$DEPLOYED_NAME" | awk '{print 
 echo "    requirement: $requirement"
 echo "    reads:       $(cat "$STAGE/format-versions.json")  ($CARD.format-versions.json beside the card)"
 echo "    extension:   $STAGE/extension  (contract revision ${EXTENSION_REVISION:-unknown})"
-for binary in "$HOST_NAME" "$PIM_NAME" "$FDA_NAME"; do
+for binary in "$HOST_NAME" ${HELPERS[@]+"${HELPERS[@]}"}; do
   echo "==> staged $FLEET_STAGING/$binary.$SHORT_REV"
   echo "    rev:         $HEAD_REV"
   echo "    sha256:      $(cut -d' ' -f1 "$STAGE/$binary.sha256")  (sidecar beside both copies)"

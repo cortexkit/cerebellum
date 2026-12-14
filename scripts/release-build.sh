@@ -376,6 +376,17 @@ for exported in $(compgen -v | grep '^CEREBELLUM_' || true); do
   fi
 done
 
+# Whether this build carries the macOS readers key, for the scripts that decide
+# whether the two reader helpers ship. A build without the key never launches
+# them, so it must not ship them either: a person would be asked to grant Full
+# Disk Access to a helper nothing uses, and the grant would stay reachable.
+if [[ ${1:-} == --readers-bound ]]; then
+  if [[ -n ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]]; then echo yes; else echo no; fi
+  exit 0
+fi
+readers_bound=no
+[[ -z ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]] || readers_bound=yes
+
 preflight_only=false
 if [[ ${1:-} == --preflight ]]; then
   preflight_only=true
@@ -513,7 +524,7 @@ else
   if $build_host; then
     cargo build --release --locked -p cerebellum-native-host --bin ck-cerebellum-native-host "$@"
   fi
-  if [[ "$target" == *-apple-darwin ]]; then
+  if [[ "$target" == *-apple-darwin && $readers_bound == yes ]]; then
     # Build separately so each helper gets only its own macOS features.
     cargo build --release --locked -p cerebellum-ability-pim --bin ck-cerebellum-pim "$@"
     cargo build --release --locked -p cerebellum-ability-fda --bin ck-cerebellum-fda "$@"
