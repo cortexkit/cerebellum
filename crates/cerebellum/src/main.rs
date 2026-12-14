@@ -123,12 +123,16 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
     runtime.on_thread_start(|| {
         subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
     });
-    runtime
+    let runtime = runtime
         .enable_all()
         .build()
-        .expect("the module runtime can be constructed")
-        .block_on(cerebellum::run_entry())
-        .map(|()| std::process::ExitCode::SUCCESS)
+        .expect("the module runtime can be constructed");
+    let result = runtime.block_on(cerebellum::run_entry());
+    let audit = cerebellum_computer::audit::process_audit_shutdown();
+    audit.stop_waiting();
+    drop(runtime);
+    audit.drain(std::time::Duration::from_millis(250));
+    result.map(|()| std::process::ExitCode::SUCCESS)
 }
 
 #[cfg(not(target_os = "macos"))]

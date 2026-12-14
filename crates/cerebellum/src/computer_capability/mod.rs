@@ -32,7 +32,7 @@ use cerebellum_computer::app_state::source::{
     RawAppState, ReadBounds, RereadTiming,
 };
 use cerebellum_computer::app_state::AuditImageCustody;
-use cerebellum_computer::audit::{lock_audit, ComputerAudit, ComputerCapability, SharedAudit};
+use cerebellum_computer::audit::{AuditWriter, ComputerAudit, ComputerCapability, SharedAudit};
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::dispatch::post_condition::PostCondition;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -590,8 +590,8 @@ where
     T: SeverityTaxonomy,
     S: JournalStorage,
 {
-    /// Locked only for each journal step, never across platform work: one
-    /// hung application must not stall journaling for every other one.
+    /// The writer owns only journal and custody work. Platform calls run
+    /// elsewhere so a hung app cannot hold up journaling for other apps.
     audit: SharedAudit<R, T, S>,
     serializer: serialize::Serializer,
     /// Whether input this plane posted may still be held down.
@@ -732,7 +732,7 @@ where
         make_synthetic_driver: Arc<dyn Fn() -> D + Send + Sync>,
     ) -> Self {
         Self {
-            audit: Arc::new(StdMutex::new(audit)),
+            audit: AuditWriter::start(audit),
             serializer: serialize::Serializer::default(),
             held_input: Arc::default(),
             permissions: permissions::CallPermissions::at_startup(),
@@ -965,7 +965,13 @@ where
     /// reading the entries themselves, which would put a test in the position of
     /// interpreting the journal's contents to decide whether it was written to.
     pub async fn journal_entry_count(&self) -> u64 {
-        lock_audit(&self.audit).journal().next_sequence()
+        audit_thread::wait(
+            quarantine::CallWork::current().dispatch_deadline(),
+            self.audit
+                .request(|audit| Ok(audit.journal().next_sequence())),
+        )
+        .await
+        .expect("test journal sequence is readable")
     }
 
     /// The lifecycle state one journal obligation settled into, if it exists.
@@ -977,10 +983,17 @@ where
         &self,
         action_obligation_id: u64,
     ) -> Option<cerebellum_core::journal::LifecycleState> {
-        lock_audit(&self.audit)
-            .read_obligation_audit(action_obligation_id)
-            .ok()
-            .map(|record| record.lifecycle)
+        audit_thread::wait(
+            quarantine::CallWork::current().dispatch_deadline(),
+            self.audit.request(move |audit| {
+                audit
+                    .read_obligation_audit(action_obligation_id)
+                    .map_err(Into::into)
+            }),
+        )
+        .await
+        .ok()
+        .map(|record| record.lifecycle)
     }
 
     /// Typed session-floor refusals retained for one caller.
@@ -1132,10 +1145,13 @@ where
             let identity = context.identity.clone();
             let capability = capability.capability();
             terminal.set_late_fronting_recorder(Arc::new(move |result| {
-                if lock_audit(&audit)
-                    .record_fronting_cleanup(identity.clone(), capability, result)
-                    .is_err()
-                {
+                let identity = identity.clone();
+                let recorded = audit.transaction(None, move |audit| {
+                    audit
+                        .record_fronting_cleanup(identity, capability, result)
+                        .map(drop)
+                });
+                if recorded.wait(None).is_err() {
                     note_late_fronting_journal_failure();
                 }
             }));

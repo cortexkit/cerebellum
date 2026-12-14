@@ -3370,9 +3370,12 @@ async fn two_disabled_buttons(rig: &Rig) -> (String, String) {
 /// The open results of the journal's finalized and rejected rows, in order.
 /// Every entry is decoded with the codec's own entry decoder.
 fn journal_results(rig: &Rig) -> Vec<Value> {
-    let bytes = cerebellum_computer::audit::lock_audit(&rig.plane.audit)
-        .journal()
-        .export_bytes();
+    let bytes = rig
+        .plane
+        .audit
+        .request(|audit| Ok(audit.journal().export_bytes()))
+        .wait(None)
+        .unwrap();
     let mut results = Vec::new();
     for entry in serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>() {
         let entry = entry.expect("each entry is a JSON object");
@@ -4415,10 +4418,13 @@ async fn failed_late_fronting_journal_writes_increment_the_quiet_health_counter(
         let before = super::late_fronting_journal_failures();
         rig.plane
             .audit
-            .lock()
-            .unwrap()
-            .journal_mut()
-            .arm_fault(fault, 1);
+            .request(move |audit| {
+                audit.journal_mut().arm_fault(fault, 1);
+                Ok(())
+            })
+            .receive()
+            .await
+            .unwrap();
         terminal.record_late_fronting_for_test(json!({"cleanup":"restore", "restore":"restored"}));
         assert_eq!(
             super::late_fronting_journal_failures(),

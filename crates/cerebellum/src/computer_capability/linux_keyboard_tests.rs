@@ -1635,9 +1635,11 @@ impl KeyboardRig {
         let audit = &self.wire.computer.as_ref().unwrap().audit;
         let record = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                let bytes = cerebellum_computer::audit::lock_audit(audit)
-                    .journal()
-                    .export_bytes();
+                let bytes = audit
+                    .request(|audit| Ok(audit.journal().export_bytes()))
+                    .receive()
+                    .await
+                    .unwrap();
                 for entry in serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>() {
                     let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
                         entry.unwrap().to_string().as_bytes(),

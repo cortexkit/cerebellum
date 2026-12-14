@@ -910,10 +910,19 @@ async fn another_point_owner_is_refused_even_when_the_window_number_matches() {
 }
 
 fn assert_no_action_reservation(rig: &Rig) {
-    let audit = cerebellum_computer::audit::lock_audit(&rig.plane.audit);
-    assert_eq!(audit.journal().active_pre_dispatch_count(), 0);
-    assert_eq!(audit.journal().unfinalized_dispatch_count(), 0);
-    drop(audit);
+    let (reserved, committed) = rig
+        .plane
+        .audit
+        .request(|audit| {
+            Ok((
+                audit.journal().active_pre_dispatch_count(),
+                audit.journal().unfinalized_dispatch_count(),
+            ))
+        })
+        .wait(None)
+        .unwrap();
+    assert_eq!(reserved, 0);
+    assert_eq!(committed, 0);
     let rows = journal_results(rig);
     let row = rows
         .iter()
@@ -1019,18 +1028,21 @@ async fn pointer_audit_cancelled_lock_wait_closes_reservation_without_posts() {
 /// under a loaded test run the worker can need more than any fixed number of
 /// yields to reach the lock.
 async fn wait_for_one_pre_dispatch_reservation(rig: &Rig) {
-    let count = || {
-        cerebellum_computer::audit::lock_audit(&rig.plane.audit)
-            .journal()
-            .active_pre_dispatch_count()
-    };
     tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-        while count() != 1 {
+        while rig
+            .plane
+            .audit
+            .request(|audit| Ok(audit.journal().active_pre_dispatch_count()))
+            .receive()
+            .await
+            .unwrap()
+            != 1
+        {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no audit reservation; count is {}", count()));
+    .expect("no audit reservation became active");
 }
 
 #[tokio::test]

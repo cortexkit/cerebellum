@@ -20,6 +20,7 @@ cerebellum-core = { path = "../cerebellum-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 # The framework readings live in their own crate so this one can keep
 # #![forbid(unsafe_code)], which cannot be overridden from inside a crate and so

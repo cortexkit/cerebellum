@@ -431,10 +431,9 @@ impl cerebellum_computer::app_state::source::AppStateSource for CountingPresses 
 #[cfg(target_os = "macos")]
 #[test]
 fn an_element_press_after_the_stop_is_never_sent_and_is_journaled_as_stopped() {
-    use cerebellum_computer::audit::{lock_audit, AuditToken, ComputerCapability};
-    let audit = Arc::new(std::sync::Mutex::new(
-        super::computer_audit(crate::JournalPersistence::Isolated).unwrap(),
-    ));
+    use cerebellum_computer::audit::{AuditToken, AuditWriter, ComputerCapability};
+    let audit =
+        AuditWriter::start(super::computer_audit(crate::JournalPersistence::Isolated).unwrap());
     let call = terminal();
     call.stop(TerminalCause::Deadline);
     let token = AuditToken::new(audit.clone(), Arc::new(quarantine::ArbiterGate(Some(call))));
@@ -464,7 +463,10 @@ fn an_element_press_after_the_stop_is_never_sent_and_is_journaled_as_stopped() {
         "no press after the stop"
     );
     assert_eq!(
-        lock_audit(&audit).journal().unfinalized_dispatch_count(),
+        audit
+            .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
+            .wait(None)
+            .unwrap(),
         0,
         "the reserved entry was closed, not left open"
     );

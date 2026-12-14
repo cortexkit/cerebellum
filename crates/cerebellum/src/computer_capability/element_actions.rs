@@ -710,7 +710,11 @@ pub(crate) async fn admit_session_app(
 }
 
 #[cfg(target_os = "linux")]
-fn addressed_floor<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+fn addressed_floor<
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+>(
     source: &dyn AppStateSource,
     journal: &mut ElementJournal<'_, R, T, S>,
     handle: &ElementHandle,
@@ -734,7 +738,11 @@ fn addressed_floor<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
 }
 
 #[cfg(target_os = "linux")]
-fn check_linux_semantic_state<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+fn check_linux_semantic_state<
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+>(
     source: &dyn AppStateSource,
     journal: &mut ElementJournal<'_, R, T, S>,
     sessions: &AppStateSessions,
@@ -786,7 +794,11 @@ fn check_linux_semantic_state<R: Redactor, T: SeverityTaxonomy, S: JournalStorag
 }
 
 #[cfg(not(target_os = "linux"))]
-fn check_linux_semantic_state<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+fn check_linux_semantic_state<
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+>(
     _source: &dyn AppStateSource,
     _journal: &mut ElementJournal<'_, R, T, S>,
     _sessions: &AppStateSessions,
@@ -881,11 +893,11 @@ fn descriptor(capability: ComputerCapability) -> ComputerPlaneDescriptor {
 /// written, never a label or value.
 pub(crate) struct ElementJournal<'a, R, T, S>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
-    /// The call's handle on the shared audit: each step locks it briefly.
+    /// The call's handle for submitting work to the journal writer.
     /// The intent's commit first asks the call's dispatch gate, so a call
     /// already answered sends nothing.
     pub audit: AuditToken<R, T, S>,
@@ -909,9 +921,9 @@ where
 
 impl<'a, R, T, S> ElementJournal<'a, R, T, S>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     pub(crate) fn new(
         audit: AuditToken<R, T, S>,
@@ -982,50 +994,46 @@ where
     ) -> Result<DispatchCommitmentToken, IntentRefused> {
         let descriptor = descriptor(self.capability);
         let identity = self.identity.clone();
+        let stopped = self.with_fronting(
+            json!({"outcome": "dispatch_stopped", "role": role, "grant_identity": grant}),
+        );
         let handle = self
             .audit
-            .with_audit(|audit| audit.reserve(identity, descriptor.clone()))
+            .reserve(identity, descriptor.clone())
             .map_err(|_| IntentRefused::AuditUnavailable)?;
         // Ask the call's dispatch gate before committing the intent: the call
         // may have been answered (deadline, cancel, drain) while this worker
         // ran, and then nothing more is sent.
         if !self.audit.gate().begin_mutation() {
             self.recorded = true;
-            let _ = self.audit.finalize_rejected(
-                handle,
-                json!({"outcome": "dispatch_stopped", "role": role, "grant_identity": grant})
-                    .to_string()
-                    .into_bytes(),
-            );
+            self.audit
+                .finalize_rejected(handle, stopped)
+                .map_err(|_| IntentRefused::AuditUnavailable)?;
             return Err(IntentRefused::Stopped);
         }
         let token = self
             .audit
-            .with_audit(|audit| {
-                audit.commit_actuation_intent(
-                    handle,
-                    &descriptor,
-                    &ActuationIntent {
-                        element: Some(ActuationElementIdentity {
-                            matched_by: AccessibilityElementName::Identifier(
-                                element_id.to_string(),
-                            ),
-                            alternate_name: None,
-                        }),
-                        action: format!("{action} {role}"),
-                        grant_identity: grant.clone(),
-                    },
-                )
-            })
+            .commit_with_stopped_material(
+                handle,
+                descriptor,
+                ActuationIntent {
+                    element: Some(ActuationElementIdentity {
+                        matched_by: AccessibilityElementName::Identifier(element_id.to_string()),
+                        alternate_name: None,
+                    }),
+                    action: format!("{action} {role}"),
+                    grant_identity: grant.clone(),
+                },
+                stopped.clone(),
+            )
             .map_err(|_| IntentRefused::AuditUnavailable)?;
         // The commit can wait for another writer; a stop during that wait
         // must not let the already-journaled intent reach the application.
         if self.audit.gate().stopped() {
             self.recorded = true;
-            let material = self.with_fronting(
-                json!({"outcome": "dispatch_stopped", "role": role, "grant_identity": grant}),
-            );
-            let _ = self.audit.finalize_dispatched(token, material, Vec::new());
+            self.audit
+                .finalize_dispatched(token, stopped, Vec::new())
+                .map_err(|_| IntentRefused::AuditUnavailable)?;
             return Err(IntentRefused::Stopped);
         }
         Ok(token)
@@ -1203,9 +1211,9 @@ pub(crate) fn press_blocking<R, T, S>(
     imaged_window: Option<ImagedWindow>,
 ) -> Value
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     #[cfg(target_os = "linux")]
     if let Some(reply) = addressed_floor(source, journal, handle, false) {
@@ -1370,9 +1378,9 @@ pub(crate) fn write_blocking<R, T, S>(
     >,
 ) -> Value
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     let ParsedWriteText {
         element_id,
@@ -1569,9 +1577,9 @@ pub(super) fn web_ancestry(
 
 fn caret_unknown<R, T, S>(journal: &mut ElementJournal<'_, R, T, S>, role: &str) -> Value
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     if journal.refused(role, "caret_position_unknown").is_err() {
         return audit_unavailable_reply(false);
@@ -3542,7 +3550,7 @@ mod tests {
         );
         identity.witness = crate::fixture_dispatch_witness();
         let token = AuditToken::new(
-            Arc::new(Mutex::new(audit)),
+            cerebellum_computer::audit::AuditWriter::start(audit),
             Arc::new(super::super::quarantine::ArbiterGate(None)),
         );
         let mut journal =

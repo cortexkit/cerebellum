@@ -20,8 +20,8 @@ pub(crate) mod suspended_launch;
 use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
 
 use crate::audit::{
-    lock_audit_until, note_reservation_cleanup_failure, ComputerCapability,
-    ComputerPlaneDescriptor, ObservationState, SharedAudit, TypedCaptureDispatch,
+    ComputerCapability, ComputerPlaneDescriptor, ObservationState, SharedAudit,
+    TypedCaptureDispatch,
 };
 use crate::capture_custody::{CaptureScope, CustodyUnavailable, PixelArtifact};
 use crate::grounding::ContainmentRung;
@@ -35,10 +35,10 @@ where
     T: SeverityTaxonomy,
     S: JournalStorage,
 {
-    /// Locked only for each journal or custody step, never across the
-    /// capture itself, so a slow window read cannot stall other actions.
+    /// The writer does not run the capture, so a slow window read cannot
+    /// stall journaling for other applications.
     pub audit: &'a SharedAudit<R, T, S>,
-    /// Bounds each acquisition before deciding whether the read can be recorded.
+    /// Bounds the acknowledgment wait, not the terminal write itself.
     pub audit_deadline: Option<std::time::Instant>,
     pub identity: JournalIdentity,
     pub now_ms: u64,
@@ -81,17 +81,30 @@ fn descriptor() -> ComputerPlaneDescriptor {
 
 impl<R, T, S> ImageCustody for AuditImageCustody<'_, R, T, S>
 where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
 {
     type Reservation = cerebellum_core::journal::ReservationHandle;
     type Admission = crate::capture_custody::CaptureAdmissionToken;
 
     fn reserve(&mut self) -> Result<Self::Reservation, CustodyStepFailed> {
-        lock_audit_until(self.audit, self.audit_deadline)
-            .map_err(|_| CustodyStepFailed)?
-            .reserve(self.identity.clone(), descriptor())
+        self.audit
+            .reserve(
+                self.audit_deadline,
+                self.identity.clone(),
+                descriptor(),
+                |audit, handle| {
+                    audit
+                        .finalize_actuation_no_action(
+                            handle,
+                            &crate::dispatch::DispatchError::DispatchStopped,
+                        )
+                        .map(drop)
+                },
+            )
+            .wait(self.audit_deadline)
+            .map(|claim| claim.take())
             .map_err(|_| CustodyStepFailed)
     }
 
@@ -99,9 +112,14 @@ where
         &mut self,
         reservation: &Self::Reservation,
     ) -> Result<Self::Admission, CustodyStepFailed> {
-        lock_audit_until(self.audit, self.audit_deadline)
+        let reservation = *reservation;
+        let now_ms = self.now_ms;
+        self.audit
+            .transaction(self.audit_deadline, move |audit| {
+                Ok(audit.prepare_capture(reservation, CaptureScope::PerWindow, None, now_ms))
+            })
+            .wait(self.audit_deadline)
             .map_err(|_| CustodyStepFailed)?
-            .prepare_capture(*reservation, CaptureScope::PerWindow, None, self.now_ms)
             .map_err(|_| CustodyStepFailed)
     }
 
@@ -120,19 +138,21 @@ where
             width_px,
             height_px,
         );
-        let mut audit = lock_audit_until(self.audit, self.audit_deadline)
-            .map_err(|_| RetainFailure::NotRetained)?;
-        let artifact_id = audit
-            .admit_capture(admission, artifact, self.now_ms)
-            .map_err(|_| RetainFailure::NotRetained)?;
-        // Custody must hold what is about to be returned. Checked rather than
-        // assumed, because a reply carrying an image custody never took looks
-        // exactly like a correct one at the wire.
-        match audit.custody().artifact_readable(&artifact_id) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(RetainFailure::NotRetained),
-            Err(CustodyUnavailable) => Err(RetainFailure::CustodyUnavailable),
-        }
+        let now_ms = self.now_ms;
+        self.audit
+            .transaction(self.audit_deadline, move |audit| {
+                let Ok(artifact_id) = audit.admit_capture(admission, artifact, now_ms) else {
+                    return Ok(Err(RetainFailure::NotRetained));
+                };
+                // Confirm custody holds what the reply would release.
+                Ok(match audit.custody().artifact_readable(&artifact_id) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(RetainFailure::NotRetained),
+                    Err(CustodyUnavailable) => Err(RetainFailure::CustodyUnavailable),
+                })
+            })
+            .wait(self.audit_deadline)
+            .map_err(|_| RetainFailure::NotRetained)?
     }
 
     fn finalize(&mut self, reservation: Self::Reservation) -> Result<(), CustodyStepFailed> {
@@ -146,14 +166,18 @@ where
     }
 }
 
-impl<R: Redactor, T: SeverityTaxonomy, S: JournalStorage> AuditImageCustody<'_, R, T, S> {
+impl<
+        R: Redactor + Send + 'static,
+        T: SeverityTaxonomy + Send + 'static,
+        S: JournalStorage + Send + 'static,
+    > AuditImageCustody<'_, R, T, S>
+{
     pub fn finalize_read(
         &mut self,
         reservation: cerebellum_core::journal::ReservationHandle,
         image_returned: bool,
     ) -> Result<(), CustodyStepFailed> {
         self.finalize_read_row(reservation, image_returned)
-            .inspect_err(|_| note_reservation_cleanup_failure())
     }
 
     fn finalize_read_row(
@@ -169,15 +193,9 @@ impl<R: Redactor, T: SeverityTaxonomy, S: JournalStorage> AuditImageCustody<'_, 
         .dispatch_material(
             serde_json::to_vec(&self.summary.grant_identity).map_err(|_| CustodyStepFailed)?,
         );
-        let mut audit =
-            lock_audit_until(self.audit, self.audit_deadline).map_err(|_| CustodyStepFailed)?;
-        let token = audit
-            .commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)
-            .map_err(|_| CustodyStepFailed)?;
         let mut result = serde_json::json!({
             "element_count": self.summary.element_count,
             "unreadable_subtrees": self.summary.unreadable_subtrees,
-            "image_returned": image_returned,
         });
         // These rows already carry image_returned. The result and codec envelope
         // are open JSON, so optional text-free facts do not change a closed format.
@@ -197,16 +215,33 @@ impl<R: Redactor, T: SeverityTaxonomy, S: JournalStorage> AuditImageCustody<'_, 
             result["dock_overlay_window_id"] = serde_json::json!(exemption.window_id);
             result["dock_overlay_sample_count"] = serde_json::json!(exemption.sample_count);
         }
-        audit
-            .finalize_dispatched(
-                token,
-                serde_json::to_vec(&result).map_err(|_| CustodyStepFailed)?,
-                self.summary
-                    .grant_identity
-                    .bundle_identity
-                    .clone()
-                    .into_bytes(),
+        let context = self
+            .summary
+            .grant_identity
+            .bundle_identity
+            .as_bytes()
+            .to_vec();
+        self.audit
+            .finalize(
+                reservation.action_obligation_id(),
+                self.audit_deadline,
+                move |audit, live| {
+                    let token = audit.commit_dispatched(
+                        reservation,
+                        &dispatch,
+                        b"app_grant".to_vec(),
+                        None,
+                    )?;
+                    // This authorizes release, not delivery. A waiter that left before
+                    // the append begins cannot get an image; a write already in storage
+                    // cannot be changed if its acknowledgment is late.
+                    result["image_returned"] = serde_json::json!(image_returned && live());
+                    audit
+                        .finalize_dispatched(token, result.to_string().into_bytes(), context)
+                        .map(drop)
+                },
             )
+            .wait(self.audit_deadline)
             .map_err(|_| CustodyStepFailed)?;
         self.finalized = true;
         Ok(())

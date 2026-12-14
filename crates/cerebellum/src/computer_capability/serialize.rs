@@ -1182,8 +1182,13 @@ mod tests {
 
         async fn audit_rows(&self) -> Vec<Value> {
             let plane = self.planes.computer.as_ref().unwrap();
-            let audit = cerebellum_computer::audit::lock_audit(&plane.audit);
-            serde_json::Deserializer::from_slice(&audit.journal().export_bytes())
+            let bytes = plane
+                .audit
+                .request(|audit| Ok(audit.journal().export_bytes()))
+                .receive()
+                .await
+                .unwrap();
+            serde_json::Deserializer::from_slice(&bytes)
                 .into_iter::<Value>()
                 .map(Result::unwrap)
                 .collect()

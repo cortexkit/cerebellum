@@ -610,9 +610,12 @@ async fn open_app_cancelled_during_the_audit_ack_does_not_launch() {
             "expected app={with_expected_app}: {reply}"
         );
         assert_eq!(
-            super::super::lock_audit(&plane.audit)
-                .journal()
-                .unfinalized_dispatch_count(),
+            plane
+                .audit
+                .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
+                .receive()
+                .await
+                .unwrap(),
             0
         );
     }
@@ -649,9 +652,12 @@ async fn open_app_audit_handoff_releases_the_reservation_when_the_waiter_is_drop
     release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if super::super::lock_audit(&plane.audit)
-                .journal()
-                .unfinalized_dispatch_count()
+            if plane
+                .audit
+                .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
+                .receive()
+                .await
+                .unwrap()
                 == 0
             {
                 break;
@@ -665,34 +671,65 @@ async fn open_app_audit_handoff_releases_the_reservation_when_the_waiter_is_drop
 
 #[test]
 fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
-    use crate::computer_capability::audit_thread::{self, LIST_APPS_AUDIT};
+    use crate::computer_capability::audit_thread;
     use cerebellum_computer::app_state::image::ImageCustody;
     use cerebellum_computer::app_state::{AuditImageCustody, ReadStateSummary};
     use cerebellum_computer::audit::{
-        ComputerPlaneDescriptor, ObservationState, AUDIT_LOCK_WAIT_CAP,
+        AuditShutdown, AuditWriter, ComputerPlaneDescriptor, ObservationState,
     };
     use cerebellum_computer::grounding::ContainmentRung;
-    let (plane, _) = rig();
-    let mut final_writer = audit_token(
-        &plane,
+    use cerebellum_core::journal::{
+        DurableState, InMemoryJournalStorage, JournalStorage, StorageError,
+    };
+    use std::sync::{mpsc, Mutex};
+
+    type SaveBarrier = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+    #[derive(Clone, Default)]
+    struct BlockingStore {
+        inner: InMemoryJournalStorage,
+        barrier: SaveBarrier,
+    }
+
+    impl JournalStorage for BlockingStore {
+        fn load(&self) -> Result<DurableState, StorageError> {
+            self.inner.load()
+        }
+
+        fn save(&self, state: &DurableState) -> Result<(), StorageError> {
+            let barrier = self.barrier.lock().unwrap().take();
+            if let Some((entered, release)) = barrier {
+                entered.send(()).unwrap();
+                release
+                    .recv_timeout(crate::test_support::HANG_GUARD)
+                    .unwrap();
+            }
+            self.inner.save(state)
+        }
+
+        fn raise_format(
+            &self,
+            format: cerebellum_core::format_floor::DurableFormat,
+        ) -> Result<(), StorageError> {
+            self.inner.raise_format(format)
+        }
+    }
+
+    let signal = Arc::new(AuditShutdown::default());
+    let storage = BlockingStore::default();
+    let audit =
+        AuditWriter::with_shutdown(desk::audit_with_storage(storage.clone()), signal.clone());
+    let mut final_writer = audit_thread::token(
+        audit.clone(),
+        Arc::new(cerebellum_computer::dispatch::OpenGate),
         std::time::Instant::now() + crate::test_support::HANG_GUARD,
     );
     let committed = commit_test_action(&mut final_writer, desk::grant());
-    let audit = Arc::clone(&plane.audit);
-    let (holding, held) = std::sync::mpsc::channel();
-    let (release, stalled) = std::sync::mpsc::channel();
-    let (released, holder_finished) = std::sync::mpsc::channel();
-    let holder = std::thread::spawn(move || {
-        let audit = super::super::lock_audit(&audit);
-        holding.send(()).unwrap();
-        stalled
-            .recv_timeout(crate::test_support::HANG_GUARD)
-            .unwrap();
-        drop(audit);
-        released.send(()).unwrap();
-    });
-    held.recv_timeout(crate::test_support::HANG_GUARD).unwrap();
+    let (holding, held) = mpsc::channel();
+    let (release, stalled) = mpsc::channel();
+    *storage.barrier.lock().unwrap() = Some((holding, stalled));
     let (dropped, runtime_dropped) = std::sync::mpsc::channel();
+    let (ready, runtime_ready) = mpsc::channel();
+    let owner_audit = audit.clone();
     let owner = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -701,24 +738,20 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
         let (list_entering, list_entered) = std::sync::mpsc::channel();
         let (token_entering, token_entered) = std::sync::mpsc::channel();
         let (image_entering, image_entered) = std::sync::mpsc::channel();
-        let (final_entering, final_entered) = std::sync::mpsc::channel();
-        let token_audit = Arc::clone(&plane.audit);
-        let image_audit = Arc::clone(&plane.audit);
-        runtime.spawn(LIST_APPS_AUDIT.scope(
-            Arc::new(move || list_entering.send(()).unwrap()),
-            async move {
-                let management =
-                    desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
-                let carrier = desk::ScriptedCarrier::answering(&[]);
-                let clock = FakeClock::new();
-                plane
-                    .serve_list_apps(
-                        &json!({}),
-                        context(&management, desk::relayed(&carrier), &clock),
-                    )
-                    .await
-            },
-        ));
+        let token_audit = owner_audit.clone();
+        let image_audit = owner_audit.clone();
+        runtime.spawn_blocking(move || {
+            final_writer.finalize_dispatched(
+                committed,
+                br#"{"outcome":"completed"}"#.to_vec(),
+                Vec::new(),
+            )
+        });
+        held.recv_timeout(crate::test_support::HANG_GUARD).unwrap();
+        let listing = runtime.spawn(async move {
+            list_entering.send(()).unwrap();
+            audit_thread::list_apps(owner_audit, desk::identity(), json!({})).await
+        });
         runtime.spawn_blocking(move || {
             let mut token = audit_thread::token(
                 token_audit,
@@ -752,35 +785,36 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
             image_entering.send(()).unwrap();
             custody.reserve()
         });
-        runtime.spawn_blocking(move || {
-            final_entering.send(()).unwrap();
-            final_writer.finalize_dispatched(
-                committed,
-                br#"{"outcome":"completed"}"#.to_vec(),
-                Vec::new(),
-            )
-        });
-        for entered in [list_entered, token_entered, image_entered, final_entered] {
+        for entered in [list_entered, token_entered, image_entered] {
             entered
                 .recv_timeout(crate::test_support::HANG_GUARD)
                 .unwrap();
         }
+        listing.abort();
+        ready.send(()).unwrap();
         drop(runtime);
         dropped.send(()).unwrap();
     });
-    // Include time to start the runtime and allow for scheduler jitter around
-    // the two-second acquisition cap. The audit lock stays held throughout.
-    let shutdown = runtime_dropped.recv_timeout(AUDIT_LOCK_WAIT_CAP + Duration::from_secs(1));
-    release.send(()).unwrap();
-    owner.join().unwrap();
-    holder_finished
+    runtime_ready
         .recv_timeout(crate::test_support::HANG_GUARD)
         .unwrap();
-    holder.join().unwrap();
+    signal.stop_waiting();
+    let shutdown = runtime_dropped.recv_timeout(Duration::from_secs(1));
+    release.send(()).unwrap();
+    owner.join().unwrap();
     assert_eq!(
         shutdown,
         Ok(()),
-        "runtime drop waited for the computer audit lock"
+        "runtime drop waited for a save already in storage"
+    );
+    assert!(signal.drain(crate::test_support::HANG_GUARD));
+    let reopened = desk::audit_with_storage(storage);
+    assert_eq!(
+        reopened
+            .read_obligation_audit(committed.action_obligation_id())
+            .unwrap()
+            .lifecycle,
+        cerebellum_core::journal::LifecycleState::Finalized
     );
 }
 
@@ -794,19 +828,25 @@ fn open_app_audit_concurrent_actions_wait_for_a_brief_writer() {
     let first_commit = commit_test_action(&mut first, desk::grant());
     let (holding, held) = std::sync::mpsc::channel();
     let (release, stalled) = std::sync::mpsc::channel();
+    let audit = plane.audit.clone();
     let writer = std::thread::spawn(move || {
-        first
-            .with_audit(|audit| {
-                holding.send(()).unwrap();
-                stalled
-                    .recv_timeout(crate::test_support::HANG_GUARD)
-                    .unwrap();
-                audit.finalize_dispatched(
-                    first_commit,
-                    br#"{"outcome":"completed"}"#.to_vec(),
-                    Vec::new(),
-                )
-            })
+        audit
+            .finalize(
+                first_commit.action_obligation_id(),
+                None,
+                move |audit, _| {
+                    holding.send(()).unwrap();
+                    stalled
+                        .recv_timeout(crate::test_support::HANG_GUARD)
+                        .unwrap();
+                    audit.finalize_dispatched(
+                        first_commit,
+                        br#"{"outcome":"completed"}"#.to_vec(),
+                        Vec::new(),
+                    )
+                },
+            )
+            .wait(None)
             .unwrap();
     });
     held.recv_timeout(crate::test_support::HANG_GUARD).unwrap();
@@ -844,15 +884,17 @@ fn open_app_audit_concurrent_actions_wait_for_a_brief_writer() {
     );
     assert_eq!(finished.recv().unwrap(), Ok(()));
     assert_eq!(
-        super::super::lock_audit(&plane.audit)
-            .journal()
-            .unfinalized_dispatch_count(),
+        plane
+            .audit
+            .request(|audit| Ok(audit.journal().unfinalized_dispatch_count()))
+            .wait(None)
+            .unwrap(),
         0
     );
 }
 
 #[test]
-fn open_app_audit_final_lands_after_the_lock_wait_expires() {
+fn open_app_audit_final_lands_after_the_writer_wait_expires() {
     use cerebellum_computer::audit::{
         ActuationAudit, ActuationOutcome, ComputerAuditError, ComputerJournalCodec, FrontingRecord,
         FrontingRecordMode, FrontingRecordPurpose, FrontingRecordRestore, FrontingRecordScope,
@@ -866,7 +908,21 @@ fn open_app_audit_final_lands_after_the_lock_wait_expires() {
         );
         let committed = commit_test_action(&mut writer, desk::grant());
         let id = committed.action_obligation_id();
-        let held = super::super::lock_audit(&plane.audit);
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let barrier = plane.audit.request(move |audit| {
+            holding
+                .send(audit.read_obligation_audit(id)?.lifecycle)
+                .unwrap();
+            stalled
+                .recv_timeout(crate::test_support::HANG_GUARD)
+                .unwrap();
+            Ok(())
+        });
+        assert_eq!(
+            held.recv_timeout(crate::test_support::HANG_GUARD).unwrap(),
+            LifecycleState::Dispatched
+        );
         let audit = plane.audit.clone();
         let (result, finished) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -905,41 +961,38 @@ fn open_app_audit_final_lands_after_the_lock_wait_expires() {
             result.send((finalized, start.elapsed())).unwrap();
         });
         let while_held = finished.recv_timeout(Duration::from_secs(1));
-        assert_eq!(
-            held.read_obligation_audit(id).unwrap().lifecycle,
-            LifecycleState::Dispatched
-        );
-        drop(held);
+        release.send(()).unwrap();
+        barrier.wait(None).unwrap();
         worker.join().unwrap();
-        let (result, elapsed) = while_held.expect("the worker kept waiting for the lock");
+        let (result, elapsed) = while_held.expect("the worker kept waiting for the writer");
         assert_eq!(result, Err(ComputerAuditError::BindingUnavailable));
-        let end = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let audit = super::super::lock_audit(&plane.audit);
-            if audit.read_obligation_audit(id).unwrap().lifecycle == LifecycleState::Finalized {
-                let entry =
-                    ComputerJournalCodec::decode_entry(&audit.journal().export_bytes()).unwrap();
-                let result =
-                    serde_json::from_value::<Vec<u8>>(entry["completed_result"].clone()).unwrap();
-                let result = serde_json::from_slice::<Value>(&result).unwrap();
-                if typed {
-                    assert_eq!(result["outcome"], "no_action");
-                    assert_eq!(result["fronting"]["restore"], "restored");
-                } else {
-                    assert_eq!(result["outcome"], "completed");
-                }
-                break;
-            }
-            drop(audit);
-            assert!(
-                std::time::Instant::now() < end,
-                "the final was lost after the lock wait expired"
-            );
-            std::thread::sleep(Duration::from_millis(5));
+        let (state, bytes) = plane
+            .audit
+            .request(move |audit| {
+                Ok((
+                    audit.read_obligation_audit(id)?.lifecycle,
+                    audit.journal().export_bytes(),
+                ))
+            })
+            .wait(None)
+            .unwrap();
+        assert_eq!(
+            state,
+            LifecycleState::Finalized,
+            "the final was lost after the wait expired"
+        );
+        let entry = ComputerJournalCodec::decode_entry(&bytes).unwrap();
+        let result = serde_json::from_value::<Vec<u8>>(entry["completed_result"].clone()).unwrap();
+        let result = serde_json::from_slice::<Value>(&result).unwrap();
+        if typed {
+            assert_eq!(result["outcome"], "no_action");
+            assert_eq!(result["fronting"]["restore"], "restored");
+        } else {
+            assert_eq!(result["outcome"], "completed");
         }
         assert!(
             elapsed >= Duration::from_millis(100),
-            "finalization deferred without waiting for the lock"
+            "finalization deferred without waiting for the writer"
         );
     }
 }
@@ -957,6 +1010,127 @@ fn audit_token(
         Arc::new(cerebellum_computer::dispatch::OpenGate),
         deadline,
     )
+}
+
+#[test]
+fn element_intent_timeout_settles_the_reserved_row_without_sending_input() {
+    use super::super::element_actions::{ElementJournal, IntentRefused};
+    use cerebellum_computer::dispatch::MutationGate;
+    use cerebellum_core::journal::LifecycleState;
+    use std::sync::{mpsc, Mutex};
+
+    struct PausedCommit(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+    impl MutationGate for PausedCommit {
+        fn begin_mutation(&self) -> bool {
+            self.0.lock().unwrap().take().unwrap()();
+            true
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+    }
+
+    let (plane, _) = rig();
+    let audit = plane.audit.clone();
+    let (release, stalled) = mpsc::channel::<()>();
+    let gate = Arc::new(PausedCommit(Mutex::new(Some(Box::new(move || {
+        audit.request(move |_| {
+            stalled
+                .recv_timeout(crate::test_support::HANG_GUARD)
+                .unwrap();
+            Ok(())
+        });
+    })))));
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    let token = super::super::audit_thread::token(plane.audit.clone(), gate, deadline);
+    let grant = desk::grant();
+    let mut journal = ElementJournal::new(
+        token,
+        desk::identity(),
+        ComputerCapability::PressElement,
+        &grant,
+    );
+    let result = journal.intent(&grant, "e1", "AXPress", "button");
+    release.send(()).unwrap();
+    assert!(matches!(result, Err(IntentRefused::AuditUnavailable)));
+    let lifecycle = || {
+        plane
+            .audit
+            .request(|audit| Ok(audit.read_obligation_audit(1)?.lifecycle))
+            .wait(None)
+            .unwrap()
+    };
+    // The writer skips the timed-out commit, then puts its release at the
+    // back of the queue, possibly after the first lifecycle read.
+    let _ = lifecycle();
+    assert_eq!(lifecycle(), LifecycleState::Rejected);
+}
+
+#[test]
+fn image_custody_final_survives_a_stalled_writer_without_authorizing_release() {
+    use cerebellum_computer::app_state::image::{ImageCustody, WindowImageCapture};
+    use cerebellum_computer::app_state::{AuditImageCustody, ReadStateSummary};
+    use cerebellum_computer::audit::ComputerJournalCodec;
+
+    let (plane, _) = rig();
+    let grant = desk::grant();
+    let mut custody = AuditImageCustody {
+        audit: &plane.audit,
+        audit_deadline: None,
+        identity: desk::identity(),
+        now_ms: 10,
+        summary: ReadStateSummary {
+            grant_identity: grant.clone(),
+            element_count: 7,
+            unreadable_subtrees: 1,
+        },
+        finalized: false,
+        image_evidence: &Default::default(),
+    };
+    let handle = custody.reserve().unwrap();
+    let admission = custody.prepare(&handle).unwrap();
+    custody
+        .retain(
+            admission,
+            &WindowImageCapture {
+                window_id: "9".into(),
+                owning_pid: grant.pid,
+                window_origin: (0.0, 0.0),
+                window_points: (1.0, 1.0),
+                captured_px: (1, 1),
+                exact_axes: true,
+                jpeg: vec![
+                    0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01,
+                    0x11, 0x00, 0xFF, 0xD9,
+                ],
+            },
+            1,
+            1,
+        )
+        .unwrap();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let barrier = plane.audit.request(move |_| {
+        stalled
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        Ok(())
+    });
+    custody.audit_deadline = Some(std::time::Instant::now() + Duration::from_millis(100));
+    let result = custody.finalize(handle);
+    release.send(()).unwrap();
+    assert!(result.is_err());
+    assert!(!custody.finalized);
+    barrier.wait(None).unwrap();
+    let bytes = plane
+        .audit
+        .request(|audit| Ok(audit.journal().export_bytes()))
+        .wait(None)
+        .unwrap();
+    let row = ComputerJournalCodec::decode_entry(&bytes).unwrap();
+    let material = serde_json::from_value::<Vec<u8>>(row["completed_result"].clone()).unwrap();
+    let result = serde_json::from_slice::<Value>(&material).unwrap();
+    assert_eq!(result["image_returned"], false);
+    assert_eq!(result["element_count"], 7);
 }
 
 fn action_descriptor() -> cerebellum_computer::audit::ComputerPlaneDescriptor {
@@ -978,14 +1152,9 @@ fn test_intent(grant: ProcessGrant) -> cerebellum_computer::audit::ActuationInte
 }
 
 fn commit_test_action(
-    token: &mut AuditToken<
-        desk::TestRedactor,
-        cerebellum_core::journal::ValidatedSeverityTaxonomy,
-        cerebellum_core::journal::InMemoryJournalStorage,
-    >,
+    token: &mut impl cerebellum_computer::audit::ActuationAudit,
     grant: ProcessGrant,
 ) -> cerebellum_core::journal::DispatchCommitmentToken {
-    use cerebellum_computer::audit::ActuationAudit;
     let descriptor = action_descriptor();
     let reservation = token
         .reserve_actuation(desk::identity(), descriptor.clone())

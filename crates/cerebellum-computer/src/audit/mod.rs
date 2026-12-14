@@ -8,11 +8,15 @@
 
 pub mod redaction;
 mod token;
-pub(crate) use token::lock_audit_until;
+mod writer;
 
 pub use token::{
-    audit_reservation_cleanup_failures, lock_audit, note_reservation_cleanup_failure,
-    ActuationAudit, AuditToken, SharedAudit, AUDIT_LOCK_WAIT_CAP,
+    audit_reservation_cleanup_failures, note_reservation_cleanup_failure, ActuationAudit,
+    AuditToken,
+};
+pub use writer::{
+    audit_writer_failures, process_audit_shutdown, AuditReply, AuditShutdown, AuditWriter,
+    SharedAudit,
 };
 
 use crate::dispatch::{AbortDecision, DispatchError};
@@ -1295,7 +1299,7 @@ mod gate_tests {
             )
             .unwrap()
         };
-        let audit = std::sync::Arc::new(std::sync::Mutex::new(open()));
+        let audit = AuditWriter::start(open());
         for dock_overlay_exemption in [
             None,
             Some(DockOverlayExemption {

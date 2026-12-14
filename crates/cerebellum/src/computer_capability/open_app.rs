@@ -660,15 +660,23 @@ impl<
         } else {
             super::quarantine::stopped_before_dispatch_reply()
         };
-        let audit = Arc::clone(&self.audit);
         if let Some(token) = self.token.take() {
             let rejection = self.rejection;
-            let finalized = on_open_app_audit_thread(move || {
-                let _work = work;
-                write_open_app_audit(&audit, token, rejection.to_vec())
-            })
+            let deadline = work.dispatch_deadline();
+            let finalized = super::audit_thread::wait(
+                deadline,
+                self.audit.finalize(
+                    token.action_obligation_id(),
+                    Some(deadline),
+                    move |audit, _| {
+                        audit
+                            .finalize_dispatched(token, rejection.to_vec(), Vec::new())
+                            .map(drop)
+                    },
+                ),
+            )
             .await
-                == Some(true);
+            .is_ok();
             apply_open_app_audit(
                 &json!({"detail":{"dispatched": false}}),
                 &mut reply,
@@ -690,19 +698,15 @@ impl<
         let Some(token) = self.token.take() else {
             return;
         };
-        let audit = Arc::clone(&self.audit);
         let rejection = self.rejection;
         // A dropped oneshot receiver (including a buffered, unread result)
         // cannot dispatch. Settle its commitment without blocking runtime drop.
-        if spawn_open_app_audit(move || {
-            if !write_open_app_audit(&audit, token, rejection.to_vec()) {
-                cerebellum_computer::audit::note_reservation_cleanup_failure();
-            }
-        })
-        .is_err()
-        {
-            cerebellum_computer::audit::note_reservation_cleanup_failure();
-        }
+        self.audit
+            .finalize(token.action_obligation_id(), None, move |audit, _| {
+                audit
+                    .finalize_dispatched(token, rejection.to_vec(), Vec::new())
+                    .map(drop)
+            });
     }
 }
 
@@ -729,48 +733,75 @@ pub(super) async fn reserve_open_app_audit<
     };
     use cerebellum_computer::grounding::ContainmentRung;
 
-    let audit = Arc::clone(audit);
+    let deadline = work.dispatch_deadline();
     #[cfg(test)]
     let before_ack = OPEN_APP_AUDIT_ACK.try_with(Arc::clone).ok();
-    on_open_app_audit_thread(move || {
-        let shared = Arc::clone(&audit);
-        let mut audit = lock_audit(&audit);
-        let capability = ComputerCapability::OpenApp;
-        // A new process has no pid yet; do not claim pid containment.
-        let rung = ContainmentRung::GlobalNone;
-        let observation = ObservationState::HumanUnobserved;
-        let descriptor = ComputerPlaneDescriptor::new(capability, rung, observation);
-        let reservation = audit
-            .reserve(identity, descriptor)
-            .map_err(|_| read_audit_unavailable_reply())?;
-        // Audit before entering the platform. A new native Windows launch
-        // also checks the boundary before its suspended child can run.
-        if !work.begin_mutation() {
-            if audit
-                .finalize_rejected(reservation, rejection.to_vec())
-                .is_err()
-            {
-                cerebellum_computer::audit::note_reservation_cleanup_failure();
-            }
-            return Err(super::quarantine::stopped_before_dispatch_reply());
-        }
-        let dispatch = TypedCaptureDispatch::new(capability, rung, observation)
-            .dispatch_material(capability.capability_id().as_bytes().to_vec());
-        let commitment = audit
-            .commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)
-            .map_err(|_| read_audit_unavailable_reply())?;
-        #[cfg(test)]
-        if let Some(before_ack) = before_ack {
-            before_ack();
-        }
-        Ok(OpenAppReservation {
-            audit: shared,
-            token: Some(commitment),
-            rejection,
-        })
-    })
+    let capability = ComputerCapability::OpenApp;
+    // A new process has no pid yet; do not claim pid containment.
+    let rung = ContainmentRung::GlobalNone;
+    let observation = ObservationState::HumanUnobserved;
+    let descriptor = ComputerPlaneDescriptor::new(capability, rung, observation);
+    let reservation = super::audit_thread::wait(
+        deadline,
+        audit.reserve(
+            Some(deadline),
+            identity,
+            descriptor,
+            move |audit, reservation| {
+                audit
+                    .finalize_rejected(reservation, rejection.to_vec())
+                    .map(drop)
+            },
+        ),
+    )
     .await
-    .unwrap_or_else(|| Err(read_audit_unavailable_reply()))
+    .map_err(|_| read_audit_unavailable_reply())?
+    .take();
+    if !work.begin_mutation() {
+        super::audit_thread::wait(
+            deadline,
+            audit.finalize(
+                reservation.action_obligation_id(),
+                Some(deadline),
+                move |audit, _| {
+                    audit
+                        .finalize_rejected(reservation, rejection.to_vec())
+                        .map(drop)
+                },
+            ),
+        )
+        .await
+        .map_err(|_| read_audit_unavailable_reply())?;
+        return Err(super::quarantine::stopped_before_dispatch_reply());
+    }
+    let dispatch = TypedCaptureDispatch::new(capability, rung, observation)
+        .dispatch_material(capability.capability_id().as_bytes().to_vec());
+    let commitment = super::audit_thread::wait(
+        deadline,
+        audit.commit_intent(
+            Some(deadline),
+            reservation,
+            move |audit| {
+                let commitment =
+                    audit.commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)?;
+                #[cfg(test)]
+                if let Some(before_ack) = before_ack {
+                    before_ack();
+                }
+                Ok(commitment)
+            },
+            rejection.to_vec(),
+            rejection.to_vec(),
+        ),
+    )
+    .await
+    .map_err(|_| read_audit_unavailable_reply())?
+    .take();
+    Ok(OpenAppReservation {
+        audit: Arc::clone(audit),
+        token: Some(commitment),
+        rejection,
+    })
 }
 
 pub(super) async fn finish_open_app_audit<
@@ -785,40 +816,31 @@ pub(super) async fn finish_open_app_audit<
     reply: &mut Value,
     exit_unconfirmed: bool,
 ) {
-    let audit = Arc::clone(audit);
+    let deadline = work.dispatch_deadline();
     let material = serde_json::to_vec(&summary).expect("JSON summary");
-    let finalized = on_open_app_audit_thread(move || {
-        // A timed-out call still accounts for its outstanding journal work.
-        let _work = work;
-        write_open_app_audit(&audit, token, material)
-    })
+    let finalized = super::audit_thread::wait(
+        deadline,
+        audit.finalize(
+            token.action_obligation_id(),
+            Some(deadline),
+            move |audit, _| {
+                audit
+                    .finalize_dispatched(token, material, Vec::new())
+                    .map(drop)
+            },
+        ),
+    )
     .await
-        == Some(true);
+    .is_ok();
     apply_open_app_audit(&summary, reply, exit_unconfirmed, finalized);
 }
 
-async fn on_open_app_audit_thread<T: Send + 'static>(
-    write: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    super::audit_thread::run("open-app-audit", write).await
-}
-
-fn spawn_open_app_audit(write: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    super::audit_thread::spawn("open-app-audit", write)
-}
-
-fn write_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
-    audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
-    token: DispatchCommitmentToken,
-    material: Vec<u8>,
-) -> bool {
-    cerebellum_computer::audit::lock_audit(audit)
-        .finalize_dispatched(token, material, Vec::new())
-        .is_ok()
-}
-
 #[cfg(test)]
-pub(crate) fn finalize_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+pub(crate) fn finalize_open_app_audit<
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+>(
     audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
     token: DispatchCommitmentToken,
     summary: Value,
@@ -826,7 +848,14 @@ pub(crate) fn finalize_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: Journ
     exit_unconfirmed: bool,
 ) {
     let material = serde_json::to_vec(&summary).expect("JSON summary");
-    let finalized = write_open_app_audit(audit, token, material);
+    let finalized = audit
+        .finalize(token.action_obligation_id(), None, move |audit, _| {
+            audit
+                .finalize_dispatched(token, material, Vec::new())
+                .map(drop)
+        })
+        .wait(None)
+        .is_ok();
     apply_open_app_audit(&summary, reply, exit_unconfirmed, finalized);
 }
 
@@ -879,14 +908,13 @@ pub(super) fn cancelled_before_dispatch() -> Value {
 ))]
 #[test]
 fn open_app_audit_contention_does_not_block_the_worker_or_runtime_drop() {
-    let audit = Arc::new(std::sync::Mutex::new(
+    let audit = cerebellum_computer::audit::AuditWriter::start(
         super::computer_audit(crate::JournalPersistence::Isolated).unwrap(),
-    ));
-    let held = lock_audit(&audit);
-    let audit = Arc::clone(&audit);
+    );
     let (progress, progressed) = std::sync::mpsc::channel();
     let (dropped, runtime_dropped) = std::sync::mpsc::channel();
     let (finished, audit_finished) = std::sync::mpsc::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
     let continued = Arc::new(AtomicBool::new(false));
     let launch = Arc::clone(&continued);
     let owner = std::thread::spawn(move || {
@@ -896,12 +924,17 @@ fn open_app_audit_contention_does_not_block_the_worker_or_runtime_drop() {
             .unwrap();
         let (entering, entered) = std::sync::mpsc::channel();
         runtime.spawn(async move {
-            on_open_app_audit_thread(move || {
-                entering.send(()).unwrap();
-                drop(lock_audit(&audit));
-                finished.send(()).unwrap();
-            })
-            .await;
+            let _ = audit
+                .request(move |_| {
+                    entering.send(()).unwrap();
+                    stalled
+                        .recv_timeout(crate::test_support::HANG_GUARD)
+                        .unwrap();
+                    finished.send(()).unwrap();
+                    Ok(())
+                })
+                .receive()
+                .await;
             launch.store(true, Ordering::Release);
         });
         entered
@@ -917,15 +950,15 @@ fn open_app_audit_contention_does_not_block_the_worker_or_runtime_drop() {
     let worker_progress = progressed.recv_timeout(bound);
     let shutdown = worker_progress.and_then(|()| runtime_dropped.recv_timeout(bound));
     // Let even a broken runtime or writer finish before asserting the result.
-    drop(held);
+    release.send(()).unwrap();
     owner.join().unwrap();
     audit_finished.recv_timeout(bound).unwrap();
     assert_eq!(
         worker_progress,
         Ok(()),
-        "the single Tokio worker waited for the audit lock"
+        "the single Tokio worker waited for the audit writer"
     );
-    assert_eq!(shutdown, Ok(()), "runtime drop waited for the audit lock");
+    assert_eq!(shutdown, Ok(()), "runtime drop waited for the audit writer");
     assert!(
         !continued.load(Ordering::Acquire),
         "launch continued after runtime drop"

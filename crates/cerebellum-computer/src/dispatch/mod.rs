@@ -584,9 +584,9 @@ pub fn reserve_actuation_ahead<R, T, S>(
     request: &DispatchRequest,
 ) -> Result<(), DispatchError>
 where
-    R: cerebellum_core::journal::redaction::Redactor,
-    T: cerebellum_core::journal::severity::SeverityTaxonomy,
-    S: cerebellum_core::journal::storage::JournalStorage,
+    R: cerebellum_core::journal::redaction::Redactor + Send + 'static,
+    T: cerebellum_core::journal::severity::SeverityTaxonomy + Send + 'static,
+    S: cerebellum_core::journal::storage::JournalStorage + Send + 'static,
 {
     if request.row.action_kind == ActionKind::Observe {
         return Ok(());

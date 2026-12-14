@@ -426,6 +426,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subc-os",
+ "tokio",
  "unicode-segmentation",
  "xkeysym",
 ]

@@ -2018,6 +2018,13 @@ pub async fn run_entry() -> Result<(), ModuleError> {
         cerebellum_core::platform_dirs::data_home().as_deref(),
     );
     let ending = module_runtime::run(config, |_| {}, true, registration).await;
+    #[cfg(unix)]
+    if matches!(ending, ModuleEnding::Terminated) {
+        let _ = tokio::task::spawn_blocking(|| {
+            cerebellum_computer::audit::process_audit_shutdown().drain(Duration::from_millis(250));
+        })
+        .await;
+    }
     #[cfg(target_os = "macos")]
     drop(cursor_executable);
     conclude(ending)
