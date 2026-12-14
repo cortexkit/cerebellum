@@ -415,16 +415,39 @@ if [[ -n ${CARGO_FEATURE_BRIDGE_TEST_IDENTITIES:-} || ${RUSTFLAGS:-} == *bridge-
 fi
 
 # Cargo reads .cargo/config and .cargo/config.toml from the directory it runs
-# in and every parent. Such a file can add rustflags (a feature cfg included),
-# [env] values or a linker that none of the checks above see. The repository
-# needs no Cargo configuration, so a release refuses any, tracked or ignored.
-# The build scripts refuse the same, for a build that skips this script.
-cargo_configs=$(find . \( -name .git -o -name target \) -prune -o \
-  \( -path '*/.cargo/config' -o -path '*/.cargo/config.toml' \) -print)
-if [[ -n $cargo_configs ]]; then
-  while IFS= read -r config; do
+# in and every parent, plus config and config.toml in Cargo home. Such a file
+# can add rustflags (a feature cfg included), [env] values or a linker that
+# none of the checks above see. The repository needs no Cargo configuration,
+# so a release refuses any, tracked or ignored. Probe the literal paths through
+# the filesystem as Cargo does; on APFS this catches case variants too.
+cargo_configs=()
+directory=$PWD
+while :; do
+  for config in "$directory/.cargo/config" "$directory/.cargo/config.toml"; do
+    [[ ! -e $config && ! -L $config ]] || cargo_configs+=("$config")
+  done
+  [[ $directory != / ]] || break
+  directory=$(dirname "$directory")
+done
+cargo_home=${CARGO_HOME:-}
+if [[ -z $cargo_home && -n ${HOME:-} ]]; then
+  cargo_home=$HOME/.cargo
+fi
+if [[ -n $cargo_home ]]; then
+  for config in "$cargo_home/config" "$cargo_home/config.toml"; do
+    [[ ! -e $config && ! -L $config ]] || cargo_configs+=("$config")
+  done
+fi
+# Also refuse committed case variants on case-sensitive filesystems, where
+# Cargo would read the same file after checkout onto case-insensitive APFS.
+while IFS= read -r config; do
+  cargo_configs+=("$config")
+done < <(find . \( -name .git -o -name target \) -prune -o \
+  \( -ipath '*/.cargo/config' -o -ipath '*/.cargo/config.toml' \) -print)
+if (( ${#cargo_configs[@]} )); then
+  for config in "${cargo_configs[@]}"; do
     printf 'error: release builds refuse repository Cargo config: %s\n' "$config" >&2
-  done <<< "$cargo_configs"
+  done
   exit 1
 fi
 

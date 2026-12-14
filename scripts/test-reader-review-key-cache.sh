@@ -122,7 +122,11 @@ expect_refused() {
   fi
 }
 
-for config in .cargo/config.toml crates/cerebellum-ability-pim/.cargo/config; do
+for config in \
+  .cargo/config.toml \
+  .CARGO/config.toml \
+  .Cargo/CONFIG.TOML \
+  crates/cerebellum-ability-pim/.cargo/config; do
   mkdir -p "$(dirname "$config")"
   printf '[build]\n' > "$config"
   git add "$config"
