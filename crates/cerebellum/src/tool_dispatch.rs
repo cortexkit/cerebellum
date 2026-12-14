@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod browser_lifecycle_tests;
+
 /// Wait for consent and window handover, not the person's sign-in. The durable
 /// obligation is saved before replying so a restart can settle it, and only
 /// closed outcome codes, never the captured header, enter the late entry.
@@ -2336,8 +2339,14 @@ pub(super) async fn handle_browser_control(
                 Ok(result) => result,
                 Err(_) => return json!({"outcome":"internal_failure"}),
             };
-            if result["outcome"] == "closed" {
-                planes.browser.end_context(&accepted.identity, false).await;
+            if let Some(id) = result["browser_session_id"]
+                .as_str()
+                .filter(|_| result["outcome"] == "closed")
+            {
+                planes
+                    .browser
+                    .end_session_context(&accepted.identity.conversation_key, id)
+                    .await;
             }
             result
         }
@@ -2427,102 +2436,15 @@ pub(super) async fn handle_browser_control(
                 }))
             };
             match launch {
-                Ok(browser_session::LaunchedBrowser {
-                    process,
-                    cleanup,
-                    executable_identity_checkpoints,
-                }) => {
-                    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
-                    let established = planes.sessions.establish_ready(
-                        &accepted.identity.conversation_key,
-                        accepted.identity.profile_disposition,
+                Ok(browser) => {
+                    publish_browser_launch(
+                        planes,
+                        &accepted.identity,
                         config,
-                        clock,
-                        process,
-                        cleanup,
-                    );
-                    #[cfg(all(windows, windows_agent_browser_reviewed))]
-                    let established = match planes.sessions.try_establish_ready(
-                        &accepted.identity.conversation_key,
-                        accepted.identity.profile_disposition,
-                        config,
-                        clock,
-                        process,
-                        cleanup,
-                    ) {
-                        Ok(ready) => Some(ready),
-                        Err(browser) => {
-                            let refusal = tokio::task::spawn_blocking(move || {
-                                crate::browser_launch_service::reap_unpublished(browser)
-                            })
-                            .await
-                            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}));
-                            planes
-                                .sessions
-                                .abandon_launch_slot(&accepted.identity.conversation_key);
-                            planes.browser.end_context(&accepted.identity, false).await;
-                            return refusal;
-                        }
-                    };
-                    let Some((id, lease, cancelled)) = established else {
-                        planes
-                            .sessions
-                            .abandon_launch_slot(&accepted.identity.conversation_key);
-                        planes.browser.end_context(&accepted.identity, false).await;
-                        return json!({"outcome": "internal_failure"});
-                    };
-                    if cancelled {
-                        let sessions = planes.sessions.clone();
-                        let route_key = accepted.identity.conversation_key.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            sessions.wait_until_inactive(&route_key)
-                        })
-                        .await;
-                        planes.browser.end_context(&accepted.identity, false).await;
-                        return json!({
-                            "outcome": "launch_cancelled",
-                            "browser_session_id": id,
-                        });
-                    }
-                    if planes
-                        .browser
-                        .open_context(accepted.identity.clone())
-                        .await
-                        .is_err()
-                    {
-                        let sessions = planes.sessions.clone();
-                        let route = accepted.identity.conversation_key.clone();
-                        let config = config.clone();
-                        if on_call_blocking_pool(move || {
-                            sessions.teardown_route(
-                                &route,
-                                browser_session::BrowserSessionTerminalOutcome::CdpFailure,
-                                &config,
-                            )
-                        })
-                        .await
-                        .is_err()
-                        {
-                            return json!({"outcome":"internal_failure"});
-                        }
-                        let terminal = planes.sessions.status(
-                            &accepted.identity.conversation_key,
-                            clock,
-                            std::time::SystemTime::now(),
-                        );
-                        return if terminal["outcome"] == "cleanup_failure" {
-                            terminal
-                        } else {
-                            json!({"outcome": "internal_failure"})
-                        };
-                    }
-                    json!({
-                        "outcome": "launched",
-                        "browser_session_id": id,
-                        "profile_disposition": accepted.identity.profile_disposition.as_str(),
-                        "executable_identity_checkpoints": executable_identity_checkpoints,
-                        "lease": lease.as_json(clock, std::time::SystemTime::now()),
-                    })
+                        &browser_session_id,
+                        browser,
+                    )
+                    .await
                 }
                 Err(outcome) => {
                     planes
@@ -2534,6 +2456,72 @@ pub(super) async fn handle_browser_control(
         }
         _ => json!({"outcome": "internal_failure"}),
     }
+}
+
+async fn publish_browser_launch(
+    planes: &Planes,
+    identity: &cerebellum_core::identity::RouteIdentity,
+    config: &BrowserConfig,
+    session_id: &str,
+    browser: browser_session::LaunchedBrowser,
+) -> Value {
+    let browser_session::LaunchedBrowser {
+        process,
+        cleanup,
+        executable_identity_checkpoints,
+    } = browser;
+    let key = &identity.conversation_key;
+    let clock = planes.lease_clock.as_ref();
+    let established = planes
+        .browser
+        .publish_session_context(identity.clone(), session_id, || {
+            planes.sessions.try_establish_ready(
+                key,
+                identity.profile_disposition,
+                config,
+                clock,
+                process,
+                cleanup,
+            )
+        })
+        .await;
+    let (id, lease, cancelled) = match established {
+        Ok(ready) => ready,
+        Err(browser) => {
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
+            let refusal = tokio::task::spawn_blocking(move || {
+                crate::browser_launch_service::reap_unpublished(browser)
+            })
+            .await
+            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}));
+            #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
+            let refusal = {
+                drop(browser);
+                json!({"outcome": "internal_failure"})
+            };
+            planes.sessions.abandon_launch_slot(key);
+            planes.browser.end_session_context(key, session_id).await;
+            return refusal;
+        }
+    };
+    if cancelled {
+        let sessions = planes.sessions.clone();
+        let route_key = key.clone();
+        let cancelled_id = id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            sessions.wait_for_retirement(&route_key, Some(&cancelled_id));
+        })
+        .await;
+        planes.browser.end_session_context(key, session_id).await;
+        return json!({"outcome": "launch_cancelled", "browser_session_id": id});
+    }
+    json!({
+        "outcome": "launched",
+        "browser_session_id": id,
+        "profile_disposition": identity.profile_disposition.as_str(),
+        "executable_identity_checkpoints": executable_identity_checkpoints,
+        "lease": lease.as_json(clock, std::time::SystemTime::now()),
+    })
 }
 
 /// Report the configured executable's state only on the path that starts a

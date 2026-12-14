@@ -1499,7 +1499,9 @@ pub(super) async fn complete_login_import(
             match closed {
                 Ok(Ok((closed, url))) if closed["outcome"] == "closed" => {
                     reopen = Some(url);
-                    planes.browser.end_context(&facts.identity, false).await;
+                    if let Some(id) = closed["browser_session_id"].as_str() {
+                        planes.browser.end_session_context(&facts.identity.conversation_key, id).await;
+                    }
                 }
                 _ => {
                     return journal_login_import_result(
