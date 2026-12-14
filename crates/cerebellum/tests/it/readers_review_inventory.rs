@@ -367,11 +367,23 @@ mod dep_info {
         ("cerebellum-ability-fda", "ck-cerebellum-fda"),
     ];
 
+    #[derive(Default, Deserialize)]
+    struct ArtifactTarget {
+        #[serde(default)]
+        kind: Vec<String>,
+    }
+
     #[derive(Deserialize)]
     struct Message {
         reason: String,
         #[serde(default)]
         filenames: Vec<PathBuf>,
+        #[serde(default)]
+        fresh: bool,
+        #[serde(default)]
+        package_id: String,
+        #[serde(default)]
+        target: ArtifactTarget,
     }
 
     fn darwin_target() -> &'static str {
@@ -380,6 +392,81 @@ mod dep_info {
             "x86_64" => "x86_64-apple-darwin",
             other => panic!("no Darwin release target for {other}"),
         }
+    }
+
+    /// Cargo can expose a build script through an un-hashed executable in its
+    /// build directory while rustc writes hashed output, including dep-info,
+    /// in the profile's `deps` directory. The build directory and hashed output
+    /// carry the same hash.
+    fn hashed_build_script_dep_info(output: &Path) -> Option<PathBuf> {
+        if output.file_name()?.to_str()? != "build-script-build" {
+            return None;
+        }
+        let build_dir = output.parent()?;
+        let (_, hash) = build_dir.file_name()?.to_str()?.rsplit_once('-')?;
+        if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let build_parent = build_dir.parent()?;
+        if build_parent.file_name()?.to_str()? != "build" {
+            return None;
+        }
+        Some(
+            build_parent
+                .parent()?
+                .join("deps")
+                .join(format!("build_script_build-{hash}.d")),
+        )
+    }
+
+    /// A cache can restore a fresh registry build script without the dep-info
+    /// Cargo did not retain. Skip only that case, and only when every reported
+    /// artifact is under this check's isolated target directory. The registry
+    /// source check excludes every in-repository crate; the target check avoids
+    /// treating Cargo's broader `build` directory layout as an exemption.
+    /// In-repository units always fail without dep-info, including build
+    /// scripts that compile build-provenance.rs and release-cargo-config.rs
+    /// through `#[path]`. Any registry dep-info that exists is read normally.
+    fn can_omit_dep_info(target_dir: &Path, message: &Message) -> bool {
+        message.fresh
+            && message.package_id.starts_with("registry+")
+            && message
+                .target
+                .kind
+                .iter()
+                .any(|kind| kind == "custom-build")
+            && !message.filenames.is_empty()
+            && message
+                .filenames
+                .iter()
+                .all(|path| path.starts_with(target_dir))
+    }
+
+    fn dep_info_for_artifact(target_dir: &Path, message: &Message) -> Result<Vec<PathBuf>, String> {
+        let mut candidates = Vec::new();
+        for output in &message.filenames {
+            // rustc writes <crate>-<hash>.d beside the unit's output, which
+            // may carry a lib prefix. Older Cargo also leaves build-script
+            // dep-info beside its un-hashed executable.
+            let stem = output.file_stem().unwrap().to_str().unwrap();
+            for stem in [stem, stem.strip_prefix("lib").unwrap_or(stem)] {
+                candidates.push(output.with_file_name(format!("{stem}.d")));
+            }
+            candidates.extend(hashed_build_script_dep_info(output));
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let found: Vec<_> = candidates
+            .into_iter()
+            .filter(|candidate| candidate.is_file())
+            .collect();
+        if found.is_empty() && !can_omit_dep_info(target_dir, message) {
+            return Err(format!(
+                "no dependency file beside or in deps for {:?}",
+                message.filenames
+            ));
+        }
+        Ok(found)
     }
 
     /// The dependency files rustc wrote for every unit of one release check.
@@ -433,24 +520,10 @@ mod dep_info {
             if message.reason != "compiler-artifact" {
                 continue;
             }
-            // rustc writes <crate>-<hash>.d beside the unit's output, which
-            // may carry a lib prefix; a build script's hashed copy has one too.
-            let found: Vec<_> = message
-                .filenames
-                .iter()
-                .flat_map(|output| {
-                    let stem = output.file_stem().unwrap().to_str().unwrap();
-                    [stem, stem.strip_prefix("lib").unwrap_or(stem)]
-                        .map(|stem| output.with_file_name(format!("{stem}.d")))
-                })
-                .filter(|candidate| candidate.is_file())
-                .collect();
-            assert!(
-                !found.is_empty(),
-                "no dependency file beside {:?}",
-                message.filenames
+            files.extend(
+                dep_info_for_artifact(Path::new(target_dir), &message)
+                    .unwrap_or_else(|error| panic!("{error}")),
             );
-            files.extend(found);
         }
         files
     }
@@ -467,6 +540,85 @@ mod dep_info {
             .filter_map(|line| line.strip_suffix(':'))
             .map(|path| PathBuf::from(path.replace("\\ ", " ")))
             .collect()
+    }
+
+    #[test]
+    fn build_script_dep_info_is_found_in_the_hashed_deps_layout() {
+        let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("readers-dep-info-layout");
+        let build_dir = target_dir.join("release/build/serde_json-b7481ffeed50cc5e");
+        let deps_dir = target_dir.join("release/deps");
+        fs::create_dir_all(&build_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        let dep_info = deps_dir.join("build_script_build-b7481ffeed50cc5e.d");
+        fs::write(
+            &dep_info,
+            "build-script-build:\n\n/registry/serde_json/build.rs:\n",
+        )
+        .unwrap();
+        let message = artifact_message(
+            "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.0",
+            "custom-build",
+            false,
+            build_dir.join("build-script-build"),
+        );
+
+        assert_eq!(
+            dep_info_for_artifact(&target_dir, &message).unwrap(),
+            vec![dep_info]
+        );
+    }
+
+    fn artifact_message(package_id: &str, kind: &str, fresh: bool, output: PathBuf) -> Message {
+        Message {
+            reason: "compiler-artifact".to_owned(),
+            filenames: vec![output],
+            fresh,
+            package_id: package_id.to_owned(),
+            target: ArtifactTarget {
+                kind: vec![kind.to_owned()],
+            },
+        }
+    }
+
+    #[test]
+    fn only_cached_registry_build_scripts_under_the_target_can_omit_dep_info() {
+        let target_dir = Path::new("/check-target");
+        let output = |package: &str| {
+            target_dir.join(format!(
+                "release/build/{package}-b7481ffeed50cc5e/build-script-build"
+            ))
+        };
+        let registry_id = "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.0";
+        let cached_registry =
+            artifact_message(registry_id, "custom-build", true, output("serde_json"));
+        assert!(dep_info_for_artifact(target_dir, &cached_registry)
+            .unwrap()
+            .is_empty());
+
+        let in_repo = artifact_message(
+            "path+file:///repository#in-repo@0.0.0",
+            "custom-build",
+            true,
+            output("in-repo"),
+        );
+        let outside_target = artifact_message(
+            registry_id,
+            "custom-build",
+            true,
+            PathBuf::from(
+                "/elsewhere/release/build/serde_json-b7481ffeed50cc5e/build-script-build",
+            ),
+        );
+        let just_compiled =
+            artifact_message(registry_id, "custom-build", false, output("serde_json"));
+        let registry_library = artifact_message(registry_id, "lib", true, output("serde_json"));
+        for message in [in_repo, outside_target, just_compiled, registry_library] {
+            assert!(
+                dep_info_for_artifact(target_dir, &message).is_err(),
+                "missing dep-info was accepted for {}",
+                message.package_id
+            );
+        }
     }
 
     fn covered(input: &Path) -> bool {
