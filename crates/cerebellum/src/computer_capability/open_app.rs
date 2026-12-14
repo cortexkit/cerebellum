@@ -9,6 +9,7 @@ use cerebellum_computer::app_state::source::OpenAppError;
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::config::AppUse;
+use cerebellum_core::journal::DispatchCommitmentToken;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(windows))]
 use std::time::Duration;
@@ -609,22 +610,33 @@ where
             }
             summary
         };
-        if cerebellum_computer::audit::lock_audit(&self.audit)
-            .finalize_dispatched(
-                token,
-                serde_json::to_vec(&summary).expect("JSON summary"),
-                Vec::new(),
-            )
-            .is_err()
-        {
-            reply = json!({"outcome":"audit_unavailable", "remedy":"the application may have launched, but its outcome could not be journaled; list_apps before retrying"});
-        }
-        #[cfg(windows)]
-        if exit_unconfirmed {
-            crate::terminal_arbiter::windows_launch::mark_exit_unconfirmed(&mut reply);
-        }
+        #[cfg(not(windows))]
+        let exit_unconfirmed = false;
+        finalize_open_app_audit(&self.audit, token, summary, &mut reply, exit_unconfirmed);
         admission.decorate(&mut reply);
         reply
+    }
+}
+
+pub(crate) fn finalize_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+    audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
+    token: DispatchCommitmentToken,
+    summary: Value,
+    reply: &mut Value,
+    exit_unconfirmed: bool,
+) {
+    if cerebellum_computer::audit::lock_audit(audit)
+        .finalize_dispatched(
+            token,
+            serde_json::to_vec(&summary).expect("JSON summary"),
+            Vec::new(),
+        )
+        .is_err()
+    {
+        *reply = json!({"outcome":"audit_unavailable", "remedy":"the application may have launched, but its outcome could not be journaled; list_apps before retrying"});
+    }
+    if exit_unconfirmed {
+        reply["detail"]["exit_confirmed"] = json!(false);
     }
 }
 
