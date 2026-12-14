@@ -367,6 +367,7 @@ fn row_badges_fit_short_slots_at_phone_width() {
                 "Cancelled",
                 "Done",
                 "Failed",
+                "No outcome",
                 "Refused",
                 "Running",
                 "Timed out",

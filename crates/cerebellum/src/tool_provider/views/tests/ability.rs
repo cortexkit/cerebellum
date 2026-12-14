@@ -106,12 +106,14 @@ fn ability_templates_only_read_the_identity_and_display_status() {
 }
 
 #[test]
-fn ability_row_shows_running_until_a_record_supplies_an_outcome() {
+fn ability_row_uses_call_phase_only_when_no_outcome_was_kept() {
     let (_, slot) = ABILITY_ROW.split_once("<Slot width=\"short\">").unwrap();
     let (slot, _) = slot.split_once("</Slot>").unwrap();
-    // A valid record requires an outcome, so a missing outcome means the row
-    // has no record. Keep the badge inside the fixed-width slot.
-    assert!(slot.contains(r#"outcome == null ? <Badge text="Running" tone="neutral" />"#));
+    // A valid record requires an outcome. The call phase distinguishes a
+    // running call from an ended one when neither has a record.
+    assert!(slot.contains(
+        r#"outcome == null ? <Badge text={view.call.phase == "running" ? "Running" : "No outcome"}"#
+    ));
 }
 
 #[test]
@@ -146,6 +148,9 @@ fn ability_samples_cover_the_literal_refusal_messages_and_keep_approved_text() {
     }
     assert!(ABILITY_PAGE.contains(
         r#"reason == "ability_grant_required" ? "Open this Alfonso's Abilities and turn this ability on.""#
+    ));
+    assert!(ABILITY_PAGE.contains(
+        r#"reason == "ability_card_busy" ? "A turn-on card for this ability is already waiting. Answer it, or open this Alfonso's Abilities and turn it on there.""#
     ));
 }
 
