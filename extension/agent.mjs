@@ -1,9 +1,10 @@
 import { observerUnavailable } from "./epochs.mjs";
 import { bounded, Refusal } from "./errors.mjs";
-import { classifyCommand, NATIVE_SELECT_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
+import { classifyCommand, FRAME_RECTS_METHOD, NATIVE_SELECT_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
 import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
+import { screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
 import { FOCUS_EMULATION, FRAME_INPUT_METHODS, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
@@ -488,7 +489,7 @@ export class Agent {
   async runCommands(state) {
     const results = [];
     let frameMappings;
-    if (state.plan.commands.some(command => command.frame_id || ["Page.getFrameTree", "DOM.getNodeForLocation"].includes(command.method))) {
+    if (state.plan.commands.some(command => command.frame_id || ["Page.getFrameTree", "DOM.getNodeForLocation", FRAME_RECTS_METHOD].includes(command.method))) {
       state.frames = new Frames(this.chrome, state, () => this.guard(state));
       await state.frames.start();
     }
@@ -608,6 +609,8 @@ export class Agent {
         } else if (command.method === "DOM.getNodeForLocation") {
           const { mappings } = await state.frames.read();
           result = await new FrameGeometry(state.frames, mappings).hit({ x: command.params.x, y: command.params.y }, scope?.frame);
+        } else if (command.method === FRAME_RECTS_METHOD) {
+          result = await screenshotFrameRects(state.frames, command.params);
         } else {
           if (click) state.clickObservation = click;
           try {

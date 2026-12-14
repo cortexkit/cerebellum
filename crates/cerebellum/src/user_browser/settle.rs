@@ -55,21 +55,18 @@ pub(super) async fn readback(
         if landed.interaction != before.interaction {
             return Err(read_again(false));
         }
-        let origin = origin(&landed.committed.url)?;
-        let grant = destinations.get(&origin).unwrap_or(once);
-        if !context.granted(
-            &origin,
-            Severity::new(1, false, false),
-            &BTreeSet::new(),
-            Some(grant),
-        ) {
+        let grants = frame_privacy::ReadGrants {
+            primary: once,
+            destinations: Some(destinations),
+        };
+        if !grants.covers(context, &origin(&landed.committed.url)?) {
             return Err(refusal("landing_site_not_authorized"));
         }
         bind_observer_continuity(landed.observer_continuity);
-        Ok((landed, grant))
+        Ok((landed, grants))
     }
     .await;
-    let Ok((landed, grant)) = ready else {
+    let Ok((landed, grants)) = ready else {
         action_report::add_to_reply(reply, None, false);
         return;
     };
@@ -82,7 +79,7 @@ pub(super) async fn readback(
     let page = READBACK
         .scope(
             read,
-            capture(context, tab, &read_args, &landed, grant, None),
+            capture(context, tab, &read_args, &landed, grants, None),
         )
         .await;
     action_report::add_to_reply(reply, page.as_ref().ok(), settled);

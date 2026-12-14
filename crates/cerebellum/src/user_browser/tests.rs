@@ -866,13 +866,10 @@ fn execute(
         return Err("tab_not_claimed_by_route".into());
     }
     assert_eq!(name, "cdp");
-    let child_url = if let Some(url) = &state.child_url_override {
-        url.clone()
-    } else if state.same_origin_child {
-        tab.url.clone()
-    } else {
-        "https://ungranted.example/secret".into()
-    };
+    let child_url = state
+        .child_url_override
+        .clone()
+        .unwrap_or_else(|| tab.url.clone());
     let commands = command["commands"].as_array().unwrap();
     let native_selection = commands
         .iter()
@@ -985,7 +982,7 @@ fn execute(
                 let mut tree = json!({"frameTree":{"frame":{"id":"main","loaderId":format!("l{}",tab.loader),"url":tab.url},"childFrames":[{"frame":{"id":"foreign","parentId":"main","loaderId":child_loader,"url":child_url}}]}});
                 if state.frame_pair {
                     for id in ["pair-one", "pair-two"] {
-                        tree["frameTree"]["childFrames"].as_array_mut().unwrap().push(json!({"frame":{"id":id,"parentId":"main","loaderId":"pair-loader","url":"https://pair.example/embedded"}}));
+                        tree["frameTree"]["childFrames"].as_array_mut().unwrap().push(json!({"frame":{"id":id,"parentId":"main","loaderId":"pair-loader","url":tab.url}}));
                     }
                 }
                 if state.top_level_only {
@@ -1163,6 +1160,9 @@ fn execute(
             "Page.captureScreenshot" => {
                 image_frames::screenshot_reply(&mut state.screenshot_images, command)
             }
+            "Extension.frameRects" => {
+                frame_privacy::picture_rects(command, state.moving_child, results.len())
+            }
             "DOM.resolveNode" => {
                 state.type_resolved_backend = command["params"]["backendNodeId"].as_u64().unwrap();
                 json!({"object":{"objectId":"typed-node"}})
@@ -1244,7 +1244,7 @@ fn execute(
     }
     if state.frame_pair {
         for (id, web_id) in [("pair-one", 8), ("pair-two", 9)] {
-            let mut mapping = json!({"frame_id":id,"parent_id":"main","loader_id":"pair-loader","session_id":"root","url":"https://pair.example/embedded","web_navigation_frame_id":web_id});
+            let mut mapping = json!({"frame_id":id,"parent_id":"main","loader_id":"pair-loader","session_id":"root","url":tab.url,"web_navigation_frame_id":web_id});
             if state.ambiguous_frames {
                 mapping["unreadable_reason"] = json!("ambiguous");
                 mapping
@@ -2861,6 +2861,7 @@ async fn group_removal_while_consent_is_pending_returns_no_content_or_input() {
 #[tokio::test]
 async fn screenshot_points_use_echoed_pixels_and_refuse_changed_viewports_and_frames() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
     let tab = fixture.claim(1).await;
     let (image, _) = fixture
         .call(
@@ -3516,65 +3517,6 @@ async fn typing_consumes_remote_objects_in_the_same_plan_that_resolves_them() {
 }
 
 #[tokio::test]
-async fn embedded_frame_fields_are_read_under_the_top_page_grant_and_zoomable() {
-    let fixture = Fixture::new();
-    let tab = fixture.claim(1).await;
-    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
-    assert!(snapshot["omitted_frames"].is_null());
-    assert!(snapshot["state_text"]
-        .as_str()
-        .unwrap()
-        .contains("Child message"));
-    assert!(snapshot["state_text"]
-        .as_str()
-        .unwrap()
-        .contains("child field value"));
-    let child = reference(&snapshot, "Child message");
-    let (zoom, cards) = fixture
-        .call(
-            1,
-            json!({"browser":"user","action":"snapshot","tab":tab,"zoom":child}),
-            "allow_30m",
-        )
-        .await;
-    assert_eq!(zoom["outcome"], "ok", "{zoom}");
-    assert!(cards.is_empty());
-    assert!(zoom["state_text"]
-        .as_str()
-        .unwrap()
-        .contains("Child message"));
-    let owner = reference(&snapshot, "Embedded page");
-    let (owner_zoom, _) = fixture
-        .call(
-            1,
-            json!({"browser":"user","action":"snapshot","tab":tab,"zoom":owner}),
-            "allow_30m",
-        )
-        .await;
-    assert_eq!(owner_zoom["outcome"], "ok", "{owner_zoom}");
-    assert!(owner_zoom["state_text"]
-        .as_str()
-        .unwrap()
-        .contains("Child message"));
-    assert!(!snapshot["state_text"].as_str().unwrap().contains("FOREIGN"));
-    let state = fixture.planes.user_browser.target().state();
-    let retained = state
-        .snapshots
-        .get(snapshot["snapshot_id"].as_str().unwrap())
-        .unwrap();
-    assert!(!retained.refs.is_empty());
-    assert!(retained
-        .refs
-        .values()
-        .any(
-            |reference| reference.frame.parent_id.as_deref() == Some("main")
-                && reference.frame.frame_id == "foreign"
-                && reference.frame.session_id == "child-target"
-        ));
-}
-
-#[tokio::test]
 async fn authority_changing_severity_is_never_grantable_in_the_user_browser() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
@@ -3939,6 +3881,7 @@ mod worker;
 mod agent_enforcement;
 mod codemode;
 mod dom_full;
+mod frame_privacy;
 mod native_select;
 mod observer_wait;
 mod person_check;
@@ -4080,6 +4023,7 @@ async fn child_classification_failure_names_step_scheme_node_resolution_and_reme
         let tab = fixture.claim(1).await;
         fixture.state.lock().unwrap().child_url_override =
             Some("https://ungranted.example/private?token=private-value".into());
+        frame_privacy::seed_child(&fixture, authorization::OBSERVE);
         let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
         let mut capture = dom(false, false, false, false);
         let nodes = capture["nodes"].as_array_mut().unwrap();
@@ -4131,6 +4075,8 @@ async fn child_classification_failure_names_step_scheme_node_resolution_and_reme
 #[tokio::test]
 async fn cross_origin_child_typing_requires_its_own_origin_card() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
+    frame_privacy::seed_child(&fixture, authorization::OBSERVE);
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let (reply, cards) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Child message"),"text":"hello"}), "deny").await;

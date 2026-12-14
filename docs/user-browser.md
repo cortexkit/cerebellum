@@ -19,9 +19,11 @@ in as you**. Choose allow on this site for 30 minutes, always on this site, or
 don't allow. There is no
 all-sites grant. Grants for the agent's own browser do not authorize the user
 browser, and vice versa. Redirects require the landing site's permission.
-Embedded-frame reads are covered by the top page's permission, including
-cross-origin frames. Clicking or typing in a frame needs that frame's own site
-permission. Ambiguous or stale embedded frames are omitted from reads, with an
+An embedded frame needs its own site's permission for reading or input. Reads
+name an unapproved embedded site in place of its content. Pictures blank those
+frames or refuse if Chrome cannot verify their bounds. Text reads mask some
+field values as a help, not a promise: a picture can still show them.
+Ambiguous or stale embedded frames are omitted from reads, with an
 `[embedded frame not readable: ambiguous|stale]` marker and a partial-snapshot
 flag; the top page and other readable frames remain available. Input into those
 frames still refuses rather than guessing which frame to use. The same marker

@@ -6,6 +6,15 @@ fn store() -> Arc<AgentGrants> {
     Arc::new(AgentGrants::in_memory(Some("test-machine".into())))
 }
 fn seed(store: &Arc<AgentGrants>, target: BrowserTarget, subject: GrantSubject) -> String {
+    seed_level(store, target, subject, 3)
+}
+
+pub(super) fn seed_level(
+    store: &Arc<AgentGrants>,
+    target: BrowserTarget,
+    subject: GrantSubject,
+    level: u8,
+) -> String {
     let now = store.now_ms();
     store
         .upsert(
@@ -20,7 +29,7 @@ fn seed(store: &Arc<AgentGrants>, target: BrowserTarget, subject: GrantSubject) 
                 granted_at_ms: now,
                 expires_at_ms: Some(now + 1_800_000),
                 card_ref: Some("card".into()),
-                max_level: 3,
+                max_level: level,
                 hazards: vec![],
                 team_id: None,
                 designated_requirement: None,
