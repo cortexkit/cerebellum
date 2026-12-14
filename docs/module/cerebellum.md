@@ -173,6 +173,8 @@ Programs running under your own account are a different matter:
 
 This includes an agent's own shell commands, which run as you. On Windows and Linux, treat anything an agent can run as able to reach the agent browser's sign-ins. The real protection is running agents in a sandbox, which CortexKit is building.
 
+**App launches on Windows** check that the new process belongs to a Windows job (an operating-system group of processes), not that it belongs to Browser and Computer Use's own job. Under CortexKit's supervisor, the module's job forbids child processes from breaking away, so a newly launched app inherits that job.
+
 **Mouse takeover on Linux (X11)** has two limits that come from X11 itself:
 
 - If another program has grabbed the mouse, a click can reach that program instead of the app. This is usually reported as an unknown result, but not every case can be detected.
