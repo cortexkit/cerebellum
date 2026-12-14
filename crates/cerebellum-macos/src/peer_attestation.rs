@@ -270,6 +270,8 @@ pub enum ParentPeerError {
     NotHardened,
     /// The kernel marked the parent's code as debugged.
     Debugged,
+    /// The parent's signature permits a debugger to attach.
+    GetTaskAllow,
     CodeSigning(CodeSigningError),
     NotSatisfied(i32),
     /// The parent relationship changed during the signing check.
@@ -286,6 +288,7 @@ impl std::fmt::Display for ParentPeerError {
             Self::ParentExecuted => formatter.write_str("the parent ran exec after spawning"),
             Self::NotHardened => formatter.write_str("the parent lacks the hardened runtime"),
             Self::Debugged => formatter.write_str("the parent's code is marked as debugged"),
+            Self::GetTaskAllow => formatter.write_str("the parent permits debugger attachment"),
             Self::CodeSigning(error) => write!(formatter, "running-code check failed: {error:?}"),
             Self::NotSatisfied(status) => write!(
                 formatter,
@@ -308,14 +311,14 @@ impl std::error::Error for ParentPeerError {}
 /// could hand one end of a socket pair to a child, spawn the helper on the
 /// other end, exec into the trusted module and pass. Its pid version changes
 /// on exec, and the kernel records the parent's pid version when it creates a
-/// process. So all four parts must hold in one check:
+/// process. So all of these conditions must hold in one check:
 /// - the socket's peer token names this process's parent pid;
 /// - the token's pid version is the one the parent had when it spawned this
 ///   process, so the parent has not exec'd since;
 /// - the kernel's code-signing flags for that same token show the hardened
-///   runtime and no debugging. Without the hardened runtime another process
-///   could inject code into a correctly signed parent, and Security.framework
-///   does not refuse such a parent by itself;
+///   runtime, no debugging, and no permission to attach a debugger later.
+///   Security.framework can accept a correctly signed parent without these
+///   protections;
 /// - Security.framework accepts the code named by that same token;
 /// - the parent pid is unchanged after that check.
 ///
@@ -342,6 +345,7 @@ pub fn parent_peer_satisfies_requirement<R: AsRef<str>>(
 
 // Code-signing status flags from xnu's osfmk/kern/cs_blobs.h.
 const CS_OPS_STATUS: u32 = 0;
+const CS_GET_TASK_ALLOW: u32 = 0x0000_0004;
 const CS_RUNTIME: u32 = 0x0001_0000;
 const CS_DEBUGGED: u32 = 0x1000_0000;
 
@@ -422,6 +426,9 @@ fn parent_peer_check_with(
     }
     if flags & CS_DEBUGGED != 0 {
         return Err(ParentPeerError::Debugged);
+    }
+    if flags & CS_GET_TASK_ALLOW != 0 {
+        return Err(ParentPeerError::GetTaskAllow);
     }
     let result = check(token).map_err(ParentPeerError::CodeSigning)?;
     if parent() != parent_pid {
@@ -873,6 +880,20 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_hardened_parent_that_permits_debugging_is_refused_before_its_signature_is_read() {
+        assert!(matches!(
+            parent_check_with_flags(
+                OWN,
+                &[42, 42],
+                Ok(token(42, 5)),
+                Ok(CS_RUNTIME | CS_GET_TASK_ALLOW),
+                Ok(RequirementCheck::Satisfied),
+            ),
+            (Err(ParentPeerError::GetTaskAllow), false)
+        ));
+    }
+
     /// The live kernel readings agree with each other on this macOS: the
     /// private p_idversion matches the public audit token, and the kernel
     /// recorded a version for the process that started the test.
@@ -884,6 +905,29 @@ mod tests {
         assert_eq!(own.pid_version as u32, token[TOKEN_PID_VERSION]);
         assert_eq!(token[TOKEN_PID], std::process::id());
         assert!(own.original_parent_version > 0);
+    }
+
+    /// Revalidate `csops_audittoken`, the private code-signing flag read, on
+    /// every supported macOS major version on both Intel and Apple Silicon.
+    /// A hardened live process must return flags. A token with a dead PID
+    /// version must fail even when its PID still names a live process.
+    #[test]
+    fn this_macos_passes_the_audit_token_code_status_canary() {
+        let mut peer = SocketPeer::start_with_runtime(true);
+        let token = local_socket_peer_audit_token(&peer.stream).unwrap();
+        assert_eq!(token[TOKEN_PID], peer.child.id());
+        let flags = code_status_flags(token).unwrap();
+        assert_ne!(flags & CS_RUNTIME, 0, "{flags:#x}");
+        assert_eq!(flags & (CS_DEBUGGED | CS_GET_TASK_ALLOW), 0, "{flags:#x}");
+
+        let mut stale_token = token;
+        stale_token[TOKEN_PID_VERSION] = stale_token[TOKEN_PID_VERSION].wrapping_sub(1);
+        assert!(code_status_flags(stale_token).is_err());
+        assert!(code_status_flags(token).is_ok(), "fixture is still live");
+
+        peer.child.kill().unwrap();
+        peer.child.wait().unwrap();
+        assert!(code_status_flags(token).is_err());
     }
 
     /// The live flag reading works on this macOS. Cargo leaves this test
@@ -958,6 +1002,10 @@ mod tests {
 
     impl SocketPeer {
         fn start() -> Self {
+            Self::start_with_runtime(false)
+        }
+
+        fn start_with_runtime(hardened: bool) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             // A short path avoids sockaddr_un's small path limit on macOS.
             let directory = PathBuf::from(format!(
@@ -973,7 +1021,23 @@ mod tests {
             let listener = UnixListener::bind(&socket_path).unwrap();
             std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
             listener.set_nonblocking(true).unwrap();
-            let mut child = Command::new(std::env::current_exe().unwrap())
+            let mut executable = std::env::current_exe().unwrap();
+            if hardened {
+                let signed = directory.join("hardened-peer");
+                std::fs::copy(&executable, &signed).unwrap();
+                let output = Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-", "--options", "runtime"])
+                    .arg(&signed)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "signing hardened peer failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                executable = signed;
+            }
+            let mut child = Command::new(executable)
                 .args([
                     "--exact",
                     "peer_attestation::tests::socket_client_fixture",

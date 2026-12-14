@@ -86,6 +86,7 @@ const READERS_REVIEWED_PATHS: &[&str] = &[
     "crates/cerebellum/src/planes.rs",
     "crates/cerebellum/src/terminal_arbiter.rs",
     "crates/cerebellum/src/terminal_arbiter",
+    "scripts/check-placed-hardening.sh",
     "scripts/desk-build-abilities.sh",
     "scripts/release-build.sh",
     "scripts/release/check-helper-image.sh",
