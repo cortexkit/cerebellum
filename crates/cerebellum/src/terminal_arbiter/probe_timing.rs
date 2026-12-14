@@ -797,7 +797,7 @@ mod tests {
             &mut RestoreDecisionHost {
                 host: &mut host,
                 _target: 42,
-                requested_at: None,
+                write_deadline: None,
                 probe_timing: &probe,
             },
             7,
@@ -997,8 +997,8 @@ mod tests {
             );
             probe.begin();
             let mut host = RouteCalls(Vec::new());
-            request_restore(&mut host, &probe, 7, RestoreSlot::First);
-            request_restore(&mut host, &probe, 7, RestoreSlot::Second);
+            request_restore(&mut host, &probe, 7, RestoreSlot::First, &mut || true);
+            request_restore(&mut host, &probe, 7, RestoreSlot::Second, &mut || true);
             assert_eq!(host.0, calls);
             let timing = probe.0.lock().unwrap().timing.clone();
             let lines = timing.record_lines(1);
