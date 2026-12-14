@@ -1817,16 +1817,11 @@ pub(super) async fn handle_tool_request_inner(
     let translated = match translate_flat_tool(name, arguments) {
         Ok(dispatch) => dispatch,
         Err(error) => {
-            return send_invalid_request_response(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                &error.field,
-                error.reason,
-            )
-            .await;
+            let mut reply = invalid_request_reply(&error.field, error.reason);
+            if let Some(remedy) = error.remedy {
+                reply["remedy"] = json!(remedy);
+            }
+            return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
         }
     };
     if let Some(flat_tools::FlatDispatch::Management { method, params }) = translated.as_ref() {
