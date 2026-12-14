@@ -292,7 +292,7 @@ pub use macos::{
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 #[cfg(target_os = "macos")]
-pub use network_sandbox::apply_network_sandbox;
+pub use network_sandbox::{apply_helper_sandbox, helper_sandbox_profile, HelperSandbox};
 #[cfg(target_os = "macos")]
 pub use peer_attestation::{
     local_socket_peer_audit_token, local_socket_peer_pid, parent_satisfies_chrome_requirement,

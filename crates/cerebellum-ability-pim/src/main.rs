@@ -10,11 +10,14 @@ fn main() -> ExitCode {
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
-    after_network_sandbox(cerebellum_macos::apply_network_sandbox, serve)
+    after_helper_sandbox(
+        || cerebellum_macos::apply_helper_sandbox(cerebellum_macos::HelperSandbox::Pim),
+        serve,
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn after_network_sandbox(
+fn after_helper_sandbox(
     install: impl FnOnce() -> std::io::Result<()>,
     serve: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
@@ -80,11 +83,11 @@ fn build_commit<'a>(tree: &str, revision: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::{after_network_sandbox, build_commit, ExitCode};
+    use super::{after_helper_sandbox, build_commit, ExitCode};
 
     #[test]
     fn sandbox_failure_exits_before_hello_or_request() {
-        let exit = after_network_sandbox(
+        let exit = after_helper_sandbox(
             || Err(std::io::Error::other("profile did not install")),
             || panic!("the helper started serving without Seatbelt"),
         );
@@ -97,12 +100,15 @@ mod tests {
     fn authorization_status_only_works_under_seatbelt() {
         use cerebellum_macos::ability_store::{ContactsStore, EventStore};
 
-        let exit = after_network_sandbox(cerebellum_macos::apply_network_sandbox, || {
-            assert!(matches!(EventStore::event_authorization_status(), 0..=4));
-            assert!(matches!(EventStore::reminder_authorization_status(), 0..=4));
-            assert!(matches!(ContactsStore::authorization_status(), 0..=4));
-            ExitCode::SUCCESS
-        });
+        let exit = after_helper_sandbox(
+            || cerebellum_macos::apply_helper_sandbox(cerebellum_macos::HelperSandbox::Pim),
+            || {
+                assert!(matches!(EventStore::event_authorization_status(), 0..=4));
+                assert!(matches!(EventStore::reminder_authorization_status(), 0..=4));
+                assert!(matches!(ContactsStore::authorization_status(), 0..=4));
+                ExitCode::SUCCESS
+            },
+        );
         assert_eq!(exit, ExitCode::SUCCESS);
     }
 

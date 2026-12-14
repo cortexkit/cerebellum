@@ -10,11 +10,14 @@ fn main() -> ExitCode {
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
-    after_network_sandbox(cerebellum_macos::apply_network_sandbox, serve)
+    after_helper_sandbox(
+        || cerebellum_macos::apply_helper_sandbox(cerebellum_macos::HelperSandbox::Fda),
+        serve,
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn after_network_sandbox(
+fn after_helper_sandbox(
     install: impl FnOnce() -> std::io::Result<()>,
     serve: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
@@ -80,11 +83,11 @@ fn build_commit<'a>(tree: &str, revision: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::{after_network_sandbox, build_commit, ExitCode};
+    use super::{after_helper_sandbox, build_commit, ExitCode};
 
     #[test]
     fn sandbox_failure_exits_before_hello_or_request() {
-        let exit = after_network_sandbox(
+        let exit = after_helper_sandbox(
             || Err(std::io::Error::other("profile did not install")),
             || panic!("the helper started serving without Seatbelt"),
         );
@@ -103,18 +106,21 @@ mod tests {
         let file = Path::new("synthetic.emlx");
         fs::write(home.join(file), b"5\nhello").unwrap();
 
-        let exit = after_network_sandbox(cerebellum_macos::apply_network_sandbox, || {
-            let result = StoreDirectory::fixture_home(&home)
-                .and_then(|root| root.open_file(file))
-                .and_then(|mut source| {
-                    let mut data = Vec::new();
-                    source.read_to_end(&mut data)?;
-                    Ok(data)
-                });
-            fs::remove_dir_all(&home).unwrap();
-            assert_eq!(result.unwrap(), b"5\nhello");
-            ExitCode::SUCCESS
-        });
+        let exit = after_helper_sandbox(
+            || cerebellum_macos::apply_helper_sandbox(cerebellum_macos::HelperSandbox::Fda),
+            || {
+                let result = StoreDirectory::fixture_home(&home)
+                    .and_then(|root| root.open_file(file))
+                    .and_then(|mut source| {
+                        let mut data = Vec::new();
+                        source.read_to_end(&mut data)?;
+                        Ok(data)
+                    });
+                fs::remove_dir_all(&home).unwrap();
+                assert_eq!(result.unwrap(), b"5\nhello");
+                ExitCode::SUCCESS
+            },
+        );
         if exit != ExitCode::SUCCESS {
             fs::remove_dir_all(&home).unwrap();
         }

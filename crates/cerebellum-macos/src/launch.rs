@@ -1490,8 +1490,15 @@ mod tests {
         child.wait().expect("reap socket observer");
     }
 
+    /// Each helper profile compiles and installs, keeps the inherited socket
+    /// working, and refuses network, new programs, file writes and Mach
+    /// services outside its allowlist. The module signature check under each
+    /// profile is proven by the hardened fd-3 test in the cerebellum crate
+    /// (macOS refuses those reads for this linker-signed test image). Without
+    /// privacy grants this cannot show that EventKit and Contacts still read
+    /// under the profile; that needs an attended run on a Mac with the grants.
     #[test]
-    fn network_sandbox_blocks_tcp_and_udp_but_preserves_the_inherited_socket() {
+    fn helper_sandboxes_refuse_network_exec_writes_and_unlisted_services() {
         use std::io::{Read, Write};
         use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 
@@ -1499,42 +1506,62 @@ mod tests {
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let executable = relocated_test_executable();
-        let (child, mut socket) = spawn_barred_socket(
-            &executable,
-            &[
-                "--ignored".into(),
-                "--exact".into(),
-                "launch::tests::network_sandbox_socket_fixture".into(),
-                "--test-threads=1".into(),
-            ],
-        )
-        .expect("spawn network probe");
-        socket
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let child = child.release().expect("release network probe");
-        socket.write_all(&std::process::id().to_be_bytes()).unwrap();
-        for port in [
-            tcp.local_addr().unwrap().port(),
-            udp.local_addr().unwrap().port(),
-        ] {
-            socket.write_all(&port.to_be_bytes()).unwrap();
+        for kind in [0u8, 1] {
+            let (child, mut socket) = spawn_barred_socket(
+                &executable,
+                &[
+                    "--ignored".into(),
+                    "--exact".into(),
+                    "launch::tests::helper_sandbox_socket_fixture".into(),
+                    "--test-threads=1".into(),
+                ],
+            )
+            .expect("spawn sandbox probe");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let child = child.release().expect("release sandbox probe");
+            socket.write_all(&[kind]).unwrap();
+            socket.write_all(&std::process::id().to_be_bytes()).unwrap();
+            for port in [
+                tcp.local_addr().unwrap().port(),
+                udp.local_addr().unwrap().port(),
+            ] {
+                socket.write_all(&port.to_be_bytes()).unwrap();
+            }
+            let mut report = String::new();
+            socket
+                .read_to_string(&mut report)
+                .expect("read report over fd 3");
+            assert_eq!(
+                report,
+                "peer=launcher, tcp=denied, udp=denied, exec=denied, write=denied, \
+                 unlisted-service=denied, listed-service=found",
+                "profile {kind}"
+            );
+            child.wait().expect("reap sandbox probe");
         }
-        let mut report = String::new();
-        socket
-            .read_to_string(&mut report)
-            .expect("read report over fd 3");
-        assert_eq!(report, "peer=launcher, tcp=denied, udp=denied");
-        child.wait().expect("reap network probe");
     }
 
     #[test]
-    #[ignore = "launched by the network sandbox test"]
-    fn network_sandbox_socket_fixture() {
+    #[ignore = "launched by the helper sandbox test"]
+    fn helper_sandbox_socket_fixture() {
+        use std::ffi::c_uint;
         use std::io::{Read, Write};
         use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
         use std::os::unix::net::UnixStream;
 
+        extern "C" {
+            static bootstrap_port: c_uint;
+            fn bootstrap_look_up(port: c_uint, name: *const c_char, service: *mut c_uint) -> c_int;
+        }
+        let look_up = |name: &std::ffi::CStr| {
+            let mut service = 0;
+            // SAFETY: libSystem's task bootstrap port and a NUL-terminated name;
+            // the output receives one send right, which this short-lived
+            // fixture never releases.
+            unsafe { bootstrap_look_up(bootstrap_port, name.as_ptr(), &mut service) }
+        };
         // SAFETY: the socket launch contract gives this child ownership of fd 3.
         let mut socket = unsafe { UnixStream::from_raw_fd(3) };
         let probe = || -> io::Result<String> {
@@ -1543,28 +1570,86 @@ mod tests {
             if crate::network_sandbox::apply_uncompilable_test_profile().is_ok() {
                 return Err(io::Error::other("an invalid profile reported success"));
             }
+            let mut kind = [0];
+            (&socket).read_exact(&mut kind)?;
+            let kind = match kind[0] {
+                0 => crate::HelperSandbox::Fda,
+                _ => crate::HelperSandbox::Pim,
+            };
             // Bind before applying the profile so the UDP check reaches connect,
             // rather than failing to create a bound socket in the first place.
             let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-            crate::apply_network_sandbox()?;
+            let unlisted = c"com.apple.coreservices.launchservicesd";
+            if look_up(unlisted) != 0 {
+                return Err(io::Error::other(
+                    "the unlisted service is missing unsandboxed",
+                ));
+            }
             let mut input = [0; 8];
             (&socket).read_exact(&mut input)?;
             let launcher = u32::from_be_bytes(input[..4].try_into().unwrap());
+            let written = PathBuf::from(format!(
+                "/private/tmp/ck-sandbox-write-{}",
+                std::process::id()
+            ));
+            crate::apply_helper_sandbox(kind)?;
             let peer = crate::local_socket_peer_pid(&socket)?;
             let endpoint = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, u16::from_be_bytes(port)));
             let tcp_result =
                 TcpStream::connect_timeout(&endpoint([input[4], input[5]]), Duration::from_secs(2));
             let udp_result = udp.connect(endpoint([input[6], input[7]]));
-            if peer == launcher
-                && matches!(&tcp_result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
-                && matches!(&udp_result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
-            {
-                Ok("peer=launcher, tcp=denied, udp=denied".into())
-            } else {
-                Ok(format!(
-                    "peer={peer} (expected {launcher}), tcp={tcp_result:?}, udp={udp_result:?}"
-                ))
+            fn denied<T>(result: &io::Result<T>) -> bool {
+                matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
             }
+            let exec = match spawn_barred(Path::new("/bin/sh"), &[], &[], 0, 1) {
+                Err(SpawnError::Spawn(1)) => "denied".to_owned(),
+                Ok(child) => {
+                    let _ = child.terminate_and_reap();
+                    "allowed".to_owned()
+                }
+                Err(other) => format!("{other:?}"),
+            };
+            let write = fs::write(&written, b"x");
+            if write.is_ok() {
+                let _ = fs::remove_file(&written);
+            }
+            let unlisted = look_up(unlisted);
+            let listed = look_up(c"com.apple.cfprefsd.daemon");
+            let report = format!(
+                "peer={}, tcp={}, udp={}, exec={exec}, write={}, unlisted-service={}, \
+                 listed-service={}",
+                if peer == launcher {
+                    "launcher".to_owned()
+                } else {
+                    format!("{peer}")
+                },
+                if denied(&tcp_result) {
+                    "denied".to_owned()
+                } else {
+                    format!("{tcp_result:?}")
+                },
+                if denied(&udp_result) {
+                    "denied".to_owned()
+                } else {
+                    format!("{udp_result:?}")
+                },
+                if denied(&write) {
+                    "denied".to_owned()
+                } else {
+                    format!("{write:?}")
+                },
+                if unlisted == 0 {
+                    "found".to_owned()
+                } else {
+                    "denied".to_owned()
+                },
+                if listed == 0 {
+                    "found".to_owned()
+                } else {
+                    format!("{listed}")
+                },
+            );
+            Ok(report)
         };
         let report = probe().unwrap_or_else(|error| error.to_string());
         socket.write_all(report.as_bytes()).unwrap();
