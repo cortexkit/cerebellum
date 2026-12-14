@@ -22,7 +22,7 @@ export const access =
   reason == "ability_out_of_reach" ? "This request is outside the access limits for this ability." :
   reason == "ability_out_of_scope" ? "This request is outside the access allowed for this call." :
   reason == "ability_action_not_allowed" ? "This ability is not allowed to perform an action it requested." :
-  reason == "ability_card_unsupported" ? "Update Cingulate to a version that supports choices and device checks on consent cards." :
+  reason == "ability_card_unsupported" ? "Update CortexKit to a version whose approval cards support choices and device checks." :
   reason == "ability_card_busy" ? "A turn-on card for this ability is already waiting. Answer it, or turn the ability on from the Alfonso's settings page." :
   reason == "ability_nothing_to_pick" ? "There is nothing available to give this ability access to." :
   reason == "ability_setup_declined" ? "The request to set up access was declined or left unanswered." :
