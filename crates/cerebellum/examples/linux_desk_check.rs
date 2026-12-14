@@ -615,12 +615,22 @@ mod linux {
             logged?;
             run.row(
                 1,
-                evidence.map_err(|error| format!("looked_for=[{looked}] {error}").into()),
+                evidence.map_err(|error| {
+                    format!(
+                        "looked_for=[{looked}] boot_id={} {error}",
+                        machine_boot_id()
+                    )
+                    .into()
+                }),
             )?;
         } else {
             run.row(
                 1,
-                Err(format!("no launchable editor; looked_for=[{looked}]").into()),
+                Err(format!(
+                    "no launchable editor; looked_for=[{looked}] boot_id={}",
+                    machine_boot_id()
+                )
+                .into()),
             )?;
         }
         Ok(selected)
@@ -729,23 +739,42 @@ mod linux {
             return Err(format!("could not verify live PID {pid} in {unit}").into());
         }
         let line = line.ok_or("systemctl status did not show the PID in the scope")?;
-        Ok(format!(
-            "scope={unit} pid={pid} start_ticks={} status_line={:?}",
+        Ok(format_k3_evidence(
+            unit,
+            pid,
             process.start_ticks,
-            line.trim()
+            &machine_boot_id(),
+            line.trim(),
         ))
     }
 
     fn verify_k3(run: &mut Run) -> Result<()> {
         let path = run.k3_state_path();
         let outcome = K3State::read(&path).and_then(|state| {
+            // Read the machine boot ID once for this row so the launch and
+            // verify logs can be compared for a single boot. An unreadable
+            // boot ID cannot prove the reboot check, so verify must fail.
+            let boot_id = machine_boot_id();
+            if boot_id == "unreadable" {
+                return Err(format_k3_verify_error(
+                    &state.unit,
+                    state.pid,
+                    state.start_ticks,
+                    &boot_id,
+                    "machine boot ID is unreadable",
+                )
+                .into());
+            }
             state
                 .require_current()
                 .and_then(|process| scope_evidence(run, process, &state.unit))
                 .map_err(|error| {
-                    format!(
-                        "scope={} pid={} start_ticks={}: {error}",
-                        state.unit, state.pid, state.start_ticks
+                    format_k3_verify_error(
+                        &state.unit,
+                        state.pid,
+                        state.start_ticks,
+                        &boot_id,
+                        error,
                     )
                     .into()
                 })
@@ -845,6 +874,51 @@ mod linux {
             }),
             _ => Err(format!("could not prove the generation of PID {pid}").into()),
         }
+    }
+
+    // The kernel boot identity names the current boot. Both restart rows print
+    // it beside the PID so a reader can confirm launch and verify ran without
+    // a reboot in between. The file holds one hyphenated UUID plus a newline.
+    fn format_boot_id(reading: io::Result<String>) -> String {
+        match reading {
+            Ok(contents) => {
+                let trimmed = contents.trim();
+                if trimmed.is_empty() {
+                    "unreadable".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            }
+            Err(_) => "unreadable".to_owned(),
+        }
+    }
+
+    fn machine_boot_id() -> String {
+        format_boot_id(fs::read_to_string("/proc/sys/kernel/random/boot_id"))
+    }
+
+    // Keep the established scope row shape and add the boot ID next to the
+    // PID fields, so the launch and verify logs stay comparable by eye.
+    fn format_k3_evidence(
+        unit: &str,
+        pid: u32,
+        start_ticks: u64,
+        boot_id: &str,
+        status_line: &str,
+    ) -> String {
+        format!(
+            "scope={unit} pid={pid} start_ticks={start_ticks} boot_id={boot_id} status_line={status_line:?}"
+        )
+    }
+
+    fn format_k3_verify_error(
+        unit: &str,
+        pid: u32,
+        start_ticks: u64,
+        boot_id: &str,
+        error: impl std::fmt::Display,
+    ) -> String {
+        format!("scope={unit} pid={pid} start_ticks={start_ticks} boot_id={boot_id}: {error}")
     }
 
     #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -3337,6 +3411,38 @@ mod linux {
             assert!(
                 refused.starts_with("saved generation does not match"),
                 "{refused}"
+            );
+        }
+
+        #[test]
+        fn k3_rows_report_the_machine_boot_id() {
+            // The restart rows keep their scope/PID/ticks shape with the boot
+            // ID beside them, so launch and verify logs compare for one boot.
+            let boot = "3f1c2a4e-9b7d-4c21-8e0f-a1b2c3d4e5f6";
+            let evidence = format_k3_evidence("app-unit.scope", 123, 456, boot, "MainThread");
+            assert!(
+                evidence.contains(
+                    "pid=123 start_ticks=456 boot_id=3f1c2a4e-9b7d-4c21-8e0f-a1b2c3d4e5f6"
+                ),
+                "{evidence}"
+            );
+            assert!(evidence.contains("scope=app-unit.scope"), "{evidence}");
+            let failure = format_k3_verify_error("app-unit.scope", 123, 456, boot, "mismatch");
+            assert!(
+                failure.contains(
+                    "pid=123 start_ticks=456 boot_id=3f1c2a4e-9b7d-4c21-8e0f-a1b2c3d4e5f6"
+                ),
+                "{failure}"
+            );
+            assert_eq!(format_boot_id(Ok(format!("{boot}\n"))), boot,);
+            assert_eq!(
+                format_boot_id(Err(io::Error::from(io::ErrorKind::NotFound))),
+                "unreadable"
+            );
+            assert_eq!(format_boot_id(Ok("   \n".to_owned())), "unreadable");
+            assert_eq!(
+                format_k3_verify_error("app-unit.scope", 123, 456, "unreadable", "mismatch"),
+                "scope=app-unit.scope pid=123 start_ticks=456 boot_id=unreadable: mismatch"
             );
         }
 
