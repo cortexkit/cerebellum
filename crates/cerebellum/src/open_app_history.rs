@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::oneshot;
 
 pub const LAUNCH_HISTORY_FORMAT: DurableFormat = DurableFormat::new("open-app-launch-history", 1);
 // The durable path (file name, size cap, loader and production opener) is used
@@ -29,6 +28,7 @@ pub(crate) const CEILING_MS: u64 = 120_000;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static HEALTH: AtomicU8 = AtomicU8::new(0);
+static QUEUE_FULL: AtomicU64 = AtomicU64::new(0);
 
 pub fn durable_history_health() -> &'static str {
     match HEALTH.load(Ordering::Acquire) {
@@ -37,6 +37,11 @@ pub fn durable_history_health() -> &'static str {
         3 => "write_failed",
         _ => "not_opened",
     }
+}
+
+/// Process-lifetime count of samples dropped because the writer was busy.
+pub fn durable_history_queue_full() -> u64 {
+    QUEUE_FULL.load(Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +214,8 @@ pub(crate) struct LaunchHistory {
     path: Option<PathBuf>,
     floor: FormatFloor,
     production: bool,
+    #[cfg(test)]
+    test_writer: Option<HistoryWriter>,
 }
 
 type HistoryJob = (Box<dyn FnOnce() + Send>, AuditPending);
@@ -218,6 +225,12 @@ struct HistoryWriter {
     jobs: mpsc::SyncSender<HistoryJob>,
     failed: Arc<AtomicBool>,
     shutdown: Arc<AuditShutdown>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QueueError {
+    Full,
+    Failed,
 }
 
 static HISTORY_WRITER: LazyLock<Option<HistoryWriter>> =
@@ -245,33 +258,43 @@ impl HistoryWriter {
         })
     }
 
-    fn submit<T: Send + 'static>(
-        &self,
-        record: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<oneshot::Receiver<T>> {
+    fn submit(&self, record: impl FnOnce() + Send + 'static) -> Result<(), QueueError> {
         if self.failed.load(Ordering::Acquire) {
-            return None;
+            return Err(QueueError::Failed);
         }
-        let (reply, receive) = oneshot::channel();
-        let job = move || {
-            let result = record();
-            let _ = reply.send(result);
-        };
         self.jobs
-            .try_send((Box::new(job), self.shutdown.track()))
-            .ok()?;
-        Some(receive)
+            .try_send((Box::new(record), self.shutdown.track()))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => QueueError::Full,
+                mpsc::TrySendError::Disconnected(_) => QueueError::Failed,
+            })
     }
 }
 
 impl LaunchHistory {
-    pub(crate) fn in_memory() -> Self {
+    fn with_document(
+        document: Option<Arc<Document>>,
+        path: Option<PathBuf>,
+        floor: FormatFloor,
+        production: bool,
+    ) -> Self {
         Self {
-            document: Mutex::new(Some(Arc::new(Document::default()))),
-            path: None,
-            floor: FormatFloor::isolated(),
-            production: false,
+            document: Mutex::new(document),
+            path,
+            floor,
+            production,
+            #[cfg(test)]
+            test_writer: None,
         }
+    }
+
+    pub(crate) fn in_memory() -> Self {
+        Self::with_document(
+            Some(Arc::new(Document::default())),
+            None,
+            FormatFloor::isolated(),
+            false,
+        )
     }
 
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
@@ -280,12 +303,7 @@ impl LaunchHistory {
             Ok(path) => Self::open(path, true),
             Err(_) => {
                 HEALTH.store(2, Ordering::Release);
-                Self {
-                    document: Mutex::new(None),
-                    path: None,
-                    floor: FormatFloor::isolated(),
-                    production: true,
-                }
+                Self::with_document(None, None, FormatFloor::isolated(), true)
             }
         }
     }
@@ -296,17 +314,51 @@ impl LaunchHistory {
         if production {
             HEALTH.store(if document.is_some() { 1 } else { 2 }, Ordering::Release);
         }
-        Self {
-            document: Mutex::new(document),
-            floor: FormatFloor::governing(&path),
-            path: Some(path),
-            production,
-        }
+        let floor = FormatFloor::governing(&path);
+        Self::with_document(document, Some(path), floor, production)
     }
 
     #[cfg(test)]
     pub(crate) fn at(path: PathBuf) -> Self {
         Self::open(path, false)
+    }
+
+    fn writer(&self) -> Option<&HistoryWriter> {
+        #[cfg(test)]
+        if self.test_writer.is_some() {
+            return self.test_writer.as_ref();
+        }
+        HISTORY_WRITER.as_ref()
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    pub(crate) fn with_stalled_writer_for_test(mut self) -> (Self, mpsc::Sender<()>) {
+        let writer = HistoryWriter::start(Arc::new(AuditShutdown::default()), 2).unwrap();
+        let (release, stalled) = mpsc::channel();
+        writer
+            .submit(move || {
+                let _ = stalled.recv();
+            })
+            .unwrap();
+        self.test_writer = Some(writer);
+        (self, release)
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    pub(crate) async fn flush_for_test(&self) {
+        use crate::test_support::HANG_GUARD;
+
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        self.writer()
+            .unwrap()
+            .submit(move || {
+                let _ = done.send(());
+            })
+            .unwrap();
+        tokio::time::timeout(HANG_GUARD, flushed)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     pub(crate) fn advice(&self, key: &AppKey) -> Advice {
@@ -331,18 +383,20 @@ impl LaunchHistory {
         key: AppKey,
         observation: Observation,
         outcome: Outcome,
-    ) -> Option<oneshot::Receiver<Option<Advice>>> {
+    ) {
         let history = self.clone();
-        let reply = HISTORY_WRITER.as_ref().and_then(|writer| {
+        let queued = self.writer().ok_or(QueueError::Failed).and_then(|writer| {
             writer.submit(move || {
-                let advice = history.advice(&key);
-                history.record(key, observation, outcome).then_some(advice)
+                history.record(key, observation, outcome);
             })
         });
-        if reply.is_none() {
-            self.note_write_failure();
+        match queued {
+            Err(QueueError::Full) if self.production => {
+                QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(QueueError::Failed) => self.note_write_failure(),
+            _ => {}
         }
-        reply
     }
 
     fn note_write_failure(&self) {
@@ -697,7 +751,7 @@ mod tests {
         let app = key("com.editor", "REALTEAM");
         let (entered, saving) = mpsc::channel();
         let (release, stalled) = mpsc::channel::<()>();
-        let first = writer
+        writer
             .submit({
                 let history = history.clone();
                 let app = app.clone();
@@ -724,13 +778,12 @@ mod tests {
             "a save must not lock readers out"
         );
         assert!(history.advice(&app).usual_ready_ms.is_none());
-        let second = writer.submit(move || record(&history, app, 47)).unwrap();
-        assert!(
-            writer.submit(|| ()).is_none(),
+        writer.submit(move || record(&history, app, 47)).unwrap();
+        assert_eq!(
+            writer.submit(|| ()),
+            Err(QueueError::Full),
             "work beyond capacity was accepted"
         );
-        drop(first);
-        drop(second);
         shutdown.stop_waiting();
         assert!(!shutdown.drain(Duration::ZERO));
         release.send(()).unwrap();

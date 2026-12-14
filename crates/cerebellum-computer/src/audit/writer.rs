@@ -414,7 +414,9 @@ where
         )
     }
 
-    pub(crate) fn commit_capture(
+    /// Mark an app-granted dispatch before its platform effect. The marker
+    /// borrows the reservation's terminal slot, even when the queue is full.
+    pub fn commit_app_grant_dispatch(
         self: &Arc<Self>,
         deadline: Option<Instant>,
         handle: ReservationHandle,
@@ -474,7 +476,7 @@ where
         self.submit(
             slot,
             move |audit, live, slot| {
-                // A capture borrows its terminal slot for the dispatch marker.
+                // An app-granted dispatch may borrow its terminal slot for the marker.
                 // Return ownership before any result can enqueue a terminal step.
                 let _ordinary_slot = if use_reserved_slot {
                     writer.finals.lock().unwrap().insert(id, slot);

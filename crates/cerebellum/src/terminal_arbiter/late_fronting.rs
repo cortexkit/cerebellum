@@ -454,21 +454,25 @@ pub(crate) fn note_late_fronting_journal_failure() {
 }
 
 static FORGO_WRITER: LazyLock<Option<std::sync::mpsc::SyncSender<ForgoWrite>>> =
-    LazyLock::new(|| {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<ForgoWrite>(FORGO_QUEUE_CAPACITY);
-        std::thread::Builder::new()
-            .name("late-fronting-forgo".into())
-            .spawn(crate::thread_entry::protect(move || {
-                for (record, outcome, _pending) in receiver {
-                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| record(outcome))) {
-                        discard_panic(payload);
-                        note_late_fronting_journal_failure();
-                    }
+    LazyLock::new(|| start_forgo_writer().ok().map(|(sender, _)| sender));
+
+fn start_forgo_writer() -> std::io::Result<(
+    std::sync::mpsc::SyncSender<ForgoWrite>,
+    std::thread::JoinHandle<()>,
+)> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<ForgoWrite>(FORGO_QUEUE_CAPACITY);
+    let worker = std::thread::Builder::new()
+        .name("late-fronting-forgo".into())
+        .spawn(crate::thread_entry::protect(move || {
+            for (record, outcome, _pending) in receiver {
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| record(outcome))) {
+                    discard_panic(payload);
+                    note_late_fronting_journal_failure();
                 }
-            }))
-            .ok()
-            .map(|_| sender)
-    });
+            }
+        }))?;
+    Ok((sender, worker))
+}
 
 fn queue_forgo(
     sender: &std::sync::mpsc::SyncSender<ForgoWrite>,
@@ -1037,6 +1041,36 @@ mod tests {
         shutdown.stop_waiting();
         assert!(!shutdown.drain(Duration::ZERO));
         drop(receiver.try_recv().unwrap());
+        assert!(shutdown.drain(Duration::ZERO));
+    }
+
+    #[test]
+    fn forgo_forwarding_holds_the_audit_drain_inside_the_recorder() {
+        use crate::test_support::HANG_GUARD;
+
+        let shutdown = Arc::new(cerebellum_computer::audit::AuditShutdown::default());
+        let (sender, worker) = start_forgo_writer().unwrap();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (resume, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = std::sync::Mutex::new(resume_rx);
+        let recorder: LateFrontingRecorder = Arc::new(move |outcome| {
+            entered.send(outcome).unwrap();
+            let _ = resume_rx.lock().unwrap().recv_timeout(HANG_GUARD);
+        });
+        assert!(queue_forgo(&sender, &shutdown, recorder, Value::Bool(true)));
+        assert_eq!(
+            entered_rx.recv_timeout(HANG_GUARD).unwrap(),
+            Value::Bool(true)
+        );
+        shutdown.stop_waiting();
+        let drained_while_forwarding = shutdown.drain(Duration::ZERO);
+        resume.send(()).unwrap();
+        drop(sender);
+        worker.join().unwrap();
+        assert!(
+            !drained_while_forwarding,
+            "drained while the recorder was blocked"
+        );
         assert!(shutdown.drain(Duration::ZERO));
     }
 

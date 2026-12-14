@@ -1601,6 +1601,10 @@ impl Rig {
 }
 
 fn under_terminal() -> Arc<crate::TerminalArbiter> {
+    terminal_for(json!({"name":"computer_use"}))
+}
+
+fn terminal_for(request: Value) -> Arc<crate::TerminalArbiter> {
     use subc_protocol::{Frame, FrameType, PROTOCOL_VERSION};
     Arc::new(crate::TerminalArbiter::new(
         Frame::build_with_version(
@@ -1610,7 +1614,7 @@ fn under_terminal() -> Arc<crate::TerminalArbiter> {
             1,
             1,
             1,
-            serde_json::to_vec(&json!({"name":"computer_use"})).unwrap(),
+            serde_json::to_vec(&request).unwrap(),
         )
         .unwrap(),
     ))
@@ -2780,13 +2784,9 @@ async fn cancelled_open_app_block_reports_an_admitted_focus_write_without_launch
     cancelled_focus_reports_possible_dispatch(terminal).await;
 }
 
-async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::TerminalArbiter>) {
+fn running_second_copy() -> support::Desk {
     use cerebellum_computer::app_state::source::RunningAppInstance;
 
-    let management = apps_management();
-    Who::fixture()
-        .grant(&management, support::TARGET_BUNDLE_ID)
-        .await;
     let desk = installed_desk(true);
     let mut second_copy = desk.state().installed.apps[0].clone();
     second_copy.path = "/Users/fixture/Applications/Safari.app".into();
@@ -2796,7 +2796,15 @@ async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::Terminal
         process: support::grant(),
         executable_path,
     }];
-    let rig = rig_with(AppUse::Foreground, desk, management);
+    desk
+}
+
+async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::TerminalArbiter>) {
+    let management = apps_management();
+    Who::fixture()
+        .grant(&management, support::TARGET_BUNDLE_ID)
+        .await;
+    let rig = rig_with(AppUse::Foreground, running_second_copy(), management);
     let stopping = terminal.clone();
     rig.screen.state().after_granted_front = Some(support::DeskHook(Arc::new(move || {
         assert!(stopping.stop(crate::TerminalCause::Cancelled));
@@ -2810,6 +2818,33 @@ async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::Terminal
     let reply = terminal.chosen_body_for_test().unwrap();
     assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
     assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
+}
+
+#[tokio::test]
+async fn cancelled_open_app_before_admission_sends_neither_request() {
+    use super::open_app::OPEN_APP_AUDIT_ACK;
+
+    for desk in [running_second_copy(), installed_desk(false)] {
+        let management = apps_management();
+        Who::fixture()
+            .grant(&management, support::TARGET_BUNDLE_ID)
+            .await;
+        let rig = rig_with(AppUse::Foreground, desk, management);
+        let terminal =
+            terminal_for(json!({"name":"computer_use", "arguments":{"action":"open_app"}}));
+        let stopping = terminal.clone();
+        let work_reply = OPEN_APP_AUDIT_ACK
+            .scope(
+                Arc::new(move || assert!(stopping.stop(crate::TerminalCause::Cancelled))),
+                rig.call_under(&terminal, "computer.open_app", json!({"target":"Safari"})),
+            )
+            .await;
+        assert!(rig.screen.log().is_empty(), "{work_reply}");
+        assert!(rig.desk.state().opens.is_empty(), "{work_reply}");
+        let reply = terminal.chosen_body_for_test().unwrap();
+        assert_eq!(reply["outcome"], "cancelled", "{reply}");
+        assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3705,9 +3740,9 @@ async fn fronted_press_rows_record_how_the_front_ended() {
     assert_eq!(record.restore, FrontingRecordRestore::Restored);
 }
 
-/// A foreground read's row records its one-way front under `fronting`, and
-/// an ordinary background press, which had no reason to front, writes its
-/// row exactly as before, with no `fronting` member.
+/// A foreground read leaves the app in front and records that in both the
+/// prelude and read summary. A background press that never fronts writes
+/// no `fronting` member.
 #[tokio::test]
 async fn read_and_ordinary_press_rows_record_their_fronting() {
     use cerebellum_computer::audit::{FrontingRecordPurpose, FrontingRecordRestore};
@@ -3715,18 +3750,15 @@ async fn read_and_ordinary_press_rows_record_their_fronting() {
     let reply = rig.read().await;
     assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
     let rows = journal_results(&rig);
-    let read = rows
-        .iter()
-        .find(|row| row.get("element_count").is_some())
-        .unwrap_or_else(|| panic!("no read row in {rows:?}"));
+    let [prelude, read] = rows.as_slice() else {
+        panic!("expected one prelude and one read: {rows:?}");
+    };
+    assert_eq!(prelude["outcome"], "fronted", "{prelude}");
+    assert!(read.get("element_count").is_some(), "{read}");
     let record = row_fronting(read);
     assert!(record.fronted);
     assert_eq!(record.purpose, FrontingRecordPurpose::ForegroundMode);
     assert_eq!(record.restore, FrontingRecordRestore::LeftInFront);
-    assert!(
-        rows.iter().all(|row| row["outcome"] != "fronted"),
-        "the read's own row records the front: {rows:?}"
-    );
 
     let rig = rig_again(AppUse::Background).await;
     let send = rig.send_id().await;
@@ -3772,10 +3804,10 @@ async fn only_foreground_mode_adds_fronting_to_a_reply_that_never_fronted() {
     }
 }
 
-/// A foreground press fronts and then presses: its own row records the
-/// one-way front, and no separate `fronted` row is written for it.
+/// A foreground press records the prelude and the action separately. The
+/// action row still reports how the call used the front of the screen.
 #[tokio::test]
-async fn a_foreground_press_records_its_front_on_its_own_row() {
+async fn a_foreground_press_keeps_both_the_prelude_and_action_rows() {
     use cerebellum_computer::audit::FrontingRecordRestore;
     let rig = rig(AppUse::Background, mail_desk()).await;
     let send = rig.send_id().await;
@@ -3786,18 +3818,85 @@ async fn a_foreground_press_records_its_front_on_its_own_row() {
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert_eq!(reply["fronting"]["restore"], "left_in_front", "{reply}");
     let rows = journal_results(&rig);
-    assert!(
-        rows.iter().all(|row| row["outcome"] != "fronted"),
-        "{rows:?}"
-    );
-    let pressed = rows
+    let fronted: Vec<_> = rows
         .iter()
-        .find(|row| row["outcome"] == "completed")
+        .enumerate()
+        .filter(|(_, row)| row["outcome"] == "fronted")
+        .collect();
+    assert_eq!(fronted.len(), 1, "{rows:?}");
+    let (index, pressed) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row["outcome"] == "completed")
         .unwrap_or_else(|| panic!("no press row in {rows:?}"));
+    assert!(fronted[0].0 < index, "{rows:?}");
+    assert_eq!(
+        row_fronting(fronted[0].1).restore,
+        FrontingRecordRestore::LeftInFront
+    );
     assert_eq!(
         row_fronting(pressed).restore,
         FrontingRecordRestore::LeftInFront
     );
+}
+
+#[tokio::test]
+async fn restarting_during_a_granted_foreground_front_preserves_an_unknown_outcome() {
+    use crate::test_support::HANG_GUARD;
+    use cerebellum_computer::audit::{AuditWriter, ComputerTerminalKind};
+    use cerebellum_core::journal::{InMemoryJournalStorage, JournalStorage};
+
+    for action in ["read_state", "write_text", "press_element"] {
+        let desk = if action == "write_text" {
+            support::focused_text_desk()
+        } else {
+            mail_desk()
+        };
+        let mut rig = rig(AppUse::Background, desk).await;
+        let storage = InMemoryJournalStorage::new();
+        Arc::get_mut(&mut rig.plane).unwrap().audit =
+            AuditWriter::start(support::audit_with_storage(storage.clone()));
+        let args = match action {
+            "read_state" => json!({"target": support::TARGET_BUNDLE_ID}),
+            "press_element" => json!({"element_id": rig.send_id().await}),
+            _ => {
+                let shown = rig.read().await;
+                let id = shown["state_text"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .nth(2)
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                json!({"element_id": id, "text": "hi", "write_mode": "replace_value"})
+            }
+        };
+        let sequence = rig.plane.journal_entry_count().await;
+        let rig = rig.with_mode(AppUse::Foreground);
+        let (ready, recovered) = std::sync::mpsc::channel();
+        rig.screen.state().after_granted_front = Some(support::DeskHook(Arc::new(move || {
+            let snapshot = InMemoryJournalStorage::from_snapshot(storage.load().unwrap());
+            let mut reopened = support::audit_with_storage(snapshot);
+            reopened.startup_reconcile(11).unwrap();
+            ready
+                .send(
+                    reopened
+                        .read_computer_audit_record(sequence)
+                        .ok()
+                        .and_then(|entry| entry.terminal_kind),
+                )
+                .unwrap();
+        })));
+        let reply = rig.call(&format!("computer.{action}"), args).await;
+        assert_eq!(rig.screen.log(), ["front:4242"], "{action}: {reply}");
+        assert_eq!(
+            recovered.recv_timeout(HANG_GUARD).unwrap(),
+            Some(ComputerTerminalKind::DispatchOutcomeUnknown),
+            "{action}: the foreground request must have a recoverable row"
+        );
+    }
 }
 
 /// A foreground front followed by a refusal before the action wrote any row
