@@ -368,6 +368,7 @@ fn row_badges_fit_short_slots_at_phone_width() {
                 "Done",
                 "Failed",
                 "Refused",
+                "Running",
                 "Timed out",
                 "Unknown",
             ][..],

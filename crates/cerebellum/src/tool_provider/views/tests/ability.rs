@@ -106,6 +106,15 @@ fn ability_templates_only_read_the_identity_and_display_status() {
 }
 
 #[test]
+fn ability_row_shows_running_until_a_record_supplies_an_outcome() {
+    let (_, slot) = ABILITY_ROW.split_once("<Slot width=\"short\">").unwrap();
+    let (slot, _) = slot.split_once("</Slot>").unwrap();
+    // A valid record requires an outcome, so a missing outcome means the row
+    // has no record. Keep the badge inside the fixed-width slot.
+    assert!(slot.contains(r#"outcome == null ? <Badge text="Running" tone="neutral" />"#));
+}
+
+#[test]
 fn ability_samples_cover_the_literal_refusal_messages_and_keep_approved_text() {
     let check: Value = serde_json::from_str(CHECK).unwrap();
     assert_eq!(check["samples"], json!(samples()));
