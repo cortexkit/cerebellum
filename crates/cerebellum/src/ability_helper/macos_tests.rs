@@ -590,8 +590,8 @@ async fn cancelled_reap_keeps_ownership_and_can_be_killed_then_awaited_again() {
     let path = image.path();
     let mut process = timeout(BOUND, launcher.start(UnitKind::Fda, &path))
         .await
-        .unwrap()
-        .unwrap();
+        .expect("the cancelled reap test timed out waiting for the PEER_OK helper to start")
+        .expect("start the PEER_OK helper for the cancelled reap test");
     hello(process.as_mut()).await;
     let mut reap = process.reap();
     assert!(reap
