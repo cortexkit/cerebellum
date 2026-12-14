@@ -15,6 +15,11 @@ use crate::{
     RequestCancellationGuard,
 };
 
+mod computer_stop;
+use computer_stop::{computer_stop_capability, finish_computer_stop_reply};
+#[cfg(test)]
+mod computer_stop_tests;
+
 #[cfg(test)]
 pub(crate) use cerebellum_computer::fronting_clock::now as fronting_now;
 
@@ -1807,7 +1812,27 @@ impl TerminalArbiter {
             } else {
                 let request: Value =
                     serde_json::from_slice(&self.request.body).unwrap_or(Value::Null);
-                if request["name"].as_str().is_some_and(|name| {
+                if let Some(capability) = matches!(cause, TerminalCause::Cancelled)
+                    .then(|| computer_stop_capability(&request))
+                    .flatten()
+                {
+                    if capability.capability()
+                        == crate::computer::audit::ComputerCapability::ListApps
+                    {
+                        let header = &self.request.header;
+                        // The inventory result schema has no cancelled outcome.
+                        return crate::build_error_frame(
+                            header.ver,
+                            header.channel,
+                            header.epoch,
+                            header.corr,
+                            "cancelled",
+                            "the application listing was cancelled",
+                        )
+                        .expect("terminal error frame fits");
+                    }
+                    crate::computer_capability::cancel_before_dispatch(capability)
+                } else if request["name"].as_str().is_some_and(|name| {
                     name == flat_tools::BROWSER_USE || name.starts_with("browser.")
                 }) {
                     json!({"outcome":cause.name(), "context":null})
@@ -1927,6 +1952,23 @@ impl TerminalArbiter {
         {
             return;
         }
+        // The inventory has no cancelled result. A cooperative worker cannot
+        // substitute one for the transport cancellation already chosen.
+        if matches!(cause, TerminalCause::Cancelled)
+            && reply.header.ty == FrameType::Response
+            && state
+                .chosen
+                .as_ref()
+                .is_some_and(|frame| frame.header.ty == FrameType::Error)
+            && serde_json::from_slice::<Value>(&self.request.body)
+                .ok()
+                .and_then(|request| computer_stop_capability(&request))
+                .is_some_and(|row| {
+                    row.capability() == crate::computer::audit::ComputerCapability::ListApps
+                })
+        {
+            return;
+        }
         let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
         let same_stop = match reply.header.ty {
             FrameType::Error => {
@@ -1965,33 +2007,6 @@ impl TerminalState {
         return self.windows_launch.execution();
         #[cfg(not(any(windows, test)))]
         None
-    }
-}
-
-fn validate_open_app_stop_reply(reply: Frame, planes: &Planes) -> Frame {
-    use cerebellum_computer::{audit::ComputerCapability, platform::vocabulary};
-
-    if reply.header.ty != FrameType::Response {
-        return reply;
-    }
-    let body = serde_json::from_slice::<Value>(&reply.body).expect("open_app stop body is JSON");
-    let validate = |body: Value| {
-        vocabulary::validate_capability_result("computer.open_app", &body).map(|()| body)
-    };
-    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-    let result = match &planes.computer {
-        Ok(plane) => plane.finish_reply(ComputerCapability::OpenApp, body),
-        Err(_) => validate(body),
-    };
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-    let result = validate(body);
-    match result {
-        Ok(body) => rebuild_body(reply, |original| *original = body),
-        Err(error) => crate::wire::build_error_frame(
-            reply.header.ver, reply.header.channel, reply.header.epoch, reply.header.corr,
-            "computer_result_schema_violation",
-            &format!("the capability reply violated its frozen result schema ({error}); the operation may already have completed, so do not retry it based on this response"),
-        ).expect("open_app result schema error frame fits"),
     }
 }
 
@@ -2160,7 +2175,7 @@ pub(crate) async fn run_arbitrated_route(
                 let _ = tokio::time::timeout_at(connection_end, send(&writer, out)).await;
             }
         }
-        let open_app_stop = {
+        let (open_app_stop, computer_stop) = {
             let mut state = terminal.state.lock().unwrap();
             #[cfg(any(windows, test))]
             windows_launch::finalize_stop(
@@ -2182,7 +2197,13 @@ pub(crate) async fn run_arbitrated_route(
                     state.own_browser_startup.annotate_deadline(body);
                 });
             }
-            state.cause.is_some() && terminal.is_open_app()
+            (
+                state.cause.is_some() && terminal.is_open_app(),
+                matches!(
+                    state.cause,
+                    Some(TerminalCause::Cancelled | TerminalCause::Deadline)
+                ),
+            )
         };
         if open_app_stop {
             chosen = rebuild_body(chosen, |body| {
@@ -2249,8 +2270,8 @@ pub(crate) async fn run_arbitrated_route(
                 chosen = rebuild_body(chosen, |body| cell.disclose(body, decided));
             }
         }
-        if open_app_stop {
-            chosen = validate_open_app_stop_reply(chosen, &planes);
+        if open_app_stop || computer_stop {
+            chosen = finish_computer_stop_reply(&terminal.request, chosen, &planes);
         }
         if serde_json::from_slice::<Value>(&chosen.body)
             .ok()
