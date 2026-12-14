@@ -43,15 +43,15 @@ const _: () = assert!(
 pub mod ax_budget;
 // The accessibility traversal is compiled for unit tests on every host, so its
 // input-bound checks run even where the macOS framework APIs are unavailable.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod accessibility;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod applications;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod ax_actions;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod ax_state;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use applications::{
     application_url_schemes, inspect_running_application, installed_applications, open_application,
     open_application_with_url, open_running_application_with_url, responsible_pid,
@@ -61,9 +61,9 @@ pub use applications::{
 };
 #[cfg(target_os = "macos")]
 mod code_signing;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod event_tap;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod input;
 #[cfg(target_os = "macos")]
 mod kqueue;
@@ -86,19 +86,19 @@ pub use responsibility::{require_responsibility_disclaim, ResponsibilityDisclaim
 mod content_named_fixture;
 // Pure geometry, so its tests run on every host. Off macOS only the tests use
 // it, and the drawing constants they do not touch would read as dead code.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod cursor_geometry;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod cursor_overlay;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod cursor_schedule;
 // The badge's timings, shared with the module through one source file: this
 // crate cannot depend on `cerebellum-computer`, which declares the same file
 // as its own module. The module works out each picture's motion with it and
 // sends that on the picture line; the helper takes only the entry's phase
 // proportions and the idle fade from it, never a length of its own.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 #[allow(dead_code)]
 #[path = "../../cerebellum-computer/src/cursor_timeline.rs"]
 mod cursor_timeline;
@@ -106,7 +106,9 @@ mod cursor_timeline;
 // it, shared with the module through one source file in the same way: the
 // module times the badge's glides inside a preview with the thumbnail sizes
 // the helper draws.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod macos;
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 #[allow(dead_code)]
 #[path = "../../cerebellum-computer/src/preview_layout.rs"]
 mod preview_layout;
@@ -114,18 +116,16 @@ mod preview_layout;
 // on every host; the window that draws them is macOS only. Off macOS only the
 // tests use it, and the line fields only the drawing reads would read as dead
 // code.
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod preview_schedule;
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use ax_actions::{take_frontmost_call_for_probe, FrontmostCallForProbe};
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use cursor_overlay::{
     prepare_app_use_desk_probe, probe_overlay_capture_exclusion, with_app_use_desk_probe_run_loop,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use cursor_overlay::{
     probe_cursor_hide, probe_cursor_motion, probe_cursor_recipient_load, probe_cursor_run_loop,
     probe_preview_hide, reduce_motion, render_cursor_gallery_png, run_agent_cursor, CursorMotion,
@@ -133,61 +133,65 @@ pub use cursor_overlay::{
     OverlayGesture, OverlayMessage, OverlaySender, PictureTiming, PreviewHideProbe, ProbePass,
     AVATAR_PIXELS,
 };
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use macos::dock_overlay_probe;
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use macos::{
     application_is_active_for_probe, take_posts_for_probe, take_window_list_errors_for_probe,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use preview_schedule::{OverlayFrame, OverlayPreview, OverlayPreviewMotion, PreviewFallback};
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use window_image::{normal_frontmost_window_for_probe, normal_window_order_for_probe};
 #[cfg(target_os = "macos")]
 mod peer_attestation;
 #[cfg(target_os = "macos")]
 mod process_table;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "computer-use", any(test, feature = "test-support")))]
 pub mod test_support;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(
+    target_os = "macos",
+    feature = "computer-use",
+    any(test, feature = "test-support")
+))]
 pub use input::{detached_event_source_for_test, DetachedEventSourceGuard};
 // The record-offset selection is pure and compiled for unit tests on every
 // host; the calls into the private framework are macOS-only.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod skylight;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod window_follow;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use window_follow::{watch_window, AxWindowChange, AxWindowWatch};
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 mod picture_probe_timing;
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 mod pointer_probe;
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use picture_probe_timing::{begin_picture_timing_for_probe, take_picture_timing_for_probe};
 // The fail-closed rule is pure Rust, so its tests run on every host; off
 // macOS only those tests use it.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod window_identity;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod window_image;
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use pointer_probe::{
     pointer_helper_startup_sample, PointerHelperStartupSample, PointerHelperState,
 };
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use window_image::{
     current_app_activation_mode_raw, pointer_hit_test_startup_diagnosis,
     pointer_probe_own_window_count, pointer_probe_posting_permitted, prepare_pointer_hit_tests,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use window_image::{
     cursor_position, display_frames, pointer_window_at, visible_window_frame, visible_window_ids,
 };
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod window_visibility;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use window_visibility::{VisibilityRule, WindowVisibility};
 
 // The export gate MATCHES the module gate above. `accessibility` compiles off
@@ -196,7 +200,7 @@ pub use window_visibility::{VisibilityRule, WindowVisibility};
 // Exporting only on macOS left that module built with no public surface there,
 // so items reachable only through these names read as dead code and failed the
 // deny-warnings build. Two gates describing one decision have to agree.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use accessibility::{
     AxAccessibilityTree, AxAction, AxActionError, AxActionOptions, AxActionRequestOutcome,
     AxElement, AxElementName, AxElementNameError, AxElementReadError, AxElementReadFailure,
@@ -206,14 +210,14 @@ pub use accessibility::{
 // The entry points themselves call the framework, so they exist only on macOS.
 // The TYPES above do not, and that split is what lets the platform-neutral
 // logic stay covered on Linux CI while the FFI stays where it belongs.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use accessibility::{
     accessibility_is_permitted, focused_application_pid, read_accessibility_element,
     read_accessibility_tree, request_accessibility_action, FocusReadError,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use ax_actions::enable_manual_accessibility;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use ax_actions::{
     application_is_hidden, cursor_caret_frame, cursor_element_frame, cursor_element_label,
     cursor_element_window, cursor_focused_window, element_at_position, element_enabled,
@@ -223,11 +227,11 @@ pub use ax_actions::{
     window_minimized, write_element_text, AxElementActionError, AxElementFacts, AxHitScope,
     AxTextAttribute, PreparedFrontmost,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use manual_accessibility::prepare_manual_accessibility;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod manual_accessibility;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use ax_state::{
     read_app_state, read_app_state_with_menus, read_element_state, AxAppState, AxAppStateBounds,
     AxAppStateError, AxRetainedElement, AxStateElement, AxStateValue,
@@ -237,18 +241,18 @@ pub use code_signing::{
     bundle_code_satisfies_requirement, bundle_code_signing_identity, code_satisfies_requirement,
     code_signing_identity, CodeSigningError, CodeSigningIdentity, RequirementCheck,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use event_tap::{uptime_now_ns, SessionEventTap};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use event_tap::{SessionEvent, SessionEventTapError};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use input::{
     event_post_access, heartbeat_marker_event, horizontal_scroll_wheel_event,
     input_monitoring_access, key_combination_events, mouse_click_events, mouse_drag_events,
     mouse_move_event, mouse_move_event_from_private_source, scroll_wheel_event,
     seconds_since_last_deliberate_input, seconds_since_last_input, text_input_events,
 };
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use input::{
     EventPoint, EventSourceStateTable, InputEventConstructionError, InputMonitoringAccess,
     KeyModifiers, ScrollUnit, VirtualKey,
@@ -260,21 +264,20 @@ pub use launch::{
     ExecutedImageIdentity, ImageIdentityError, ProcessControlError, ProcessGeneration,
     ReleasedChild, SpawnError, TerminationOutcome,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use macos::fronted_visibility::unobscured_window_visibility;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use macos::{
     activate_application, activate_application_while, application_bundle_path, capture_window,
     capture_window_fenced, capture_window_owned_by, encode_png, enumerate_windows,
     establish_window_server_connection, frontmost_process_id, hardware_uuid, is_off_main_thread,
     post_event_at_hid_tap_for_measurement, post_event_globally, post_event_to_pid,
-    prepare_window_capture, process_owner, process_start_time, process_start_time_micros,
-    responsible_process, running_applications, screen_capture_is_permitted, screen_is_locked,
-    CaptureError, CaptureSourceRect, CgEventPostCall, DockExemption, FrontedVisibilityPrepareError,
-    FrontedWindowProof, OwnedCgEvent, PreparedFrontedVisibility, PreparedWindowCapture,
-    ProcessOwner, ProcessStartTime, RawCapture, RawWindow, RunningApplication,
+    prepare_window_capture, responsible_process, running_applications, screen_capture_is_permitted,
+    screen_is_locked, CaptureError, CaptureSourceRect, CgEventPostCall, DockExemption,
+    FrontedVisibilityPrepareError, FrontedWindowProof, OwnedCgEvent, PreparedFrontedVisibility,
+    PreparedWindowCapture, RawCapture, RawWindow, RunningApplication,
 };
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 #[cfg(target_os = "macos")]
 pub use peer_attestation::{
@@ -287,20 +290,22 @@ pub use peer_attestation::{
 };
 #[cfg(target_os = "macos")]
 pub use process_table::{
-    all_process_ids, host_name, process_arguments, process_executable_path, ProcessArguments,
+    all_process_ids, host_name, process_arguments, process_executable_path, process_owner,
+    process_start_time, process_start_time_micros, ProcessArguments, ProcessOwner,
+    ProcessStartTime,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use skylight::{
     keyboard_auth_available, post_key_to_pid, post_single_key_to_pid, post_single_key_to_pid_after,
     skylight_available, OwnedKeyEvent, PostResult,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use window_image::{
     encode_scaled_jpeg, frontmost_window_id, process_window_counts, register_cursor_generation,
     topmost_window_at, visible_cursor_point, window_visibility, window_visibility_decision,
     ProcessWindowCounts,
 };
-#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use window_image::{
     observe_window_overlap_for_probe, sample_window_overlap_for_probe, WindowOverlapSample,
 };

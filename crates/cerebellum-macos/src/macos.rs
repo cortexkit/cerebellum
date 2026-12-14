@@ -23,6 +23,8 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
 };
 
+use crate::process_start_time_micros;
+
 #[cfg(feature = "desk-probe")]
 pub mod dock_overlay_probe {
     pub use super::dock_overlay::{AlphaSample, DockOverlayWitness, WitnessFence};
@@ -34,50 +36,6 @@ pub(crate) mod fronted_visibility;
 pub use fronted_visibility::{
     DockExemption, FrontedVisibilityPrepareError, FrontedWindowProof, PreparedFrontedVisibility,
 };
-
-/// The prefix of `struct proc_bsdinfo` from `<sys/proc_info.h>`, up to and
-/// including the two fields this reads.
-///
-/// Declared in full rather than as an opaque buffer with offsets, because a
-/// field added upstream would shift an offset silently while a named field
-/// keeps its meaning. The size is asserted against what the kernel reports it
-/// wrote, so a layout that disagrees with this system is refused rather than
-/// interpreted.
-#[repr(C)]
-#[derive(Default)]
-struct ProcBsdInfo {
-    pbi_flags: u32,
-    pbi_status: u32,
-    pbi_xstatus: u32,
-    pbi_pid: u32,
-    pbi_ppid: u32,
-    pbi_uid: u32,
-    pbi_gid: u32,
-    pbi_ruid: u32,
-    pbi_rgid: u32,
-    pbi_svuid: u32,
-    pbi_svgid: u32,
-    rfu_1: u32,
-    /// The kernel's process command-name buffer, `MAXCOMLEN` (16) bytes.
-    pbi_comm: [c_char; 16],
-    /// The kernel's process-name buffer, `2 * MAXCOMLEN` (32) bytes.
-    pbi_name: [c_char; 32],
-    pbi_nfiles: u32,
-    pbi_pgid: u32,
-    pbi_pjobc: u32,
-    e_tdev: u32,
-    e_tpgid: u32,
-    pbi_nice: i32,
-    /// Process start time, seconds since the epoch.
-    pbi_start_tvsec: u64,
-    /// Process start time, microseconds within the second.
-    pbi_start_tvusec: u64,
-}
-
-/// The `proc_pidinfo` flavor asking the kernel to fill a BSD process-information
-/// structure, which is what [`ProcBsdInfo`] mirrors. `PROC_PIDTBSDINFO` from
-/// `<sys/proc_info.h>`.
-const PROC_PIDTBSDINFO: c_int = 3;
 
 // The system's image encoders, which is why no encoding crate is vendored.
 #[link(name = "ImageIO", kind = "framework")]
@@ -107,11 +65,6 @@ extern "C" {
     fn CFDataGetLength(data: *const std::ffi::c_void) -> isize;
     fn CFDataGetBytePtr(data: *const std::ffi::c_void) -> *const u8;
 
-    /// This thread's `errno`. The kernel calls below report every failure as a
-    /// zero return, so the cause is only available here.
-    #[link_name = "__error"]
-    fn errno_location() -> *mut c_int;
-
     /// The current graphical session's properties, or null outside one.
     fn CGSessionCopyCurrentDictionary() -> *const std::ffi::c_void;
     fn CFDictionaryGetValue(
@@ -125,15 +78,6 @@ extern "C" {
         encoding: u32,
     ) -> *const std::ffi::c_void;
     fn CFRelease(value: *const std::ffi::c_void);
-
-    /// Kernel process information. Returns the byte count written, or 0.
-    fn proc_pidinfo(
-        pid: c_int,
-        flavor: c_int,
-        arg: u64,
-        buffer: *mut std::ffi::c_void,
-        buffer_size: c_int,
-    ) -> c_int;
 
     /// The process the system attributes our permission grants to.
     ///
@@ -500,208 +444,6 @@ pub fn post_event_at_hid_tap_for_measurement(event: OwnedCgEvent) -> CgEventPost
 /// no normal-layer window; both are refusals for the policy caller.
 pub fn frontmost_process_id() -> Option<i32> {
     crate::window_image::normal_frontmost_process_id()
-}
-
-/// When a process was started, as kernel-sourced microseconds since the epoch.
-///
-/// This is the discriminator that survives pid reuse. A pid alone identifies
-/// whoever holds it now, which is exactly the process an identity check exists
-/// to distinguish from the one that held it earlier; the start time separates
-/// them because the replacement cannot share it.
-///
-/// `None` when the process is gone or the kernel reports a structure this does
-/// not recognise. Absence rather than a zero, because a zero start time would
-/// compare equal to another zero and read as a match.
-/// What the kernel says when asked when a process started.
-///
-/// The failures are separate because they are not the same news. Only one of
-/// them is about the process; one is about this code being wrong, and reporting
-/// that as "the process is gone" would make a mismatch with a future kernel look
-/// like every process on the machine having exited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessStartTime {
-    /// Microseconds since the epoch.
-    Started(u64),
-    /// No process holds this id.
-    NoSuchProcess,
-    /// The process exists and this one may not inspect it. NOT the same as
-    /// absent: a caller that treats it as absent concludes a target has exited
-    /// when it is merely out of reach.
-    NotPermitted,
-    /// The kernel wrote a different number of bytes than [`ProcBsdInfo`]
-    /// declares, so its structure is not the one described here and any field
-    /// read out would be some other data. A defect in this module rather than a
-    /// fact about the process, and it would otherwise present as every process
-    /// being gone at once.
-    LayoutMismatch,
-    /// The kernel refused for a reason this code does not classify, carrying the
-    /// errno so the next reader can name it.
-    ///
-    /// Separate from [`Self::LayoutMismatch`] because that variant asserts
-    /// something specific about a structure that was READ, and an unclassified
-    /// failure read nothing. Folding the two sends whoever debugs it to compare
-    /// struct definitions against a kernel header, when the answer is an errno
-    /// that was discarded before it could be reported.
-    ///
-    /// It travels with the other unreadable outcomes: not knowing why is not
-    /// evidence that a process is gone.
-    Unclassified(i32),
-    /// The process reports no start time, or one that does not fit. Two such
-    /// processes would compare as the same generation, so it cannot be used as
-    /// evidence.
-    NoStartTime,
-}
-
-pub fn process_start_time(pid: u32) -> ProcessStartTime {
-    let mut info = ProcBsdInfo::default();
-    let size = std::mem::size_of::<ProcBsdInfo>() as c_int;
-    // SAFETY: the buffer is owned here and its true size is passed, so the call
-    // cannot write past it. The pid is passed by value.
-    let written = unsafe {
-        errno_location().write(0);
-        proc_pidinfo(
-            pid as c_int,
-            PROC_PIDTBSDINFO,
-            0,
-            &mut info as *mut ProcBsdInfo as *mut std::ffi::c_void,
-            size,
-        )
-    };
-
-    if written != size {
-        // The call reports 0 for every failure, so the cause is read from errno.
-        // Measured on macOS 26: ESRCH for a pid nobody holds, EPERM for a
-        // process this one may not inspect, ENOMEM when the buffer is smaller
-        // than the kernel's own structure.
-        // SAFETY: reads a thread-local set by the call above.
-        return start_time_failure(unsafe { errno_location().read() });
-    }
-
-    if info.pbi_start_tvsec == 0 {
-        return ProcessStartTime::NoStartTime;
-    }
-
-    match info
-        .pbi_start_tvsec
-        .checked_mul(1_000_000)
-        .and_then(|seconds| seconds.checked_add(info.pbi_start_tvusec))
-    {
-        Some(micros) => ProcessStartTime::Started(micros),
-        None => ProcessStartTime::NoStartTime,
-    }
-}
-
-/// What a failed `proc_pidinfo` call means, by the errno it left behind.
-///
-/// Separated from the call so the mapping can be tested: the failures it
-/// distinguishes are ones no test can provoke on demand, and a mapping only
-/// reachable through a syscall that refuses on the kernel's terms is a mapping
-/// nobody checks.
-fn start_time_failure(errno: i32) -> ProcessStartTime {
-    match errno {
-        3 => ProcessStartTime::NoSuchProcess,
-        1 => ProcessStartTime::NotPermitted,
-        12 => ProcessStartTime::LayoutMismatch,
-        // Unclassified rather than a layout mismatch. Both refuse to signal, so
-        // the safety is identical -- but a layout mismatch asserts something
-        // about a structure that was READ, and nothing was read here. The errno
-        // rides along because it is the only thing that can name the cause, and
-        // discarding it is what made an unclassified refusal present as a
-        // struct-definition problem.
-        other => ProcessStartTime::Unclassified(other),
-    }
-}
-
-/// Who runs a process, as the kernel's BSD process information reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessOwner {
-    /// The process exists. `zombie` is true when it has exited and only waits
-    /// to be reaped: it holds no open files and runs no code. `uid` is the
-    /// effective user, whose credentials the process opens files with.
-    Running {
-        uid: u32,
-        zombie: bool,
-    },
-    NoSuchProcess,
-    /// The kernel refused with `EPERM`. Not evidence of whose process it is.
-    NotPermitted,
-    /// The kernel refused for another reason, carrying the errno. Not
-    /// evidence that the process is gone.
-    Unreadable(i32),
-}
-
-/// `SZOMB` from `<sys/proc.h>`: exited, not yet reaped.
-const PROCESS_STATUS_ZOMBIE: u32 = 5;
-
-/// `struct proc_bsdshortinfo` from `<sys/proc_info.h>`, in full.
-///
-/// The short form rather than [`ProcBsdInfo`] because the kernel answers it
-/// for every process, whoever runs it, while the full form refuses another
-/// user's process with `EPERM` unless the caller is privileged. Measured on
-/// macOS 27 as an unprivileged user: all 1,208 running processes, across 43
-/// distinct users including root, answered the short form.
-#[repr(C)]
-#[derive(Default)]
-struct ProcBsdShortInfo {
-    pbsi_pid: u32,
-    pbsi_ppid: u32,
-    pbsi_pgid: u32,
-    pbsi_status: u32,
-    /// `MAXCOMLEN` (16) bytes.
-    pbsi_comm: [c_char; 16],
-    pbsi_flags: u32,
-    pbsi_uid: u32,
-    pbsi_gid: u32,
-    pbsi_ruid: u32,
-    pbsi_rgid: u32,
-    pbsi_svuid: u32,
-    pbsi_svgid: u32,
-    pbsi_rfu: u32,
-}
-
-/// `PROC_PIDT_SHORTBSDINFO` from `<sys/proc_info.h>`.
-const PROC_PIDT_SHORTBSDINFO: c_int = 13;
-
-/// Who runs a process, and whether it is a zombie. Answers for any process.
-pub fn process_owner(pid: u32) -> ProcessOwner {
-    let mut info = ProcBsdShortInfo::default();
-    let size = std::mem::size_of::<ProcBsdShortInfo>() as c_int;
-    // SAFETY: the buffer is owned here and its true size is passed, so the call
-    // cannot write past it. The pid is passed by value.
-    let written = unsafe {
-        errno_location().write(0);
-        proc_pidinfo(
-            pid as c_int,
-            PROC_PIDT_SHORTBSDINFO,
-            0,
-            &mut info as *mut ProcBsdShortInfo as *mut std::ffi::c_void,
-            size,
-        )
-    };
-    if written != size {
-        // SAFETY: reads a thread-local set by the call above.
-        let errno = unsafe { errno_location().read() };
-        return match errno {
-            3 => ProcessOwner::NoSuchProcess,
-            1 => ProcessOwner::NotPermitted,
-            other => ProcessOwner::Unreadable(other),
-        };
-    }
-    ProcessOwner::Running {
-        uid: info.pbsi_uid,
-        zombie: info.pbsi_status == PROCESS_STATUS_ZOMBIE,
-    }
-}
-
-/// When a process started, or `None` for every reason it cannot be told.
-///
-/// Kept for callers that only need the value. A caller deciding what to do about
-/// a failure should use [`process_start_time`], since the reasons differ.
-pub fn process_start_time_micros(pid: u32) -> Option<u64> {
-    match process_start_time(pid) {
-        ProcessStartTime::Started(micros) => Some(micros),
-        _ => None,
-    }
 }
 
 /// C `struct timespec` on Apple platforms, for the one call below that takes a
@@ -1798,72 +1540,6 @@ mod tests {
         let _ = screen_capture_is_permitted();
     }
 
-    /// Start times order the way process creation did.
-    ///
-    /// A child cannot start before its parent, so the comparison holds on any
-    /// machine. It is asserted because it is the available check that a WRONG
-    /// field is being read: a misread offset still yields a plausible-looking
-    /// number, and a bound like "after 2020" would accept one, while an
-    /// ordering two independent readings must satisfy would not.
-    ///
-    /// A child is used rather than the system's first process, which is owned
-    /// by root and whose information the kernel declines to report here.
-    #[test]
-    fn start_times_order_the_way_process_creation_did() {
-        let this_process =
-            process_start_time_micros(std::process::id()).expect("this process exists");
-
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("5")
-            .spawn()
-            .expect("spawn a child to compare against");
-        let child_start = process_start_time_micros(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
-
-        let child_start = child_start.expect("a running child has a start time");
-        assert!(
-            this_process < child_start,
-            "a child cannot predate its parent: {this_process} vs {child_start}"
-        );
-    }
-
-    /// The reading is a wall-clock time in the past, at microsecond scale.
-    ///
-    /// Ordering alone would be satisfied by any two values with the right
-    /// relation, including counters that are not times at all. This pins the
-    /// units and the epoch, so a field holding something else has to coincide
-    /// with a plausible recent timestamp to pass.
-    #[test]
-    fn a_start_time_is_a_past_wall_clock_time_in_microseconds() {
-        let start = process_start_time_micros(std::process::id()).expect("this process exists");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("the clock is after the epoch")
-            .as_micros() as u64;
-
-        assert!(start < now, "a process cannot start in the future");
-        // This process was started by the test run, so its age is bounded by
-        // how long a test binary plausibly runs rather than by machine uptime.
-        assert!(
-            now - start < 3_600_000_000,
-            "a just-started process reporting an age over an hour is not reporting its start"
-        );
-    }
-
-    /// The same process reads the same start time every time.
-    ///
-    /// A value that varied between readings could not discriminate a process
-    /// from its replacement, which is the only thing this is for.
-    #[test]
-    fn a_start_time_is_stable_across_readings() {
-        let pid = std::process::id();
-        let first = process_start_time_micros(pid);
-        let second = process_start_time_micros(pid);
-        assert_eq!(first, second);
-        assert!(first.is_some());
-    }
-
     /// A denied permission query means enumeration cannot succeed.
     ///
     /// An IMPLICATION, not an equivalence. The converse is false and asserting
@@ -1955,38 +1631,6 @@ mod tests {
             enumerate_windows(Duration::ZERO).is_err(),
             "an expired deadline produced a window list, so it was not applied"
         );
-    }
-
-    /// An errno this code does not classify is reported as unclassified,
-    /// carrying the errno, rather than borrowing a sibling's meaning.
-    ///
-    /// The distinction is diagnostic rather than behavioural — both refuse to
-    /// signal — and that is exactly why it needs a test. A wrong label here
-    /// costs nobody a process and costs whoever debugs it a day, because
-    /// `LayoutMismatch` sends a reader to compare struct definitions against a
-    /// kernel header for a call that never read a structure.
-    #[test]
-    fn an_unclassified_errno_is_not_reported_as_a_layout_mismatch() {
-        // The three this code does classify, so the catch-all is not simply
-        // swallowing everything.
-        assert_eq!(start_time_failure(3), ProcessStartTime::NoSuchProcess);
-        assert_eq!(start_time_failure(1), ProcessStartTime::NotPermitted);
-        assert_eq!(start_time_failure(12), ProcessStartTime::LayoutMismatch);
-
-        // EINTR and EFAULT are real errnos this code has no reading for. They
-        // must not arrive wearing a claim about the kernel's structure.
-        for errno in [4, 14, 22] {
-            assert_eq!(
-                start_time_failure(errno),
-                ProcessStartTime::Unclassified(errno),
-                "errno {errno} should be reported as itself"
-            );
-            assert_ne!(
-                start_time_failure(errno),
-                ProcessStartTime::LayoutMismatch,
-                "errno {errno} must not claim the kernel structure was wrong"
-            );
-        }
     }
 
     /// A captured window yields pixels matching the size it reported.
@@ -2441,47 +2085,5 @@ mod tests {
             screen_is_locked().is_some(),
             "a session that answers window queries must report a definite lock state"
         );
-    }
-
-    /// The reasons a start time cannot be read are told apart.
-    ///
-    /// They are not the same news, and one is not about the process at all: a
-    /// layout mismatch means this module's declaration disagrees with the
-    /// kernel, which reported as absence would look like every process on the
-    /// machine having exited at once. A process this one may not inspect
-    /// matters for the same reason in the other direction: a target that is
-    /// merely out of reach has not exited.
-    ///
-    /// The system reports all three as a zero return, so only errno separates
-    /// them; a test that asserted the return value alone would pass over a
-    /// reading that could not tell them apart.
-    #[test]
-    fn the_reasons_a_start_time_is_unavailable_are_distinguished() {
-        // Above the highest pid this system assigns, so nothing holds it.
-        assert_eq!(
-            process_start_time(u32::MAX - 1),
-            ProcessStartTime::NoSuchProcess
-        );
-
-        // The first process is root-owned, so it exists and cannot be inspected
-        // from here.
-        assert_eq!(process_start_time(1), ProcessStartTime::NotPermitted);
-
-        // A process that can be read reports a time rather than any failure.
-        assert!(matches!(
-            process_start_time(std::process::id()),
-            ProcessStartTime::Started(_)
-        ));
-    }
-
-    /// A process that does not exist has no start time.
-    ///
-    /// Absence rather than a zero: a zero would compare equal to another zero
-    /// and read as two processes sharing a generation.
-    #[test]
-    fn a_process_that_does_not_exist_reports_no_start_time() {
-        // Above the highest pid this system can assign, so it identifies no
-        // process.
-        assert_eq!(process_start_time_micros(u32::MAX - 1), None);
     }
 }

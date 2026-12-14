@@ -7,7 +7,9 @@ publish = false
 description = "Raw macOS framework readings for ck-cerebellum. One of two seam crates in the workspace permitted to contain unsafe code."
 
 [features]
-default = []
+default = ["computer-use"]
+# Keep desktop frameworks out of helpers that build without default features.
+computer-use = ["dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-core-graphics", "dep:objc2-foundation", "dep:objc2-screen-capture-kit", "objc2-core-foundation/default"]
 # Exposes permission-skip helpers only when a dependent test target opts in.
 test-support = []
 # Manually started desk probes only; forbidden with a signing-topology revision.
@@ -27,6 +29,7 @@ path = "src/lib.rs"
 name = "source_rect_pattern"
 path = "tests/source_rect_pattern.rs"
 harness = false
+required-features = ["computer-use"]
 
 # No standard harness, for the same reason: it shows an agent cursor picture,
 # whose window must be created on the main thread, and checks that hiding it
@@ -35,6 +38,7 @@ harness = false
 name = "cursor_hide"
 path = "tests/cursor_hide.rs"
 harness = false
+required-features = ["computer-use"]
 
 # No standard harness, for the same reason: it shows a background-mode
 # preview window, checks what kind of window it is, and checks that hiding it
@@ -43,6 +47,7 @@ harness = false
 name = "preview_hide"
 path = "tests/preview_hide.rs"
 harness = false
+required-features = ["computer-use"]
 
 # No standard harness, for the same reason: it drives the agent cursor's own
 # loop on the main thread and measures the frames it draws.
@@ -50,6 +55,7 @@ harness = false
 name = "cursor_motion"
 path = "tests/cursor_motion.rs"
 harness = false
+required-features = ["computer-use"]
 
 # Cargo defaults an example target to test = false, which builds the example's
 # #[cfg(test)] module but never runs it. This probe's pure decision rules carry
@@ -58,7 +64,7 @@ harness = false
 name = "background_keys_matrix"
 path = "examples/background_keys_matrix.rs"
 test = true
-required-features = ["desk-probe"]
+required-features = ["computer-use", "desk-probe"]
 
 [[example]]
 name = "disclaim_launch"
@@ -70,19 +76,64 @@ name = "peer_identity"
 path = "examples/peer_identity.rs"
 required-features = ["desk-probe"]
 
+[[example]]
+name = "cursor_gallery"
+required-features = ["computer-use"]
+
+[[example]]
+name = "fork_pressure"
+required-features = ["computer-use"]
+
+[[example]]
+name = "global_input_truth"
+required-features = ["computer-use"]
+
+[[example]]
+name = "installed_apps_inventory"
+required-features = ["computer-use"]
+
+[[example]]
+name = "live_accessibility"
+required-features = ["computer-use"]
+
+[[example]]
+name = "observed_stage_cost"
+required-features = ["computer-use"]
+
+[[example]]
+name = "showmenu_focus"
+required-features = ["computer-use"]
+
+[[example]]
+name = "source_rect_truth"
+required-features = ["computer-use"]
+
+[[example]]
+name = "tcc_identity"
+required-features = ["computer-use"]
+
+[[example]]
+name = "unfocused_keystroke"
+required-features = ["computer-use"]
+
+[[example]]
+name = "unfocused_pointer"
+required-features = ["computer-use"]
+
 # Framework bindings are needed only where the frameworks exist. On every other
 # host this crate compiles to nothing, so the workspace still builds and tests
 # there without them.
 #
 # Pinned exactly: these crates are pre-1.0 and break across minor versions.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-core-graphics = "=0.3.2"
-objc2-screen-capture-kit = "=0.3.2"
-objc2-foundation = "=0.3.2"
-block2 = "=0.6.2"
-objc2 = "=0.6.2"
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSPanel", "NSScreen", "NSColor", "NSTextField", "NSControl", "NSView", "NSWorkspace", "NSEvent", "NSResponder", "NSBezierPath", "NSGraphics", "NSFont", "NSAccessibility", "NSRunningApplication", "NSWindowRestoration", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSShadow", "NSGraphicsContext", "NSParagraphStyle", "NSFontDescriptor", "NSText", "NSAppearance", "NSVisualEffectView", "objc2-core-foundation"] }
-objc2-core-foundation = "=0.3.2"
+objc2-core-graphics = { version = "=0.3.2", optional = true }
+objc2-screen-capture-kit = { version = "=0.3.2", optional = true }
+objc2-foundation = { version = "=0.3.2", optional = true }
+block2 = { version = "=0.6.2", optional = true }
+objc2 = { version = "=0.6.2", optional = true }
+objc2-app-kit = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSApplication", "NSWindow", "NSPanel", "NSScreen", "NSColor", "NSTextField", "NSControl", "NSView", "NSWorkspace", "NSEvent", "NSResponder", "NSBezierPath", "NSGraphics", "NSFont", "NSAccessibility", "NSRunningApplication", "NSWindowRestoration", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSShadow", "NSGraphicsContext", "NSParagraphStyle", "NSFontDescriptor", "NSText", "NSAppearance", "NSVisualEffectView", "objc2-core-foundation"] }
+# The binding's defaults activate objc2, which links Foundation.
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFBase", "CFNumber", "CFString", "CFURL"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 sha2 = { workspace = true }

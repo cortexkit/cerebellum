@@ -20,8 +20,7 @@ use std::ffi::c_void;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use objc2_core_foundation::{CFNumber, CFNumberType, CFRetained, CFString};
-use objc2_foundation::{NSString, NSURL};
+use objc2_core_foundation::{CFNumber, CFNumberType, CFRetained, CFString, CFURLPathStyle, CFURL};
 
 type CfTypeRef = *const c_void;
 type CfDictionaryRef = *const c_void;
@@ -483,13 +482,20 @@ pub fn bundle_code_satisfies_requirement(
 }
 
 fn static_code(path: &std::path::Path) -> Result<Owned, CodeSigningError> {
-    let text = NSString::from_str(path.to_str().ok_or(CodeSigningError::NoSuchCode(0))?);
-    let url = NSURL::fileURLWithPath(&text);
+    let text = CFString::from_str(path.to_str().ok_or(CodeSigningError::NoSuchCode(0))?);
+    // Security takes a CFURL, so static code reads do not need Foundation.
+    let url = CFURL::with_file_system_path(
+        None,
+        Some(&text),
+        CFURLPathStyle::CFURLPOSIXPathStyle,
+        path.is_dir(),
+    )
+    .ok_or(CodeSigningError::NoSuchCode(0))?;
     let mut code = std::ptr::null();
-    // SAFETY: NSURL is toll-free bridged to CFURL and lives through the call;
-    // the Create function returns an owned static-code reference.
+    // SAFETY: the retained CFURL lives through the call, and the output slot
+    // receives an owned static-code reference.
     let status =
-        unsafe { SecStaticCodeCreateWithPath((&*url as *const NSURL).cast(), 0, &mut code) };
+        unsafe { SecStaticCodeCreateWithPath((&*url as *const CFURL).cast(), 0, &mut code) };
     match Owned::adopt(code) {
         Some(code) if status == 0 => Ok(code),
         _ => Err(CodeSigningError::NoSuchCode(status)),
@@ -501,6 +507,21 @@ mod tests {
     use super::*;
 
     const BOUND: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn file_and_bundle_paths_resolve_to_apple_signed_code() {
+        for path in ["/usr/bin/true", "/System/Library/CoreServices/Finder.app"] {
+            assert_eq!(
+                bundle_code_satisfies_requirement(
+                    std::path::Path::new(path),
+                    "anchor apple",
+                    BOUND
+                ),
+                Ok(RequirementCheck::Satisfied),
+                "{path}"
+            );
+        }
+    }
 
     /// The pid of the first running process whose executable path ends with
     /// `suffix`, read from the process table.
