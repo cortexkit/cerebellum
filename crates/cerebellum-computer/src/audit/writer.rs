@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
+#[cfg(target_os = "macos")]
+use cerebellum_macos::ManualAccessibilityScope;
+
 use super::{
     note_reservation_cleanup_failure, ComputerAudit, ComputerAuditError, ComputerPlaneDescriptor,
 };
@@ -245,8 +248,15 @@ where
             let shutdown = self.shutdown.clone();
             let status = self.failed.clone();
             let pending = Pending::new(&shutdown);
+            // The codec reads scoped evidence, but the platform read ran on
+            // the submitting thread. Give each job only its own evidence.
+            #[cfg(target_os = "macos")]
+            let accessibility = ManualAccessibilityScope::current_with_pid();
             let job = move |audit: &mut ComputerAudit<R, T, S>| {
                 let _pending = pending;
+                #[cfg(target_os = "macos")]
+                let _accessibility = accessibility
+                    .map(|(pid, status)| ManualAccessibilityScope::new(pid, Some(status)));
                 let live = || !send.is_closed() && !shutdown.expired(deadline);
                 let result = step(audit, &live, slot);
                 if matches!(

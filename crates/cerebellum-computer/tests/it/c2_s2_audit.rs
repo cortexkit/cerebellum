@@ -1975,3 +1975,63 @@ fn accessibility_read_evidence_is_on_each_actions_own_row_and_not_its_result() {
         "evidence must not leak to another action on the worker thread"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn audit_writer_preserves_accessibility_evidence_only_for_the_actuation_that_read_it() {
+    use cerebellum_computer::audit::{
+        AccessibilityReadScope, ActuationAudit, ActuationOutcome, AuditToken, AuditWriter,
+    };
+    use cerebellum_computer::dispatch::OpenGate;
+    use cerebellum_macos::{ManualAccessibility, ManualAccessibilityScope};
+    use std::sync::Arc;
+
+    let writer = AuditWriter::start(audit());
+    let mut audit = AuditToken::new(writer.clone(), Arc::new(OpenGate));
+    for (pid, reads_accessibility) in [(42, true), (43, false)] {
+        let _scope = AccessibilityReadScope::new(pid, None);
+        let descriptor = actuation_descriptor();
+        let handle = audit
+            .reserve_actuation(identity(), descriptor.clone())
+            .unwrap();
+        let mut grant = target_grant();
+        grant.pid = pid;
+        let token = audit
+            .commit_intent(
+                handle,
+                &descriptor,
+                &ActuationIntent {
+                    element: None,
+                    action: "computer.type".into(),
+                    grant_identity: grant,
+                },
+            )
+            .unwrap();
+        if reads_accessibility {
+            ManualAccessibilityScope::record(pid, ManualAccessibility::NewlyEnabled);
+        }
+        audit
+            .finalize_outcome(
+                token,
+                &ActuationOutcome::HandlerReturned {
+                    unreadable_subtrees: 0,
+                },
+                &Default::default(),
+            )
+            .unwrap();
+    }
+    let bytes = writer
+        .request(|audit| Ok(audit.journal().export_bytes()))
+        .wait(None)
+        .unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0]["manual_accessibility"].as_str(),
+        Some("newly_enabled")
+    );
+    assert!(rows[1].get("manual_accessibility").is_none());
+}

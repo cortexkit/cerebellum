@@ -354,7 +354,14 @@ impl ManualAccessibilityScope {
     }
 
     pub fn current() -> Option<ManualAccessibility> {
-        ACTION.get().and_then(|(_, status)| status)
+        Self::current_with_pid().map(|(_, status)| status)
+    }
+
+    /// Copy the target and its recorded status without moving the thread-local guard.
+    pub fn current_with_pid() -> Option<(u32, ManualAccessibility)> {
+        ACTION
+            .get()
+            .and_then(|(pid, status)| status.map(|status| (pid, status)))
     }
 }
 

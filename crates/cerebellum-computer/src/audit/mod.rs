@@ -2500,7 +2500,8 @@ fn actuation_outcome_material(
 }
 
 /// Keeps enable evidence on the action's journal row, never in its wire result.
-/// Construct and drop on the same blocking thread as the reads and journal writes.
+/// Keep the guard on the thread doing the accessibility reads. Audit requests
+/// copy the evidence to the writer without moving the guard.
 pub struct AccessibilityReadScope {
     #[cfg(target_os = "macos")]
     _guard: cerebellum_macos::ManualAccessibilityScope,
