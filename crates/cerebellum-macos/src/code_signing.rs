@@ -8,8 +8,8 @@
 //! signed by that signer. Whether a reading admits anything is decided by the
 //! platform-neutral caller, never here.
 //!
-//! Every call is an in-process Security.framework call, not a subprocess. Both
-//! entry points still run on a helper thread with an explicit wait bound: the
+//! Every call is an in-process Security.framework call, not a subprocess. The
+//! public entry points use a helper thread with an explicit wait bound: the
 //! framework reads the executable from disk to validate it, and a process
 //! whose image sits on a stalled network volume would otherwise hold the
 //! caller for as long as the volume stays stalled. When the bound passes, the
@@ -68,6 +68,7 @@ extern "C" {
     static kSecCodeInfoIdentifier: CfStringRef;
     static kSecCodeInfoTeamIdentifier: CfStringRef;
     static kSecCodeInfoFlags: CfStringRef;
+    static kSecCodeInfoCertificates: CfStringRef;
 
     fn SecStaticCodeCreateWithPath(path: CfTypeRef, flags: u32, code: *mut SecCodeRef) -> i32;
     fn SecStaticCodeCheckValidity(
@@ -102,6 +103,8 @@ extern "C" {
         requirement: *mut SecRequirementRef,
     ) -> i32;
     fn SecCodeCheckValidity(code: SecCodeRef, flags: u32, requirement: SecRequirementRef) -> i32;
+    fn SecCertificateGetTypeID() -> usize;
+    fn SecCertificateCopyData(certificate: CfTypeRef) -> CfTypeRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -118,9 +121,20 @@ extern "C" {
         value_callbacks: *const CfDictionaryValueCallbacks,
     ) -> CfDictionaryRef;
     fn CFDictionaryGetValue(dictionary: CfDictionaryRef, key: *const c_void) -> CfTypeRef;
+    fn CFGetTypeID(value: CfTypeRef) -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(array: CfTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CfTypeRef, index: isize) -> CfTypeRef;
+    fn CFDataGetLength(data: CfTypeRef) -> isize;
+    fn CFDataGetBytePtr(data: CfTypeRef) -> *const u8;
     fn CFRelease(value: CfTypeRef);
     #[cfg(feature = "desk-probe")]
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> CfTypeRef;
+}
+
+extern "C" {
+    fn CC_SHA1(data: *const c_void, len: u32, digest: *mut u8) -> *mut u8;
 }
 
 /// A framework object this module owns one reference to, released on drop so
@@ -167,8 +181,8 @@ pub struct CodeSigningIdentity {
     pub designated_requirement: Option<String>,
 }
 
-/// Why a signature could not be read or checked. Each carries the framework
-/// status, so a failure can be looked up rather than guessed at.
+/// Why a signature could not be read or checked. Framework failures carry the
+/// returned status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeSigningError {
     /// No running code answers to the pid; normally the process exited.
@@ -179,6 +193,10 @@ pub enum CodeSigningError {
     DesignatedRequirement(i32),
     /// A requirement could not be converted to or from its text form.
     RequirementText(i32),
+    /// The signature names an exact build, not a signing certificate.
+    AdHoc,
+    /// The signing information did not contain a readable leaf certificate.
+    LeafCertificateUnavailable,
     /// The framework did not answer within the caller's bound.
     TimedOut,
     /// The helper thread that bounds the call could not be started.
@@ -226,6 +244,73 @@ pub fn code_satisfies_requirement(
 ) -> Result<RequirementCheck, CodeSigningError> {
     let requirement = requirement.to_string();
     bounded(timeout, move || check_requirement(pid, &requirement))
+}
+
+/// Read the SHA-1 fingerprint of the calling process's signing certificate.
+/// Unsigned, invalid and ad-hoc signatures, or a leaf that cannot be read,
+/// return an error. Security.framework uses SHA-1 for certificate fingerprints
+/// in code requirements; the fingerprint does not replace signature validation.
+pub fn current_process_leaf_sha1(timeout: Duration) -> Result<[u8; 20], CodeSigningError> {
+    bounded(timeout, || {
+        // A pid lookup always identifies the caller. In a process that hosts
+        // other signed code, SecCodeCopySelf can return that code instead.
+        let code = guest_for_pid(std::process::id())?;
+        // SAFETY: the code object is live; a null requirement checks its validity
+        // without imposing a particular signer.
+        let status = unsafe { SecCodeCheckValidity(code.get(), 0, std::ptr::null()) };
+        if status != 0 {
+            return Err(CodeSigningError::SigningInformation(status));
+        }
+        leaf_sha1(&signing_information(&code)?)
+    })
+}
+
+fn leaf_sha1(information: &Owned) -> Result<[u8; 20], CodeSigningError> {
+    // SAFETY: the keys are framework constants. The dictionary owns the borrowed
+    // flags, certificate chain and its elements for the duration of these reads.
+    let leaf = unsafe {
+        let flags = CFDictionaryGetValue(information.get(), kSecCodeInfoFlags);
+        if flags.is_null() || CFGetTypeID(flags) != CFNumberGetTypeID() {
+            return Err(CodeSigningError::SigningInformation(0));
+        }
+        let mut bits = 0u32;
+        if !(*flags.cast::<CFNumber>())
+            .value(CFNumberType::SInt32Type, (&mut bits as *mut u32).cast())
+        {
+            return Err(CodeSigningError::SigningInformation(0));
+        }
+        if bits & SEC_CODE_SIGNATURE_ADHOC != 0 {
+            return Err(CodeSigningError::AdHoc);
+        }
+
+        let chain = CFDictionaryGetValue(information.get(), kSecCodeInfoCertificates);
+        if chain.is_null() || CFGetTypeID(chain) != CFArrayGetTypeID() || CFArrayGetCount(chain) < 1
+        {
+            return Err(CodeSigningError::LeafCertificateUnavailable);
+        }
+        // Security.framework returns the chain leaf first.
+        let certificate = CFArrayGetValueAtIndex(chain, 0);
+        if certificate.is_null() || CFGetTypeID(certificate) != SecCertificateGetTypeID() {
+            return Err(CodeSigningError::LeafCertificateUnavailable);
+        }
+        certificate
+    };
+    // SAFETY: the leaf is live; the Copy call returns owned certificate bytes.
+    let der = Owned::adopt(unsafe { SecCertificateCopyData(leaf) })
+        .ok_or(CodeSigningError::LeafCertificateUnavailable)?;
+    // SAFETY: `der` owns the CFData and keeps its byte buffer live until the hash completes.
+    let (len, bytes) = unsafe { (CFDataGetLength(der.get()), CFDataGetBytePtr(der.get())) };
+    let len = u32::try_from(len).map_err(|_| CodeSigningError::LeafCertificateUnavailable)?;
+    if len == 0 || bytes.is_null() {
+        return Err(CodeSigningError::LeafCertificateUnavailable);
+    }
+    let mut digest = [0; 20];
+    // SAFETY: `bytes` points to `len` readable bytes; `digest` has room for the SHA-1 output.
+    let result = unsafe { CC_SHA1(bytes.cast(), len, digest.as_mut_ptr()) };
+    if result.is_null() {
+        return Err(CodeSigningError::LeafCertificateUnavailable);
+    }
+    Ok(digest)
 }
 
 /// Run `read` on a helper thread and wait at most `timeout` for it.
@@ -298,7 +383,7 @@ fn read_identity(pid: u32) -> Result<CodeSigningIdentity, CodeSigningError> {
     identity_of_code(guest_for_pid(pid)?)
 }
 
-fn identity_of_code(code: Owned) -> Result<CodeSigningIdentity, CodeSigningError> {
+fn signing_information(code: &Owned) -> Result<Owned, CodeSigningError> {
     let mut information: CfDictionaryRef = std::ptr::null();
     // SAFETY: `code` is live; the output slot receives one owned dictionary.
     let status = unsafe {
@@ -308,10 +393,14 @@ fn identity_of_code(code: Owned) -> Result<CodeSigningIdentity, CodeSigningError
             &mut information,
         )
     };
-    let information = match Owned::adopt(information) {
-        Some(information) if status == 0 => information,
-        _ => return Err(CodeSigningError::SigningInformation(status)),
-    };
+    match Owned::adopt(information) {
+        Some(information) if status == 0 => Ok(information),
+        _ => Err(CodeSigningError::SigningInformation(status)),
+    }
+}
+
+fn identity_of_code(code: Owned) -> Result<CodeSigningIdentity, CodeSigningError> {
+    let information = signing_information(&code)?;
     // SAFETY: the keys are the framework's constants; values are borrowed from
     // the dictionary, which outlives every use below, and have the types the
     // framework documents for them.
@@ -507,6 +596,57 @@ mod tests {
     use super::*;
 
     const BOUND: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn the_unsigned_or_ad_hoc_caller_has_no_leaf_fingerprint() {
+        assert!(matches!(
+            current_process_leaf_sha1(BOUND),
+            Err(CodeSigningError::AdHoc | CodeSigningError::SigningInformation(ERR_SEC_CS_UNSIGNED))
+        ));
+    }
+
+    #[test]
+    fn signing_information_without_a_certificate_has_no_fingerprint() {
+        let flags = CFNumber::new_i32(0);
+        // SAFETY: the key is a framework constant. The one-element arrays
+        // contain live CF objects that the dictionary retains.
+        let information = Owned::adopt(unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                [kSecCodeInfoFlags].as_ptr(),
+                [(&*flags as *const CFNumber).cast()].as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            leaf_sha1(&information),
+            Err(CodeSigningError::LeafCertificateUnavailable)
+        );
+    }
+
+    #[test]
+    fn a_leaf_fingerprint_matches_the_security_framework_requirement() {
+        use std::fmt::Write as _;
+
+        let path = std::path::Path::new("/usr/bin/true");
+        let code = static_code(path).unwrap();
+        let digest = leaf_sha1(&signing_information(&code).unwrap()).unwrap();
+        let mut hex = String::new();
+        for byte in digest {
+            write!(&mut hex, "{byte:02x}").unwrap();
+        }
+        assert_eq!(
+            bundle_code_satisfies_requirement(
+                path,
+                &format!("certificate leaf = H\"{hex}\""),
+                BOUND
+            ),
+            Ok(RequirementCheck::Satisfied)
+        );
+    }
 
     #[test]
     fn file_and_bundle_paths_resolve_to_apple_signed_code() {

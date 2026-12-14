@@ -1448,6 +1448,86 @@ mod tests {
     }
 
     #[test]
+    fn network_sandbox_blocks_tcp_and_udp_but_preserves_the_inherited_socket() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+
+        let _serial = serialize_launch_fixtures();
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let executable = relocated_test_executable();
+        let (child, mut socket) = spawn_barred_socket(
+            &executable,
+            &[
+                "--ignored".into(),
+                "--exact".into(),
+                "launch::tests::network_sandbox_socket_fixture".into(),
+                "--test-threads=1".into(),
+            ],
+        )
+        .expect("spawn network probe");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let child = child.release().expect("release network probe");
+        socket.write_all(&std::process::id().to_be_bytes()).unwrap();
+        for port in [
+            tcp.local_addr().unwrap().port(),
+            udp.local_addr().unwrap().port(),
+        ] {
+            socket.write_all(&port.to_be_bytes()).unwrap();
+        }
+        let mut report = String::new();
+        socket
+            .read_to_string(&mut report)
+            .expect("read report over fd 3");
+        assert_eq!(report, "peer=launcher, tcp=denied, udp=denied");
+        child.wait().expect("reap network probe");
+    }
+
+    #[test]
+    #[ignore = "launched by the network sandbox test"]
+    fn network_sandbox_socket_fixture() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+        use std::os::unix::net::UnixStream;
+
+        // SAFETY: the socket launch contract gives this child ownership of fd 3.
+        let mut socket = unsafe { UnixStream::from_raw_fd(3) };
+        let probe = || -> io::Result<String> {
+            // libSystem may print sandbox compiler errors to stderr. Exercise
+            // that path here, where the fixture's stdio is already on /dev/null.
+            if crate::network_sandbox::apply_uncompilable_test_profile().is_ok() {
+                return Err(io::Error::other("an invalid profile reported success"));
+            }
+            // Bind before applying the profile so the UDP check reaches connect,
+            // rather than failing to create a bound socket in the first place.
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+            crate::apply_network_sandbox()?;
+            let mut input = [0; 8];
+            (&socket).read_exact(&mut input)?;
+            let launcher = u32::from_be_bytes(input[..4].try_into().unwrap());
+            let peer = crate::local_socket_peer_pid(&socket)?;
+            let endpoint = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, u16::from_be_bytes(port)));
+            let tcp_result =
+                TcpStream::connect_timeout(&endpoint([input[4], input[5]]), Duration::from_secs(2));
+            let udp_result = udp.connect(endpoint([input[6], input[7]]));
+            if peer == launcher
+                && matches!(&tcp_result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+                && matches!(&udp_result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+            {
+                Ok("peer=launcher, tcp=denied, udp=denied".into())
+            } else {
+                Ok(format!(
+                    "peer={peer} (expected {launcher}), tcp={tcp_result:?}, udp={udp_result:?}"
+                ))
+            }
+        };
+        let report = probe().unwrap_or_else(|error| error.to_string());
+        socket.write_all(report.as_bytes()).unwrap();
+    }
+
+    #[test]
     fn socket_helper_with_unexpected_mapped_identity_is_killed_without_release_or_request() {
         use std::io::Read;
         let _serial = serialize_launch_fixtures();

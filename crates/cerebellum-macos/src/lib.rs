@@ -69,6 +69,8 @@ mod input;
 mod kqueue;
 #[cfg(target_os = "macos")]
 mod launch;
+#[cfg(target_os = "macos")]
+mod network_sandbox;
 #[cfg(all(target_os = "macos", feature = "desk-probe"))]
 pub mod peer_identity_probe;
 #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -147,6 +149,8 @@ pub use window_image::{normal_frontmost_window_for_probe, normal_window_order_fo
 mod peer_attestation;
 #[cfg(target_os = "macos")]
 mod process_table;
+#[cfg(target_os = "macos")]
+mod system_readings;
 #[cfg(all(feature = "computer-use", any(test, feature = "test-support")))]
 pub mod test_support;
 #[cfg(all(
@@ -239,7 +243,8 @@ pub use ax_state::{
 #[cfg(target_os = "macos")]
 pub use code_signing::{
     bundle_code_satisfies_requirement, bundle_code_signing_identity, code_satisfies_requirement,
-    code_signing_identity, CodeSigningError, CodeSigningIdentity, RequirementCheck,
+    code_signing_identity, current_process_leaf_sha1, CodeSigningError, CodeSigningIdentity,
+    RequirementCheck,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use event_tap::{uptime_now_ns, SessionEventTap};
@@ -280,6 +285,8 @@ pub use macos::{
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 #[cfg(target_os = "macos")]
+pub use network_sandbox::apply_network_sandbox;
+#[cfg(target_os = "macos")]
 pub use peer_attestation::{
     local_socket_peer_pid, parent_satisfies_chrome_requirement, peer_satisfies_requirement,
     ProcessRequirementError, CHROME_PARENT_REQUIREMENT,
@@ -299,6 +306,8 @@ pub use skylight::{
     keyboard_auth_available, post_key_to_pid, post_single_key_to_pid, post_single_key_to_pid_after,
     skylight_available, OwnedKeyEvent, PostResult,
 };
+#[cfg(target_os = "macos")]
+pub use system_readings::{macos_major_version, system_time_zone_name};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use window_image::{
     encode_scaled_jpeg, frontmost_window_id, process_window_counts, register_cursor_generation,
