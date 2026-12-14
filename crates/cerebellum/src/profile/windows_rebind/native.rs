@@ -6,7 +6,7 @@ use crate::profile::{
     PROFILE_ROOT_REBIND_RECORD_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::ops::Deref;
 use std::path::{Component, Path};
@@ -98,6 +98,10 @@ impl PrivateDirectories {
     fn check_profile(&self, held: &windows_fs::HeldProfile) -> Result<(), RebindRefusal> {
         self.check(held.path(), held.owner_sid(), || held.owner_and_dacl())
     }
+
+    fn check_root(&self, held: &windows_fs::HeldRoot) -> Result<(), RebindRefusal> {
+        self.check(held.path(), held.owner_sid(), || held.owner_and_dacl())
+    }
 }
 
 fn basename(target: &str) -> Result<&str, RebindRefusal> {
@@ -175,7 +179,7 @@ impl ProfileRegistry {
         }
         // The lock itself writes into the root, so check that the directory
         // is private before creating even a lock file there.
-        private.check(held.path(), held.owner_sid(), || held.owner_and_dacl())?;
+        private.check_root(&held)?;
         Ok(held)
     }
 
@@ -200,7 +204,7 @@ impl ProfileRegistry {
         if old_identity.verify(&new_identity).is_ok() {
             return Err(RebindRefusal::AlreadyBound);
         }
-        private.check(root.path(), root.owner_sid(), || root.owner_and_dacl())?;
+        private.check_root(root)?;
         let parent = root
             .inspect_profile_for_security_read(Path::new("profiles"))
             .map_err(native_refusal)?;
@@ -326,8 +330,25 @@ impl ProfileRegistry {
             record.windows_pin = Some(profile.new_pin.clone());
             record.integrity = record_integrity(record);
         }
-        self.write_document(document)
+        let (temporary, path) = self
+            .stage_document_write(document)
             .map_err(rebind_registry_error)?;
+        let published = (|| {
+            // Holding directory handles prevents ordinary replacement by name,
+            // not security changes on the same objects. Read them at commit.
+            private.check_root(&root)?;
+            if let Some(parent) = &profiles_parent {
+                private.check_profile(parent)?;
+            }
+            for profile in &profile_holds {
+                private.check_profile(profile)?;
+            }
+            fs::rename(&temporary, &path).map_err(RebindRefusal::Io)
+        })();
+        if published.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        published?;
         drop((profile_holds, profiles_parent));
         Ok(report)
     }

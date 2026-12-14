@@ -2474,7 +2474,16 @@ impl ProfileRegistry {
         })
     }
 
-    fn write_document(&self, mut document: RegistryDocument) -> Result<(), RegistryError> {
+    fn write_document(&self, document: RegistryDocument) -> Result<(), RegistryError> {
+        let (temporary, path) = self.stage_document_write(document)?;
+        fs::rename(&temporary, &path)?;
+        Ok(())
+    }
+
+    fn stage_document_write(
+        &self,
+        mut document: RegistryDocument,
+    ) -> Result<(PathBuf, PathBuf), RegistryError> {
         self.root.revalidate()?;
         // Before anything is written: a registry in this format on disk with
         // no floor naming it would let staging pass a build that cannot read
@@ -2501,8 +2510,7 @@ impl ProfileRegistry {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        fs::rename(&temporary, &path)?;
-        Ok(())
+        Ok((temporary, path))
     }
 
     #[cfg(not(windows))]
