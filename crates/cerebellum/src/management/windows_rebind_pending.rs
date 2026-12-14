@@ -273,18 +273,43 @@ pub(crate) mod fixture {
     use super::*;
     use crate::cingulate_client::{
         card::CardKind,
-        desk::{CardLifecycle, FileRegistryStore, RegistryStore, CINGULATE_RAISED_FILE},
-        live_call::SessionKey,
+        desk::{
+            CardLifecycle, ConsentDesk, DrainReport, FileRegistryStore, RegistryStore,
+            CINGULATE_RAISED_FILE,
+        },
+        live_call::{CallHold, LiveCall},
+        wire::{self, Record},
+        Reply, ScriptedCingulate,
     };
+    use crate::consent_drain::{AppliedSettlement, ConsentDrain, ConsentEffects};
+    use serde_json::json;
+    use std::sync::Arc;
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+    use subc_protocol::Principal;
+
+    fn live() -> LiveCall {
+        struct Held;
+        impl CallHold for Held {
+            fn held(&self) -> bool {
+                true
+            }
+        }
+        let stamp = ScopeStamp::new(
+            Principal::Reserved {
+                module_id: "prefrontal".into(),
+            },
+            "test-ref",
+            1,
+            ScopeKind::Head,
+        )
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some("test-project".into())));
+        LiveCall::new(Some(&stamp), Arc::new(Held)).unwrap()
+    }
 
     pub(crate) fn save(directory: &Path, question: &Question, now: u64) {
         let card = RaisedCard {
             elicitation_id: "assigned-by-cingulate".into(),
-            session: SessionKey {
-                owner: "test-owner".into(),
-                scope_ref: "test-ref".into(),
-                scope_epoch: 1,
-            },
+            session: live().session().clone(),
             kind: CardKind::ProfileReidentification,
             subject: question.subject(),
             grant_ids: vec!["allow".into()],
@@ -293,6 +318,7 @@ pub(crate) mod fixture {
             applied: false,
             lifecycle: CardLifecycle {
                 raised_at_ms: Some(now),
+                agent_id: live().agent_id().map(str::to_owned),
                 ..Default::default()
             },
         };
@@ -323,5 +349,64 @@ pub(crate) mod fixture {
             "settlement consumes the saved preview"
         );
         applied
+    }
+
+    pub(crate) fn edit_saved(directory: &Path, edit: impl FnOnce(Vec<u8>) -> Vec<u8>) {
+        let path = Store(directory.join(DIRECTORY)).path("assigned-by-cingulate");
+        let bytes = fs::read(&path).unwrap();
+        fs::write(path, edit(bytes)).unwrap();
+    }
+
+    pub(crate) async fn drain(
+        directory: &Path,
+        plane: ManagementPlane,
+        now: u64,
+    ) -> (DrainReport, Vec<(String, serde_json::Value)>) {
+        struct SavedEffects(ManagementPlane, Store, u64);
+        impl ConsentEffects for SavedEffects {
+            fn has_pending(&self, _: &RaisedCard) -> bool {
+                true
+            }
+            fn apply(
+                &self,
+                card: &RaisedCard,
+                _: &Record,
+                ending: &Ending,
+            ) -> Result<AppliedSettlement, ApplyFailed> {
+                let effect = self
+                    .0
+                    .settle_windows_rebind_at(&self.1, card, ending, self.2)
+                    .map_err(|error| ApplyFailed(error.to_string()))?;
+                Ok(AppliedSettlement {
+                    effect,
+                    completion: None,
+                })
+            }
+        }
+
+        let registry = Arc::new(FileRegistryStore::new(
+            directory.join(CINGULATE_RAISED_FILE),
+        ));
+        let mut cards = registry.load().unwrap();
+        cards.push(RaisedCard {
+            elicitation_id: "next-answer".into(),
+            kind: CardKind::LoginImport,
+            subject: "next-subject".into(),
+            ..cards[0].clone()
+        });
+        registry.save(&cards).unwrap();
+        let peer = ScriptedCingulate::new().accept_execution_reports();
+        peer.then(wire::CONSENT_ANSWERS, Reply::Result(json!({"cursor": 1, "records": [
+            {"elicitation_id":"assigned-by-cingulate", "state":"answered", "answered_choice_id":"allow"},
+            {"elicitation_id":"next-answer", "state":"answered", "answered_choice_id":"allow"}
+        ]}))).then(wire::CONSENT_ACK, Reply::Result(json!({})));
+        let desk = ConsentDesk::with_store(peer.clone(), registry);
+        let drain = ConsentDrain::default();
+        drain.register(
+            CardKind::ProfileReidentification,
+            Arc::new(SavedEffects(plane, Store(directory.join(DIRECTORY)), now)),
+        );
+        let result = drain.run(&desk, &live()).await.unwrap();
+        (result, peer.calls())
     }
 }

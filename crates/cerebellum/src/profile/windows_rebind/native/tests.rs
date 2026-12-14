@@ -453,6 +453,71 @@ fn windows_rebind_uses_the_ordinary_registry_semantic_checks() {
     assert_eq!(fixture.bytes(), before);
 }
 
+#[tokio::test]
+async fn windows_rebind_refuses_damaged_pending_cards_without_stranding_the_next_answer() {
+    for edit in [
+        (|_: Vec<u8>| b"{torn".to_vec()) as fn(Vec<u8>) -> Vec<u8>,
+        |bytes| {
+            let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            value["version"] = 0.into();
+            serde_json::to_vec(&value).unwrap()
+        },
+        |bytes| {
+            let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            value["version"] = 2.into();
+            serde_json::to_vec(&value).unwrap()
+        },
+        |mut bytes| {
+            bytes.resize(64 * 1024 + 1, b' ');
+            bytes
+        },
+    ] {
+        let fixture = Fixture::new();
+        fixture.copy_root();
+        let expires = save_question_for_restart(&fixture).await;
+        pending::edit_saved(&fixture.scratch, edit);
+        let before = fixture.bytes();
+        let (report, calls) =
+            pending::drain(&fixture.scratch, management(&fixture), expires - 1).await;
+        assert_rebind_drain_refused(&report, &calls);
+        assert_eq!(fixture.bytes(), before);
+        assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
+    }
+}
+
+fn assert_rebind_drain_refused(
+    report: &crate::cingulate_client::desk::DrainReport,
+    calls: &[(String, serde_json::Value)],
+) {
+    assert_eq!(report.applied, ["next-answer"]);
+    assert_eq!(report.without_effect, ["assigned-by-cingulate"]);
+    assert_eq!(report.acked, Some(1));
+    assert!(calls.iter().any(|(method, params)| {
+        method == crate::cingulate_client::wire::CONSENT_REPORT_EXECUTION
+            && params["elicitation_id"] == "assigned-by-cingulate"
+            && params["execution"] == "approved_not_executed"
+            && params["reason"] == "refused_at_dispatch"
+    }));
+}
+
+#[tokio::test]
+async fn windows_rebind_drain_reports_refusal_after_approval_and_profile_drift() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let expires = save_question_for_restart(&fixture).await;
+    let registry = fixture.open();
+    let path = Path::new(&fixture.records[0].target);
+    fs::rename(fixture.restored.join(path), fixture.scratch.join("parked")).unwrap();
+    drop(registry.root.native.create_profile(path).unwrap());
+    drop(registry);
+
+    let before = fixture.bytes();
+    let (report, calls) = pending::drain(&fixture.scratch, management(&fixture), expires - 1).await;
+    assert_rebind_drain_refused(&report, &calls);
+    assert_eq!(fixture.bytes(), before);
+    assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
+}
+
 fn management(fixture: &Fixture) -> ManagementPlane {
     ManagementPlane::with_profile_lifecycle(
         Arc::new(PlatformResolver::new()),
