@@ -282,7 +282,7 @@ export CEREBELLUM_LINUX_X11_TAKEOVER_REVIEW_REVISION="linux-x11-takeover-review/
 #   - X11 fronting: bringing an app forward for typing and keys, and the
 #     bounded switch back, with the limits the README's "Typing on Linux
 #     (X11)" section states.
-export CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION="linux-launch-review/v1@0efd5a84"
+export CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION="linux-launch-review/v1@5cef645e"
 export CEREBELLUM_LINUX_X11_FRONTING_REVIEW_REVISION="linux-x11-fronting-review/v2@0efd5a84"
 
 # The 30-minute takeover approval, on every platform: a person can approve
