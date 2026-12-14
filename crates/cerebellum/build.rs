@@ -133,9 +133,7 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
         "--",
     ];
     status.extend_from_slice(READERS_REVIEWED_PATHS);
-    let clean = git_command(&status)
-        .output()
-        .is_ok_and(|out| out.status.success() && out.stdout.is_empty());
+    let clean = git_capture(&status).is_ok_and(|out| out.status.success() && out.stdout.is_empty());
     if !clean || !git_succeeds(&diff) {
         return Err(format!(
             "the reviewed reader paths changed after {commit}; the key is stale until they are reviewed again"
@@ -145,10 +143,6 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
 }
 
 fn git_command(args: &[&str]) -> std::process::Command {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "this standalone build script runs Git and never links the browser launcher"
-    )]
     let mut command = std::process::Command::new("git");
     // Build scripts start in the package directory; the reviewed paths are
     // relative to the workspace root.
@@ -159,8 +153,16 @@ fn git_command(args: &[&str]) -> std::process::Command {
     command
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Cargo runs this Git check at build time, outside the browser process and its spawn lock"
+)]
+fn git_capture(args: &[&str]) -> std::io::Result<std::process::Output> {
+    git_command(args).output()
+}
+
 fn git_output(args: &[&str]) -> Option<String> {
-    let output = git_command(args).output().ok()?;
+    let output = git_capture(args).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -170,6 +172,10 @@ fn git_output(args: &[&str]) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Cargo runs this Git check at build time, outside the browser process and its spawn lock"
+)]
 fn git_succeeds(args: &[&str]) -> bool {
     git_command(args)
         .stdout(std::process::Stdio::null())
