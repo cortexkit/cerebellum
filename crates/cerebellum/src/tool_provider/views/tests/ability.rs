@@ -122,9 +122,18 @@ fn ability_samples_cover_the_literal_refusal_messages_and_keep_approved_text() {
     for entry in wording.as_array().unwrap() {
         let code = entry["outcome"].as_str().unwrap();
         let message = entry["message"].as_str().unwrap();
-        let remedy = entry["remedy"].as_str().unwrap();
+        // The view names the Abilities section in the app. The tool reply's
+        // remedy does not depend on a particular app's navigation labels.
+        let remedy = if code == "ability_off" {
+            "Open this Alfonso's Abilities and turn it on."
+        } else {
+            entry["remedy"].as_str().unwrap()
+        };
         assert!(ABILITY_PAGE.contains(&format!(r#"reason == "{code}" ? "{message} {remedy}""#)));
     }
+    assert!(ABILITY_PAGE.contains(
+        r#"reason == "ability_grant_required" ? "Open this Alfonso's Abilities and turn this ability on.""#
+    ));
 }
 
 fn samples() -> Vec<Value> {
