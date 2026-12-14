@@ -163,6 +163,7 @@ pub mod profile_custody;
 pub mod public_suffix;
 mod registration;
 mod release_inputs;
+mod request_cancellations;
 pub use release_inputs::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
 #[cfg(test)]
 mod result_negotiation_tests;
@@ -272,6 +273,7 @@ use cerebellum_core::principal::{
 };
 pub use cerebellum_core::principal::{trust_for_principal, PrincipalTrust};
 use egress::{drive_connection, request_id, ConnectionDeadlines};
+use request_cancellations::{RequestCancellationGuard, RequestCancellations};
 use terminal_arbiter::run_arbitrated_route;
 pub use terminal_arbiter::{
     CallStep, DispatchGate, HeldState, TerminalArbiter, TerminalCause, CALL_TERMINAL,
@@ -3141,65 +3143,6 @@ impl CancelHandle {
                 return;
             }
             notified.await;
-        }
-    }
-}
-
-type RequestKey = (u16, u32, u64);
-type RequestCancelMap = std::collections::BTreeMap<RequestKey, CancelHandle>;
-
-#[derive(Clone, Default)]
-struct RequestCancellations(Arc<std::sync::Mutex<RequestCancelMap>>);
-
-struct RequestCancellationGuard {
-    registry: RequestCancellations,
-    key: (u16, u32, u64),
-    handle: CancelHandle,
-}
-
-impl RequestCancellations {
-    fn namespace(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
-    }
-    fn register(&self, key: (u16, u32, u64)) -> RequestCancellationGuard {
-        let handle = CancelHandle::pending();
-        self.0.lock().unwrap().insert(key, handle.clone());
-        RequestCancellationGuard {
-            registry: self.clone(),
-            key,
-            handle,
-        }
-    }
-    fn get(&self, key: (u16, u32, u64)) -> Option<CancelHandle> {
-        self.0.lock().unwrap().get(&key).cloned()
-    }
-    fn cancel_route(&self, channel: u16, epoch: u32) {
-        terminal_arbiter::cancel_late_fronting_route(self.namespace(), channel, epoch);
-        for ((c, e, _), handle) in self.0.lock().unwrap().iter() {
-            if (*c, *e) == (channel, epoch) {
-                handle.stop_terminal(TerminalCause::RouteClosed);
-                handle.cancel();
-            }
-        }
-    }
-
-    fn stop_all(&self, cause: TerminalCause) {
-        terminal_arbiter::cancel_late_fronting_all(self.namespace());
-        for handle in self.0.lock().unwrap().values() {
-            handle.stop_terminal(cause);
-        }
-    }
-}
-
-impl Drop for RequestCancellationGuard {
-    fn drop(&mut self) {
-        let mut registry = self.registry.0.lock().unwrap();
-        // A reused correlation must not be removed by the older task's drop.
-        if registry
-            .get(&self.key)
-            .is_some_and(|handle| Arc::ptr_eq(&handle.0, &self.handle.0))
-        {
-            registry.remove(&self.key);
         }
     }
 }
