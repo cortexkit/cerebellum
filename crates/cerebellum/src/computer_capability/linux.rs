@@ -1589,6 +1589,7 @@ where
                 &resolve_environment,
                 &target,
                 &|| cancel.is_cancelled() || Instant::now() >= deadline,
+                semantic::launch::program_from_readings,
             )
         });
         let resolved = tokio::select! {

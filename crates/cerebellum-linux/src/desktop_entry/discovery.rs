@@ -18,8 +18,9 @@ impl DiscoveryCache {
         env: &Environment,
         target: &str,
         stopped: &dyn Fn() -> bool,
+        program_policy: ProgramPolicy,
     ) -> Result<Snapshot, LaunchRefusal> {
-        self.resolve_scanned(reader, env, target, &mut Scan::new(stopped))
+        self.resolve_scanned(reader, env, target, &mut Scan::new(stopped), program_policy)
     }
 
     pub(super) fn resolve_scanned(
@@ -28,6 +29,7 @@ impl DiscoveryCache {
         env: &Environment,
         target: &str,
         scan: &mut Scan<'_>,
+        program_policy: ProgramPolicy,
     ) -> Result<Snapshot, LaunchRefusal> {
         let dirs = data_dirs(env);
         let cached = self.slot.lock().ok().and_then(|slot| {
@@ -43,7 +45,7 @@ impl DiscoveryCache {
             scan.capture = Capture::new();
         }
 
-        let result = super::resolve_scanned(reader, env, target, scan);
+        let result = super::resolve_scanned(reader, env, target, scan, program_policy);
         if scan.finished {
             scan.check()?;
             if let Some(capture) = scan.capture.take() {
@@ -186,9 +188,13 @@ mod tests {
             };
             // These /tmp entries aren't launchable, so resolve exercises the
             // discovery path without depending on installed packages or spawning.
-            let refusal = self
-                .cache
-                .resolve_scanned(&self.reader, &env, "Fixture", &mut scan);
+            let refusal = self.cache.resolve_scanned(
+                &self.reader,
+                &env,
+                "Fixture",
+                &mut scan,
+                super::super::tests::no_program_expected,
+            );
             (refusal.err().unwrap(), scan.reads)
         }
     }

@@ -70,7 +70,9 @@ mod linux {
         computer_grants::{AlwaysOpenRoute, ConsentContext, GrantCaller, QuestionCarrier},
         desk_probe::{DeskProbeCalls, LINUX_LAUNCH_DISCOVERY_TIMEOUT},
     };
-    use cerebellum_computer::platform::linux::pointer::DeskProbeWindowExtents;
+    use cerebellum_computer::platform::linux::{
+        launch::program_from_readings, pointer::DeskProbeWindowExtents,
+    };
     use cerebellum_core::{
         clock::SystemClock,
         dispatch::{DispatchTimingState, InFlightGuard},
@@ -586,8 +588,13 @@ mod linux {
         for id in candidates {
             let started = Instant::now();
             let deadline = started + LINUX_LAUNCH_DISCOVERY_TIMEOUT;
-            let (outcome, entries, bytes) =
-                discovery::resolve(reader, environment, id, &|| Instant::now() >= deadline);
+            let (outcome, entries, bytes) = discovery::resolve(
+                reader,
+                environment,
+                id,
+                &|| Instant::now() >= deadline,
+                program_from_readings,
+            );
             let elapsed = started.elapsed();
             let label = match &outcome {
                 Ok(snapshot) => format!(
@@ -768,7 +775,7 @@ mod linux {
         let evidence = ["/usr/bin/pkexec", "/usr/bin/sudo", &terminal_exec]
             .map(|exec| {
                 let path = exec.split_ascii_whitespace().next().unwrap_or_default();
-                let outcome = discovery::check_program(reader, exec);
+                let outcome = discovery::check_program(reader, exec, program_from_readings);
                 let installed = Path::new(path).is_file();
                 passed &= installed && outcome.is_err();
                 let outcome = match outcome {
@@ -815,7 +822,8 @@ mod linux {
             "XDG_DATA_DIRS".into(),
             format!("{}:{original}", extra.display()),
         );
-        let (outcome, entries, bytes) = discovery::resolve(reader, &over, id, &|| false);
+        let (outcome, entries, bytes) =
+            discovery::resolve(reader, &over, id, &|| false, program_from_readings);
         match outcome {
             Err(
                 reason @ LaunchRefusal::Identity(
