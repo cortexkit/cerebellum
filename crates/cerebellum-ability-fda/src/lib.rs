@@ -7,30 +7,41 @@ pub mod manifest;
 
 use std::{
     ffi::{OsStr, OsString},
-    io,
+    io::{self, Read},
     path::Path,
     time::Instant,
 };
 
 use cerebellum_ability::{
+    emlx,
     filter::TaggedItem,
     helper_server::{ErrorCode, PermissionStatus, Setup, Store, TokenStatus},
-    items::{Conversation, Item, Mailbox},
+    items::{
+        Address, BodyState, Conversation, Item, MailMessage, MailSummary, Mailbox, Message,
+        TextState,
+    },
     page::{build_page, ScopeChoice},
+    typedstream::{decode_attributed_body, DecodedText},
     validate_args, validate_scope, BoundScope, Token, ValidatedArgs,
 };
 use cerebellum_macos::ability_store::{
     SqliteError, SqliteErrorCode, SqlitePreflight, SqlitePreflightError, SqliteReader,
-    SqliteResult, StoreDirectory,
+    SqliteResult, SqliteRow, StoreDirectory,
 };
 use serde_json::Value;
 
 const FAILED: ErrorCode = ErrorCode::AbilitySourceFailed;
+const NOT_FOUND: ErrorCode = ErrorCode::AbilityItemNotFound;
 type Result<T> = std::result::Result<T, ErrorCode>;
+
+#[cfg(test)]
+type TestOpen = Box<dyn FnOnce(SqlitePreflight, Instant) -> SqliteResult<SqliteReader>>;
 
 #[derive(Default)]
 pub struct FdaStore {
     home: Option<StoreDirectory>,
+    #[cfg(test)]
+    test_open: Option<TestOpen>,
 }
 
 pub fn open_store() -> FdaStore {
@@ -132,7 +143,14 @@ impl FdaStore {
             // Read frames have no per-token status for a store that disappeared.
             return Err(FAILED);
         };
-        let reader = preflight.open_read_only(deadline).map_err(sql_error)?;
+        #[cfg(test)]
+        let reader = match self.test_open.take() {
+            Some(open) => open(preflight, deadline),
+            None => preflight.open_read_only(deadline),
+        };
+        #[cfg(not(test))]
+        let reader = preflight.open_read_only(deadline);
+        let reader = reader.map_err(sql_error)?;
         in_snapshot(&reader, || {
             if !manifest::recognizes(&reader, token).map_err(sql_error)? {
                 return Err(FAILED);
@@ -247,10 +265,12 @@ impl Store for FdaStore {
     ) -> Result<Value> {
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
         let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
-        self.read(token, deadline, |_, reader| match (token, op) {
+        self.read(token, deadline, |root, reader| match (token, op) {
             (Token::Messages, "conversations.list") | (Token::Mail, "mailboxes.list") => {
                 container_page(reader, op, &args, &scope)
             }
+            (Token::Messages | Token::Mail, "messages.list") => message_page(reader, &args, &scope),
+            (Token::Mail, "messages.get") => mail_get(root, reader, &args, &scope),
             _ => Err(FAILED),
         })
     }
@@ -379,17 +399,259 @@ fn only_bound<T>(mut rows: Vec<T>) -> Result<T> {
     }
 }
 
+fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
+    let sql = match scope.token() {
+        Token::Messages => manifest::CHAT_GUID_EXISTS,
+        Token::Mail => manifest::MAILBOX_BY_URL,
+        _ => return Err(FAILED),
+    };
+    for id in scope.ids() {
+        let mut count = 0;
+        reader
+            .query(sql, [id], |_| {
+                count += 1;
+                Ok(())
+            })
+            .map_err(sql_error)?;
+        match count {
+            0 => return Err(ErrorCode::AbilityScopeStale),
+            1 => (),
+            _ => return Err(FAILED),
+        }
+    }
+    Ok(())
+}
+
+fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope) -> Result<Value> {
+    check_bound(reader, scope)?;
+    let token = scope.token();
+    let id = args.as_json()[token.info().scope_key]
+        .as_str()
+        .ok_or(FAILED)?;
+    if !scope.contains(id) {
+        return Err(FAILED);
+    }
+    let mut items = Vec::new();
+    let mut push = |item| items.push(TaggedItem::from_item(item));
+    match token {
+        Token::Messages => reader.query(manifest::MESSAGES_IN_CHAT, [id], |row| {
+            push(Item::Message(chat_message(row)?));
+            Ok(())
+        }),
+        Token::Mail => reader.query(manifest::MAIL_IN_MAILBOX, [id], |row| {
+            let (_, summary) = mail_summary(reader, row)?;
+            push(Item::MailSummary(summary));
+            Ok(())
+        }),
+        _ => return Err(FAILED),
+    }
+    .map_err(sql_error)?;
+    let page = build_page(token, "messages.list", args, scope, items).map_err(|_| FAILED)?;
+    serde_json::to_value(page).map_err(|_| FAILED)
+}
+
+fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
+    let (text, text_state, truncated) = if let Some(text) = row.get(4)? {
+        (Some(text), TextState::Ok, Vec::new())
+    } else {
+        match row.get_ref(5)?.as_blob_or_null() {
+            Ok(Some(body)) => {
+                let DecodedText {
+                    text,
+                    text_state,
+                    truncated,
+                } = decode_attributed_body(body);
+                (text, text_state, truncated)
+            }
+            Ok(None) => (None, TextState::Absent, Vec::new()),
+            Err(_) => (None, TextState::Undecodable, Vec::new()),
+        }
+    };
+    Ok(Message {
+        id: row.get(0)?,
+        conversation: row.get(6)?,
+        sent_ms: row
+            .get::<_, Option<i64>>(1)?
+            .and_then(manifest::chat_date_ms),
+        from_me: row.get(2)?,
+        sender: row.get(3)?,
+        text,
+        text_state,
+        truncated,
+    })
+}
+
+fn mail_summary(reader: &SqliteReader, row: &SqliteRow<'_>) -> SqliteResult<(i64, MailSummary)> {
+    let rowid: i64 = row.get(0)?;
+    let mut to = Vec::new();
+    let mut cc = Vec::new();
+    reader.query(manifest::MAIL_RECIPIENTS, [rowid], |row| {
+        if let Some(address) = address(row, 1, 2)? {
+            match row.get::<_, i64>(0)? {
+                0 => to.push(address),
+                1 => cc.push(address),
+                _ => (),
+            }
+        }
+        Ok(())
+    })?;
+    Ok((
+        rowid,
+        MailSummary {
+            id: rowid.to_string(),
+            mailbox: row.get(1)?,
+            date_ms: row
+                .get::<_, Option<i64>>(2)?
+                .and_then(manifest::mail_date_ms),
+            from: address(row, 3, 4)?,
+            to,
+            cc,
+            subject: row.get(5)?,
+            read: row.get(6)?,
+            flagged: row.get(7)?,
+            truncated: Vec::new(),
+        },
+    ))
+}
+
+fn address(row: &SqliteRow<'_>, addr: usize, name: usize) -> SqliteResult<Option<Address>> {
+    let Some(address) = row.get(addr)? else {
+        return Ok(None);
+    };
+    Ok(Some(Address {
+        name: row.get(name)?,
+        address,
+    }))
+}
+
+fn mail_get(
+    root: &StoreDirectory,
+    reader: &SqliteReader,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+) -> Result<Value> {
+    check_bound(reader, scope)?;
+    let id = args.as_json()["id"].as_str().ok_or(FAILED)?;
+    let rowid: i64 = id.parse().map_err(|_| NOT_FOUND)?;
+    if rowid.to_string() != id {
+        return Err(NOT_FOUND);
+    }
+    let mut rows = Vec::new();
+    for mailbox in scope.ids() {
+        reader
+            .query(manifest::MAIL_BY_ID_IN_MAILBOX, (mailbox, rowid), |row| {
+                rows.push(mail_summary(reader, row)?);
+                Ok(())
+            })
+            .map_err(sql_error)?;
+    }
+    let (rowid, summary) = match rows.len() {
+        0 => return Err(NOT_FOUND),
+        1 => rows.pop().ok_or(FAILED)?,
+        _ => return Err(FAILED),
+    };
+    if !scope.contains(&summary.mailbox) {
+        return Err(NOT_FOUND);
+    }
+    let (body, body_state, truncated) = mail_body(root, &summary.mailbox, rowid);
+    let mut item = Item::MailMessage(MailMessage {
+        id: summary.id,
+        mailbox: summary.mailbox,
+        date_ms: summary.date_ms,
+        from: summary.from,
+        to: summary.to,
+        cc: summary.cc,
+        subject: summary.subject,
+        read: summary.read,
+        flagged: summary.flagged,
+        body,
+        body_state,
+        truncated,
+    });
+    item.normalize().map_err(|_| FAILED)?;
+    serde_json::to_value(item).map_err(|_| FAILED)
+}
+
+fn mail_body(
+    root: &StoreDirectory,
+    mailbox: &str,
+    rowid: i64,
+) -> (Option<String>, BodyState, Vec<String>) {
+    match load_mail_body(root, mailbox, rowid) {
+        Ok(Some(message)) => (
+            message.body,
+            message.body_state,
+            message
+                .truncated
+                .into_iter()
+                .filter(|name| name == "body")
+                .collect(),
+        ),
+        Ok(None) => (None, BodyState::NotDownloaded, Vec::new()),
+        Err(()) => (None, BodyState::Undecodable, Vec::new()),
+    }
+}
+
+fn load_mail_body(
+    root: &StoreDirectory,
+    mailbox: &str,
+    rowid: i64,
+) -> std::result::Result<Option<cerebellum_ability::mime::Message>, ()> {
+    let location = manifest::EmlxLocation::from_row(mailbox, rowid).ok_or(())?;
+    let mailbox = match root.open_directory(&location.mailbox_dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    // Enumerate only the exact mailbox, once. Probe only the row's full file
+    // in each UUID store; partial files cannot supply a downloaded body.
+    const MAX_STORES: usize = 128;
+    let entries = mailbox.entries().map_err(|_| ())?;
+    let paths = entries.iter().filter_map(|name| {
+        location
+            .files_in_store(name.to_str()?)
+            .map(|(full, _)| full)
+    });
+    let mut body = None;
+    for (count, full) in paths.enumerate() {
+        if count == MAX_STORES {
+            return Err(());
+        }
+        let relative = full.strip_prefix(&location.mailbox_dir).map_err(|_| ())?;
+        match mailbox.open_file(relative) {
+            Ok(file) if body.is_none() => body = Some(file),
+            Ok(_) => return Err(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => return Err(()),
+        }
+    }
+    let Some(body) = body else { return Ok(None) };
+    let mut bytes = Vec::new();
+    body.take(emlx::MAX_EMLX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    emlx::parse(&bytes).map(Some).map_err(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cerebellum_ability::helper_server::{Server, SystemClock, UnixTransport};
+    use cerebellum_macos::ability_store::{SqliteOpenResult, SqliteOpenTest, SqliteVnodeOpen};
     use rusqlite::Connection;
     use serde_json::json;
     use std::{
+        cell::RefCell,
+        collections::BTreeMap,
         fs,
-        io::{Read, Write},
-        os::unix::{fs::symlink, net::UnixStream},
+        io::{BufRead, BufReader, Read, Write},
+        os::unix::{
+            fs::{symlink, MetadataExt},
+            net::UnixStream,
+        },
         path::PathBuf,
+        process::{Child, ChildStdout, Command, Stdio},
+        rc::Rc,
         sync::{Mutex, MutexGuard},
         thread::{self, JoinHandle},
         time::Duration,
@@ -441,6 +703,13 @@ mod tests {
             self.start_with_anchor(self.home.clone())
         }
 
+        fn store(&self) -> FdaStore {
+            FdaStore {
+                home: Some(StoreDirectory::fixture_home(&self.home).unwrap()),
+                ..FdaStore::default()
+            }
+        }
+
         fn start_with_anchor(&self, home: PathBuf) -> Session {
             let (mut client, server) = UnixStream::pair().unwrap();
             client
@@ -453,6 +722,7 @@ mod tests {
                     "fixture-revision".to_owned(),
                     move || FdaStore {
                         home: Some(StoreDirectory::fixture_home(&home).unwrap()),
+                        ..FdaStore::default()
                     },
                     || Some(()),
                     |_, ()| true,
@@ -494,6 +764,10 @@ mod tests {
 
         fn setup(&mut self, token: Token) -> Value {
             self.request(json!({"method":"setup","token":token}))
+        }
+
+        fn call(&mut self, token: Token, op: &str, args: Value, scope: Value) -> Value {
+            self.request(json!({"method":"call","token":token,"op":op,"args":args,"scope":scope}))
         }
 
         fn close(self) {
@@ -586,7 +860,9 @@ mod tests {
         drop(mail);
         let chat = fx.database(CHAT_DB, Token::Messages);
         chat.execute_batch(
-            "INSERT INTO chat VALUES (1, 'chat-fixture', 'Fixture Chat', 'fallback', 'SMS')",
+            "INSERT INTO chat VALUES (1, 'chat-fixture', 'Fixture Chat', 'fallback', 'SMS');
+             INSERT INTO message VALUES (1, 'rollback', 0, 0, NULL, 'still readable', NULL);
+             INSERT INTO chat_message_join VALUES (1, 1);",
         )
         .unwrap();
         drop(chat);
@@ -602,6 +878,27 @@ mod tests {
         assert_eq!(
             helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"})),
             failure()
+        );
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "messages.list",
+                json!({"mailbox":"imap://fixture/INBOX"}),
+                json!({"mailbox":["imap://fixture/INBOX"]})
+            ),
+            failure()
+        );
+        assert_eq!(
+            helper.call(
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":"chat-fixture"}),
+                json!({"conversation":["chat-fixture"]})
+            ),
+            json!({"type":"result","value":{"items":[
+                {"id":"rollback","conversation":"chat-fixture","sent_ms":null,"from_me":false,
+                 "sender":null,"text":"still readable","text_state":"ok","truncated":[]}
+            ]}})
         );
         assert_eq!(
             helper
@@ -791,5 +1088,611 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn messages_join_handles_decode_text_and_filter_the_requested_chat_since_inclusively() {
+        let fx = Fixture::new();
+        let chat = fx.database(CHAT_DB, Token::Messages);
+        chat.execute_batch(
+            "INSERT INTO chat VALUES (1, 'chat-a', NULL, 'fallback', 'SMS'),
+                                     (2, 'chat-b', NULL, 'fallback', 'iMessage');
+             INSERT INTO handle VALUES (1, 'Zulu'), (2, 'Alpha');
+             INSERT INTO chat_handle_join VALUES (1, 1), (1, 2);
+             INSERT INTO message VALUES
+                (1, 'plain', 3000000000, 0, 1, 'preferred text', x'01'),
+                (2, 'decoded', 2000000000, 1, 2, NULL, NULL),
+                (3, 'broken', 1000000000, 0, 2, NULL, x'01'),
+                (4, 'zero', 0, NULL, NULL, NULL, NULL),
+                (5, 'other-chat', 2500000000, 0, 2, 'out of requested chat', NULL);
+             INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4), (2, 5);",
+        )
+        .unwrap();
+        let archive = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+\x05hello\x86\x84\x02iI\x01\x05\x92\x84\x84\x84\x0cNSDictionary\x00\x94\x84\x01i\x00\x86\x86";
+        chat.execute(
+            "UPDATE message SET attributedBody = ?1 WHERE ROWID = 2",
+            [archive.as_slice()],
+        )
+        .unwrap();
+        drop(chat);
+        let mut helper = fx.start();
+        let scope = json!({"conversation":["chat-a","chat-b"]});
+        let plain = json!({"id":"plain","conversation":"chat-a","sent_ms":978307203000_i64,"from_me":false,
+                           "sender":"Zulu","text":"preferred text","text_state":"ok","truncated":[]});
+        let decoded = json!({"id":"decoded","conversation":"chat-a","sent_ms":978307202000_i64,"from_me":true,
+                             "sender":null,"text":"hello","text_state":"ok","truncated":[]});
+        assert_eq!(
+            helper.call(
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":"chat-a"}),
+                scope.clone()
+            ),
+            json!({"type":"result","value":{"items":[plain, decoded,
+                {"id":"broken","conversation":"chat-a","sent_ms":978307201000_i64,"from_me":false,
+                 "sender":"Alpha","text":null,"text_state":"undecodable","truncated":[]},
+                {"id":"zero","conversation":"chat-a","sent_ms":null,"from_me":null,
+                 "sender":null,"text":null,"text_state":"absent","truncated":[]}
+            ]}})
+        );
+        assert_eq!(
+            helper.call(
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":"chat-a","since_ms":978307202000_i64}),
+                scope
+            ),
+            json!({"type":"result","value":{"items":[plain, decoded]}})
+        );
+        assert_eq!(
+            helper.call(
+                Token::Messages,
+                "conversations.list",
+                json!({}),
+                json!({"conversation":["chat-a"]})
+            ),
+            json!({"type":"result","value":{"items":[
+                {"id":"chat-a","title":null,"participants":["Alpha","Zulu"],"last_message_ms":978307203000_i64,"truncated":[]}
+            ]}})
+        );
+        assert_eq!(
+            helper.call(
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":"chat-a"}),
+                json!({"conversation":["chat-a","gone"]})
+            ),
+            stale()
+        );
+        helper.close();
+    }
+
+    fn stale() -> Value {
+        json!({"type":"error","code":"ability_scope_stale"})
+    }
+
+    #[test]
+    fn mail_get_keeps_index_summary_and_never_uses_another_mailboxs_body() {
+        let fx = Fixture::new();
+        let a = "imap://account-A/Inbox";
+        let b = "imap://account-B/Inbox";
+        let escape = "imap://account-A/%2E%2E";
+        fx.database(MAIL_DB, Token::Mail).execute_batch(
+            "INSERT INTO mailboxes VALUES (1, 'imap://account-A/Inbox'), (2, 'imap://account-B/Inbox'),
+                                         (3, 'imap://account-A/%2E%2E');
+             INSERT INTO addresses VALUES (1, 'from@example.test', 'Index Sender'), (2, 'first@example.test', NULL),
+                 (3, 'second@example.test', 'Second'), (4, 'cc@example.test', NULL), (5, 'bcc@example.test', NULL);
+             INSERT INTO subjects VALUES (1, 'Index subject');
+             INSERT INTO messages VALUES (2001, 1, 1700, 1, 1, 1, 0, 0), (2002, 2, 1800, NULL, NULL, 0, 1, 0),
+                 (3, 1, 1500, NULL, NULL, NULL, NULL, 0), (4, 1, 0, NULL, NULL, NULL, NULL, 0),
+                 (5, 1, 0, NULL, NULL, NULL, NULL, 0), (6, 1, 0, NULL, NULL, NULL, NULL, 0),
+                 (7, 1, 0, NULL, NULL, NULL, NULL, 0), (8, 1, 0, NULL, NULL, NULL, NULL, 0),
+                 (9, 3, 0, NULL, NULL, NULL, NULL, 0);
+             INSERT INTO recipients VALUES (2001, 3, 0, 1), (2001, 2, 0, 0), (2001, 4, 1, 0), (2001, 5, 2, 0);",
+        ).unwrap();
+        let root = fx.home.join("Library/Mail/V10");
+        let account_a = root.join("account-A/Inbox.mbox/55555555-A000-4000-B000-000000000001/Data");
+        let account_b = root.join("account-B/Inbox.mbox/55555555-A000-4000-B000-000000000001/Data");
+        let second_a = root.join("account-A/Inbox.mbox/55555555-A000-4000-B000-000000000002/Data");
+        for (dir, filename, content) in [
+            (&account_a, "2/Messages/2001.emlx", "body for A"),
+            (&account_b, "2/Messages/2002.emlx", "body for B"),
+            (&account_b, "2/Messages/2001.emlx", "wrong mailbox for A"),
+            (&account_a, "2/Messages/2002.emlx", "wrong mailbox for B"),
+            (
+                &account_a,
+                "2/Messages/2001.partial.emlx",
+                "ignore this partial",
+            ),
+            (&account_a, "Messages/3.partial.emlx", "never read this"),
+            (
+                &account_b,
+                "Messages/4.emlx",
+                "missing in A, never use this",
+            ),
+            (&account_a, "Messages/6.emlx", "ambiguous first"),
+            (&second_a, "Messages/6.emlx", "ambiguous second"),
+        ] {
+            let rfc = format!(
+                "Subject: not the index subject\r\nFrom: not-index@example.test\r\n\r\n{content}"
+            );
+            write_emlx(&dir.join(filename), &rfc);
+        }
+        fs::write(account_a.join("Messages/5.emlx"), "not an emlx frame").unwrap();
+        symlink(
+            account_b.join("Messages/4.emlx"),
+            account_a.join("Messages/7.emlx"),
+        )
+        .unwrap();
+        write_emlx(
+            &account_a.join("Messages/8.emlx"),
+            "Content-Type: text/html\r\n\r\n<p>not plain</p>",
+        );
+
+        let mut helper = fx.start();
+        let scope = json!({"mailbox":[a,b,escape]});
+        let expected_a = json!({"id":"2001","mailbox":"imap://account-A/Inbox","date_ms":1700000,
+            "from":{"name":"Index Sender","address":"from@example.test"},
+            "to":[{"name":null,"address":"first@example.test"},{"name":"Second","address":"second@example.test"}],
+            "cc":[{"name":null,"address":"cc@example.test"}],"subject":"Index subject",
+            "read":true,"flagged":false,"truncated":[]});
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "messages.list",
+                json!({"mailbox":a,"since_ms":1700000}),
+                scope.clone()
+            ),
+            json!({"type":"result","value":{"items":[expected_a]}})
+        );
+        let mut expected_get = expected_a;
+        expected_get["body"] = json!("body for A");
+        expected_get["body_state"] = json!("ok");
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "messages.get",
+                json!({"id":"2001"}),
+                scope.clone()
+            ),
+            json!({"type":"result","value":expected_get})
+        );
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "messages.get",
+                json!({"id":"2002"}),
+                scope.clone()
+            ),
+            json!({"type":"result","value":{"id":"2002","mailbox":"imap://account-B/Inbox","date_ms":1800000,
+                "from":null,"to":[],"cc":[],"subject":null,"read":false,"flagged":true,
+                "body":"body for B","body_state":"ok","truncated":[]}})
+        );
+        for (id, mailbox, date, state) in [
+            (
+                "3",
+                "imap://account-A/Inbox",
+                Some(1500000),
+                "not_downloaded",
+            ),
+            ("4", "imap://account-A/Inbox", None, "not_downloaded"),
+            ("5", "imap://account-A/Inbox", None, "undecodable"),
+            ("6", "imap://account-A/Inbox", None, "undecodable"),
+            ("7", "imap://account-A/Inbox", None, "undecodable"),
+            ("8", "imap://account-A/Inbox", None, "no_plain_text"),
+            ("9", "imap://account-A/%2E%2E", None, "undecodable"),
+        ] {
+            assert_eq!(
+                helper.call(Token::Mail, "messages.get", json!({"id":id}), scope.clone()),
+                json!({"type":"result","value":{"id":id,"mailbox":mailbox,"date_ms":date,
+                    "from":null,"to":[],"cc":[],"subject":null,"read":null,"flagged":null,
+                    "body":null,"body_state":state,"truncated":[]}})
+            );
+        }
+        let not_found = json!({"type":"error","code":"ability_item_not_found"});
+        for id in ["2002", "99", "02001"] {
+            assert_eq!(
+                helper.call(
+                    Token::Mail,
+                    "messages.get",
+                    json!({"id":id}),
+                    json!({"mailbox":[a]})
+                ),
+                not_found
+            );
+        }
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "messages.list",
+                json!({"mailbox":a}),
+                json!({"mailbox":[a,"imap://missing/Inbox"]})
+            ),
+            stale()
+        );
+
+        let segment = account_b.join("2");
+        let displaced = fx.home.join("outside-body-partition");
+        fs::rename(&segment, &displaced).unwrap();
+        symlink(displaced, segment).unwrap();
+        let reply = helper.call(Token::Mail, "messages.get", json!({"id":"2002"}), scope);
+        assert_eq!(reply["value"]["body"], Value::Null);
+        assert_eq!(reply["value"]["body_state"], "undecodable");
+        helper.close();
+    }
+
+    fn write_emlx(file: &Path, rfc: &str) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, format!("{}\n{rfc}<plist>not body</plist>", rfc.len())).unwrap();
+    }
+
+    const BASE_CHAT: &str = "INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS');";
+    const COMMITTED: &str =
+        "INSERT INTO message VALUES (1, 'committed', 0, 0, NULL, 'only in WAL', NULL);
+                             INSERT INTO chat_message_join VALUES (1, 1);";
+
+    fn fixture_chat(store: &mut FdaStore) -> Result<Value> {
+        store.call(
+            Token::Messages,
+            "messages.list",
+            &json!({"conversation":"fixture"}),
+            &json!({"conversation":["fixture"]}),
+            Instant::now() + Duration::from_secs(3),
+        )
+    }
+
+    fn committed_page() -> Value {
+        json!({"items":[{"id":"committed","conversation":"fixture","sent_ms":null,"from_me":false,
+            "sender":null,"text":"only in WAL","text_state":"ok","truncated":[]}]})
+    }
+
+    fn assert_error(result: Result<Value>, code: ErrorCode) {
+        assert_eq!(json!(result.unwrap_err()), json!(code));
+    }
+
+    fn store_bytes(dir: &Path) -> BTreeMap<OsString, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    fn identity(path: &Path) -> (u32, u64) {
+        let metadata = fs::metadata(path).unwrap();
+        assert!(
+            !metadata.permissions().readonly(),
+            "fixture is not writable: {path:?}"
+        );
+        (metadata.dev() as u32, metadata.ino())
+    }
+
+    type Opens = Rc<RefCell<Vec<SqliteVnodeOpen>>>;
+
+    fn with_sqlite_test(store: &mut FdaStore, test: SqliteOpenTest) -> Opens {
+        let opens = test.opens.clone();
+        store.test_open = Some(Box::new(move |preflight, deadline| {
+            preflight.open_read_only_for_test(deadline, test)
+        }));
+        opens
+    }
+
+    fn assert_opens(opens: Opens, allowed: &[(u32, u64)], required: &[(u32, u64)]) {
+        let opens = opens.borrow();
+        assert!(
+            opens
+                .iter()
+                .all(|fd| fd.is_read_only() && allowed.contains(&(fd.device, fd.inode))),
+            "{opens:?}"
+        );
+        for &(dev, ino) in required {
+            assert!(
+                opens.iter().any(|fd| (fd.device, fd.inode) == (dev, ino)),
+                "missing {dev}/{ino} in {opens:?}"
+            );
+        }
+    }
+
+    struct WalWriter {
+        process: Child,
+        output: BufReader<ChildStdout>,
+    }
+
+    impl WalWriter {
+        fn start(fx: &Fixture) -> Self {
+            fx.database(CHAT_DB, Token::Messages)
+                .execute_batch(BASE_CHAT)
+                .unwrap();
+            // SQLite connections in the same process can share file descriptors
+            // and locks. Give the fixture writer its own process and locks.
+            let mut process = Command::new("/usr/bin/sqlite3")
+                .args(["-batch", "-bail", "-init", "/dev/null"])
+                .arg(fx.home.join(CHAT_DB))
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let output = BufReader::new(process.stdout.take().unwrap());
+            let mut writer = Self { process, output };
+            writer.execute(&format!(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\n{COMMITTED}"
+            ));
+            writer
+        }
+
+        fn execute(&mut self, sql: &str) {
+            writeln!(self.process.stdin.as_mut().unwrap(), "{sql}\n.print done").unwrap();
+            loop {
+                let mut line = String::new();
+                assert_ne!(
+                    self.output.read_line(&mut line).unwrap(),
+                    0,
+                    "SQLite fixture writer exited"
+                );
+                if line.trim_end() == "done" {
+                    break;
+                }
+            }
+        }
+    }
+
+    impl Drop for WalWriter {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    #[test]
+    fn message_reads_from_main_only_and_live_wal_use_only_preflighted_read_only_opens() {
+        for wal in [false, true] {
+            let fx = Fixture::new();
+            let main = fx.home.join(CHAT_DB);
+            let dir = main.parent().unwrap();
+            let writer = wal.then(|| WalWriter::start(&fx));
+            let allowed = if wal {
+                assert!(!fs::read(&main)
+                    .unwrap()
+                    .windows(b"only in WAL".len())
+                    .any(|bytes| bytes == b"only in WAL"));
+                ["chat.db", "chat.db-wal", "chat.db-shm"]
+                    .map(|name| identity(&dir.join(name)))
+                    .to_vec()
+            } else {
+                fx.database(CHAT_DB, Token::Messages)
+                    .execute_batch(&format!("{BASE_CHAT}\n{COMMITTED}"))
+                    .unwrap();
+                vec![identity(&main)]
+            };
+            let before = store_bytes(dir);
+            let mut store = fx.store();
+            let opens = with_sqlite_test(&mut store, SqliteOpenTest::default());
+            assert_eq!(fixture_chat(&mut store).unwrap(), committed_page());
+            assert_opens(opens, &allowed, &allowed);
+            assert_eq!(store_bytes(dir), before);
+
+            if let Some(mut writer) = writer {
+                writer.execute(
+                    "BEGIN IMMEDIATE;
+                    INSERT INTO message VALUES (2, 'uncommitted', 0, 0, NULL, 'hidden', NULL);
+                    INSERT INTO chat_message_join VALUES (1, 2);",
+                );
+                let before = store_bytes(dir);
+                let opens = with_sqlite_test(&mut store, SqliteOpenTest::default());
+                assert_eq!(fixture_chat(&mut store).unwrap(), committed_page());
+                assert_opens(opens, &allowed, &allowed);
+                assert_eq!(store_bytes(dir), before);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_symlinked_wal_sidecar_never_opens_sqlite() {
+        for sidecar in ["chat.db-wal", "chat.db-shm"] {
+            let fx = Fixture::new();
+            let _writer = WalWriter::start(&fx);
+            let main = fx.home.join(CHAT_DB);
+            let dir = main.parent().unwrap();
+            let missing = dir.join(sidecar);
+            let displaced = fx.home.join("outside-sidecar");
+            fs::rename(&missing, &displaced).unwrap();
+            let before = store_bytes(dir);
+            let outside = fs::read(&displaced).unwrap();
+            let mut store = fx.store();
+            let opens = with_sqlite_test(&mut store, SqliteOpenTest::default());
+            assert_error(fixture_chat(&mut store), FAILED);
+            assert!(store.test_open.is_some());
+            assert!(opens.borrow().is_empty());
+            assert_eq!(store_bytes(dir), before);
+
+            symlink(&displaced, &missing).unwrap();
+            assert_error(fixture_chat(&mut store), FAILED);
+            assert!(store.test_open.is_some());
+            assert!(opens.borrow().is_empty());
+            assert_eq!(fs::read_link(&missing).unwrap(), displaced);
+            fs::remove_file(missing).unwrap();
+            assert_eq!(store_bytes(dir), before);
+            assert_eq!(fs::read(displaced).unwrap(), outside);
+        }
+    }
+
+    #[test]
+    fn losing_wal_files_after_preflight_never_recreates_them_or_reads_main_only() {
+        for at_wal_access in [false, true] {
+            let fx = Fixture::new();
+            let _writer = WalWriter::start(&fx);
+            let main = fx.home.join(CHAT_DB);
+            let dir = main.parent().unwrap();
+            let wal = dir.join("chat.db-wal");
+            let shm = dir.join("chat.db-shm");
+            let identities = [identity(&main), identity(&wal), identity(&shm)];
+            let mut before = store_bytes(dir);
+            before.remove(OsStr::new("chat.db-wal")).unwrap();
+            if !at_wal_access {
+                before.remove(OsStr::new("chat.db-shm")).unwrap();
+            }
+            let mut store = fx.store();
+            let test = SqliteOpenTest::default();
+            let opens = test.opens.clone();
+            store.test_open = Some(Box::new(move |preflight, deadline| {
+                let mut test = test;
+                if at_wal_access {
+                    test.before_wal_access = Some(Box::new(move || fs::remove_file(wal)));
+                } else {
+                    fs::remove_file(wal).unwrap();
+                    fs::remove_file(shm).unwrap();
+                }
+                preflight.open_read_only_for_test(deadline, test)
+            }));
+            assert_error(fixture_chat(&mut store), FAILED);
+            assert_opens(opens, &identities, &identities[..1]);
+            assert_eq!(store_bytes(dir), before);
+        }
+    }
+
+    #[test]
+    fn replacing_an_intermediate_directory_after_preflight_refuses_the_replacement() {
+        let fx = Fixture::new();
+        let main = fx.home.join(MAIL_DB);
+        let dir = main.parent().unwrap();
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(
+                "INSERT INTO mailboxes VALUES (1, 'imap://fixture/INBOX');
+             INSERT INTO messages VALUES (1, 1, 0, NULL, NULL, 0, 0, 0);",
+            )
+            .unwrap();
+        let original_id = identity(&main);
+        let original = store_bytes(dir);
+        let replacement_path = fx.home.join("replacement/MailData/Envelope Index");
+        fx.database("replacement/MailData/Envelope Index", Token::Mail)
+            .execute_batch(
+                "INSERT INTO mailboxes VALUES (1, 'imap://fixture/INBOX');
+             INSERT INTO messages VALUES (2, 1, 0, NULL, NULL, 0, 0, 0);",
+            )
+            .unwrap();
+        let replacement_id = identity(&replacement_path);
+        let replacement_dir = replacement_path.parent().unwrap();
+        let replacement = store_bytes(replacement_dir);
+        let detached = fx.home.join("detached");
+        let mut store = fx.store();
+        let test = SqliteOpenTest::default();
+        let opens = test.opens.clone();
+        let (old, new, detached_dir) = (
+            dir.to_path_buf(),
+            replacement_dir.to_path_buf(),
+            detached.clone(),
+        );
+        store.test_open = Some(Box::new(move |preflight, deadline| {
+            fs::rename(&old, detached_dir).unwrap();
+            fs::rename(new, old).unwrap();
+            preflight.open_read_only_for_test(deadline, test)
+        }));
+        assert_error(
+            store.call(
+                Token::Mail,
+                "messages.list",
+                &json!({"mailbox":"imap://fixture/INBOX"}),
+                &json!({"mailbox":["imap://fixture/INBOX"]}),
+                Instant::now() + Duration::from_secs(3),
+            ),
+            FAILED,
+        );
+        // The rejected descriptor is recorded too: it was read-only but did
+        // not match the preflight identity, so the wrapper must refuse it.
+        assert_ne!(replacement_id, original_id);
+        assert_opens(opens, &[replacement_id], &[replacement_id]);
+        assert_eq!(store_bytes(dir), replacement);
+        assert_eq!(store_bytes(&detached), original);
+    }
+
+    #[test]
+    fn persistent_sqlite_busy_or_locked_times_out_but_readonly_cantinit_fails() {
+        let fx = Fixture::new();
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(BASE_CHAT)
+            .unwrap();
+        let main = fx.home.join(CHAT_DB);
+        let dir = main.parent().unwrap();
+        let before = store_bytes(dir);
+        let mut store = fx.store();
+        for (injected, expected) in [
+            (SqliteOpenResult::Busy, ErrorCode::AbilitySourceTimeout),
+            (SqliteOpenResult::Locked, ErrorCode::AbilitySourceTimeout),
+            (SqliteOpenResult::ReadOnlyCantInit, FAILED),
+        ] {
+            let opens = with_sqlite_test(
+                &mut store,
+                SqliteOpenTest {
+                    open_result: Some(injected),
+                    ..Default::default()
+                },
+            );
+            assert_error(fixture_chat(&mut store), expected);
+            assert!(store.test_open.is_none());
+            assert!(opens.borrow().is_empty());
+            assert_eq!(store_bytes(dir), before);
+        }
+    }
+
+    #[test]
+    fn fda_calls_refuse_symlinks_below_home_but_accept_a_symlinked_home_prefix() {
+        let fx = Fixture::new();
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(&format!("{BASE_CHAT}\n{COMMITTED}"))
+            .unwrap();
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch("INSERT INTO mailboxes VALUES (1, 'imap://fixture/INBOX');")
+            .unwrap();
+        for (link, token, arg) in [
+            ("Library", Token::Messages, "fixture"),
+            ("Library/Messages", Token::Messages, "fixture"),
+            (CHAT_DB, Token::Messages, "fixture"),
+            ("Library/Mail/V10", Token::Mail, "imap://fixture/INBOX"),
+            (
+                "Library/Mail/V10/MailData",
+                Token::Mail,
+                "imap://fixture/INBOX",
+            ),
+        ] {
+            let path = fx.home.join(link);
+            let outside = fx.home.join("displaced");
+            fs::rename(&path, &outside).unwrap();
+            symlink(&outside, &path).unwrap();
+            let mut helper = fx.start();
+            let key = token.info().scope_key;
+            assert_eq!(
+                helper.call(
+                    token,
+                    "messages.list",
+                    json!({(key):arg}),
+                    json!({(key):[arg]})
+                ),
+                failure(),
+                "{link}"
+            );
+            helper.close();
+            fs::remove_file(&path).unwrap();
+            fs::rename(outside, path).unwrap();
+        }
+
+        let real = fx.home.join("real/home");
+        fs::create_dir_all(&real).unwrap();
+        fs::rename(fx.home.join("Library"), real.join("Library")).unwrap();
+        symlink(fx.home.join("real"), fx.home.join("prefix")).unwrap();
+        let mut helper = fx.start_with_anchor(fx.home.join("prefix/home"));
+        assert_eq!(
+            helper.call(
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":"fixture"}),
+                json!({"conversation":["fixture"]})
+            ),
+            json!({"type":"result","value":committed_page()})
+        );
+        helper.close();
     }
 }
