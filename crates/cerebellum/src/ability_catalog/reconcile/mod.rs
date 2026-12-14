@@ -28,7 +28,7 @@ use std::{
 
 use serde_json::{json, Map, Value};
 use tokio::{
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, Semaphore},
     time::{timeout_at, Instant},
 };
 
@@ -52,9 +52,11 @@ const MALFORMED: &str = "ability_install_generation_malformed";
 const BLOCKED: &str = "activation_blocked";
 const UNAVAILABLE: &str = "unavailable";
 const DEADLINE: &str = "action_deadline_exceeded";
+const COPY_WORKER_BUSY: &str = "ability_install_copy_worker_busy";
 static MALFORMED_COUNT: AtomicU64 = AtomicU64::new(0);
 static FAILED_COUNT: AtomicU64 = AtomicU64::new(0);
 static COMMIT_REFUSED: AtomicU64 = AtomicU64::new(0);
+static COPY_WORKER_BUSY_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_FAILURE: Mutex<Option<Failure>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +96,10 @@ pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
         json!(COMMIT_REFUSED.load(Relaxed)),
     );
     metrics.insert(MALFORMED.into(), json!(MALFORMED_COUNT.load(Relaxed)));
+    metrics.insert(
+        COPY_WORKER_BUSY.into(),
+        json!(COPY_WORKER_BUSY_COUNT.load(Relaxed)),
+    );
     metrics.insert(
         "ability_install_reconcile_failed".into(),
         json!(FAILED_COUNT.load(Relaxed)),
@@ -142,6 +148,7 @@ enum AckOutcome {
 // The watch and inbound triggers share this reconciler; only the reconcile lock spans catalog I/O.
 pub(crate) struct Reconciler {
     copies: Arc<CopyStore>,
+    copy_worker_slot: Arc<Semaphore>,
     records: Records,
     reconcile_lock: AsyncMutex<State>,
     commit_lock: Mutex<()>,
@@ -192,6 +199,7 @@ impl Reconciler {
         let staged_effects = pending.as_ref().map(|pending| pending.effects.clone());
         let this = Arc::new(Self {
             copies,
+            copy_worker_slot: Arc::new(Semaphore::new(1)),
             records,
             reconcile_lock: AsyncMutex::new(State {
                 pending,
@@ -284,6 +292,7 @@ impl Reconciler {
         marker: Option<&str>,
         deadline: Instant,
     ) -> Result<(), Failure> {
+        remaining(deadline).map_err(|error| Failure::new(None, error.code))?;
         let reply = timeout_at(
             deadline,
             route.call("catalog.install_generation", json!({})),

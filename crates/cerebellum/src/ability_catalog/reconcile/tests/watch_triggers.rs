@@ -34,8 +34,13 @@ enum Read {
 struct Script {
     live: Arc<Mutex<Read>>,
     started: mpsc::UnboundedSender<()>,
-    stale_ack: Arc<Mutex<Option<&'static str>>>,
+    stale_ack: Arc<Mutex<Option<StaleAck>>>,
     route: Route,
+}
+
+struct StaleAck {
+    code: &'static str,
+    reply_at: Option<Instant>,
 }
 
 impl CatalogOpener for Script {
@@ -55,10 +60,15 @@ impl CatalogReadRoute for Script {
             });
         }
         if method == ACK {
-            if let Some(code) = self.stale_ack.lock().unwrap().take() {
+            if let Some(StaleAck { code, reply_at }) = self.stale_ack.lock().unwrap().take() {
                 self.route.calls.lock().unwrap().push((method, params));
                 *self.live.lock().unwrap() = Read::Reply(self.route.generation.clone());
-                return Box::pin(async move { Err(CallError::Refused(code.into(), None)) });
+                return Box::pin(async move {
+                    if let Some(at) = reply_at {
+                        tokio::time::sleep_until(at).await;
+                    }
+                    Err(CallError::Refused(code.into(), None))
+                });
             }
         }
         if method != INSTALL {
@@ -422,7 +432,10 @@ async fn stale_ack_rereads_and_acks_the_new_generation_on_the_same_trigger() {
         stale["generation"] = json!(0);
         stale["ready"][0]["generation_id"] = json!("superseded");
         rig.read(Read::Reply(stale));
-        *rig.script.stale_ack.lock().unwrap() = Some(code);
+        *rig.script.stale_ack.lock().unwrap() = Some(StaleAck {
+            code,
+            reply_at: None,
+        });
 
         rig.consumer
             .reconcile_installations(Some("marker"), Instant::now() + WAIT)
@@ -450,6 +463,81 @@ async fn stale_ack_rereads_and_acks_the_new_generation_on_the_same_trigger() {
             Some("next")
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_ack_deadline_does_not_start_a_retry_read() {
+    let rig = Rig::new();
+    rig.read(Read::Reply(view(
+        0,
+        Value::Null,
+        vec![generation("superseded", "ready", &[])],
+        &[],
+    )));
+    let deadline = Instant::now() + WAIT;
+    *rig.script.stale_ack.lock().unwrap() = Some(StaleAck {
+        code: "invalid_transition",
+        reply_at: Some(deadline),
+    });
+
+    let error = rig
+        .consumer
+        .reconcile_installations(Some("marker"), deadline)
+        .await
+        .unwrap_err();
+
+    assert_eq!(rig.script.route.methods(), [INSTALL, ACK]);
+    assert_eq!(error.code, DEADLINE);
+    assert_no_pending(&rig._home);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_ticks_do_not_queue_copy_workers_behind_a_timed_out_read() {
+    const BUSY: &str = "ability_install_copy_worker_busy";
+    let rig = Rig::new();
+    rig.ready();
+    let (bus, _driver) = FakeBus::new(true);
+    let (started, running) = oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    rig.install.copies.before_prefetched_read(move || {
+        let _ = started.send(());
+        let _ = hold.recv_timeout(crate::test_support::HANG_GUARD);
+    });
+    let before = health(&rig).get(BUSY).and_then(Value::as_u64).unwrap_or(0);
+    let consumer = rig.consumer.clone();
+    let work = async move {
+        running.await.unwrap();
+        // The blocking thread keeps the paused clock from auto-advancing. Drive
+        // past the original read deadline and through three fallback attempts.
+        for _ in 0..200 {
+            if RECORDED_FAILURES.with(|failures| failures.borrow().len()) >= 4 {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(rig.methods(INSTALL), 4, "three fallback reads must run");
+        assert_eq!(rig.methods(ACK), 0);
+        assert_eq!(
+            rig.install.copies.prefetched_reads.load(Relaxed),
+            1,
+            "later ticks must not start more workers while the first holds the copy lock"
+        );
+        RECORDED_FAILURES.with(|failures| {
+            let failures = failures.borrow();
+            let reasons: Vec<_> = failures.iter().map(|error| error.code.as_str()).collect();
+            assert_eq!(reasons, [DEADLINE, BUSY, BUSY, BUSY]);
+        });
+        assert!(health(&rig)[BUSY].as_u64().unwrap() >= before + 3);
+        drop(release);
+    };
+    RECORDED_FAILURES
+        .scope(Default::default(), async {
+            tokio::select! {
+                () = bus.run(&consumer) => panic!("the marker watch exited"),
+                () = work => {}
+            }
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -828,7 +916,7 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
         (include_str!("../../mod.rs"), 0, 0, 0, 0),
         (include_str!("../mod.rs"), 0, 0, 0, 0),
         (include_str!("../commit.rs"), 1, 1, 1, 0),
-        (include_str!("../stage.rs"), 0, 2, 0, 0),
+        (include_str!("../stage.rs"), 0, 1, 0, 0),
         (include_str!("../../prefetch.rs"), 0, 2, 0, 0),
         (include_str!("../../module_load.rs"), 0, 1, 0, 0),
     ] {

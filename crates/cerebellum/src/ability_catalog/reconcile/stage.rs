@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, io, sync::Arc};
 
 use tokio::{
     task::spawn_blocking,
@@ -9,7 +9,7 @@ use super::{
     call_code,
     generation::Generation,
     records::{AppliedSnapshot, InstalledPackage},
-    Failure, Reconciler, DEADLINE, UNAVAILABLE,
+    Failure, Reconciler, COPY_WORKER_BUSY, COPY_WORKER_BUSY_COUNT, DEADLINE, UNAVAILABLE,
 };
 use crate::ability_catalog::{
     module_load::read_loadable_package,
@@ -39,12 +39,9 @@ impl Reconciler {
         for (name, entry) in &generation.abilities {
             let copies = Arc::clone(&self.copies);
             let pin = entry.pin.clone();
-            let verified = spawn_blocking(move || copies.load_prefetched(&pin));
-            let (package, hold) = match timeout_at(deadline, verified)
-                .await
-                .map_err(|_| Failure::new(id, DEADLINE))?
-                .map_err(|_| Failure::new(id, UNAVAILABLE))?
-                .map_err(|_| Failure::new(id, UNAVAILABLE))?
+            let (package, hold) = match self
+                .run_copy_work(id, deadline, move || copies.load_prefetched(&pin))
+                .await?
             {
                 Some((spec, copy)) => (
                     InstalledPackage::verified(entry.incarnation.clone(), spec, &copy.package),
@@ -63,18 +60,11 @@ impl Reconciler {
                         &verified.package,
                     );
                     let copies = Arc::clone(&self.copies);
-                    let publish = spawn_blocking(move || {
-                        remaining(deadline).map_err(|error| error.code)?;
-                        copies
-                            .stage(verified)
-                            .and_then(|copy| copy.publish())
-                            .map_err(|_| UNAVAILABLE.to_owned())
-                    });
-                    let hold = timeout_at(deadline, publish)
-                        .await
-                        .map_err(|_| Failure::new(id, DEADLINE))?
-                        .map_err(|_| Failure::new(id, UNAVAILABLE))?
-                        .map_err(|code| Failure::new(id, code))?;
+                    let hold = self
+                        .run_copy_work(id, deadline, move || {
+                            copies.stage(verified).and_then(|copy| copy.publish())
+                        })
+                        .await?;
                     self.copies
                         .health
                         .clear_staged(std::slice::from_ref(&entry.pin));
@@ -92,6 +82,34 @@ impl Reconciler {
             },
             holds,
         ))
+    }
+
+    async fn run_copy_work<T: Send + 'static>(
+        &self,
+        id: Option<&str>,
+        deadline: Instant,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> Result<T, Failure> {
+        remaining(deadline).map_err(|error| Failure::new(id, error.code))?;
+        let permit = Arc::clone(&self.copy_worker_slot)
+            .try_acquire_owned()
+            .map_err(|_| {
+                COPY_WORKER_BUSY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Failure::new(id, COPY_WORKER_BUSY)
+            })?;
+        let worker = spawn_blocking(move || {
+            let result = remaining(deadline)
+                .map_err(|_| DEADLINE)
+                .and_then(|()| work().map_err(|_| UNAVAILABLE));
+            // A timed-out caller leaves the permit with the worker. On an abandoned
+            // result, drop the copy hold before releasing the slot: cleanup can use the disk.
+            (result, permit)
+        });
+        let (result, _permit) = timeout_at(deadline, worker)
+            .await
+            .map_err(|_| Failure::new(id, DEADLINE))?
+            .map_err(|_| Failure::new(id, UNAVAILABLE))?;
+        result.map_err(|code| Failure::new(id, code))
     }
 }
 
