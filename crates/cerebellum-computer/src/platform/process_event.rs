@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+use cerebellum_macos::keyboard_probe_timing::{self, Phase};
+
 /// The process generation an event was authorized for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessEventTarget {
@@ -383,8 +386,14 @@ fn post_paced_with_visibility<T: PerProcessEventTransport>(
     post_guarded_event_sequence(steps, cancelled, |index, event, recovery| {
         transport.set_recovery(recovery);
         match event {
-            Some(event) => route_event_with_visibility(target, event, transport, visibility)
-                .map(|(_, checks)| checks),
+            Some(event) => {
+                let route = || route_event_with_visibility(target, event, transport, visibility);
+                #[cfg(all(target_os = "macos", feature = "desk-probe"))]
+                let routed = keyboard_probe_timing::attempt(target.pid, recovery, route);
+                #[cfg(not(all(target_os = "macos", feature = "desk-probe")))]
+                let routed = route();
+                routed.map(|(_, checks)| checks)
+            }
             None => {
                 if index > 0 && character_starts[index] && !character_interval.is_zero() {
                     transport.wait_between_characters(character_interval);
@@ -794,11 +803,23 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
     }
 
     fn process_generation(&mut self, pid: u32) -> ProcessGenerationReading {
-        mac_process_generation(pid)
+        #[cfg(feature = "desk-probe")]
+        {
+            keyboard_probe_timing::measure(Phase::GenerationRead, || mac_process_generation(pid))
+        }
+        #[cfg(not(feature = "desk-probe"))]
+        {
+            mac_process_generation(pid)
+        }
     }
 
     fn window_server_visibility(&mut self, pid: u32) -> WindowServerVisibility {
-        match cerebellum_macos::enumerate_windows(self.window_list_timeout) {
+        let enumerate = || cerebellum_macos::enumerate_windows(self.window_list_timeout);
+        #[cfg(feature = "desk-probe")]
+        let windows = keyboard_probe_timing::measure(Phase::EnumerateWindows, enumerate);
+        #[cfg(not(feature = "desk-probe"))]
+        let windows = enumerate();
+        match windows {
             Ok(windows) if windows.iter().any(|window| window.owner_pid == pid) => {
                 WindowServerVisibility::Visible
             }
@@ -832,19 +853,23 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
             keyboard.post(
                 self.recovery,
                 &mut self.evidence,
-                |attach_auth| match cerebellum_macos::post_single_key_to_pid(
-                    pid,
-                    &event,
-                    attach_auth,
-                ) {
-                    cerebellum_macos::PostResult::Posted { .. } => Ok(()),
-                    cerebellum_macos::PostResult::AuthUnavailable
-                    | cerebellum_macos::PostResult::AuthFailed => Err(PostCallFailure::new(
-                        super::input_route::PRIVATE_INPUT_AUTH_FAILED,
-                    )),
-                    error => Err(PostCallFailure::new(format!(
-                        "SkyLight post failed: {error:?}"
-                    ))),
+                |attach_auth| {
+                    let post =
+                        || cerebellum_macos::post_single_key_to_pid(pid, &event, attach_auth);
+                    #[cfg(feature = "desk-probe")]
+                    let result = keyboard_probe_timing::measure(Phase::PrivateWrapper, post);
+                    #[cfg(not(feature = "desk-probe"))]
+                    let result = post();
+                    match result {
+                        cerebellum_macos::PostResult::Posted { .. } => Ok(()),
+                        cerebellum_macos::PostResult::AuthUnavailable
+                        | cerebellum_macos::PostResult::AuthFailed => Err(PostCallFailure::new(
+                            super::input_route::PRIVATE_INPUT_AUTH_FAILED,
+                        )),
+                        error => Err(PostCallFailure::new(format!(
+                            "SkyLight post failed: {error:?}"
+                        ))),
+                    }
                 },
                 public,
             )

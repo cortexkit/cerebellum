@@ -160,6 +160,9 @@ mod window_follow;
 #[cfg(target_os = "macos")]
 pub use window_follow::{watch_window, AxWindowChange, AxWindowWatch};
 #[cfg(all(target_os = "macos", feature = "desk-probe"))]
+#[doc(hidden)]
+pub mod keyboard_probe_timing;
+#[cfg(all(target_os = "macos", feature = "desk-probe"))]
 mod picture_probe_timing;
 #[cfg(all(target_os = "macos", feature = "desk-probe"))]
 mod pointer_probe;

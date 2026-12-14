@@ -64,6 +64,15 @@
 //! cutoff, so never compare its durations with a passive run.
 //! The summary counts each kind even if a safety check ends the run early.
 //!
+//! `--typing-timing` instead makes one background `computer.type` call into
+//! the covered scratch TextEdit. Build with the current
+//! `CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION` from `release-build.sh` so
+//! it uses the private route rather than the public fallback. With
+//! `CK_DESK_PROBE_APPROVED=1`, the approval flag and a private `XDG_DATA_HOME`
+//! under `/tmp/cereb-desk/`, the arm writes `run-typing-timing.log` there.
+//! Phase durations describe calls, not delivery. A missing enumeration
+//! duration means the post did not query ScreenCaptureKit.
+//!
 //! `--covered-staleness --pid <pid> --seconds <n> --out <dir>` takes
 //! single-window samples without activating the app or sending input. The
 //! PID must be the app the operator has chosen to measure. Use a new output
@@ -100,12 +109,15 @@ const PICTURE_FLAG: &str = "--covered-picture";
 const PICTURE_OVERLAP_FLAG: &str = "--covered-picture-overlap";
 #[cfg(target_os = "macos")]
 const DOCK_OVERLAY_FLAG: &str = "--dock-overlay";
+#[cfg(target_os = "macos")]
+const TYPING_TIMING_FLAG: &str = "--typing-timing";
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
-enum DeskImageArm {
+enum DeskArm {
     CoveredPicture { sample_overlap: bool },
     DockOverlay,
+    TypingTiming,
 }
 /// The line the baseline child reports its idle CPU time on.
 const BASELINE_LINE: &str = "BASELINE_MODULE_IDLE_CPU_NS=";
@@ -1010,6 +1022,7 @@ fn main() {
         let dock = arguments.iter().any(|arg| arg == DOCK_OVERLAY_FLAG);
         let covered = arguments.iter().any(|arg| arg == PICTURE_FLAG);
         let overlap = arguments.iter().any(|arg| arg == PICTURE_OVERLAP_FLAG);
+        let typing = arguments.iter().any(|arg| arg == TYPING_TIMING_FLAG);
         if arguments
             .iter()
             .any(|arg| arg == covered_staleness_probe::FLAG)
@@ -1031,12 +1044,14 @@ fn main() {
                 covered_staleness_probe::run(options, &data_home, desk::staleness_windows)
             }));
         }
-        if dock || covered || overlap {
-            let (arm, log_name) = if dock {
-                (DeskImageArm::DockOverlay, "run-dock-overlay.log")
+        if dock || covered || overlap || typing {
+            let (arm, log_name) = if typing {
+                (DeskArm::TypingTiming, "run-typing-timing.log")
+            } else if dock {
+                (DeskArm::DockOverlay, "run-dock-overlay.log")
             } else {
                 (
-                    DeskImageArm::CoveredPicture {
+                    DeskArm::CoveredPicture {
                         sample_overlap: overlap,
                     },
                     "run-covered-picture.log",
@@ -1046,8 +1061,13 @@ fn main() {
             else {
                 std::process::exit(2);
             };
-            if (dock && (covered || overlap)) || (covered && overlap) {
-                eprintln!("REFUSED: choose only one picture probe arm");
+            if [dock, covered, overlap, typing]
+                .into_iter()
+                .filter(|on| *on)
+                .count()
+                != 1
+            {
+                eprintln!("REFUSED: choose only one desk probe arm");
                 std::process::exit(2);
             }
             std::process::exit(desk_preflight(|| desk::run(false, Some((arm, &data_home)))));
@@ -1446,10 +1466,10 @@ mod desk {
     }
 
     /// Even if TextEdit restarts between ownership proof and call admission,
-    /// the picture attempt must never use a grant to that replacement process.
-    struct PictureTarget(PlatformResolver, ScratchProcess);
+    /// the arm must never use a grant to that replacement process.
+    struct ScratchTarget(PlatformResolver, ScratchProcess);
 
-    impl TargetResolver for PictureTarget {
+    impl TargetResolver for ScratchTarget {
         fn resolve(&self, target: &str) -> TargetResolution {
             match self.0.resolve(target) {
                 TargetResolution::Resolved(grant)
@@ -2367,8 +2387,8 @@ mod desk {
         }
     }
 
-    pub fn run(baseline: bool, image: Option<(DeskImageArm, &Path)>) -> i32 {
-        let picture_only = image.is_some();
+    pub fn run(baseline: bool, arm: Option<(DeskArm, &Path)>) -> i32 {
+        let focused_arm = arm.is_some();
         // Both runs start the same way: AppKit first, then the capture warm-up,
         // with no ScreenCaptureKit use before AppKit. The baseline used to read
         // the window list before AppKit started, and only the baseline failed
@@ -2378,7 +2398,7 @@ mod desk {
         // session should report every check rather than stop at the first.
         let exclusion_failed = match desk_startup(
             cerebellum_macos::prepare_app_use_desk_probe,
-            || match (!picture_only).then(cerebellum_macos::probe_overlay_capture_exclusion) {
+            || match (!focused_arm).then(cerebellum_macos::probe_overlay_capture_exclusion) {
                 None => false,
                 Some(Ok(report)) => {
                     println!("PASS overlay_single_window_capture_excludes_preview_and_badge_patterns: {report}");
@@ -2415,7 +2435,7 @@ mod desk {
                 }
             }
         }
-        if !picture_only {
+        if !focused_arm {
             println!("{}", window_list_check("main_thread_after_appkit_startup"));
             println!(
                 "TIME BUDGET: allow about {} s (launch {} s, covering the window up to {} s, \
@@ -2447,7 +2467,7 @@ mod desk {
             return 2;
         };
         let helper = helper_binary(&executable).filter(|helper| helper.is_file());
-        let cursor_enabled = !baseline && !picture_only;
+        let cursor_enabled = !baseline && !focused_arm;
         if cursor_enabled && helper.is_none() {
             eprintln!(
                 "UNMEASURABLE: no {HELPER_BINARY} beside this example's build directory; build it \
@@ -2495,7 +2515,7 @@ mod desk {
                 return 2;
             }
         };
-        let mut scratch = match launch_scratch(&before, image.map(|(_, data)| data)) {
+        let mut scratch = match launch_scratch(&before, arm.map(|(_, data)| data)) {
             Ok(scratch) => scratch,
             Err(error) => {
                 eprintln!("UNMEASURABLE: cannot launch scratch TextEdit: {error}");
@@ -2520,7 +2540,7 @@ mod desk {
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             cerebellum_macos::with_app_use_desk_probe_run_loop(|| {
-                if !picture_only {
+                if !focused_arm {
                     for repeat in 1..=WINDOW_LIST_CHECK_REPEATS {
                         println!(
                             "{}",
@@ -2531,12 +2551,7 @@ mod desk {
                         );
                     }
                 }
-                runtime.block_on(measure(
-                    &scratch,
-                    person,
-                    baseline,
-                    image.map(|(arm, _)| arm),
-                ))
+                runtime.block_on(measure(&scratch, person, baseline, arm.map(|(arm, _)| arm)))
             })
         }));
         let cleaned_up = scratch.finish();
@@ -2558,7 +2573,7 @@ mod desk {
                 1
             }
         };
-        if baseline || picture_only || code == 2 {
+        if baseline || focused_arm || code == 2 {
             return code;
         }
         // The baseline needs TextEdit to itself, so it runs after the
@@ -2775,15 +2790,89 @@ mod desk {
         status
     }
 
-    /// Every phase against the scratch app. Returns the process exit code.
-    async fn measure(
+    async fn measure_typing_timing<F: std::future::Future<Output = Value>>(
         scratch: &Scratch,
         person: i32,
-        baseline: bool,
-        image_arm: Option<DeskImageArm>,
+        serve_type: impl FnOnce(Value) -> F,
     ) -> i32 {
-        let picture_only = image_arm.is_some();
-        for repeat in 1..=if picture_only {
+        use cerebellum_macos::keyboard_probe_timing;
+
+        if !cerebellum_computer::platform::input_route::private_route_review_bound()
+            || !cerebellum_macos::skylight_available()
+        {
+            eprintln!("UNMEASURABLE: the private SkyLight route is not available in this build");
+            return 2;
+        }
+        if scratch_ownership(&scratch.identity).is_err()
+            || cerebellum_macos::frontmost_process_id() != Some(person)
+        {
+            eprintln!("UNMEASURABLE: scratch ownership or the original foreground was lost");
+            return 2;
+        }
+
+        const TEXT: &str = "desk timing x";
+        let millis = |duration: Duration| duration.as_secs_f64() * 1_000.0;
+        keyboard_probe_timing::begin(scratch.pid());
+        let started = Instant::now();
+        let reply = serve_type(json!({"target": TEXTEDIT_BUNDLE, "text": TEXT})).await;
+        let call_elapsed = started.elapsed();
+        let records = keyboard_probe_timing::take();
+        let returned = records
+            .iter()
+            .filter(|post| post.returned && !post.recovery)
+            .count();
+        println!(
+            "RECORD typing summary {}",
+            json!({
+                "characters": TEXT.len(),
+                "nominal_character_interval_ms": cerebellum::budgets::TYPE_CHARACTER_INTERVAL_MS,
+                "call_ms": millis(call_elapsed),
+                "attempts": records.len(),
+                "returned_main_calls": returned,
+                "reply_posts_returned": reply["posts_returned"].as_u64(),
+                "outcome": reply["outcome"].as_str(),
+                "effect_status": reply["effect_status"].as_str(),
+                "target_fronted": reply["target_fronted"].as_bool(),
+            })
+        );
+        for (index, post) in records.iter().enumerate() {
+            println!(
+                "RECORD typing post {}",
+                json!({
+                    "index": index + 1,
+                    "offset_ms": millis(post.offset),
+                    "attempt_ms": millis(post.elapsed),
+                    "recovery": post.recovery,
+                    "returned": post.returned,
+                    "generation_reads_ms": post.generation_reads.map(|read| read.map(millis)),
+                    "enumerate_windows_ms": post.enumerate_windows.map(millis),
+                    "private_wrapper_ms": post.private_wrapper.map(millis),
+                    "skylight_post_ms": post.skylight_post.map(millis),
+                })
+            );
+        }
+        if returned != 2 * TEXT.len()
+            || records.len() != returned
+            || !records.iter().all(|post| {
+                post.skylight_post.is_some() && post.generation_reads.iter().all(Option::is_some)
+            })
+            || !records
+                .first()
+                .is_some_and(|post| post.enumerate_windows.is_some())
+            || reply["target_fronted"] != false
+            || cerebellum_macos::frontmost_process_id() != Some(person)
+            || scratch_ownership(&scratch.identity).is_err()
+        {
+            eprintln!("UNMEASURABLE: did not record a complete private background typing sequence");
+            return 2;
+        }
+        0
+    }
+
+    /// Every phase against the scratch app. Returns the process exit code.
+    async fn measure(scratch: &Scratch, person: i32, baseline: bool, arm: Option<DeskArm>) -> i32 {
+        let focused_arm = arm.is_some();
+        for repeat in 1..=if focused_arm {
             0
         } else {
             WINDOW_LIST_CHECK_REPEATS
@@ -2826,11 +2915,11 @@ mod desk {
         // `agent_cursor: true` for the measured run, `false` for the
         // baseline; a plane's cursor starts disabled.
         let cursor = plane.cursor();
-        if !baseline && !picture_only {
+        if !baseline && !focused_arm {
             cursor.enable(true);
         }
-        let resolver: Arc<dyn TargetResolver> = if picture_only {
-            Arc::new(PictureTarget(
+        let resolver: Arc<dyn TargetResolver> = if focused_arm {
+            Arc::new(ScratchTarget(
                 PlatformResolver::new(),
                 scratch.identity.process,
             ))
@@ -2878,7 +2967,7 @@ mod desk {
         let _ = cerebellum_macos::take_window_list_errors_for_probe();
         let started = Instant::now();
         let read = loop {
-            if picture_only && scratch_ownership(&scratch.identity).is_err() {
+            if focused_arm && scratch_ownership(&scratch.identity).is_err() {
                 eprintln!(
                     "UNMEASURABLE: the scratch document is no longer the only TextEdit window"
                 );
@@ -2892,7 +2981,7 @@ mod desk {
                 break read;
             }
             if started.elapsed() > LAUNCH_WAIT {
-                if picture_only {
+                if focused_arm {
                     eprintln!("UNMEASURABLE: the scratch window never answered a read");
                     return 2;
                 }
@@ -2906,7 +2995,7 @@ mod desk {
         };
         // A freshly launched app may have taken the front; give it back.
         if cerebellum_macos::frontmost_process_id() != Some(person) {
-            if picture_only {
+            if focused_arm {
                 eprintln!("UNMEASURABLE: the original foreground application is not in front");
                 return 2;
             }
@@ -2918,7 +3007,7 @@ mod desk {
                 json!({"target": TEXTEDIT_BUNDLE, "include_image": true, "bring_to_front": true}),
             )
         };
-        if matches!(image_arm, Some(DeskImageArm::DockOverlay)) {
+        if matches!(arm, Some(DeskArm::DockOverlay)) {
             return dock_overlay_probe::run(
                 target_pid,
                 person,
@@ -2958,7 +3047,11 @@ mod desk {
         // Moving a window is the person's input; the fronting idle gate
         // wants a quiet second before it fronts anything.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if let Some(DeskImageArm::CoveredPicture { sample_overlap }) = image_arm {
+        if matches!(arm, Some(DeskArm::TypingTiming)) {
+            return measure_typing_timing(scratch, person, |args| serve("computer.type", args))
+                .await;
+        }
+        if let Some(DeskArm::CoveredPicture { sample_overlap }) = arm {
             return measure_pictures(scratch, person, sample_overlap, fronted_read).await;
         }
         let mut report = Report { failed: false };
