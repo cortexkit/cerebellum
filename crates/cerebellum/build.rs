@@ -16,8 +16,25 @@ fn main() {
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
+    bind_macos_ability_readers_review();
 
     build_provenance::bind();
+}
+
+fn bind_macos_ability_readers_review() {
+    const KEY: &str = "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION";
+    println!("cargo:rerun-if-env-changed={KEY}");
+    println!("cargo:rustc-check-cfg=cfg(macos_ability_readers_reviewed)");
+    let revision = std::env::var(KEY).unwrap_or_default();
+    let revision = revision.trim();
+    assert!(
+        !revision.starts_with("desk-check-only/")
+            || std::env::var("PROFILE").as_deref() != Ok("release"),
+        "{KEY}: desk-check-only/ values must not be used in a release build"
+    );
+    if !revision.is_empty() {
+        println!("cargo:rustc-cfg=macos_ability_readers_reviewed");
+    }
 }
 
 fn bind_ability_package_host_review() {

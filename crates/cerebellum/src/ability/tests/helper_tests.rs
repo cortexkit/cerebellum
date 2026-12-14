@@ -472,8 +472,52 @@ async fn helper_peer_verification_error_refuses_every_request_and_reaps() {
 }
 
 #[tokio::test]
+async fn probed_macos_13_keeps_contacts_available_without_starting_pim_for_other_tokens() {
+    let (mut planes, fake) = fixture_helper(Config::default());
+    Arc::get_mut(&mut planes.management)
+        .unwrap()
+        .abilities
+        .macos_14_or_newer = macos_14_or_newer(Ok(13));
+
+    for token in [Token::Calendar, Token::Reminders] {
+        assert_refusal(
+            &reserved(&planes, setup_request(token)).await,
+            "os_unsupported",
+        );
+    }
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+
+    let description = body(&reserved(&planes, json!({"method":DESCRIBE})).await);
+    let tokens = description["tokens"].as_array().unwrap();
+    for token in [Token::Calendar, Token::Reminders] {
+        let entry = tokens
+            .iter()
+            .find(|row| row["token"] == token.as_str())
+            .unwrap();
+        assert_eq!(entry["unavailable_reason"], "os_unsupported");
+    }
+    let contacts = tokens
+        .iter()
+        .find(|row| row["token"] == Token::Contacts.as_str())
+        .unwrap();
+    assert_eq!(contacts["available"], true);
+    {
+        let frames = fake.frames.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!(frames.contains(&json!({"method":"status", "tokens":[Token::Contacts]})));
+        assert!(
+            frames.contains(&json!({"method":"status", "tokens":[Token::Messages, Token::Mail]}))
+        );
+    }
+    assert_eq!(
+        body(&reserved(&planes, setup_request(Token::Contacts)).await),
+        json!({"state":"granted"})
+    );
+}
+
+#[tokio::test]
 async fn helper_peer_verification_describe_preserves_os_unsupported() {
-    for macos_14_or_newer in [true, false] {
+    for (major, version_supported) in [(14, true), (13, false)] {
         let (mut planes, fake) = fixture_helper(Config {
             unverified_at: Some("status"),
             ..Default::default()
@@ -481,7 +525,7 @@ async fn helper_peer_verification_describe_preserves_os_unsupported() {
         Arc::get_mut(&mut planes.management)
             .unwrap()
             .abilities
-            .macos_14_or_newer = macos_14_or_newer;
+            .macos_14_or_newer = macos_14_or_newer(Ok(major));
         let description = body(&reserved(&planes, json!({"method":DESCRIBE})).await);
         let tokens = description["tokens"].as_array().unwrap();
         assert_eq!(tokens.len(), 5);
@@ -497,7 +541,7 @@ async fn helper_peer_verification_describe_preserves_os_unsupported() {
                 .find(|row| row["token"] == token.as_str())
                 .unwrap();
             let reason =
-                if !macos_14_or_newer && matches!(token, Token::Calendar | Token::Reminders) {
+                if !version_supported && matches!(token, Token::Calendar | Token::Reminders) {
                     "os_unsupported"
                 } else {
                     "helper_unverified"
@@ -517,7 +561,7 @@ async fn helper_peer_verification_describe_preserves_os_unsupported() {
             .unwrap();
         assert_eq!(
             pim["tokens"],
-            if macos_14_or_newer {
+            if version_supported {
                 json!([Token::Calendar, Token::Reminders, Token::Contacts])
             } else {
                 json!([Token::Contacts])

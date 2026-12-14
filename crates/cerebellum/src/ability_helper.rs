@@ -40,6 +40,11 @@ pub trait Launcher: Send + Sync + 'static {
         kind: UnitKind,
         path: &'a Path,
     ) -> HelperFuture<'a, io::Result<Box<dyn Process>>>;
+
+    #[cfg(all(test, target_os = "macos"))]
+    fn launcher_type(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
 }
 
 /// Dropping a process must close its channel and arrange child cleanup even if
@@ -96,6 +101,11 @@ pub(crate) struct Manager {
 }
 
 impl Manager {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn uses_launcher<L: Launcher>(&self) -> bool {
+        self.launcher.launcher_type() == std::any::TypeId::of::<L>()
+    }
+
     #[cfg(test)]
     pub(crate) fn new(kind: UnitKind, commit: String, launcher: Arc<dyn Launcher>) -> Self {
         let directory = std::env::current_exe()
