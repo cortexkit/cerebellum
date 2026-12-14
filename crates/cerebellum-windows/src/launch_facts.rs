@@ -61,6 +61,20 @@ impl SuspendedProcess {
         }
         Ok(self.process.take().expect("owned suspended process"))
     }
+
+    /// Terminate and wait on the process object returned by CreateProcessW,
+    /// never on a handle reopened by PID. Drop retries termination if the
+    /// exit cannot be confirmed within the wait.
+    pub fn terminate_and_wait(mut self, timeout_ms: u32) -> io::Result<()> {
+        let process = self.process();
+        let terminate = process.terminate();
+        if process.wait_for_exit_signal(timeout_ms)? {
+            self.process.take();
+            return Ok(());
+        }
+        terminate?;
+        Err(io::ErrorKind::TimedOut.into())
+    }
 }
 
 impl Drop for SuspendedProcess {

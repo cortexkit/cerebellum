@@ -207,6 +207,11 @@ where
             return json!({"outcome":"cancelled"});
         }
         let work = super::quarantine::CallWork::current();
+        #[cfg(windows)]
+        let resume_gate = (native_windows_app(&app) && running.is_none() && request.url.is_none())
+            .then(|| windows::ResumeGate::prepare(work.terminal.clone(), context.cancel.clone()));
+        #[cfg(windows)]
+        let guarded_windows_launch = resume_gate.is_some();
         let conversation_key = context.identity.conversation_key.clone();
         let token = {
             use cerebellum_computer::audit::{
@@ -226,8 +231,9 @@ where
                 Ok(reservation) => reservation,
                 Err(_) => return read_audit_unavailable_reply(),
             };
-            // The computer gate point for a launch: once the call has been
-            // answered, no application is opened.
+            // Audit the launch before entering the platform. For a new native
+            // Windows launch, a second boundary protects the suspended child's
+            // transition to a runnable application.
             if !work.begin_mutation() {
                 let _ = audit
                     .finalize_rejected(reservation, br#"{"outcome":"dispatch_stopped"}"#.to_vec());
@@ -294,6 +300,10 @@ where
                 // out of history, while still counting a worker failure after the
                 // platform was asked to open the app as a real launch attempt.
                 launch_started.store(true, Ordering::Release);
+                #[cfg(windows)]
+                if let Some(gate) = &resume_gate {
+                    return source.open_app_with_resume_gate(&launching, bounds, gate);
+                }
                 if let Some(url) = url {
                     source.open_app_url(&launching, &url, bounds)
                 } else {
@@ -354,6 +364,8 @@ where
                 | OpenAppError::ElevationRequired
                 | OpenAppError::IdentityMismatch,
             ) => {}
+            #[cfg(windows)]
+            Err(OpenAppError::StoppedBeforeResume) => {}
         }
         let mut reply = match opened {
             Ok(opened) => json!({
@@ -386,10 +398,16 @@ where
                 "outcome":"launch_failed", "detail":{"reason":"target_elevated"},
                 "remedy":"The application requires elevation. Nothing was started."
             }),
+            #[cfg(windows)]
+            Err(OpenAppError::IdentityMismatch) if guarded_windows_launch => {
+                crate::terminal_arbiter::windows_launch::image_refusal_reply()
+            }
             Err(OpenAppError::IdentityMismatch) => json!({
                 "outcome":"launch_failed", "detail":{"reason":"identity_indeterminate"},
                 "remedy":"The launched application identity could not be confirmed. A process may have started; use list_apps before retrying."
             }),
+            #[cfg(windows)]
+            Err(OpenAppError::StoppedBeforeResume) => json!({"outcome":"cancelled", "attempts":0}),
         };
         // Foreground mode brings the opened application to the front through
         // the same one-way front and guards every action uses: once a running
@@ -464,9 +482,17 @@ where
                 None => limit.to_owned(),
             });
         }
-        // Only app and outcome go into the journal: no path, window content,
-        // request text, pid or frontmost state is copied there.
+        // Record app, outcome and definite no-resume evidence, not the path,
+        // window content, request text, PID or frontmost state.
         let summary = json!({"app":{"name":app.name,"bundle_identity":app.bundle_identity},"outcome":reply["outcome"]});
+        #[cfg(windows)]
+        let summary = if matches!(opened, Err(OpenAppError::StoppedBeforeResume)) {
+            let mut summary = summary;
+            summary["detail"] = json!({"dispatched": false, "step": "dispatch"});
+            summary
+        } else {
+            summary
+        };
         if cerebellum_computer::audit::lock_audit(&self.audit)
             .finalize_dispatched(
                 token,

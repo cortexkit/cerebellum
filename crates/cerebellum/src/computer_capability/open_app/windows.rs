@@ -1,12 +1,48 @@
 use super::{AppStateSource, InstalledApp, ResolvedInstalled, Value};
 use crate::computer_capability::{fronting::Fronting, target_resolution::names_in_part};
-use cerebellum_computer::app_state::source::{AppStateReadError, RunningAppInstance};
+use cerebellum_computer::app_state::source::{
+    AppStateReadError, RunningAppInstance, WindowsLaunchGate,
+};
 use cerebellum_computer::platform::windows::{fronting::BackgroundForeground, identity::Principal};
 use serde_json::json;
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Instant;
 
 const SESSION_WRITABLE_REMEDY: &str = "Can't be opened from the app list. Ask the person to start it; once it runs, it can be approved for this session.";
+
+pub(super) struct ResumeGate {
+    terminal: Option<Arc<crate::TerminalArbiter>>,
+    cancel: crate::CancelHandle,
+}
+
+impl ResumeGate {
+    pub(super) fn prepare(
+        terminal: Option<Arc<crate::TerminalArbiter>>,
+        cancel: crate::CancelHandle,
+    ) -> Self {
+        if let Some(terminal) = &terminal {
+            terminal.prepare_windows_launch();
+        }
+        Self { terminal, cancel }
+    }
+}
+
+impl WindowsLaunchGate for ResumeGate {
+    fn refuse_image(&self) {
+        if let Some(terminal) = &self.terminal {
+            terminal.refuse_windows_launch_image();
+        }
+    }
+
+    fn begin_resume(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && self
+                .terminal
+                .as_ref()
+                .is_none_or(|terminal| terminal.begin_windows_resume())
+    }
+}
 
 pub(super) fn consent_name(app: &InstalledApp) -> String {
     match app.bundle_identity.parse::<Principal>() {

@@ -136,6 +136,8 @@ pub(crate) async fn scope<F: std::future::Future>(cancel: CancelHandle, future: 
             tokio::select! {
                 result = &mut future => result,
                 _ = grants.invalidated() => {
+                    #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+                    cerebellum_windows::desk_note!("grant_enforcement.cancel", "tracked grant watcher requested cancellation");
                     cancel.cancel();
                     future.await
                 },

@@ -1252,6 +1252,8 @@ pub(crate) struct TerminalState {
     pub(crate) chosen: Option<Frame>,
     pub(crate) cause: Option<TerminalCause>,
     pub(crate) possibly_dispatched: bool,
+    #[cfg(any(windows, test))]
+    windows_launch: windows_launch::WindowsLaunch,
     reply_finalized: bool,
     step: CallStep,
     release: Option<ReleaseJob>,
@@ -1275,6 +1277,8 @@ mod late_fronting;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) mod probe_timing;
 pub(crate) mod restore_preparation;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_launch;
 #[cfg(test)]
 pub(crate) use late_fronting::hold_watch_for_test;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -1320,6 +1324,8 @@ impl TerminalArbiter {
                 chosen: None,
                 cause: None,
                 possibly_dispatched: false,
+                #[cfg(any(windows, test))]
+                windows_launch: windows_launch::WindowsLaunch::OtherCall,
                 reply_finalized: false,
                 step: CallStep::Admission,
                 release: None,
@@ -1631,10 +1637,22 @@ impl TerminalArbiter {
         for watcher in std::mem::take(&mut state.reply_watchers) {
             let _ = watcher.send(result.is_none());
         }
-        state.possibly_dispatched = dispatched || committed;
+        let possible = dispatched || committed;
+        // Keep the audit evidence above. A suspended Windows creation is an
+        // audited act even though it has not yet run the application.
+        #[cfg(any(windows, test))]
+        let possible = state.windows_launch.may_have_resumed().unwrap_or(possible);
+        state.possibly_dispatched = possible;
         state.chosen = Some(result.unwrap_or_else(|| {
-            let possible = dispatched || committed;
-            let body = if possible {
+            #[cfg(any(windows, test))]
+            let image_refusal = (matches!(cause, TerminalCause::Cancelled)
+                && state.windows_launch == windows_launch::WindowsLaunch::ImageRefused)
+                .then(windows_launch::image_refusal_reply);
+            #[cfg(not(any(windows, test)))]
+            let image_refusal: Option<Value> = None;
+            let body = if let Some(refusal) = image_refusal {
+                refusal
+            } else if possible {
                 // Consent can be the last checkpoint even after its approval
                 // starts a mutation. The gate/witness is stronger evidence:
                 // never describe a possibly dispatched action as still queued

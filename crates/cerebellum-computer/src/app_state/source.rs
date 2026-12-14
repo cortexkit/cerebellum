@@ -870,16 +870,43 @@ pub trait AppStateSource: Send + Sync {
         Err(OpenAppError::Failed)
     }
 
-    /// Launch independently of this module's lifetime, without activation
-    /// requested. On Windows a Win32 child uses the user's environment but
-    /// inherits neither handles nor job membership. Bound the waits for the
-    /// process and its first eligible window.
+    /// Launch without requesting activation. Bound the waits for the process
+    /// and its first eligible window.
     fn open_app(
         &self,
         _app: &InstalledApp,
         _bounds: OpenAppBounds,
     ) -> Result<OpenedApp, OpenAppError> {
         Err(OpenAppError::Failed)
+    }
+
+    /// Launch a new app in the same Windows job object as the cerebellum
+    /// process. Check the call's gate before making the child runnable.
+    #[cfg(windows)]
+    fn open_app_with_resume_gate(
+        &self,
+        _app: &InstalledApp,
+        _bounds: OpenAppBounds,
+        _gate: &dyn WindowsLaunchGate,
+    ) -> Result<OpenedApp, OpenAppError> {
+        Err(OpenAppError::Failed)
+    }
+}
+
+/// A new Windows launch can refuse the image or ask to make its initial
+/// thread runnable. The call serializes these decisions with its stop.
+#[cfg(any(windows, test))]
+pub trait WindowsLaunchGate {
+    fn refuse_image(&self);
+    fn begin_resume(&self) -> bool;
+}
+
+#[cfg(windows)]
+impl WindowsLaunchGate for crate::dispatch::OpenGate {
+    fn refuse_image(&self) {}
+
+    fn begin_resume(&self) -> bool {
+        true
     }
 }
 
@@ -988,6 +1015,8 @@ pub enum OpenAppError {
     RunningChanged,
     ElevationRequired,
     IdentityMismatch,
+    #[cfg(any(windows, test))]
+    StoppedBeforeResume,
 }
 
 /// The reader for a platform with none: every read is refused by name.

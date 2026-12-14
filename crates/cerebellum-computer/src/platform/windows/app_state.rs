@@ -867,11 +867,20 @@ impl AppStateSource for WindowsAppStateSource {
         app: &InstalledApp,
         bounds: OpenAppBounds,
     ) -> Result<OpenedApp, OpenAppError> {
+        self.open_app_with_resume_gate(app, bounds, &crate::dispatch::OpenGate)
+    }
+
+    fn open_app_with_resume_gate(
+        &self,
+        app: &InstalledApp,
+        bounds: OpenAppBounds,
+        gate: &dyn WindowsLaunchGate,
+    ) -> Result<OpenedApp, OpenAppError> {
         let inventory = cerebellum_windows::desk_step!(
             "launch.pre_create.admitted_launch_inventory",
             self.launch.as_ref().ok_or(OpenAppError::Failed)
         )?;
-        super::launch::open(inventory, app, bounds, self.app_blocked)
+        super::launch::open(inventory, app, bounds, self.app_blocked, gate)
     }
 
     fn opened_running_app(
