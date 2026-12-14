@@ -333,10 +333,9 @@ const OWNER_GONE_AFTER_MS: u64 =
 /// fronts and the call's terminal cleanup. The worker's bracket thread is its
 /// one owner: it makes the one restore decision ([`RestoreCell::decide`])
 /// once its front is over and any held input released. Terminal cleanup
-/// never restores: it stops a front not yet requested, or waits, bounded,
-/// for the owner's decision ([`RestoreCell::await_owner`]). A restore after
-/// the call returned is only ever the late watch's, once the owner handed
-/// the obligation to it. The front attempt and the front's bound live in the
+/// does not make that decision: it stops a front not yet requested, or waits,
+/// bounded, for the owner ([`RestoreCell::await_owner`]). The late handoff
+/// owns any subsequent focus work. The front attempt and its bound live in the
 /// obligation's [`crate::computer::dispatch::CutoffGate`]. The fronting lock
 /// is released when the decision completes, unless a picture read or the
 /// late watch still needs it.
@@ -1439,6 +1438,14 @@ impl TerminalArbiter {
     }
 
     pub(crate) fn start_late_fronting(&self, restore: Option<&Arc<RestoreCell>>) {
+        self.handoff_late_fronting(restore, None);
+    }
+
+    fn handoff_late_fronting(
+        &self,
+        restore: Option<&Arc<RestoreCell>>,
+        delivery: Option<late_fronting::Delivery>,
+    ) {
         let (cell, cause) = {
             let state = self.state.lock().unwrap();
             (
@@ -1458,7 +1465,9 @@ impl TerminalArbiter {
             let weak = Arc::downgrade(&cell);
             let start = move || {
                 if let Some(cell) = weak.upgrade() {
-                    late_fronting::start(&cell, request, domain, namespace, cause, recorder);
+                    late_fronting::handoff(
+                        &cell, request, domain, namespace, cause, recorder, delivery,
+                    );
                 }
             };
             let mut inner = cell.inner();
@@ -2026,7 +2035,11 @@ pub(crate) async fn run_arbitrated_route(
         if let Some(release_job) = unsettled_release {
             detach_release(release_job, &planes);
         }
-        terminal.start_late_fronting(restore.as_ref());
+        let receipt = restore.as_ref().map(|cell| {
+            let (receipt, flushed) = tokio::sync::oneshot::channel();
+            terminal.handoff_late_fronting(Some(cell), Some(late_fronting::Delivery::new(flushed)));
+            receipt
+        });
         if let Some(held) = held {
             chosen = rebuild_body(chosen, |body| {
                 if body["outcome"] == "dispatch_outcome_unknown" {
@@ -2050,6 +2063,7 @@ pub(crate) async fn run_arbitrated_route(
             // Remove its pending delivery deadline so it cannot kill unrelated
             // routes. Queued browser calls that produced Error(cancelled) above
             // still send that frame and await the writer's flush acknowledgement.
+            drop(receipt);
             planes.egress_deadlines.delivered(&[request]);
             if let Some(mut pending) = pending {
                 if let Some(ticket) = pending.ticket.take() {
@@ -2060,14 +2074,21 @@ pub(crate) async fn run_arbitrated_route(
                     .await;
                 }
             }
-        } else if let Some(mut pending) = pending {
-            let _ = tokio::time::timeout_at(
-                connection_end,
-                forward_recording_reply(chosen, &mut pending, &writer, &planes),
-            )
-            .await;
         } else {
-            let _ = tokio::time::timeout_at(connection_end, send(&writer, chosen)).await;
+            if let Some(receipt) = receipt {
+                planes.egress_deadlines.track_reply_flush(&chosen, receipt);
+            }
+            let queued = tokio::time::timeout_at(connection_end, async {
+                if let Some(mut pending) = pending {
+                    forward_recording_reply(chosen, &mut pending, &writer, &planes).await
+                } else {
+                    send(&writer, chosen).await
+                }
+            })
+            .await;
+            if !matches!(queued, Ok(Ok(()))) {
+                planes.egress_deadlines.abandon_reply_flush(request);
+            }
         }
     } else {
         if let Some(cell) = restore {
@@ -3224,6 +3245,8 @@ mod restore_slot_tests {
         requested_at: Vec<std::time::Instant>,
         focus_delay: Option<Duration>,
         focus_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        #[cfg(target_os = "linux")]
+        x11: bool,
         /// Release and restore steps in the order they happened.
         log: Vec<&'static str>,
     }
@@ -3245,6 +3268,8 @@ mod restore_slot_tests {
             requested_at: Vec::new(),
             focus_delay: None,
             focus_gate: None,
+            #[cfg(target_os = "linux")]
+            x11: false,
             log: Vec::new(),
         }))
     }
@@ -3252,6 +3277,56 @@ mod restore_slot_tests {
     struct FakeHost(SharedScreen);
 
     impl RestoreHost for FakeHost {
+        #[cfg(target_os = "linux")]
+        fn restore_x11(
+            &mut self,
+            _: bool,
+            permit: &mut dyn FnMut() -> bool,
+        ) -> Option<cerebellum_computer::platform::linux::input::bracket::X11RestoreDecision>
+        {
+            use cerebellum_computer::platform::linux::input::bracket::X11RestoreDecision;
+            let screen = self.0.lock().unwrap();
+            screen.x11.then(|| {
+                assert!(!permit());
+                X11RestoreDecision {
+                    outcome: crate::computer::dispatch::RestoreOutcome {
+                        restore: RestoreStatus::Failed {
+                            left_in_front: Some(TARGET),
+                        },
+                        person_input_during_fronting: false,
+                        input_coverage_unavailable: false,
+                        finished_at_ms: screen.now,
+                        restore_ms: None,
+                    },
+                    late: true,
+                    remedy: None,
+                }
+            })
+        }
+
+        #[cfg(target_os = "linux")]
+        fn watch_late_x11(
+            &mut self,
+            bound: Duration,
+            stopped: &dyn Fn() -> bool,
+        ) -> Option<cerebellum_computer::platform::linux::input::bracket::LateRestore> {
+            use cerebellum_computer::platform::linux::input::bracket::{
+                LateRestore, LateRestoreStatus,
+            };
+            assert!(self.0.lock().unwrap().x11);
+            let status = if !stopped() && self.now_ms() < bound.as_millis() as u64 {
+                self.request_front(PREVIOUS);
+                LateRestoreStatus::Restored
+            } else {
+                LateRestoreStatus::Stale
+            };
+            Some(LateRestore {
+                target: TARGET,
+                previous: Some(PREVIOUS),
+                status,
+            })
+        }
+
         fn now_ms(&mut self) -> u64 {
             self.0.lock().unwrap().now
         }
@@ -3403,6 +3478,238 @@ mod restore_slot_tests {
         (cell, gate, deadline)
     }
 
+    struct PausedFlush {
+        began: Option<tokio::sync::oneshot::Sender<()>>,
+        finish: Option<tokio::sync::oneshot::Receiver<()>>,
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl tokio::io::AsyncWrite for PausedFlush {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if let Some(began) = self.began.take() {
+                let _ = began.send(());
+            }
+            let Some(finish) = &mut self.finish else {
+                return std::task::Poll::Ready(Ok(()));
+            };
+            let result = std::future::Future::poll(std::pin::Pin::new(finish), cx);
+            if result.is_ready() {
+                self.finish = None;
+            }
+            result.map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn late_reply_fixture(
+        shared: &SharedScreen,
+        recorder: &Arc<tokio::sync::Notify>,
+        suppress: bool,
+    ) -> Planes {
+        let inputs = Mutex::new(Some((Arc::clone(shared), Arc::clone(recorder))));
+        let mut planes = crate::tests::management_bound_planes(1, 1);
+        planes.route_test_handler = Some(Arc::new(move || {
+            let (shared, recorder) = inputs.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                let terminal = TerminalArbiter::current().unwrap();
+                terminal.set_late_fronting_recorder(Arc::new(move |_| recorder.notify_one()));
+                let (cell, gate, _) = bounded_cell(
+                    &terminal,
+                    &shared,
+                    &Arc::new(AtomicUsize::new(0)),
+                    Duration::ZERO,
+                    Duration::ZERO,
+                );
+                cell.front_confirmed();
+                let past = std::time::Instant::now() - Duration::from_millis(1);
+                gate.set_bound(past, past);
+                assert!(matches!(
+                    cell.decide().restore,
+                    RestoreStatus::Failed { .. }
+                ));
+                assert!(shared.lock().unwrap().requests.is_empty());
+                let (ty, body) = if suppress {
+                    // A route closed before dispatch owes no response.
+                    (FrameType::Error, br#"{"outcome":"route_closed"}"#.to_vec())
+                } else {
+                    (FrameType::Response, br#"{"outcome":"ok"}"#.to_vec())
+                };
+                let reply =
+                    Frame::build_with_version(PROTOCOL_VERSION, ty, control_flags(), 1, 1, 1, body)
+                        .unwrap();
+                assert!(terminal.complete(reply));
+            })
+        }));
+        planes
+    }
+
+    async fn queue_late_reply(
+        planes: &Planes,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), ModuleError>>,
+        tokio::sync::oneshot::Sender<()>,
+        Value,
+    ) {
+        let (tx, rx) = mpsc::channel(8);
+        let (began, flushing) = tokio::sync::oneshot::channel();
+        let (flushed, finish) = tokio::sync::oneshot::channel();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer = tokio::spawn(crate::egress::drain_writer(
+            PausedFlush {
+                began: Some(began),
+                finish: Some(finish),
+                bytes: Arc::clone(&bytes),
+            },
+            rx,
+            Arc::clone(&planes.egress_deadlines),
+        ));
+        handle_frame(request(), &tx, planes).await.unwrap();
+        tokio::time::timeout(crate::test_support::HANG_GUARD, flushing)
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = std::mem::take(&mut *bytes.lock().unwrap());
+        let reply = subc_transport::read_frame(&mut bytes.as_slice())
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            writer,
+            flushed,
+            serde_json::from_slice(&reply.body).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_queued_terminal_reply_does_not_start_the_late_restore_until_flushed() {
+        assert_restore_waits_for_flush(screen(true), "the restore was handed off").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_queued_terminal_reply_does_not_start_the_x11_watch_until_flushed() {
+        let shared = screen(true);
+        shared.lock().unwrap().x11 = true;
+        assert_restore_waits_for_flush(
+            shared,
+            cerebellum_computer::platform::linux::input::bracket::HANDED_OFF_REMEDY,
+        )
+        .await;
+    }
+
+    async fn assert_restore_waits_for_flush(shared: SharedScreen, expected_remedy: &str) {
+        let recorder = Arc::new(tokio::sync::Notify::new());
+        let planes = late_reply_fixture(&shared, &recorder, false);
+        let (writer, flushed, reply) = queue_late_reply(&planes).await;
+        assert_eq!(reply["outcome"], "restore_failed");
+        assert_eq!(reply["fronting"]["restore"], "failed");
+        assert!(
+            reply["remedy"].as_str().unwrap().contains(expected_remedy),
+            "{reply}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), recorder.notified())
+                .await
+                .is_err(),
+            "the late restore ran before the terminal reply was flushed"
+        );
+        flushed.send(()).unwrap();
+        tokio::time::timeout(crate::test_support::HANG_GUARD, recorder.notified())
+            .await
+            .unwrap();
+        assert_eq!(shared.lock().unwrap().requests, [PREVIOUS]);
+        writer.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_flush_runs_one_bounded_restore_without_starting_the_watch() {
+        let shared = screen(true);
+        let recorder = Arc::new(tokio::sync::Notify::new());
+        let planes = late_reply_fixture(&shared, &recorder, false);
+        let (writer, flushed, _) = queue_late_reply(&planes).await;
+        drop(flushed);
+        assert!(writer.await.unwrap().is_err());
+        tokio::time::timeout(crate::test_support::HANG_GUARD, recorder.notified())
+            .await
+            .unwrap();
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.requests, [PREVIOUS]);
+        assert!(
+            shared.now < budgets::LATE_ACTIVATION_WATCH_MS,
+            "ran the whole watch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_suppressed_reply_runs_one_bounded_restore_without_starting_the_watch() {
+        let shared = screen(true);
+        let recorder = Arc::new(tokio::sync::Notify::new());
+        let planes = late_reply_fixture(&shared, &recorder, true);
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_frame(request(), &tx, &planes).await.unwrap();
+        tokio::time::timeout(crate::test_support::HANG_GUARD, recorder.notified())
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err(), "the closed route sent a reply");
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.requests, [PREVIOUS]);
+        assert!(
+            shared.now < budgets::LATE_ACTIVATION_WATCH_MS,
+            "ran the whole watch"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stall_cleanup_owns_the_restore_even_if_flush_then_succeeds() {
+        let shared = screen(true);
+        let recorder = Arc::new(tokio::sync::Notify::new());
+        let planes = late_reply_fixture(&shared, &recorder, false);
+        let (writer, flushed, _) = queue_late_reply(&planes).await;
+        let stall = budgets::LATE_ACTIVATION_WATCH_MS - crate::computer::dispatch::RESTORE_WAIT_MS;
+        shared.lock().unwrap().now = stall;
+        tokio::time::advance(Duration::from_millis(stall)).await;
+        let until = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+        let done = recorder.notified();
+        tokio::pin!(done);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut done => break,
+                () = tokio::task::yield_now() => assert!(std::time::Instant::now() < until),
+            }
+        }
+        assert_eq!(shared.lock().unwrap().requests, [PREVIOUS]);
+        // A second watcher would try to restore this second landing.
+        shared.lock().unwrap().frontmost = Some(TARGET);
+        flushed.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), recorder.notified())
+                .await
+                .is_err(),
+            "flush launched a watcher after the stall cleanup had claimed the restore"
+        );
+        assert_eq!(shared.lock().unwrap().requests, [PREVIOUS]);
+    }
+
     #[test]
     fn abandon_leaves_the_lock_with_an_owner_inside_the_restore_decision() {
         let shared = screen(true);
@@ -3443,39 +3750,52 @@ mod restore_slot_tests {
         let shared = screen(true);
         let releases = Arc::new(AtomicUsize::new(0));
         let recorder_called = Arc::new(tokio::sync::Notify::new());
-        let inputs = Mutex::new(Some((
-            Arc::clone(&shared),
-            Arc::clone(&releases),
-            Arc::clone(&recorder_called),
-        )));
-        let mut planes = crate::tests::management_bound_planes(1, 1);
-        planes.route_test_handler = Some(Arc::new(move || {
-            let (shared, releases, recorder) = inputs.lock().unwrap().take().unwrap();
-            Box::pin(async move {
-                let terminal = TerminalArbiter::current().unwrap();
-                terminal.set_late_fronting_recorder(Arc::new(move |_| recorder.notify_one()));
-                let (cell, gate, _) = bounded_cell(
-                    &terminal,
-                    &shared,
-                    &releases,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                );
-                cell.front_confirmed();
-                let past = std::time::Instant::now() - Duration::from_millis(1);
-                gate.set_bound(past, past);
-                assert!(matches!(
-                    cell.decide().restore,
-                    RestoreStatus::Failed { .. }
-                ));
-                assert!(shared.lock().unwrap().requests.is_empty());
-            })
-        }));
-        let (tx, _rx) = mpsc::channel(8);
-        handle_frame(request(), &tx, &planes).await.unwrap();
+        let planes = crate::tests::management_bound_planes(1, 1);
+        let request = request();
+        let cancellation = planes.cancellations.register(request_id(&request));
+        let guard = Arc::new(planes.health.enter_request());
+        let terminal = Arc::new(TerminalArbiter::new(request));
+        let worker_screen = Arc::clone(&shared);
+        let recorder = Arc::clone(&recorder_called);
+        let worker = async move {
+            let terminal = TerminalArbiter::current().unwrap();
+            terminal.set_late_fronting_recorder(Arc::new(move |_| recorder.notify_one()));
+            let (cell, gate, _) = bounded_cell(
+                &terminal,
+                &worker_screen,
+                &releases,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            cell.front_confirmed();
+            let past = std::time::Instant::now() - Duration::from_millis(1);
+            gate.set_bound(past, past);
+            assert!(matches!(
+                cell.decide().restore,
+                RestoreStatus::Failed { .. }
+            ));
+            assert!(worker_screen.lock().unwrap().requests.is_empty());
+            Ok(())
+        };
+        let (_proxy, outgoing) = mpsc::channel(8);
+        let (writer, mut rx) = mpsc::channel(8);
+        let end = tokio::time::Instant::now() + crate::test_support::HANG_GUARD;
+        run_arbitrated_route(
+            worker,
+            outgoing,
+            writer,
+            planes,
+            cancellation,
+            guard,
+            terminal,
+            end,
+            end,
+        )
+        .await;
         tokio::time::timeout(crate::test_support::HANG_GUARD, recorder_called.notified())
             .await
             .expect("the terminal's no-reply path never started the watch");
+        assert!(rx.try_recv().is_err(), "the worker sent a reply");
         assert_eq!(shared.lock().unwrap().requests, [PREVIOUS]);
     }
 

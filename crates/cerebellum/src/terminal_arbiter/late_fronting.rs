@@ -1,4 +1,4 @@
-//! Bounded cleanup of one OS activation that outlived its action's reply.
+//! Bounded cleanup of one OS activation that outlived its action.
 //! The original reply stays failed: this task can restore focus, never finish
 //! or retry the refused action. The fronting lock moves here with the host.
 
@@ -192,13 +192,64 @@ pub(super) fn note_landing(target: u32, latency: u64) {
     LANDINGS.lock().unwrap().push((target, latency));
 }
 
-pub(super) fn start(
+pub(super) struct Delivery {
+    runtime: tokio::runtime::Handle,
+    flushed: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Delivery {
+    pub(super) fn new(flushed: tokio::sync::oneshot::Receiver<()>) -> Self {
+        Self {
+            runtime: tokio::runtime::Handle::current(),
+            flushed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Watch,
+    Cleanup,
+}
+
+fn launch(delivery: Option<Delivery>, remaining_ms: u64, job: impl FnOnce(Run) + Send + 'static) {
+    let Some(Delivery { runtime, flushed }) = delivery else {
+        // A worker that finishes without choosing a reply has no flush to await.
+        std::thread::spawn(move || job(Run::Watch));
+        return;
+    };
+    let cleanup_at = {
+        // The restore owner or a picture read may finish on a native thread.
+        let _entered = runtime.enter();
+        tokio::time::Instant::now()
+            + Duration::from_millis(
+                remaining_ms.saturating_sub(crate::computer::dispatch::RESTORE_WAIT_MS),
+            )
+    };
+    runtime.spawn(async move {
+        if matches!(
+            tokio::time::timeout_at(cleanup_at, flushed).await,
+            Ok(Ok(()))
+        ) {
+            std::thread::spawn(move || job(Run::Watch));
+        } else {
+            // A failed send still owes cleanup. A stalled flush also yields
+            // to cleanup before the original cutoff: returning the person's
+            // focus takes precedence over waiting for the reply. Both paths
+            // consume the same job, so a later flush cannot restore again.
+            tokio::task::spawn_blocking(move || job(Run::Cleanup));
+        }
+    });
+}
+
+pub(super) fn handoff(
     cell: &Arc<RestoreCell>,
     request: crate::egress::RequestId,
     domain: usize,
     route_namespace: usize,
     cause: Option<TerminalCause>,
     recorder: Option<LateFrontingRecorder>,
+    delivery: Option<Delivery>,
 ) {
     #[cfg(target_os = "linux")]
     let is_x11 = cell.inner().x11_late_pending;
@@ -219,9 +270,17 @@ pub(super) fn start(
         Some(TerminalCause::Cancelled) => request_stop(&stop, 1),
         _ => {}
     }
+    let remaining_ms = if delivery.is_some() {
+        budgets::LATE_ACTIVATION_WATCH_MS.saturating_sub(host.now_ms().saturating_sub(since))
+    } else {
+        0
+    };
     #[cfg(target_os = "linux")]
     if is_x11 {
-        x11::start(host, lock, request, route_namespace, stop, recorder);
+        let restore = x11::prepare(host, lock, request, route_namespace, stop, recorder);
+        // X11 uses one bounded routine for both modes. Its saved state decides
+        // whether to issue a restore or only confirm an earlier request.
+        launch(delivery, remaining_ms, move |_| restore());
         return;
     }
     let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -242,8 +301,8 @@ pub(super) fn start(
             },
         );
     }
-    // The watch now holds the host and the fronting lock: from here, and
-    // not before, a reply may say the restore was handed off to it.
+    // The handoff owns the host and lock even while delivery is pending.
+    // Only now may the reply say the restore was handed off.
     cell.inner().watch_holds = true;
     let target = cell.target_pid;
     let previous = cell.previous_pid;
@@ -254,7 +313,7 @@ pub(super) fn start(
         stop: Arc::clone(&stop),
         done,
     };
-    std::thread::spawn(move || {
+    launch(delivery, remaining_ms, move |run| {
         #[cfg(windows)]
         subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
         let _lock = lock;
@@ -280,14 +339,16 @@ pub(super) fn start(
             since,
             budgets::LATE_ACTIVATION_WATCH_MS,
             crate::computer::dispatch::LateWatch::WholeWindow { already_restored },
-            &|| stop.load(Ordering::Acquire) != 0,
+            &|| run == Run::Cleanup || stop.load(Ordering::Acquire) != 0,
         );
         let (mut restore, latency, input) =
             (ended.restore, ended.first_landing_ms, ended.person_input);
         let mut coverage_lost = ended.coverage_lost;
-        // Route close ends the task too, but first puts back a target that
-        // has already landed if observation still proves no person input.
-        if stop.load(Ordering::Acquire) == 2
+        // Closing the route or cleaning up without a flush does not wait for
+        // another landing. Put back a target already in front only if input
+        // observation still shows the person has not used it.
+        let reason = stop.load(Ordering::Acquire);
+        if (reason == 2 || (run == Run::Cleanup && reason == 0))
             && adapter.frontmost_pid() == Some(target)
             && !crate::computer::dispatch::hardware_input_since(
                 adapter.hardware_input_snapshot(),
@@ -301,7 +362,7 @@ pub(super) fn start(
                 since,
                 budgets::LATE_ACTIVATION_WATCH_MS,
                 crate::computer::dispatch::LateWatch::FirstAttempt,
-                &|| false,
+                &|| stop.load(Ordering::Acquire) == 1,
             );
             restore = last.restore;
             coverage_lost = last.coverage_lost;
