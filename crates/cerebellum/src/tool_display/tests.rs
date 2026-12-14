@@ -1366,6 +1366,11 @@ async fn ability_display_records_only_keep_the_outer_call_status() {
             Some("ability_changed"),
         ),
         (
+            json!({"outcome":"ability_deadline","effect_status":"effect_indeterminate"}),
+            "partial",
+            Some("effect_indeterminate"),
+        ),
+        (
             json!({"outcome":"dispatch_outcome_unknown","effect_status":"effect_indeterminate"}),
             "partial",
             Some("effect_indeterminate"),
@@ -1401,6 +1406,15 @@ async fn ability_display_records_only_keep_the_outer_call_status() {
         assert_eq!(write.body.len(), 4 + usize::from(reason.is_some()));
         assert!(valid_for_delivery(write));
     }
+}
+
+#[test]
+fn indeterminate_effect_overrides_an_ability_error_frame_code() {
+    let reply = json!({"code":"ability_off","effect_status":"effect_indeterminate"});
+    assert_eq!(
+        ability_outcome(&reply, true),
+        ("partial", Some("effect_indeterminate"))
+    );
 }
 
 #[tokio::test]

@@ -27,8 +27,14 @@ const BROWSER_ROW: &str = include_str!("../../resources/tool-views/browser-row.u
 const BROWSER_PAGE: &str = include_str!("../../resources/tool-views/browser-page.ui");
 const COMPUTER_ROW: &str = include_str!("../../resources/tool-views/computer-row.ui");
 const COMPUTER_PAGE: &str = include_str!("../../resources/tool-views/computer-page.ui");
-const ABILITY_ROW: &str = include_str!("../../resources/tool-views/ability-row.ui");
-const ABILITY_PAGE: &str = include_str!("../../resources/tool-views/ability-page.ui");
+const ABILITY_ROW: &str = concat!(
+    include_str!("../../resources/tool-views/ability-status.ui"),
+    include_str!("../../resources/tool-views/ability-row.ui"),
+);
+const ABILITY_PAGE: &str = concat!(
+    include_str!("../../resources/tool-views/ability-status.ui"),
+    include_str!("../../resources/tool-views/ability-page.ui"),
+);
 
 /// The tool catalog the templates are written against, as `occipital-check
 /// --catalog` prints it. Catalog 1.1 can change without changing our template

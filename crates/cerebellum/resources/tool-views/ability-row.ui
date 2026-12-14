@@ -1,8 +1,5 @@
-export const outcome = view.record.outcome
-export const reason = view.record.reason
-
-<ToolHeader icon="tool" title={input.ability} subtitle={input.action} truncate="middle" failed={outcome == "error"}>
+<ToolHeader icon="tool" title={input.ability} subtitle={input.action} truncate="middle" failed={outcome == "error" && !uncertain}>
 <Slot width="short">
-{outcome == "error" ? <Badge text="Refused" tone="danger" /> : outcome == "partial" ? <Badge text="Unknown" tone="warning" /> : outcome == "success" ? <Badge text="Done" tone="neutral" /> : outcome == "held" && reason == "consent" ? <Badge text="Asked you" tone="neutral" /> : null}
+{uncertain ? <Badge text="Unknown" tone="warning" /> : outcome == "error" ? <Badge text={errorStatus} tone="danger" /> : outcome == "success" ? <Badge text="Done" tone="neutral" /> : outcome == "held" && reason == "consent" ? <Badge text="Asked you" tone="neutral" /> : null}
 </Slot>
 </ToolHeader>

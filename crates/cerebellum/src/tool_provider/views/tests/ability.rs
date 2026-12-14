@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const CHECK: &str = include_str!("../../../../resources/tool-views/ability-check.json");
 
-const REFUSALS: &[&str] = &[
+const ERROR_REASONS: &[&str] = &[
     "ability_abi_violation",
     "ability_action_not_allowed",
     "ability_agent_required",
@@ -109,7 +109,11 @@ fn ability_templates_only_read_the_identity_and_display_status() {
 fn ability_samples_cover_the_literal_refusal_messages_and_keep_approved_text() {
     let check: Value = serde_json::from_str(CHECK).unwrap();
     assert_eq!(check["samples"], json!(samples()));
-    for reason in REFUSALS.iter().copied().chain(["effect_indeterminate"]) {
+    for reason in ERROR_REASONS
+        .iter()
+        .copied()
+        .chain(["effect_indeterminate"])
+    {
         assert!(
             ABILITY_PAGE.contains(&format!(r#"reason == "{reason}""#)),
             "{reason}"
@@ -136,6 +140,34 @@ fn ability_samples_cover_the_literal_refusal_messages_and_keep_approved_text() {
     ));
 }
 
+#[test]
+fn ability_status_only_calls_confirmed_admission_errors_refused() {
+    let (_, statuses) = ABILITY_PAGE.split_once("export const refused =\n").unwrap();
+    let (refused, statuses) = statuses.split_once("\nexport const timedOut = ").unwrap();
+    let (timed_out, _) = statuses.split_once('\n').unwrap();
+    for reason in ["ability_off", "ability_input_invalid", "consent_denied"] {
+        assert!(refused.contains(&format!(r#"reason == "{reason}""#)));
+    }
+    for reason in [
+        "ability_grant_required",
+        "ability_args_invalid",
+        "journal_unavailable",
+        "route_closed",
+        "module_draining",
+    ] {
+        assert!(!refused.contains(&format!(r#"reason == "{reason}""#)));
+    }
+    for reason in [
+        "ability_deadline",
+        "action_deadline_exceeded",
+        "ability_source_timeout",
+    ] {
+        assert!(timed_out.contains(&format!(r#"reason == "{reason}""#)));
+    }
+    assert!(ABILITY_ROW.contains(r#"{uncertain ? <Badge text="Unknown""#));
+    assert!(ABILITY_PAGE.contains(r#"export const status = uncertain ? "Unknown""#));
+}
+
 fn samples() -> Vec<Value> {
     let input = json!({
         "ability":"@example/ability-project-updates",
@@ -153,10 +185,11 @@ fn samples() -> Vec<Value> {
     };
     add("success", None);
     add("held", Some("consent"));
-    for reason in REFUSALS {
+    for reason in ERROR_REASONS {
         add("error", Some(reason));
     }
     add("partial", Some("effect_indeterminate"));
+    add("partial", Some("ability_off"));
     samples
 }
 

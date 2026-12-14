@@ -879,12 +879,13 @@ fn fields(plane: &str, args: &Value) -> Map<String, Value> {
 }
 
 fn ability_outcome(body: &Value, error_frame: bool) -> (&'static str, Option<&str>) {
+    // An outer reply can report an uncertain effect even if it also names
+    // what stopped the call. Failure does not establish that nothing happened.
+    if body["effect_status"] == "effect_indeterminate" || body["outcome"] == "effect_indeterminate"
+    {
+        return ("partial", Some("effect_indeterminate"));
+    }
     if !error_frame {
-        if body["effect_status"] == "effect_indeterminate"
-            || body["outcome"] == "effect_indeterminate"
-        {
-            return ("partial", Some("effect_indeterminate"));
-        }
         // A successful ability reply names the ability and action without an
         // outcome. The result belongs to the ability and never classifies the call.
         if body.get("outcome").is_none()

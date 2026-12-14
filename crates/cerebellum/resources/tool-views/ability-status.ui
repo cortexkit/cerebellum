@@ -1,0 +1,41 @@
+export const outcome = view.record.outcome
+export const reason = view.record.reason
+export const uncertain = outcome == "partial" || reason == "effect_indeterminate" || reason == "outcome_unknown"
+
+export const refused =
+  reason == "ability_agent_required" ||
+  reason == "ability_card_busy" ||
+  reason == "ability_card_unsupported" ||
+  reason == "ability_changed" ||
+  reason == "ability_copy_invalid" ||
+  reason == "ability_host_unavailable" ||
+  reason == "ability_input_invalid" ||
+  reason == "ability_input_too_large" ||
+  reason == "ability_module_invalid" ||
+  reason == "ability_not_installed" ||
+  reason == "ability_nothing_to_pick" ||
+  reason == "ability_off" ||
+  reason == "ability_scope_invalid" ||
+  reason == "ability_setup_declined" ||
+  reason == "ability_store_unavailable" ||
+  reason == "ability_token_unknown" ||
+  reason == "ability_unknown" ||
+  reason == "ability_unknown_action" ||
+  reason == "ability_version_revoked" ||
+  reason == "call_mode_unsupported" ||
+  reason == "capability_denied" ||
+  reason == "consent_denied" ||
+  reason == "consent_unavailable" ||
+  reason == "invalid_request" ||
+  reason == "os_unsupported" ||
+  reason == "package_invalid" ||
+  reason == "platform_unlisted" ||
+  reason == "reach_unenforceable" ||
+  reason == "session_caller_not_admitted" ||
+  reason == "setup_needed" ||
+  reason == "tool_schema_changed" ||
+  reason == "tool_semantics_changed" ||
+  reason == "unavailable"
+
+export const timedOut = reason == "ability_deadline" || reason == "action_deadline_exceeded" || reason == "ability_source_timeout"
+export const errorStatus = timedOut ? "Timed out" : reason == "cancelled" ? "Cancelled" : refused ? "Refused" : "Failed"

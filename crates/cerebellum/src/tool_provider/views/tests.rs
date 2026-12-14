@@ -362,22 +362,34 @@ fn row_badges_fit_short_slots_at_phone_width() {
         ),
         (
             ABILITY_ROW,
-            &["Asked you", "Done", "Refused", "Unknown"][..],
+            &[
+                "Asked you",
+                "Cancelled",
+                "Done",
+                "Failed",
+                "Refused",
+                "Timed out",
+                "Unknown",
+            ][..],
         ),
     ] {
         let badge_source = row
-            .split_once("<Slot width=\"short\">\n{outcome")
+            .split_once("<Slot width=\"short\">\n")
             .expect("outcome uses a short Slot")
             .1
             .split_once("</Slot>")
             .unwrap()
             .0;
-        let mut labels = badge_source
-            .split('"')
-            .enumerate()
-            .filter_map(|(index, text)| {
-                (index % 2 == 1 && text.chars().next().is_some_and(char::is_uppercase))
-                    .then_some(text)
+        let error_status = row
+            .lines()
+            .find(|line| line.starts_with("export const errorStatus = "));
+        let mut labels = std::iter::once(badge_source)
+            .chain(error_status)
+            .flat_map(|source| {
+                source.split('"').enumerate().filter_map(|(index, text)| {
+                    (index % 2 == 1 && text.chars().next().is_some_and(char::is_uppercase))
+                        .then_some(text)
+                })
             })
             .collect::<Vec<_>>();
         for label in &labels {

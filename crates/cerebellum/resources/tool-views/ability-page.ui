@@ -1,6 +1,4 @@
-export const outcome = view.record.outcome
-export const reason = view.record.reason
-export const status = outcome == "success" ? "Done" : outcome == "error" ? "Refused" : outcome == "partial" ? "Unknown" : outcome == "held" ? "Waiting for approval" : view.call.phase == "running" ? "Running" : "No outcome kept"
+export const status = uncertain ? "Unknown" : outcome == "success" ? "Done" : outcome == "error" ? errorStatus : outcome == "held" ? "Waiting for approval" : view.call.phase == "running" ? "Running" : "No outcome kept"
 
 export const installed =
   reason == "ability_host_unavailable" ? "Installed abilities aren't available in this build of Browser and Computer Use. Use a built-in ability, or update Browser and Computer Use." :
@@ -72,8 +70,7 @@ export const run =
 export const ended =
   reason == "cancelled" ? "The call was cancelled." :
   reason == "route_closed" ? "The connection for this call closed." :
-  reason == "module_draining" ? "Browser and Computer Use was stopping when this call ended." :
-  reason == "effect_indeterminate" || reason == "outcome_unknown" ? "The effect of this call is not known. Check what changed before trying again." : null
+  reason == "module_draining" ? "Browser and Computer Use was stopping when this call ended." : null
 
 export const source =
   reason == "classic_outlook_missing" ? "The required version of Outlook was not found." :
@@ -86,7 +83,7 @@ export const source =
   reason == "source_missing" ? "The requested data source was not found." :
   reason == "format_unrecognized" ? "Browser and Computer Use does not recognize the format of this data." : null
 
-export const reasonText = installed ?? access ?? request ?? run ?? ended ?? source ?? "No further details are available."
+export const reasonText = uncertain ? "The effect of this call is not known. Check what changed before trying again." : installed ?? access ?? request ?? run ?? ended ?? source ?? "No further details are available."
 
 <CardHeader title={input.ability} subtitle={input.action} />
 <Card appearance="clear" gap="xs">
