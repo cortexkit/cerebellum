@@ -162,6 +162,19 @@ pub(super) async fn guard_action(
     let Some(expires_in_ms) = remaining(context, tab) else {
         return Ok(());
     };
+    Err(handoff_refusal(tab, expires_in_ms, observation))
+}
+
+/// Consent or a checked read may have waited while another call presented the
+/// tab. Recheck without a Chrome round trip before sending a mutating plan.
+pub(super) fn guard_dispatch(context: &Context<'_>, tab: &str) -> Result<(), Value> {
+    match remaining(context, tab) {
+        Some(expires_in_ms) => Err(handoff_refusal(tab, expires_in_ms, None)),
+        None => Ok(()),
+    }
+}
+
+fn handoff_refusal(tab: &str, expires_in_ms: u64, observation: Option<Value>) -> Value {
     let mut reply = refusal("human_in_control");
     reply["tab"] = json!(tab);
     reply["expires_in_ms"] = json!(expires_in_ms);
@@ -170,7 +183,7 @@ pub(super) async fn guard_action(
     } else {
         reply["remedy"] = json!("resume, then retry the browser action");
     }
-    Err(reply)
+    reply
 }
 
 fn remaining(context: &Context<'_>, tab: &str) -> Option<u64> {

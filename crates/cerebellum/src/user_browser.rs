@@ -2539,7 +2539,8 @@ impl Context<'_> {
     ) -> Result<Plan, Value> {
         // The journal's dispatch event commits the same terminal witness as
         // input. Read plans must remain observable without claiming mutation.
-        let event = if mutating_commands(&commands) {
+        let mutating = mutating_commands(&commands);
+        let event = if mutating {
             "dispatch_committed"
         } else {
             "read_committed"
@@ -2556,6 +2557,9 @@ impl Context<'_> {
             )
             .await
             .map_err(|_| refusal("journal_unavailable"))?;
+        if mutating {
+            prompts::guard_dispatch(self, tab)?;
+        }
         plan(
             self.bridge(),
             self.route,

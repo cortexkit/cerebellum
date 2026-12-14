@@ -138,6 +138,62 @@ async fn explicit_handoff_blocks_only_actions_until_resumed_or_the_prompt_clears
 }
 
 #[tokio::test]
+async fn navigation_waiting_for_consent_cannot_dispatch_after_present() {
+    let (called, entered) = tokio::sync::oneshot::channel();
+    let (release, reply) = tokio::sync::oneshot::channel();
+    let script = ScriptedCingulate::new().accept_execution_reports();
+    script
+        .then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":"el_nav"})),
+        )
+        .then(wire::CONSENT_AWAIT, Reply::Controlled { called, reply });
+    let f = Fixture::scripted(&script);
+    let tab = f.claim(1).await;
+    let pending = f.start(
+        1,
+        json!({"browser":"user","action":"navigate","tab":tab,"url":"https://example.net/",
+               "intent":"read","severity":{"tier":1,"credential":false,"financial":false}}),
+        "allow_30m",
+    );
+    tokio::time::timeout(HANG_GUARD, entered)
+        .await
+        .expect("navigation waited for a site answer")
+        .unwrap();
+    // The conversation queue serializes the public tool calls. Exercise the
+    // adapter with a handoff that can run independently of that queue.
+    let corr = f.corr.fetch_add(1, Ordering::Relaxed);
+    let _registration = f.planes.cancellations.register((1, 1, corr));
+    let (writer, mut replies) = mpsc::channel(16);
+    crate::handle_route_request(
+        tool_frame(
+            1,
+            corr,
+            json!({"browser":"user","action":"present","tab":tab}),
+        ),
+        &writer,
+        &f.planes,
+    )
+    .await
+    .unwrap();
+    let presented: Value = serde_json::from_slice(&replies.recv().await.unwrap().body).unwrap();
+    assert_eq!(presented["outcome"], "presented", "{presented}");
+    release
+        .send(
+            json!({"elicitation_id":"el_nav","state":"answered","answered_choice_id":"allow_30m"}),
+        )
+        .unwrap();
+    let reply = f.finish(pending).await;
+    assert_eq!(reply["reason"], "human_in_control", "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(sent(&f, "cdp").iter().all(|plan| plan["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|step| step["method"] != "Page.navigate")));
+}
+
+#[tokio::test]
 async fn reads_end_a_handoff_when_the_prompt_disappears_and_time_ends_it_even_if_the_prompt_stays()
 {
     let f = Fixture::new();

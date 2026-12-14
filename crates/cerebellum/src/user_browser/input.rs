@@ -382,6 +382,7 @@ async fn input_inner(
                 InputCheck::PreDispatch,
             )
             .await?;
+            prompts::guard_dispatch(context, tab)?;
             let (raw, _) = invoke(
                 context.bridge(),
                 context.route,
