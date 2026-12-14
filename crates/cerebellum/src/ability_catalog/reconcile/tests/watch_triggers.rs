@@ -34,6 +34,7 @@ enum Read {
 struct Script {
     live: Arc<Mutex<Read>>,
     started: mpsc::UnboundedSender<()>,
+    stale_ack: Arc<Mutex<Option<&'static str>>>,
     route: Route,
 }
 
@@ -52,6 +53,13 @@ impl CatalogReadRoute for Script {
             return Box::pin(async {
                 Ok(json!({"generation": 1, "incarnation": "nonce", "noop": false}))
             });
+        }
+        if method == ACK {
+            if let Some(code) = self.stale_ack.lock().unwrap().take() {
+                self.route.calls.lock().unwrap().push((method, params));
+                *self.live.lock().unwrap() = Read::Reply(self.route.generation.clone());
+                return Box::pin(async move { Err(CallError::Refused(code.into(), None)) });
+            }
         }
         if method != INSTALL {
             return self.route.call(method, params);
@@ -94,6 +102,7 @@ impl Rig {
         let script = Script {
             live: Arc::new(Mutex::new(Read::Reply(view(0, Value::Null, vec![], &[])))),
             started,
+            stale_ack: Default::default(),
             route: next(1, std::slice::from_ref(&pin), vec![bytes]),
         };
         let consumer = Arc::new(Consumer {
@@ -346,6 +355,101 @@ async fn watch_refusal_health_detail_is_cleared_on_resubscribe() {
         assert!(!health(&rig).contains_key("ability_install_watch_last_refusal"));
     }))
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_watch_retries_and_reads_new_install_without_an_inbound_trigger() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(true);
+    let work = async {
+        assert!(matches!(driver.opened.recv().await, Some(None)));
+        rig.saw_read().await; // initial bus connection
+        rig.saw_read().await; // delayed startup read, still no install
+        assert_eq!(rig.methods(ACK), 0);
+        rig.ready();
+
+        rig.saw_read().await; // fallback while the watch is still refused
+        while !rig.install.installed(ROOT) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        rig.assert_applied();
+        assert_eq!(health(&rig)["ability_install_fallback_active"], true);
+        assert!(matches!(driver.opened.recv().await, Some(None)));
+
+        driver.refuse.store(false, Relaxed);
+        // The watch can have retried more than once while the package was verified.
+        while let Ok(delivery) = driver.opened.try_recv() {
+            assert!(delivery.is_none());
+        }
+        let _stream = driver.opened.recv().await.unwrap().expect("watch reopened");
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+        let reads = rig.methods(INSTALL);
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(rig.methods(INSTALL), reads, "a healthy watch must not poll");
+    };
+    tokio::select! {
+        () = bus.run(&rig.consumer) => panic!("the marker watch exited"),
+        result = tokio::time::timeout(Duration::from_secs(240), work) => {
+            result.expect("fallback did not read or the watch did not reopen");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_watch_does_one_delayed_startup_read_without_polling() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(false);
+    let work = async {
+        let _stream = driver.opened.recv().await.unwrap().expect("watch opened");
+        assert_eq!(rig.methods(INSTALL), 1);
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(rig.methods(INSTALL), 2);
+        assert!(driver.opened.try_recv().is_err());
+    };
+    tokio::select! {
+        () = bus.run(&rig.consumer) => panic!("the marker watch exited"),
+        () = work => {}
+    }
+}
+
+#[tokio::test]
+async fn stale_ack_rereads_and_acks_the_new_generation_on_the_same_trigger() {
+    for code in ["invalid_transition", "plan_stale"] {
+        let rig = Rig::new();
+        let mut stale = rig.script.route.generation.clone();
+        stale["generation"] = json!(0);
+        stale["ready"][0]["generation_id"] = json!("superseded");
+        rig.read(Read::Reply(stale));
+        *rig.script.stale_ack.lock().unwrap() = Some(code);
+
+        rig.consumer
+            .reconcile_installations(Some("marker"), Instant::now() + WAIT)
+            .await
+            .unwrap_or_else(|error| panic!("{code} did not trigger a retry: {error:?}"));
+
+        let calls = rig.script.route.calls.lock().unwrap();
+        let observed: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| matches!(*method, INSTALL | ACK))
+            .cloned()
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                (INSTALL, json!({})),
+                (ACK, json!({"target":"install","generation":"superseded"})),
+                (INSTALL, json!({})),
+                (ACK, json!({"target":"install","generation":"next"})),
+            ]
+        );
+        assert!(rig.install.installed(ROOT));
+        assert_eq!(
+            rig.install.applied_snapshot().generation_id.as_deref(),
+            Some("next")
+        );
+    }
 }
 
 #[tokio::test]
@@ -717,24 +821,25 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
 #[test]
 fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
     // Blocking verification, compilation and writes are awaited by the caller. They
-    // aren't independent task loops; pin those sites as well as the two loops.
-    for (source, spawns, blocking, sleeps) in [
-        (include_str!("../../marker_watch.rs"), 1, 0, 0),
-        (include_str!("../../mod.rs"), 0, 0, 0),
-        (include_str!("../mod.rs"), 0, 0, 0),
-        (include_str!("../commit.rs"), 1, 1, 1),
-        (include_str!("../stage.rs"), 0, 2, 0),
-        (include_str!("../../prefetch.rs"), 0, 2, 0),
-        (include_str!("../../module_load.rs"), 0, 1, 0),
+    // aren't independent task loops. Pin those sites and the sleeps for the
+    // delayed startup read, fallback read, watch retry and detached commit.
+    for (source, spawns, blocking, sleeps, sleeps_until) in [
+        (include_str!("../../marker_watch.rs"), 1, 0, 2, 1),
+        (include_str!("../../mod.rs"), 0, 0, 0, 0),
+        (include_str!("../mod.rs"), 0, 0, 0, 0),
+        (include_str!("../commit.rs"), 1, 1, 1, 0),
+        (include_str!("../stage.rs"), 0, 2, 0, 0),
+        (include_str!("../../prefetch.rs"), 0, 2, 0, 0),
+        (include_str!("../../module_load.rs"), 0, 1, 0, 0),
     ] {
         let code: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(code.matches("spawn(").count(), spawns);
         assert_eq!(code.matches("spawn_blocking(").count(), blocking);
         assert_eq!(code.matches("sleep(").count(), sleeps);
+        assert_eq!(code.matches("sleep_until(").count(), sleeps_until);
         for extra in [
             "interval(",
             "interval_at(",
-            "sleep_until(",
             "spawn_local(",
             "JoinSet::",
             "DelayQueue::",

@@ -61,6 +61,7 @@ static LAST_FAILURE: Mutex<Option<Failure>> = Mutex::new(None);
 pub(crate) struct Failure {
     generation_id: Option<String>,
     code: String,
+    retry_ack: bool,
 }
 
 impl Failure {
@@ -68,6 +69,7 @@ impl Failure {
         Self {
             generation_id: generation_id.map(str::to_owned),
             code: code.into(),
+            retry_ack: false,
         }
     }
 
@@ -261,15 +263,35 @@ impl Reconciler {
         let mut route = open_route(Some(opener), deadline)
             .await
             .map_err(|error| Failure::new(None, error.code).record())?;
+        // A stale ack can race with the next plan. Read again once within the
+        // original deadline rather than waiting for another marker or spinning.
+        let result = self
+            .reconcile_once(&mut state, route.as_mut(), marker, deadline)
+            .await;
+        let result = if matches!(&result, Err(error) if error.retry_ack) {
+            self.reconcile_once(&mut state, route.as_mut(), marker, deadline)
+                .await
+        } else {
+            result
+        };
+        result.map_err(Failure::record)
+    }
+
+    async fn reconcile_once(
+        self: &Arc<Self>,
+        state: &mut State,
+        route: &mut dyn CatalogReadRoute,
+        marker: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
         let reply = timeout_at(
             deadline,
             route.call("catalog.install_generation", json!({})),
         )
         .await
-        .map_err(|_| Failure::new(None, DEADLINE).record())?
-        .map_err(|error| Failure::new(None, call_code(error)).record())?;
-        let read =
-            GenerationRead::parse(reply).ok_or_else(|| Failure::new(None, MALFORMED).record())?;
+        .map_err(|_| Failure::new(None, DEADLINE))?
+        .map_err(|error| Failure::new(None, call_code(error)))?;
+        let read = GenerationRead::parse(reply).ok_or_else(|| Failure::new(None, MALFORMED))?;
         let mut applied = self.applied.get();
         let reset = read.revision < state.last_revision
             && !applied
@@ -297,7 +319,7 @@ impl Reconciler {
                 applied = self.publish_memory(marked);
             }
             state.marks_unwritten = true;
-            self.persist_applied(&applied).map_err(Failure::record)?;
+            self.persist_applied(&applied)?;
             state.marks_unwritten = false;
         }
         if older_than_applied || older_than_pending {
@@ -306,10 +328,7 @@ impl Reconciler {
         }
         self.read_report_locks(&read, reset);
         if reset {
-            applied = self
-                .reset(&mut state, &read, &applied, deadline)
-                .await
-                .map_err(Failure::record)?;
+            applied = self.reset(state, &read, &applied, deadline).await?;
         }
         // An inbound fallback may not carry a marker. Retain the last value delivered by the watch.
         if let Some(marker) = marker {
@@ -320,9 +339,7 @@ impl Reconciler {
         }) {
             state.blocked = None;
         }
-        self.apply_read(&mut state, route.as_mut(), read, applied, deadline)
-            .await
-            .map_err(Failure::record)
+        self.apply_read(state, route, read, applied, deadline).await
     }
 
     async fn reset(
@@ -521,7 +538,10 @@ impl Reconciler {
                 if expected_refusal {
                     Ok(AckOutcome::NotRequired)
                 } else {
-                    Err(Failure::new(Some(id), code))
+                    let mut failure = Failure::new(Some(id), code);
+                    failure.retry_ack =
+                        matches!(failure.code.as_str(), "invalid_transition" | "plan_stale");
+                    Err(failure)
                 }
             }
             _ => Err(Failure::new(Some(id), UNAVAILABLE)),
