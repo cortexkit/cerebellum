@@ -19,18 +19,20 @@ while IFS= read -r line; do
   printf '%s\n' "$line"
 done < "$release_script" > scripts/release-build.sh
 cp "$here/lib/fail-closed-exit.sh" scripts/lib/
-cp "$here/release/check-cargo-config.rs" scripts/release/
+cp "$here/release/check-cargo-config.rs" "$here/release/clean-env.sh" scripts/release/
 cp "$here/../crates/release-cargo-config.rs" crates/
 cat > scripts/check-repo-path-deps.sh <<'EOF'
 #!/usr/bin/env bash
 if [[ ${LANG:-} == C ]]; then
-  for name in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTFLAGS CARGO_PROFILE_RELEASE_OPT_LEVEL; do
+  for name in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS RUSTFLAGS CARGO_PROFILE_RELEASE_OPT_LEVEL; do
     [[ ${!name+x} != x ]] || { printf 'inherited %s\n' "$name"; exit 1; }
   done
   [[ -n ${CARGO_HOME:-} && -d $CARGO_HOME ]] || { echo 'no isolated Cargo home'; exit 1; }
   shopt -s dotglob nullglob
   entries=("$CARGO_HOME"/*)
   [[ ${#entries[@]} == 0 ]] || { echo 'Cargo home is not empty'; exit 1; }
+  expected_remaps="--remap-path-prefix=$CARGO_HOME=/cargo-home"$'\x1f'"--remap-path-prefix=${CARGO_HOME%/*}/target=/cargo-target"
+  [[ $CARGO_ENCODED_RUSTFLAGS == "$expected_remaps" ]] || { echo 'unexpected compiler remaps'; exit 1; }
   printf 'isolated-cargo-home=%s\n' "$CARGO_HOME"
 fi
 printf 'preflight-reached (%s)\n' "${CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION-<unset>}"
@@ -53,9 +55,12 @@ release_path="$PATH"
 if toolchain_rustc=$(rustup which rustc 2>/dev/null); then
   release_path="$(dirname "$toolchain_rustc"):$PATH"
 fi
-preflight() {
-  env -i PATH="$release_path" HOME="$scratch/machine-home" "$@" bash "$PWD/scripts/release-build.sh" --preflight
-}
+source scripts/release/clean-env.sh
+preflight() (
+  export PATH="$release_path" HOME="$scratch/machine-home"
+  for assignment in "$@"; do export "$assignment"; done
+  release_build --preflight
+)
 failures=0
 checks=0
 accepts() {
@@ -123,6 +128,19 @@ expect_isolated_environment \
   CARGO_ENCODED_RUSTFLAGS=encoded-flags RUSTFLAGS=plain-flags CARGO_PROFILE_RELEASE_OPT_LEVEL=0
 expect_isolated_environment RUSTC_WRAPPER=wrapper RUSTC_WORKSPACE_WRAPPER=workspace-wrapper \
   CARGO_BUILD_RUSTC_WRAPPER=build-wrapper CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=build-workspace-wrapper
+printf 'echo "untrusted Bash startup ran" >&2\nexit 99\n' > "$scratch/bash-startup"
+expect_isolated_environment BASH_ENV="$scratch/bash-startup"
+
+for arg in -vFtest-observer --manifest-path=other/Cargo.toml --target-dir=earlier --config=build.rustflags=[]; do
+  checks=$((checks + 1))
+  status=0
+  output=$(PATH="$release_path" HOME="$scratch/machine-home" \
+    release_build --preflight "$arg" 2>&1) || status=$?
+  if [[ $status != 1 || $output != *'usage: release-build.sh'* ]]; then
+    printf 'Expected the release argument allow-list to refuse %q, got status %s:\n%s\n' "$arg" "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+done
 
 mkdir -p crates/probe "$scratch/linked-config" "$scratch/.cargo" cached/.cargo target/fixture/.cargo
 printf '[build]\n' > "$scratch/linked-config/config"
@@ -152,6 +170,10 @@ if [[ $1 == -vV ]]; then printf 'rustc 0.0.0 (fixture)\nrelease: 0.0.0\n'; exit;
 EOF
 printf 'exec %q "$@"\n' "$(PATH="$release_path" command -v rustc)" >> "$scratch/wrong-rustc/rustc"
 chmod +x "$scratch/wrong-rustc/rustc"
+refuses 'release builds require rustc 1.100.0' PATH="$scratch/wrong-rustc:$release_path"
+printf '#!/bin/sh\nprintf "release: 1.100.0\\ncommit-hash: wrong\\n"\n' > "$scratch/wrong-cargo/cargo"
+refuses 'release builds require Cargo 1.100.0' PATH="$scratch/wrong-cargo:$release_path"
+printf '#!/bin/sh\nprintf "release: 1.100.0\\ncommit-hash: wrong\\n"\n' > "$scratch/wrong-rustc/rustc"
 refuses 'release builds require rustc 1.100.0' PATH="$scratch/wrong-rustc:$release_path"
 
 rustup_home="$scratch/machine-home/.rustup"

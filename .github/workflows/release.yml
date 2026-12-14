@@ -123,7 +123,8 @@ jobs:
           fi
           # The hosted runner can fetch public dependencies for the preflight's
           # peer-trailer check in its fresh Cargo home.
-          bash scripts/release-build.sh --preflight
+          source scripts/release/clean-env.sh
+          release_build --preflight
           open=$(jq -nc \
             --arg linux "$CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION" \
             --arg windows "$CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION" \
@@ -310,7 +311,8 @@ jobs:
             export CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$BRIDGE_PUBLIC_KEY"
           fi
           release_binaries=$(mktemp -d)
-          bash scripts/release-build.sh --output-dir "$release_binaries"
+          source scripts/release/clean-env.sh
+          release_build --output-dir "$release_binaries"
           printf 'RELEASE_BINARIES=%s\n' "$release_binaries" >> "$GITHUB_ENV"
       - name: Sign reviewed Linux or Windows executables
         if: github.event_name == 'push' && env.BRIDGE_REVIEW != ''
@@ -398,7 +400,8 @@ jobs:
           mkdir assets
           binaries=(ck-cerebellum ck-cerebellum-native-host)
           # The reader helpers ship only from a build that carries the readers key.
-          readers=$(bash scripts/release-build.sh --readers-bound)
+          source scripts/release/clean-env.sh
+          readers=$(release_build --readers-bound)
           if [[ "$readers" == yes ]]; then
             binaries+=(ck-cerebellum-fda)
           fi
@@ -430,7 +433,8 @@ jobs:
             binaries+=(ck-cerebellum-native-host)
           fi
           if [[ "$RUNNER_OS" == macOS ]]; then
-            readers=$(bash scripts/release-build.sh --readers-bound)
+            source scripts/release/clean-env.sh
+            readers=$(release_build --readers-bound)
             if [[ "$readers" == yes ]]; then
               binaries+=(ck-cerebellum-pim ck-cerebellum-fda)
             fi

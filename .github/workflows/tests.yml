@@ -94,6 +94,14 @@ jobs:
       - name: Extension tests (nonzero test count required)
         run: node extension/test-gate.mjs
 
+      - name: Release isolation and reader review fixtures
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup run 1.100.0 bash scripts/test-release-review-keys.sh
+          rustup run 1.100.0 bash scripts/test-reader-review-key-cache.sh
+          bash scripts/test-stage-release-output.sh
+
       # CI and local contributors use the same verification script so their
       # definitions cannot drift apart. The gate also runs cerebellum's
       # test-support library tests, reusing this job's workspace build tree.
@@ -294,6 +302,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - name: Release launcher under Windows Git Bash
+        shell: bash
+        run: bash scripts/test-release-msys-env.sh
       # Chrome's first start can exceed the DevTools pipe fixture's 30 s limit.
       - name: Start Chrome once before the timed tests
         shell: pwsh

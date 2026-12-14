@@ -166,8 +166,9 @@ if toolchain_rustc=$(rustup which rustc 2>/dev/null); then
 fi
 release_preflight() {
   PATH="$scratch/cargo-stub:$release_path" HOME="$scratch/home" \
-    bash scripts/release-build.sh --preflight "$@"
+    release_build --preflight "$@"
 }
+source scripts/release/clean-env.sh
 expect_refused 'release-build.sh with crate Cargo config' \
   "release builds refuse repository Cargo config: $script_config" release_preflight
 git rm -q "$script_config"
@@ -202,9 +203,9 @@ release_builds_accept_machine_config ancestor
 rm "$scratch/.cargo/config.toml"
 
 expect_refused 'release-build.sh with --config value' \
-  'release builds accept no --config arguments' release_preflight --config 'build.rustflags=[]'
+  'usage: release-build.sh' release_preflight --config 'build.rustflags=[]'
 expect_refused 'release-build.sh with --config=value' \
-  'release builds accept no --config arguments' release_preflight '--config=build.rustflags=[]'
+  'usage: release-build.sh' release_preflight '--config=build.rustflags=[]'
 
 effective_desk_probe() {
   CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1ffeature="desk-probe"' helper_build fda

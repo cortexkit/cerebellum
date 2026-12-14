@@ -5,11 +5,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
-mkdir -p "$scratch/repo/scripts/lib" "$scratch/repo/target/release" \
+mkdir -p "$scratch/repo/scripts/lib" "$scratch/repo/scripts/release" "$scratch/repo/target/release" \
   "$scratch/home" "$scratch/bin" "$scratch/earlier/release"
 cd "$scratch/repo"
 cp "$here/stage.sh" scripts/
 cp "$here/lib/fail-closed-exit.sh" scripts/lib/
+cp "$here/release/clean-env.sh" scripts/release/
 cat > scripts/lib/format-floor-gate.sh <<'EOF'
 #!/usr/bin/env bash
 printf '{}\n' > "$1"

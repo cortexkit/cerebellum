@@ -23,6 +23,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+source scripts/release/clean-env.sh
 
 # THE HARDENING GATE, as a function so it can be exercised on its own (see
 # the dry path just below). A binary signed without hardened runtime, or
@@ -79,7 +80,7 @@ FDA_NAME="ck-cerebellum-fda"
 # the module never launches would only invite a Full Disk Access grant.
 HELPERS=()
 # A plain assignment, so set -e stops here if the script itself fails.
-READERS_BOUND="$(./scripts/release-build.sh --readers-bound)"
+READERS_BOUND="$(release_build --readers-bound)"
 if [ "$READERS_BOUND" = yes ]; then
   HELPERS=("$PIM_NAME" "$FDA_NAME")
 fi
@@ -119,7 +120,7 @@ FORMAT_VERSIONS="$stage_tmp/format-versions.json"
 # replaced the script's.
 RELEASE_DIR="$stage_tmp/release"
 mkdir -- "$RELEASE_DIR"
-./scripts/release-build.sh --output-dir "$RELEASE_DIR"
+release_build --output-dir "$RELEASE_DIR"
 
 # Only the successful release build can populate this invocation's directory.
 for binary in "${BINARIES[@]}"; do

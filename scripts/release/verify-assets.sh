@@ -128,7 +128,8 @@ jq -e 'type == "object" and all(to_entries[];
 matrix=$(bash "$0" --matrix)
 # The reader helpers ship only from a build that carries the macOS readers key;
 # release-build.sh is where that key is bound, so ask it rather than restate it.
-readers=$(bash "$(dirname "$0")/../release-build.sh" --readers-bound)
+source "$(dirname "$0")/clean-env.sh"
+readers=$(release_build --readers-bound)
 cmp "$manifest" "$assets/release-manifest.json"
 cd "$assets"
 
