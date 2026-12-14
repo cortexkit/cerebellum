@@ -31,7 +31,7 @@ impl DocumentNetwork {
     }
 }
 
-pub(super) fn address_is_public(address: IpAddr) -> bool {
+pub(crate) fn address_is_public(address: IpAddr) -> bool {
     static POLICY: OnceLock<AddressPolicy> = OnceLock::new();
     POLICY
         .get_or_init(|| address_policy::fixture().expect("checked-in address policy is valid"))

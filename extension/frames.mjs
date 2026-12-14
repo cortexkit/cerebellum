@@ -35,10 +35,11 @@ export function mapFrames(tree, navigation, sessions = new Map()) {
 }
 
 export class Frames {
-  constructor(chrome, state, guard) {
+  constructor(chrome, state, guard, peers) {
     this.chrome = chrome;
     this.state = state;
     this.guard = guard;
+    this.peers = peers;
     this.sessions = new Map();
     this.pending = new Set();
     this.failures = new Set();
@@ -139,7 +140,15 @@ export class Frames {
         if (parent?.unreadable_reason) frame.unreadable_reason = parent.unreadable_reason;
       }
     }
-    return { tree, mappings };
+    await this.guard();
+    for (const frame of mappings) {
+      if (frame.unreadable_reason || !frame.document_id) continue;
+      const peer = this.peers?.address(this.state.tabId, frame.web_navigation_frame_id, frame.document_id);
+      if (peer) frame.remote_ip_address = peer;
+    }
+    const coverageComplete = Array.isArray(after) && mappings.length === after.length
+      && mappings.every(frame => !frame.unreadable_reason && frame.document_id);
+    return { tree, mappings, coverageComplete };
   }
 
   async resolve(command, rootRead = false) {

@@ -57,13 +57,15 @@ pub(super) async fn readback(
         }
         let origin = origin(&landed.committed.url)?;
         let grant = destinations.get(&origin).unwrap_or(once);
-        if !context.granted(
+        let peer = context.peer_scope(&origin, landed.root_network());
+        if !context.granted_with_peer(
             &origin,
             Severity::new(1, false, false),
             &BTreeSet::new(),
             Some(grant),
+            peer,
         ) {
-            return Err(refusal("landing_site_not_authorized"));
+            return Err(peer.refusal());
         }
         bind_observer_continuity(landed.observer_continuity);
         Ok((landed, grant))

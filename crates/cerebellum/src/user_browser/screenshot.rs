@@ -9,14 +9,18 @@ pub(super) async fn capture(
     document: &Document,
     once: &InvocationGrant,
 ) -> Result<Value, Value> {
-    if !context.granted(
-        &origin(&document.committed.url)?,
+    let site = origin(&document.committed.url)?;
+    let peer = context.peer_scope(&site, document.root_network());
+    if !context.granted_with_peer(
+        &site,
         Severity::new(1, false, false),
         &BTreeSet::new(),
         Some(once),
+        peer,
     ) {
-        return Err(refusal("landing_site_not_authorized"));
+        return Err(peer.refusal());
     }
+    check_frame_peers(context, document, once)?;
     let metrics = context
         .cdp(
             tab,
@@ -119,7 +123,8 @@ pub(super) async fn capture(
             attempted_step += 1;
         }
     };
-    confirm(context, tab, document).await?;
+    let confirmed = confirm(context, tab, document).await?;
+    check_frame_peers(context, &confirmed, once)?;
     let id = opaque("ui");
     let mut snapshot = baseline(context, tab, document);
     snapshot.image = Some(Image {
@@ -137,4 +142,28 @@ pub(super) async fn capture(
         ));
     }
     Ok(reply)
+}
+
+fn check_frame_peers(
+    context: &Context<'_>,
+    document: &Document,
+    grant: &InvocationGrant,
+) -> Result<(), Value> {
+    if context.restrict_frames(grant) {
+        if !document.frame_coverage_complete {
+            return Err(PeerScope::Unknown.refusal());
+        }
+        for frame in &document.frames {
+            let site = if frame.parent_id.is_none() {
+                origin(&document.committed.url)?
+            } else {
+                frame.origin.clone()
+            };
+            let peer = context.peer_scope(&site, frame.network);
+            if peer != PeerScope::Eligible {
+                return Err(peer.refusal());
+            }
+        }
+    }
+    Ok(())
 }

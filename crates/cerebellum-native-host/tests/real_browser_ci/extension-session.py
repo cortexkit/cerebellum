@@ -247,6 +247,11 @@ def download_site(root):
                     body = body.replace(b"/attachment/own", b"#own-click")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+            elif self.path.startswith("/document-peer?"):
+                body = b"<!doctype html><title>Document peer fixture</title>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
             elif self.path in ("/attachment/background", "/attachment/active"):
                 body = b"disposable fixture attachment\n"
                 self.send_response(200)
@@ -288,6 +293,53 @@ def evaluate(call, session, expression, *, timeout=5):
                       session_id=session, timeout=timeout)
     assert "exceptionDetails" not in evaluation, evaluation
     return evaluation["result"]["value"]
+
+
+def document_peer_control(call, url):
+    worker = attach_target(call, fixture_target(call, "service_worker",
+                                                f"chrome-extension://{EXTENSION_ID}/service-worker.mjs"))
+    def run(expression):
+        return evaluate(call, worker, expression)
+
+    def committed(tab, destination):
+        return run(f"""chrome.webNavigation.getAllFrames({{tabId:{tab}}}).then(frames =>
+            frames?.find(frame => frame.frameId === 0 && frame.url === {json.dumps(destination)}) ?? null)""")
+
+    def navigate(tab, destination):
+        run(f"chrome.tabs.update({tab}, {{url:{json.dumps(destination)}}}).then(() => true)")
+        wait_for(f"peer fixture document {destination}", lambda: committed(tab, destination), lambda: False, 5)
+        frame = committed(tab, destination)
+        assert frame and frame.get("documentId") and not frame.get("errorOccurred"), (destination, frame)
+        return frame["documentId"]
+
+    tabs = []
+    try:
+        wait_for("document-peer extension worker", lambda: run("Boolean(globalThis.__ckFixturePeers)"), lambda: False, 5)
+        seed = run("chrome.tabs.create({url:'about:blank',active:false}).then(tab => tab.id)")
+        tabs.append(seed)
+        navigate(seed, url + "document-peer?seed")
+        grouped = run("globalThis.__ckFixturePeers.tabs.open().then(tab => tab.tabId)")
+        tabs.append(grouped)
+        for host in ("ck-peer.example.net", "127.0.0.1"):
+            known = 0
+            base = url.replace("127.0.0.1", host)
+            for attempt in range(5):
+                document_id = navigate(grouped, base + f"document-peer?sample={attempt}")
+                address = run(f"""(async () => {{
+                    const instance = globalThis.__ckFixturePeers;
+                    await instance.records.get({grouped})?.tail;
+                    return instance.address({grouped}, 0, {json.dumps(document_id)}) ?? null;
+                }})()""")
+                assert address is None or address == "127.0.0.1", (host, address)
+                known += address is not None
+            print(f"Document peer fixture {host}: {known}/5 known (server 127.0.0.1)", flush=True)
+        assert not run(f"globalThis.__ckFixturePeers.records.has({seed})"), "observed an outside fixture tab"
+    finally:
+        try:
+            if tabs:
+                run(f"chrome.tabs.remove({json.dumps(tabs)}).then(() => true)")
+        finally:
+            call("Target.detachFromTarget", {"sessionId": worker})
 
 
 def attachment_input_readback(call, download_url):
@@ -625,53 +677,47 @@ def own_style_control(call, url, exited):
         call("Target.closeTarget", {"targetId": target})
 
 
-def exercise(browser, method, root, env, profile, extension, listener, download_url):
-    args = [str(browser), f"--user-data-dir={profile}"]
+def exercise(browser, method, root, env, profile, extension, listener, peer_url):
+    download_url = None if WINDOWS else peer_url
+    # Serve ck-peer.example.net and 127.0.0.1 from the same disposable local fixture.
+    args = [str(browser), f"--user-data-dir={profile}",
+            "--host-resolver-rules=MAP ck-peer.example.net 127.0.0.1", "--no-proxy-server"]
     with contextlib.ExitStack() as stack:
-        child_ends = []
-        pipe = None
-        if method == "cdp" or download_url:
-            args.append("--enable-unsafe-extension-debugging")
+        args.append("--enable-unsafe-extension-debugging")
         if method != "cdp":
             args.append(f"--load-extension={extension}")
-        if method == "cdp" or download_url:
-            args.append("--remote-debugging-pipe")
-            command_read, command_write = os.pipe()
-            response_read, response_write = os.pipe()
-            child_in = stack.enter_context(os.fdopen(command_read, "rb"))
-            child_out = stack.enter_context(os.fdopen(response_write, "wb"))
-            command = stack.enter_context(os.fdopen(command_write, "wb"))
-            response = stack.enter_context(os.fdopen(response_read, "rb"))
-            child_ends = [child_in.fileno(), child_out.fileno()]
-            pipe = child_in, child_out, command, response
+        args.append("--remote-debugging-pipe")
+        command_read, command_write = os.pipe()
+        response_read, response_write = os.pipe()
+        child_in = stack.enter_context(os.fdopen(command_read, "rb"))
+        child_out = stack.enter_context(os.fdopen(response_write, "wb"))
+        command = stack.enter_context(os.fdopen(command_write, "wb"))
+        response = stack.enter_context(os.fdopen(response_read, "rb"))
+        child_ends = [child_in.fileno(), child_out.fileno()]
         stderr = stack.enter_context((root / "browser.stderr").open("wb"))
         launch = windows_browser if WINDOWS else posix_browser
         pid, exited = stack.enter_context(launch(args, env, stderr, child_ends))
         print(f"Started {browser} PID {pid}; extension install method: {method}", flush=True)
-        call = None
-        if pipe is not None:
-            child_in, child_out, command, response = pipe
-            child_in.close()
-            child_out.close()
-            call = cdp_pipe(command, response)
-            try:
-                if not WINDOWS:
-                    version = call("Browser.getVersion", {}, timeout=15)
-                    print(f"Linux launcher CDP pipe ready: {version['product']}", flush=True)
-                if method == "cdp":
-                    installed = call("Extensions.loadUnpacked", {"path": str(extension)}, timeout=20)
-                    assert installed.get("id") == EXTENSION_ID, installed
-                    print(f"CDP Extensions.loadUnpacked installed {EXTENSION_ID}", flush=True)
-            except (OSError, RuntimeError, AssertionError):
-                if not WINDOWS:
-                    report_linux_pipe(pid, command, response)
-                raise
+        child_in.close()
+        child_out.close()
+        call = cdp_pipe(command, response)
+        try:
+            if not WINDOWS:
+                version = call("Browser.getVersion", {}, timeout=15)
+                print(f"Linux launcher CDP pipe ready: {version['product']}", flush=True)
+            if method == "cdp":
+                installed = call("Extensions.loadUnpacked", {"path": str(extension)}, timeout=20)
+                assert installed.get("id") == EXTENSION_ID, installed
+                print(f"CDP Extensions.loadUnpacked installed {EXTENSION_ID}", flush=True)
+        except (OSError, RuntimeError, AssertionError):
+            if not WINDOWS:
+                report_linux_pipe(pid, command, response)
+            raise
         # The shipped service worker opens its port when it starts, so Chrome
         # launches the host without any further calls to the debugger.
         refusal = root / "parent-refusal.json"
         trace = None
         if download_url:
-            assert call is not None, "the download fixture needs the launcher's CDP pipe"
             trace = DownloadInputTrace(call, root, download_url, pid)
 
         def finished():
@@ -691,6 +737,7 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
             if trace:
                 assert trace.completed == {"background", "active"} and not trace.errors, (trace.completed, trace.errors)
                 trace.dump()
+            document_peer_control(call, peer_url)
         except Exception:
             if trace:
                 trace.dump()
@@ -701,6 +748,14 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
 
 def fixture(browser, method, signer, host_image, listener_image, extension, root):
     check_extension_key(extension)
+    # Service workers cannot load ES modules dynamically. Expose the live store
+    # only in the disposable extension copy, to sample it over the CI CDP pipe.
+    extension = Path(shutil.copytree(extension, root / "fixture-extension"))
+    worker = extension / "service-worker.mjs"
+    source = worker.read_text(encoding="utf-8")
+    start = "if (globalThis.chrome?.runtime?.id) start(globalThis.chrome);"
+    assert source.count(start) == 1, "extension worker entry point changed"
+    worker.write_text(source.replace(start, "globalThis.__ckFixturePeers = start(globalThis.chrome).peers;"), encoding="utf-8")
     cfg = root / "config"
     appdata = root / "local-app-data"
     home = root / "home"
@@ -737,9 +792,9 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     manifest = manifest_dir / f"{HOST_NAME}.json"
     with registration(host, env, manifest), \
             (root / "listener.log").open("wb") as log, \
-            (contextlib.nullcontext() if WINDOWS else download_site(root)) as download_url:
-        if download_url:
-            listener_env["CK_BRIDGE_CI_DOWNLOAD_URL"] = download_url
+            download_site(root) as peer_url:
+        if not WINDOWS:
+            listener_env["CK_BRIDGE_CI_DOWNLOAD_URL"] = peer_url
         if not WINDOWS and method == "cdp":
             # Chrome looks up the native host under the selected data directory.
             profile_manifest = profile / "NativeMessagingHosts" / manifest.name
@@ -753,7 +808,7 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
             try:
                 wait_for("signed listener to bind", (root / "listener-ready").exists,
                          lambda: child.poll() is not None, 15)
-                exercise(browser, method, root, browser_env, profile, extension, child, download_url)
+                exercise(browser, method, root, browser_env, profile, extension, child, peer_url)
             finally:
                 if child.poll() is None:
                     child.kill()
