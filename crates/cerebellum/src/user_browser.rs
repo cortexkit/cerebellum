@@ -2587,6 +2587,7 @@ impl Context<'_> {
 
     async fn document(&self, tab: &str) -> Result<Document, Value> {
         if self.strict_peers() {
+            self.target().owned(self.route, tab, self.connection)?;
             revision::require_revision(self, revision::DOCUMENT_PEERS_MIN_REVISION).await?;
         }
         for attempt in 0..3 {

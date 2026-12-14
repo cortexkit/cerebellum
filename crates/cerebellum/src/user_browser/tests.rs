@@ -4562,7 +4562,7 @@ async fn user_gate_closure_prevents_the_next_plan() {
     assert_eq!(reply["outcome"], "action_deadline_exceeded", "{reply}");
     assert_eq!(
         f.state.lock().unwrap().attaches,
-        1,
+        2, // The revision status check and the first CDP plan precede closure.
         "no attachment may begin after terminal ownership closes dispatch"
     );
     assert_eq!(f.state.lock().unwrap().plan_count, 1);

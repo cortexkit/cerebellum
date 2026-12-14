@@ -200,8 +200,7 @@ async fn native_option_still_checks_snapshot_person_and_click_tier() {
 
 #[tokio::test]
 async fn revision_seven_refuses_native_selection_before_dispatch() {
-    let fixture = fixture();
-    fixture.state.lock().unwrap().extension_revision = Some(Some(7));
+    let fixture = legacy_fixture(7);
     let (_, _, args) = prepare(&fixture).await;
     let (reply, _) = fixture.call(1, args, "allow_30m").await;
     assert_eq!(reply["reason"], "extension_outdated", "{reply}");
@@ -216,8 +215,7 @@ async fn revision_seven_refuses_native_selection_before_dispatch() {
 #[tokio::test]
 async fn older_revisions_allow_snapshots_but_refuse_native_option_selection() {
     for revision in [4, 6] {
-        let fixture = fixture();
-        fixture.state.lock().unwrap().extension_revision = Some(Some(revision));
+        let fixture = legacy_fixture(revision);
         let (_, _, args) = prepare(&fixture).await;
         let (reply, _) = fixture.call(1, args, "allow_30m").await;
         assert_eq!(reply["reason"], "extension_outdated", "{reply}");
@@ -227,4 +225,18 @@ async fn older_revisions_allow_snapshots_but_refuse_native_option_selection() {
         );
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
     }
+}
+
+fn legacy_fixture(revision: u64) -> Fixture {
+    let fixture = fixture();
+    // Isolate the native-selection compatibility check from the newer
+    // connected-peer requirement, which refuses these builds even on reads.
+    fixture
+        .planes
+        .user_browser
+        .target()
+        .strict_document_peers
+        .store(false, Ordering::Relaxed);
+    fixture.state.lock().unwrap().extension_revision = Some(Some(revision));
+    fixture
 }
