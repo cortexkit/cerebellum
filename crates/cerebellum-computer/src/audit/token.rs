@@ -32,10 +32,14 @@ use crate::platform::ProcessGrant;
 static RESERVATION_CLEANUP_FAILURES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Process-lifetime count of unused reservations whose destructor could not
-/// durably close the journal row. No journal content is retained here.
+/// Process-lifetime count of failed attempts to close reserved journal rows.
+/// No journal content is retained here.
 pub fn audit_reservation_cleanup_failures() -> u64 {
     RESERVATION_CLEANUP_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn note_reservation_cleanup_failure() {
+    RESERVATION_CLEANUP_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The audit steps the dispatcher needs for one actuation.
@@ -150,6 +154,18 @@ where
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A runtime-owned worker must not wait behind a stalled audit writer: Tokio
+/// joins its started blocking work during shutdown.
+pub(crate) fn try_lock_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+    audit: &SharedAudit<R, T, S>,
+) -> Result<MutexGuard<'_, ComputerAudit<R, T, S>>, ComputerAuditError> {
+    match audit.try_lock() {
+        Ok(audit) => Ok(audit),
+        Err(std::sync::TryLockError::Poisoned(err)) => Ok(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(ComputerAuditError::BindingUnavailable),
+    }
+}
+
 /// One call's handle on the shared audit: reserve, commit and finalize, each
 /// under its own short lock, with the commit gated by the call's
 /// [`MutationGate`].
@@ -171,16 +187,10 @@ where
 
 impl<R: Redactor, T: SeverityTaxonomy, S: JournalStorage> Drop for AuditToken<R, T, S> {
     fn drop(&mut self) {
-        // A dropped pre-dispatch future (including a lock wait) never consumed
-        // its reservation. Close it as stopped; committed intents are not in
-        // the unused-reservation slot and remain the dispatcher's responsibility. Explicit
-        // refusal paths call release_unused so journal errors reach the reply.
-        if self
-            .release_unused(&DispatchError::DispatchStopped)
-            .is_err()
-        {
-            RESERVATION_CLEANUP_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        // A dropped pre-dispatch future did not consume its reservation.
+        // Try to close it as stopped; a committed intent stays the dispatcher's
+        // responsibility. Explicit refusal paths can also report the error.
+        let _ = self.release_unused(&DispatchError::DispatchStopped);
     }
 }
 
@@ -205,8 +215,20 @@ where
 
     /// Run one journal step under the shared lock. The closure must not do
     /// platform work: the lock is shared by every application's actions.
-    pub fn with_audit<X>(&self, step: impl FnOnce(&mut ComputerAudit<R, T, S>) -> X) -> X {
-        step(&mut lock_audit(&self.audit))
+    pub fn with_audit<X>(
+        &self,
+        step: impl FnOnce(&mut ComputerAudit<R, T, S>) -> Result<X, ComputerAuditError>,
+    ) -> Result<X, ComputerAuditError> {
+        let mut audit = try_lock_audit(&self.audit)?;
+        step(&mut audit)
+    }
+
+    fn with_audit_cleanup<X>(
+        &self,
+        step: impl FnOnce(&mut ComputerAudit<R, T, S>) -> Result<X, ComputerAuditError>,
+    ) -> Result<X, ComputerAuditError> {
+        self.with_audit(step)
+            .inspect_err(|_| note_reservation_cleanup_failure())
     }
 
     /// Reserve the actuation's journal entry before the blocking worker
@@ -294,7 +316,9 @@ where
         if self.finalized.contains(&id) {
             return Ok(());
         }
-        self.with_audit(|audit| audit.finalize_dispatched(token, completed_result, final_context))?;
+        self.with_audit_cleanup(|audit| {
+            audit.finalize_dispatched(token, completed_result, final_context)
+        })?;
         self.finalized.insert(id);
         Ok(())
     }
@@ -308,7 +332,7 @@ where
         if self.finalized.contains(&id) {
             return Ok(());
         }
-        self.with_audit(|audit| audit.finalize_rejected(handle, rejection_material))?;
+        self.with_audit_cleanup(|audit| audit.finalize_rejected(handle, rejection_material))?;
         self.finalized.insert(id);
         Ok(())
     }
@@ -365,7 +389,7 @@ where
         if self.finalized.contains(&id) {
             return Ok(());
         }
-        self.with_audit(|audit| {
+        self.with_audit_cleanup(|audit| {
             audit.finalize_actuation_outcome_with_routes(token, outcome, routes)
         })?;
         self.finalized.insert(id);
@@ -381,7 +405,7 @@ where
         if self.finalized.contains(&id) {
             return Ok(());
         }
-        self.with_audit(|audit| audit.finalize_actuation_no_action(handle, refusal))?;
+        self.with_audit_cleanup(|audit| audit.finalize_actuation_no_action(handle, refusal))?;
         self.finalized.insert(id);
         Ok(())
     }

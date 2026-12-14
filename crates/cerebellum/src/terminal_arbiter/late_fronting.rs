@@ -115,9 +115,33 @@ fn finish_watch(done: &WatchDone) {
     done.1.notify_all();
 }
 
+#[cfg(test)]
 pub(crate) fn cancel_late_fronting_target(domain: usize, pid: u32) -> bool {
+    stop_late_fronting_target(
+        domain,
+        pid,
+        std::time::Instant::now() + Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS),
+        || false,
+    )
+}
+
+pub(crate) fn stop_late_fronting_target(
+    domain: usize,
+    pid: u32,
+    deadline: std::time::Instant,
+    stopped_call: impl Fn() -> bool,
+) -> bool {
+    let end = deadline
+        .min(std::time::Instant::now() + Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS));
+    let expired = || stopped_call() || std::time::Instant::now() >= end;
+    if expired() {
+        return false;
+    }
     {
         let pending = PENDING.lock().unwrap();
+        if expired() {
+            return false;
+        }
         for (&(_, target), watch) in pending.range((domain, 0)..=(domain, u32::MAX)) {
             if target == pid || watch.previous == pid {
                 if let Some(stop) = watch.stop.upgrade() {
@@ -129,6 +153,9 @@ pub(crate) fn cancel_late_fronting_target(domain: usize, pid: u32) -> bool {
     let mut stopped = Vec::new();
     {
         let watches = WATCHES.lock().unwrap();
+        if expired() {
+            return false;
+        }
         for (&(_, target), watch) in watches.range((domain, 0)..=(domain, u32::MAX)) {
             if target == pid || watch.previous == pid {
                 request_stop(&watch.stop, 1);
@@ -137,21 +164,27 @@ pub(crate) fn cancel_late_fronting_target(domain: usize, pid: u32) -> bool {
         }
     }
     #[cfg(target_os = "linux")]
-    x11::stop_for_app(domain, pid, &mut stopped);
+    x11::stop_for_app(domain, pid, &mut stopped, &expired);
     // Both apps are affected by a restore. Mark every match before waiting,
     // with one shared bound; an unfinished restore closes the new call's gate.
-    let end = std::time::Instant::now() + Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS);
-    stopped.into_iter().all(|done| {
+    // Completion rules out further writes by the captured watch, not actions
+    // the OS has yet to take on a previous request. X11 SendEvent acknowledges
+    // server receipt, not that the window manager has acted.
+    for done in stopped {
         let (lock, changed) = &*done;
-        let (finished, _) = changed
-            .wait_timeout_while(
-                lock.lock().unwrap(),
-                end.saturating_duration_since(std::time::Instant::now()),
-                |done| !*done,
-            )
-            .unwrap();
-        *finished
-    })
+        let mut finished = lock.lock().unwrap();
+        while !*finished {
+            if expired() {
+                return false;
+            }
+            // Cancel and terminal stop do not signal the watch's condvar.
+            let slice = end
+                .saturating_duration_since(std::time::Instant::now())
+                .min(Duration::from_millis(10));
+            (finished, _) = changed.wait_timeout(finished, slice).unwrap();
+        }
+    }
+    !expired()
 }
 
 pub(crate) fn cancel_late_fronting_request(namespace: usize, request: crate::egress::RequestId) {

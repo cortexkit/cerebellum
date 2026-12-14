@@ -26,7 +26,7 @@ use cerebellum_computer::platform::ProcessGrant;
 use serde_json::{json, Value};
 
 use crate::blocking_permits::CallPermits;
-use crate::TerminalArbiter;
+use crate::{CancelHandle, TerminalArbiter, TerminalCause};
 
 /// The call's terminal decision as a dispatch gate for blocking workers.
 /// A call served outside a route (a direct test of the plane) has no terminal
@@ -136,13 +136,22 @@ pub(crate) struct WorkerLease {
 }
 
 impl WorkerLease {
+    #[cfg(test)]
+    pub(crate) fn bind(&self, grant: &ProcessGrant) {
+        self.bind_until(
+            grant,
+            Instant::now() + Duration::from_secs(30),
+            &CancelHandle::pending(),
+        );
+    }
+
     /// Record the process the call acts on, now that it is known, so a call
     /// naming the application only by pid matches too.
-    pub(crate) fn bind(&self, grant: &ProcessGrant) {
+    fn bind_until(&self, grant: &ProcessGrant, deadline: Instant, cancel: &CancelHandle) -> bool {
         let terminal = {
             let mut entries = self.registry.entries.lock().unwrap();
             let Some(entry) = entries.iter_mut().find(|entry| entry.id == self.id) else {
-                return;
+                return false;
             };
             entry.pid = Some(grant.pid);
             entry.bundle_identity = Some(grant.bundle_identity.clone());
@@ -150,16 +159,14 @@ impl WorkerLease {
         };
         // The cleanup wait owns no quarantine lock: another application must
         // still be able to enter, leave, or check this registry immediately.
-        if let Some(terminal) = terminal {
-            if !crate::terminal_arbiter::cancel_late_fronting_target(
-                terminal
-                    .fronting_domain
-                    .load(std::sync::atomic::Ordering::Acquire),
+        terminal.is_none_or(|terminal| {
+            crate::terminal_arbiter::stop_late_fronting_target(
+                terminal.fronting_domain.load(Ordering::Acquire),
                 grant.pid,
-            ) {
-                terminal.stop(crate::terminal_arbiter::TerminalCause::Deadline);
-            }
-        }
+                deadline,
+                || terminal.gate.stopped() || cancel.is_cancelled(),
+            )
+        })
     }
 }
 
@@ -208,6 +215,7 @@ pub(crate) fn stopped_before_dispatch_reply() -> Value {
 #[derive(Clone)]
 pub(crate) struct CallWork {
     pub(crate) terminal: Option<Arc<TerminalArbiter>>,
+    cancel: CancelHandle,
     gate: Arc<dyn MutationGate>,
     process_check: Option<Arc<super::ability_reach::ProcessCheck>>,
     started: Instant,
@@ -233,6 +241,7 @@ impl CallWork {
             gate: Arc::new(ArbiterGate(terminal.clone())),
             process_check: None,
             terminal,
+            cancel: CancelHandle::pending(),
             started: Instant::now(),
             budget,
             parked: Arc::new(Mutex::new(Duration::ZERO)),
@@ -264,6 +273,11 @@ impl CallWork {
         CALL_WORK
             .try_with(Clone::clone)
             .unwrap_or_else(|_| Self::unmanaged())
+    }
+
+    pub(super) fn with_cancel(mut self, cancel: CancelHandle) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     pub(crate) fn gate(&self) -> Arc<dyn MutationGate> {
@@ -323,6 +337,14 @@ impl CallWork {
         self.started + self.budget + *self.parked.lock().unwrap()
     }
 
+    /// Capture this on the serving task before enqueuing a worker. Consent
+    /// extends the work budget but not the deadline for the call as a whole.
+    pub(super) fn dispatch_deadline(&self) -> Instant {
+        crate::call_context::CALL_DEADLINE
+            .try_with(|end| end.into_std().min(self.deadline()))
+            .unwrap_or_else(|_| self.deadline())
+    }
+
     /// Cap this thread's accessibility messages at the call's remaining work
     /// budget for as long as the guard lives. Taken inside each blocking job.
     #[cfg(target_os = "macos")]
@@ -346,14 +368,20 @@ impl CallWork {
         if let Some(lease) = &self.lease {
             let lease = Arc::clone(lease);
             let grant = grant.clone();
+            let deadline = self.dispatch_deadline();
+            let cancel = self.cancel.clone();
             // Every production caller is an async serving task. A condvar
             // wait belongs on the blocking pool, never a Tokio worker.
-            if tokio::task::spawn_blocking(move || lease.bind(&grant))
+            if !tokio::task::spawn_blocking(move || lease.bind_until(&grant, deadline, &cancel))
                 .await
-                .is_err()
+                .unwrap_or(false)
             {
                 if let Some(terminal) = &self.terminal {
-                    terminal.stop(crate::terminal_arbiter::TerminalCause::Deadline);
+                    terminal.stop(if self.cancel.is_cancelled() {
+                        TerminalCause::Cancelled
+                    } else {
+                        TerminalCause::Deadline
+                    });
                 }
                 return Some(stopped_before_dispatch_reply());
             }

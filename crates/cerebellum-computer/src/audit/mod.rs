@@ -8,9 +8,11 @@
 
 pub mod redaction;
 mod token;
+pub(crate) use token::try_lock_audit;
 
 pub use token::{
-    audit_reservation_cleanup_failures, lock_audit, ActuationAudit, AuditToken, SharedAudit,
+    audit_reservation_cleanup_failures, lock_audit, note_reservation_cleanup_failure,
+    ActuationAudit, AuditToken, SharedAudit,
 };
 
 use crate::dispatch::{AbortDecision, DispatchError};

@@ -100,6 +100,7 @@ pub(crate) use crate::terminal_arbiter::late_fronting_journal_failures;
 use crate::terminal_arbiter::note_late_fronting_journal_failure;
 
 mod action_effects;
+mod audit_thread;
 mod wait_reply;
 use wait_reply::*;
 pub(crate) mod ability_reach;
@@ -1155,6 +1156,7 @@ where
             Some(lease),
             Some(Arc::new(permits)),
         )
+        .with_cancel(context.cancel.clone())
         .for_expected_app(&context);
         let disclosures = work.clone();
         let _lane = admitted.lane;
@@ -2512,11 +2514,7 @@ where
             }
             Err(_) => json!({"app_count":0,"listed":false}),
         };
-        let journaled = tokio::task::spawn_blocking(move || {
-            journal_list_apps(&mut lock_audit(&audit), identity, &summary)
-        })
-        .await
-        .unwrap_or(Err(()));
+        let journaled = audit_thread::list_apps(audit, identity, summary).await;
         if journaled.is_err() {
             return json!({"outcome":"audit_unavailable","remedy":"the module could not record the listing, so it withheld it; retry shortly"});
         }
@@ -2576,56 +2574,6 @@ where
             }
         }
     }
-}
-
-/// One text-free journal row for a `list_apps` call: the capability and the
-/// count of applications listed, never their names, so a journal reader
-/// learns that the list was read and not what was running.
-fn journal_list_apps<R, T, S>(
-    audit: &mut ComputerAudit<R, T, S>,
-    identity: JournalIdentity,
-    summary: &Value,
-) -> Result<(), ()>
-where
-    R: Redactor,
-    T: SeverityTaxonomy,
-    S: JournalStorage,
-{
-    use cerebellum_computer::audit::{
-        ComputerPlaneDescriptor, ObservationState, TypedCaptureDispatch,
-    };
-    use cerebellum_computer::grounding::ContainmentRung;
-    // The journal row records how narrowly an action was contained to one
-    // process. Listing reads no process, so its scope is the whole machine.
-    let rung = ContainmentRung::GlobalNone;
-    let descriptor = ComputerPlaneDescriptor::new(
-        ComputerCapability::ListApps,
-        rung,
-        ObservationState::HumanUnobserved,
-    );
-    let reservation = audit.reserve(identity, descriptor).map_err(|_| ())?;
-    let dispatch = TypedCaptureDispatch::new(
-        ComputerCapability::ListApps,
-        rung,
-        ObservationState::HumanUnobserved,
-    )
-    .dispatch_material(
-        ComputerCapability::ListApps
-            .capability_id()
-            .as_bytes()
-            .to_vec(),
-    );
-    let token = audit
-        .commit_dispatched(reservation, &dispatch, b"session_route".to_vec(), None)
-        .map_err(|_| ())?;
-    audit
-        .finalize_dispatched(
-            token,
-            serde_json::to_vec(summary).map_err(|_| ())?,
-            Vec::new(),
-        )
-        .map_err(|_| ())?;
-    Ok(())
 }
 
 /// The platform's application-state reader, or one that refuses where there

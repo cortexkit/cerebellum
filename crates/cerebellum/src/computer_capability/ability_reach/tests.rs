@@ -546,3 +546,219 @@ async fn launch_checks_the_selected_path_and_signer_again_after_app_consent() {
         }
     }
 }
+
+#[tokio::test]
+async fn open_app_cancelled_during_the_audit_ack_does_not_launch() {
+    use crate::computer_capability::{open_app::OPEN_APP_AUDIT_ACK, quarantine::CallWork};
+    for with_expected_app in [false, true] {
+        let (plane, desk) = rig();
+        let management = desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
+        let carrier = desk::ScriptedCarrier::answering(&["allow_30m"]);
+        let mut consent = desk::relayed(&carrier);
+        let args = json!({"target":BUNDLE});
+        if with_expected_app {
+            let app = desk.state().installed.apps[0].clone();
+            let expected = installed_identity(plane.app_state_source.as_ref(), &app).unwrap();
+            consent.expected_app = Some(guard(pick(Some(SIGNER))).for_app(expected));
+        }
+        let clock = FakeClock::new();
+        let context = context(&management, consent, &clock);
+        let cancel = context.cancel.clone();
+        let terminal = Arc::new(crate::TerminalArbiter::new(
+            subc_protocol::Frame::build_with_version(
+                crate::PROTOCOL_VERSION,
+                subc_protocol::FrameType::Request,
+                crate::control_flags(),
+                1,
+                1,
+                1,
+                br#"{"name":"computer_use","arguments":{"action":"open_app"}}"#.to_vec(),
+            )
+            .unwrap(),
+        ));
+        let work = CallWork::new(
+            Some(terminal.clone()),
+            crate::test_support::HANG_GUARD,
+            None,
+            None,
+        );
+        let (entered, audit_entered) = tokio::sync::oneshot::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let barrier = std::sync::Mutex::new(Some((entered, stalled)));
+        let serving = OPEN_APP_AUDIT_ACK.scope(
+            Arc::new(move || {
+                let (entered, stalled) = barrier.lock().unwrap().take().unwrap();
+                entered.send(()).unwrap();
+                stalled
+                    .recv_timeout(crate::test_support::HANG_GUARD)
+                    .unwrap();
+            }),
+            work.scope(plane.serve_open_app(&args, context)),
+        );
+        tokio::pin!(serving);
+        tokio::select! {
+            reply = &mut serving => panic!("launch finished before its audit acknowledgment: {reply}"),
+            entered = tokio::time::timeout(crate::test_support::HANG_GUARD, audit_entered) => entered.unwrap().unwrap(),
+        }
+        assert!(terminal.stop(crate::TerminalCause::Cancelled));
+        cancel.cancel();
+        release.send(()).unwrap();
+        let reply = serving.await;
+        assert!(
+            desk.state().opened_paths.is_empty(),
+            "expected app={with_expected_app}: {reply}"
+        );
+        assert_eq!(
+            super::super::lock_audit(&plane.audit)
+                .journal()
+                .unfinalized_dispatch_count(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_app_audit_handoff_releases_the_reservation_when_the_waiter_is_dropped() {
+    use crate::computer_capability::open_app::{reserve_open_app_audit, OPEN_APP_AUDIT_ACK};
+    use crate::computer_capability::quarantine::CallWork;
+    let (plane, _) = rig();
+    let (entered, audit_entered) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let barrier = std::sync::Mutex::new(Some((entered, stalled)));
+    let mut reserving = Box::pin(OPEN_APP_AUDIT_ACK.scope(
+        Arc::new(move || {
+            let (entered, stalled) = barrier.lock().unwrap().take().unwrap();
+            entered.send(()).unwrap();
+            stalled
+                .recv_timeout(crate::test_support::HANG_GUARD)
+                .unwrap();
+        }),
+        reserve_open_app_audit(
+            &plane.audit,
+            CallWork::current(),
+            desk::identity(),
+            br#"{}"#,
+        ),
+    ));
+    tokio::select! {
+        _ = &mut reserving => panic!("reservation acknowledged before its audit finished"),
+        entered = tokio::time::timeout(crate::test_support::HANG_GUARD, audit_entered) => entered.unwrap().unwrap(),
+    }
+    drop(reserving);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if super::super::lock_audit(&plane.audit)
+                .journal()
+                .unfinalized_dispatch_count()
+                == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropped waiter orphaned the provisional launch reservation");
+}
+
+#[test]
+fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
+    use crate::computer_capability::audit_thread::LIST_APPS_AUDIT;
+    use cerebellum_computer::app_state::image::ImageCustody;
+    use cerebellum_computer::app_state::{AuditImageCustody, ReadStateSummary};
+    use cerebellum_computer::audit::{ComputerPlaneDescriptor, ObservationState};
+    use cerebellum_computer::grounding::ContainmentRung;
+    let (plane, _) = rig();
+    let audit = Arc::clone(&plane.audit);
+    let (holding, held) = std::sync::mpsc::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let (released, holder_finished) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let audit = super::super::lock_audit(&audit);
+        holding.send(()).unwrap();
+        stalled
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        drop(audit);
+        released.send(()).unwrap();
+    });
+    held.recv_timeout(crate::test_support::HANG_GUARD).unwrap();
+    let (dropped, runtime_dropped) = std::sync::mpsc::channel();
+    let owner = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (list_entering, list_entered) = std::sync::mpsc::channel();
+        let (token_entering, token_entered) = std::sync::mpsc::channel();
+        let (image_entering, image_entered) = std::sync::mpsc::channel();
+        let token_audit = Arc::clone(&plane.audit);
+        let image_audit = Arc::clone(&plane.audit);
+        runtime.spawn(LIST_APPS_AUDIT.scope(
+            Arc::new(move || list_entering.send(()).unwrap()),
+            async move {
+                let management =
+                    desk::management_with(Arc::new(desk::Fixed(TargetResolution::NotRunning)));
+                let carrier = desk::ScriptedCarrier::answering(&[]);
+                let clock = FakeClock::new();
+                plane
+                    .serve_list_apps(
+                        &json!({}),
+                        context(&management, desk::relayed(&carrier), &clock),
+                    )
+                    .await
+            },
+        ));
+        runtime.spawn_blocking(move || {
+            let mut token = super::super::AuditToken::new(
+                token_audit,
+                Arc::new(cerebellum_computer::dispatch::OpenGate),
+            );
+            token_entering.send(()).unwrap();
+            token.reserve_ahead(
+                desk::identity(),
+                ComputerPlaneDescriptor::new(
+                    ComputerCapability::PressElement,
+                    ContainmentRung::PidStructural,
+                    ObservationState::HumanUnobserved,
+                ),
+            )
+        });
+        runtime.spawn_blocking(move || {
+            let mut custody = AuditImageCustody {
+                audit: &image_audit,
+                identity: desk::identity(),
+                now_ms: 0,
+                summary: ReadStateSummary {
+                    grant_identity: desk::grant(),
+                    element_count: 0,
+                    unreadable_subtrees: 0,
+                },
+                finalized: false,
+                image_evidence: &Default::default(),
+            };
+            image_entering.send(()).unwrap();
+            custody.reserve()
+        });
+        for entered in [list_entered, token_entered, image_entered] {
+            entered
+                .recv_timeout(crate::test_support::HANG_GUARD)
+                .unwrap();
+        }
+        drop(runtime);
+        dropped.send(()).unwrap();
+    });
+    let shutdown = runtime_dropped.recv_timeout(Duration::from_secs(2));
+    release.send(()).unwrap();
+    owner.join().unwrap();
+    holder_finished
+        .recv_timeout(crate::test_support::HANG_GUARD)
+        .unwrap();
+    holder.join().unwrap();
+    assert_eq!(
+        shutdown,
+        Ok(()),
+        "runtime drop waited for the computer audit lock"
+    );
+}

@@ -20,8 +20,8 @@ pub(crate) mod suspended_launch;
 use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
 
 use crate::audit::{
-    lock_audit, ComputerCapability, ComputerPlaneDescriptor, ObservationState, SharedAudit,
-    TypedCaptureDispatch,
+    note_reservation_cleanup_failure, try_lock_audit, ComputerCapability, ComputerPlaneDescriptor,
+    ObservationState, SharedAudit, TypedCaptureDispatch,
 };
 use crate::capture_custody::{CaptureScope, CustodyUnavailable, PixelArtifact};
 use crate::grounding::ContainmentRung;
@@ -87,7 +87,8 @@ where
     type Admission = crate::capture_custody::CaptureAdmissionToken;
 
     fn reserve(&mut self) -> Result<Self::Reservation, CustodyStepFailed> {
-        lock_audit(self.audit)
+        try_lock_audit(self.audit)
+            .map_err(|_| CustodyStepFailed)?
             .reserve(self.identity.clone(), descriptor())
             .map_err(|_| CustodyStepFailed)
     }
@@ -96,7 +97,8 @@ where
         &mut self,
         reservation: &Self::Reservation,
     ) -> Result<Self::Admission, CustodyStepFailed> {
-        lock_audit(self.audit)
+        try_lock_audit(self.audit)
+            .map_err(|_| CustodyStepFailed)?
             .prepare_capture(*reservation, CaptureScope::PerWindow, None, self.now_ms)
             .map_err(|_| CustodyStepFailed)
     }
@@ -116,7 +118,7 @@ where
             width_px,
             height_px,
         );
-        let mut audit = lock_audit(self.audit);
+        let mut audit = try_lock_audit(self.audit).map_err(|_| RetainFailure::NotRetained)?;
         let artifact_id = audit
             .admit_capture(admission, artifact, self.now_ms)
             .map_err(|_| RetainFailure::NotRetained)?;
@@ -147,6 +149,15 @@ impl<R: Redactor, T: SeverityTaxonomy, S: JournalStorage> AuditImageCustody<'_, 
         reservation: cerebellum_core::journal::ReservationHandle,
         image_returned: bool,
     ) -> Result<(), CustodyStepFailed> {
+        self.finalize_read_row(reservation, image_returned)
+            .inspect_err(|_| note_reservation_cleanup_failure())
+    }
+
+    fn finalize_read_row(
+        &mut self,
+        reservation: cerebellum_core::journal::ReservationHandle,
+        image_returned: bool,
+    ) -> Result<(), CustodyStepFailed> {
         let dispatch = TypedCaptureDispatch::new(
             ComputerCapability::ReadState,
             ContainmentRung::PidStructural,
@@ -155,7 +166,8 @@ impl<R: Redactor, T: SeverityTaxonomy, S: JournalStorage> AuditImageCustody<'_, 
         .dispatch_material(
             serde_json::to_vec(&self.summary.grant_identity).map_err(|_| CustodyStepFailed)?,
         );
-        let token = lock_audit(self.audit)
+        let mut audit = try_lock_audit(self.audit).map_err(|_| CustodyStepFailed)?;
+        let token = audit
             .commit_dispatched(reservation, &dispatch, b"app_grant".to_vec(), None)
             .map_err(|_| CustodyStepFailed)?;
         let mut result = serde_json::json!({
@@ -181,7 +193,7 @@ impl<R: Redactor, T: SeverityTaxonomy, S: JournalStorage> AuditImageCustody<'_, 
             result["dock_overlay_window_id"] = serde_json::json!(exemption.window_id);
             result["dock_overlay_sample_count"] = serde_json::json!(exemption.sample_count);
         }
-        lock_audit(self.audit)
+        audit
             .finalize_dispatched(
                 token,
                 serde_json::to_vec(&result).map_err(|_| CustodyStepFailed)?,
