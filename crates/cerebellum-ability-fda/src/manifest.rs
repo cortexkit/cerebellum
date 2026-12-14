@@ -113,14 +113,38 @@ pub(crate) const MAILBOX_BY_URL: &str =
 pub(crate) const CHAT_GUID_EXISTS: &str =
     "SELECT guid FROM main.chat WHERE guid = ?1 COLLATE BINARY LIMIT 2";
 
-pub const MESSAGES_IN_CHAT: &str =
-    "SELECT m.guid, m.date, m.is_from_me, h.id, m.text, m.attributedBody, c.guid
+/// One page of a chat's messages, ordered and cut in SQL so a long chat is
+/// never loaded whole. Every expression mirrors `build_page`, which still runs
+/// on the rows returned:
+/// - `sort_ms` is `chat_date_ms`: floor division of the nanoseconds, zero and
+///   NULL absent. Rows order by it descending with absent last, then by guid
+///   bytes, the order `sort_items` uses for messages.
+/// - ?2 is `since_ms` (NULL when absent): only rows with a date at or after it.
+/// - ?3 is 1 when a cursor resumes the list, with its last key in ?4 (time,
+///   NULL when absent) and ?5 (id); only rows strictly after that key follow.
+/// - ?6 is one more than the page limit, so the page knows a next one exists.
+pub const MESSAGES_PAGE_IN_CHAT: &str =
+    "SELECT guid, date, is_from_me, handle, text, body, chat FROM (
+    SELECT m.guid AS guid, m.date AS date, m.is_from_me AS is_from_me, h.id AS handle,
+        m.text AS text, m.attributedBody AS body, c.guid AS chat,
+        CASE WHEN m.date IS NULL OR m.date = 0 THEN NULL
+            ELSE m.date / 1000000 - (m.date % 1000000 < 0) + 978307200000 END AS sort_ms
     FROM main.chat c
     JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
     JOIN main.message m ON m.ROWID = cm.message_id
     LEFT JOIN main.handle h ON h.ROWID = m.handle_id
-    WHERE c.guid = ?1 COLLATE BINARY";
+    WHERE c.guid = ?1 COLLATE BINARY)
+  WHERE (?2 IS NULL OR (sort_ms IS NOT NULL AND sort_ms >= ?2))
+    AND (?3 = 0
+      OR (?4 IS NOT NULL AND (sort_ms < ?4 OR sort_ms IS NULL
+        OR (sort_ms = ?4 AND guid > ?5 COLLATE BINARY)))
+      OR (?4 IS NULL AND sort_ms IS NULL AND guid > ?5 COLLATE BINARY))
+  ORDER BY sort_ms IS NULL, sort_ms DESC, guid COLLATE BINARY
+  LIMIT ?6";
 
+// Rows the index flags as deleted are awaiting expunge, not mail the person
+// keeps. The column comes from the reverse-engineered schema; a NULL is read as
+// not deleted.
 macro_rules! mail_summaries {
     ($where:literal) => {
         concat!(
@@ -130,14 +154,47 @@ macro_rules! mail_summaries {
     JOIN main.mailboxes b ON b.ROWID = m.mailbox
     LEFT JOIN main.addresses a ON a.ROWID = m.sender
     LEFT JOIN main.subjects s ON s.ROWID = m.subject
-    WHERE b.url = ?1 COLLATE BINARY",
+    WHERE b.url = ?1 COLLATE BINARY AND (m.deleted IS NULL OR m.deleted = 0)",
             $where
         )
     };
 }
 
-pub(crate) const MAIL_IN_MAILBOX: &str = mail_summaries!("");
 pub(crate) const MAIL_BY_ID_IN_MAILBOX: &str = mail_summaries!(" AND m.ROWID = ?2");
+
+/// One page of a mailbox's summaries with their To and Cc recipients, in one
+/// statement (one snapshot, no query per message). The parameters and the
+/// ordering follow `MESSAGES_PAGE_IN_CHAT`; `sort_ms` is `mail_date_ms` (zero,
+/// NULL and seconds whose milliseconds overflow are absent) and ties order by
+/// the decimal id's bytes. The first eight columns match `MAIL_BY_ID_IN_MAILBOX`;
+/// each message repeats once per recipient, in recipient order.
+pub(crate) const MAIL_PAGE_IN_MAILBOX: &str =
+    "SELECT p.message_rowid, p.url, p.date_received, p.address, p.comment, p.subject, p.read,
+        p.flagged, r.type, ra.address, ra.comment
+    FROM (SELECT * FROM (
+        SELECT m.ROWID AS message_rowid, b.url AS url, m.date_received AS date_received,
+            a.address AS address, a.comment AS comment, s.subject AS subject,
+            m.read AS read, m.flagged AS flagged,
+            CASE WHEN m.date_received IS NULL OR m.date_received = 0
+                OR m.date_received > 9223372036854775
+                OR m.date_received < -9223372036854775 THEN NULL
+                ELSE m.date_received * 1000 END AS sort_ms,
+            CAST(m.ROWID AS TEXT) AS sort_id
+        FROM main.messages m
+        JOIN main.mailboxes b ON b.ROWID = m.mailbox
+        LEFT JOIN main.addresses a ON a.ROWID = m.sender
+        LEFT JOIN main.subjects s ON s.ROWID = m.subject
+        WHERE b.url = ?1 COLLATE BINARY AND (m.deleted IS NULL OR m.deleted = 0))
+      WHERE (?2 IS NULL OR (sort_ms IS NOT NULL AND sort_ms >= ?2))
+        AND (?3 = 0
+          OR (?4 IS NOT NULL AND (sort_ms < ?4 OR sort_ms IS NULL
+            OR (sort_ms = ?4 AND sort_id > ?5 COLLATE BINARY)))
+          OR (?4 IS NULL AND sort_ms IS NULL AND sort_id > ?5 COLLATE BINARY))
+      ORDER BY sort_ms IS NULL, sort_ms DESC, sort_id COLLATE BINARY
+      LIMIT ?6) p
+    LEFT JOIN main.recipients r ON r.message = p.message_rowid AND r.type IN (0, 1)
+    LEFT JOIN main.addresses ra ON ra.ROWID = r.address
+    ORDER BY p.sort_ms IS NULL, p.sort_ms DESC, p.sort_id COLLATE BINARY, r.type, r.position";
 
 // Recipient type 0 is To, 1 is Cc. No Bcc data is returned by the reader.
 pub const MAIL_RECIPIENTS: &str = "SELECT r.type, a.address, a.comment FROM main.recipients r

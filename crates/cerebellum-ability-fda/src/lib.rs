@@ -20,7 +20,7 @@ use cerebellum_ability::{
         Address, BodyState, Conversation, Item, MailMessage, MailSummary, Mailbox, Message,
         TextState,
     },
-    page::{build_page, ScopeChoice},
+    page::{build_page, resume_after, ScopeChoice},
     typedstream::{decode_attributed_body, DecodedText},
     validate_args, validate_scope, BoundScope, Token, ValidatedArgs,
 };
@@ -423,6 +423,7 @@ fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
 }
 
 fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope) -> Result<Value> {
+    const OP: &str = "messages.list";
     check_bound(reader, scope)?;
     let token = scope.token();
     let id = args.as_json()[token.info().scope_key]
@@ -431,22 +432,53 @@ fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope)
     if !scope.contains(id) {
         return Err(FAILED);
     }
+    let limit = args.limit().ok_or(FAILED)?;
+    let since = args.as_json().get("since_ms").and_then(Value::as_i64);
+    let (resumes, after_ms, after_id) = match resume_after(token, OP, args, scope) {
+        Ok(Some((time_ms, id))) => (1, time_ms, Some(id)),
+        Ok(None) => (0, None, None),
+        Err(_) => return Err(FAILED),
+    };
+    let fetch = i64::try_from(limit + 1).map_err(|_| FAILED)?;
+    let params = (id, since, resumes, after_ms, after_id.as_deref(), fetch);
     let mut items = Vec::new();
-    let mut push = |item| items.push(TaggedItem::from_item(item));
     match token {
-        Token::Messages => reader.query(manifest::MESSAGES_IN_CHAT, [id], |row| {
-            push(Item::Message(chat_message(row)?));
+        Token::Messages => reader.query(manifest::MESSAGES_PAGE_IN_CHAT, params, |row| {
+            items.push(Item::Message(chat_message(row)?));
             Ok(())
         }),
-        Token::Mail => reader.query(manifest::MAIL_IN_MAILBOX, [id], |row| {
-            let (_, summary) = mail_summary(reader, row)?;
-            push(Item::MailSummary(summary));
-            Ok(())
-        }),
+        Token::Mail => {
+            let mut summaries: Vec<MailSummary> = Vec::new();
+            let read = reader.query(manifest::MAIL_PAGE_IN_MAILBOX, params, |row| {
+                let rowid: i64 = row.get(0)?;
+                let id = rowid.to_string();
+                if summaries.last().is_none_or(|last| last.id != id) {
+                    summaries.push(mail_summary_fields(row, rowid)?);
+                }
+                let summary = summaries.last_mut().expect("pushed above");
+                add_recipient(summary, row, 8, 9, 10)
+            });
+            items.extend(summaries.into_iter().map(Item::MailSummary));
+            read
+        }
         _ => return Err(FAILED),
     }
     .map_err(sql_error)?;
-    let page = build_page(token, "messages.list", args, scope, items).map_err(|_| FAILED)?;
+    let fetched = items.len();
+    let page = build_page(
+        token,
+        OP,
+        args,
+        scope,
+        items.into_iter().map(TaggedItem::from_item),
+    )
+    .map_err(|_| FAILED)?;
+    // The query applies every predicate build_page applies, so build_page
+    // drops nothing. If it ever did, a full fetch ending without a cursor
+    // would quietly stop the list early; refuse that page instead.
+    if fetched > limit && page.next_cursor.is_none() {
+        return Err(FAILED);
+    }
     serde_json::to_value(page).map_err(|_| FAILED)
 }
 
@@ -483,35 +515,47 @@ fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
 
 fn mail_summary(reader: &SqliteReader, row: &SqliteRow<'_>) -> SqliteResult<(i64, MailSummary)> {
     let rowid: i64 = row.get(0)?;
-    let mut to = Vec::new();
-    let mut cc = Vec::new();
+    let mut summary = mail_summary_fields(row, rowid)?;
     reader.query(manifest::MAIL_RECIPIENTS, [rowid], |row| {
-        if let Some(address) = address(row, 1, 2)? {
-            match row.get::<_, i64>(0)? {
-                0 => to.push(address),
-                1 => cc.push(address),
-                _ => (),
-            }
-        }
-        Ok(())
+        add_recipient(&mut summary, row, 0, 1, 2)
     })?;
-    Ok((
-        rowid,
-        MailSummary {
-            id: rowid.to_string(),
-            mailbox: row.get(1)?,
-            date_ms: row
-                .get::<_, Option<i64>>(2)?
-                .and_then(manifest::mail_date_ms),
-            from: address(row, 3, 4)?,
-            to,
-            cc,
-            subject: row.get(5)?,
-            read: row.get(6)?,
-            flagged: row.get(7)?,
-            truncated: Vec::new(),
-        },
-    ))
+    Ok((rowid, summary))
+}
+
+/// The summary columns shared by the get and page queries, without recipients.
+fn mail_summary_fields(row: &SqliteRow<'_>, rowid: i64) -> SqliteResult<MailSummary> {
+    Ok(MailSummary {
+        id: rowid.to_string(),
+        mailbox: row.get(1)?,
+        date_ms: row
+            .get::<_, Option<i64>>(2)?
+            .and_then(manifest::mail_date_ms),
+        from: address(row, 3, 4)?,
+        to: Vec::new(),
+        cc: Vec::new(),
+        subject: row.get(5)?,
+        read: row.get(6)?,
+        flagged: row.get(7)?,
+        truncated: Vec::new(),
+    })
+}
+
+/// Recipient type 0 is To and 1 is Cc; a row without an address adds nothing.
+fn add_recipient(
+    summary: &mut MailSummary,
+    row: &SqliteRow<'_>,
+    kind: usize,
+    addr: usize,
+    name: usize,
+) -> SqliteResult<()> {
+    if let Some(address) = address(row, addr, name)? {
+        match row.get::<_, Option<i64>>(kind)? {
+            Some(0) => summary.to.push(address),
+            Some(1) => summary.cc.push(address),
+            _ => (),
+        }
+    }
+    Ok(())
 }
 
 fn address(row: &SqliteRow<'_>, addr: usize, name: usize) -> SqliteResult<Option<Address>> {
@@ -1169,6 +1213,189 @@ mod tests {
 
     fn stale() -> Value {
         json!({"type":"error","code":"ability_scope_stale"})
+    }
+
+    /// Follow `next_cursor` through a whole list and return each page's ids.
+    fn list_pages(
+        helper: &mut Session,
+        token: Token,
+        args: Value,
+        scope: &Value,
+    ) -> Vec<Vec<String>> {
+        let mut pages = Vec::new();
+        let mut args = args;
+        loop {
+            let reply = helper.call(token, "messages.list", args.clone(), scope.clone());
+            assert_eq!(reply["type"], "result", "{reply}");
+            let value = &reply["value"];
+            pages.push(
+                value["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| item["id"].as_str().unwrap().to_owned())
+                    .collect(),
+            );
+            match value.get("next_cursor") {
+                Some(cursor) => args["cursor"] = cursor.clone(),
+                None => return pages,
+            }
+            assert!(pages.len() < 20, "the list did not end");
+        }
+    }
+
+    #[test]
+    fn message_pages_order_and_resume_in_sql_exactly_as_build_page_does() {
+        let fx = Fixture::new();
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(
+                // a-tie and b-tie share one millisecond but their raw
+                // nanoseconds disagree with their id order; n1 and n2 need
+                // floor division of negative nanoseconds to differ.
+                "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS'), (2, 'other', NULL, 'f', 'SMS');
+                 INSERT INTO message VALUES
+                    (1, 'newest', 3000000000, 0, NULL, 'x', NULL),
+                    (2, 'a-tie', 1500000100, 0, NULL, 'x', NULL),
+                    (3, 'b-tie', 1500000900, 0, NULL, 'x', NULL),
+                    (4, 'n1', -1500000, 0, NULL, 'x', NULL),
+                    (5, 'n2', -1000000, 0, NULL, 'x', NULL),
+                    (6, 'zero', 0, 0, NULL, 'x', NULL),
+                    (7, 'null-date', NULL, 0, NULL, 'x', NULL),
+                    (8, 'elsewhere', 4000000000, 0, NULL, 'x', NULL);
+                 INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4), (1, 5),
+                    (1, 6), (1, 7), (2, 8);",
+            )
+            .unwrap();
+        let mut helper = fx.start();
+        let scope = json!({"conversation":["c"]});
+        assert_eq!(
+            list_pages(
+                &mut helper,
+                Token::Messages,
+                json!({"conversation":"c","limit":2}),
+                &scope
+            ),
+            [
+                vec!["newest", "a-tie"],
+                vec!["b-tie", "n2"],
+                vec!["n1", "null-date"],
+                vec!["zero"]
+            ]
+        );
+        assert_eq!(
+            list_pages(
+                &mut helper,
+                Token::Messages,
+                json!({"conversation":"c","limit":2,"since_ms":978307199999_i64}),
+                &scope
+            ),
+            [vec!["newest", "a-tie"], vec!["b-tie", "n2"]]
+        );
+        let n1 = helper.call(
+            Token::Messages,
+            "messages.list",
+            json!({"conversation":"c","since_ms":978307199998_i64,"limit":200}),
+            scope.clone(),
+        );
+        assert_eq!(n1["value"]["items"][4]["id"], "n1");
+        assert_eq!(n1["value"]["items"][4]["sent_ms"], 978307199998_i64);
+        helper.close();
+    }
+
+    #[test]
+    fn mail_pages_skip_deleted_rows_and_carry_each_messages_recipients() {
+        let fx = Fixture::new();
+        let inbox = "imap://acct/Inbox";
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(
+                // 10 and 9 tie on date and order by their ids' bytes; 12's
+                // seconds overflow milliseconds, so it has no date like 13.
+                "INSERT INTO mailboxes VALUES (1, 'imap://acct/Inbox'), (2, 'imap://acct/Other');
+                 INSERT INTO addresses VALUES (1, 'one@example.test', NULL), (2, 'two@example.test', 'Two'),
+                     (3, 'three@example.test', NULL);
+                 INSERT INTO messages VALUES (9, 1, 2000, NULL, NULL, 0, 0, 0),
+                     (10, 1, 2000, NULL, NULL, 0, 0, 0), (11, 1, 3000, NULL, NULL, 0, 0, 1),
+                     (12, 1, 9223372036854776, NULL, NULL, 0, 0, 0), (13, 1, 0, NULL, NULL, 0, 0, 0),
+                     (14, 1, 1000, NULL, NULL, 0, 0, NULL), (15, 2, 5000, NULL, NULL, 0, 0, 0);
+                 INSERT INTO recipients VALUES (10, 1, 0, 0), (10, 2, 1, 0), (9, 1, 0, 1), (9, 3, 0, 0),
+                     (9, 2, 2, 0), (11, 1, 0, 0);",
+            )
+            .unwrap();
+        let mut helper = fx.start();
+        let scope = json!({"mailbox":[inbox]});
+        assert_eq!(
+            list_pages(
+                &mut helper,
+                Token::Mail,
+                json!({"mailbox":inbox,"limit":2}),
+                &scope
+            ),
+            [vec!["10", "9"], vec!["14", "12"], vec!["13"]]
+        );
+        let first = helper.call(
+            Token::Mail,
+            "messages.list",
+            json!({"mailbox":inbox,"limit":2}),
+            scope.clone(),
+        );
+        let one = json!({"name":null,"address":"one@example.test"});
+        let two = json!({"name":"Two","address":"two@example.test"});
+        let three = json!({"name":null,"address":"three@example.test"});
+        let items = &first["value"]["items"];
+        assert_eq!(items[0]["to"], json!([one]));
+        assert_eq!(items[0]["cc"], json!([two]));
+        assert_eq!(items[1]["to"], json!([three, one]));
+        assert_eq!(items[1]["cc"], json!([]));
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "messages.get",
+                json!({"id":"11"}),
+                scope.clone()
+            ),
+            json!({"type":"error","code":"ability_item_not_found"})
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn a_list_page_never_reads_rows_beyond_its_limit_and_one_lookahead() {
+        // The oldest row of each store holds a value its reader refuses. A
+        // page of two reads three rows, so that row is never read.
+        let fx = Fixture::new();
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(
+                "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS');
+                 INSERT INTO message VALUES (1, 'm4', 4000000000, 0, NULL, 'x', NULL),
+                    (2, 'm3', 3000000000, 0, NULL, 'x', NULL), (3, 'm2', 2000000000, 0, NULL, 'x', NULL),
+                    (4, 'm1', 1000000000, 'not a flag', NULL, 'x', NULL);
+                 INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4);",
+            )
+            .unwrap();
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(
+                "INSERT INTO mailboxes VALUES (1, 'imap://acct/Inbox');
+                 INSERT INTO messages VALUES (4, 1, 4000, NULL, NULL, 0, 0, 0),
+                     (3, 1, 3000, NULL, NULL, 0, 0, 0), (2, 1, 2000, NULL, NULL, 0, 0, 0),
+                     (1, 1, 1000, NULL, NULL, 'not a flag', 0, 0);",
+            )
+            .unwrap();
+        let mut helper = fx.start();
+        let page = helper.call(
+            Token::Messages,
+            "messages.list",
+            json!({"conversation":"c","limit":2}),
+            json!({"conversation":["c"]}),
+        );
+        assert_eq!(page["value"]["items"][1]["id"], "m3", "{page}");
+        let page = helper.call(
+            Token::Mail,
+            "messages.list",
+            json!({"mailbox":"imap://acct/Inbox","limit":2}),
+            json!({"mailbox":["imap://acct/Inbox"]}),
+        );
+        assert_eq!(page["value"]["items"][1]["id"], "3", "{page}");
+        helper.close();
     }
 
     #[test]
