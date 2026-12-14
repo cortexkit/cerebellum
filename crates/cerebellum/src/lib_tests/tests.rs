@@ -4028,6 +4028,11 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             manifest.as_object_mut().unwrap().remove("module_name"),
             Some(json!("Cerebellum"))
         );
+        // And the Settings icon, added after that.
+        assert_eq!(
+            manifest.as_object_mut().unwrap().remove("icon"),
+            Some(json!("mouse-pointer-click"))
+        );
         // The pinned HELLOs predate the Connected Devices ability settings declaration.
         let fields = manifest.as_object_mut().unwrap();
         assert_eq!(fields.remove("hosts_third_party_code"), Some(json!(false)));
