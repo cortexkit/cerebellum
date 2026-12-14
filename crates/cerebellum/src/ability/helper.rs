@@ -103,6 +103,7 @@ fn reply(completion: Completion) -> Result<Reply, Refusal> {
             ErrorCode::AbilityItemNotFound => Refusal::ItemNotFound,
             ErrorCode::AbilitySourceTimeout => Refusal::SourceTimeout,
             ErrorCode::AbilitySourceFailed => Refusal::SourceFailed,
+            ErrorCode::HelperUnverified => Refusal::Unavailable("helper_unverified"),
         }),
         Completion::Reply(reply) => Ok(reply),
         Completion::Unanswered => Err(Refusal::SourceFailed),

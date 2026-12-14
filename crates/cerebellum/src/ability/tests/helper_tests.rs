@@ -3,7 +3,10 @@ use crate::ability_grants::{
     card_picks::{OfferedPicks, Target},
     Reach,
 };
-use crate::{ability::helper::Helpers, ability_helper::*, terminal_arbiter::TerminalCause};
+use crate::{
+    ability::helper::Helpers, ability_helper::*, ability_source::SOURCE_LIMIT,
+    terminal_arbiter::TerminalCause,
+};
 use std::{
     collections::VecDeque,
     io,
@@ -19,6 +22,8 @@ use tokio::{
 
 #[path = "helper_tests/offers.rs"]
 mod offers;
+#[path = "helper_tests/wire.rs"]
+mod wire;
 
 #[derive(Clone, Copy)]
 enum Fault {
@@ -38,6 +43,7 @@ struct Config {
     hang_after_proceed: bool,
     setup_status: Option<PermissionStatus>,
     fault: Fault,
+    unverified_at: Option<&'static str>,
     result: Value,
     choice_replies: VecDeque<Option<Value>>,
     stop_at_prompt: Option<Arc<TerminalArbiter>>,
@@ -54,6 +60,7 @@ impl Default for Config {
             hang_after_proceed: false,
             setup_status: None,
             fault: Fault::None,
+            unverified_at: None,
             result: json!({"items":[]}),
             choice_replies: VecDeque::new(),
             stop_at_prompt: None,
@@ -69,8 +76,10 @@ struct Fake {
     kills: AtomicUsize,
     reaps: AtomicUsize,
     closes: AtomicUsize,
+    drops: AtomicUsize,
     request_apis: AtomicUsize,
     idle_exited: AtomicBool,
+    hold_reply: AtomicBool,
     hold_reap: AtomicBool,
     reap_wake: tokio::sync::Notify,
 }
@@ -117,6 +126,12 @@ impl Launcher for FakeLauncher {
 struct FakeProcess {
     channel: FakeChannel,
 }
+impl Drop for FakeProcess {
+    fn drop(&mut self) {
+        self.channel.fake.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 impl Process for FakeProcess {
     fn channel(&mut self) -> &mut dyn Channel {
         &mut self.channel
@@ -176,7 +191,14 @@ impl FakeChannel {
             }
             Fault::None => {}
         }
-        match request["method"].as_str().unwrap() {
+        let method = request["method"].as_str().unwrap();
+        if config.unverified_at == Some(method) {
+            self.reply(Reply::Error {
+                code: ErrorCode::HelperUnverified,
+            });
+            return;
+        }
+        match method {
             "status" if !config.hang => {
                 let tokens: Vec<Token> = serde_json::from_value(request["tokens"].clone()).unwrap();
                 self.reply(Reply::Status {
@@ -224,6 +246,9 @@ impl AsyncRead for FakeChannel {
         _: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.fake.hold_reply.load(Ordering::SeqCst) {
+            return Poll::Pending;
+        }
         if self.output.is_empty() {
             return if self.eof {
                 Poll::Ready(Ok(()))
@@ -371,6 +396,212 @@ async fn helper_first_need_revision_and_launch_failures_are_fail_closed() {
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn helper_peer_verification_error_refuses_every_request_and_reaps() {
+    let token = Token::Contacts;
+    let choices = json!({"method":SCOPE_CHOICES,"params":{"token":token,"key":"group"}});
+    for (method, request_body, expected) in [
+        ("status", list(token, 10), &["status"][..]),
+        ("setup", setup_request(token), &["setup"][..]),
+        ("choices", choices, &["status", "choices"][..]),
+        ("call", list(token, 10), &["status", "call"][..]),
+        ("proceed", setup_request(token), &["setup", "proceed"][..]),
+    ] {
+        let (planes, fake) = fixture_helper(Config {
+            prompting: method == "proceed",
+            unverified_at: Some(method),
+            ..Default::default()
+        });
+        assert_refusal(&reserved(&planes, request_body).await, "helper_unverified");
+        assert_eq!(
+            fake.frames
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|frame| frame["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.kills.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.reaps.load(Ordering::SeqCst), 1);
+
+        *fake.config.lock().unwrap() = Config::default();
+        assert_eq!(
+            body(&reserved(&planes, setup_request(token)).await),
+            json!({"state":"granted"})
+        );
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn helper_peer_verification_describe_preserves_os_unsupported() {
+    for macos_14_or_newer in [true, false] {
+        let (mut planes, fake) = fixture_helper(Config {
+            unverified_at: Some("status"),
+            ..Default::default()
+        });
+        Arc::get_mut(&mut planes.management)
+            .unwrap()
+            .abilities
+            .macos_14_or_newer = macos_14_or_newer;
+        let description = body(&reserved(&planes, json!({"method":DESCRIBE})).await);
+        let tokens = description["tokens"].as_array().unwrap();
+        assert_eq!(tokens.len(), 5);
+        for token in [
+            Token::Calendar,
+            Token::Reminders,
+            Token::Contacts,
+            Token::Messages,
+            Token::Mail,
+        ] {
+            let entry = tokens
+                .iter()
+                .find(|row| row["token"] == token.as_str())
+                .unwrap();
+            let reason =
+                if !macos_14_or_newer && matches!(token, Token::Calendar | Token::Reminders) {
+                    "os_unsupported"
+                } else {
+                    "helper_unverified"
+                };
+            assert_eq!(entry["available"], false);
+            assert_eq!(entry["unavailable_reason"], reason);
+        }
+        let frames = fake.frames.lock().unwrap();
+        let pim = frames
+            .iter()
+            .find(|frame| {
+                frame["tokens"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(Token::Contacts))
+            })
+            .unwrap();
+        assert_eq!(
+            pim["tokens"],
+            if macos_14_or_newer {
+                json!([Token::Calendar, Token::Reminders, Token::Contacts])
+            } else {
+                json!([Token::Contacts])
+            }
+        );
+        assert_eq!(fake.reaps.load(Ordering::SeqCst), 2);
+    }
+}
+
+fn contacts_status() -> Request {
+    Request::Status {
+        tokens: vec![Token::Contacts],
+    }
+}
+
+fn contacts_gate() -> TerminalArbiter {
+    TerminalArbiter::new(request(setup_request(Token::Contacts)))
+}
+
+#[tokio::test]
+async fn helper_matching_unknown_commits_are_refused() {
+    let fake = Arc::new(Fake {
+        config: Mutex::new(Config {
+            commit: "unknown",
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let manager = Manager::new(
+        UnitKind::Pim,
+        "unknown".into(),
+        Arc::new(FakeLauncher(fake.clone())),
+    );
+    let result = manager
+        .request(
+            contacts_status(),
+            Instant::now() + SOURCE_LIMIT,
+            &contacts_gate(),
+        )
+        .await;
+    assert!(matches!(result, Err(Failure::RevisionMismatch)));
+    assert!(fake.frames.lock().unwrap().is_empty());
+    assert_eq!(fake.reaps.load(Ordering::SeqCst), 1);
+}
+
+async fn assert_granted_status(manager: &Manager, gate: &TerminalArbiter) {
+    let Ok(Completion::Reply(Reply::Status { tokens })) = manager
+        .request(contacts_status(), Instant::now() + SOURCE_LIMIT, gate)
+        .await
+    else {
+        panic!("expected a status reply");
+    };
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].token, Token::Contacts);
+    assert_eq!(tokens[0].status, PermissionStatus::Granted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_dropped_exchange_does_not_read_an_abandoned_reply() {
+    let fake = Arc::new(Fake::default());
+    let manager = Manager::new(
+        UnitKind::Pim,
+        "same-commit".into(),
+        Arc::new(FakeLauncher(fake.clone())),
+    );
+    let gate = contacts_gate();
+    assert_granted_status(&manager, &gate).await;
+
+    fake.config.lock().unwrap().status = PermissionStatus::Denied;
+    fake.hold_reply.store(true, Ordering::SeqCst);
+    let mut abandoned =
+        Box::pin(manager.request(contacts_status(), Instant::now() + SOURCE_LIMIT, &gate));
+    tokio::select! {
+        biased;
+        _ = &mut abandoned => panic!("the reply should still be held"),
+        _ = tokio::task::yield_now() => {},
+    }
+    assert_eq!(fake.frames.lock().unwrap().len(), 2);
+    drop(abandoned);
+
+    // The old channel has Denied queued; only a new session can return Granted.
+    fake.config.lock().unwrap().status = PermissionStatus::Granted;
+    fake.hold_reply.store(false, Ordering::SeqCst);
+    assert_granted_status(&manager, &gate).await;
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.drops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_dropped_terminate_does_not_reuse_the_session() {
+    let fake = Arc::new(Fake::default());
+    let manager = Manager::new(
+        UnitKind::Pim,
+        "same-commit".into(),
+        Arc::new(FakeLauncher(fake.clone())),
+    );
+    let gate = contacts_gate();
+    fake.config.lock().unwrap().fault = Fault::Malformed;
+    fake.hold_reap.store(true, Ordering::SeqCst);
+    let mut abandoned =
+        Box::pin(manager.request(contacts_status(), Instant::now() + SOURCE_LIMIT, &gate));
+    tokio::select! {
+        biased;
+        _ = &mut abandoned => panic!("termination should be waiting for reap"),
+        _ = tokio::task::yield_now() => {},
+    }
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.kills.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.reaps.load(Ordering::SeqCst), 0);
+    drop(abandoned);
+    assert_eq!(fake.drops.load(Ordering::SeqCst), 1);
+
+    fake.config.lock().unwrap().fault = Fault::None;
+    fake.hold_reap.store(false, Ordering::SeqCst);
+    assert_granted_status(&manager, &gate).await;
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(start_paused = true)]

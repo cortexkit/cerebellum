@@ -3,9 +3,7 @@
 
 use std::{future::Future, io, path::Path, pin::Pin, sync::Arc, time::Duration};
 
-use cerebellum_ability::Token;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::Mutex,
@@ -13,6 +11,10 @@ use tokio::{
 };
 
 use crate::{ability_source::UnitKind, terminal_arbiter::TerminalArbiter};
+
+pub use cerebellum_ability::helper_server::{
+    ErrorCode, PermissionStatus, Reply, Request, TokenStatus,
+};
 
 pub const REQUEST_MAX: usize = 256 * 1024;
 pub const REPLY_MAX: usize = 4 * 1024 * 1024;
@@ -46,86 +48,6 @@ pub trait Process: Send {
     fn reap(&mut self) -> HelperFuture<'_, io::Result<()>>;
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionStatus {
-    Granted,
-    Undecided,
-    Denied,
-    Restricted,
-    WriteOnly,
-    PermissionMissing,
-    SourceMissing,
-    FormatUnrecognized,
-}
-
-impl PermissionStatus {
-    pub(crate) fn unavailable_reason(self) -> Option<&'static str> {
-        match self {
-            Self::Granted => None,
-            Self::Undecided
-            | Self::Denied
-            | Self::Restricted
-            | Self::WriteOnly
-            | Self::PermissionMissing => Some("permission_missing"),
-            Self::SourceMissing => Some("source_missing"),
-            Self::FormatUnrecognized => Some("format_unrecognized"),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TokenStatus {
-    pub token: Token,
-    pub status: PermissionStatus,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Request {
-    Status {
-        tokens: Vec<Token>,
-    },
-    Setup {
-        token: Token,
-    },
-    /// Result choices may include an `account` string for label disambiguation.
-    Choices {
-        token: Token,
-        key: String,
-        limit: Option<usize>,
-        cursor: Option<String>,
-    },
-    Call {
-        token: Token,
-        op: String,
-        args: Value,
-        scope: Value,
-    },
-    Proceed,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Reply {
-    Hello { build_commit: String },
-    Status { tokens: Vec<TokenStatus> },
-    Prompting,
-    Setup { status: PermissionStatus },
-    Result { value: Value },
-    Error { code: ErrorCode },
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ErrorCode {
-    AbilityScopeStale,
-    AbilityItemNotFound,
-    AbilitySourceTimeout,
-    AbilitySourceFailed,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Unverified,
@@ -143,6 +65,22 @@ pub(crate) enum Completion {
 struct Session {
     process: Option<Box<dyn Process>>,
     last_reply: Option<Instant>,
+}
+
+struct ExchangeGuard<'a> {
+    session: &'a mut Session,
+    armed: bool,
+}
+
+impl Drop for ExchangeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // Cancellation can leave a partial frame or a pending reply. The
+            // process owns cleanup; no future request may use its channel.
+            drop(self.session.process.take());
+            self.session.last_reply = None;
+        }
+    }
 }
 
 pub(crate) struct Manager {
@@ -185,13 +123,23 @@ impl Manager {
         gate: &TerminalArbiter,
     ) -> Result<Completion, Failure> {
         let mut session = self.session.lock().await;
-        let result = self.exchange(&mut session, request, deadline, gate).await;
+        let result = {
+            let mut guard = ExchangeGuard {
+                session: &mut session,
+                armed: true,
+            };
+            let result = self.exchange(guard.session, request, deadline, gate).await;
+            guard.armed = false;
+            result
+        };
         if result.is_err()
             || matches!(
                 result,
                 Ok(Completion::Unanswered
                     | Completion::Reply(Reply::Error {
-                        code: ErrorCode::AbilitySourceTimeout | ErrorCode::AbilitySourceFailed,
+                        code: ErrorCode::AbilitySourceTimeout
+                            | ErrorCode::AbilitySourceFailed
+                            | ErrorCode::HelperUnverified,
                     }))
             )
         {
@@ -233,7 +181,8 @@ impl Manager {
             session.process = Some(process);
             let hello = receive(session, deadline, gate, true).await?;
             match hello {
-                Reply::Hello { build_commit } if build_commit == self.commit => {}
+                Reply::Hello { build_commit }
+                    if self.commit != "unknown" && build_commit == self.commit => {}
                 Reply::Hello { .. } => return Err(Failure::RevisionMismatch),
                 _ => return Err(Failure::Failed),
             }
@@ -255,7 +204,10 @@ impl Manager {
                 Ok(
                     reply @ (Reply::Setup { .. }
                     | Reply::Error {
-                        code: ErrorCode::AbilitySourceTimeout | ErrorCode::AbilitySourceFailed,
+                        code:
+                            ErrorCode::AbilitySourceTimeout
+                            | ErrorCode::AbilitySourceFailed
+                            | ErrorCode::HelperUnverified,
                     }),
                 ) => Ok(Completion::Reply(reply)),
                 Ok(_) => Err(Failure::Failed),
@@ -267,7 +219,9 @@ impl Manager {
             (
                 _,
                 Reply::Error {
-                    code: ErrorCode::AbilitySourceTimeout | ErrorCode::AbilitySourceFailed,
+                    code: ErrorCode::AbilitySourceTimeout
+                        | ErrorCode::AbilitySourceFailed
+                        | ErrorCode::HelperUnverified,
                 }
             ) | (Request::Call { .. }, Reply::Error { .. })
                 | (Request::Status { .. }, Reply::Status { .. })
@@ -303,6 +257,7 @@ impl Manager {
 }
 
 async fn terminate(session: &mut Session, kill: bool) {
+    session.last_reply = None;
     if let Some(mut process) = session.process.take() {
         if kill {
             let _ = process.kill();
@@ -318,7 +273,6 @@ async fn terminate(session: &mut Session, kill: bool) {
             let _ = process.kill();
         }
     }
-    session.last_reply = None;
 }
 
 async fn until<T>(
