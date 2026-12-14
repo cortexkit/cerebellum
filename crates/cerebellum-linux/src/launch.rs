@@ -314,6 +314,16 @@ impl Drop for ReleasedChild {
 
 /// Desktop launch has no browser command or response descriptors, and its
 /// released owner never signals the child. Ptrace stays on the spawning thread.
+///
+/// Desktop callers must supply admission at detach, not release unconditionally.
+///
+/// ```compile_fail
+/// use cerebellum_linux::{DesktopBarredChild, DesktopReaper};
+///
+/// fn release_without_admission(child: DesktopBarredChild, reaper: DesktopReaper) {
+///     let _ = child.release(reaper);
+/// }
+/// ```
 pub struct DesktopBarredChild(BarredChild, std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl DesktopBarredChild {
@@ -325,7 +335,8 @@ impl DesktopBarredChild {
         DesktopReaper::start(self.generation(), wait_for_exit)
     }
 
-    pub fn release(self, reaper: DesktopReaper) -> Result<DesktopChild, ProcessControlError> {
+    #[cfg(test)]
+    fn release(self, reaper: DesktopReaper) -> Result<DesktopChild, ProcessControlError> {
         self.release_at_detach(reaper, || true)
             .map(|child| child.expect("unconditional detach"))
     }
