@@ -570,8 +570,9 @@ import sys
 calls = Path(sys.argv[1]).read_text().splitlines()
 lint = calls.index('clippy --locked -p cerebellum --all-targets -- -D warnings')
 probe = calls.index('clippy --locked -p cerebellum --example app_use_desk_probe --features desk-probe -- -D warnings')
+probe_lib = calls.index('test --locked -p cerebellum --features desk-probe --lib --no-run')
 tests = next(i for i, line in enumerate(calls) if line.startswith('test --locked -p cerebellum --lib'))
-assert lint < probe < tests
+assert lint < probe < probe_lib < tests
 PY
     [ "$?" -eq 0 ] || exit 1
     printf 'fixture\n' >crates/cerebellum/src/lib.rs
@@ -655,11 +656,14 @@ PY
     ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-vm-local" 2>&1 || { cat "$scratch/mac-vm-local"; exit 1; }
     grep -Fq 'test --locked -p cerebellum-macos --test preview_hide' "$CALL_LOG" || exit 1
     grep -Fq 'desk-probe' "$CALL_LOG" || exit 1
-    # VM form: the same diff skips both with NOT VERIFIED, never silently.
+    # VM form: the same diff skips the desk suite and the probe example
+    # build with NOT VERIFIED, never silently, but still compiles the
+    # desk-probe lib tests, which need no signing identity or desk.
     : >"$CALL_LOG"
     ./scripts/fast-gate.sh --part mac --vm --base HEAD >"$scratch/mac-vm-remote" 2>&1 || exit 1
     ! grep -Fq -- '--test preview_hide' "$CALL_LOG" || exit 1
-    ! grep -Fq 'desk-probe' "$CALL_LOG" || exit 1
+    ! grep -Fq 'app_use_desk_probe' "$CALL_LOG" || exit 1
+    grep -Fq 'test --locked -p cerebellum --features desk-probe --lib --no-run' "$CALL_LOG" || exit 1
     grep -Fq 'clippy --locked -p cerebellum-macos --all-targets -- -D warnings' "$CALL_LOG" || exit 1
     grep -Fq 'test --locked -p cerebellum-macos --lib' "$CALL_LOG" || exit 1
     grep -Fq '==> SKIP: cerebellum-macos:preview_hide (no window-server session in the macOS VM; local only)' "$scratch/mac-vm-remote" || exit 1
@@ -712,8 +716,8 @@ check '--part mac keeps platform binaries and excludes Linux-only checks' mac_mo
 check '--part mac --vm defers desk phases with NOT VERIFIED; --remote/--vm reject anything but --part mac' remote_vm_arg_validation
 check '--part mac --remote dispatches to the macOS VM with a 60 min timeout, without vcpus or net' mac_remote_dispatch
 check '--vm defers exactly the window-server desk suites' vm_local_only_predicate
-check 'Mac clippy, then the desk-probe build, precede tests; a lint failure stops both; Linux-only changes skip them' mac_clippy_pipeline
-check 'the VM form builds and unit-tests but defers the desk suite and probe build as NOT VERIFIED' mac_vm_pipeline
+check 'Mac clippy, then the desk-probe builds, precede tests; a lint failure stops both; Linux-only changes skip them' mac_clippy_pipeline
+check 'the VM form builds and unit-tests but defers the desk suite and probe example build as NOT VERIFIED' mac_vm_pipeline
 check 'default mode collects both halves and reports a runner connection failure' combined_mode
 check 'default mode preserves NOT VERIFIED from the Mac half' combined_skip
 check 'default mode refuses mismatched tree fingerprints and names both' combined_mismatch
