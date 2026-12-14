@@ -305,7 +305,9 @@ jobs:
             esac
             export CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$BRIDGE_PUBLIC_KEY"
           fi
-          bash scripts/release-build.sh
+          release_binaries=$(mktemp -d)
+          bash scripts/release-build.sh --output-dir "$release_binaries"
+          printf 'RELEASE_BINARIES=%s\n' "$release_binaries" >> "$GITHUB_ENV"
       - name: Sign reviewed Linux or Windows executables
         if: github.event_name == 'push' && env.BRIDGE_REVIEW != ''
         env:
@@ -322,8 +324,8 @@ jobs:
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           signer="target/release/peer-trailer$suffix"
-          printf '%s\n' "$pem" | "$signer" sign "target/release/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION"
-          printf '%s\n' "$pem" | "$signer" sign "target/release/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION"
+          printf '%s\n' "$pem" | "$signer" sign "$RELEASE_BINARIES/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION"
+          printf '%s\n' "$pem" | "$signer" sign "$RELEASE_BINARIES/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION"
           unset pem
 
       - name: Sign rehearsal executables with the disposable key
@@ -335,8 +337,8 @@ jobs:
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           signer="target/release/peer-trailer$suffix"
-          "$signer" sign "target/release/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
-          "$signer" sign "target/release/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
+          "$signer" sign "$RELEASE_BINARIES/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
+          "$signer" sign "$RELEASE_BINARIES/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
 
       - name: Remove the disposable key
         if: ${{ always() && github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != '' }}
@@ -397,10 +399,10 @@ jobs:
             binaries+=(ck-cerebellum-fda)
           fi
           for binary in "${binaries[@]}"; do
-            bash scripts/release/macos-sign-notarize.sh "target/release/$binary" "assets/$binary-$PLATFORM.zip"
+            bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/$binary" "assets/$binary-$PLATFORM.zip"
           done
           if [[ "$readers" == yes ]]; then
-            bash scripts/release/macos-sign-notarize.sh target/release/ck-cerebellum-pim \
+            bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/ck-cerebellum-pim" \
               "assets/ck-cerebellum-pim-$PLATFORM.zip" crates/cerebellum-ability-pim/entitlements.plist
           fi
 
@@ -432,9 +434,9 @@ jobs:
           for binary in "${binaries[@]}"; do
             archive="assets/$binary-$PLATFORM.zip"
             if [[ "$RUNNER_OS" == Windows ]]; then
-              python -m zipfile -c "$archive" "target/release/$binary.exe"
+              python -m zipfile -c "$archive" "$RELEASE_BINARIES/$binary.exe"
             else
-              zip -q -j "$archive" "target/release/$binary"
+              zip -q -j "$archive" "$RELEASE_BINARIES/$binary"
             fi
           done
 

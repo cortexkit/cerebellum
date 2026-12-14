@@ -372,9 +372,24 @@ readers_bound=no
 [[ -z ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]] || readers_bound=yes
 
 preflight_only=false
+output_dir=
 if [[ ${1:-} == --preflight ]]; then
   preflight_only=true
   shift
+elif [[ ${1:-} == --output-dir && $# -ge 2 ]]; then
+  output_dir=$2
+  shift 2
+  if [[ $output_dir != /* || ! -d $output_dir || -L $output_dir ]] || ! (
+    shopt -s nullglob dotglob
+    entries=("$output_dir"/*)
+    [[ ${#entries[@]} == 0 ]]
+  ); then
+    echo 'error: release output requires an absolute path to an empty directory, not a symlink.' >&2
+    exit 1
+  fi
+else
+  echo 'usage: release-build.sh --output-dir <empty directory> | --preflight | --readers-bound' >&2
+  exit 1
 fi
 
 # A release build takes no feature switches from its caller: the shipped
@@ -416,6 +431,8 @@ source scripts/lib/fail-closed-exit.sh
 trap 'fail_closed_exit rm -rf -- "$release_tmp"' EXIT
 export CARGO_HOME="$release_tmp/cargo-home"
 mkdir -- "$CARGO_HOME"
+# Keep compiled build scripts and binaries from earlier builds out of this build.
+cargo_target_dir="$release_tmp/target"
 
 # Compile the same repository walk used by the crate build scripts, without
 # invoking Cargo before the walk has checked the checkout for configuration.
@@ -471,7 +488,7 @@ windows_review=${CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION:-}
 # Refuse Cargo path dependencies outside this checkout before compiling the tool.
 scripts/check-repo-path-deps.sh
 if [[ -n $linux_review || -n $windows_review || -n ${CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY:-} ]]; then
-  cargo run --locked -q -p cerebellum-bridge-protocol --bin peer-trailer -- preflight
+  cargo run --locked --target-dir "$cargo_target_dir" -q -p cerebellum-bridge-protocol --bin peer-trailer -- preflight
 fi
 if $preflight_only; then
   finished=1
@@ -502,18 +519,20 @@ for name in "${ATTESTATIONS[@]}"; do
   printf '    %-48s %s\n' "$name" "$value"
 done
 
+packages=(cerebellum)
+if $build_host; then
+  packages+=(cerebellum-native-host)
+fi
+if [[ "$target" == *-apple-darwin && $readers_bound == yes ]]; then
+  packages+=(cerebellum-ability-pim cerebellum-ability-fda)
+fi
+images=()
 if [[ "$target" == *-linux-* ]]; then
   source scripts/release/linux-zigbuild.sh
   zig_tools="$release_tmp/zig"
   mkdir -- "$zig_tools"
   install_release_zigbuild "$zig_tools" "$target"
 
-  cargo_target_dir=target
-  packages=(cerebellum)
-  if $build_host; then
-    packages+=(cerebellum-native-host)
-  fi
-  images=()
   for package in "${packages[@]}"; do
     # Use Zig's glibc 2.28 sysroot, not the runner's glibc.
     cargo zigbuild --release --locked --target "$target.2.28" --target-dir "$cargo_target_dir" \
@@ -522,28 +541,26 @@ if [[ "$target" == *-linux-* ]]; then
   done
   python3 scripts/release/check-glibc.py "${images[@]}"
 
-  # Stage only checked images at the paths used by signing and packaging.
-  mkdir -p "$cargo_target_dir/release"
-  for image in "${images[@]}"; do
-    install -m 755 -- "$image" "$cargo_target_dir/release/"
-  done
 else
-  cargo build --release --locked -p cerebellum --bin ck-cerebellum "$@"
-  if $build_host; then
-    cargo build --release --locked -p cerebellum-native-host --bin ck-cerebellum-native-host "$@"
-  fi
-  if [[ "$target" == *-apple-darwin && $readers_bound == yes ]]; then
-    # Build separately so each helper gets only its own macOS features.
-    cargo build --release --locked -p cerebellum-ability-pim --bin ck-cerebellum-pim "$@"
-    cargo build --release --locked -p cerebellum-ability-fda --bin ck-cerebellum-fda "$@"
-  fi
+  suffix=
+  if [[ "$target" == *-windows-* ]]; then suffix=.exe; fi
+  # Build separately so each helper gets only its own macOS features.
+  for package in "${packages[@]}"; do
+    binary="ck-${package/cerebellum-ability-/cerebellum-}"
+    cargo build --release --locked --target-dir "$cargo_target_dir" -p "$package" --bin "$binary" "$@"
+    images+=("$cargo_target_dir/release/$binary$suffix")
+  done
 fi
 
 echo
 echo "==> what this build advertises"
 # Read from the production path rather than restated here, so this cannot claim
 # a capability the build does not actually offer.
-cargo run --release --locked -q -p cerebellum --example what_ships
+cargo run --release --locked --target-dir "$cargo_target_dir" -q -p cerebellum --example what_ships
+
+# Only hand the named products of this successful invocation to the caller.
+install -m 755 -- "${images[@]}" "$output_dir/"
+printf '==> release binaries: %s\n' "$output_dir"
 finished=1
 }
 

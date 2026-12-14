@@ -108,34 +108,26 @@ fi
 # `format_versions` example, through the module's data-home resolver: this
 # script resolves no data home itself, so it cannot disagree with the module
 # about where the floors are.
-FORMAT_VERSIONS="$(mktemp)"
+stage_tmp="$(mktemp -d)"
 source scripts/lib/fail-closed-exit.sh
-trap 'fail_closed_exit rm -f "$FORMAT_VERSIONS"' EXIT
+trap 'fail_closed_exit rm -rf "$stage_tmp"' EXIT
+FORMAT_VERSIONS="$stage_tmp/format-versions.json"
 ./scripts/lib/format-floor-gate.sh "$FORMAT_VERSIONS"
 
 # Unfiltered and unpiped: this script's refusals must reach the terminal. The
 # fleet lost a refusal twice by sending it through a filter whose exit code
 # replaced the script's.
-./scripts/release-build.sh
+RELEASE_DIR="$stage_tmp/release"
+mkdir -- "$RELEASE_DIR"
+./scripts/release-build.sh --output-dir "$RELEASE_DIR"
 
-# Copy from the directory release-build.sh just built into. A CARGO_TARGET_DIR
-# set by the caller (attested builds keep their own) moves that output, and a
-# hard-coded target/release would then pick up an older binary instead.
-RELEASE_DIR="${CARGO_TARGET_DIR:-target}/release"
+# Only the successful release build can populate this invocation's directory.
 for binary in "${BINARIES[@]}"; do
   if [ ! -f "$RELEASE_DIR/$binary" ] || [ ! -x "$RELEASE_DIR/$binary" ]; then
     echo "REFUSING TO STAGE: missing executable $RELEASE_DIR/$binary." >&2
     exit 1
   fi
 done
-for binary in ${HELPERS[@]+"${HELPERS[@]}"}; do
-  if [ "$RELEASE_DIR/$DEPLOYED_NAME" -nt "$RELEASE_DIR/$binary" ]; then
-    echo "REFUSING TO STAGE: $RELEASE_DIR/$binary is older than $DEPLOYED_NAME." >&2
-    echo "Rebuild from a fresh CARGO_TARGET_DIR before staging." >&2
-    exit 1
-  fi
-done
-
 mkdir -p "$STAGE"
 for binary in "${BINARIES[@]}"; do
   cp "$RELEASE_DIR/$binary" "$STAGE/"
