@@ -236,3 +236,49 @@ async fn malformed_negotiated_reply_uses_known_good_counted_fallback() {
     };
     assert!(metrics["toolResultEncodingFallbacks"].as_u64().unwrap() >= after);
 }
+
+#[tokio::test]
+async fn invalid_v1_shaped_negotiated_reply_uses_fallback() {
+    use cortexkit_role_tool_provider::result::{validate, ToolResult};
+
+    let planes = bound_planes(Some(vec![
+        cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into(),
+    ]))
+    .await;
+    let request = Frame::build_with_version(
+        PROTOCOL_VERSION,
+        FrameType::Request,
+        control_flags(),
+        9,
+        3,
+        7,
+        serde_json::to_vec(&json!({"name":"browser_use","arguments":{"action":"screenshot"}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut invalid = response(
+        &planes,
+        flat_tools::BROWSER_USE,
+        serde_json::from_slice(CASES[1].1).unwrap(),
+    )
+    .await;
+    let mut body: Value = serde_json::from_slice(&invalid.body).unwrap();
+    let image = body["content"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|part| part["type"] == "image")
+        .unwrap();
+    image["data"] = json!("AB=="); // Nonzero base64 padding bits.
+    let decoded: ToolResult = serde_json::from_value(body.clone()).unwrap();
+    assert!(validate(&decoded).is_err());
+    invalid.body = serde_json::to_vec(&body).unwrap();
+
+    let fallback = tool_result::finish_arbitrated_response(&planes, &request, invalid);
+    let result: ToolResult = serde_json::from_slice(&fallback.body).unwrap();
+    validate(&result).unwrap();
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["outcome"],
+        "outcome_unknown"
+    );
+}
