@@ -4479,7 +4479,13 @@ async fn failed_late_fronting_journal_writes_increment_the_quiet_health_counter(
             .receive()
             .await
             .unwrap();
-        terminal.record_late_fronting_for_test(json!({"cleanup":"restore", "restore":"restored"}));
+        // The production recorder runs on a native thread, not the async executor.
+        tokio::task::spawn_blocking(move || {
+            terminal
+                .record_late_fronting_for_test(json!({"cleanup":"restore", "restore":"restored"}));
+        })
+        .await
+        .unwrap();
         assert_eq!(
             super::late_fronting_journal_failures(),
             before + 1,
