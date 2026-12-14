@@ -333,8 +333,18 @@ async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
 
 #[tokio::test(start_paused = true)]
 async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
+    async fn wait_for_watch_attempt(bus: &mut Driver) {
+        let attempt = timeout(crate::test_support::HANG_GUARD, bus.opened.recv())
+            .await
+            .expect("watch did not reach the marker subscription after refreshing installations")
+            .expect("watch closed before attempting the marker subscription");
+        assert!(attempt.is_none(), "the fake marker subscription is refused");
+    }
     let mut rig = Rig::new(false, false);
-    let (task, bus) = rig.watch();
+    let (task, mut bus) = rig.watch();
+    // The marker subscription is attempted after the installation read, so the
+    // short report guard does not also have to cover reconciliation.
+    wait_for_watch_attempt(&mut bus).await;
     rig.report(SYNC).await;
     let release = Arc::new(tokio::sync::Notify::new());
     rig.fault(SET, Fault::Block(release.clone()));
@@ -353,6 +363,7 @@ async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
     rig.fault(SYNC, Fault::HoldReply(sync_reply.clone()));
     bus.replacements.send(1).unwrap();
     release.notify_one();
+    wait_for_watch_attempt(&mut bus).await;
     rig.report(SYNC).await;
     let after_sync = user(3);
     rig.on(ROOT, &after_sync);
