@@ -426,7 +426,13 @@ pub(crate) mod macos {
     };
     use tokio::{net::UnixStream, runtime::Handle, sync::oneshot, task::JoinHandle};
 
+    #[cfg(not(test))]
     const SIGNING_LIMIT: Duration = Duration::from_secs(2);
+    // Unit tests verify a freshly signed test image while the whole suite runs
+    // in parallel, and the dynamic signature check alone has taken over 2 s on
+    // a loaded test Mac. No test depends on this limit expiring.
+    #[cfg(test)]
+    const SIGNING_LIMIT: Duration = Duration::from_secs(8);
 
     pub(crate) fn installed_directory() -> Option<PathBuf> {
         let executable = process_executable_path(std::process::id()).ok()??;
