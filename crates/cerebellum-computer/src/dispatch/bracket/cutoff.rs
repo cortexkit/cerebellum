@@ -14,11 +14,12 @@
 //! through two instants stamped before the front is requested:
 //!
 //! - **The start of the restore reserve** (`reserve_start`): the deadline
-//!   minus the time a restore has lately taken to prepare. A post, a picture
-//!   capture or the target's front write may begin only before it, and every
-//!   wait the owner controls ends at it, so whatever was admitted still
-//!   leaves the restore its whole reserve. From it, the owner only releases
-//!   held input and restores.
+//!   minus the measured reserve for finishing the action and preparing the
+//!   restore. A post, a picture capture or the target's front write may
+//!   begin only before it, and waits the owner controls on the target end
+//!   there. No new press or self-contained post begins preparation in the
+//!   reserve. In-flight work can still finish, and the owner can still wind
+//!   down the bracket, release held input and prepare the restore.
 //! - **The deadline**: the first native restore request must be made by it.
 //!   A request that can no longer be made by then is refused, reported as a
 //!   failed restore. The bounded late watch starts at terminal cleanup,
@@ -137,9 +138,9 @@ struct GateState {
     reserve_start: Option<Instant>,
     /// The absolute deadline for the first restore request.
     deadline: Option<Instant>,
-    /// When the latest native call the owner made while the target was in
-    /// front returned, if that call was still running at the deadline.
-    native_overrun_until: Option<Instant>,
+    /// The span of the owner's native call that was still running at the
+    /// deadline, if any.
+    native_overrun: Option<(Instant, Instant)>,
 }
 
 impl Default for GateState {
@@ -152,7 +153,7 @@ impl Default for GateState {
             held_past_deadline: false,
             reserve_start: None,
             deadline: None,
-            native_overrun_until: None,
+            native_overrun: None,
         }
     }
 }
@@ -321,13 +322,13 @@ impl CutoffGate {
             .deadline
             .is_some_and(|deadline| started <= deadline && finished > deadline)
         {
-            state.native_overrun_until = Some(finished);
+            state.native_overrun = Some((started, finished));
         }
     }
 
-    /// When the latest native call that was still running at the deadline
-    /// returned; see [`Self::native_call`].
-    pub fn native_overrun_until(&self) -> Option<Instant> {
-        self.state().native_overrun_until
+    /// When the native call that was still running at the deadline began
+    /// and returned; see [`Self::native_call`].
+    pub fn native_overrun(&self) -> Option<(Instant, Instant)> {
+        self.state().native_overrun
     }
 }

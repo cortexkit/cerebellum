@@ -30,6 +30,7 @@ use cerebellum_computer::dispatch::{
 };
 use cerebellum_computer::platform::{FrontingSession, IdleReading, SequencePostFailure};
 use cerebellum_core::config::AppUse;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 /// One press of a run: the element, by the id the conversation was shown
 /// and its handle.
@@ -684,17 +685,34 @@ where
                 observed: steps.iter().map(|_| None).collect(),
                 person_input_in_settle: false,
             };
-            let mut report = run_fronting_press(
-                &mut host,
-                &mut estimator,
-                PressPlan {
-                    target_pid: grant.pid,
-                    steps: steps.len(),
-                    settle_bound_ms: u64::try_from(settle.as_millis()).unwrap_or(u64::MAX),
-                    maximum_seize_detection_latency_ms: FRONT_SEIZE_LATENCY_MS,
-                },
-            );
+            let run = catch_unwind(AssertUnwindSafe(|| {
+                run_fronting_press(
+                    &mut host,
+                    &mut estimator,
+                    PressPlan {
+                        target_pid: grant.pid,
+                        steps: steps.len(),
+                        settle_bound_ms: u64::try_from(settle.as_millis()).unwrap_or(u64::MAX),
+                        maximum_seize_detection_latency_ms: FRONT_SEIZE_LATENCY_MS,
+                    },
+                )
+            }));
             drop(estimator);
+            let mut report = match run {
+                Ok(report) => report,
+                Err(panic) => {
+                    // This accessibility action doesn't post a key or
+                    // button down. The owner can still decide the restore.
+                    if let Some(cell) = &host.cell {
+                        if catch_unwind(AssertUnwindSafe(|| decide_with_restore_budget(cell)))
+                            .is_err()
+                        {
+                            let _ = catch_unwind(AssertUnwindSafe(|| cell.forgo()));
+                        }
+                    }
+                    resume_unwind(panic);
+                }
+            };
             let FrontedPressHost {
                 mut journals,
                 decided,

@@ -1,7 +1,8 @@
 //! Single terminal ownership and bounded cleanup for route requests.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
@@ -22,27 +23,79 @@ pub(crate) fn fronting_now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
-/// When each fronting lock still held for a held-key release that had not
-/// settled by its call's reply began to be held that way, in wall-clock
-/// milliseconds. Such a lock is the one fronting lock with no time bound
-/// (see [`RestoreCell::reply_sent_before_release`]), so module health reports it.
-static UNSETTLED_RELEASE_LOCKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+struct UnsettledReleases {
+    /// Wall-clock milliseconds when each release began holding the lock
+    /// past the reply.
+    active_since_ms: Vec<u64>,
+    total: u64,
+}
 
-/// How many fronting locks are held for unsettled releases, and since when
-/// the oldest of them has been, in wall-clock milliseconds.
-pub(crate) fn unsettled_release_fronting_locks() -> (usize, Option<u64>) {
+static UNSETTLED_RELEASE_LOCKS: Mutex<UnsettledReleases> = Mutex::new(UnsettledReleases {
+    active_since_ms: Vec::new(),
+    total: 0,
+});
+static RESTORE_FORGONE: AtomicU64 = AtomicU64::new(0);
+static DECIDING_RESTORES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+/// Active locks, wall-clock milliseconds since the oldest began waiting
+/// past the reply, and the total number of replies sent before release.
+pub(crate) fn unsettled_release_fronting_locks() -> (usize, Option<u64>, u64) {
     let held = UNSETTLED_RELEASE_LOCKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    (held.len(), held.iter().min().copied())
+    (
+        held.active_since_ms.len(),
+        held.active_since_ms.iter().min().copied(),
+        held.total,
+    )
 }
 
 fn unsettled_release_lock_ended(since_ms: u64) {
     let mut held = UNSETTLED_RELEASE_LOCKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(index) = held.iter().position(|at| *at == since_ms) {
-        held.swap_remove(index);
+    if let Some(index) = held.active_since_ms.iter().position(|at| *at == since_ms) {
+        held.active_since_ms.swap_remove(index);
+    }
+}
+
+pub(crate) fn restore_forgone() -> u64 {
+    RESTORE_FORGONE.load(Ordering::Relaxed)
+}
+
+/// Active owner decisions and the monotonic age of the oldest, in milliseconds.
+pub(crate) fn deciding_restores() -> (usize, Option<u64>) {
+    let active = DECIDING_RESTORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let oldest_age = active
+        .iter()
+        .min()
+        .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+    (active.len(), oldest_age)
+}
+
+struct DecidingRestore(Instant);
+
+impl DecidingRestore {
+    fn begin() -> Self {
+        let started = Instant::now();
+        DECIDING_RESTORES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(started);
+        Self(started)
+    }
+}
+
+impl Drop for DecidingRestore {
+    fn drop(&mut self) {
+        let mut active = DECIDING_RESTORES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = active.iter().position(|at| *at == self.0) {
+            active.swap_remove(index);
+        }
     }
 }
 
@@ -382,8 +435,9 @@ struct RestoreCellInner {
     host: Option<Box<dyn RestoreHost>>,
     lock: Option<FrontingLockGuard>,
     /// The owner took the host and can still write focus. Abandonment must
-    /// not release the fronting lock until that decision finishes.
-    deciding: bool,
+    /// not release the fronting lock until that decision finishes. The
+    /// marker records when it began for module health.
+    deciding: Option<DecidingRestore>,
     decided: Option<RestoreDecided>,
     front_confirmed: bool,
     pending_since: Option<u64>,
@@ -425,7 +479,7 @@ impl RestoreCell {
                 late_start: None,
                 host: Some(obligation.host),
                 lock: Some(obligation.lock),
-                deciding: false,
+                deciding: None,
                 decided: None,
                 front_confirmed: false,
                 pending_since: None,
@@ -660,7 +714,7 @@ impl RestoreCell {
         };
         let started = fronting_now();
         let deadline = self.gate.deadline();
-        let native_overrun = self.gate.native_overrun_until();
+        let native_overrun = self.gate.native_overrun();
         #[cfg(target_os = "linux")]
         if let Some(outcome) = host.restore_x11(confirmed, &mut || {
             deadline.is_none_or(|end| fronting_now() < end)
@@ -765,17 +819,18 @@ impl RestoreCell {
     /// release to settle. The reply reports the restore failed; the owner
     /// keeps the host and the fronting lock, and decides once the release
     /// settles. Until then module health counts the lock as held for an
-    /// unsettled release: the one fronting lock with no time bound.
+    /// unsettled release, with no time bound.
     pub(crate) fn reply_sent_before_release(&self) {
         let mut inner = self.inner();
         if inner.decided.is_some() || inner.release_wait.is_some() {
             return;
         }
         let since_ms = wall_clock_ms();
-        UNSETTLED_RELEASE_LOCKS
+        let mut held = UNSETTLED_RELEASE_LOCKS
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(since_ms);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.active_since_ms.push(since_ms);
+        held.total = held.total.saturating_add(1);
         inner.release_wait = Some(since_ms);
     }
 
@@ -784,7 +839,7 @@ impl RestoreCell {
     /// lock is released, and a front that may have happened is reported failed.
     pub(crate) fn abandon_undecided(&self) {
         let inner = self.inner();
-        if inner.decided.is_none() && !inner.deciding {
+        if inner.decided.is_none() && inner.deciding.is_none() {
             self.forgo_locked(inner);
         }
     }
@@ -797,7 +852,7 @@ impl RestoreCell {
         let Some(host) = inner.host.take() else {
             return Err(self.failed());
         };
-        inner.deciding = true;
+        inner.deciding = Some(DecidingRestore::begin());
         Ok((inner.front_confirmed, host))
     }
 
@@ -887,6 +942,7 @@ impl RestoreCell {
         let decided = match self.gate.attempt_state() {
             FrontAttemptState::NotStarted => Self::not_needed(),
             FrontAttemptState::Dispatching { .. } | FrontAttemptState::Dispatched { .. } => {
+                RESTORE_FORGONE.fetch_add(1, Ordering::Relaxed);
                 self.failed()
             }
         };
@@ -1011,7 +1067,7 @@ impl RestoreCell {
             // that takes this cell's mutex.
             drop(inner.lock.take());
         }
-        inner.deciding = false;
+        inner.deciding = None;
         inner.decided = Some(decided);
         drop(inner);
         self.changed.notify_all();
@@ -3828,7 +3884,7 @@ mod restore_slot_tests {
         let (ready, reading) = std::sync::mpsc::channel();
         let (resume, gate) = std::sync::mpsc::channel();
         shared.lock().unwrap().focus_gate = Some((ready, gate));
-        let (after_abandon, decision) = std::thread::scope(|scope| {
+        let (after_abandon, decision, owner_health) = std::thread::scope(|scope| {
             let owner = scope.spawn(|| cell.decide());
             reading
                 .recv_timeout(crate::test_support::HANG_GUARD)
@@ -3836,8 +3892,9 @@ mod restore_slot_tests {
             assert!(cell.await_owner(std::time::Instant::now()).is_none());
             cell.abandon_undecided();
             let after_abandon = releases.load(SeqCst);
+            let owner_health = crate::with_process_gauges(crate::HealthState::new().report());
             resume.send(()).unwrap();
-            (after_abandon, owner.join().unwrap())
+            (after_abandon, owner.join().unwrap(), owner_health)
         });
         assert_eq!(
             after_abandon, 0,
@@ -3845,6 +3902,25 @@ mod restore_slot_tests {
         );
         assert_eq!(decision.restore, RestoreStatus::Restored);
         assert_eq!(releases.load(SeqCst), 1);
+        assert!(
+            cell.inner().deciding.is_none(),
+            "completion cleared the health marker"
+        );
+        let crate::ModuleControlResponse::HealthCheck {
+            metrics: Some(metrics),
+            ..
+        } = owner_health
+        else {
+            panic!("expected a health report with metrics");
+        };
+        let in_progress = &metrics["frontingRestoreInProgress"];
+        assert!(
+            in_progress["count"]
+                .as_u64()
+                .is_some_and(|count| count >= 1),
+            "{in_progress}"
+        );
+        assert!(in_progress["oldest_age_ms"].is_u64(), "{in_progress}");
     }
 
     #[tokio::test]

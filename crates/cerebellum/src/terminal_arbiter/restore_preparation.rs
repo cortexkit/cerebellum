@@ -22,8 +22,7 @@ use super::fronting_now;
 /// How many recent preparations count.
 const SAMPLES: usize = 8;
 
-static PREPARATIONS: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
-static RESERVE_TAILS: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+static SAMPLES_BY_STAGE: Mutex<ReserveSamples> = Mutex::new(ReserveSamples::new());
 static EXPIRED_WRITES: AtomicU64 = AtomicU64::new(0);
 static EXPIRED_OS_DELAY: AtomicU64 = AtomicU64::new(0);
 static EXPIRED_INTERNAL: AtomicU64 = AtomicU64::new(0);
@@ -94,7 +93,8 @@ pub(super) struct WriteDeadline {
     reserve_start: Option<Instant>,
     /// When the owner began this decision's restore preparation.
     started: Instant,
-    reserve_tail: Duration,
+    thread_setup: Duration,
+    late_entry: Option<Duration>,
     boundary_at: Option<Instant>,
     /// The first boundary was the native write itself, not a miss found
     /// before it.
@@ -103,9 +103,9 @@ pub(super) struct WriteDeadline {
     /// A native call, the owner's own before the decision or a read inside
     /// it, was still running when the deadline passed.
     deadline_during_os_read: bool,
-    /// When the owner's last native call before this decision returned, if
-    /// that call was still running at the deadline.
-    native_overrun_until: Option<Instant>,
+    /// The span of the owner's native call before this decision that was
+    /// still running at the deadline, if any.
+    native_overrun: Option<(Instant, Instant)>,
     pub(super) expired: bool,
 }
 
@@ -114,30 +114,35 @@ impl WriteDeadline {
         deadline: Instant,
         reserve_start: Option<Instant>,
         started: Instant,
-        native_overrun_until: Option<Instant>,
+        native_overrun: Option<(Instant, Instant)>,
     ) -> Self {
         Self {
             deadline,
             reserve_start,
             started,
-            reserve_tail: Duration::ZERO,
+            thread_setup: Duration::ZERO,
+            late_entry: None,
             boundary_at: None,
             reached_write: false,
             os_reads: Duration::ZERO,
-            deadline_during_os_read: native_overrun_until.is_some(),
-            native_overrun_until,
+            deadline_during_os_read: native_overrun.is_some(),
+            native_overrun,
             expired: false,
         }
     }
 
     pub(super) fn with_tail_from(mut self, entered: Instant) -> Self {
-        let thread_setup = self.started.saturating_duration_since(entered);
-        let late_entry = self.reserve_start.map_or(Duration::ZERO, |reserve| {
-            entered.saturating_duration_since(reserve)
-        });
-        // Include startup even for an early decision, without also charging
-        // it as part of the tail into the reserve.
-        self.reserve_tail = late_entry.saturating_add(thread_setup);
+        self.thread_setup = self.started.saturating_duration_since(entered);
+        if let Some(reserve) = self.reserve_start.filter(|reserve| entered > *reserve) {
+            let late_entry = entered.duration_since(reserve);
+            // Train on wind-down work, not the part of a native stall that
+            // overlapped the reserve before the owner entered the decision.
+            let native_delay = self.native_overrun.map_or(Duration::ZERO, |(start, end)| {
+                end.min(entered)
+                    .saturating_duration_since(start.max(reserve))
+            });
+            self.late_entry = Some(late_entry.saturating_sub(native_delay));
+        }
         self
     }
 
@@ -208,8 +213,8 @@ impl WriteDeadline {
         // Our own work is what ran since the owner's stalled call returned,
         // or since the decision began, less its native reads.
         let running_since = self
-            .native_overrun_until
-            .map_or(self.started, |until| until.min(self.started));
+            .native_overrun
+            .map_or(self.started, |(_, until)| until.min(self.started));
         let own_work = at
             .saturating_duration_since(running_since)
             .saturating_sub(self.os_reads);
@@ -232,14 +237,15 @@ impl WriteDeadline {
 
     /// Keep this decision's preparation, when it reached a native write.
     pub(super) fn record_sample(&self) {
-        let sample = self.sample_ms();
-        // A miss before the write cannot measure preparation through the
-        // request, but it can still measure time lost before preparation.
-        if sample.is_some() || self.expired {
-            record_in(&RESERVE_TAILS, ceil_ms(self.reserve_tail));
-        }
-        if let Some(ms) = sample {
-            record(ms);
+        if self.reached_write || self.expired {
+            SAMPLES_BY_STAGE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(self);
+            #[cfg(test)]
+            if self.reached_write {
+                RECORDED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+            }
         }
     }
 }
@@ -248,21 +254,52 @@ fn ceil_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
-/// Keep one measured preparation, in milliseconds.
-fn record(milliseconds: u64) {
-    record_in(&PREPARATIONS, milliseconds);
-    #[cfg(test)]
-    RECORDED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+struct ReserveSamples {
+    preparation: VecDeque<u64>,
+    thread_setup: VecDeque<u64>,
+    late_entry: VecDeque<u64>,
 }
 
-fn record_in(samples: &Mutex<VecDeque<u64>>, milliseconds: u64) {
-    let mut samples = samples
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    samples.push_back(milliseconds);
-    while samples.len() > SAMPLES {
+impl ReserveSamples {
+    const fn new() -> Self {
+        Self {
+            preparation: VecDeque::new(),
+            thread_setup: VecDeque::new(),
+            late_entry: VecDeque::new(),
+        }
+    }
+
+    fn record(&mut self, decision: &WriteDeadline) {
+        // A miss before the write can measure time lost before preparation,
+        // but not how long preparation to the write would have taken.
+        if let Some(ms) = decision.sample_ms() {
+            record_in(&mut self.preparation, ms);
+        }
+        record_in(&mut self.thread_setup, ceil_ms(decision.thread_setup));
+        // An early decision measures no wind-down in the reserve; it must
+        // not age out an actual measurement of that interval.
+        if let Some(late_entry) = decision.late_entry {
+            record_in(&mut self.late_entry, ceil_ms(late_entry));
+        }
+    }
+
+    fn reserve_ms(&self) -> u64 {
+        slowest(&self.preparation)
+            .saturating_add(slowest(&self.thread_setup))
+            .saturating_add(slowest(&self.late_entry))
+            .saturating_add(crate::budgets::RESTORE_PREPARATION_SLACK_MS)
+            .clamp(
+                crate::budgets::RESTORE_PREPARATION_RESERVE_MS,
+                crate::budgets::RESTORE_PREPARATION_RESERVE_MAX_MS,
+            )
+    }
+}
+
+fn record_in(samples: &mut VecDeque<u64>, milliseconds: u64) {
+    if samples.len() == SAMPLES {
         samples.pop_front();
     }
+    samples.push_back(milliseconds);
 }
 
 #[cfg(test)]
@@ -279,23 +316,14 @@ pub(crate) fn samples_recorded_on_this_thread() -> usize {
 
 /// How far before the deadline the restore reserve starts, in milliseconds.
 pub(crate) fn reserve_ms() -> u64 {
-    slowest(&PREPARATIONS)
-        .saturating_add(slowest(&RESERVE_TAILS))
-        .saturating_add(crate::budgets::RESTORE_PREPARATION_SLACK_MS)
-        .clamp(
-            crate::budgets::RESTORE_PREPARATION_RESERVE_MS,
-            crate::budgets::RESTORE_PREPARATION_RESERVE_MAX_MS,
-        )
-}
-
-fn slowest(samples: &Mutex<VecDeque<u64>>) -> u64 {
-    samples
+    SAMPLES_BY_STAGE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(0)
+        .reserve_ms()
+}
+
+fn slowest(samples: &VecDeque<u64>) -> u64 {
+    samples.iter().copied().max().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -307,11 +335,49 @@ mod tests {
     fn the_reserve_tail_counts_thread_setup_and_only_the_late_part_of_owner_work() {
         let base = Instant::now();
         let at = |ms| base + Duration::from_millis(ms);
-        for (entered, started, tail) in [(1, 4, 3), (6, 9, 3), (9, 12, 5)] {
+        for (entered, started, late) in [(1, 4, None), (6, 9, None), (9, 12, Some(2))] {
             let guard = WriteDeadline::new(at(30), Some(at(7)), at(started), None)
                 .with_tail_from(at(entered));
-            assert_eq!(guard.reserve_tail, Duration::from_millis(tail));
+            assert_eq!(guard.thread_setup, Duration::from_millis(3));
+            assert_eq!(guard.late_entry, late.map(Duration::from_millis));
         }
+    }
+
+    #[test]
+    fn a_native_overrun_does_not_train_the_reserve_on_the_stall() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        for (native_started, late_entry) in [(40, 5), (60, 15)] {
+            let guard = WriteDeadline::new(
+                at(100),
+                Some(at(50)),
+                at(193),
+                Some((at(native_started), at(185))),
+            )
+            .with_tail_from(at(190));
+            assert_eq!(guard.thread_setup, Duration::from_millis(3));
+            assert_eq!(guard.late_entry, Some(Duration::from_millis(late_entry)));
+        }
+    }
+
+    #[test]
+    fn early_decisions_age_out_thread_setup_but_not_late_entry() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut samples = ReserveSamples::new();
+        let late =
+            WriteDeadline::new(at(200), Some(at(100)), at(180), None).with_tail_from(at(170));
+        let early = WriteDeadline::new(at(200), Some(at(100)), at(41), None).with_tail_from(at(40));
+        samples.record(&late);
+        for _ in 0..SAMPLES {
+            samples.record(&early);
+        }
+        assert_eq!(slowest(&samples.thread_setup), 1);
+        assert_eq!(slowest(&samples.late_entry), 70);
+        assert_eq!(
+            samples.reserve_ms(),
+            71 + crate::budgets::RESTORE_PREPARATION_SLACK_MS
+        );
     }
 
     #[test]
@@ -367,7 +433,12 @@ mod tests {
         );
         // The owner's own native call, before the decision, ran past the
         // deadline: the owner reached its restore only once it returned.
-        let stalled = WriteDeadline::new(plus(50), Some(plus(30)), plus(55), Some(plus(54)));
+        let stalled = WriteDeadline::new(
+            plus(50),
+            Some(plus(30)),
+            plus(55),
+            Some((plus(40), plus(54))),
+        );
         assert!(
             stalled.expiry_during_os(plus(56)),
             "a native call before the decision was still running at the deadline"
