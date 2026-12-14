@@ -15,6 +15,11 @@ use tokio::sync::mpsc;
 
 use crate::{CancelHandle, HealthState, JournalPersistence, Planes, TerminalArbiter};
 
+#[cfg(target_os = "linux")]
+mod linux_abilities;
+#[cfg(target_os = "linux")]
+pub use linux_abilities::linux_ability_scope_refusal;
+
 #[cfg(windows)]
 tokio::task_local! {
     static WINDOWS_IMAGE_PHASE: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<Duration>>>;
