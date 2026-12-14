@@ -221,6 +221,20 @@ impl SqliteReader {
     }
 }
 
+/// The Mail and Messages tables that the reader joins by ROWID. Recognizing a
+/// store checks that each one's ROWID is unique, which needs SQLite's table
+/// list and index list for exactly these tables.
+const ROWID_JOINED_TABLES: &[&str] = &[
+    "addresses",
+    "chat",
+    "handle",
+    "mailboxes",
+    "message",
+    "messages",
+    "recipients",
+    "subjects",
+];
+
 fn reads_only(context: AuthContext<'_>) -> Authorization {
     // Unknown actions, mutations (even in temp), attachment, configuration,
     // and external functions are not needed to read the main database.
@@ -244,7 +258,9 @@ fn reads_only(context: AuthContext<'_>) -> Authorization {
             pragma_name.eq_ignore_ascii_case("table_info")
                 || pragma_name.eq_ignore_ascii_case("table_xinfo")
                 || (context.database_name == Some("main")
-                    && argument.eq_ignore_ascii_case("recipients")
+                    && ROWID_JOINED_TABLES
+                        .iter()
+                        .any(|table| argument.eq_ignore_ascii_case(table))
                     && (pragma_name.eq_ignore_ascii_case("table_list")
                         || pragma_name.eq_ignore_ascii_case("index_list")))
         }

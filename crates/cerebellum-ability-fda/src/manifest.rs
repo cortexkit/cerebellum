@@ -45,7 +45,7 @@ const MAIL: &[Table] = &[
     RECIPIENTS,
 ];
 
-// The mail page query also selects these rows by ROWID.
+// The mail page query also selects these rows by ROWID, without declaring it.
 const RECIPIENTS: Table = table!(recipients: message, address, type, position);
 
 pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
@@ -95,16 +95,28 @@ pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bo
         }) {
             return Ok(false);
         }
+        // The queries join every table with a declared ROWID, and recipients,
+        // by ROWID.
+        let joined_by_rowid = table.columns.contains(&"ROWID") || table.name == RECIPIENTS.name;
+        if joined_by_rowid && !has_unique_rowids(reader, table.name)? {
+            return Ok(false);
+        }
     }
-    // The mail page query selects recipients by ROWID.
-    Ok(token != Token::Mail || recipients_have_unique_rowids(reader)?)
+    Ok(true)
 }
 
-/// The page join is bounded only if `recipients.ROWID` is the implicit rowid
-/// or an alias of it. A declared column of that name shadows the implicit key.
-fn recipients_have_unique_rowids(reader: &SqliteReader) -> SqliteResult<bool> {
+/// A join on `ROWID` matches at most one row only if the table's `ROWID` is
+/// the implicit rowid or an alias of it. A declared column of that name
+/// shadows the implicit key and may repeat or be NULL, which would repeat
+/// joined rows and make a page look longer than it is.
+///
+/// `PRAGMA table_list` needs SQLite 3.37. An older system SQLite ignores it
+/// and returns no rows, so the store is not recognized.
+fn has_unique_rowids(reader: &SqliteReader, table: &'static str) -> SqliteResult<bool> {
+    // PRAGMA arguments cannot be bound; `table` is one of the manifest's own
+    // literal table names.
     let mut rowid_table = false;
-    reader.query("PRAGMA main.table_list('recipients')", [], |row| {
+    reader.query(&format!("PRAGMA main.table_list('{table}')"), [], |row| {
         // type and wr (WITHOUT ROWID) in SQLite's table list.
         rowid_table = row.get::<_, String>(2)? == "table" && row.get::<_, i64>(4)? == 0;
         Ok(())
@@ -116,7 +128,7 @@ fn recipients_have_unique_rowids(reader: &SqliteReader) -> SqliteResult<bool> {
     let mut declared_alias = None;
     let mut key_columns = 0;
     // table_xinfo includes generated columns, which can also shadow ROWID.
-    reader.query("PRAGMA main.table_xinfo('recipients')", [], |row| {
+    reader.query(&format!("PRAGMA main.table_xinfo('{table}')"), [], |row| {
         let key = row.get::<_, i64>(5)?;
         if key > 0 {
             key_columns += 1;
@@ -139,7 +151,7 @@ fn recipients_have_unique_rowids(reader: &SqliteReader) -> SqliteResult<bool> {
     // In particular, SQLite's column-level INTEGER PRIMARY KEY DESC is not
     // an alias even though table_xinfo shows INTEGER and a single key column.
     let mut separate_key = false;
-    reader.query("PRAGMA main.index_list('recipients')", [], |row| {
+    reader.query(&format!("PRAGMA main.index_list('{table}')"), [], |row| {
         separate_key |= row.get::<_, String>(3)? == "pk";
         Ok(())
     })?;

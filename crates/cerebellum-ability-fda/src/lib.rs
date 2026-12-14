@@ -1124,6 +1124,80 @@ mod tests {
         }
     }
 
+    /// The mail page joins sender and recipient addresses by ROWID. Three
+    /// addresses sharing one ROWID would repeat each joined message row, so
+    /// that store is not recognized.
+    #[test]
+    fn mail_with_duplicate_address_rowids_is_not_recognized() {
+        let fx = Fixture::new();
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(
+                "DROP TABLE addresses;
+                 CREATE TABLE addresses (ROWID INTEGER, address, comment);
+                 INSERT INTO addresses VALUES
+                     (1, 'one@example.test', NULL), (1, 'two@example.test', NULL),
+                     (1, 'three@example.test', NULL);",
+            )
+            .unwrap();
+        let mut helper = fx.start();
+        assert_eq!(
+            helper.status(&[Token::Mail]),
+            status(&[(Token::Mail, "format_unrecognized")])
+        );
+        helper.close();
+    }
+
+    /// Every table that a query joins by ROWID must have the implicit rowid or
+    /// a true alias of it. A plain column named ROWID can repeat or be NULL.
+    #[test]
+    fn rowid_joined_tables_without_a_rowid_alias_are_not_recognized() {
+        let mut checked = Vec::new();
+        for (relative, token) in [(MAIL_DB, Token::Mail), (CHAT_DB, Token::Messages)] {
+            for table in manifest::tables(token).unwrap() {
+                if !table.columns.contains(&"ROWID") {
+                    continue;
+                }
+                let columns = table
+                    .columns
+                    .iter()
+                    .map(|column| match *column {
+                        "ROWID" => "ROWID INTEGER",
+                        other => other,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let fx = Fixture::new();
+                fx.database(relative, token)
+                    .execute_batch(&format!(
+                        "DROP TABLE {0}; CREATE TABLE {0} ({columns});",
+                        table.name
+                    ))
+                    .unwrap();
+                let mut helper = fx.start();
+                assert_eq!(
+                    helper.status(&[token]),
+                    status(&[(token, "format_unrecognized")]),
+                    "{}",
+                    table.name
+                );
+                helper.close();
+                checked.push(table.name);
+            }
+        }
+        assert_eq!(
+            checked,
+            [
+                "mailboxes",
+                "messages",
+                "addresses",
+                "subjects",
+                "chat",
+                "handle",
+                "message"
+            ]
+        );
+    }
+
     #[test]
     fn choices_use_only_container_labels_and_mail_list_carries_the_same_title_and_account() {
         let fx = Fixture::new();
