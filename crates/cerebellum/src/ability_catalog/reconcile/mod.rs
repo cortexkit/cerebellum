@@ -28,7 +28,7 @@ use std::{
 
 use serde_json::{json, Map, Value};
 use tokio::{
-    sync::Mutex as AsyncMutex,
+    sync::{watch, Mutex as AsyncMutex, Semaphore},
     time::{timeout_at, Instant},
 };
 
@@ -52,15 +52,18 @@ const MALFORMED: &str = "ability_install_generation_malformed";
 const BLOCKED: &str = "activation_blocked";
 const UNAVAILABLE: &str = "unavailable";
 const DEADLINE: &str = "action_deadline_exceeded";
+const COPY_WORKER_BUSY: &str = "ability_install_copy_worker_busy";
 static MALFORMED_COUNT: AtomicU64 = AtomicU64::new(0);
 static FAILED_COUNT: AtomicU64 = AtomicU64::new(0);
 static COMMIT_REFUSED: AtomicU64 = AtomicU64::new(0);
+static COPY_WORKER_BUSY_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_FAILURE: Mutex<Option<Failure>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Failure {
     generation_id: Option<String>,
     code: String,
+    retry_ack: bool,
 }
 
 impl Failure {
@@ -68,6 +71,7 @@ impl Failure {
         Self {
             generation_id: generation_id.map(str::to_owned),
             code: code.into(),
+            retry_ack: false,
         }
     }
 
@@ -92,6 +96,10 @@ pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
         json!(COMMIT_REFUSED.load(Relaxed)),
     );
     metrics.insert(MALFORMED.into(), json!(MALFORMED_COUNT.load(Relaxed)));
+    metrics.insert(
+        COPY_WORKER_BUSY.into(),
+        json!(COPY_WORKER_BUSY_COUNT.load(Relaxed)),
+    );
     metrics.insert(
         "ability_install_reconcile_failed".into(),
         json!(FAILED_COUNT.load(Relaxed)),
@@ -140,6 +148,8 @@ enum AckOutcome {
 // The watch and inbound triggers share this reconciler; only the reconcile lock spans catalog I/O.
 pub(crate) struct Reconciler {
     copies: Arc<CopyStore>,
+    copy_worker_slot: Arc<Semaphore>,
+    copy_retry_at: watch::Sender<Option<Instant>>,
     records: Records,
     reconcile_lock: AsyncMutex<State>,
     commit_lock: Mutex<()>,
@@ -190,6 +200,8 @@ impl Reconciler {
         let staged_effects = pending.as_ref().map(|pending| pending.effects.clone());
         let this = Arc::new(Self {
             copies,
+            copy_worker_slot: Arc::new(Semaphore::new(1)),
+            copy_retry_at: watch::Sender::new(None),
             records,
             reconcile_lock: AsyncMutex::new(State {
                 pending,
@@ -261,15 +273,40 @@ impl Reconciler {
         let mut route = open_route(Some(opener), deadline)
             .await
             .map_err(|error| Failure::new(None, error.code).record())?;
+        // A stale ack can race with the next plan. Read again once within the
+        // original deadline rather than waiting for another marker or spinning.
+        let result = self
+            .reconcile_once(&mut state, route.as_mut(), marker, deadline)
+            .await;
+        let result = if matches!(&result, Err(error) if error.retry_ack) {
+            self.reconcile_once(&mut state, route.as_mut(), marker, deadline)
+                .await
+        } else {
+            result
+        };
+        result.map_err(Failure::record)
+    }
+
+    async fn reconcile_once(
+        self: &Arc<Self>,
+        state: &mut State,
+        route: &mut dyn CatalogReadRoute,
+        marker: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        remaining(deadline).map_err(|error| Failure::new(None, error.code))?;
         let reply = timeout_at(
             deadline,
             route.call("catalog.install_generation", json!({})),
         )
         .await
-        .map_err(|_| Failure::new(None, DEADLINE).record())?
-        .map_err(|error| Failure::new(None, call_code(error)).record())?;
-        let read =
-            GenerationRead::parse(reply).ok_or_else(|| Failure::new(None, MALFORMED).record())?;
+        .map_err(|_| Failure::new(None, DEADLINE))?
+        .map_err(|error| Failure::new(None, call_code(error)))?;
+        let read = GenerationRead::parse(reply).ok_or_else(|| Failure::new(None, MALFORMED))?;
+        // A failed read leaves the retry pending. If staging finds the copy
+        // slot occupied after a successful read, it requests another refresh.
+        self.copy_retry_at
+            .send_if_modified(|requested| requested.take().is_some());
         let mut applied = self.applied.get();
         let reset = read.revision < state.last_revision
             && !applied
@@ -297,7 +334,7 @@ impl Reconciler {
                 applied = self.publish_memory(marked);
             }
             state.marks_unwritten = true;
-            self.persist_applied(&applied).map_err(Failure::record)?;
+            self.persist_applied(&applied)?;
             state.marks_unwritten = false;
         }
         if older_than_applied || older_than_pending {
@@ -306,10 +343,7 @@ impl Reconciler {
         }
         self.read_report_locks(&read, reset);
         if reset {
-            applied = self
-                .reset(&mut state, &read, &applied, deadline)
-                .await
-                .map_err(Failure::record)?;
+            applied = self.reset(state, &read, &applied, deadline).await?;
         }
         // An inbound fallback may not carry a marker. Retain the last value delivered by the watch.
         if let Some(marker) = marker {
@@ -320,9 +354,7 @@ impl Reconciler {
         }) {
             state.blocked = None;
         }
-        self.apply_read(&mut state, route.as_mut(), read, applied, deadline)
-            .await
-            .map_err(Failure::record)
+        self.apply_read(state, route, read, applied, deadline).await
     }
 
     async fn reset(
@@ -521,7 +553,10 @@ impl Reconciler {
                 if expected_refusal {
                     Ok(AckOutcome::NotRequired)
                 } else {
-                    Err(Failure::new(Some(id), code))
+                    let mut failure = Failure::new(Some(id), code);
+                    failure.retry_ack =
+                        matches!(failure.code.as_str(), "invalid_transition" | "plan_stale");
+                    Err(failure)
                 }
             }
             _ => Err(Failure::new(Some(id), UNAVAILABLE)),

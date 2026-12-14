@@ -57,7 +57,7 @@ cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
 cerebellum-ability-host = { path = "../cerebellum-ability-host" }
 base64 = "0.22"
-cortexkit-bus-naming = "=0.5.12"
+cortexkit-bus-naming = "=0.5.22"
 cortexkit-bus-client = "=0.5.5"
 cortexkit-bus-nats = "=0.5.10"
 cortexkit-bus-trait = "=0.3.1"

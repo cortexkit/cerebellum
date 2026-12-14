@@ -425,8 +425,9 @@ pub(super) fn health_report(
         );
         metrics.insert("ability_copy_sweep_failed".into(), json!(sweep_failed));
         crate::ability_catalog::reconcile::add_health_metrics(metrics);
-        crate::ability_catalog::marker_watch::add_health_metrics(metrics);
-        if let Some(catalog) = planes.and_then(|planes| planes.catalog.as_deref()) {
+        let catalog = planes.and_then(|planes| planes.catalog.as_deref());
+        crate::ability_catalog::marker_watch::add_health_metrics(metrics, catalog);
+        if let Some(catalog) = catalog {
             catalog.add_package_health_metrics(metrics);
         }
         crate::ability_runtime::add_health_metrics(metrics);
