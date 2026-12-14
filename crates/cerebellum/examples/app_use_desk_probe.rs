@@ -73,6 +73,11 @@
 //! Phase durations describe calls, not delivery. A missing enumeration
 //! duration means the post did not query ScreenCaptureKit.
 //!
+//! `--cancel-type`, `--cancel-drag`, `--fronted-press` and `--takeover-timing`
+//! use the same approval, private data directory and scratch-only target.
+//! The pointer arms need an unobscured scratch-window image before the person
+//! covers that window with their original foreground app.
+//!
 //! `--covered-staleness --pid <pid> --seconds <n> --out <dir>` takes
 //! single-window samples without activating the app or sending input. The
 //! PID must be the app the operator has chosen to measure. Use a new output
@@ -118,6 +123,63 @@ enum DeskArm {
     CoveredPicture { sample_overlap: bool },
     DockOverlay,
     TypingTiming,
+    CancelType,
+    CancelDrag,
+    FrontedPress,
+    TakeoverTiming,
+    FirstChord { restarted: bool },
+}
+
+#[cfg(target_os = "macos")]
+impl DeskArm {
+    const MODES: [(&'static str, Self, &'static str); 10] = [
+        (
+            TYPING_TIMING_FLAG,
+            Self::TypingTiming,
+            "run-typing-timing.log",
+        ),
+        (DOCK_OVERLAY_FLAG, Self::DockOverlay, "run-dock-overlay.log"),
+        (
+            PICTURE_FLAG,
+            Self::CoveredPicture {
+                sample_overlap: false,
+            },
+            "run-covered-picture.log",
+        ),
+        (
+            PICTURE_OVERLAP_FLAG,
+            Self::CoveredPicture {
+                sample_overlap: true,
+            },
+            "run-covered-picture.log",
+        ),
+        ("--cancel-type", Self::CancelType, "run-cancel-type.log"),
+        ("--cancel-drag", Self::CancelDrag, "run-cancel-drag.log"),
+        (
+            "--fronted-press",
+            Self::FrontedPress,
+            "run-fronted-press.log",
+        ),
+        (
+            "--takeover-timing",
+            Self::TakeoverTiming,
+            "run-takeover-timing.log",
+        ),
+        (
+            "--first-chord-cold",
+            Self::FirstChord { restarted: false },
+            "run-first-chord-cold.log",
+        ),
+        (
+            "--first-chord-restart",
+            Self::FirstChord { restarted: true },
+            "run-first-chord-restart.log",
+        ),
+    ];
+
+    fn uses_pointer(self) -> bool {
+        matches!(self, Self::CancelDrag | Self::TakeoverTiming)
+    }
 }
 /// The line the baseline child reports its idle CPU time on.
 const BASELINE_LINE: &str = "BASELINE_MODULE_IDLE_CPU_NS=";
@@ -1019,10 +1081,11 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         let arguments: Vec<_> = std::env::args().skip(1).collect();
-        let dock = arguments.iter().any(|arg| arg == DOCK_OVERLAY_FLAG);
-        let covered = arguments.iter().any(|arg| arg == PICTURE_FLAG);
-        let overlap = arguments.iter().any(|arg| arg == PICTURE_OVERLAP_FLAG);
-        let typing = arguments.iter().any(|arg| arg == TYPING_TIMING_FLAG);
+        let mut arms = DeskArm::MODES
+            .into_iter()
+            .filter(|(flag, _, _)| arguments.iter().any(|arg| arg == flag));
+        let selected = arms.next();
+        let multiple = arms.next().is_some();
         if arguments
             .iter()
             .any(|arg| arg == covered_staleness_probe::FLAG)
@@ -1033,6 +1096,10 @@ fn main() {
             ) else {
                 std::process::exit(2);
             };
+            if selected.is_some() {
+                eprintln!("REFUSED: choose only one desk probe arm");
+                std::process::exit(2);
+            }
             let options = match covered_staleness_probe::Options::parse(&arguments) {
                 Ok(options) => options,
                 Err(error) => {
@@ -1044,29 +1111,12 @@ fn main() {
                 covered_staleness_probe::run(options, &data_home, desk::staleness_windows)
             }));
         }
-        if dock || covered || overlap || typing {
-            let (arm, log_name) = if typing {
-                (DeskArm::TypingTiming, "run-typing-timing.log")
-            } else if dock {
-                (DeskArm::DockOverlay, "run-dock-overlay.log")
-            } else {
-                (
-                    DeskArm::CoveredPicture {
-                        sample_overlap: overlap,
-                    },
-                    "run-covered-picture.log",
-                )
-            };
+        if let Some((_, arm, log_name)) = selected {
             let Some(data_home) = covered_picture_probe::open_log(approved(arguments), log_name)
             else {
                 std::process::exit(2);
             };
-            if [dock, covered, overlap, typing]
-                .into_iter()
-                .filter(|on| *on)
-                .count()
-                != 1
-            {
+            if multiple {
                 eprintln!("REFUSED: choose only one desk probe arm");
                 std::process::exit(2);
             }
@@ -1116,6 +1166,10 @@ mod covered_staleness_probe;
 #[cfg(target_os = "macos")]
 #[path = "support/dock_overlay_probe.rs"]
 mod dock_overlay_probe;
+
+#[cfg(target_os = "macos")]
+#[path = "support/attended_app_probe.rs"]
+mod attended_app_probe;
 
 #[cfg(target_os = "macos")]
 mod desk {
@@ -1192,7 +1246,8 @@ mod desk {
     }
 
     impl ScratchFiles {
-        fn create(picture_data: Option<&Path>) -> Result<Self, String> {
+        fn create(picture_data: Option<&Path>, large_document: bool) -> Result<Self, String> {
+            use std::io::Write;
             use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
             let mut random = [0_u8; 16];
@@ -1217,13 +1272,19 @@ mod desk {
                 .directory
                 .canonicalize()
                 .map_err(|error| error.to_string())?;
-            files.document = files.directory.join(format!("probe-{nonce}.txt"));
-            std::fs::OpenOptions::new()
+            let extension = if large_document { "rtf" } else { "txt" };
+            files.document = files.directory.join(format!("probe-{nonce}.{extension}"));
+            let mut document = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&files.document)
                 .map_err(|error| error.to_string())?;
+            if large_document {
+                document
+                    .write_all(attended_app_probe::large_document().as_bytes())
+                    .map_err(|error| error.to_string())?;
+            }
             files.document_url = sys::file_url(&files.document)
                 .ok_or("cannot encode the scratch document's file URL")?;
             Ok(files)
@@ -1415,8 +1476,10 @@ mod desk {
             .collect())
     }
 
-    fn launch_scratch(before: &[u32], picture_data: Option<&Path>) -> Result<Scratch, String> {
-        let files = Arc::new(ScratchFiles::create(picture_data)?);
+    fn launch_scratch(before: &[u32], arm: Option<(DeskArm, &Path)>) -> Result<Scratch, String> {
+        let picture_data = arm.map(|(_, data)| data);
+        let large_document = matches!(arm, Some((DeskArm::FrontedPress, _)));
+        let files = Arc::new(ScratchFiles::create(picture_data, large_document)?);
         let status = scratch_launch_command(&files.document)
             .status()
             .map_err(|error| error.to_string())?;
@@ -1503,13 +1566,19 @@ mod desk {
     }
 
     impl Allowing {
-        fn new() -> Self {
+        fn new(pointer_arm: bool) -> Self {
             let clock = SystemClock::new();
             let timing = Arc::new(DispatchTimingState::new(&clock));
+            let route = if pointer_arm {
+                crate::allowing_cingulate::AllowingCingulate::with_choices(
+                    "el_app_use_probe_",
+                    Some(&["allow_30m", "allow_once"]),
+                )
+            } else {
+                crate::allowing_cingulate::AllowingCingulate::new("el_app_use_probe_")
+            };
             Self {
-                desk: Arc::new(ConsentDesk::new(Arc::new(
-                    crate::allowing_cingulate::AllowingCingulate::new("el_app_use_probe_"),
-                ))),
+                desk: Arc::new(ConsentDesk::new(Arc::new(route))),
                 guard: Arc::new(timing.enter(&clock)),
                 stamp: ScopeStamp::new(
                     Principal::Reserved {
@@ -2389,6 +2458,19 @@ mod desk {
 
     pub fn run(baseline: bool, arm: Option<(DeskArm, &Path)>) -> i32 {
         let focused_arm = arm.is_some();
+        if let Some((DeskArm::FirstChord { restarted }, data)) = arm {
+            let samples = cerebellum_core::format_floor::module_directory(data)
+                .join("restore-latency/samples.json");
+            let expected = match std::fs::symlink_metadata(samples) {
+                Ok(meta) => restarted && meta.is_file() && meta.len() > 0,
+                Err(error) => !restarted && error.kind() == std::io::ErrorKind::NotFound,
+            };
+            if !expected {
+                eprintln!("UNMEASURABLE: cold needs fresh scratch data; restart needs the samples the cold run wrote");
+                return 2;
+            }
+            cerebellum_computer::dispatch::load_needs_front_restore_predictor(Some(data));
+        }
         // Both runs start the same way: AppKit first, then the capture warm-up,
         // with no ScreenCaptureKit use before AppKit. The baseline used to read
         // the window list before AppKit started, and only the baseline failed
@@ -2515,7 +2597,7 @@ mod desk {
                 return 2;
             }
         };
-        let mut scratch = match launch_scratch(&before, arm.map(|(_, data)| data)) {
+        let mut scratch = match launch_scratch(&before, arm) {
             Ok(scratch) => scratch,
             Err(error) => {
                 eprintln!("UNMEASURABLE: cannot launch scratch TextEdit: {error}");
@@ -2901,6 +2983,8 @@ mod desk {
         // both the takeover-dispatch review and the app-use fronting review
         // are bound.
         let review = Some("app-use-desk-probe-unreviewed".to_string());
+        let pointer_arm = arm.is_some_and(DeskArm::uses_pointer);
+        let pointer_review = if pointer_arm { review.clone() } else { None };
         let plane = Arc::new(ComputerPlane::<NativeCaptureBackend, _, _, _, _>::with_synthetic_driver_and_result_schema_enforcement(
             audit,
             ResultSchemaEnforcement::Withhold,
@@ -2908,9 +2992,12 @@ mod desk {
                 MacOs26PlatformDriver::default()
                     .without_expected_post_condition()
                     .with_takeover_dispatch_review_revision(review.clone())
+                    .with_global_dispatch_review_revision(pointer_review.clone())
+                    .with_takeover_pointer_fronting_review_revision(pointer_review.clone())
             },
         )
         .with_fronting_bracket_admitted(true)
+        .with_takeover_pointer_fronting_admitted(pointer_arm)
         .with_app_use_fronting_admitted(true));
         // `agent_cursor: true` for the measured run, `false` for the
         // baseline; a plane's cursor starts disabled.
@@ -2930,17 +3017,17 @@ mod desk {
         let clock = Arc::new(SystemClock::new());
         // A temporary front must hand its restore to a terminal arbiter. The
         // direct plane call alone has no owner for that obligation and refuses.
-        let carrier = Arc::new(Allowing::new());
+        let carrier = Arc::new(Allowing::new(pointer_arm));
         let calls =
             cerebellum::desk_probe::DeskProbeCalls::default().with_consent_desk(carrier.desk());
-        let serve = |name: &'static str, arguments: Value| {
+        let prepare_call = |name: &'static str, arguments: Value| {
             let (plane, management, clock) = (
                 Arc::clone(&plane),
                 Arc::clone(&management),
                 Arc::clone(&clock),
             );
             let carrier = Arc::clone(&carrier);
-            calls.serve(name, move |cancel| async move {
+            move |cancel| async move {
                 plane
                     .serve(
                         servable(name).expect("the capability is served"),
@@ -2960,8 +3047,17 @@ mod desk {
                     .unwrap_or_else(
                         |error| json!({"outcome": "withheld", "error": format!("{error:?}")}),
                     )
+            }
+        };
+        let serve = |name, arguments| calls.serve(name, prepare_call(name, arguments));
+        let serve_cancel = |name, arguments, witness: tokio::sync::oneshot::Receiver<()>| {
+            calls.serve_with_cancel(name, prepare_call(name, arguments), async move {
+                let _ = witness.await;
             })
         };
+        let still_owned = || scratch_ownership(&scratch.identity).is_ok();
+        let safe_to_start =
+            || still_owned() && cerebellum_macos::frontmost_process_id() == Some(person);
 
         // The scratch window, read through the plane until it answers.
         let _ = cerebellum_macos::take_window_list_errors_for_probe();
@@ -3016,6 +3112,27 @@ mod desk {
             )
             .await;
         }
+        let image = if pointer_arm {
+            let started = Instant::now();
+            println!("WAITING up to {} s for a visible scratch image; keep the original app in front and move its window away from the scratch window", COVER_WAIT.as_secs());
+            loop {
+                if !safe_to_start() || started.elapsed() > COVER_WAIT {
+                    eprintln!("UNMEASURABLE: no visible image of the owned scratch window");
+                    return 2;
+                }
+                let reply = serve(
+                    "computer.read_state",
+                    json!({"target": TEXTEDIT_BUNDLE, "include_image": true}),
+                )
+                .await;
+                if let Some(image) = attended_app_probe::PointerImage::from_reply(&reply) {
+                    break Some(image);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        } else {
+            None
+        };
         if !baseline {
             println!(
                 "WAITING up to {} s for the person's front app to cover the scratch TextEdit \
@@ -3053,6 +3170,41 @@ mod desk {
         }
         if let Some(DeskArm::CoveredPicture { sample_overlap }) = arm {
             return measure_pictures(scratch, person, sample_overlap, fronted_read).await;
+        }
+        match arm {
+            Some(DeskArm::CancelType) => {
+                return attended_app_probe::cancel_type(
+                    safe_to_start,
+                    || scratch.selection().map(|selection| selection.text_length),
+                    |args, witness| serve_cancel("computer.type", args, witness),
+                )
+                .await;
+            }
+            Some(DeskArm::CancelDrag) => {
+                return attended_app_probe::cancel_drag(
+                    safe_to_start,
+                    image.expect("the pointer arm obtained an image"),
+                    |args, witness| serve_cancel("computer.takeover_drag", args, witness),
+                )
+                .await;
+            }
+            Some(DeskArm::FrontedPress) => {
+                return attended_app_probe::fronted_press(target_pid, safe_to_start, serve).await;
+            }
+            Some(DeskArm::TakeoverTiming) => {
+                return attended_app_probe::takeover_timing(
+                    target_pid,
+                    safe_to_start,
+                    image.expect("the pointer arm obtained an image"),
+                    serve,
+                )
+                .await;
+            }
+            Some(DeskArm::FirstChord { restarted }) => {
+                return attended_app_probe::first_chord(restarted, safe_to_start, &read, serve)
+                    .await;
+            }
+            _ => {}
         }
         let mut report = Report { failed: false };
 

@@ -1,4 +1,4 @@
-//! Timings for the scratch PID explicitly selected by the desk probe.
+//! Keyboard posting timings for the process selected by the attended app-use probe.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};

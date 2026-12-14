@@ -318,6 +318,22 @@ impl DeskProbeCalls {
         F: FnOnce(CancelHandle) -> Fut,
         Fut: Future<Output = Value> + Send + 'static,
     {
+        self.serve_with_cancel(name, call, std::future::pending())
+            .await
+    }
+
+    /// Send a Cancel frame through the request handler when the witness finishes.
+    /// An already finished route wins; otherwise wait for terminal cleanup and reply.
+    pub async fn serve_with_cancel<F, Fut>(
+        &self,
+        name: &'static str,
+        call: F,
+        witness: impl Future<Output = ()>,
+    ) -> Value
+    where
+        F: FnOnce(CancelHandle) -> Fut,
+        Fut: Future<Output = Value> + Send + 'static,
+    {
         let action = name
             .strip_prefix("computer.")
             .expect("a computer probe call");
@@ -345,6 +361,7 @@ impl DeskProbeCalls {
         let work = Box::pin(call(registration.handle.clone()));
         let (proxy, outgoing) = mpsc::channel(1);
         let (writer, mut replies) = mpsc::channel(1);
+        let control_writer = writer.clone();
         let now = tokio::time::Instant::now();
         let route = crate::terminal_arbiter::run_arbitrated_route(
             async move {
@@ -370,7 +387,28 @@ impl DeskProbeCalls {
             now + Duration::from_millis(crate::budgets::COMPUTER_ENVELOPE_MS),
             now + Duration::from_millis(crate::budgets::COMPUTER_REPLY_MAX_MS),
         );
-        route.await;
+        let mut route = Box::pin(route);
+        tokio::select! {
+            biased;
+            () = &mut route => {},
+            () = witness => {
+                let cancel = Frame::build_with_version(
+                    PROTOCOL_VERSION,
+                    FrameType::Cancel,
+                    crate::control_flags(),
+                    1,
+                    1,
+                    correlation,
+                    Vec::new(),
+                )
+                .expect("a correlated consumer Cancel frame");
+                Box::pin(crate::handle_frame(cancel, &control_writer, &self.planes))
+                    .await
+                    .expect("the isolated consumer Cancel is handled");
+                route.await;
+            },
+        }
+        drop(control_writer);
         let reply = replies
             .recv()
             .await
