@@ -593,6 +593,55 @@ async fn browser_flow_missing_grant_never_asks_or_launches() {
 
 #[tokio::test]
 async fn computer_flow_missing_grant_never_asks() {
+    #[cfg(target_os = "macos")]
+    {
+        let opt_in = std::env::var_os("CEREBELLUM_DESK_TESTS");
+        if !run_computer_flow_on_approved_desk(opt_in.as_deref(), assert_missing_computer_grant())
+            .await
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test computer_flow_missing_grant_never_asks ... SKIPPED: desk test not enabled"
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    assert_missing_computer_grant().await;
+}
+
+// Resolving the app before a grant check can ask ScreenCaptureKit for windows.
+// The daemon launches the module as a separate privacy identity, so a preflight
+// in this test process cannot establish whether the child has Screen Recording.
+#[cfg(target_os = "macos")]
+async fn run_computer_flow_on_approved_desk(
+    opt_in: Option<&std::ffi::OsStr>,
+    run: impl std::future::Future<Output = ()>,
+) -> bool {
+    if opt_in.is_none_or(|value| value != "1") {
+        return false;
+    }
+    run.await;
+    true
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn computer_flow_without_desk_opt_in_does_not_run_the_fixture() {
+    for opt_in in [None, Some("0".as_ref()), Some("true".as_ref())] {
+        assert!(
+            !run_computer_flow_on_approved_desk(opt_in, async {
+                panic!("a computer flow without desk opt-in must not reach the live fixture")
+            })
+            .await
+        );
+    }
+    let ran = std::cell::Cell::new(false);
+    assert!(run_computer_flow_on_approved_desk(Some("1".as_ref()), async { ran.set(true) }).await);
+    assert!(ran.get());
+}
+
+async fn assert_missing_computer_grant() {
     let Some(home) =
         managed_settings::fenced_home("computer_flow_missing_grant_never_asks", HANG_GUARD).await
     else {

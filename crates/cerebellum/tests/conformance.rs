@@ -1764,20 +1764,37 @@ async fn feature_gated_identity_observer_records_resolved_facts() {
 /// unknown method -- a refusal naming the wrong subsystem, and indistinguishable
 /// from the module not having the capability at all.
 ///
-/// The plane refuses this particular request before asking anyone, because the
-/// application it names cannot be resolved to one running process. That
-/// refusal is the evidence: only the computer plane resolves a bundle identity,
-/// so receiving it, naming the application, establishes which handler ran.
-/// Which of the three resolution refusals comes back depends on what this
-/// host's window server can be read to say, so any of them is accepted. On a
-/// host whose screen is locked the plane refuses `screen_locked` before it
-/// resolves anything; only the computer plane gives that answer either, so it
-/// is accepted as the same evidence.
+/// A scripted pair of instances gives the computer plane a distinctive refusal
+/// to send without asking ScreenCaptureKit for the host's windows.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_computer_capability_reaches_the_computer_plane() {
+    use cerebellum::management::{ManagementPlane, TargetResolver};
+    use cerebellum_computer::platform::{TargetCandidate, TargetResolution};
+    use std::sync::Arc;
+
+    struct TwoInstances;
+
+    impl TargetResolver for TwoInstances {
+        fn resolve(&self, bundle_identity: &str) -> TargetResolution {
+            assert_eq!(bundle_identity, "com.example.App");
+            TargetResolution::Ambiguous(vec![
+                TargetCandidate {
+                    pid: 101,
+                    window_count: 2,
+                },
+                TargetCandidate {
+                    pid: 202,
+                    window_count: 3,
+                },
+            ])
+        }
+    }
+
     let (tx, mut rx) = mpsc::channel::<Frame>(16);
-    let health_state = std::sync::Arc::new(cerebellum_core::health::HealthState::new());
+    let mut planes = cerebellum::Planes::new(Arc::new(cerebellum_core::health::HealthState::new()));
+    planes.management = Arc::new(ManagementPlane::new(Arc::new(TwoInstances)));
+    planes.computer_admitted = cerebellum::test_admitted_computer_capabilities();
     let request = json!({
         "name": "computer.wait",
         "arguments": {
@@ -1800,27 +1817,27 @@ async fn a_computer_capability_reaches_the_computer_plane() {
     )
     .unwrap();
 
-    cerebellum::handle_tool_request_for_test(frame, &tx, &health_state)
+    cerebellum::handle_tool_request_for_test_with_planes(frame, &tx, &planes)
         .await
         .unwrap();
 
     let response = rx.recv().await.expect("a response frame");
     let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
 
+    // The check-only session reading may stop the call before target resolution.
     if body["outcome"] == "screen_locked" {
         return;
     }
-    // The computer plane resolves the named application before it asks for
-    // its grant; the browser handler has no such capability and would refuse
-    // it as unknown.
-    assert!(
-        matches!(
-            body["outcome"].as_str(),
-            Some("not_running" | "targets_unreadable" | "ambiguous")
-        ),
-        "computer.wait was not served by the computer plane: {body}"
-    );
+    assert_eq!(body["outcome"], "ambiguous", "{body}");
     assert_eq!(body["bundle_identity"], "com.example.App", "{body}");
+    assert_eq!(
+        body["instances"],
+        json!([
+            {"pid": 101, "window_count": 2},
+            {"pid": 202, "window_count": 3},
+        ]),
+        "{body}"
+    );
 }
 
 #[cfg(target_os = "macos")]
