@@ -1365,6 +1365,7 @@ pub(crate) struct TerminalState {
     pub(crate) cause: Option<TerminalCause>,
     pub(crate) possibly_dispatched: bool,
     own_browser_startup: OwnBrowserStartup,
+    open_app_launch: Option<Arc<cerebellum_computer::app_state::LaunchLatch>>,
     #[cfg(any(windows, test))]
     windows_launch: windows_launch::WindowsLaunch,
     #[cfg(any(windows, test))]
@@ -1431,8 +1432,6 @@ pub struct TerminalArbiter {
     request: Frame,
     delivery: Option<crate::egress::DeliveryId>,
     changed: tokio::sync::Notify,
-    #[cfg(test)]
-    stop_lock_probe: std::sync::Mutex<Option<std::sync::mpsc::Sender<bool>>>,
     #[cfg(ability_package_host_reviewed)]
     packaged_invocation: std::sync::atomic::AtomicBool,
     consent_desk: std::sync::Mutex<Option<Arc<crate::cingulate_client::desk::ConsentDesk>>>,
@@ -1470,6 +1469,7 @@ impl TerminalArbiter {
                 cause: None,
                 possibly_dispatched: false,
                 own_browser_startup: OwnBrowserStartup::NotStarted,
+                open_app_launch: None,
                 #[cfg(any(windows, test))]
                 windows_launch: windows_launch::WindowsLaunch::OtherCall,
                 #[cfg(any(windows, test))]
@@ -1489,8 +1489,6 @@ impl TerminalArbiter {
             request,
             delivery: None,
             changed: tokio::sync::Notify::new(),
-            #[cfg(test)]
-            stop_lock_probe: std::sync::Mutex::default(),
             #[cfg(ability_package_host_reviewed)]
             packaged_invocation: std::sync::atomic::AtomicBool::new(false),
             consent_desk: std::sync::Mutex::new(None),
@@ -1737,20 +1735,11 @@ impl TerminalArbiter {
     }
 
     fn choose(&self, result: Option<Frame>, cause: TerminalCause) -> bool {
-        #[cfg(test)]
-        if result.is_none() {
-            if let Some(probe) = self.stop_lock_probe.lock().unwrap().take() {
-                let blocked = matches!(
-                    self.state.try_lock(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                );
-                let _ = probe.send(blocked);
-            }
-        }
         let mut state = self.state.lock().unwrap();
         if state.chosen.is_some() {
             return false;
         }
+        let launch_possible = state.open_app_launch.as_ref().map(|launch| launch.stop());
         let dispatched = self.gate.stop();
         let committed = self.witness.committed();
         self.witness_committed
@@ -1769,6 +1758,9 @@ impl TerminalArbiter {
         // audited act even though it has not yet run the application.
         #[cfg(any(windows, test))]
         let possible = state.windows_launch.may_have_resumed().unwrap_or(possible);
+        // The journal commitment precedes the native launch. Only the latch
+        // can tell a stop whether the launch request may have been issued.
+        let possible = launch_possible.unwrap_or(possible);
         #[cfg(ability_package_host_reviewed)]
         let possible = state
             .ability_blocks
@@ -1777,7 +1769,8 @@ impl TerminalArbiter {
         state.possibly_dispatched = possible;
         state.chosen = Some(result.unwrap_or_else(|| {
             #[cfg(any(windows, test))]
-            let launch_refusal = (!self.packaged_invocation()
+            let launch_refusal = (!possible
+                && !self.packaged_invocation()
                 && matches!(cause, TerminalCause::Cancelled))
             .then(|| state.windows_launch.refusal_reply())
             .flatten();
@@ -1857,14 +1850,13 @@ impl TerminalArbiter {
         self.choose(None, cause)
     }
 
-    /// Submit an already-audited launch before a terminal can close its gate.
-    /// Only enqueue the worker under this lock; never wait for it or call the OS.
-    pub(crate) fn submit_open_app<T>(&self, submit: impl FnOnce() -> Option<T>) -> Option<T> {
-        let _terminal = self.state.lock().unwrap();
-        if self.gate.stopped() {
-            return None;
+    pub(crate) fn arm_open_app(&self) -> Arc<cerebellum_computer::app_state::LaunchLatch> {
+        let mut state = self.state.lock().unwrap();
+        let latch = Arc::clone(state.open_app_launch.get_or_insert_with(Arc::default));
+        if state.chosen.is_some() || self.gate.stopped() {
+            latch.stop();
         }
-        submit()
+        latch
     }
 
     fn complete(&self, frame: Frame) -> bool {
@@ -1990,7 +1982,17 @@ impl TerminalArbiter {
 impl TerminalState {
     fn launch_execution(&self) -> Option<crate::cingulate_client::wire::Execution> {
         #[cfg(any(windows, test))]
-        return self.windows_launch.execution();
+        {
+            if self.windows_launch == windows_launch::WindowsLaunch::Preparing
+                && self
+                    .open_app_launch
+                    .as_ref()
+                    .is_some_and(|launch| launch.started())
+            {
+                return Some(crate::cingulate_client::wire::Execution::OutcomeUnknown);
+            }
+            self.windows_launch.execution()
+        }
         #[cfg(not(any(windows, test)))]
         None
     }

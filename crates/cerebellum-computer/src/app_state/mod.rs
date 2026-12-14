@@ -7,6 +7,8 @@
 //! [`image`] carries the optional window image through custody.
 
 pub mod image;
+mod launch_latch;
+pub use launch_latch::LaunchLatch;
 #[cfg(target_os = "macos")]
 pub mod native;
 pub mod person;

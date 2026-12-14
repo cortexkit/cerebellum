@@ -29,6 +29,7 @@ pub fn release(
     check_session: impl Fn() -> Result<(), &'static str>,
     check_cancelled: impl Fn() -> Result<(), &'static str>,
     place_scope: impl FnOnce(ProcessGeneration) -> Result<(), &'static str>,
+    begin_release: impl FnOnce() -> bool,
 ) -> Result<Released, &'static str> {
     snapshot
         .recheck(identity)
@@ -59,13 +60,25 @@ pub fn release(
         .check_paths_unchanged()
         .map_err(|reason| reason.reason())?;
     check_cancelled()?;
-    let child = child
-        .release(reaper)
-        .map_err(|_| "image_replaced_since_launch")?;
+    let child = release_at_boundary(begin_release, || {
+        child
+            .release(reaper)
+            .map_err(|_| "image_replaced_since_launch")
+    })?;
     Ok(Released {
         child,
         pid: generation.pid,
     })
+}
+
+fn release_at_boundary<T>(
+    admit: impl FnOnce() -> bool,
+    release: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    if !admit() {
+        return Err("cancelled");
+    }
+    release()
 }
 
 impl Released {
@@ -74,6 +87,53 @@ impl Released {
             Ok(Some(exit)) => Settle::Exited(exit),
             Err(_) => Settle::Unknown,
             Ok(None) => Settle::Running(self.pid),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state::LaunchLatch;
+    use std::sync::Barrier;
+
+    #[test]
+    fn linux_open_app_stop_and_native_release_order_on_the_latch() {
+        for stop_first in [true, false] {
+            let latch = LaunchLatch::default();
+            let arrived = Barrier::new(2);
+            let resume = Barrier::new(2);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    release_at_boundary(
+                        || {
+                            if stop_first {
+                                arrived.wait();
+                                resume.wait();
+                            }
+                            let admitted = latch.start();
+                            if !stop_first {
+                                arrived.wait();
+                                resume.wait();
+                            }
+                            admitted
+                        },
+                        || Ok("native release issued"),
+                    )
+                });
+                arrived.wait();
+                let may_have_run = latch.stop();
+                resume.wait();
+                assert_eq!(may_have_run, !stop_first);
+                assert_eq!(
+                    worker.join().unwrap(),
+                    if stop_first {
+                        Err("cancelled")
+                    } else {
+                        Ok("native release issued")
+                    }
+                );
+            });
         }
     }
 }

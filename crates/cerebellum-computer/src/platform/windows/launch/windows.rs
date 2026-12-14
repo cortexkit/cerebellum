@@ -135,7 +135,7 @@ impl SuspendedChild for SuspendedProcess {
     type Process = RetainedProcessHandle;
 
     fn resume(&mut self) -> Result<Self::Process, WindowsResumeFailure> {
-        // Do not trace inside the terminal's resume lock.
+        // Call the native resume immediately after launch admission.
         self.resume().map_err(|previous| match previous {
             0 => WindowsResumeFailure::AlreadyRunnable,
             _ => WindowsResumeFailure::NotResumed,

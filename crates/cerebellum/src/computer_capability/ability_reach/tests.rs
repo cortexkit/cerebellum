@@ -669,6 +669,75 @@ async fn open_app_audit_handoff_releases_the_reservation_when_the_waiter_is_drop
     .expect("dropped waiter orphaned the provisional launch reservation");
 }
 
+#[tokio::test]
+async fn open_app_worker_records_the_known_launch_outcome_after_its_waiter_leaves() {
+    use super::super::open_app::{arm_launch, reserve_open_app_audit, start_launch};
+    use super::super::quarantine::CallWork;
+    use cerebellum_computer::audit::ComputerJournalCodec;
+
+    let (plane, _) = rig();
+    let work = CallWork::current();
+    let cancel = crate::CancelHandle::pending();
+    let latch = arm_launch(&work, &cancel);
+    let reserved = reserve_open_app_audit(
+        &plane.audit,
+        work.clone(),
+        desk::identity(),
+        br#"{"outcome":"dispatch_stopped"}"#,
+    )
+    .await
+    .unwrap();
+    let (entered, at_boundary) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let worker_work = work.clone();
+    let worker_cancel = cancel.clone();
+    let worker_latch = latch.clone();
+    let worker = reserved
+        .submit(latch, &work, &cancel, move |reservation| {
+            assert!(start_launch(
+                &worker_latch,
+                &worker_work,
+                &worker_cancel,
+                worker_work.dispatch_deadline()
+            ));
+            entered.send(()).unwrap();
+            stalled
+                .recv_timeout(crate::test_support::HANG_GUARD)
+                .unwrap();
+            worker_latch.complete();
+            reservation.known_outcome(&json!({"outcome":"launched_no_window"}));
+        })
+        .ok()
+        .expect("launch worker was submitted");
+    at_boundary.await.unwrap();
+    cancel.cancel();
+    drop(worker);
+    release.send(()).unwrap();
+    let bytes = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+        loop {
+            let bytes = plane
+                .audit
+                .request(|audit| {
+                    Ok((audit.journal().unfinalized_dispatch_count() == 0)
+                        .then(|| audit.journal().export_bytes()))
+                })
+                .receive()
+                .await
+                .unwrap();
+            if let Some(bytes) = bytes {
+                break bytes;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let row = ComputerJournalCodec::decode_entry(&bytes).unwrap();
+    let result = serde_json::from_value::<Vec<u8>>(row["completed_result"].clone()).unwrap();
+    let result: Value = serde_json::from_slice(&result).unwrap();
+    assert_eq!(result["outcome"], "launched_no_window");
+}
+
 #[test]
 fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
     use crate::computer_capability::audit_thread;
@@ -733,6 +802,7 @@ fn open_app_audit_holder_does_not_hold_up_runtime_drop_through_other_calls() {
     let owner = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .enable_time()
             .build()
             .unwrap();
         let (list_entering, list_entered) = std::sync::mpsc::channel();

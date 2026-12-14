@@ -16,6 +16,8 @@ const SESSION_WRITABLE_REMEDY: &str = "Can't be opened from the app list. Ask th
 pub(super) struct ResumeGate {
     terminal: Option<(Arc<crate::TerminalArbiter>, LaunchPermit)>,
     cancel: crate::CancelHandle,
+    latch: Arc<cerebellum_computer::app_state::LaunchLatch>,
+    deadline: Instant,
     exit_unconfirmed: AtomicBool,
     resume_may_have_run: AtomicBool,
 }
@@ -24,6 +26,8 @@ impl ResumeGate {
     pub(super) fn prepare(
         terminal: Option<Arc<crate::TerminalArbiter>>,
         cancel: crate::CancelHandle,
+        latch: Arc<cerebellum_computer::app_state::LaunchLatch>,
+        deadline: Instant,
     ) -> Self {
         let terminal = terminal.map(|terminal| {
             let permit = terminal.prepare_windows_launch();
@@ -32,6 +36,8 @@ impl ResumeGate {
         Self {
             terminal,
             cancel,
+            latch,
+            deadline,
             exit_unconfirmed: AtomicBool::new(false),
             resume_may_have_run: AtomicBool::new(false),
         }
@@ -49,6 +55,7 @@ impl ResumeGate {
 impl WindowsLaunchGate for ResumeGate {
     fn begin_creation(&self) -> bool {
         !self.cancel.is_cancelled()
+            && Instant::now() < self.deadline
             && self
                 .terminal
                 .as_ref()
@@ -65,13 +72,18 @@ impl WindowsLaunchGate for ResumeGate {
         &self,
         native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || Instant::now() >= self.deadline {
+            self.latch.stop();
             return None;
         }
         let result = if let Some((terminal, permit)) = &self.terminal {
             terminal.resume_windows_launch(*permit, native)
+        } else if self.latch.start() {
+            let result = native();
+            self.latch.complete();
+            Some(result)
         } else {
-            Some(native())
+            None
         };
         if result.is_some_and(|result| result != Err(WindowsResumeFailure::NotResumed)) {
             self.resume_may_have_run.store(true, Ordering::Release);

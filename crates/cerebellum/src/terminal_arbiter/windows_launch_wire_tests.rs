@@ -160,7 +160,8 @@ async fn audit_failure(
             summary,
             &mut reply,
             exit_unconfirmed,
-        );
+        )
+        .await;
         assert!(
             !storage.fail_save.load(Ordering::SeqCst),
             "completion did not attempt a save"

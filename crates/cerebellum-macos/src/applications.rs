@@ -442,7 +442,7 @@ pub fn open_application_with_url(
     window_timeout: Duration,
     ready_timeout: Duration,
 ) -> Result<ApplicationOpenResult, String> {
-    open_application_with_url_checked(
+    open_application_with_admission(
         path,
         bundle,
         page_url,
@@ -451,6 +451,7 @@ pub fn open_application_with_url(
         window_timeout,
         ready_timeout,
         None,
+        &|| true,
     )
 }
 
@@ -466,7 +467,7 @@ pub fn open_running_application_with_url(
     window_timeout: Duration,
     ready_timeout: Duration,
 ) -> Result<ApplicationOpenResult, String> {
-    open_application_with_url_checked(
+    open_application_with_admission(
         path,
         bundle,
         Some(page_url),
@@ -475,6 +476,7 @@ pub fn open_running_application_with_url(
         window_timeout,
         ready_timeout,
         Some((pid, start_time_micros)),
+        &|| true,
     )
 }
 
@@ -490,7 +492,7 @@ fn verify_running_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn open_application_with_url_checked(
+pub fn open_application_with_admission(
     path: &Path,
     bundle: &str,
     page_url: Option<&str>,
@@ -499,6 +501,7 @@ fn open_application_with_url_checked(
     window_timeout: Duration,
     ready_timeout: Duration,
     expected: Option<(u32, u64)>,
+    admit: &dyn Fn() -> bool,
 ) -> Result<ApplicationOpenResult, String> {
     let started = Instant::now();
     let ready_deadline = started + ready_timeout;
@@ -549,9 +552,13 @@ fn open_application_with_url_checked(
                     let page: Option<Retained<NSURL>> = msg_send![AnyClass::get(c"NSURL").ok_or("URL_class_unavailable")?, URLWithString: &*NSString::from_str(page)];
                     let page = page.ok_or("invalid_page_url")?;
                     let pages = NSArray::from_retained_slice(&[page]);
-                    let _: () = msg_send![&*workspace, openURLs: &*pages, withApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
+                    issue_launch(admit, || {
+                        let _: () = msg_send![&*workspace, openURLs: &*pages, withApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
+                    })?;
                 } else {
-                    let _: () = msg_send![&*workspace, openApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
+                    issue_launch(admit, || {
+                        let _: () = msg_send![&*workspace, openApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
+                    })?;
                 }
             }
             Ok::<(), String>(())
@@ -600,6 +607,14 @@ fn open_application_with_url_checked(
         frontmost: crate::frontmost_process_id().and_then(|pid| u32::try_from(pid).ok())
             == Some(pid),
     })
+}
+
+fn issue_launch(admit: &dyn Fn() -> bool, request: impl FnOnce()) -> Result<(), String> {
+    if !admit() {
+        return Err("launch_stopped".into());
+    }
+    request();
+    Ok(())
 }
 
 fn bounded_wait(now: Instant, stage_timeout: Duration, ready_deadline: Instant) -> Duration {
@@ -654,6 +669,50 @@ pub fn responsible_pid(pid: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appkit_request_respects_stop_on_both_sides_of_launch_admission() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Barrier;
+
+        for stop_first in [true, false] {
+            let admission = AtomicU8::new(0);
+            let calls = AtomicU8::new(0);
+            let at_boundary = Barrier::new(2);
+            let resume = Barrier::new(2);
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| {
+                    issue_launch(
+                        &|| {
+                            if stop_first {
+                                at_boundary.wait();
+                                resume.wait();
+                            }
+                            let admitted = admission
+                                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok();
+                            if !stop_first {
+                                at_boundary.wait();
+                                resume.wait();
+                            }
+                            admitted
+                        },
+                        || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                        },
+                    )
+                });
+                at_boundary.wait();
+                let stopped = admission
+                    .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok();
+                resume.wait();
+                assert_eq!(stopped, stop_first);
+                assert_eq!(request.join().unwrap().is_err(), stop_first);
+                assert_eq!(calls.load(Ordering::SeqCst), u8::from(!stop_first));
+            });
+        }
+    }
 
     #[test]
     fn process_and_window_waits_share_one_total_launch_deadline() {
