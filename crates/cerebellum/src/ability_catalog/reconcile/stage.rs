@@ -19,6 +19,24 @@ use crate::ability_catalog::{
 };
 
 impl Reconciler {
+    pub(in crate::ability_catalog) async fn wait_for_copy_retry(&self) {
+        drop(
+            self.copy_retry_pending
+                .subscribe()
+                .wait_for(|requested| *requested)
+                .await
+                .expect("the reconciler owns the retry sender"),
+        );
+        // Keep skips coalesced until the previous worker releases its permit.
+        // Drop the permit before retrying so the refresh can start copy work.
+        let _permit = self
+            .copy_worker_slot
+            .acquire()
+            .await
+            .expect("the copy slot is never closed");
+        self.copy_retry_pending.send_replace(false);
+    }
+
     pub(super) async fn verify_target(
         &self,
         route: &mut dyn CatalogReadRoute,
@@ -94,6 +112,7 @@ impl Reconciler {
         let permit = Arc::clone(&self.copy_worker_slot)
             .try_acquire_owned()
             .map_err(|_| {
+                self.copy_retry_pending.send_replace(true);
                 COPY_WORKER_BUSY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Failure::new(id, COPY_WORKER_BUSY)
             })?;

@@ -215,10 +215,10 @@ async fn run<B: Bus, F: Future<Output = Result<B, ()>>>(
 ) {
     let _fallback = FallbackStatus(&consumer.triggers);
     consumer.triggers.set_fallback_active(true);
-    // Neither fallback reads nor prefetch notifications depend on the bus dial.
+    // Both timed fallback and local triggers are independent of bus availability.
     tokio::join!(
         watch_bus(consumer, connect),
-        after_prefetches(consumer),
+        after_local_triggers(consumer),
         fallback_reads(consumer),
     );
 }
@@ -258,16 +258,22 @@ async fn refresh(consumer: &Consumer) {
         .await;
 }
 
-async fn after_prefetches(consumer: &Consumer) {
+async fn after_local_triggers(consumer: &Consumer) {
     loop {
-        consumer
-            .triggers
-            .flushed_prefetches
-            .acquire()
-            .await
-            .expect("prefetch queue is never closed")
-            .forget();
+        tokio::select! {
+            permit = consumer.triggers.flushed_prefetches.acquire() => {
+                permit.expect("prefetch queue is never closed").forget();
+            }
+            () = copy_retry_ready(consumer) => {}
+        }
         refresh(consumer).await;
+    }
+}
+
+async fn copy_retry_ready(consumer: &Consumer) {
+    match consumer.installations() {
+        Some(installations) => installations.wait_for_copy_retry().await,
+        None => pending().await,
     }
 }
 

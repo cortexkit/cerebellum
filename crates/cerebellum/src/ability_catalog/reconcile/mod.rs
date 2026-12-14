@@ -28,7 +28,7 @@ use std::{
 
 use serde_json::{json, Map, Value};
 use tokio::{
-    sync::{Mutex as AsyncMutex, Semaphore},
+    sync::{watch, Mutex as AsyncMutex, Semaphore},
     time::{timeout_at, Instant},
 };
 
@@ -149,6 +149,7 @@ enum AckOutcome {
 pub(crate) struct Reconciler {
     copies: Arc<CopyStore>,
     copy_worker_slot: Arc<Semaphore>,
+    copy_retry_pending: watch::Sender<bool>,
     records: Records,
     reconcile_lock: AsyncMutex<State>,
     commit_lock: Mutex<()>,
@@ -200,6 +201,7 @@ impl Reconciler {
         let this = Arc::new(Self {
             copies,
             copy_worker_slot: Arc::new(Semaphore::new(1)),
+            copy_retry_pending: watch::Sender::new(false),
             records,
             reconcile_lock: AsyncMutex::new(State {
                 pending,

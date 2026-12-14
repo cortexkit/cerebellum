@@ -10,7 +10,7 @@ use super::{
 use crate::{
     ability_catalog::{
         check_tests,
-        marker_watch::test_bus::{isolate_watch_refusal, Driver, FakeBus},
+        marker_watch::test_bus::{isolate_watch_refusal, Delivery, Driver, FakeBus},
         Consumer, PREFETCH, SERVICE,
     },
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
@@ -529,6 +529,79 @@ async fn fallback_ticks_do_not_queue_copy_workers_behind_a_timed_out_read() {
         });
         assert!(health(&rig)[BUSY].as_u64().unwrap() >= before + 3);
         drop(release);
+    };
+    RECORDED_FAILURES
+        .scope(Default::default(), async {
+            tokio::select! {
+                () = bus.run(&consumer) => panic!("the marker watch exited"),
+                () = work => {}
+            }
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_watch_retries_a_busy_replayed_marker_when_the_copy_worker_exits() {
+    async fn next_open(driver: &mut Driver) -> Option<Delivery> {
+        // A running blocking worker prevents automatic clock advancement.
+        for _ in 0..60 {
+            if let Ok(opened) = driver.opened.try_recv() {
+                return opened;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        panic!("marker watch did not attempt to open");
+    }
+
+    let rig = Rig::new();
+    rig.ready();
+    let (bus, mut driver) = FakeBus::new(true);
+    let (started, running) = oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    rig.install.copies.before_prefetched_read(move || {
+        let _ = started.send(());
+        let _ = hold.recv_timeout(crate::test_support::HANG_GUARD);
+    });
+    let consumer = rig.consumer.clone();
+    let work = async move {
+        running.await.unwrap();
+        assert!(next_open(&mut driver).await.is_none());
+        driver.refuse.store(false, Relaxed);
+        let stream = next_open(&mut driver).await.expect("watch reopened");
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+
+        let before = RECORDED_FAILURES.with(|failures| failures.borrow().len());
+        stream.put(INSTALL_KEY, "replayed");
+        for _ in 0..8 {
+            if RECORDED_FAILURES.with(|failures| failures.borrow().len()) > before {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        RECORDED_FAILURES.with(|failures| {
+            let failures = failures.borrow();
+            assert_eq!(failures.len(), before + 1);
+            assert_eq!(failures[before].code, "ability_install_copy_worker_busy");
+        });
+        assert_eq!(rig.methods(ACK), 0);
+        let reads = rig.methods(INSTALL);
+
+        release.send(()).unwrap();
+        tokio::time::timeout(WAIT, async {
+            while !rig.install.installed(ROOT) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the busy install was stranded once the watch recovered");
+        rig.assert_applied();
+        assert_eq!(rig.methods(INSTALL), reads + 1, "busy skips coalesce");
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(
+            rig.methods(INSTALL),
+            reads + 1,
+            "a healthy watch must not poll"
+        );
     };
     RECORDED_FAILURES
         .scope(Default::default(), async {
