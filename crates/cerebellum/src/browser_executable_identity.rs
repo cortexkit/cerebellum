@@ -1,10 +1,17 @@
 //! Platform dispatch for claims about a configured browser executable.
 
-#[cfg(target_os = "macos")]
-use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
 use std::ffi::OsString;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::{
+    collections::BTreeSet,
+    io::{self, Read},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use serde_json::{json, Value};
 
@@ -110,7 +117,7 @@ fn verify_code_signed_executable(
     // One deadline for the whole verification rather than one per read: the
     // number of reads is the file's slice count, so a per-read budget would let
     // a universal binary multiply it by four.
-    let deadline = std::time::Instant::now() + VERIFIER_DEADLINE;
+    let deadline = Instant::now() + VERIFIER_DEADLINE;
     let whole_file = read_signing_details(verifier, path, None, deadline)?;
     let Some(architectures) = whole_file
         .format
@@ -187,72 +194,32 @@ struct SigningDetails {
 /// and it did hang this crate's own suite indefinitely, which is how it was
 /// found. A refusal that arrives is worth more than a verdict that never does.
 #[cfg(target_os = "macos")]
-const VERIFIER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+const VERIFIER_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How often the deadline is checked while the verifier runs.
 #[cfg(target_os = "macos")]
-const VERIFIER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+const VERIFIER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Run the verifier once, for the whole file or for one architecture slice.
-///
-/// Bounded by `deadline`, shared across every read of one verification. On
-/// expiry the child is killed and, if it does not die promptly, ABANDONED
-/// rather than waited on: a verifier blocked in the kernel on system policy
-/// evaluation does not answer a signal either, and blocking here to reap it
-/// would reintroduce exactly the hang this bound exists to remove. The process
-/// is already leaked in that case by anything that gives up on it; what changes
-/// is that this caller no longer waits with it.
 #[cfg(target_os = "macos")]
 fn read_signing_details(
     verifier: &Path,
     path: &Path,
     architecture: Option<&str>,
-    deadline: std::time::Instant,
+    deadline: Instant,
 ) -> Result<SigningDetails, Value> {
-    let mut command = std::process::Command::new(verifier);
+    let mut command = Command::new(verifier);
     crate::launch_nonce::without_launch_nonce(&mut command);
     command.args(["-d", "--verbose=4"]);
     if let Some(architecture) = architecture {
         command.args(["--arch", architecture]);
     }
-    let mut child = command
+    command
         .arg(path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            identity_unverifiable(if error.kind() == std::io::ErrorKind::NotFound {
-                "verifier_missing"
-            } else {
-                "verifier_failed"
-            })
-        })?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    // Best effort, in this order: ask it to die, give it one
-                    // poll interval to do so, then leave. Reaping is not worth
-                    // a second unbounded wait.
-                    let _ = child.kill();
-                    std::thread::sleep(VERIFIER_POLL_INTERVAL);
-                    let _ = child.try_wait();
-                    return Err(identity_unverifiable("verifier_timed_out"));
-                }
-                std::thread::sleep(VERIFIER_POLL_INTERVAL);
-            }
-            Err(_) => return Err(identity_unverifiable("verifier_failed")),
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|_| identity_unverifiable("verifier_failed"))?;
-    if !output.status.success() {
-        return Err(identity_unverifiable("verifier_failed"));
-    }
-
-    let details = String::from_utf8_lossy(&output.stderr);
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let output = verifier_output(deadline, move || command.spawn())?;
+    let details = String::from_utf8_lossy(&output);
     let mut parsed = SigningDetails {
         identifier: None,
         format: None,
@@ -268,6 +235,110 @@ fn read_signing_details(
         }
     }
     Ok(parsed)
+}
+
+#[cfg(target_os = "macos")]
+fn verifier_output(
+    deadline: Instant,
+    spawn: impl FnOnce() -> io::Result<Child> + Send + 'static,
+) -> Result<Vec<u8>, Value> {
+    // macOS can block in spawn while evaluating system policy. Only wait for
+    // the worker's reply, never for the worker itself or its child cleanup.
+    let (result, reply) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("browser-signing-read".into())
+        .spawn(move || {
+            let _ = result.send(run_verifier_child(deadline, spawn));
+        })
+        .map_err(|_| identity_unverifiable("verifier_failed"))?;
+    match reply.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(identity_unverifiable("verifier_timed_out")),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(identity_unverifiable("verifier_failed")),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_verifier_child(
+    deadline: Instant,
+    spawn: impl FnOnce() -> io::Result<Child>,
+) -> Result<Vec<u8>, Value> {
+    if Instant::now() >= deadline {
+        return Err(identity_unverifiable("verifier_timed_out"));
+    }
+    let mut child = spawn().map_err(|error| {
+        identity_unverifiable(if error.kind() == io::ErrorKind::NotFound {
+            "verifier_missing"
+        } else {
+            "verifier_failed"
+        })
+    })?;
+    let outcome = read_verifier_stderr(&mut child, deadline);
+    if outcome.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+        // A child stuck in the kernel may not exit promptly even after SIGKILL.
+        // Give it one chance to be reaped without blocking this worker on it.
+        let _ = child.kill();
+        thread::sleep(VERIFIER_POLL_INTERVAL);
+        let _ = child.try_wait();
+    }
+    outcome
+}
+
+#[cfg(target_os = "macos")]
+fn read_verifier_stderr(child: &mut Child, deadline: Instant) -> Result<Vec<u8>, Value> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+
+    if Instant::now() >= deadline {
+        return Err(identity_unverifiable("verifier_timed_out"));
+    }
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| identity_unverifiable("verifier_failed"))?;
+    let flags = fcntl_getfl(&stderr).map_err(|_| identity_unverifiable("verifier_failed"))?;
+    fcntl_setfl(&stderr, flags | OFlags::NONBLOCK)
+        .map_err(|_| identity_unverifiable("verifier_failed"))?;
+
+    // Drain while the child runs so a full pipe cannot stop it from exiting.
+    // Keep checking the deadline after exit too: a descendant can keep the
+    // write end open, making a blocking read wait indefinitely for EOF.
+    let mut output = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut eof = false;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(identity_unverifiable("verifier_timed_out"));
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|_| identity_unverifiable("verifier_failed"))?
+        {
+            if !status.success() {
+                return Err(identity_unverifiable("verifier_failed"));
+            }
+            if eof {
+                return Ok(output);
+            }
+        }
+        if !eof {
+            match stderr.read(&mut buffer) {
+                Ok(0) => {
+                    eof = true;
+                    continue;
+                }
+                Ok(n) => {
+                    output.extend_from_slice(&buffer[..n]);
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Err(identity_unverifiable("verifier_failed")),
+            }
+        }
+        thread::sleep(
+            VERIFIER_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
 }
 
 /// The architecture slices a `codesign` `Format=` value names, in file order.
@@ -478,6 +549,62 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn a_blocked_verifier_spawn_observes_the_deadline() {
+        let (entered, spawning) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (result, reply) = mpsc::channel();
+        thread::spawn(move || {
+            let outcome = verifier_output(Instant::now() + VERIFIER_DEADLINE, move || {
+                entered.send(()).expect("report entry to the fake spawn");
+                let _ = blocked.recv();
+                Err(io::ErrorKind::NotFound.into())
+            });
+            let _ = result.send(outcome);
+        });
+        spawning
+            .recv_timeout(HANG_GUARD)
+            .expect("fake spawn entered");
+        let outcome = reply.recv_timeout(HANG_GUARD);
+        drop(release);
+        let refusal = outcome
+            .expect("the verifier did not return while spawn was blocked")
+            .expect_err("a blocked spawn cannot establish an identity");
+        assert_eq!(refusal["reason"], "verifier_timed_out");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_blocked_verifier_stderr_observes_the_deadline() {
+        let (read, release) = io::pipe().expect("create pipe to release stderr holder");
+        let (result, reply) = mpsc::channel();
+        thread::spawn(move || {
+            // The background shell inherits stderr and waits for EOF on fd 3.
+            // The verifier itself exits successfully with some output available.
+            let mut child = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "exec 3<&0; (read -r line <&3) & printf 'Identifier=example\\n' >&2",
+                ])
+                .stdin(read)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn fake verifier");
+            assert!(child.wait().expect("wait for fake verifier").success());
+
+            let outcome = verifier_output(Instant::now() + VERIFIER_DEADLINE, || Ok(child));
+            let _ = result.send(outcome);
+        });
+        let outcome = reply.recv_timeout(HANG_GUARD);
+        drop(release);
+        let refusal = outcome
+            .expect("the verifier did not return while stderr was held open")
+            .expect_err("incomplete verifier output cannot establish an identity");
+        assert_eq!(refusal["reason"], "verifier_timed_out");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn a_verifier_that_never_answers_times_out_rather_than_hanging() {
         // A fake verifier sleeps 600s (ten HANG_GUARDs), so its natural exit
         // cannot conceal a missing verifier deadline; the test guard only
@@ -524,8 +651,8 @@ mod tests {
             .parse::<u32>()
             .expect("sleeper pid");
         std::fs::remove_file(pid_file).expect("remove sleeper pid file");
-        // SIGKILL is sent before the refusal, but the child still needs to be
-        // scheduled to exit. Observe that exit under the shared hang guard.
+        // The worker may finish killing the child after the caller returns.
+        // Observe the exit under the shared hang guard.
         let deadline = std::time::Instant::now() + HANG_GUARD;
         while verifier_is_running(pid) {
             if std::time::Instant::now() >= deadline {
@@ -673,7 +800,7 @@ mod tests {
     fn fake_verifier(name: &str, script: &str) -> std::path::PathBuf {
         // Keep this under /tmp: on macOS 27, system-policy evaluation of a
         // newly written executable under the per-user $TMPDIR can block its
-        // exec before the verifier deadline starts counting.
+        // exec and prevent the fixture from ever returning its signing details.
         crate::content_named_fixture::content_named_fixture(
             name,
             "codesign",
