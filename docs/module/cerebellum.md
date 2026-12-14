@@ -116,6 +116,7 @@ Where the platforms differ:
 - **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Windows agent browser is enabled. It isn't available on Linux.
 - **Copying a sign-in from another browser on this computer** into the agent's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
+- **Calendar, Reminders, Contacts, Messages and Mail readers** work only in a build with the macOS readers review enabled. Ask your build provider for a reviewed build; you can't enable the readers in Settings. The two helpers, `ck-cerebellum-pim` and `ck-cerebellum-fda`, must sit beside `ck-cerebellum`. Calendar and Reminders need macOS 14 or later. For Messages and Mail, manually add the installed `ck-cerebellum-fda` to **Full Disk Access** in System Settings > Privacy & Security. Grant it only to that helper, not to `ck-cerebellum` or `ck-cerebellum-pim`.
 - **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
 - **The agent's cursor and preview**, which show where an agent is working, are shown on macOS only.
@@ -193,6 +194,11 @@ This includes an agent's own shell commands, which run as you. On Windows and Li
 - Cerebellum tries to place a small window under the pointer so a button release can't land in the wrong window. If it can't, it still tries the release, without that window and without holding the display, so another program can redirect it. If it sees that the mouse it pressed with has changed, it doesn't send the release. In these cases a button can stay held, and the result is reported as unknown.
 
 After an unknown result, the agent is told to read the screen again before it retries.
+
+**macOS readers** have two limits:
+
+- `events.get` searches only within a capped time window around the date in the occurrence ID. If you move one instance of a repeating event outside that window, the lookup for that detached occurrence returns `ability_item_not_found`.
+- Mailboxes with the same name in different Mail accounts are distinguished on the approval card only by an opaque account ID, not by the account name.
 
 ## Settings
 
@@ -309,6 +315,7 @@ When Cerebellum refuses to stage a catalog ability, the module's health report s
 ### Common refusals
 
 - **A macOS permission is missing.** Desktop actions on macOS need Accessibility, Screen Recording and Input Monitoring for `ck-cerebellum`. Grant the one named in System Settings > Privacy & Security, then restart the module: permissions are read only when it starts. If you already granted it, restart the module.
+- **A Mail read failed.** The Mail reader needs its store files to be readable. Those files may not be readable while Mail is closed, so open Mail and try again.
 - **The screen is locked.** On macOS and Linux, desktop actions are refused while the screen is locked. Unlock it and try again, or have the agent use the site's web version in its browser, which works while the screen is locked.
 - **No usable desktop session on Linux.** Desktop actions need an active desktop session that can be checked; use one.
 - **Typing, shortcuts or mouse takeover refused on Wayland.** Wayland doesn't allow them; the agent can still read, press and write into fields.
