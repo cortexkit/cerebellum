@@ -616,7 +616,7 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "b0489f4f95061fa095d9d069527fea4c2b191c2e752b12c0d4553ed71b8580d3",
+                "caf3f74d6c1cd96ff22e441dd7bac8e1d98ea884a9f2320d46ec609c11a07a9d",
                 "9103703319a0a57f36629f31a939b62b695eb3663676e4e93aaf0a25fff2ddc2",
                 "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
             ],

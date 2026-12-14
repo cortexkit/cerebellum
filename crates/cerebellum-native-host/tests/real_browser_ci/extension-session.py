@@ -299,6 +299,19 @@ def evaluate(call, session, expression, *, timeout=5):
     return evaluation["result"]["value"]
 
 
+def report_open_tab_error(call):
+    try:
+        target = fixture_target(call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
+        worker = attach_target(call, target)
+        try:
+            error = evaluate(call, worker, "globalThis.__ckFixtureOpenTabError ?? null")
+            print(f"First fixture open_tab error: {json.dumps(error)}", flush=True)
+        finally:
+            call("Target.detachFromTarget", {"sessionId": worker})
+    except Exception as error:
+        print(f"Could not read the open_tab diagnostic: {error}", flush=True)
+
+
 def document_peer_control(call, url):
     worker = attach_target(call, fixture_target(call, "service_worker",
                                                 f"chrome-extension://{EXTENSION_ID}/service-worker.mjs"))
@@ -732,6 +745,8 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
     # Serve ck-peer.example.net and 127.0.0.1 from the same disposable local fixture.
     args = [str(browser), f"--user-data-dir={profile}", "--site-per-process",
             "--host-resolver-rules=MAP ck-peer.example.net 127.0.0.1", "--no-proxy-server"]
+    if WINDOWS:
+        args.append("--enable-logging=stderr")
     with contextlib.ExitStack() as stack:
         args.append("--enable-unsafe-extension-debugging")
         if method != "cdp":
@@ -801,6 +816,8 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
         except Exception:
             if trace:
                 trace.dump()
+            if WINDOWS:
+                report_open_tab_error(call)
             raise
         if WINDOWS:
             assert_windows_stdio(root / "windows-stdio.json", pid)
@@ -817,7 +834,23 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     source = worker.read_text(encoding="utf-8")
     start = "if (globalThis.chrome?.runtime?.id) start(globalThis.chrome);"
     assert source.count(start) == 1, "extension worker entry point changed"
-    worker.write_text(source.replace(start, "globalThis.__ckFixturePeers = start(globalThis.chrome).peers;"), encoding="utf-8")
+    fixture_start = "const fixture = start(globalThis.chrome);\nglobalThis.__ckFixturePeers = fixture.peers;"
+    if WINDOWS:
+        # The wire reply hides unexpected Chrome errors. Keep the first one in
+        # the disposable worker and stderr so CI can show it without changing replies.
+        fixture_start += """
+const refuse = fixture.bridge.refuse.bind(fixture.bridge);
+fixture.bridge.refuse = (entry, error) => {
+  if (entry.state?.plan.action === "open_tab" && !globalThis.__ckFixtureOpenTabError) {
+    globalThis.__ckFixtureOpenTabError = {
+      name: error.name, message: error.message, reason: error.reason, detail: error.detail, stack: error.stack,
+    };
+    console.error("First fixture open_tab error:", JSON.stringify(globalThis.__ckFixtureOpenTabError));
+  }
+  return refuse(entry, error);
+};
+"""
+    worker.write_text(source.replace(start, fixture_start), encoding="utf-8")
     cfg = root / "config"
     appdata = root / "local-app-data"
     home = root / "home"

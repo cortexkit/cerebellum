@@ -70,3 +70,35 @@ test("Fetch setup failure refuses before input", async () => {
   assert.ok(!f.chrome.calls.some(call => call[2] === "Input.dispatchMouseEvent"));
   assert.equal(f.agent.active.size, 0);
 });
+
+test("present has its own fields without displacing a guarded frame-aware CDP plan", async () => {
+  const f = await setup();
+  f.chrome.allowPopupRecovery = true;
+  f.chrome.tabData.get(2).status = "complete";
+  const present = { version: 2, action: "present", tab: f.record.handle };
+  await assert.rejects(f.run({ ...present, navigation_guard: policy }), { reason: "invalid_plan" });
+  const { interaction_epoch } = await f.fresh();
+  const plan = {
+    ...f.cdp([
+      { method: "Page.getFrameTree", params: {} },
+      { method: "DOM.enable", params: {} },
+      { method: "DOM.focus", params: { backendNodeId: 7 } },
+    ]),
+    interaction_epoch,
+    navigation_guard: policy,
+  };
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "DOM.focus") {
+      f.chrome.debugger.onEvent.emit(target, "Fetch.requestPaused", {
+        requestId: "focus-nav", request: { url: "https://denied.example/next" }, resourceType: "Document",
+      });
+    }
+    return send(target, method, params);
+  };
+  await assert.rejects(f.run(plan), error => error.reason === "navigation_blocked"
+    && error.detail.origin === "https://denied.example" && error.detail.input_dispatched === true);
+  assert.ok(f.chrome.calls.some(call => call[2] === "Fetch.failRequest" && call[3].requestId === "focus-nav"));
+  assert.ok(!f.chrome.calls.some(([kind]) => kind === "restoreTab"));
+  assert.deepEqual(await f.run(present), { tab: present.tab, connection_epoch: 50 });
+});

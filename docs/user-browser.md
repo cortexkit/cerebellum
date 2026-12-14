@@ -18,7 +18,11 @@ The first visit to each site asks for permission to use **your own Chrome, signe
 in as you**. Choose allow on this site for 30 minutes, always on this site, or
 don't allow. There is no
 all-sites grant. Grants for the agent's own browser do not authorize the user
-browser, and vice versa. Redirects require the landing site's permission.
+browser, and vice versa. During an agent's input or navigation and the ensuing
+settle window, Chrome blocks document requests to unapproved sites, including
+redirects and embedded frames. If a page script navigates or loads a frame after
+that window ends, the guard does not block the request. Reading or acting on the
+resulting page or frame still requires its site's permission.
 An embedded frame needs its own site's permission for reading or input. Reads
 name an unapproved embedded site in place of its content. Pictures blank those
 frames or refuse if Chrome cannot verify their bounds. Text reads mask some

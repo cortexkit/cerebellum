@@ -42,8 +42,9 @@ def navigation_site(root):
                     return
                 if self.path == "/frame-trigger":
                     child = f"http://localhost:{self.server.server_port}"
+                    # Background tabs can throttle timers past the guard's quiet period.
                     body = f'''<!doctype html><title>Navigation guard fixture</title>
-<input aria-label="Start test" onfocus="setTimeout(() => document.querySelector('iframe').contentWindow.postMessage('go', '{child}'), 100)">
+<input aria-label="Start test" onfocus="document.querySelector('iframe').contentWindow.postMessage('go', '{child}')">
 <iframe src="{child}/frame-host"></iframe>'''
                 elif self.path == "/frame-host":
                     body = """<!doctype html><title>Cross-site fixture frame</title>
