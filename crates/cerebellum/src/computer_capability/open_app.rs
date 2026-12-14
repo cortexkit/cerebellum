@@ -591,15 +591,17 @@ where
         if let Some(change) = foreground_change {
             change.apply(&mut reply);
         }
-        let history_reply = if let (true, Some(key), Some(outcome)) = (
+        let history_advice = if let (true, Some(key), Some(outcome)) = (
             attempted.load(Ordering::Acquire),
             history_key,
             Outcome::from_reply(reply["outcome"].as_str().unwrap_or("")),
         ) {
+            // Advice describes completed history, not this launch. The
+            // detached save can run after we return the reply.
+            let usual = self.launch_history.advice(&key).usual_ready_ms;
             let elapsed = observation.first_window_ms;
-            self.launch_history
-                .queue_record(key, observation, outcome)
-                .map(|report| (report, elapsed))
+            self.launch_history.queue_record(key, observation, outcome);
+            usual.map(|ms| (ms, elapsed))
         } else {
             None
         };
@@ -643,23 +645,15 @@ where
         } else {
             apply_open_app_audit(&summary, &mut reply, exit_unconfirmed, false);
         }
-        // A slow readiness file must not hold up the required audit write.
-        // Dropping the optional reply does not cancel its accepted sample.
         if reply["outcome"] != "audit_unavailable" {
-            if let Some((report, elapsed)) = history_reply {
-                if let Ok(Ok(Some(advice))) =
-                    tokio::time::timeout_at(work.dispatch_deadline().into(), report).await
-                {
-                    if let Some(usual) = advice.usual_ready_ms {
-                        reply["usual_ready_ms"] = json!(usual);
-                        if let Some(elapsed) = elapsed.filter(|elapsed| *elapsed > usual) {
-                            let note = format!("This launch is slower than usual ({elapsed} ms elapsed; usual readiness {usual} ms).");
-                            reply["launch_note"] = json!(match reply["launch_note"].as_str() {
-                                Some(limit) => format!("{note} {limit}"),
-                                None => note,
-                            });
-                        }
-                    }
+            if let Some((usual, elapsed)) = history_advice {
+                reply["usual_ready_ms"] = json!(usual);
+                if let Some(elapsed) = elapsed.filter(|elapsed| *elapsed > usual) {
+                    let note = format!("This launch is slower than usual ({elapsed} ms elapsed; usual readiness {usual} ms).");
+                    reply["launch_note"] = json!(match reply["launch_note"].as_str() {
+                        Some(limit) => format!("{note} {limit}"),
+                        None => note,
+                    });
                 }
             }
         }

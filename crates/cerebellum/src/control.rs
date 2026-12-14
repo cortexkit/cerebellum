@@ -758,6 +758,10 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             "openAppLaunchHistory".to_string(),
             serde_json::Value::from(open_app_history::durable_history_health()),
         );
+        metrics.insert(
+            "openAppLaunchHistoryQueueFull".to_string(),
+            serde_json::Value::from(open_app_history::durable_history_queue_full()),
+        );
         #[cfg(target_os = "macos")]
         let observer = {
             let health = cerebellum_macos::SessionEventTap::hardware_observer_health();
