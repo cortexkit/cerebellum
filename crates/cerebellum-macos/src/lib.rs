@@ -78,6 +78,8 @@ mod kqueue;
 mod launch;
 #[cfg(target_os = "macos")]
 mod network_sandbox;
+#[cfg(target_os = "macos")]
+mod passwd;
 #[cfg(all(target_os = "macos", feature = "desk-probe"))]
 pub mod peer_identity_probe;
 #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -292,7 +294,7 @@ pub use macos::{
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 #[cfg(target_os = "macos")]
-pub use network_sandbox::{apply_helper_sandbox, helper_sandbox_profile, HelperSandbox};
+pub use network_sandbox::{apply_helper_sandbox, HelperSandbox};
 #[cfg(target_os = "macos")]
 pub use peer_attestation::{
     local_socket_peer_audit_token, local_socket_peer_pid, parent_peer_satisfies_requirement,

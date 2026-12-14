@@ -1,9 +1,16 @@
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::ffi::{c_char, c_int, CStr, CString, OsStr};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 extern "C" {
-    fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
+    fn sandbox_init_with_parameters(
+        profile: *const c_char,
+        flags: u64,
+        parameters: *const *const c_char,
+        error: *mut *mut c_char,
+    ) -> c_int;
     fn sandbox_free_error(error: *mut c_char);
 }
 
@@ -14,6 +21,8 @@ pub enum HelperSandbox {
     Fda,
     /// Calendar, Reminders and Contacts through EventKit and Contacts.
     Pim,
+    /// The PIM profile without Contacts write exceptions, for manually testing reads.
+    PimNoWrites,
 }
 
 // Applies to both helpers. Network, new programs and forks are refused
@@ -48,11 +57,8 @@ const COMMON: &str = r##"(version 1)
     "com.apple.tccd.system"))
 "##;
 
-// What EventKit and Contacts reach beyond the common services. The Mach names
-// and the writable paths are those macOS's own app sandbox grants for the
-// calendars and address-book entitlements (appsandbox-common.sb, contacts.sb),
-// plus Reminders' daemon. Contacts keeps metadata, picture caches and lock
-// files at these paths even when it only reads.
+// Services from the macOS calendar and address-book app sandbox entitlements
+// (appsandbox-common.sb, contacts.sb), plus the Reminders daemon.
 const PIM: &str = r##"(allow mach-lookup (global-name
     "com.apple.CalendarAgent"
     "com.apple.remindd"
@@ -69,38 +75,107 @@ const PIM: &str = r##"(allow mach-lookup (global-name
     "com.apple.contactsd.bookkeeping"
     "com.apple.contactsd.persistence"
     "com.apple.contactsd.support"))
-(allow file-write*
-    (regex #"/Library/Application Support/AddressBook/Metadata/\.info$")
-    (regex #"/Library/Application Support/AddressBook/Sources/[A-Fa-f0-9-]*/Metadata/\.info$")
-    (regex #"/Library/Images/People(/|$)")
-    (regex #"^/private/var/folders/[^/]+/[^/]+/T/\.AddressBookLocks(/|$)"))
 "##;
 
-/// The full profile text for one helper.
-pub fn helper_sandbox_profile(kind: HelperSandbox) -> String {
-    match kind {
-        HelperSandbox::Fda => COMMON.to_owned(),
-        HelperSandbox::Pim => format!("{COMMON}{PIM}"),
-    }
-}
+// Keep the app sandbox's Contacts cache and lock exceptions until a manual
+// test with a Contacts privacy grant shows whether reads need them. Never
+// search Contacts directories at launch; the helper may not have a grant yet.
+const CONTACTS_WRITES: &str = r##"
+(allow file-write*
+    (literal (param "CONTACTS_INFO"))
+    (require-all
+        (subpath (param "CONTACTS_SOURCES"))
+        (regex (string-append "^" (param "CONTACTS_SOURCES_REGEX") "/[A-Fa-f0-9-]+/Metadata/\\.info$")))
+    (subpath (param "CONTACTS_PEOPLE"))
+    (subpath (param "CONTACTS_LOCKS")))
+"##;
 
-/// Apply a helper's process-wide Seatbelt profile. It denies networking,
-/// starting programs, forking, file writes beyond what the frameworks need,
-/// and Mach services beyond an allowlist, so a code-execution bug in content
-/// the helper parses cannot use its privacy grants to send data elsewhere.
-/// I/O on the inherited local socket stays allowed. There is no way to undo
-/// the restriction; callers must stop if it cannot be installed.
+/// Apply a helper's process-wide Seatbelt profile. It denies direct networking,
+/// exec, fork, file writes outside explicit paths, and Mach lookups outside an
+/// allowlist. That is not a confidentiality guarantee: the inherited socket,
+/// allowed services and any allowed writes can still carry data. Callers must
+/// stop if the irreversible restriction cannot be installed.
 pub fn apply_helper_sandbox(kind: HelperSandbox) -> io::Result<()> {
-    let profile =
-        CString::new(helper_sandbox_profile(kind)).map_err(|_| io::Error::other("profile"))?;
-    apply_profile(&profile)
+    let mut profile = COMMON.to_owned();
+    if kind != HelperSandbox::Fda {
+        profile.push_str(PIM);
+    }
+    if kind == HelperSandbox::Pim {
+        // SAFETY: geteuid has no arguments or borrowed memory.
+        let uid = unsafe { libc::geteuid() };
+        let home = crate::passwd::home(uid)?.canonicalize()?;
+        return apply_pim_with_contacts_paths(profile, &home, &user_temp_directory()?);
+    }
+    apply_profile(&CString::new(profile)?, &[])
 }
 
-fn apply_profile(profile: &CStr) -> io::Result<()> {
+fn apply_pim_with_contacts_paths(mut profile: String, home: &Path, temp: &Path) -> io::Result<()> {
+    let address_book = home.join("Library/Application Support/AddressBook");
+    let sources = address_book.join("Sources");
+    let mut sources_regex = Vec::new();
+    for &byte in sources.as_os_str().as_bytes() {
+        if b"\\.^$|?*+()[]{}".contains(&byte) {
+            sources_regex.push(b'\\');
+        }
+        sources_regex.push(byte);
+    }
+    let parameters = [
+        c"CONTACTS_INFO".to_owned(),
+        path_parameter(&address_book.join("Metadata/.info"))?,
+        c"CONTACTS_SOURCES".to_owned(),
+        path_parameter(&sources)?,
+        c"CONTACTS_SOURCES_REGEX".to_owned(),
+        CString::new(sources_regex)?,
+        c"CONTACTS_PEOPLE".to_owned(),
+        path_parameter(&home.join("Library/Images/People"))?,
+        c"CONTACTS_LOCKS".to_owned(),
+        path_parameter(&temp.join(".AddressBookLocks"))?,
+    ];
+    profile.push_str(CONTACTS_WRITES);
+    apply_profile(&CString::new(profile)?, &parameters)
+}
+
+fn path_parameter(path: &Path) -> io::Result<CString> {
+    Ok(CString::new(path.as_os_str().as_bytes())?)
+}
+
+fn user_temp_directory() -> io::Result<PathBuf> {
+    let mut path = [0u8; libc::MAXPATHLEN as usize];
+    // SAFETY: path is a writable buffer of the size passed. confstr returns
+    // the required length, including the terminating NUL.
+    let size = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            path.as_mut_ptr().cast(),
+            path.len(),
+        )
+    };
+    if size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size > path.len() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let directory = Path::new(OsStr::from_bytes(&path[..size - 1]));
+    if !directory.is_absolute() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    directory.canonicalize()
+}
+
+fn apply_profile(profile: &CStr, parameters: &[CString]) -> io::Result<()> {
+    let parameters: Vec<_> = parameters
+        .iter()
+        .map(|parameter| parameter.as_ptr())
+        .chain(std::iter::once(ptr::null()))
+        .collect();
     let mut error = ptr::null_mut();
-    // SAFETY: the profile is NUL-terminated. Flags of zero select
-    // profile source rather than a name; `error` receives any owned diagnostic.
-    let status = unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) };
+    // SAFETY: the profile and parameter strings are NUL-terminated and live
+    // across the call; the key/value array ends in a null pointer. Zero flags
+    // select profile source, and error receives any owned diagnostic.
+    let status = unsafe {
+        sandbox_init_with_parameters(profile.as_ptr(), 0, parameters.as_ptr(), &mut error)
+    };
     let message = if error.is_null() {
         None
     } else {
@@ -123,5 +198,10 @@ fn apply_profile(profile: &CStr) -> io::Result<()> {
 
 #[cfg(test)]
 pub(crate) fn apply_uncompilable_test_profile() -> io::Result<()> {
-    apply_profile(c"(version 1) (")
+    apply_profile(c"(version 1) (", &[])
+}
+
+#[cfg(test)]
+pub(crate) fn apply_pim_fixture_home(home: &Path) -> io::Result<()> {
+    apply_pim_with_contacts_paths(format!("{COMMON}{PIM}"), home, home)
 }

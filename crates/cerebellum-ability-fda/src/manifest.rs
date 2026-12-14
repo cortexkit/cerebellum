@@ -57,6 +57,16 @@ pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bo
     let Some(tables) = tables(token) else {
         return Ok(false);
     };
+    // SQLite's BINARY collation compares in the database's encoding. Page
+    // seek and sort must use the same UTF-8 byte order as the Rust cursor.
+    let mut utf8 = false;
+    reader.query("PRAGMA main.encoding", [], |row| {
+        utf8 = row.get::<_, String>(0)? == "UTF-8";
+        Ok(())
+    })?;
+    if !utf8 {
+        return Ok(false);
+    }
     for table in tables {
         let mut exists = false;
         reader.query(
@@ -167,7 +177,8 @@ pub(crate) const MAIL_BY_ID_IN_MAILBOX: &str = mail_summaries!(" AND m.ROWID = ?
 /// ordering follow `MESSAGES_PAGE_IN_CHAT`; `sort_ms` is `mail_date_ms` (zero,
 /// NULL and seconds whose milliseconds overflow are absent) and ties order by
 /// the decimal id's bytes. The first eight columns match `MAIL_BY_ID_IN_MAILBOX`;
-/// each message repeats once per recipient, in recipient order.
+/// each message repeats once per retained recipient, in recipient order. ?7
+/// limits To and Cc independently, with one extra row to mark truncation.
 pub(crate) const MAIL_PAGE_IN_MAILBOX: &str =
     "SELECT p.message_rowid, p.url, p.date_received, p.address, p.comment, p.subject, p.read,
         p.flagged, r.type, ra.address, ra.comment
@@ -192,9 +203,15 @@ pub(crate) const MAIL_PAGE_IN_MAILBOX: &str =
           OR (?4 IS NULL AND sort_ms IS NULL AND sort_id > ?5 COLLATE BINARY))
       ORDER BY sort_ms IS NULL, sort_ms DESC, sort_id COLLATE BINARY
       LIMIT ?6) p
-    LEFT JOIN main.recipients r ON r.message = p.message_rowid AND r.type IN (0, 1)
+    CROSS JOIN (SELECT 0 AS kind UNION ALL SELECT 1) k
+    LEFT JOIN main.recipients r ON r.ROWID IN (
+        SELECT candidate.ROWID FROM main.recipients candidate
+        JOIN main.addresses a ON a.ROWID = candidate.address AND a.address IS NOT NULL
+        WHERE candidate.message = p.message_rowid AND candidate.type = k.kind
+        ORDER BY candidate.position, candidate.ROWID LIMIT ?7)
     LEFT JOIN main.addresses ra ON ra.ROWID = r.address
-    ORDER BY p.sort_ms IS NULL, p.sort_ms DESC, p.sort_id COLLATE BINARY, r.type, r.position";
+    ORDER BY p.sort_ms IS NULL, p.sort_ms DESC, p.sort_id COLLATE BINARY,
+        k.kind, r.position, r.ROWID";
 
 // Recipient type 0 is To, 1 is Cc. No Bcc data is returned by the reader.
 pub const MAIL_RECIPIENTS: &str = "SELECT r.type, a.address, a.comment FROM main.recipients r

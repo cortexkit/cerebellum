@@ -9,11 +9,18 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
+    use cerebellum_macos::{apply_helper_sandbox, HelperSandbox};
+
     std::panic::set_hook(Box::new(|_| {}));
-    after_helper_sandbox(
-        || cerebellum_macos::apply_helper_sandbox(cerebellum_macos::HelperSandbox::Pim),
-        serve,
-    )
+    // The launcher gives the helper an empty environment, so choose the
+    // no-write test mode at build time and never enable it in installed builds.
+    let profile =
+        if cfg!(feature = "desk-probe") && option_env!("CK_DESK_PIM_NO_WRITES") == Some("1") {
+            HelperSandbox::PimNoWrites
+        } else {
+            HelperSandbox::Pim
+        };
+    after_helper_sandbox(|| apply_helper_sandbox(profile), serve)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -41,10 +48,9 @@ fn serve() -> ExitCode {
     use cerebellum_ability::helper_server::{Server, SystemClock, UnixTransport};
     use cerebellum_ability_pim::open_store;
     use cerebellum_macos::{
-        current_process_leaf_sha1, inherited_socket::open_helper_socket,
-        parent_peer_satisfies_requirement,
+        inherited_socket::open_helper_socket, parent_peer_satisfies_requirement,
     };
-    use std::{fmt::Write, time::Duration};
+    use std::time::Duration;
 
     const SIGNING_LIMIT: Duration = Duration::from_secs(2);
 
@@ -57,23 +63,34 @@ fn serve() -> ExitCode {
         SystemClock,
         build_commit(env!("CEREBELLUM_BUILD_TREE"), env!("CEREBELLUM_BUILD_REV")).to_owned(),
         open_store,
-        || current_process_leaf_sha1(SIGNING_LIMIT).ok(),
-        |transport, leaf| {
-            let mut requirement = format!(
-                "identifier \"{PEER_IDENTIFIER}\" and anchor apple generic and certificate leaf = H\""
-            );
-            for byte in leaf {
-                write!(requirement, "{byte:02x}").expect("writing to String cannot fail");
-            }
-            requirement.push('"');
-            // The module is this helper's parent and the peer on fd 3; see
-            // parent_peer_satisfies_requirement for why a pid check is not enough.
-            parent_peer_satisfies_requirement(transport.stream(), &requirement, SIGNING_LIMIT)
-                .is_ok()
+        || Some(()),
+        |transport, ()| {
+            parent_peer_satisfies_requirement(
+                transport.stream(),
+                || requirement(SIGNING_LIMIT),
+                SIGNING_LIMIT,
+            )
+            .is_ok()
         },
     )
     .serve();
     ExitCode::SUCCESS
+}
+
+#[cfg(target_os = "macos")]
+fn requirement(limit: std::time::Duration) -> Result<String, cerebellum_macos::CodeSigningError> {
+    use cerebellum_macos::current_process_leaf_sha1;
+    use std::fmt::Write;
+
+    let leaf = current_process_leaf_sha1(limit)?;
+    let mut requirement = format!(
+        "identifier \"{PEER_IDENTIFIER}\" and anchor apple generic and certificate leaf = H\""
+    );
+    for byte in leaf {
+        write!(requirement, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    requirement.push('"');
+    Ok(requirement)
 }
 
 #[cfg(any(target_os = "macos", test))]

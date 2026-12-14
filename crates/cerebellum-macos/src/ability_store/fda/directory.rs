@@ -1,11 +1,9 @@
 use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
 use std::io;
-use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::ptr;
 
 /// A directory reached from the home descriptor without following symlinks.
 #[derive(Debug)]
@@ -18,7 +16,9 @@ impl StoreDirectory {
     /// Open the real user's passwd home. Prefix symlinks above this anchor
     /// are permitted; its absolute path is read back from the opened descriptor.
     pub fn home() -> io::Result<Self> {
-        Self::open_anchor(&passwd_home()?)
+        // SAFETY: getuid has no arguments or borrowed memory.
+        let uid = unsafe { libc::getuid() };
+        Self::open_anchor(&crate::passwd::home(uid)?)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -124,39 +124,6 @@ impl Drop for DirectoryStream {
     fn drop(&mut self) {
         // SAFETY: the stream is owned here and is closed only once.
         unsafe { libc::closedir(self.0) };
-    }
-}
-
-fn passwd_home() -> io::Result<PathBuf> {
-    let mut buffer = vec![0; 1024];
-    loop {
-        let mut passwd = MaybeUninit::<libc::passwd>::uninit();
-        let mut result = ptr::null_mut();
-        // SAFETY: passwd, result and buffer are writable for the supplied sizes.
-        let status = unsafe {
-            libc::getpwuid_r(
-                libc::getuid(),
-                passwd.as_mut_ptr(),
-                buffer.as_mut_ptr(),
-                buffer.len(),
-                &mut result,
-            )
-        };
-        match status {
-            libc::ERANGE if buffer.len() < 1024 * 1024 => buffer.resize(buffer.len() * 2, 0),
-            0 if !result.is_null() => {
-                // SAFETY: success with non-null result initializes passwd and
-                // its strings within buffer, which is still alive.
-                let home = unsafe { passwd.assume_init() }.pw_dir;
-                if home.is_null() {
-                    return Err(invalid_path());
-                }
-                let home = unsafe { CStr::from_ptr(home) };
-                return Ok(PathBuf::from(OsString::from_vec(home.to_bytes().to_vec())));
-            }
-            0 => return Err(io::Error::from(io::ErrorKind::NotFound)),
-            status => return Err(io::Error::from_raw_os_error(status)),
-        }
     }
 }
 

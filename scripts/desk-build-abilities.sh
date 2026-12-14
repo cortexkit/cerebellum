@@ -6,7 +6,7 @@ desk_build() {
   local repo="$1"
   shift
   if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-    echo "usage: $0 <installed module directory>" >&2
+    echo "usage: [CK_DESK_PIM_NO_WRITES=1] $0 <installed module directory>" >&2
     return 2
   fi
 
@@ -87,6 +87,9 @@ build_sign_place() (
   cp -- "$build_dir/examples/$example" "$build_dir/$pim" "$build_dir/$fda" "$desk_dir/"
   # Leave one signed driver, in the desk directory the last step removes.
   rm -f -- "$build_dir/examples/$example"
+  if [ "${CK_DESK_PIM_NO_WRITES:-}" = 1 ]; then
+    printf '\nPIM probe mode: Contacts cache and lock writes are disabled.\n'
+  fi
   print_desk_commands "$desk_dir/$example" "$desk_dir/$fda" "$desk_dir"
 )
 

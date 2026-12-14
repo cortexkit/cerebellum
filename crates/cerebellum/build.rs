@@ -33,6 +33,11 @@ fn bind_macos_ability_readers_review() {
         "{KEY}: desk-check-only/ values must not be used in a release build"
     );
     if !revision.is_empty() && !revision.starts_with("desk-check-only/") {
+        // Cargo runs in crates/cerebellum, while the review paths below are
+        // relative to the workspace root, just as they are for Git.
+        for path in READERS_REVIEWED_PATHS {
+            println!("cargo:rerun-if-changed=../../{path}");
+        }
         if let Err(message) = check_reviewed_readers_commit(revision) {
             panic!("{KEY} ({revision}): {message}");
         }
@@ -46,19 +51,35 @@ fn bind_macos_ability_readers_review() {
 /// the reviewed commit makes the key stale: the build refuses it until the
 /// changed code is reviewed and a new key is minted.
 const READERS_REVIEWED_PATHS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/build-provenance.rs",
     "crates/cerebellum-ability-fda",
     "crates/cerebellum-ability-pim",
-    "crates/cerebellum-ability/src/helper_server.rs",
-    "crates/cerebellum-ability/src/helper_server",
-    "crates/cerebellum-macos/src/ability_store",
-    "crates/cerebellum-macos/src/code_signing.rs",
-    "crates/cerebellum-macos/src/inherited_socket.rs",
-    "crates/cerebellum-macos/src/launch.rs",
-    "crates/cerebellum-macos/src/network_sandbox.rs",
-    "crates/cerebellum-macos/src/peer_attestation.rs",
-    "crates/cerebellum/src/ability/helper.rs",
+    "crates/cerebellum-ability",
+    "crates/cerebellum-ability-host/Cargo.toml",
+    "crates/cerebellum-bridge-protocol/Cargo.toml",
+    "crates/cerebellum-computer/Cargo.toml",
+    "crates/cerebellum-core/Cargo.toml",
+    "crates/cerebellum-linux/Cargo.toml",
+    "crates/cerebellum-macos/Cargo.toml",
+    "crates/cerebellum-macos/src",
+    "crates/cerebellum-native-host/Cargo.toml",
+    "crates/cerebellum-windows/Cargo.toml",
+    "crates/cerebellum/Cargo.toml",
+    "crates/cerebellum/build.rs",
+    "crates/cerebellum/src/ability.rs",
+    "crates/cerebellum/src/ability",
+    "crates/cerebellum/src/ability_grants",
     "crates/cerebellum/src/ability_helper.rs",
     "crates/cerebellum/src/ability_helper",
+    "crates/cerebellum/src/ability_source.rs",
+    "crates/cerebellum/src/terminal_arbiter.rs",
+    "crates/cerebellum/src/terminal_arbiter",
+    "scripts/desk-build-abilities.sh",
+    "scripts/release-build.sh",
+    "scripts/release/verify-assets.sh",
+    "scripts/stage.sh",
 ];
 
 /// A reviewed readers key names the reviewed commit as `<name>@<sha>`. That
@@ -92,9 +113,30 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
             "{commit} is not an ancestor of the commit being built"
         ));
     }
-    let mut diff = vec!["diff", "--quiet", commit.as_str(), "--"];
+    let mut diff = vec![
+        "diff",
+        "--quiet",
+        "--no-ext-diff",
+        commit.as_str(),
+        "HEAD",
+        "--",
+    ];
     diff.extend_from_slice(READERS_REVIEWED_PATHS);
-    if !git_succeeds(&diff) {
+    // A diff of two commits does not see staged, unstaged or new files. Even
+    // ignored additions under these source paths can be inputs to the build.
+    let mut status = vec![
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+        "--",
+    ];
+    status.extend_from_slice(READERS_REVIEWED_PATHS);
+    let clean = git_command(&status)
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.is_empty());
+    if !clean || !git_succeeds(&diff) {
         return Err(format!(
             "the reviewed reader paths changed after {commit}; the key is stale until they are reviewed again"
         ));

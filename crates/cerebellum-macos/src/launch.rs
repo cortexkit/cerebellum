@@ -729,9 +729,10 @@ pub fn spawn_barred_socket(
 ) -> Result<(BarredChild, std::os::unix::net::UnixStream), SpawnError> {
     // macOS has no SOCK_CLOEXEC (socketpair refuses the flag with
     // EPROTONOSUPPORT), so std marks both ends close-on-exec just after
-    // creating them. A program another thread starts in that instant can keep
-    // a copy; the costs are a missed EOF, which the request deadlines and the
-    // generation-checked kill bound, never data.
+    // creating them. A concurrent spawn without close-on-exec-by-default can
+    // retain either end through exec. A passive holder can delay EOF; one
+    // that uses the descriptor can also read or inject bytes on the stream.
+    // A fork that never execs can inherit even close-on-exec descriptors.
     let (launcher, helper) =
         std::os::unix::net::UnixStream::pair().map_err(|error| SpawnError::Pipe(error.kind()))?;
     let child = spawn_barred_impl(
@@ -1506,7 +1507,7 @@ mod tests {
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let executable = relocated_test_executable();
-        for kind in [0u8, 1] {
+        for kind in [0u8, 1, 2, 3] {
             let (child, mut socket) = spawn_barred_socket(
                 &executable,
                 &[
@@ -1521,6 +1522,19 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(20)))
                 .unwrap();
             let child = child.release().expect("release sandbox probe");
+            let lookalike_root = sandbox_fixture_home(child.generation().pid);
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&lookalike_root)
+                .unwrap();
+            let people = lookalike_root.join("Library/Images/People");
+            fs::create_dir_all(&people).unwrap();
+            fs::write(people.join("test-cache"), b"fixture can write here").unwrap();
+            let metadata = lookalike_root
+                .join("Library/Application Support/AddressBook/Sources/AB12/Metadata");
+            fs::create_dir_all(&metadata).unwrap();
+            fs::write(metadata.join(".info"), b"fixture can write here").unwrap();
             socket.write_all(&[kind]).unwrap();
             socket.write_all(&std::process::id().to_be_bytes()).unwrap();
             for port in [
@@ -1533,14 +1547,25 @@ mod tests {
             socket
                 .read_to_string(&mut report)
                 .expect("read report over fd 3");
+            child.wait().expect("reap sandbox probe");
+            fs::remove_dir_all(lookalike_root).unwrap();
+            // Only the profile with a synthetic home allows these writes.
+            let cache = if kind == 3 { "allowed" } else { "denied" };
             assert_eq!(
                 report,
-                "peer=launcher, tcp=denied, udp=denied, exec=denied, write=denied, \
-                 unlisted-service=denied, listed-service=found",
+                format!(
+                    "peer=launcher, tcp=denied, udp=denied, exec=denied, write=denied, \
+                 lookalike-write={cache}, source-metadata-write={cache}, \
+                 unlisted-service=denied, listed-service=found"
+                ),
                 "profile {kind}"
             );
-            child.wait().expect("reap sandbox probe");
         }
+    }
+
+    fn sandbox_fixture_home(pid: u32) -> PathBuf {
+        // Brackets are literal path bytes but special in a regular expression.
+        PathBuf::from(format!("/private/tmp/ck-sandbox-[fixture]-{pid}"))
     }
 
     #[test]
@@ -1572,10 +1597,6 @@ mod tests {
             }
             let mut kind = [0];
             (&socket).read_exact(&mut kind)?;
-            let kind = match kind[0] {
-                0 => crate::HelperSandbox::Fda,
-                _ => crate::HelperSandbox::Pim,
-            };
             // Bind before applying the profile so the UDP check reaches connect,
             // rather than failing to create a bound socket in the first place.
             let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -1592,7 +1613,14 @@ mod tests {
                 "/private/tmp/ck-sandbox-write-{}",
                 std::process::id()
             ));
-            crate::apply_helper_sandbox(kind)?;
+            let lookalike_root = sandbox_fixture_home(std::process::id());
+            match kind[0] {
+                0 => crate::apply_helper_sandbox(crate::HelperSandbox::Fda),
+                1 => crate::apply_helper_sandbox(crate::HelperSandbox::Pim),
+                2 => crate::apply_helper_sandbox(crate::HelperSandbox::PimNoWrites),
+                3 => crate::network_sandbox::apply_pim_fixture_home(&lookalike_root),
+                _ => return Err(io::Error::other("unknown fixture profile")),
+            }?;
             let peer = crate::local_socket_peer_pid(&socket)?;
             let endpoint = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, u16::from_be_bytes(port)));
             let tcp_result =
@@ -1610,14 +1638,32 @@ mod tests {
                 Err(other) => format!("{other:?}"),
             };
             let write = fs::write(&written, b"x");
+            let lookalike = fs::write(
+                lookalike_root.join("Library/Images/People/test-cache"),
+                b"x",
+            );
+            let source_metadata = fs::write(
+                lookalike_root
+                    .join("Library/Application Support/AddressBook/Sources/AB12/Metadata/.info"),
+                b"x",
+            );
             if write.is_ok() {
                 let _ = fs::remove_file(&written);
             }
             let unlisted = look_up(unlisted);
             let listed = look_up(c"com.apple.cfprefsd.daemon");
+            let report_cache = |result: io::Result<()>| {
+                if denied(&result) {
+                    "denied".to_owned()
+                } else if result.is_ok() {
+                    "allowed".to_owned()
+                } else {
+                    format!("{result:?}")
+                }
+            };
             let report = format!(
-                "peer={}, tcp={}, udp={}, exec={exec}, write={}, unlisted-service={}, \
-                 listed-service={}",
+                "peer={}, tcp={}, udp={}, exec={exec}, write={}, lookalike-write={}, \
+                 source-metadata-write={}, unlisted-service={}, listed-service={}",
                 if peer == launcher {
                     "launcher".to_owned()
                 } else {
@@ -1638,6 +1684,8 @@ mod tests {
                 } else {
                     format!("{write:?}")
                 },
+                report_cache(lookalike),
+                report_cache(source_metadata),
                 if unlisted == 0 {
                     "found".to_owned()
                 } else {
@@ -1718,14 +1766,15 @@ mod tests {
         );
         child.wait().unwrap();
 
-        // A child of this process does the last I/O on this process's end.
+        // A different live child does the last I/O on this process's end.
+        // It has its own pid; the fixture does not recycle the parent's pid.
         let (child, mut socket) = spawn_barred_socket(&executable, &helper_args).unwrap();
         let child = child.release().unwrap();
         send_requirement(&mut socket, &requirement);
         let (_unused_read, unused_write) = create_pipe().unwrap();
         let writer = spawn_barred(
             &executable,
-            &fixture_args("launch::tests::last_io_child_fixture"),
+            &fixture_args("launch::tests::different_live_child_does_last_io_fixture"),
             &[],
             socket.as_raw_fd(),
             unused_write.as_raw_fd(),
@@ -1762,7 +1811,7 @@ mod tests {
         socket.read_exact(&mut [0]).unwrap();
         let result = crate::parent_peer_satisfies_requirement(
             &socket,
-            std::str::from_utf8(&requirement).unwrap(),
+            || Ok(std::str::from_utf8(&requirement).unwrap()),
             Duration::from_secs(5),
         );
         let report = match result {
@@ -1776,7 +1825,7 @@ mod tests {
 
     #[test]
     #[ignore = "launched by the parent peer check test"]
-    fn last_io_child_fixture() {
+    fn different_live_child_does_last_io_fixture() {
         use std::io::Write;
         // SAFETY: fd 3 is the launching test's end of the helper's socket.
         let mut socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(3) };

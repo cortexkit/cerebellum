@@ -449,15 +449,29 @@ fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope)
         }),
         Token::Mail => {
             let mut summaries: Vec<MailSummary> = Vec::new();
-            let read = reader.query(manifest::MAIL_PAGE_IN_MAILBOX, params, |row| {
-                let rowid: i64 = row.get(0)?;
-                let id = rowid.to_string();
-                if summaries.last().is_none_or(|last| last.id != id) {
-                    summaries.push(mail_summary_fields(row, rowid)?);
-                }
-                let summary = summaries.last_mut().expect("pushed above");
-                add_recipient(summary, row, 8, 9, 10)
-            });
+            let recipients = i64::try_from(cerebellum_ability::caps::ADDRESS_ENTRIES + 1)
+                .expect("the recipient cap fits SQLite's LIMIT");
+            let read = reader.query(
+                manifest::MAIL_PAGE_IN_MAILBOX,
+                (
+                    id,
+                    since,
+                    resumes,
+                    after_ms,
+                    after_id.as_deref(),
+                    fetch,
+                    recipients,
+                ),
+                |row| {
+                    let rowid: i64 = row.get(0)?;
+                    let id = rowid.to_string();
+                    if summaries.last().is_none_or(|last| last.id != id) {
+                        summaries.push(mail_summary_fields(row, rowid)?);
+                    }
+                    let summary = summaries.last_mut().expect("pushed above");
+                    add_recipient(summary, row, 8, 9, 10)
+                },
+            );
             items.extend(summaries.into_iter().map(Item::MailSummary));
             read
         }
@@ -724,9 +738,19 @@ mod tests {
         }
 
         fn database(&self, relative: &str, token: Token) -> Connection {
+            self.database_with_encoding(relative, token, "UTF-8")
+        }
+
+        fn database_with_encoding(
+            &self,
+            relative: &str,
+            token: Token,
+            encoding: &str,
+        ) -> Connection {
             let file = self.home.join(relative);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             let db = Connection::open(file).unwrap();
+            db.pragma_update(None, "encoding", encoding).unwrap();
             for table in manifest::tables(token).unwrap() {
                 let columns = table
                     .columns
@@ -1303,6 +1327,36 @@ mod tests {
     }
 
     #[test]
+    fn a_utf16_chat_with_tied_guids_is_refused_before_paging() {
+        let fx = Fixture::new();
+        fx.database_with_encoding(CHAT_DB, Token::Messages, "UTF-16le")
+            .execute_batch(
+                "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS');
+                 INSERT INTO message VALUES
+                    (1, 'a', 1000000000, 0, NULL, 'x', NULL),
+                    (2, 'é', 1000000000, 0, NULL, 'x', NULL),
+                    (3, 'Ā', 1000000000, 0, NULL, 'x', NULL);
+                 INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3);",
+            )
+            .unwrap();
+        let mut helper = fx.start();
+        assert_eq!(
+            helper.status(&[Token::Messages]),
+            status(&[(Token::Messages, "format_unrecognized")])
+        );
+        assert_eq!(
+            helper.call(
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":"c","limit":1}),
+                json!({"conversation":["c"]})
+            ),
+            json!({"type":"error","code":"ability_source_failed"})
+        );
+        helper.close();
+    }
+
+    #[test]
     fn mail_pages_skip_deleted_rows_and_carry_each_messages_recipients() {
         let fx = Fixture::new();
         let inbox = "imap://acct/Inbox";
@@ -1355,6 +1409,81 @@ mod tests {
             ),
             json!({"type":"error","code":"ability_item_not_found"})
         );
+        helper.close();
+    }
+
+    #[test]
+    fn mail_page_bounds_to_and_cc_before_sorting_full_summaries() {
+        let fx = Fixture::new();
+        let inbox = "imap://acct/Inbox";
+        let db = fx.database(MAIL_DB, Token::Mail);
+        let cap = cerebellum_ability::caps::ADDRESS_ENTRIES;
+        db.execute_batch(
+            "INSERT INTO mailboxes VALUES (1, 'imap://acct/Inbox');
+             INSERT INTO messages VALUES (1, 1, 1000, NULL, 1, 0, 0, 0);
+             INSERT INTO subjects VALUES (1, hex(zeroblob(8192)));
+             INSERT INTO addresses VALUES (1, NULL, NULL);
+             INSERT INTO recipients VALUES (1, 1, 0, -1), (1, 1, 1, -1);
+             CREATE INDEX recipients_message_type_position ON recipients(message, type, position);",
+        )
+        .unwrap();
+        for i in 0..(cap + 20) {
+            let position = i64::try_from(i).unwrap();
+            let address = format!("recipient-{i}@example.test");
+            db.execute(
+                "INSERT INTO addresses VALUES (?1, ?2, NULL)",
+                (position + 2, address),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO recipients VALUES (1, ?1, 0, ?2), (1, ?1, 1, ?2), (1, ?1, 2, ?2)",
+                (position + 2, position),
+            )
+            .unwrap();
+        }
+        let mut statement = db.prepare(manifest::MAIL_PAGE_IN_MAILBOX).unwrap();
+        let mut rows = statement
+            .query((
+                inbox,
+                None::<i64>,
+                0,
+                None::<i64>,
+                None::<String>,
+                2,
+                i64::try_from(cap + 1).unwrap(),
+            ))
+            .unwrap();
+        let mut count = 0;
+        while rows.next().unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(
+            count,
+            2 * (cap + 1),
+            "SQL must bound fan-out before returning rows"
+        );
+        drop(rows);
+        drop(statement);
+        drop(db);
+
+        let mut helper = fx.start();
+        let reply = helper.call(
+            Token::Mail,
+            "messages.list",
+            json!({"mailbox":inbox,"limit":1}),
+            json!({"mailbox":[inbox]}),
+        );
+        let item = &reply["value"]["items"][0];
+        for field in ["to", "cc"] {
+            let list = item[field].as_array().unwrap();
+            assert_eq!(list.len(), cap);
+            assert_eq!(list[0]["address"], "recipient-0@example.test");
+            assert_eq!(
+                list[cap - 1]["address"],
+                format!("recipient-{}@example.test", cap - 1)
+            );
+        }
+        assert_eq!(item["truncated"], json!(["to", "cc"]));
         helper.close();
     }
 

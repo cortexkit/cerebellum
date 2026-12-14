@@ -235,6 +235,10 @@ fn reads_only(context: AuthContext<'_>) -> Authorization {
         }
         AuthAction::Pragma {
             pragma_name,
+            pragma_value: None,
+        } => pragma_name.eq_ignore_ascii_case("encoding"),
+        AuthAction::Pragma {
+            pragma_name,
             pragma_value: Some(_),
         } => {
             pragma_name.eq_ignore_ascii_case("table_info")

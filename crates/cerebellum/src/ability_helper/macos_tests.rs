@@ -64,6 +64,11 @@ impl Fixture {
 struct TestImage(PathBuf);
 
 impl TestImage {
+    fn empty(dir: PathBuf) -> Self {
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self(dir)
+    }
+
     fn new() -> Self {
         let mut random = [0; 8];
         getrandom::getrandom(&mut random).unwrap();
@@ -71,8 +76,7 @@ impl TestImage {
             "ck-ability-launch-{:016x}",
             u64::from_ne_bytes(random)
         ));
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let image = Self(dir);
+        let image = Self::empty(dir);
         fs::copy(std::env::current_exe().unwrap(), image.path()).unwrap();
         write_expected_peer(&image.0);
         image
@@ -105,7 +109,11 @@ fn write_expected_peer(directory: &Path) {
     .unwrap();
 }
 
-fn harden_test_image(path: &Path) {
+fn harden_test_image(path: &Path, signing_dir: &Path) {
+    const SIGNING_LIMIT: Duration = Duration::from_secs(60);
+    let identifier = path.file_name().unwrap();
+    let staged = signing_dir.join(identifier);
+    fs::copy(path, &staged).unwrap();
     let options = [
         "--force",
         "--sign",
@@ -117,10 +125,17 @@ fn harden_test_image(path: &Path) {
     let arguments = options
         .into_iter()
         .map(OsStr::new)
-        .chain([path.file_name().unwrap(), path.as_os_str()])
+        .chain([identifier, staged.as_os_str()])
         .collect::<Vec<_>>();
-    run_bounded(Path::new("/usr/bin/codesign"), &arguments, BOUND * 3)
-        .unwrap_or_else(|error| panic!("signing {}: {error:?}", path.display()));
+    run_bounded(Path::new("/usr/bin/codesign"), &arguments, SIGNING_LIMIT).unwrap_or_else(
+        |error| {
+            panic!(
+                "codesign for {} failed (deadline {SIGNING_LIMIT:?}): {error:?}",
+                staged.display()
+            )
+        },
+    );
+    fs::copy(staged, path).unwrap();
 }
 
 fn fixture(child_test: &str) -> Fixture {
@@ -229,7 +244,8 @@ fn serve_child(case: PeerCase, profile: HelperSandbox) {
             };
             // The production helper check: this child's parent is the
             // launcher, which is also the peer on fd 3.
-            let checked = parent_peer_satisfies_requirement(transport.stream(), requirement, BOUND);
+            let checked =
+                parent_peer_satisfies_requirement(transport.stream(), || Ok(requirement), BOUND);
             let accepted = checked.is_ok();
             if matches!(case, PeerCase::Accept) && !accepted {
                 // The helper sandbox refuses file writes; the parent then sees
@@ -367,8 +383,17 @@ fn fd3_serves_only_a_verified_hardened_peer_and_closes_at_exit() {
     let helper = image.0.join(HARDENED_HELPER);
     fs::copy(image.path(), &launcher).unwrap();
     fs::rename(image.path(), &helper).unwrap();
-    harden_test_image(&helper);
-    harden_test_image(&launcher);
+    // macOS can stall signing in temporary locations. Sign next to Cargo's
+    // test binary, but still launch both signed copies from the internal disk
+    // in /tmp. macOS assigns privacy permissions to the child rather than the
+    // launcher, so launching it from an external disk could trigger a prompt.
+    let signing_dir = TestImage::empty(
+        std::env::current_exe()
+            .unwrap()
+            .with_file_name(image.0.file_name().unwrap()),
+    );
+    harden_test_image(&helper, &signing_dir.0);
+    harden_test_image(&launcher, &signing_dir.0);
     let arguments = ["--ignored", "--exact", test_name(HARDENED_LAUNCHER)];
     run_bounded(&launcher, &arguments.map(OsStr::new), BOUND * 6).unwrap_or_else(|error| {
         panic!(

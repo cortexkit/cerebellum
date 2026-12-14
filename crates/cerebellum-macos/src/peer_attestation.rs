@@ -299,9 +299,10 @@ impl std::error::Error for ParentPeerError {}
 ///
 /// A peer token naming any other process, such as a child that did the last
 /// I/O on the module's end, fails the first part.
-pub fn parent_peer_satisfies_requirement(
+/// The requirement is built only after the private-layout and parent checks.
+pub fn parent_peer_satisfies_requirement<R: AsRef<str>>(
     socket: &impl AsFd,
-    requirement: &str,
+    requirement: impl FnOnce() -> Result<R, CodeSigningError>,
     timeout: Duration,
 ) -> Result<(), ParentPeerError> {
     parent_peer_check_with(
@@ -312,7 +313,7 @@ pub fn parent_peer_satisfies_requirement(
             unsafe { getppid() as u32 }
         },
         || local_socket_peer_audit_token(socket),
-        |token| audit_token_satisfies_requirement(token, requirement, timeout),
+        |token| audit_token_satisfies_requirement(token, requirement()?.as_ref(), timeout),
     )
 }
 
@@ -340,9 +341,9 @@ fn parent_peer_check_with(
     peer_token: impl FnOnce() -> io::Result<[u32; 8]>,
     check: impl FnOnce([u32; 8]) -> Result<RequirementCheck, CodeSigningError>,
 ) -> Result<(), ParentPeerError> {
-    // The canary: the private reading must have the expected size and agree
-    // with this process's own public audit token, or its layout moved and
-    // nothing read from it is trusted.
+    // The canary checks size and p_idversion against the public audit token.
+    // It does not establish that byte 36 still holds p_orig_ppidversion:
+    // revalidate that field on every supported macOS major version.
     let own = own_identity().map_err(ParentPeerError::Reading)?;
     let own_token = own_token().map_err(ParentPeerError::Reading)?;
     if own.size != UNIQUE_IDENTITY_SIZE
@@ -379,10 +380,8 @@ fn parent_peer_check_with(
 // bsd/kern/proc_info.c): uuid[16], p_uniqueid u64, p_puniqueid u64,
 // p_idversion i32 at byte 32, p_orig_ppidversion i32 at byte 36, two reserved
 // u64s; 56 bytes. The public SDK does not declare it. Measured on macOS 27.2.
-// RE-CHECK THIS LAYOUT ON EACH NEW MACOS MAJOR VERSION. The canary in
-// `parent_peer_check_with` refuses a changed size or a p_idversion that
-// disagrees with the public audit token, so a moved layout turns the readers
-// off (helper_unverified) rather than passing a check.
+// Revalidate this layout on each supported macOS major version; see the
+// limits of the canary in `parent_peer_check_with`.
 const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
 const UNIQUE_IDENTITY_SIZE: usize = 56;
 
