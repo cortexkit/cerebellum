@@ -7,7 +7,8 @@ import { FrameGeometry } from "./frame-geometry.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
 import { FOCUS_EMULATION, FRAME_INPUT_METHODS, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
-import { settlePage } from "./settle.mjs";
+import { settlePage, watchNetwork } from "./settle.mjs";
+import { NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
 
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -53,11 +54,11 @@ export function debuggerError(error) {
 }
 
 export function validatePlan(plan) {
-  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands"]) || plan.version !== 2) throw new Refusal("invalid_plan", "update cerebellum and the extension together");
+  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"]) || plan.version !== 2) throw new Refusal("invalid_plan", "update cerebellum and the extension together");
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
     open_tab: ["version", "action", "url", "opener_tab"], claim_tab: ["version", "action", "tab"],
-    cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands"],
+    cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"],
   }[plan.action];
   if (!fields || !closed(plan, fields)) throw new Refusal("invalid_plan", "use a supported extension action");
   if (["claim_tab", "cdp"].includes(plan.action) && typeof plan.tab !== "string") throw new Refusal("invalid_plan");
@@ -70,6 +71,7 @@ export function validatePlan(plan) {
       if (!closed(command, ["method", "params", "frame_id", "session_id", "loader_id"]) || ["frame_id", "session_id", "loader_id"].some(key => key in command && (typeof command[key] !== "string" || !command[key] && key !== "loader_id")) || ["frame_id", "session_id", "loader_id"].some(key => key in command) && !["frame_id", "session_id", "loader_id"].every(key => key in command)) throw new Refusal("invalid_plan", "provide the complete verified frame scope");
       classifyCommand(command);
     }
+    if ("navigation_guard" in plan) validateNavigationPolicy(plan.navigation_guard);
   }
   return plan;
 }
@@ -351,7 +353,12 @@ export class Agent {
     if (!state.attached) return;
     if (state.detaching) return state.detaching;
     state.detaching = Promise.resolve().then(async () => {
-      try { await this.releaseHeld(state); } finally {
+      try {
+        try { await this.releaseHeld(state); } finally {
+          state.navigationNetwork?.close();
+          await state.navigationGuard?.finish();
+        }
+      } finally {
         // Keep the window open until Chrome actually detaches, even if the
         // caller's deadline expires before the detach promise settles.
         probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_start" });
@@ -474,6 +481,9 @@ export class Agent {
       return await this.runCommands(state);
     } catch (error) {
       this.settleClickNavigation(state, false);
+      await this.releaseHeld(state);
+      try { await this.finishNavigation(state, state.input || state.navigationDispatched); }
+      catch (guardError) { if (guardError.reason === "navigation_blocked") error = guardError; }
       if (error instanceof Refusal) {
         if (state.input) error.detail.input_dispatched = true;
         if (state.downloadObservation) error.detail.download_observation = state.downloadObservation;
@@ -483,6 +493,47 @@ export class Agent {
       this.settleClickNavigation(state, false);
       await this.releaseHeld(state);
     }
+  }
+
+  async startNavigation(state) {
+    const policy = state.plan.navigation_guard;
+    if (!policy || state.navigationGuard) return;
+    const root = { tabId: state.tabId };
+    state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy);
+    state.frames ??= new Frames(this.chrome, state, () => this.guard(state));
+    try {
+      await state.frames.guardNavigations(state.navigationGuard);
+      state.navigationNetwork = watchNetwork(this.chrome, root, true);
+      await state.navigationNetwork.ready();
+      state.navigationGuard.check();
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
+      throw new Refusal("cdp_error");
+    }
+  }
+
+  async finishNavigation(state, settle) {
+    if (!state.navigationGuard) return;
+    if (!state.navigationFinish) {
+      state.navigationFinish = (async () => {
+        try {
+          if (settle && !state.cancelled && state.navigationNetwork) {
+            // Count the person's input while waiting for the page to settle.
+            this.epochs.endAction(state.actionWindow);
+            const result = await settlePage(this.chrome, { tabId: state.tabId }, state.plan.navigation_guard.settle, async () => {
+              await this.guard(state);
+              state.navigationGuard.check(state.navigationDispatched);
+            }, state.navigationNetwork);
+            state.navigationSettled = result.settled;
+          }
+        } finally {
+          state.navigationNetwork?.close();
+          await state.navigationGuard.finish();
+          state.navigationGuard.check(state.navigationDispatched);
+        }
+      })();
+    }
+    return state.navigationFinish;
   }
 
   async runCommands(state) {
@@ -576,9 +627,19 @@ export class Agent {
           }
           await this.guard(state);
           if (Number.isSafeInteger(state.plan.interaction_epoch) && state.plan.observer_continuity !== this.epochs.record(state.tabId).continuity) throw observerUnavailable();
-          this.blankNavigations.delete(state.tabId);
-          this.navigation.set(state.tabId, { state, frameId, started: false, url: command.params.url, deadline: Date.now() + 30000 });
         }
+        if (state.plan.navigation_guard && !state.navigationGuard && (kind === "input" || kind === "navigate")) {
+          await this.startNavigation(state);
+          if (scope) await state.frames.resolve(command);
+          await this.guard(state);
+          if (kind === "input" && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+          if (kind === "input" && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
+          if (kind === "navigate" && Number.isSafeInteger(state.plan.interaction_epoch)) {
+            await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
+            await this.guard(state);
+          }
+        }
+        state.navigationGuard?.check(state.navigationDispatched);
         if (command.method === "Input.dispatchMouseEvent" && command.params.clickTarget) {
           const { clickTarget, ...params } = command.params;
           const { mappings } = await state.frames.read();
@@ -592,6 +653,11 @@ export class Agent {
         }
         if (checkPaint) state.actionWindow = this.epochs.beginAction(state.tabId);
         if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;
+        if (kind === "navigate") {
+          state.navigationDispatched = true;
+          this.blankNavigations.delete(state.tabId);
+          this.navigation.set(state.tabId, { state, frameId, started: false, url: command.params.url, deadline: Date.now() + 30000 });
+        }
         // A press or key-down owes its release from before it is sent until
         // Chrome acknowledges that release (see releaseHeld).
         const owed = releaseOwed(command);
@@ -622,6 +688,7 @@ export class Agent {
           }
         }
         if (discharged) state.held?.delete(discharged);
+        state.navigationGuard?.check(state.navigationDispatched);
         if (scope) await state.frames.resolve(command, kind === "read" && !hasInput);
         results.push({ result });
       } catch (error) {
@@ -634,6 +701,7 @@ export class Agent {
     }
     await this.guard(state);
     await this.waitForClickDownload(state);
+    await this.finishNavigation(state, true);
     await this.guard(state);
     // Membership is checked again after observation, immediately before content
     // leaves the adapter. A refused input never creates a new read baseline.
@@ -669,6 +737,7 @@ export class Agent {
     await this.guard(state);
     const result = { tab: state.plan.tab, results, interaction_epoch: epoch, observer_available: covered, observer_continuity: this.epochs.record(state.tabId).continuity, connection_epoch: state.epoch };
     if (observerProblem) result.observer_problem = observerProblem;
+    if (state.navigationSettled !== undefined) result.navigation_settled = state.navigationSettled;
     const cause = this.epochs.record(state.tabId).cause;
     if (cause) result.interaction_cause = cause;
     if (frameMappings) result.frame_mappings = frameMappings;

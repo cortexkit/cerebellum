@@ -5,6 +5,11 @@ use std::sync::OnceLock;
 pub const PSL_SHA256: &str = "f42812d8a54bd25ec992d84bbb23dabab91aaa2d5c600ff38af4165edaa507ff";
 const LIST: &str = include_str!("../resources/public_suffix_list.dat");
 
+pub(crate) fn pinned_list() -> &'static str {
+    let _ = rules();
+    LIST
+}
+
 fn rules() -> &'static HashSet<&'static str> {
     static RULES: OnceLock<HashSet<&'static str>> = OnceLock::new();
     RULES.get_or_init(|| {

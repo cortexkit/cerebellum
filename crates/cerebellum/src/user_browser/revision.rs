@@ -18,6 +18,7 @@ pub(crate) const EXTENSION_REVISION: u64 = 13;
 pub(super) const SETTLE_MIN_REVISION: u64 = 11;
 pub(super) const PAINT_INPUT_MIN_REVISION: u64 = 11;
 pub(super) const VERIFIED_CLICK_MIN_REVISION: u64 = 13;
+pub(super) const NAVIGATION_GUARD_MIN_REVISION: u64 = 13;
 
 /// The oldest revision whose replies existing actions still decode.
 pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;

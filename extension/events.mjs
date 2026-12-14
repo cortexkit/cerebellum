@@ -121,6 +121,9 @@ export class BrowserEvents {
       for (const state of this.agent.active) {
         if (state.tabId !== source.tabId) continue;
         state.attached = false;
+        state.frames?.close();
+        state.navigationGuard?.close();
+        state.navigationNetwork?.close();
         this.epochs.endAction(state.actionWindow);
         if (!state.detaching) state.cancelled = true;
       }

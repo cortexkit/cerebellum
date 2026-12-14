@@ -30,6 +30,7 @@ pub(super) async fn readback(
     before: &Document,
     once: &InvocationGrant,
     destinations: &BTreeMap<String, InvocationGrant>,
+    settled: bool,
     reply: &mut Value,
 ) {
     let outline = {
@@ -73,7 +74,6 @@ pub(super) async fn readback(
         action_report::add_to_reply(reply, None, false);
         return;
     };
-    let settled = observe(context, tab, &landed).await.unwrap_or(false);
     let read = Readback {
         before: outline,
         navigated: before.committed.loader_id != landed.committed.loader_id,

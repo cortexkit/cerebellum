@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { navigationMatcher, webOrigin } from "../navigation-guard.mjs";
+import { setup } from "./harness.mjs";
+
+const policy = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 } };
+
+test("the grant matcher uses exact origins, HTTPS domain boundaries and listed public names", () => {
+  const allows = url => navigationMatcher({
+    ...policy,
+    origins: ["http://127.0.0.1:8080"],
+    domains: ["approved.example"],
+    public_sites: { rules: "com\nco.uk\ngithub.io\n*.ck\n!www.ck\n", excluded_suffixes: ["local", "localhost", "corp"] },
+  })(webOrigin(url));
+  for (const url of ["http://127.0.0.1:8080", "https://sub.approved.example", "http://example.com", "https://a.co.uk", "https://user.github.io", "https://a.b.ck", "https://www.ck"]) {
+    assert.equal(allows(url), true, url);
+  }
+  for (const url of ["https://badapproved.example", "http://sub.approved.example", "https://approved.example:8080", "https://approved.example.evil", "http://localhost", "http://x.local", "http://x.corp", "http://0x7f000001", "http://192.168.1.1", "http://[::1]", "http://2130706433", "http://printer", "https://co.uk", "https://github.io", "https://a.ck", "https://example.com:8080"]) {
+    assert.equal(allows(url), false, url);
+  }
+});
+
+for (const child of [false, true]) {
+  test(`blocks an uncovered ${child ? "out-of-process frame" : "main-frame redirect"} during settle and disables interception`, async () => {
+    const f = await setup();
+    f.chrome.tabData.get(2).status = "complete";
+    const epoch = (await f.fresh()).interaction_epoch;
+    const plan = { ...f.input(epoch), navigation_guard: policy };
+    const order = [];
+    const event = f.chrome.debugger.onEvent;
+    const root = { tabId: 2 };
+    const source = child ? { ...root, sessionId: "child" } : root;
+    const pause = (target, requestId, url) => event.emit(target, "Fetch.requestPaused", { requestId, request: { url }, resourceType: "Document" });
+    const send = f.chrome.debugger.sendCommand;
+    f.chrome.debugger.sendCommand = async (target, method, params) => {
+      order.push([target, method, params]);
+      if (method === "Fetch.continueRequest" && params.requestId === "first") {
+        setTimeout(() => pause(source, "second", "https://denied.example/secret?q=secret"), 5);
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        pause({ tabId: 1 }, "person", "https://denied.example/");
+        pause({ ...root, sessionId: "unrelated" }, "other-target", "https://denied.example/");
+        if (child) event.emit(root, "Target.attachedToTarget", { sessionId: "child", targetInfo: { targetId: "child-frame", type: "iframe" }, waitingForDebugger: true });
+        else pause(source, "first", "https://example.com/redirect");
+      }
+      if (method === "Runtime.runIfWaitingForDebugger") pause(source, "first", "https://example.com/redirect");
+      return send(target, method, params);
+    };
+    await assert.rejects(f.run(plan), error => error.reason === "navigation_blocked"
+      && error.detail.origin === "https://denied.example" && error.detail.input_dispatched === true);
+    assert.deepEqual(order.find(([, method]) => method === "Fetch.enable")[2], { patterns: [{ resourceType: "Document", requestStage: "Request" }] });
+    assert.deepEqual(order.filter(([, method]) => ["Fetch.continueRequest", "Fetch.failRequest"].includes(method)), [
+      [source, "Fetch.continueRequest", { requestId: "first" }],
+      [source, "Fetch.failRequest", { requestId: "second", errorReason: "BlockedByClient" }],
+    ]);
+    assert.ok(order.some(([target, method]) => target.sessionId === source.sessionId && method === "Fetch.disable"));
+    const count = order.length;
+    pause(root, "after", "https://denied.example/");
+    assert.equal(order.length, count);
+  });
+}
+
+test("Fetch setup failure refuses before input", async () => {
+  const f = await setup();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => method === "Fetch.enable"
+    ? Promise.reject(new Error("Fetch unavailable")) : send(target, method, params);
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: policy }), { reason: "cdp_error" });
+  assert.ok(!f.chrome.calls.some(call => call[2] === "Input.dispatchMouseEvent"));
+  assert.equal(f.agent.active.size, 0);
+});

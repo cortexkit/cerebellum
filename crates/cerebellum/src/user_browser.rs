@@ -303,6 +303,8 @@ struct PlanReply {
     download: Option<DownloadStarted>,
     #[serde(default, rename = "download_observation")]
     _download_observation: Option<String>,
+    #[serde(default)]
+    navigation_settled: bool,
 }
 
 #[derive(Deserialize)]
@@ -1305,22 +1307,26 @@ async fn invoke(
     command["version"] = json!(2);
     command["action"] = json!(action);
     // An outdated refusal names the revision this operation needs.
-    let (minimum_revision, required_revision) =
-        if command["commands"].as_array().is_some_and(|commands| {
-            commands
-                .iter()
-                .any(|command| command["method"] == settle::METHOD)
-        }) {
-            (revision::SETTLE_MIN_REVISION, revision::SETTLE_MIN_REVISION)
-        } else if command["commands"].as_array().is_some_and(|commands| {
-            commands
-                .iter()
-                .any(|command| command["method"] == input::NATIVE_SELECT_METHOD)
-        }) {
-            (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
-        } else {
-            (MINIMUM_EXTENSION_REVISION, EXTENSION_REVISION)
-        };
+    let (minimum_revision, required_revision) = if command.get("navigation_guard").is_some() {
+        (
+            revision::NAVIGATION_GUARD_MIN_REVISION,
+            revision::NAVIGATION_GUARD_MIN_REVISION,
+        )
+    } else if command["commands"].as_array().is_some_and(|commands| {
+        commands
+            .iter()
+            .any(|command| command["method"] == settle::METHOD)
+    }) {
+        (revision::SETTLE_MIN_REVISION, revision::SETTLE_MIN_REVISION)
+    } else if command["commands"].as_array().is_some_and(|commands| {
+        commands
+            .iter()
+            .any(|command| command["method"] == input::NATIVE_SELECT_METHOD)
+    }) {
+        (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
+    } else {
+        (MINIMUM_EXTENSION_REVISION, EXTENSION_REVISION)
+    };
     let compatible = |revision: Option<u64>| {
         revision.is_some_and(|revision| (minimum_revision..=EXTENSION_REVISION).contains(&revision))
     };
@@ -1393,6 +1399,9 @@ async fn invoke(
                         reply["remedy"] = observer::unavailable(Some(problem))["remedy"].clone();
                     }
                 }
+                if reply["reason"] == "navigation_blocked" {
+                    navigation_guard::blocked_reply(&mut reply, &detail)?;
+                }
             }
             _ => reply["reason"] = json!(reason),
         }
@@ -1420,6 +1429,7 @@ struct Plan {
     popup: bool,
     download: Option<DownloadStarted>,
     frame_mappings: Vec<FrameMapping>,
+    navigation_settled: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1432,6 +1442,7 @@ async fn plan(
     cancel: &CancelHandle,
     commands: Vec<Value>,
     scroll_is_input: bool,
+    navigation_policy: Option<&navigation_guard::Policy>,
 ) -> Result<Plan, Value> {
     if !crate::grant_enforcement::commit_current() {
         return Err(refusal("grant_revoked"));
@@ -1458,6 +1469,9 @@ async fn plan(
         })
         .collect();
     let mut command = json!({"tab":tab,"commands":commands});
+    if let Some(policy) = navigation_policy {
+        command["navigation_guard"] = json!(policy);
+    }
     let observer_continuity = EXECUTION
         .try_with(|execution| {
             execution
@@ -1544,11 +1558,21 @@ async fn plan(
         popup: reply.popup_activated_briefly,
         download: reply.download,
         frame_mappings: reply.frame_mappings,
+        navigation_settled: reply.navigation_settled,
     })
 }
 
 fn command(method: &str, params: Value) -> Value {
     json!({"method":method,"params":params})
+}
+
+fn scope_commands(frame: &FrameDocument, mut commands: Vec<Value>) -> Vec<Value> {
+    for command in &mut commands {
+        command["frame_id"] = json!(frame.frame_id);
+        command["loader_id"] = json!(frame.loader_id);
+        command["session_id"] = json!(frame.session_id);
+    }
+    commands
 }
 
 /// Longest Chrome error message relayed in a `cdp_error` refusal.
@@ -1629,6 +1653,7 @@ async fn document(
             command("Page.getFrameTree", json!({})),
         ],
         false,
+        None,
     )
     .await?;
     let history = plan.results[0]
@@ -2445,6 +2470,17 @@ impl Context<'_> {
         interaction: Option<u64>,
         commands: Vec<Value>,
     ) -> Result<Plan, Value> {
+        self.cdp_with_navigation_policy(tab, interaction, commands, None)
+            .await
+    }
+
+    async fn cdp_with_navigation_policy(
+        &self,
+        tab: &str,
+        interaction: Option<u64>,
+        commands: Vec<Value>,
+        policy: Option<&navigation_guard::Policy>,
+    ) -> Result<Plan, Value> {
         // The journal's dispatch event commits the same terminal witness as
         // input. Read plans must remain observable without claiming mutation.
         let event = if mutating_commands(&commands) {
@@ -2473,6 +2509,7 @@ impl Context<'_> {
             &self.cancel,
             commands,
             self.action == "scroll",
+            policy,
         )
         .await
     }
@@ -2482,16 +2519,10 @@ impl Context<'_> {
         tab: &str,
         interaction: Option<u64>,
         frame: &FrameDocument,
-        mut commands: Vec<Value>,
+        commands: Vec<Value>,
     ) -> Result<Plan, Value> {
-        // Frame scope chooses a debugger target, not a new action. Delegate to
-        // the same bridge path so dispatch policy and remaining time are shared.
-        for command in &mut commands {
-            command["frame_id"] = json!(frame.frame_id);
-            command["loader_id"] = json!(frame.loader_id);
-            command["session_id"] = json!(frame.session_id);
-        }
-        self.cdp(tab, interaction, commands).await
+        self.cdp(tab, interaction, scope_commands(frame, commands))
+            .await
     }
 
     async fn document(&self, tab: &str) -> Result<Document, Value> {
@@ -2925,11 +2956,13 @@ async fn navigate(
     if !created_blank {
         bind_observer_continuity(observed.observer_continuity);
     }
+    let policy = context.navigation_policy(once.severity, &once.hazards, [once]);
     let navigation = context
-        .cdp(
+        .cdp_with_navigation_policy(
             tab,
             (!created_blank).then_some(observed.interaction),
             vec![command("Page.navigate", json!({"url":args["url"]}))],
+            Some(&policy),
         )
         .await?;
     if navigation.results[0].get("errorText").is_some() {
@@ -2981,15 +3014,11 @@ async fn navigate(
     reply["remedy"] =
         json!("Read the page before acting; only its committed document was confirmed.");
     if args["wait"] == "settle" && landed.observer_available {
-        bind_observer_continuity(landed.observer_continuity);
-        let settled = settle::observe(context, tab, &landed)
-            .await
-            .unwrap_or(false);
         reply
             .as_object_mut()
             .expect("reply object")
             .remove("remedy");
-        state_text::action_report::mark_settlement(&mut reply, settled);
+        state_text::action_report::mark_settlement(&mut reply, navigation.navigation_settled);
     }
     if navigation.popup {
         reply["popup_activated_briefly"] = json!(true);
@@ -4084,13 +4113,14 @@ async fn scroll(
         return Err(epoch_moved(false, current.interaction_cause.as_deref()));
     }
     let site = origin(&current.committed.url)?;
-    context
+    let once = context
         .authorize(
             &site,
             Severity::new(authorization::OBSERVE, false, false),
             BTreeSet::new(),
         )
         .await?;
+    let policy = context.navigation_policy(once.severity, &once.hazards, [&once]);
     let interaction = Some(snapshot.interaction);
     let metrics = || command("Page.getLayoutMetrics", json!({}));
     let focus = || {
@@ -4126,10 +4156,11 @@ async fn scroll(
         step["loader_id"] = json!(frame.loader_id);
         step["session_id"] = json!(frame.session_id);
         let plan = context
-            .cdp(
+            .cdp_with_navigation_policy(
                 tab,
                 interaction,
                 vec![metrics(), focus(), step, draw(), metrics()],
+                Some(&policy),
             )
             .await?;
         let before = page_position(&plan.results[0]).map_err(scrolled)?;
@@ -4179,7 +4210,7 @@ async fn scroll(
             "height": before.height * scale,
         });
         let plan = context
-            .cdp(
+            .cdp_with_navigation_policy(
                 tab,
                 interaction,
                 vec![
@@ -4191,6 +4222,7 @@ async fn scroll(
                     draw(),
                     metrics(),
                 ],
+                Some(&policy),
             )
             .await?;
         let after = page_position(&plan.results[3]).map_err(scrolled)?;
@@ -4460,6 +4492,7 @@ mod route_work;
 mod session_claims;
 use session_claims::SessionClaims;
 mod input;
+mod navigation_guard;
 mod observer;
 mod screenshot;
 mod settle;
@@ -4639,6 +4672,7 @@ async fn verify_click_position(
 fn prior_input(mut reply: Value, dispatched: bool) -> Value {
     if dispatched {
         reply["input_dispatched"] = json!(true);
+        navigation_guard::mark_effect(&mut reply, false);
     }
     reply
 }
@@ -4648,6 +4682,9 @@ fn dispatched_outcome(mut reply: Value) -> Value {
         // A refusal promises that nothing ran. Once input was sent, failed
         // observation cannot make that promise or safely invite a retry.
         reply["outcome"] = json!("outcome_unknown");
+        if reply["reason"] == "navigation_blocked" {
+            return reply;
+        }
         let warning = "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next.";
         let remedy = if reply["reason"] == "observer_unavailable" {
             format!("{warning} {}", reply["remedy"].as_str().unwrap_or_default())

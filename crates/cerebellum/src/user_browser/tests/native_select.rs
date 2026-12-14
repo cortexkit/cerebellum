@@ -205,7 +205,10 @@ async fn revision_seven_refuses_native_selection_before_dispatch() {
     let (_, _, args) = prepare(&fixture).await;
     let (reply, _) = fixture.call(1, args, "allow_30m").await;
     assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-    assert_eq!(reply["detail"]["required_revision"], 8);
+    assert_eq!(
+        reply["detail"]["required_revision"],
+        revision::NAVIGATION_GUARD_MIN_REVISION
+    );
     assert!(reply["remedy"].as_str().unwrap().contains("reload"));
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
@@ -218,7 +221,10 @@ async fn older_revisions_allow_snapshots_but_refuse_native_option_selection() {
         let (_, _, args) = prepare(&fixture).await;
         let (reply, _) = fixture.call(1, args, "allow_30m").await;
         assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-        assert_eq!(reply["detail"]["required_revision"], 8);
+        assert_eq!(
+            reply["detail"]["required_revision"],
+            revision::NAVIGATION_GUARD_MIN_REVISION
+        );
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
     }
 }

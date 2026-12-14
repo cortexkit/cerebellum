@@ -986,7 +986,7 @@ pub(crate) fn domain_covers(domain: &str, origin: &str) -> bool {
 /// Special-use and commonly deployed private DNS suffixes, including names
 /// described by RFC 6761, RFC 8375, and RFC 6762 Appendix G. These names and their
 /// subdomains are not public websites, even when an enclosing PSL rule exists.
-const NON_PUBLIC_DNS_SUFFIXES: &[&str] = &[
+pub(crate) const NON_PUBLIC_DNS_SUFFIXES: &[&str] = &[
     "localhost",
     "local",
     "internal",

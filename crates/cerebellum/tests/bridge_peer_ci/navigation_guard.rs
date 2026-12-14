@@ -1,0 +1,102 @@
+use cerebellum::user_browser_bridge::{ActionOutcome, Route, Terminal, UserBrowserBridge};
+use cerebellum::CancelHandle;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+async fn invoke(bridge: &UserBrowserBridge, command: Value) -> ActionOutcome {
+    bridge
+        .invoke(
+            Route {
+                channel: 1,
+                epoch: 1,
+            },
+            command,
+            CancelHandle::pending(),
+        )
+        .await
+}
+
+async fn open(bridge: &UserBrowserBridge) -> Value {
+    let reply = invoke(bridge, json!({"version":2,"action":"open_tab"})).await;
+    assert_eq!(reply.terminal, Terminal::Completed, "{reply:?}");
+    reply.result.unwrap()["tab"].clone()
+}
+
+fn assert_blocked(reply: ActionOutcome, denied_origin: &str, input: bool) {
+    assert_eq!(reply.terminal, Terminal::Refused, "{reply:?}");
+    assert_eq!(reply.input_dispatched, Some(input), "{reply:?}");
+    let refusal: Value = serde_json::from_str(reply.extension_reason.as_deref().unwrap()).unwrap();
+    assert_eq!(refusal["reason"], "navigation_blocked", "{refusal}");
+    assert_eq!(refusal["origin"], denied_origin, "{refusal}");
+}
+
+pub(super) async fn blocks_unapproved_document_requests(bridge: &UserBrowserBridge, base: &str) {
+    let denied = std::env::var("CK_BRIDGE_CI_NAVIGATION_DENIED").unwrap();
+    let child = base.replace("127.0.0.1", "localhost");
+    let guard = json!({"origins":[base,child],"domains":[],"settle":{"ms":3000,"quiet_ms":500}});
+
+    let tab = open(bridge).await;
+    let hop = invoke(
+        bridge,
+        json!({
+            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+            "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/main-redirect")}}]
+        }),
+    )
+    .await;
+    assert_blocked(hop, &denied, false);
+
+    let tab = open(bridge).await;
+    let loaded = invoke(
+        bridge,
+        json!({
+            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+            "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/frame-trigger")}}]
+        }),
+    )
+    .await;
+    assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+    // Focus triggers a script navigation from an existing out-of-process
+    // child. No simulated Chrome events or request interception are supplied
+    // by the test. The launcher checks both HTTP servers' request markers.
+    let (fresh, backend) = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let read = invoke(
+                bridge,
+                json!({"version":2,"action":"cdp","tab":tab,"commands":[
+                    {"method":"Accessibility.enable","params":{}},
+                    {"method":"Accessibility.getFullAXTree","params":{}},
+                    {"method":"DOM.enable","params":{}},
+                    {"method":"DOM.getFlattenedDocument","params":{"depth":-1,"pierce":false}}
+                ]}),
+            )
+            .await;
+            if let Some(result) = read
+                .result
+                .filter(|result| result["observer_available"] == true)
+            {
+                if let Some(backend) = result["results"][3]["result"]["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|node| node["nodeName"] == "INPUT")
+                    .and_then(|node| node["backendNodeId"].as_u64())
+                {
+                    break (result, backend);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the frame trigger never became readable");
+    let focus = invoke(bridge, json!({
+        "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
+        "commands":[{"method":"DOM.enable","params":{}},{"method":"DOM.focus","params":{"backendNodeId":backend}}]
+    })).await;
+    assert_blocked(focus, &denied, true);
+    println!(
+        "blocks_unapproved_document_requests passed for main and out-of-process frame redirects"
+    );
+}

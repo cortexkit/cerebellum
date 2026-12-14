@@ -102,7 +102,7 @@ The result tables below omit `extension_revision`.
 | `open_tab` | optional `url` (HTTP(S), default `about:blank`), optional `opener_tab` (claimed handle from this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `claim_tab` | required `tab` (unclaimed handed handle, or already claimed by this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `close` | none | `{connection_epoch}` |
-| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true}` |
+| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean}` |
 
 `tab` is an opaque string, never a Chrome tab id. Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
@@ -272,6 +272,16 @@ attached can allow the page to change, so terminal accounting remains mutating.
 `settled` boolean. It sends `Network.enable` only on the claimed tab's debugger
 and observes its load status and requests until quiet or the deadline. It does
 not send input or establish a new interaction baseline.
+
+For input and navigation plans, the adapter sends `navigation_guard` with
+`origins` and `domains` arrays, a `settle:{ms,quiet_ms}` bound, and optionally
+`public_sites:{rules,excluded_suffixes}`. The latter supplies the adapter's
+pinned public suffix rules and excluded DNS suffixes for an AllSites grant.
+The extension enables request-stage CDP `Fetch` for `Document` on that tab
+and its iframe targets before dispatch, and disables it at the end of settle
+or on cleanup. Each redirect hop is checked independently. The reply reports
+`navigation_settled`; a confirmed block instead refuses with
+`navigation_blocked` and the target's HTTP(S) `origin`, never its URL path.
 
 User-browser scroll plans enable focus emulation immediately before
 `DOM.scrollIntoViewIfNeeded`, then wait 2,000 ms before reading layout metrics.

@@ -1,5 +1,58 @@
 use super::*;
 
+pub(super) fn blocked_by_policy(state: &DoubleState, plan: &Value) -> bool {
+    state
+        .attempted_navigation_after_click
+        .as_ref()
+        .is_some_and(|origin| {
+            plan["navigation_guard"]["origins"]
+                .as_array()
+                .is_some_and(|sites| {
+                    sites.contains(&json!("https://example.com")) && !sites.contains(&json!(origin))
+                })
+        })
+}
+
+pub(super) fn blocked_reply(state: &DoubleState) -> MessageBody {
+    MessageBody::Refused {
+        reason: stamp_revision(
+            state,
+            json!({
+                "reason":"navigation_blocked", "origin":state.attempted_navigation_after_click,
+                "navigation_dispatched":false,
+            }),
+        )
+        .to_string(),
+        input_dispatched: true,
+        detached: true,
+    }
+}
+
+#[tokio::test]
+async fn user_click_reports_a_blocked_navigation_without_claiming_no_effect() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (page, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let site = "https://unapproved.example";
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .attempted_navigation_after_click = Some(site.into());
+    let (reply, _) = fixture.call(1, json!({
+        "browser":"user", "action":"click", "tab":tab, "snapshot_id":page["snapshot_id"],
+        "ref":reference(&page,"Go"), "intent":"follow the link", "severity":{"tier":2,"credential":false,"financial":false}
+    }), "allow_30m").await;
+    assert_eq!(reply["reason"], "navigation_blocked", "{reply}");
+    assert_eq!(reply["detail"]["attempted_origin"], site, "{reply}");
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["remedy"], "Chrome blocked navigation to this site before sending the request. Ask the person to approve the site, then read the tab again before retrying.");
+    assert!(reply.get("state_text").is_none(), "{reply}");
+    crate::browser::validate_user_browser_result("click", &reply).unwrap();
+}
+
 #[tokio::test]
 async fn user_click_masks_numeric_payment_field_changes() {
     let fixture = Fixture::new();

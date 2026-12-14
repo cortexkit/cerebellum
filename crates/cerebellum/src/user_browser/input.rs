@@ -13,7 +13,9 @@ pub(super) async fn input(
     let mut text_attempted = false;
     let result = input_inner(context, tab, action, args, current, &mut text_attempted).await;
     result.map_err(|mut reply| {
-        if action == "type" && !text_attempted && reply["input_dispatched"] == true {
+        if action == "type" && !text_attempted && reply["input_dispatched"] == true
+            && reply["reason"] != "navigation_blocked"
+        {
             // Focus and caret events can affect the page, but they do not send
             // the requested text. Do not discourage a retry as if insertion ran.
             reply["outcome"] = json!("outcome_unknown");
@@ -297,6 +299,13 @@ async fn input_inner(
             destination_grants.insert(destination.clone(), grant);
         }
     }
+    let policy = || {
+        context.navigation_policy(
+            severity,
+            &hazards,
+            std::iter::once(&once).chain(destination_grants.values()),
+        )
+    };
     // Resolve explicit new-tab links as a background open instead of letting
     // Chrome activate the page's new target, even briefly.
     if !keyboard {
@@ -364,11 +373,11 @@ async fn input_inner(
         // The extension waits for this document's first paint on a focus-only
         // plan. Measure and verify the target after the wait, not before it.
         context
-            .cdp_frame(
+            .cdp_with_navigation_policy(
                 tab,
                 Some(snapshot.interaction),
-                &frame,
-                vec![focus_emulation()],
+                scope_commands(&frame, vec![focus_emulation()]),
+                Some(&policy()),
             )
             .await?;
     }
@@ -385,7 +394,8 @@ async fn input_inner(
         let label = checkable
             .then(|| crate::browser::navigation::checkable_label_from_capture(dom_object, backend))
             .flatten();
-        let measure = |backend| ref_click_position(context, tab, &snapshot, &frame, backend);
+        let measure =
+            |backend| ref_click_position(context, tab, &snapshot, &frame, backend, policy());
         if let Some(label) = label {
             // Measure the label, but keep the input's identity and authorization.
             // The final hit must still classify to that same control.
@@ -444,6 +454,7 @@ async fn input_inner(
     let mut download = None;
     let mut after_focus = false;
     let mut selected = None;
+    let mut settled = false;
     let mut steps = steps.into_iter();
     while let Some(mut step) = steps.next() {
         let just_focused = std::mem::take(&mut after_focus);
@@ -596,7 +607,12 @@ async fn input_inner(
             .iter()
             .any(|command| command["method"] == "Input.insertText");
         let outcome = context
-            .cdp_frame(tab, Some(snapshot.interaction), &frame, commands)
+            .cdp_with_navigation_policy(
+                tab,
+                Some(snapshot.interaction),
+                scope_commands(&frame, commands),
+                Some(&policy()),
+            )
             .await;
         match outcome {
             Ok(result) => {
@@ -635,16 +651,12 @@ async fn input_inner(
                     }
                 }
                 dispatched = true;
+                settled = result.navigation_settled;
                 after_focus = is_focus;
                 popup |= result.popup;
                 download = result.download.or(download);
             }
-            Err(mut reply) => {
-                if dispatched {
-                    reply["input_dispatched"] = json!(true);
-                }
-                return Err(reply);
-            }
+            Err(reply) => return Err(prior_input(reply, dispatched)),
         }
     }
     let landed = context.document(tab).await.map_err(|mut reply| {
@@ -662,6 +674,7 @@ async fn input_inner(
                 current,
                 &once,
                 &destination_grants,
+                settled,
                 &mut reply,
             ))
             .await;
@@ -740,6 +753,7 @@ async fn input_inner(
             current,
             &once,
             &destination_grants,
+            settled,
             &mut reply,
         ))
         .await;
@@ -787,23 +801,27 @@ async fn ref_click_position(
     snapshot: &Snapshot,
     frame: &FrameDocument,
     backend: u64,
+    policy: navigation_guard::Policy,
 ) -> Result<(f64, f64), Value> {
     // Measure after scrolling, through the same debugger session that will
     // send the input; the snapshot's old geometry does not describe the point
     // where Chrome will send it.
     let quad = context
-        .cdp_frame(
+        .cdp_with_navigation_policy(
             tab,
             Some(snapshot.interaction),
-            frame,
-            vec![
-                command(
-                    "DOM.scrollIntoViewIfNeeded",
-                    json!({"backendNodeId":backend}),
-                ),
-                command("Page.getLayoutMetrics", json!({})),
-                command("DOM.getContentQuads", json!({"backendNodeId":backend})),
-            ],
+            scope_commands(
+                frame,
+                vec![
+                    command(
+                        "DOM.scrollIntoViewIfNeeded",
+                        json!({"backendNodeId":backend}),
+                    ),
+                    command("Page.getLayoutMetrics", json!({})),
+                    command("DOM.getContentQuads", json!({"backendNodeId":backend})),
+                ],
+            ),
+            Some(&policy),
         )
         .await?;
     quad_center(&quad.results[2], &quad.results[1]["cssVisualViewport"])

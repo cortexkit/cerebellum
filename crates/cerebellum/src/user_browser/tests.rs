@@ -97,6 +97,7 @@ struct DoubleTab {
 #[derive(Default)]
 struct DoubleState {
     settled: bool,
+    attempted_navigation_after_click: Option<String>,
     click_landing: Option<String>,
     screenshot_viewport: Option<(u32, u32)>,
     tabs: BTreeMap<String, DoubleTab>,
@@ -527,13 +528,18 @@ impl Fixture {
                             },
                         });
                         let body = match result {
+                             Ok(_) if input && action_replies::blocked_by_policy(&state, &command) =>
+                                 action_replies::blocked_reply(&state),
                             Ok(_) if input && state.observer_unavailable && state.observer_refusal_after_click => MessageBody::Refused {
                                 reason: stamp_revision(&state, json!({"reason":"observer_unavailable","observer_problem":"port_closed"})).to_string(),
                                 input_dispatched: true,
                                 detached: true,
                             },
-                            Ok((mut result, _)) => {
-                                if cdp {
+                             Ok((mut result, _)) => {
+                                 if cdp {
+                                     if command.get("navigation_guard").is_some() {
+                                         result["navigation_settled"] = json!(state.settled);
+                                     }
                                     if let Some(field) = state.drop_plan_reply_field {
                                         result.as_object_mut().unwrap().remove(field);
                                     }

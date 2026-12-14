@@ -157,6 +157,7 @@ async fn user_browser_retains_the_authorizing_row_and_rechecks_it_before_plan_di
             &CancelHandle::pending(),
             vec![],
             false,
+            None,
         )
         .await;
         assert_eq!(result.err().unwrap()["reason"], "grant_revoked");

@@ -45,6 +45,7 @@ export class Frames {
     this.listener = (source, method, params) => {
       if (source.tabId !== state.tabId || source.sessionId && ![...this.sessions.values()].some(session => session.sessionId === source.sessionId)) return;
       if (method === "Target.detachedFromTarget") {
+        this.navigationGuard?.forget(params.sessionId);
         for (const [id, session] of this.sessions) if (session.sessionId === params.sessionId) this.sessions.delete(id);
         return;
       }
@@ -54,7 +55,11 @@ export class Frames {
       if (params.targetInfo.type !== "iframe") return;
       const session = { tabId: state.tabId, sessionId: params.sessionId };
       this.sessions.set(params.targetInfo.targetId, session);
-      const pending = this.autoAttach(session).catch(() => { this.failures.add(params.targetInfo.targetId); }).finally(() => this.pending.delete(pending));
+      const pending = this.configureChild(session, params.waitingForDebugger).catch(() => {
+        if (this.sessions.get(params.targetInfo.targetId) !== session) return;
+        this.failures.add(params.targetInfo.targetId);
+        if (this.navigationGuard && !this.navigationGuard.stopping) this.navigationGuard.failed = true;
+      }).finally(() => this.pending.delete(pending));
       this.pending.add(pending);
     };
     chrome.debugger.onEvent.addListener(this.listener);
@@ -68,7 +73,24 @@ export class Frames {
   async autoAttach(target) {
     // Chrome 125+ exposes flattened child sessions to extensions. This exact
     // internal method is not part of the caller's CDP command vocabulary.
-    await this.send(target, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: "iframe", exclude: false }, { exclude: true }] });
+    await this.send(target, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: !!this.navigationGuard && !this.navigationGuard.stopping, flatten: true, filter: [{ type: "iframe", exclude: false }, { exclude: true }] });
+  }
+
+  async configureChild(target, waiting) {
+    await this.navigationGuard?.arm(target);
+    await this.autoAttach(target);
+    // Arm new out-of-process frames before letting their renderer execute.
+    if (waiting) await this.send(target, "Runtime.runIfWaitingForDebugger");
+  }
+
+  async guardNavigations(guard) {
+    this.navigationGuard = guard;
+    const root = { tabId: this.state.tabId };
+    await guard.arm(root);
+    await this.autoAttach(root);
+    await Promise.all([...this.sessions.values()].map(target => this.configureChild(target, false)));
+    while (this.pending.size) await Promise.all([...this.pending]);
+    guard.check();
   }
 
   async start() { await this.autoAttach({ tabId: this.state.tabId }); }

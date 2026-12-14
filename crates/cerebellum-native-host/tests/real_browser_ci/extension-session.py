@@ -632,8 +632,8 @@ def own_style_control(call, url, exited):
         call("Target.closeTarget", {"targetId": target})
 
 
-def exercise(browser, method, root, env, profile, extension, listener, download_url):
-    args = [str(browser), f"--user-data-dir={profile}"]
+def exercise(browser, method, root, env, profile, extension, listener, download_url, navigation):
+    args = [str(browser), f"--user-data-dir={profile}", "--site-per-process"]
     with contextlib.ExitStack() as stack:
         child_ends = []
         pipe = None
@@ -695,6 +695,14 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
                 trace.poll()
                 own_style_control(trace.call, trace.url, exited)
             assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
+            assert call is not None, "the navigation fixture needs the launcher's CDP pipe"
+            base, denied = navigation
+            for case in ("main", "frame"):
+                assert (root / f"served-{case}-redirect").exists(), f"no {case} redirect was requested"
+                assert not (root / f"blocked-{case}").exists(), f"an unapproved {case} request reached the server"
+            target = attach_target(call, fixture_target(call, "page", f"{base}/frame-trigger"))
+            call("Page.navigate", {"url": f"{denied}/person-control"}, session_id=target)
+            wait_for("outside-plan navigation to the same origin", (root / "person-control").exists, exited, 5)
             if trace:
                 assert trace.completed == {"background", "active"} and not trace.errors, (trace.completed, trace.errors)
                 trace.dump()
@@ -707,6 +715,8 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
 
 
 def fixture(browser, method, signer, host_image, listener_image, extension, root):
+    from navigation_site import navigation_site
+
     check_extension_key(extension)
     cfg = root / "config"
     appdata = root / "local-app-data"
@@ -744,7 +754,9 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     manifest = manifest_dir / f"{HOST_NAME}.json"
     with registration(host, env, manifest), \
             (root / "listener.log").open("wb") as log, \
-            (contextlib.nullcontext() if WINDOWS else download_site(root)) as download_url:
+            (contextlib.nullcontext() if WINDOWS else download_site(root)) as download_url, \
+            navigation_site(root) as navigation:
+        listener_env["CK_BRIDGE_CI_NAVIGATION_URL"], listener_env["CK_BRIDGE_CI_NAVIGATION_DENIED"] = navigation
         if download_url:
             listener_env["CK_BRIDGE_CI_DOWNLOAD_URL"] = download_url
         if not WINDOWS and method == "cdp":
@@ -760,7 +772,7 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
             try:
                 wait_for("signed listener to bind", (root / "listener-ready").exists,
                          lambda: child.poll() is not None, 15)
-                exercise(browser, method, root, browser_env, profile, extension, child, download_url)
+                exercise(browser, method, root, browser_env, profile, extension, child, download_url, navigation)
             finally:
                 if child.poll() is None:
                     child.kill()

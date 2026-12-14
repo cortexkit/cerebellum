@@ -76,6 +76,8 @@ You rarely need to ask ahead. When a call needs a grant you don't hold, cerebell
 
 A grant for one origin never covers another. A page you land on after a redirect or a click is a new origin: the click reply's `landing_origin_granted` is false when reading there would refuse. Input inside a frame from another site needs that frame's own site grant.
 
+In the person's Chrome, while your input or navigation is being sent and the page settles, Chrome blocks page and embedded-frame requests to sites your grant does not cover, including redirect hops. If the reply says navigation was blocked, ask the person to approve the named site and take a fresh read before retrying. The original input may still have taken effect.
+
 ### What the person sees
 
 The card is titled "Allow browser access", asks "Let the agent use shop.example.com in its own browser?", and lists what the grant can and can't do, including which form kinds it can't submit. The choices: "Allow on <site> for 30 minutes", "Always allow on <site>" (which may cover the domain and its subdomains), and "Don't allow". All-sites choices appear only for public sites with no hazard and no lasting change. In the person's Chrome, "Allow access in your Chrome" offers only per-site choices: once when offered, 30 minutes, always, or don't allow. Never all sites.

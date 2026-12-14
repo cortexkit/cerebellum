@@ -5175,7 +5175,7 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
                 "ask_id":string_schema(),
             "reason":string_schema(), "remedy":string_schema(),
             "settled":boolean_schema(), "settlement_reason":string_schema(),
-                "input_dispatched":{"anyOf":[boolean_schema(),{"type":"null"}]},
+                "input_dispatched":{"anyOf":[boolean_schema(),{"type":"null"}]}, "effect_status":enum_schema(&["not_dispatched", "effect_indeterminate"]),
                 "tab":string_schema(), "connected":boolean_schema(), "origin":string_schema(),
                 "connection_epoch":integer_schema(), "interaction_epoch":integer_schema(), "extension_revision":integer_schema(),
                 "tabs":{"type":"array","items":closed_object(json!({"tab":string_schema(),"claim":enum_schema(&["claimed_by_this_route","unclaimed_handed"]),"interaction_epoch":integer_schema()}), &["tab","claim","interaction_epoch"])},
@@ -5194,7 +5194,7 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
                 // A committed navigation whose landing page has no
                 // interaction observer yet says so instead of refusing.
                 "observer_available":boolean_schema(),
-                "detail":{"anyOf":[invalid_request_detail_result_schema(), closed_object(json!({"decision":string_schema()}), &["decision"]),
+                "detail":{"anyOf":[invalid_request_detail_result_schema(), closed_object(json!({"decision":string_schema()}), &["decision"]), closed_object(json!({"attempted_origin":string_schema()}), &["attempted_origin"]),
                     // Classification refusals expose only changed field names,
                     // never their previous or current DOM-derived values.
                     // The names are the compared record's own field names,

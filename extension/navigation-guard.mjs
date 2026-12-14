@@ -1,0 +1,127 @@
+import { bounded, Refusal } from "./errors.mjs";
+
+const fields = (value, names) => value && typeof value === "object" && !Array.isArray(value)
+  && Object.keys(value).every(key => names.includes(key));
+const strings = value => Array.isArray(value) && value.every(item => typeof item === "string" && item.length <= 512);
+const suffixOf = (host, suffix) => host === suffix || host.endsWith(`.${suffix}`);
+
+export function validateNavigationPolicy(policy) {
+  const pub = policy?.public_sites;
+  const settle = policy?.settle;
+  if (!fields(policy, ["origins", "domains", "public_sites", "settle"])
+      || !strings(policy.origins) || !strings(policy.domains)
+      || (pub !== undefined && (!fields(pub, ["rules", "excluded_suffixes"]) || typeof pub.rules !== "string"
+        || pub.rules.length > 512 * 1024 || !strings(pub.excluded_suffixes)))
+      || !fields(settle, ["ms", "quiet_ms"]) || !Number.isSafeInteger(settle.ms) || settle.ms < 0 || settle.ms > 30000
+      || !Number.isSafeInteger(settle.quiet_ms) || settle.quiet_ms < 1 || settle.quiet_ms > 2000) {
+    throw new Refusal("invalid_plan");
+  }
+}
+
+export function webOrigin(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed;
+  } catch { /* Chrome did not supply an HTTP(S) URL. */ }
+  return null;
+}
+
+export function navigationMatcher({ origins, domains, public_sites: sites }) {
+  const exact = new Set(origins);
+  const rules = sites && new Set(sites.rules.split(/\r?\n/).filter(line => line && !line.startsWith("//")));
+  return url => {
+    if (!url) return false;
+    if (exact.has(url.origin)) return true;
+    if (url.port) return false;
+    if (url.protocol === "https:" && domains.some(domain => suffixOf(url.hostname, domain))) return true;
+    if (!rules) return false;
+    const host = url.hostname.replace(/\.$/, "");
+    if (sites.excluded_suffixes.some(suffix => suffixOf(host, suffix))) return false;
+    const labels = host.split(".");
+    // Like the grant store, require a registrable DNS name under an explicit
+    // public suffix rule. This excludes every IP literal, single labels and unlisted DNS
+    // suffixes without making DNS requests from the extension.
+    if (labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) || /^(?:\d+$|0x)/.test(labels.at(-1))) return false;
+    let suffixLength = 0;
+    for (let i = 0; i < labels.length; i++) {
+      const suffix = labels.slice(i).join(".");
+      if (rules.has(`!${suffix}`)) return true;
+      if (rules.has(suffix)) suffixLength = Math.max(suffixLength, labels.length - i);
+      if (i > 0 && rules.has(`*.${suffix}`)) suffixLength = Math.max(suffixLength, labels.length - i + 1);
+    }
+    return suffixLength > 0 && labels.length > suffixLength;
+  };
+}
+
+export class NavigationGuard {
+  constructor(chrome, tabId, policy) {
+    this.chrome = chrome;
+    this.tabId = tabId;
+    this.covered = navigationMatcher(policy);
+    this.sessions = new Map();
+    this.pending = new Set();
+    this.listener = (source, method, params) => {
+      if (source.tabId !== tabId || method !== "Fetch.requestPaused" || !this.sessions.has(source.sessionId)) return;
+      const url = webOrigin(params.request?.url);
+      const allow = this.stopping || this.covered(url);
+      // Fetch sees each redirect hop as a new request. As with the first
+      // request, a denied hop is never continued, even on a CDP error.
+      const task = this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
+        requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
+      }).then(() => {
+        if (!allow && url) this.blocked ??= url.origin;
+        if (!allow && !url) this.failed = true;
+      }).catch(() => {
+        if (this.sessions.has(source.sessionId) && !this.stopping) this.failed = true;
+      }).finally(() => this.pending.delete(task));
+      this.pending.add(task);
+    };
+    chrome.debugger.onEvent.addListener(this.listener);
+  }
+
+  send(target, method, params = {}) {
+    return bounded(this.chrome.debugger.sendCommand(target, method, params), "cancel");
+  }
+
+  async arm(target) {
+    if (this.stopping) return;
+    if (!this.sessions.has(target.sessionId)) {
+      this.sessions.set(target.sessionId, this.send(target, "Fetch.enable", {
+        patterns: [{ resourceType: "Document", requestStage: "Request" }],
+      }));
+    }
+    try { await this.sessions.get(target.sessionId); }
+    catch {
+      if (this.sessions.has(target.sessionId)) this.failed = true;
+      this.check();
+    }
+  }
+
+  forget(sessionId) { this.sessions.delete(sessionId); }
+
+  check(navigationDispatched = false) {
+    if (this.blocked) throw new Refusal("navigation_blocked", "read again", { origin: this.blocked, navigation_dispatched: navigationDispatched });
+    if (this.failed) throw new Refusal("cdp_error");
+  }
+
+  async finish() {
+    if (this.finishing) return this.finishing;
+    this.stopping = true;
+    this.finishing = (async () => {
+      try {
+        // Keep answering events until disable completes on each live session.
+        // If a disable fails, the caller still detaches the entire tab target.
+        await Promise.allSettled([...this.sessions].map(async ([sessionId, enabling]) => {
+          await enabling.catch(() => {});
+          if (!this.sessions.has(sessionId)) return;
+          try { await this.send(sessionId ? { tabId: this.tabId, sessionId } : { tabId: this.tabId }, "Fetch.disable"); }
+          catch { if (this.sessions.has(sessionId)) this.failed = true; }
+        }));
+        await Promise.allSettled([...this.pending]);
+      } finally { this.close(); }
+    })();
+    return this.finishing;
+  }
+
+  close() { this.chrome.debugger.onEvent.removeListener(this.listener); }
+}
