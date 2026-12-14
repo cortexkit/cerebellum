@@ -1,6 +1,6 @@
 use std::future::{pending, Future};
 
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
 use super::{
     grant_effects::{reply, row, seed, settings, tool_facts},
@@ -265,6 +265,42 @@ async fn watching<T>(consumer: Arc<Consumer>, bus: FakeBus, work: impl Future<Ou
     }
 }
 
+async fn watching_with_paused_deadline<T>(
+    consumer: Arc<Consumer>,
+    bus: FakeBus,
+    slot: &'static Semaphore,
+    work: impl Future<Output = T>,
+) -> T {
+    let real_end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    // Schema validation and the guest compare the absolute call deadline to
+    // real time. Start the paused clock at the watchdog's deadline so a slow
+    // compile cannot expire the ability call on only one of the two clocks.
+    tokio::time::advance(Instant::from_std(real_end).saturating_duration_since(Instant::now()))
+        .await;
+
+    let (finished, running) = std::sync::mpsc::channel::<()>();
+    let (expire, expired) = oneshot::channel();
+    // A Tokio blocking task would prevent virtual time from advancing while
+    // the covered flow waits for its share of a stalled reconcile.
+    let watchdog = std::thread::spawn(move || {
+        if running.recv_timeout(real_end.saturating_duration_since(std::time::Instant::now()))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            let _ = expire.send(());
+        }
+    });
+    let trial = crate::ability_catalog::module_load::TEST_COMPILE_SLOT
+        .scope(slot, watching(consumer, bus, work));
+    let result = tokio::select! {
+        biased;
+        _ = expired => None,
+        result = trial => Some(result),
+    };
+    drop(finished);
+    watchdog.join().unwrap();
+    result.expect("marker watch fixture timed out in real time")
+}
+
 fn health(rig: &Rig) -> Map<String, Value> {
     let subc_protocol::session::ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),
@@ -345,17 +381,15 @@ async fn refused_watch_missed_install_is_visible_to_the_next_settings_call() {
 // package verification and commit take on the test machine.
 #[tokio::test(start_paused = true)]
 async fn refused_watch_first_flow_use_applies_before_lookup_but_needs_grant() {
-    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    static SLOT: Semaphore = Semaphore::const_new(1);
     let rig = Rig::new();
     let before = health(&rig)["ability_install_watch_refused"]
         .as_u64()
         .unwrap();
     let (bus, mut driver) = FakeBus::new(true);
-    watching(rig.consumer.clone(), bus, async {
+    watching_with_paused_deadline(rig.consumer.clone(), bus, &SLOT, async {
         refused(&mut driver, &rig, before).await;
-        let flow = crate::ability_catalog::module_load::TEST_COMPILE_SLOT
-            .scope(&SLOT, rig.flow())
-            .await;
+        let flow = rig.flow().await;
         assert_eq!(flow["outcome"], "ability_grant_required", "{flow}");
         assert!(flow.get("result").is_none());
         assert!(rig
@@ -612,14 +646,14 @@ async fn stalled_generation_read_leaves_half_the_settings_deadline_for_the_appli
 }
 
 #[cfg(ability_package_host_reviewed)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_even_if_reconnect_stalls(
 ) {
     use crate::cingulate_client::{
         desk::ConsentDesk, features::CingulateFeatures, wire, Reply, ScriptedCingulate,
     };
-    use tokio::sync::oneshot;
 
+    static SLOT: Semaphore = Semaphore::const_new(1);
     let mut rig = Rig::new();
     let consent = ScriptedCingulate::new().accept_execution_reports();
     consent.report_features(Some(CingulateFeatures {
@@ -646,7 +680,7 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
         .as_u64()
         .unwrap();
     let (bus, mut driver) = FakeBus::new(true);
-    watching(rig.consumer.clone(), bus, async {
+    watching_with_paused_deadline(rig.consumer.clone(), bus, &SLOT, async {
         refused(&mut driver, &rig, before).await;
         rig.saw_read().await;
         let frame = use_frame();
