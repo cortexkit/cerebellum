@@ -294,6 +294,7 @@ impl ReadAccess for Access {
                 .and_then(super::zones::iana_zone)
                 .map(str::to_owned),
             records: vec![],
+            omitted: 0,
         };
         // Refuse stale scope before looking up or decoding any item.
         if !scope.ids().is_subset(&read.containers) {

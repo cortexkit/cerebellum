@@ -1,13 +1,16 @@
 //! Select and attest the Windows Chrome image before taking a launch profile.
 
 use super::writability::{inspect_install, InstallWritability};
+use crate::windows_image_attestation::{same_spawn_image, SpawnImageIdentity};
 use cerebellum_windows::identity::{
-    checked_path_forms, native_pe_machine, ordinal_eq_ignore_case, read_process_image,
-    HeldExecutable, OpenExecutableError, ProcessImageReading, SignatureStatus, CERT_E_REVOKED,
-    CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_IS_REVOKED, CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
-    CRYPT_E_REVOCATION_OFFLINE, CRYPT_E_REVOKED, TRUST_E_BAD_DIGEST,
+    checked_path_forms, native_pe_machine, HeldExecutable, OpenExecutableError, SignatureStatus,
+    SpawnedImageReading, CERT_E_REVOKED, CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_IS_REVOKED,
+    CERT_TRUST_REVOCATION_STATUS_UNKNOWN, CRYPT_E_REVOCATION_OFFLINE, CRYPT_E_REVOKED,
+    TRUST_E_BAD_DIGEST,
 };
-use cerebellum_windows::{current_process_token_facts, file_identity, FileIdentity};
+use cerebellum_windows::{
+    current_process_token_facts, file_identity, read_normalized_path_order, FileIdentity,
+};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -139,7 +142,7 @@ pub struct InstallInspection {
 
 impl PreparedExecutable {
     /// Read the suspended child's image without reopening it by process ID,
-    /// and require both the same file and the same path as the held image.
+    /// and require the same file, parent directory, and path as the held image.
     /// A hard link or a redirected name maps the same file from another
     /// directory, where the loader would look for different DLLs.
     /// Keep `held` alive through the subsequent ResumeThread call.
@@ -149,22 +152,31 @@ impl PreparedExecutable {
     ) -> Result<FileIdentity, IdentityCheck> {
         compare_spawn_reading(
             self.image_id,
+            self.held.read_parent_identity(),
             self.held.read_native_image_path(),
-            read_process_image(process),
+            self.held.read_spawned_image(process),
         )
     }
 }
 
 fn compare_spawn_reading(
     expected_id: FileIdentity,
+    expected_parent: io::Result<FileIdentity>,
     expected_path: io::Result<String>,
-    actual: io::Result<ProcessImageReading>,
+    actual: io::Result<SpawnedImageReading>,
 ) -> Result<FileIdentity, IdentityCheck> {
     let actual = actual.map_err(|_| IdentityCheck::ImageMismatch)?;
-    let expected_path = expected_path.map_err(|_| IdentityCheck::ImageMismatch)?;
-    if actual.identity != expected_id
-        || !ordinal_eq_ignore_case(actual.native_path.as_ref(), expected_path.as_ref())
-    {
+    let expected = SpawnImageIdentity {
+        leaf: expected_id,
+        parent: expected_parent.map_err(|_| IdentityCheck::ImageMismatch)?,
+    };
+    let observed = SpawnImageIdentity {
+        leaf: actual.identity,
+        parent: actual.parent_identity,
+    };
+    if !same_spawn_image(expected, observed, || {
+        read_normalized_path_order(|| expected_path, || Ok(actual.native_path))
+    }) {
         return Err(IdentityCheck::ImageMismatch);
     }
     Ok(actual.identity)
@@ -809,19 +821,21 @@ mod tests {
         let held = HeldExecutable::open(&first).unwrap();
         let expected = file_identity(held.image()).unwrap();
         let observed = file_identity(HeldExecutable::open(&second).unwrap().image()).unwrap();
+        let parent = || held.read_parent_identity();
         let path = || held.read_native_image_path();
         let reading = |identity| {
-            Ok(ProcessImageReading {
+            Ok(SpawnedImageReading {
                 native_path: held.read_native_image_path().unwrap(),
                 identity,
+                parent_identity: parent().unwrap(),
             })
         };
         assert_eq!(
-            compare_spawn_reading(expected, path(), reading(expected)),
+            compare_spawn_reading(expected, parent(), path(), reading(expected)),
             Ok(expected)
         );
         assert_eq!(
-            compare_spawn_reading(expected, path(), reading(observed)),
+            compare_spawn_reading(expected, parent(), path(), reading(observed)),
             Err(IdentityCheck::ImageMismatch)
         );
     }
@@ -841,22 +855,26 @@ mod tests {
             identity,
             "a hard link is the same file"
         );
-        let via_link = Ok(ProcessImageReading {
+        let via_link = Ok(SpawnedImageReading {
             native_path: through_link.read_native_image_path().unwrap(),
             identity,
+            parent_identity: through_link.read_parent_identity().unwrap(),
         });
+        let parent = || held.read_parent_identity();
+        let path = || held.read_native_image_path();
         assert_eq!(
-            compare_spawn_reading(identity, held.read_native_image_path(), via_link),
+            compare_spawn_reading(identity, parent(), path(), via_link),
             Err(IdentityCheck::ImageMismatch)
         );
         let mut same_name_other_case = held.read_native_image_path().unwrap();
         same_name_other_case.make_ascii_uppercase();
-        let via_original = Ok(ProcessImageReading {
+        let via_original = Ok(SpawnedImageReading {
             native_path: same_name_other_case,
             identity,
+            parent_identity: parent().unwrap(),
         });
         assert_eq!(
-            compare_spawn_reading(identity, held.read_native_image_path(), via_original),
+            compare_spawn_reading(identity, parent(), path(), via_original),
             Ok(identity),
             "Windows names compare without regard to case"
         );

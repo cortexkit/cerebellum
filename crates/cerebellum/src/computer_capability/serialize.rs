@@ -201,16 +201,22 @@ pub(crate) fn arrive(
 ) -> Option<ConversationPosition> {
     let (capability, conversation, position) = arrival_candidate(frame, planes)?;
     let plane = planes.computer.as_ref().ok()?;
-    let (permissions, serializer) = (&plane.permissions, &plane.serializer);
-    #[cfg(all(test, target_os = "macos"))]
-    let (permissions, serializer) = planes
-        .computer_for_test
-        .as_ref()
-        .map(|plane| (&plane.permissions, &plane.serializer))
-        .unwrap_or((permissions, serializer));
-    if super::permissions::refusal(capability.capability(), permissions).is_some() {
+    #[cfg(windows)]
+    if super::permissions::refusal(capability.capability(), plane.permissions.startup_report())
+        .is_some()
+    {
         return None;
     }
+    // On macOS a negative startup reading can recover. Reserve the position
+    // now so the call keeps its message order if its check passes in the worker.
+    #[cfg(target_os = "macos")]
+    let _ = capability;
+    let serializer = &plane.serializer;
+    #[cfg(all(test, target_os = "macos"))]
+    let serializer = planes
+        .computer_for_test
+        .as_ref()
+        .map_or(serializer, |plane| &plane.serializer);
     Some(serializer.arrive(conversation, position))
 }
 
@@ -543,6 +549,12 @@ pub(super) fn queued_refusal(
                     .expect("validated wait request")
                     .predicate,
             ),
+            Served::OpenApp => {
+                let mut reply = super::open_app::cancelled_before_dispatch();
+                reply["remedy"] =
+                    serde_json::json!("the call was cancelled before it ran; nothing was done");
+                reply
+            }
             Served::Type
             | Served::Keys
             | Served::TakeoverMove

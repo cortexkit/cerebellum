@@ -2676,7 +2676,7 @@ async fn navigation_without_a_ready_session_refuses_before_commit_or_transport()
 }
 
 #[tokio::test]
-async fn navigation_while_launch_is_pending_still_names_no_open_session() {
+async fn navigation_while_launch_is_pending_names_the_pending_launch() {
     let route = identity();
     let sessions = BrowserSessions::default();
     match sessions.acquire_launch_slot(&route.conversation_key) {
@@ -2703,8 +2703,12 @@ async fn navigation_while_launch_is_pending_still_names_no_open_session() {
         )
         .await;
 
-    assert_eq!(result["outcome"], "no_session");
-    assert_eq!(result["detail"]["reason"], "no browser session is open");
+    assert_eq!(result["outcome"], "browser_launch_pending");
+    assert_eq!(result["detail"]["reason_code"], "browser_launch_pending");
+    assert_eq!(
+        result["remedy"],
+        "poll status until the session is ready, then retry the browser action"
+    );
     assert!(plane.operation_log().await.is_empty());
 }
 

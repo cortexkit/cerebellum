@@ -146,7 +146,7 @@ jobs:
           $expected = @{}
           foreach ($line in Get-Content .github/windows-executed-cases.txt) {
             if ($line -match '^\s*(#|$)') { continue }
-            if ($line -cnotmatch '^(unbound|bound|real|headful) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
+            if ($line -cnotmatch '^(unbound|bound|real|headful|desk-x64|desk-arm64) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
               throw "Invalid Windows case: $line"
             }
             $phase, $case = $Matches[1], $Matches[2]
@@ -161,6 +161,7 @@ jobs:
           }
           $report = Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt'
           New-Item -ItemType File -Path $report | Out-Null
+          # The native Windows test matrix in tests.yml checks the desk phases.
           foreach ($phase in 'unbound', 'bound', 'real', 'headful') {
             if (-not $expected.ContainsKey($phase)) { continue }
             $log = Join-Path $env:RUNNER_TEMP "$phase.log"

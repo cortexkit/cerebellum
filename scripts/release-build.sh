@@ -32,7 +32,9 @@ cd "$(dirname "$0")/.."
 # review and revision.
 export CEREBELLUM_CAPTURE_REVIEW_REVISION="cerebellum-capture-review/v1@cb1f669"
 
-# The semantic click path, reviewed at c8e7d2f and amended at 928cf90. It
+# The semantic click path, reviewed at c8e7d2f and amended at 928cf90; re-pinned
+# at 4fc7de5a after SubC read the shared settle change that keeps the last
+# readable focus and window marks when a post-action read misses. It
 # reviewed identifier-addressed computer.click, which vocabulary v13 retired, so
 # this key admits no row in the current vocabulary. It stays bound as the record
 # of that review; the element-addressed rows that replace click are a new
@@ -48,9 +50,10 @@ export CEREBELLUM_CAPTURE_REVIEW_REVISION="cerebellum-capture-review/v1@cb1f669"
 # platform_acceptance_discloses_partial_tree_without_claiming_effect, and
 # partial_action_tree_disclosure_reaches_caller_and_decoded_audit_entry each
 # fail by name when their guard is removed.
-export CEREBELLUM_SEMANTIC_ACTUATION_REVIEW_REVISION="semantic-actuation-review/v2@928cf90"
+export CEREBELLUM_SEMANTIC_ACTUATION_REVIEW_REVISION="semantic-actuation-review/v2@4fc7de5a"
 
-# Windows semantic actuation, reviewed under the v2 shape at 9b59170 with the
+# Windows semantic actuation, reviewed under the v2 shape at 9b59170 (re-pinned
+# at 4fc7de5a with the shared settle change above), with the
 # differences from macOS recorded here as the Windows appendix. It reviewed UIA
 # Invoke on a uniquely resolved element (computer.click, retired in vocabulary
 # v13) and computer.wait. With click gone it admits no row of its own: wait
@@ -104,7 +107,7 @@ export CEREBELLUM_SEMANTIC_ACTUATION_REVIEW_REVISION="semantic-actuation-review/
 # after Close, for that action alone. Nobody may read the accepted flag as
 # verification. Also unmeasured: any application other than Notepad, explorer
 # and Calculator, and anything under load.
-export CEREBELLUM_WINDOWS_ACTUATION_REVIEW_REVISION="windows-actuation-review/v1@9b59170"
+export CEREBELLUM_WINDOWS_ACTUATION_REVIEW_REVISION="windows-actuation-review/v1@4fc7de5a"
 
 # Synthetic input: manufacturing input events rather than asking an element to
 # invoke its own action. Reviewed against measurements rather than intentions --
@@ -273,7 +276,7 @@ export CEREBELLUM_TAKEOVER_POINTER_FRONTING_REVIEW_REVISION="takeover-pointer-fr
 # The README's Platforms section states what other programs on the same
 # account can still do; these keys depend on that text shipping with them.
 export CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION="linux-app-identity-review/v2@91b90fc2"
-export CEREBELLUM_LINUX_SEMANTIC_REVIEW_REVISION="linux-semantic-review/v2@91b90fc2"
+export CEREBELLUM_LINUX_SEMANTIC_REVIEW_REVISION="linux-semantic-review/v2@4fc7de5a"
 export CEREBELLUM_LINUX_X11_CAPTURE_REVIEW_REVISION="linux-x11-capture-review/v2@6e416910"
 export CEREBELLUM_LINUX_X11_TAKEOVER_REVIEW_REVISION="linux-x11-takeover-review/v2@49e38318"
 #   - launch: opening a packaged app in its own systemd scope, refusing
@@ -282,7 +285,7 @@ export CEREBELLUM_LINUX_X11_TAKEOVER_REVIEW_REVISION="linux-x11-takeover-review/
 #   - X11 fronting: bringing an app forward for typing and keys, and the
 #     bounded switch back, with the limits the README's "Typing on Linux
 #     (X11)" section states.
-export CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION="linux-launch-review/v1@0efd5a84"
+export CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION="linux-launch-review/v1@5cef645e"
 export CEREBELLUM_LINUX_X11_FRONTING_REVIEW_REVISION="linux-x11-fronting-review/v2@0efd5a84"
 
 # The 30-minute takeover approval, on every platform: a person can approve
@@ -416,8 +419,6 @@ for name in "${ATTESTATIONS[@]}"; do
   # minted before the 26 Nov 2026 history rewrite; the sha names pre-rewrite or rebased review commits.
   case "$name=$value" in
     'CEREBELLUM_CAPTURE_REVIEW_REVISION=cerebellum-capture-review/v1@cb1f669' | \
-    'CEREBELLUM_SEMANTIC_ACTUATION_REVIEW_REVISION=semantic-actuation-review/v2@928cf90' | \
-    'CEREBELLUM_WINDOWS_ACTUATION_REVIEW_REVISION=windows-actuation-review/v1@9b59170' | \
     'CEREBELLUM_INPUT_REVIEW_REVISION=synthetic-input-review/v1@a39a2373' | \
     'CEREBELLUM_GLOBAL_DISPATCH_REVIEW_REVISION=global-dispatch/v1@5a89716c' | \
     'CEREBELLUM_APP_STATE_REVIEW_REVISION=app-state-review/v1@b3f42392' | \

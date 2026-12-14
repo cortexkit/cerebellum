@@ -59,6 +59,9 @@ pub mod browser_launch_service;
 #[path = "browser_launch_service/shared.rs"]
 mod browser_launch_shared;
 #[cfg(any(test, all(windows, windows_agent_browser_reviewed)))]
+#[path = "windows_launch/image_attestation.rs"]
+mod windows_image_attestation;
+#[cfg(any(test, all(windows, windows_agent_browser_reviewed)))]
 #[path = "windows_launch/session_preflight.rs"]
 mod windows_session_preflight;
 #[cfg(windows)]
@@ -114,7 +117,10 @@ pub mod coordinate;
 #[cfg(test)]
 mod cursor_end_tests;
 pub mod custody;
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "desk-probe"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "desk-probe"
+))]
 #[doc(hidden)]
 pub mod desk_probe;
 #[cfg(test)]
@@ -643,24 +649,12 @@ fn declaration_gate_passes(
         return false;
     }
     let id = declaration.capability_id.as_str();
-    #[cfg(target_os = "linux")]
-    {
-        use computer::audit::ComputerCapability;
-        let Some(capability) = ComputerCapability::parse(id) else {
-            return false;
-        };
-        let bound = |gate: &str| gate_passes(outcomes, gate);
-        bound("release_signing_topology_revision")
-            && (!matches!(
-                capability,
-                ComputerCapability::Type | ComputerCapability::Keys
-            ) || (bound("attendance_contract_owner") && bound("attendance_contract_revision")))
-            && computer::platform::LinuxReleaseInputs::row_reviewed(
-                capability,
-                bound,
-                computer::platform::LINUX_X11_DOWN_GESTURE_RECOVERY_MEASURED,
-            )
+    #[cfg(windows)]
+    if windows_desktop::is_row(id) {
+        return gate_passes(outcomes, "release_signing_topology_revision");
     }
+    #[cfg(target_os = "linux")]
+    return computer_capability::linux::row_gate_passes(id, |gate| gate_passes(outcomes, gate));
     #[cfg(not(target_os = "linux"))]
     if matches!(
         id,
@@ -770,9 +764,9 @@ fn advertised_computer_declarations<'a>(
     gate_admitted_computer_declarations(declarations, outcomes)
         .into_iter()
         .filter(|declaration| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             return computer_capability::servable(&declaration.capability_id).is_some();
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             return dispatchable_tool(&declaration.capability_id).is_some();
         })
         .collect()
@@ -811,6 +805,8 @@ fn canonical_computer_declarations(
         computer::platform::capability_declarations(context, cfg!(target_os = "macos"));
     #[cfg(not(target_os = "linux"))]
     let mut declarations = declarations;
+    #[cfg(windows)]
+    windows_desktop::declare(context, &mut declarations);
     // Driver declarations describe reviewed platform operations, not whether
     // this module can authorize them. A computer plane needs app grants for its
     // scoped actions; the production resolver cannot mint those without an
@@ -818,8 +814,12 @@ fn canonical_computer_declarations(
     // Withhold at the module assembly boundary so both HELLO and release
     // evidence agree, without changing driver-level review declarations. This
     // is a compile-time fact, not a probe of the person's grants or permissions.
-    #[cfg(not(target_os = "linux"))]
-    if !management::PlatformResolver::HAS_APP_IDENTITY_READER {
+    #[cfg(target_os = "macos")]
+    let has_app_reader = management::PlatformResolver::HAS_APP_IDENTITY_READER;
+    #[cfg(windows)]
+    let has_app_reader = windows_desktop::has_app_reader(context);
+    #[cfg(any(target_os = "macos", windows))]
+    if !has_app_reader {
         for declaration in &mut declarations {
             declaration.advertised = false;
             declaration.suppression_reason =
@@ -987,7 +987,7 @@ pub fn serialize_manifest_with_browser_configuration(
 /// No permission preflight, launch-nonce read, store, journal, runtime, or daemon
 /// is needed. `provenance.launch_nonce_source` is omitted because launch delivery
 /// is a runtime fact. Permission/startup readings do not affect advertisement or
-/// `computer_plane_release`; that extension contains only compiled release facts.
+/// `computer_plane_release`, except for Windows' current process integrity floor.
 pub fn manifest_for_inspection() -> Value {
     let module_id = std::env::var(SUBC_MODULE_ID_ENV)
         .ok()
@@ -998,6 +998,8 @@ pub fn manifest_for_inspection() -> Value {
         permissions: Default::default(),
         startup: StartupCapabilityProbe::default(),
     };
+    #[cfg(windows)]
+    let context = windows_desktop::with_current_integrity(context);
     compose_hello_manifest(
         &module_id,
         &context,
@@ -1119,6 +1121,8 @@ fn browser_build_admits() -> bool {
 const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION");
 
+#[cfg(windows)]
+mod windows_desktop;
 #[cfg(windows)]
 mod windows_withheld;
 
@@ -1274,6 +1278,10 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
             || browser_session::CONTROL_TOOLS.contains(&name)
             || (browser::BrowserCapability::parse(name).is_some()
                 && browser::has_wire_dispatch_route(name)));
+    #[cfg(windows)]
+    if windows_desktop::is_row(name) {
+        return windows_desktop::dispatchable_row(name);
+    }
     // Knowing the action name is not enough: the build needs a computer
     // handler and an identity reader to authorize app grants.
     let computer = cfg!(any(target_os = "macos", target_os = "windows"))
@@ -1398,12 +1406,16 @@ fn preview_capture_admitted(inputs: &ComputerReleaseInputs) -> bool {
 /// advertisement. On Linux the startup report is empty; call admission reads
 /// the desktop session instead. Neither check requests a grant.
 pub fn default_computer_context() -> ComputerCapabilityAdvertisementContext {
-    static CONTEXT: std::sync::OnceLock<ComputerCapabilityAdvertisementContext> =
-        std::sync::OnceLock::new();
-    CONTEXT.get_or_init(probe_computer_context).clone()
+    default_computer_startup().0.clone()
 }
 
-fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
+fn default_computer_startup() -> &'static (ComputerCapabilityAdvertisementContext, Option<String>) {
+    static STARTUP: std::sync::OnceLock<(ComputerCapabilityAdvertisementContext, Option<String>)> =
+        std::sync::OnceLock::new();
+    STARTUP.get_or_init(probe_computer_context)
+}
+
+fn probe_computer_context() -> (ComputerCapabilityAdvertisementContext, Option<String>) {
     let inputs = compiled_release_inputs();
     let readings = computer_permission_readings();
     let probe_panicked = readings.is_err();
@@ -1411,15 +1423,13 @@ fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
     // replaced wholesale so every service names the crash rather than an
     // absent grant.
     let (permission_results, responsible_process) = readings.unwrap_or((Vec::new(), None));
-    #[cfg(not(target_os = "macos"))]
-    let _ = responsible_process;
     #[cfg(target_os = "macos")]
     let mut startup = StartupCapabilityProbe::run(&StartupProbeInput {
         os_major: computer::platform::MACOS_MAJOR_VERSION,
         private_envelope_revision: None,
         resolved_private_symbols: BTreeSet::new(),
         permission_results,
-        responsible_process,
+        responsible_process: responsible_process.clone(),
     });
     #[cfg(not(target_os = "macos"))]
     let mut startup = StartupCapabilityProbe {
@@ -1437,11 +1447,14 @@ fn probe_computer_context() -> ComputerCapabilityAdvertisementContext {
     if probe_panicked {
         startup.permissions = PermissionLivenessReport::probe_failed();
     }
-    ComputerCapabilityAdvertisementContext {
-        inputs,
-        permissions: startup.permissions.clone(),
-        startup,
-    }
+    (
+        ComputerCapabilityAdvertisementContext {
+            inputs,
+            permissions: startup.permissions.clone(),
+            startup,
+        },
+        responsible_process,
+    )
 }
 
 /// Watch one session scope whose route closed until the daemon says, one way
@@ -2324,6 +2337,7 @@ fn prepare_module(
     let idle_enforcer = browser_config.clone().map(|browser| {
         let sessions = planes.sessions.clone();
         let clock = Arc::clone(&planes.lease_clock);
+        let plane = Arc::clone(&planes.browser);
         tokio::spawn(async move {
             let period = Duration::from_millis(
                 browser
@@ -2333,14 +2347,9 @@ fn prepare_module(
             );
             loop {
                 tokio::time::sleep(period).await;
-                let sessions = sessions.clone();
-                let clock = Arc::clone(&clock);
-                let browser = browser.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    sessions.observe_exits_all(&browser);
-                    sessions.expire_all(clock.as_ref(), &browser);
-                })
-                .await;
+                plane
+                    .sweep_owned_contexts(sessions.clone(), Arc::clone(&clock), browser.clone())
+                    .await;
             }
         })
     });
@@ -3539,11 +3548,13 @@ async fn handle_frame(
                         end_call_conversation(planes, conversation_key);
                         planes.image_handles.end_conversation(conversation_key);
                         if let Some(config) = planes.browser_config.as_ref() {
-                            planes.sessions.teardown_route(
+                            if let Some(finish) = planes.sessions.begin_teardown_route(
                                 conversation_key,
                                 browser_session::BrowserSessionTerminalOutcome::RouteUnbound,
                                 config,
-                            );
+                            ) {
+                                tokio::task::spawn_blocking(finish);
+                            }
                         }
                     }
                     None => {}
@@ -3952,19 +3963,18 @@ async fn handle_route_request(
                     || name == journal::call_records::WITHDRAW_OPERATION;
                 ability_without_agent =
                     name == flat_tools::ABILITY_USE && ability_use::agent(&facts).is_none();
-                // A run (admitted head) acts in the person's Chrome as its head
-                // does. A codemode route with no admitted head has no head to
-                // act as, so it still cannot.
-                if facts.call_mode == subc_protocol::call_mode::CallMode::Codemode
-                    && facts.codemode_head.is_none()
-                    && name == flat_tools::BROWSER_USE
-                    && request["arguments"]["browser"] == "user"
-                {
-                    return tool_provider::send_error(ErrorBody {
-                        code: "call_mode_unsupported".into(),
-                        message: "a codemode route without an admitted head run cannot use the user-browser plane".into(),
-                        detail: Some(json!({"tool":name,"mode":"codemode","action":request["arguments"]["action"]})),
-                    }, (ver, channel, epoch, corr), writer).await;
+                if name == flat_tools::BROWSER_USE && request["arguments"]["browser"] == "user" {
+                    if let Some(error) = tool_dispatch::user_browser_call_mode_refusal(
+                        &facts,
+                        &request["arguments"]["action"],
+                    ) {
+                        return tool_provider::send_error(
+                            error,
+                            (ver, channel, epoch, corr),
+                            writer,
+                        )
+                        .await;
+                    }
                 }
                 if let Err(error) = tool_provider::check_call_mode(name, &facts.call_mode, planes) {
                     return tool_provider::send_error(error, (ver, channel, epoch, corr), writer)

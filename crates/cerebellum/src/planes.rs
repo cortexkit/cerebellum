@@ -401,12 +401,13 @@ impl Planes {
                 preview_capture_admitted(&inputs),
             )
         };
+        #[cfg(windows)]
+        let computer_context = default_computer_context();
         #[cfg(target_os = "windows")]
         let (fronting, app_use_fronting, pointer_fronting, preview_capture) = {
-            let context = default_computer_context();
             computer::platform::windows::picture::fronting_flags(
-                &context.inputs,
-                context.startup.windows_elevation,
+                &computer_context.inputs,
+                computer_context.startup.windows_elevation,
             )
         };
         #[cfg(target_os = "linux")]
@@ -416,7 +417,7 @@ impl Planes {
                 .into_iter()
                 .collect(),
         );
-        Self {
+        let planes = Self {
             health,
             catalog: None,
             agent_data: Arc::new(match journal {
@@ -510,13 +511,15 @@ impl Planes {
             ),
             #[cfg(target_os = "linux")]
             computer_admitted,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             computer_admitted: Arc::new(
                 computer_release_evidence(&default_computer_context())
                     .advertised_capabilities
                     .into_iter()
                     .collect(),
             ),
+            #[cfg(windows)]
+            computer_admitted: Arc::default(),
             #[cfg(test)]
             synthetic_browser_dispatch: false,
             #[cfg(test)]
@@ -540,7 +543,39 @@ impl Planes {
             scopes: Arc::new(scope_watch::ScopeRevocation::default()),
             #[cfg(test)]
             consent_test: None,
+        };
+        #[cfg(windows)]
+        let planes = planes.with_windows_desktop(&computer_context);
+        planes
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_windows_desktop(
+        mut self,
+        context: &crate::ComputerCapabilityAdvertisementContext,
+    ) -> Self {
+        self.computer_admitted = Arc::new(
+            computer_release_evidence(context)
+                .advertised_capabilities
+                .into_iter()
+                .collect(),
+        );
+        if self
+            .computer_admitted
+            .iter()
+            .any(|name| crate::windows_desktop::is_row(name))
+        {
+            if let Ok(plane) = &mut self.computer {
+                Arc::get_mut(plane)
+                    .expect("new computer plane is not shared")
+                    .configure_windows_desktop(
+                        context.permissions.clone(),
+                        self.computer_admitted
+                            .contains(crate::windows_desktop::LAUNCH_ROW),
+                    );
+            }
         }
+        self
     }
 }
 

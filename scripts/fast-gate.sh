@@ -301,6 +301,7 @@ if [ "$part" = mac ]; then
 fi
 
 if [ "$part" = linux ]; then
+start_static_phase "fast-gate self-tests" env FAST_GATE_PHASE_CASE= scripts/lib/fast-gate.test.sh
 start_static_phase "module wiring: scripts/module-wiring-gate.sh" ./scripts/module-wiring-gate.sh
 # The full gate's test-code source scans take seconds and catch defects no
 # compiler or test sees (a ck-* spawn from a test went unnoticed for days
@@ -343,6 +344,12 @@ fi
 fi
 
 if [ "$part" = mac ] && ! run_mac_clippy; then
+  phase_failed=1
+  finish_gate
+  exit 1
+fi
+
+if [ "$part" = mac ] && ! run_mac_desk_probe_build; then
   phase_failed=1
   finish_gate
   exit 1

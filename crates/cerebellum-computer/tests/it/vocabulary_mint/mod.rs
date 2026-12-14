@@ -3101,3 +3101,19 @@ pub fn v41_from_v40(previous: &Value, revision: &str) -> Value {
     }
     next
 }
+
+pub fn v42_from_v41(previous: &Value, revision: &str) -> Value {
+    let mut next = previous.clone();
+    next["revision"] = json!(revision);
+    let open = next["rows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["capability_id"] == "computer.open_app")
+        .expect("open_app vocabulary row");
+    open["result_schema"]["properties"]["detail"]["properties"]["exit_confirmed"] = json!({
+        "type": "boolean",
+        "description": "Whether the exit of a rejected suspended child was confirmed. False means its creation handle was retained for reaping.",
+    });
+    next
+}

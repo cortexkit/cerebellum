@@ -1,6 +1,6 @@
 use std::future::{pending, Future};
 
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
 use super::{
     grant_effects::{reply, row, seed, settings, tool_facts},
@@ -10,7 +10,7 @@ use super::{
 use crate::{
     ability_catalog::{
         check_tests,
-        marker_watch::test_bus::{isolate_watch_refusal, Driver, FakeBus},
+        marker_watch::test_bus::{isolate_watch_refusal, Delivery, Driver, FakeBus},
         Consumer, PREFETCH, SERVICE,
     },
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
@@ -34,11 +34,43 @@ enum Read {
 struct Script {
     live: Arc<Mutex<Read>>,
     started: mpsc::UnboundedSender<()>,
+    stale_ack: Arc<Mutex<Option<StaleAck>>>,
+    fail_next: Arc<Mutex<Option<CatalogFault>>>,
     route: Route,
+}
+
+struct StaleAck {
+    code: &'static str,
+    reply_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailurePoint {
+    Open,
+    Read,
+}
+
+struct CatalogFault {
+    point: FailurePoint,
+    observed: oneshot::Sender<()>,
+}
+
+impl Script {
+    fn fail_once(&self, point: FailurePoint) -> bool {
+        let mut fault = self.fail_next.lock().unwrap();
+        if fault.as_ref().is_some_and(|fault| fault.point == point) {
+            let _ = fault.take().unwrap().observed.send(());
+            return true;
+        }
+        false
+    }
 }
 
 impl CatalogOpener for Script {
     fn open(&self) -> OpenedRoute<'_> {
+        if self.fail_once(FailurePoint::Open) {
+            return Box::pin(async { Err(CallError::Transport) });
+        }
         Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn CatalogReadRoute>) })
     }
 }
@@ -53,11 +85,26 @@ impl CatalogReadRoute for Script {
                 Ok(json!({"generation": 1, "incarnation": "nonce", "noop": false}))
             });
         }
+        if method == ACK {
+            if let Some(StaleAck { code, reply_at }) = self.stale_ack.lock().unwrap().take() {
+                self.route.calls.lock().unwrap().push((method, params));
+                *self.live.lock().unwrap() = Read::Reply(self.route.generation.clone());
+                return Box::pin(async move {
+                    if let Some(at) = reply_at {
+                        tokio::time::sleep_until(at).await;
+                    }
+                    Err(CallError::Refused(code.into(), None))
+                });
+            }
+        }
         if method != INSTALL {
             return self.route.call(method, params);
         }
         assert_eq!(params, json!({}));
         self.route.calls.lock().unwrap().push((method, params));
+        if self.fail_once(FailurePoint::Read) {
+            return Box::pin(async { Err(CallError::Transport) });
+        }
         let read = self.live.lock().unwrap().clone();
         let _ = self.started.send(());
         Box::pin(async move {
@@ -94,6 +141,8 @@ impl Rig {
         let script = Script {
             live: Arc::new(Mutex::new(Read::Reply(view(0, Value::Null, vec![], &[])))),
             started,
+            stale_ack: Default::default(),
+            fail_next: Default::default(),
             route: next(1, std::slice::from_ref(&pin), vec![bytes]),
         };
         let consumer = Arc::new(Consumer {
@@ -265,6 +314,42 @@ async fn watching<T>(consumer: Arc<Consumer>, bus: FakeBus, work: impl Future<Ou
     }
 }
 
+async fn watching_with_paused_deadline<T>(
+    consumer: Arc<Consumer>,
+    bus: FakeBus,
+    slot: &'static Semaphore,
+    work: impl Future<Output = T>,
+) -> T {
+    let real_end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    // Schema validation and the guest compare the absolute call deadline to
+    // real time. Start the paused clock at the watchdog's deadline so a slow
+    // compile cannot expire the ability call on only one of the two clocks.
+    tokio::time::advance(Instant::from_std(real_end).saturating_duration_since(Instant::now()))
+        .await;
+
+    let (finished, running) = std::sync::mpsc::channel::<()>();
+    let (expire, expired) = oneshot::channel();
+    // A Tokio blocking task would prevent virtual time from advancing while
+    // the covered flow waits for its share of a stalled reconcile.
+    let watchdog = std::thread::spawn(move || {
+        if running.recv_timeout(real_end.saturating_duration_since(std::time::Instant::now()))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            let _ = expire.send(());
+        }
+    });
+    let trial = crate::ability_catalog::module_load::TEST_COMPILE_SLOT
+        .scope(slot, watching(consumer, bus, work));
+    let result = tokio::select! {
+        biased;
+        _ = expired => None,
+        result = trial => Some(result),
+    };
+    drop(finished);
+    watchdog.join().unwrap();
+    result.expect("marker watch fixture timed out in real time")
+}
+
 fn health(rig: &Rig) -> Map<String, Value> {
     let subc_protocol::session::ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),
@@ -312,6 +397,291 @@ async fn watch_refusal_health_detail_is_cleared_on_resubscribe() {
     .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn refused_watch_retries_and_reads_new_install_without_an_inbound_trigger() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(true);
+    let work = async {
+        assert!(matches!(driver.opened.recv().await, Some(None)));
+        rig.saw_read().await; // initial bus connection
+        rig.saw_read().await; // delayed startup read, still no install
+        assert_eq!(rig.methods(ACK), 0);
+        rig.ready();
+
+        rig.saw_read().await; // fallback while the watch is still refused
+        while !rig.install.installed(ROOT) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        rig.assert_applied();
+        assert_eq!(health(&rig)["ability_install_fallback_active"], true);
+        assert!(matches!(driver.opened.recv().await, Some(None)));
+
+        driver.refuse.store(false, Relaxed);
+        // The watch can have retried more than once while the package was verified.
+        while let Ok(delivery) = driver.opened.try_recv() {
+            assert!(delivery.is_none());
+        }
+        let _stream = driver.opened.recv().await.unwrap().expect("watch reopened");
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+        let reads = rig.methods(INSTALL);
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(rig.methods(INSTALL), reads, "a healthy watch must not poll");
+    };
+    tokio::select! {
+        () = bus.run(&rig.consumer) => panic!("the marker watch exited"),
+        result = tokio::time::timeout(Duration::from_secs(240), work) => {
+            result.expect("fallback did not read or the watch did not reopen");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_watch_does_one_delayed_startup_read_without_polling() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(false);
+    let work = async {
+        let _stream = driver.opened.recv().await.unwrap().expect("watch opened");
+        assert_eq!(rig.methods(INSTALL), 1);
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(rig.methods(INSTALL), 2);
+        assert!(driver.opened.try_recv().is_err());
+    };
+    tokio::select! {
+        () = bus.run(&rig.consumer) => panic!("the marker watch exited"),
+        () = work => {}
+    }
+}
+
+#[tokio::test]
+async fn stale_ack_rereads_and_acks_the_new_generation_on_the_same_trigger() {
+    for code in ["invalid_transition", "plan_stale"] {
+        let rig = Rig::new();
+        let mut stale = rig.script.route.generation.clone();
+        stale["generation"] = json!(0);
+        stale["ready"][0]["generation_id"] = json!("superseded");
+        rig.read(Read::Reply(stale));
+        *rig.script.stale_ack.lock().unwrap() = Some(StaleAck {
+            code,
+            reply_at: None,
+        });
+
+        rig.consumer
+            .reconcile_installations(Some("marker"), Instant::now() + WAIT)
+            .await
+            .unwrap_or_else(|error| panic!("{code} did not trigger a retry: {error:?}"));
+
+        let calls = rig.script.route.calls.lock().unwrap();
+        let observed: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| matches!(*method, INSTALL | ACK))
+            .cloned()
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                (INSTALL, json!({})),
+                (ACK, json!({"target":"install","generation":"superseded"})),
+                (INSTALL, json!({})),
+                (ACK, json!({"target":"install","generation":"next"})),
+            ]
+        );
+        assert!(rig.install.installed(ROOT));
+        assert_eq!(
+            rig.install.applied_snapshot().generation_id.as_deref(),
+            Some("next")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_ack_deadline_does_not_start_a_retry_read() {
+    let rig = Rig::new();
+    rig.read(Read::Reply(view(
+        0,
+        Value::Null,
+        vec![generation("superseded", "ready", &[])],
+        &[],
+    )));
+    let deadline = Instant::now() + WAIT;
+    *rig.script.stale_ack.lock().unwrap() = Some(StaleAck {
+        code: "invalid_transition",
+        reply_at: Some(deadline),
+    });
+
+    let error = rig
+        .consumer
+        .reconcile_installations(Some("marker"), deadline)
+        .await
+        .unwrap_err();
+
+    assert_eq!(rig.script.route.methods(), [INSTALL, ACK]);
+    assert_eq!(error.code, DEADLINE);
+    assert_no_pending(&rig._home);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_ticks_do_not_queue_copy_workers_behind_a_timed_out_read() {
+    const BUSY: &str = "ability_install_copy_worker_busy";
+    let rig = Rig::new();
+    rig.ready();
+    let (bus, _driver) = FakeBus::new(true);
+    let (started, running) = oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    rig.install.copies.before_prefetched_read(move || {
+        let _ = started.send(());
+        let _ = hold.recv_timeout(crate::test_support::HANG_GUARD);
+    });
+    let before = health(&rig).get(BUSY).and_then(Value::as_u64).unwrap_or(0);
+    let consumer = rig.consumer.clone();
+    let work = async move {
+        running.await.unwrap();
+        // The blocking thread keeps the paused clock from auto-advancing. Drive
+        // past the original read deadline and through three fallback attempts.
+        for _ in 0..200 {
+            if RECORDED_FAILURES.with(|failures| failures.borrow().len()) >= 4 {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(rig.methods(INSTALL), 4, "three fallback reads must run");
+        assert_eq!(rig.methods(ACK), 0);
+        assert_eq!(
+            rig.install.copies.prefetched_reads.load(Relaxed),
+            1,
+            "later ticks must not start more workers while the first holds the copy lock"
+        );
+        RECORDED_FAILURES.with(|failures| {
+            let failures = failures.borrow();
+            let reasons: Vec<_> = failures.iter().map(|error| error.code.as_str()).collect();
+            assert_eq!(reasons, [DEADLINE, BUSY, BUSY, BUSY]);
+        });
+        assert!(health(&rig)[BUSY].as_u64().unwrap() >= before + 3);
+        drop(release);
+    };
+    RECORDED_FAILURES
+        .scope(Default::default(), async {
+            tokio::select! {
+                () = bus.run(&consumer) => panic!("the marker watch exited"),
+                () = work => {}
+            }
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_watch_retries_a_busy_replayed_marker_when_the_copy_worker_exits() {
+    recovered_watch_retry(None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_watch_keeps_the_busy_refresh_pending_after_a_route_open_failure() {
+    recovered_watch_retry(Some(FailurePoint::Open)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_watch_keeps_the_busy_refresh_pending_after_a_read_failure() {
+    recovered_watch_retry(Some(FailurePoint::Read)).await;
+}
+
+async fn recovered_watch_retry(fail_first: Option<FailurePoint>) {
+    async fn next_open(driver: &mut Driver) -> Option<Delivery> {
+        // A running blocking worker prevents automatic clock advancement.
+        for _ in 0..60 {
+            if let Ok(opened) = driver.opened.try_recv() {
+                return opened;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        panic!("marker watch did not attempt to open");
+    }
+
+    let rig = Rig::new();
+    rig.ready();
+    let (bus, mut driver) = FakeBus::new(true);
+    let (started, running) = oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    rig.install.copies.before_prefetched_read(move || {
+        let _ = started.send(());
+        let _ = hold.recv_timeout(crate::test_support::HANG_GUARD);
+    });
+    let consumer = rig.consumer.clone();
+    let work = async move {
+        running.await.unwrap();
+        assert!(next_open(&mut driver).await.is_none());
+        driver.refuse.store(false, Relaxed);
+        let stream = next_open(&mut driver).await.expect("watch reopened");
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+
+        let before = RECORDED_FAILURES.with(|failures| failures.borrow().len());
+        stream.put(INSTALL_KEY, "replayed");
+        for _ in 0..8 {
+            if RECORDED_FAILURES.with(|failures| failures.borrow().len()) > before {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        RECORDED_FAILURES.with(|failures| {
+            let failures = failures.borrow();
+            assert_eq!(failures.len(), before + 1);
+            assert_eq!(failures[before].code, "ability_install_copy_worker_busy");
+        });
+        assert_eq!(rig.methods(ACK), 0);
+        let reads = rig.methods(INSTALL);
+
+        let failure = fail_first.map(|point| {
+            let (observed, failed) = oneshot::channel();
+            *rig.script.fail_next.lock().unwrap() = Some(CatalogFault { point, observed });
+            failed
+        });
+        let reads_before_retry = reads + usize::from(fail_first == Some(FailurePoint::Read));
+        release.send(()).unwrap();
+        let wait_for_install = if let Some(failure) = failure {
+            tokio::time::timeout(WAIT, failure)
+                .await
+                .expect("the deferred refresh did not run after release")
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            assert_eq!(
+                rig.methods(INSTALL),
+                reads_before_retry,
+                "the failed refresh must back off"
+            );
+            Duration::from_secs(60)
+        } else {
+            WAIT
+        };
+        tokio::time::timeout(wait_for_install, async {
+            while !rig.install.installed(ROOT) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the busy install was stranded once the watch recovered");
+        rig.assert_applied();
+        assert_eq!(
+            rig.methods(INSTALL),
+            reads_before_retry + 1,
+            "busy skips coalesce"
+        );
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(
+            rig.methods(INSTALL),
+            reads_before_retry + 1,
+            "a healthy watch must not poll"
+        );
+    };
+    RECORDED_FAILURES
+        .scope(Default::default(), async {
+            tokio::select! {
+                () = bus.run(&consumer) => panic!("the marker watch exited"),
+                () = work => {}
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn refused_watch_missed_install_is_visible_to_the_next_settings_call() {
     let rig = Rig::new();
@@ -345,17 +715,15 @@ async fn refused_watch_missed_install_is_visible_to_the_next_settings_call() {
 // package verification and commit take on the test machine.
 #[tokio::test(start_paused = true)]
 async fn refused_watch_first_flow_use_applies_before_lookup_but_needs_grant() {
-    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    static SLOT: Semaphore = Semaphore::const_new(1);
     let rig = Rig::new();
     let before = health(&rig)["ability_install_watch_refused"]
         .as_u64()
         .unwrap();
     let (bus, mut driver) = FakeBus::new(true);
-    watching(rig.consumer.clone(), bus, async {
+    watching_with_paused_deadline(rig.consumer.clone(), bus, &SLOT, async {
         refused(&mut driver, &rig, before).await;
-        let flow = crate::ability_catalog::module_load::TEST_COMPILE_SLOT
-            .scope(&SLOT, rig.flow())
-            .await;
+        let flow = rig.flow().await;
         assert_eq!(flow["outcome"], "ability_grant_required", "{flow}");
         assert!(flow.get("result").is_none());
         assert!(rig
@@ -612,14 +980,14 @@ async fn stalled_generation_read_leaves_half_the_settings_deadline_for_the_appli
 }
 
 #[cfg(ability_package_host_reviewed)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_even_if_reconnect_stalls(
 ) {
     use crate::cingulate_client::{
         desk::ConsentDesk, features::CingulateFeatures, wire, Reply, ScriptedCingulate,
     };
-    use tokio::sync::oneshot;
 
+    static SLOT: Semaphore = Semaphore::const_new(1);
     let mut rig = Rig::new();
     let consent = ScriptedCingulate::new().accept_execution_reports();
     consent.report_features(Some(CingulateFeatures {
@@ -646,7 +1014,7 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
         .as_u64()
         .unwrap();
     let (bus, mut driver) = FakeBus::new(true);
-    watching(rig.consumer.clone(), bus, async {
+    watching_with_paused_deadline(rig.consumer.clone(), bus, &SLOT, async {
         refused(&mut driver, &rig, before).await;
         rig.saw_read().await;
         let frame = use_frame();
@@ -683,24 +1051,25 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
 #[test]
 fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
     // Blocking verification, compilation and writes are awaited by the caller. They
-    // aren't independent task loops; pin those sites as well as the two loops.
-    for (source, spawns, blocking, sleeps) in [
-        (include_str!("../../marker_watch.rs"), 1, 0, 0),
-        (include_str!("../../mod.rs"), 0, 0, 0),
-        (include_str!("../mod.rs"), 0, 0, 0),
-        (include_str!("../commit.rs"), 1, 1, 1),
-        (include_str!("../stage.rs"), 0, 2, 0),
-        (include_str!("../../prefetch.rs"), 0, 2, 0),
-        (include_str!("../../module_load.rs"), 0, 1, 0),
+    // aren't independent task loops. Pin those sites and the sleeps for the
+    // delayed startup read, fallback read, watch retry, deferred copy retry and detached commit.
+    for (source, spawns, blocking, sleeps, sleeps_until) in [
+        (include_str!("../../marker_watch.rs"), 1, 0, 2, 1),
+        (include_str!("../../mod.rs"), 0, 0, 0, 0),
+        (include_str!("../mod.rs"), 0, 0, 0, 0),
+        (include_str!("../commit.rs"), 1, 1, 1, 0),
+        (include_str!("../stage.rs"), 0, 1, 0, 1),
+        (include_str!("../../prefetch.rs"), 0, 2, 0, 0),
+        (include_str!("../../module_load.rs"), 0, 1, 0, 0),
     ] {
         let code: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(code.matches("spawn(").count(), spawns);
         assert_eq!(code.matches("spawn_blocking(").count(), blocking);
         assert_eq!(code.matches("sleep(").count(), sleeps);
+        assert_eq!(code.matches("sleep_until(").count(), sleeps_until);
         for extra in [
             "interval(",
             "interval_at(",
-            "sleep_until(",
             "spawn_local(",
             "JoinSet::",
             "DelayQueue::",

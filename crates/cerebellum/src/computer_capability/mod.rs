@@ -113,7 +113,7 @@ mod app_use;
 mod app_use_approval;
 pub mod cursor;
 mod element_actions;
-mod fronting;
+pub(crate) mod fronting;
 #[cfg(test)]
 mod fronting_tests;
 pub mod image_freshness;
@@ -134,13 +134,19 @@ mod held_input;
 pub(crate) mod keystrokes;
 mod open_app;
 #[cfg(test)]
+pub(crate) use open_app::finalize_open_app_audit;
+#[cfg(test)]
 mod open_app_tests;
 mod operator_apps;
 mod web_replace;
 #[cfg(all(test, windows))]
 mod windows_app_state_tests;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+mod windows_desk_source;
 #[cfg(windows)]
 pub(crate) mod windows_identity;
+#[cfg(windows)]
+mod windows_source;
 #[doc(hidden)]
 pub use operator_apps::development_build_snapshot;
 pub use operator_apps::{ExecutableReader, ProgramLocationUnreadable};
@@ -597,9 +603,7 @@ where
     serializer: serialize::Serializer,
     /// Whether input this plane posted may still be held down.
     held_input: Arc<held_input::HeldInput>,
-    /// Startup-only readings, retained so a grant made while running cannot
-    /// silently enable dispatch before the module has restarted.
-    permissions: cerebellum_computer::platform::PermissionLivenessReport,
+    permissions: permissions::CallPermissions,
     #[cfg(target_os = "linux")]
     linux_session: Option<Arc<linux::LinuxSession>>,
     /// The capture backend type a pixel-returning row will capture with. No
@@ -738,7 +742,7 @@ where
             audit: Arc::new(StdMutex::new(audit)),
             serializer: serialize::Serializer::default(),
             held_input: Arc::default(),
-            permissions: crate::default_computer_context().startup.permissions,
+            permissions: permissions::CallPermissions::at_startup(),
             #[cfg(target_os = "linux")]
             linux_session: None,
             capture_backend: std::marker::PhantomData,
@@ -778,13 +782,12 @@ where
         }
     }
 
-    /// Supply the immutable startup readings used for call-time admission.
-    /// Tests inject readings here instead of depending on the host's TCC state.
+    /// Supply fixed readings instead of using the host's permission probes.
     pub fn with_permission_liveness(
         mut self,
         permissions: cerebellum_computer::platform::PermissionLivenessReport,
     ) -> Self {
-        self.permissions = permissions;
+        self.permissions = permissions::CallPermissions::fixed(permissions);
         self
     }
 
@@ -1059,15 +1062,17 @@ where
         let settings = self.app_use.settings_for_call();
         #[cfg(not(target_os = "linux"))]
         let app_use = self.app_use.approved_mode(settings, &context.cancel).await;
-        // Before target lookup, consent or any platform work: offering a tool
-        // does not imply the startup permission readings allow it to execute.
-        let startup_refusal = if self.uses_linux_semantics() {
+        // Offering a tool does not imply OS permission to execute it. Check
+        // before target lookup or consent for the action.
+        let permission_refusal = if self.uses_linux_semantics() {
             // Linux already checked permissions against the current session.
             None
         } else {
-            permissions::refusal(capability.capability(), &self.permissions)
+            self.permissions
+                .refusal(capability.capability(), &self.serializer.permits)
+                .await
         };
-        if let Some(reply) = startup_refusal {
+        if let Some(reply) = permission_refusal {
             let reply = match capability.0 {
                 Served::Type | Served::Keys => {
                     synthetic_wire_envelope(keystrokes::refused_before_posting(reply))
@@ -2468,26 +2473,28 @@ where
         };
         let source = self.app_state_source.clone();
         let lookup = self.operator_lookup(context.management, &context.consent.caller);
-        let mut listed = tokio::task::spawn_blocking(move || {
-            let start = std::time::Instant::now();
-            let mut running = source.running_apps()?;
-            let mut installed = source
-                .installed_apps(std::time::Duration::from_secs(2).saturating_sub(start.elapsed()));
-            // The applications no agent may use are left out of the list
-            // rather than refusing all of it.
-            running.retain(|app| !lookup.running_app_hidden(app));
-            installed
-                .apps
-                .retain(|app| !operator_apps::installed_app_blocked(app));
-            let filter = filter.as_deref();
-            running.retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
-            installed
-                .apps
-                .retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
-            Ok::<_, AppStateReadError>((running, installed))
-        })
-        .await
-        .unwrap_or(Err(AppStateReadError::Unreadable));
+        #[cfg(windows)]
+        let scheduling_hint = filter.clone();
+        let mut listed = target_resolution::read_inventory(
+            source,
+            #[cfg(windows)]
+            scheduling_hint,
+            move |mut running, mut installed| {
+                // The applications no agent may use are left out of the list
+                // rather than refusing all of it.
+                running.retain(|app| !lookup.running_app_hidden(app));
+                installed
+                    .apps
+                    .retain(|app| !operator_apps::installed_app_blocked(app));
+                let filter = filter.as_deref();
+                running.retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
+                installed
+                    .apps
+                    .retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
+                (running, installed)
+            },
+        )
+        .await;
         if let (Some(picks), Ok((running, installed))) =
             (&context.consent.ability_apps, &mut listed)
         {

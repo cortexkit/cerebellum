@@ -67,6 +67,23 @@ run_mac_clippy() {
     cargo clippy --locked -p cerebellum --example app_use_desk_probe --features desk-probe -- -D warnings
 }
 
+run_mac_desk_probe_build() {
+  local package probe=0
+  for package in "${packages[@]+${packages[@]}}"; do
+    case "$package" in cerebellum|cerebellum-computer|cerebellum-macos) probe=1 ;; esac
+  done
+  if [ "$probe" -eq 0 ]; then
+    echo '==> SKIP: desk-probe lib test build (no touched probe package)'
+    return 0
+  fi
+  # The probe timing tests compile only with the desk-probe feature on
+  # macOS, so no other phase builds them. This build-only step fails the
+  # gate on a stale fixture without running the probe, which needs a
+  # person-present desk.
+  run_phase "cargo test --locked -p cerebellum --features desk-probe --lib --no-run (macOS)" \
+    cargo test --locked -p cerebellum --features desk-probe --lib --no-run || return 1
+}
+
 run_linux_part() {
   # Exit 200 means the build server refused the job before starting it (for
   # example when it is full): nothing ran, so asking again is safe. Any other

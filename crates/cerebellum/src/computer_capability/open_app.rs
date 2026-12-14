@@ -9,7 +9,9 @@ use cerebellum_computer::app_state::source::OpenAppError;
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::config::AppUse;
+use cerebellum_core::journal::DispatchCommitmentToken;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(windows))]
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -92,6 +94,19 @@ where
             return Box::pin(self.serve_linux_open_app(session, request, context)).await;
         }
         let source = self.app_state_source.clone();
+        #[cfg(windows)]
+        let listed = {
+            let start = std::time::Instant::now();
+            let target = request.target.clone();
+            super::windows_source::read_installed(move || {
+                source.installed_apps_for_open_app(
+                    super::windows_source::INVENTORY_BOUND.saturating_sub(start.elapsed()),
+                    &target,
+                )
+            })
+            .await
+        };
+        #[cfg(not(windows))]
         let listed =
             tokio::task::spawn_blocking(move || source.installed_apps(Duration::from_secs(2)))
                 .await
@@ -199,7 +214,7 @@ where
             .await
         {
             Ok(admission) => admission,
-            Err(refusal) => return AppRefusal::Consent(refusal).reply(&app.bundle_identity),
+            Err(refusal) => return open_app_consent_refusal(refusal, &app.bundle_identity),
         };
         if let Some(locked) = self.locked_after_wait(admission.waited, &admission) {
             return locked;
@@ -226,9 +241,19 @@ where
             return json!({"outcome":"consent_unavailable", "remedy":"the application changed after approval; retry to approve its current signer"});
         }
         if context.cancel.is_cancelled() {
-            return json!({"outcome":"cancelled"});
+            return cancelled_before_dispatch();
         }
         let work = super::quarantine::CallWork::current();
+        #[cfg(windows)]
+        let resume_gate = (native_windows_app(&app) && running.is_none() && request.url.is_none())
+            .then(|| {
+                Arc::new(windows::ResumeGate::prepare(
+                    work.terminal.clone(),
+                    context.cancel.clone(),
+                ))
+            });
+        #[cfg(windows)]
+        let guarded_windows_launch = resume_gate.is_some();
         let conversation_key = context.identity.conversation_key.clone();
         let token = {
             use cerebellum_computer::audit::{
@@ -248,11 +273,18 @@ where
                 Ok(reservation) => reservation,
                 Err(_) => return read_audit_unavailable_reply(),
             };
-            // The computer gate point for a launch: once the call has been
-            // answered, no application is opened.
+            // Audit the launch before entering the platform. For a new native
+            // Windows launch, a second boundary protects the suspended child's
+            // transition to a runnable application.
             if !work.begin_mutation() {
-                let _ = audit
-                    .finalize_rejected(reservation, br#"{"outcome":"dispatch_stopped"}"#.to_vec());
+                let summary: &[u8] = br#"{"outcome":"dispatch_stopped"}"#;
+                #[cfg(windows)]
+                let summary = if guarded_windows_launch {
+                    &br#"{"outcome":"dispatch_stopped","detail":{"dispatched":false,"step":"dispatch"}}"#[..]
+                } else {
+                    summary
+                };
+                let _ = audit.finalize_rejected(reservation, summary.to_vec());
                 return super::quarantine::stopped_before_dispatch_reply();
             }
             let dispatch =
@@ -282,7 +314,9 @@ where
             self.fronting_admission(&context.consent, false).mode == AppUse::Background;
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
-        let opened = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        let launch_resume_gate = resume_gate.clone();
+        let open = move || {
             let _ax = launch_work.bound_ax();
             #[cfg(windows)]
             let foreground =
@@ -308,10 +342,20 @@ where
                     // immediately before dispatch, just as the signer is rechecked.
                     let schemes = source.bundle_url_schemes(&launching).unwrap_or_default();
                     if admit_url(url, &schemes, &launching.bundle_identity).is_err() {
+                        #[cfg(windows)]
+                        cerebellum_windows::desk_note!(
+                            "launch.pre_create",
+                            "URL revalidation refused"
+                        );
                         return Err(OpenAppError::Failed);
                     }
                 }
                 if let Some(process) = running {
+                    #[cfg(windows)]
+                    cerebellum_windows::desk_note!(
+                        "launch.pre_create",
+                        "target already running; no creation requested"
+                    );
                     // A URL is still an instruction when the app is running. Bind
                     // delivery to the selected path and generation, and disclose
                     // any replacement instead of claiming it was already running.
@@ -325,6 +369,10 @@ where
                 // out of history, while still counting a worker failure after the
                 // platform was asked to open the app as a real launch attempt.
                 launch_started.store(true, Ordering::Release);
+                #[cfg(windows)]
+                if let Some(gate) = launch_resume_gate.as_deref() {
+                    return source.open_app_with_resume_gate(&launching, bounds, gate);
+                }
                 if let Some(url) = url {
                     source.open_app_url(&launching, &url, bounds)
                 } else {
@@ -347,9 +395,17 @@ where
             #[cfg(not(windows))]
             let changed: Option<super::fronting::Fronting> = None;
             (opened, changed)
-        })
-        .await
-        .unwrap_or((Err(OpenAppError::Failed), None));
+        };
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        let open = cerebellum_windows::desk_trace::carry(open);
+        #[cfg(windows)]
+        let opened = cerebellum_windows::desk_step!(
+            "launch.worker.join",
+            tokio::task::spawn_blocking(open).await
+        );
+        #[cfg(not(windows))]
+        let opened = tokio::task::spawn_blocking(open).await;
+        let opened = opened.unwrap_or((Err(OpenAppError::Failed), None));
         let (opened, foreground_change) = opened;
         let mut observation = Observation::default();
         match &opened {
@@ -377,12 +433,36 @@ where
                 | OpenAppError::ElevationRequired
                 | OpenAppError::IdentityMismatch,
             ) => {}
+            #[cfg(windows)]
+            Err(
+                OpenAppError::StoppedBeforeResume
+                | OpenAppError::ResumeFailed
+                | OpenAppError::ResumeOutcomeUnknown
+                | OpenAppError::PendingReap,
+            ) => {}
         }
         let mut reply = match opened {
             Ok(opened) => json!({
                 "outcome": if opened.already_running { "already_running" } else if opened.has_window { "launched" } else { "launched_no_window" },
                 "pid": opened.pid, "has_window": opened.has_window, "frontmost": opened.frontmost,
             }),
+            #[cfg(windows)]
+            Err(OpenAppError::TimedOut) if guarded_windows_launch => json!({
+                "outcome":"launch_failed", "detail":{"dispatched":false},
+                "remedy":"The launch deadline expired before the application could run. This launch did not run the application."
+            }),
+            #[cfg(windows)]
+            Err(OpenAppError::Failed)
+                if guarded_windows_launch
+                    && !resume_gate
+                        .as_deref()
+                        .is_some_and(windows::ResumeGate::resume_may_have_run) =>
+            {
+                json!({
+                    "outcome":"launch_failed", "detail":{"dispatched":false},
+                    "remedy":"The application could not be opened safely. This launch did not run the application."
+                })
+            }
             Err(OpenAppError::TimedOut) => {
                 let wait_ms = bounds.process_timeout.as_millis();
                 #[cfg(target_os = "windows")]
@@ -409,11 +489,34 @@ where
                 "outcome":"launch_failed", "detail":{"reason":"target_elevated"},
                 "remedy":"The application requires elevation. Nothing was started."
             }),
+            #[cfg(windows)]
+            Err(OpenAppError::IdentityMismatch) if guarded_windows_launch => {
+                crate::terminal_arbiter::windows_launch::image_refusal_reply()
+            }
             Err(OpenAppError::IdentityMismatch) => json!({
                 "outcome":"launch_failed", "detail":{"reason":"identity_indeterminate"},
                 "remedy":"The launched application identity could not be confirmed. A process may have started; use list_apps before retrying."
             }),
+            #[cfg(windows)]
+            Err(OpenAppError::StoppedBeforeResume) => cancelled_before_dispatch(),
+            #[cfg(windows)]
+            Err(OpenAppError::ResumeFailed) => {
+                crate::terminal_arbiter::windows_launch::resume_failure_reply()
+            }
+            #[cfg(windows)]
+            Err(OpenAppError::ResumeOutcomeUnknown) => {
+                crate::terminal_arbiter::unknown_open_app_dispatch_reply()
+            }
+            #[cfg(windows)]
+            Err(OpenAppError::PendingReap) => json!({
+                "outcome":"launch_failed", "detail":{"reason":"pending_reap", "dispatched":false},
+                "remedy":"The launcher is still waiting for rejected children to exit. No new application was started."
+            }),
         };
+        #[cfg(windows)]
+        let exit_unconfirmed = resume_gate
+            .as_deref()
+            .is_some_and(windows::ResumeGate::exit_unconfirmed);
         // Foreground mode brings the opened application to the front through
         // the same one-way front and guards every action uses: once a running
         // application is found, or a launch reports its first window. The
@@ -479,21 +582,107 @@ where
                 }
             }
         }
-        // Only app and outcome go into the journal: no path, window content,
-        // request text, pid or frontmost state is copied there.
-        let summary = json!({"app":{"name":app.name,"bundle_identity":app.bundle_identity},"outcome":reply["outcome"]});
-        if cerebellum_computer::audit::lock_audit(&self.audit)
-            .finalize_dispatched(
-                token,
-                serde_json::to_vec(&summary).expect("JSON summary"),
-                Vec::new(),
-            )
-            .is_err()
-        {
-            reply = json!({"outcome":"audit_unavailable", "remedy":"the application may have launched, but its outcome could not be journaled; list_apps before retrying"});
+        if native_windows_app(&app) && opened.as_ref().is_ok_and(|opened| !opened.already_running) {
+            let limit =
+                "On Windows, apps opened this way close when Browser and Computer Use restarts.";
+            reply["launch_note"] = json!(match reply["launch_note"].as_str() {
+                Some(note) => format!("{note}\n{limit}"),
+                None => limit.to_owned(),
+            });
         }
+        // Record app, outcome and resume evidence, not the path,
+        // window content, request text, PID or frontmost state.
+        let summary = json!({"app":{"name":app.name,"bundle_identity":app.bundle_identity},"outcome":reply["outcome"]});
+        #[cfg(windows)]
+        let summary = {
+            let mut summary = summary;
+            // A cancellation can still win after the audit row is finalized.
+            // Record the resume evidence regardless of whether stop has won yet.
+            if let Some(gate) = &resume_gate {
+                summary["detail"] =
+                    json!({"dispatched": gate.resume_may_have_run(), "step": "dispatch"});
+            }
+            if exit_unconfirmed {
+                crate::terminal_arbiter::windows_launch::mark_exit_unconfirmed(&mut summary);
+            }
+            summary
+        };
+        #[cfg(not(windows))]
+        let exit_unconfirmed = false;
+        finalize_open_app_audit(&self.audit, token, summary, &mut reply, exit_unconfirmed);
         admission.decorate(&mut reply);
         reply
+    }
+}
+
+pub(crate) fn finalize_open_app_audit<R: Redactor, T: SeverityTaxonomy, S: JournalStorage>(
+    audit: &cerebellum_computer::audit::SharedAudit<R, T, S>,
+    token: DispatchCommitmentToken,
+    summary: Value,
+    reply: &mut Value,
+    exit_unconfirmed: bool,
+) {
+    if let Some(dispatched) = summary["detail"]["dispatched"].as_bool() {
+        reply["detail"]["dispatched"] = json!(dispatched);
+    }
+    if exit_unconfirmed {
+        reply["detail"]["exit_confirmed"] = json!(false);
+    }
+    if cerebellum_computer::audit::lock_audit(audit)
+        .finalize_dispatched(
+            token,
+            serde_json::to_vec(&summary).expect("JSON summary"),
+            Vec::new(),
+        )
+        .is_err()
+    {
+        let remedy = if reply["detail"]["dispatched"] == false {
+            "The application was not resumed, but the result could not be journaled; list_apps before retrying."
+        } else {
+            "the application may have launched, but its outcome could not be journaled; list_apps before retrying"
+        };
+        let mut failure = json!({"outcome":"audit_unavailable", "remedy":remedy});
+        for field in ["dispatched", "exit_confirmed"] {
+            if let Some(value) = reply["detail"][field].as_bool() {
+                failure["detail"][field] = json!(value);
+            }
+        }
+        if reply["effect_status"] == "effect_indeterminate" {
+            failure["effect_status"] = json!("effect_indeterminate");
+        }
+        *reply = failure;
+    }
+}
+
+fn open_app_consent_refusal(refusal: ConsentRefusal, bundle_identity: &str) -> Value {
+    if refusal == ConsentRefusal::Cancelled {
+        cancelled_before_dispatch()
+    } else {
+        AppRefusal::Consent(refusal).reply(bundle_identity)
+    }
+}
+
+pub(super) fn cancelled_before_dispatch() -> Value {
+    json!({"outcome":"cancelled", "detail":{"dispatched":false}})
+}
+
+#[cfg(test)]
+#[test]
+fn windows_launch_open_app_cancel_bodies_mark_no_dispatch_before_egress() {
+    let queued = super::serialize::queued_refusal(
+        super::servable("computer.open_app").unwrap(),
+        &json!({}),
+        ConsentRefusal::Cancelled,
+    );
+    let consent = open_app_consent_refusal(ConsentRefusal::Cancelled, "test app");
+    for reply in [queued, consent] {
+        assert_eq!(reply["outcome"], "cancelled", "{reply}");
+        assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
+        cerebellum_computer::platform::vocabulary::validate_capability_result(
+            "computer.open_app",
+            &reply,
+        )
+        .unwrap();
     }
 }
 

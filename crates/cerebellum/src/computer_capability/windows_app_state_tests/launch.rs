@@ -182,10 +182,13 @@ async fn owned_launch(target: &str, handoff: bool) {
         target
     );
     if !target.starts_with("win-package:") {
-        assert!(!cerebellum_windows::retain_image_process(pid)
+        assert!(cerebellum_windows::retain_image_process(pid)
             .unwrap()
             .in_job()
             .unwrap());
+        assert!(reply["launch_note"].as_str().unwrap().ends_with(
+            "On Windows, apps opened this way close when Browser and Computer Use restarts."
+        ));
     }
     if handoff {
         let path = cerebellum_windows::retain_image_process(pid)
@@ -203,7 +206,7 @@ async fn owned_launch(target: &str, handoff: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires a stopped signed Win32 fixture with a per-user Start-menu shortcut and a job that permits breakaway"]
+#[ignore = "requires a stopped signed Win32 fixture with a per-user Start-menu shortcut and a runner in a job"]
 async fn native_win32_launch_binds_a_process_and_scoped_read() {
     owned_launch(&required("CK_WINDOWS_LAUNCH_WIN32"), false).await;
 }
@@ -215,13 +218,13 @@ async fn native_package_launch_binds_the_hosted_owner_and_scoped_read() {
 }
 
 #[tokio::test]
-#[ignore = "requires a stopped signed launcher that exits after creating a same-principal child with a different image path"]
+#[ignore = "requires a runner in a job and a stopped signed launcher that exits after creating a same-principal child with a different image path"]
 async fn native_same_principal_handoff_returns_the_window_owners_pid() {
     owned_launch(&required("CK_WINDOWS_LAUNCH_HANDOFF"), true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires a stopped signed launcher stub that starts a same-publisher child with a different OriginalFilename"]
+#[ignore = "requires a runner in a job and a stopped signed launcher stub that starts a same-publisher child with a different OriginalFilename"]
 async fn native_different_principal_child_remains_ungranted() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_WRONG_CHILD_STUB");
@@ -239,7 +242,7 @@ async fn native_different_principal_child_remains_ungranted() {
 }
 
 #[tokio::test]
-#[ignore = "requires a stopped signed shortcut fixture whose manifest requests elevation; UAC enabled"]
+#[ignore = "requires a runner in a job and a stopped signed shortcut fixture whose manifest requests elevation; UAC enabled"]
 async fn native_elevation_required_creates_no_process() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_ELEVATED");
@@ -356,7 +359,7 @@ impl Drop for OwnedChild {
 }
 
 #[tokio::test]
-#[ignore = "requires a signed windowless launch fixture and a separate signed GUI fixture executable"]
+#[ignore = "requires a runner in a job, a signed windowless launch fixture, and a separate signed GUI fixture executable"]
 async fn native_unrelated_window_during_wait_does_not_receive_the_grant() {
     desktop();
     let target = required("CK_WINDOWS_LAUNCH_WINDOWLESS");
@@ -385,6 +388,9 @@ async fn native_unrelated_window_during_wait_does_not_receive_the_grant() {
     };
     let (reply, child) = tokio::join!(open(&planes, &target), introduce_other);
     assert_eq!(reply["outcome"], "launched_no_window", "{reply}");
+    assert!(reply["launch_note"].as_str().unwrap().ends_with(
+        "On Windows, apps opened this way close when Browser and Computer Use restarts."
+    ));
     assert_ne!(reply["pid"], child.0.id(), "{reply}");
     scoped_read(&planes, &other, 1).await;
 }
@@ -446,6 +452,7 @@ async fn windows_foreground_open_is_unavailable_with_all_windows_review_keys() {
     }
     let reply = wire(&planes, "open_app", json!({"target":target})).await;
     assert_eq!(reply["outcome"], "already_running", "{reply}");
+    assert!(reply.get("launch_note").is_none(), "{reply}");
     assert_eq!(
         reply["fronting"],
         json!({

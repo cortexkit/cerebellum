@@ -131,6 +131,108 @@ fn permission_states_never_change_serialized_tool_definitions() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn missing_startup_input_permissions_recover_on_a_later_call() {
+    use super::{
+        computer_audit, permissions::CallPermissions, servable, ComputerPlane, ServeContext,
+    };
+    use cerebellum_computer::{capture::InMemoryCaptureBackend, platform::TargetResolution};
+    use cerebellum_core::{clock::FakeClock, journal::JournalIdentity};
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct MissingTarget;
+    impl crate::management::TargetResolver for MissingTarget {
+        fn resolve(&self, _identity: &str) -> TargetResolution {
+            TargetResolution::NotRunning
+        }
+    }
+
+    let result = |service, liveness| PermissionProbeResult {
+        service,
+        liveness,
+        responsible_process: "ck-cerebellum".into(),
+        off_main: true,
+    };
+    let startup = PermissionLivenessReport::from_results([
+        result(
+            PermissionService::Accessibility,
+            PermissionLiveness::Unavailable,
+        ),
+        result(
+            PermissionService::InputMonitoring,
+            PermissionLiveness::Unavailable,
+        ),
+        result(PermissionService::PostEvent, PermissionLiveness::Live),
+    ]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut plane = ComputerPlane::<InMemoryCaptureBackend, _, _, _>::new(
+        computer_audit(crate::JournalPersistence::Isolated).unwrap(),
+    );
+    plane.permissions = CallPermissions::fixed(startup).with_refresh("ck-cerebellum".into(), {
+        let reads = reads.clone();
+        move |services| {
+            assert_eq!(services.len(), 2);
+            assert!(services.contains(&PermissionService::Accessibility));
+            assert!(services.contains(&PermissionService::InputMonitoring));
+            let liveness = match reads.fetch_add(1, Ordering::SeqCst) {
+                0 => PermissionLiveness::Unavailable,
+                _ => PermissionLiveness::Live,
+            };
+            services
+                .iter()
+                .map(|&service| result(service, liveness))
+                .collect()
+        }
+    });
+    #[cfg(any(target_os = "macos", windows))]
+    let plane = plane.with_session_lock_for_test(Some(false));
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "no probe at construction");
+
+    let management = Arc::new(crate::management::ManagementPlane::new(Arc::new(
+        MissingTarget,
+    )));
+    let clock = FakeClock::new();
+    for expected in ["permission_missing", "not_running", "not_running"] {
+        let reply = Box::pin(plane.serve(
+            servable("computer.type").unwrap(),
+            &json!({"target":"com.example.PermissionProbeNotInstalled", "text":"hello"}),
+            ServeContext {
+                cancel: crate::CancelHandle::for_uninterruptible_probe(),
+                grantee: "project-1",
+                identity: JournalIdentity {
+                    witness: cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+                    principal: "prefrontal".into(),
+                    conversation_key: "conversation-1".into(),
+                    agent_project_id: "project-1".into(),
+                    session_kind: cerebellum_core::identity::SessionKind::Primary,
+                    origin: Default::default(),
+                    computer_order: None,
+                },
+                management: &management,
+                consent: crate::computer_grants::ConsentContext::without_carrier(
+                    crate::computer_grants::GrantCaller::new(
+                        "conversation-1".into(),
+                        "project-1".into(),
+                        false,
+                    ),
+                ),
+                clock: &clock,
+                now_ms: 10,
+            },
+            |_| panic!("a type request must not capture an image"),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(reply["outcome"], expected, "{reply}");
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "stop probing once live");
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod wire {
     use super::*;
@@ -311,7 +413,12 @@ mod wire {
                         "screen_recording" => "Screen Recording",
                         _ => panic!("unknown permission {permission}"),
                     };
-                    assert_eq!(remedy, format!("On macOS, grant {label} to ck-cerebellum in System Settings > Privacy & Security, then restart cerebellum; permission readings are taken only at startup"));
+                    let next_step = if permission == "screen_recording" {
+                        "restart cerebellum; permission readings are taken only at startup"
+                    } else {
+                        "retry; restart cerebellum if the permission is still unavailable"
+                    };
+                    assert_eq!(remedy, format!("On macOS, grant {label} to ck-cerebellum in System Settings > Privacy & Security, then {next_step}"));
                 }
             }
             if action == "type" || action == "keys" {

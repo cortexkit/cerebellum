@@ -6,7 +6,7 @@ use crate::computer_grants::tests::{
 };
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::MonotonicClock;
-use subc_protocol::scope::{ScopeKind, ScopeStamp};
+use subc_protocol::scope::{ScopeKind, ScopeStamp, ScopeStatus};
 
 const SCOPE_REF: &str = "scope:takeover-worker";
 
@@ -229,4 +229,24 @@ async fn older_watcher_retires_timed_takeover_approval_at_reported_ended_epoch()
         .expect("watcher finished after the ended answer")
         .unwrap();
     assert_eq!(fixture.approvals(), 0);
+}
+
+#[tokio::test]
+async fn ending_timed_takeover_retires_watched_epoch_despite_lower_reported_epoch() {
+    let mut fixture = Fixture::new().await;
+    fixture.bind(6, 2).await;
+    fixture.approve(6).await;
+    assert_eq!(fixture.approvals(), 1);
+
+    let watched = scope_watch::ScopeKey::from_stamp(&Fixture::stamp(2));
+    let answer = scope_watch::DescribeAnswer {
+        status: ScopeStatus::Ended,
+        scope_epoch: Some(1),
+        owner_synced: true,
+        owner_configured: true,
+    };
+    // The watcher rejects this answer, so call the purge helper directly.
+    scope_watch::end_timed_takeover(&fixture.planes, &watched, Some(&answer));
+
+    assert_eq!(fixture.approvals(), 0, "the watched epoch must be purged");
 }

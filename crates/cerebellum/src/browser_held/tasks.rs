@@ -2,7 +2,8 @@
 
 use super::*;
 use journal::call_records::{
-    BrowserResume, CallRecords, ScopeIdentity, CACHE_MAX_BYTES, CACHE_MAX_REPLIES,
+    BrowserResume, CallRecords, DispatchEvidence as CallDispatchEvidence, ScopeIdentity,
+    CACHE_MAX_BYTES, CACHE_MAX_REPLIES,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -71,7 +72,7 @@ impl Drop for SettlementGuard {
                 &self.key.0,
                 &self.key.1,
                 reply,
-                false,
+                CallDispatchEvidence::default(),
                 wall_clock_ms(),
             );
         }
@@ -135,10 +136,13 @@ impl Tasks {
             reply.header.ty = FrameType::Response;
             reply.body =
                 serde_json::to_vec(&json!({"outcome":"not_started","reason":"cancelled"})).unwrap();
-            let _ =
-                planes
-                    .calls
-                    .finish_browser_request(&key.0, &key.1, reply, false, wall_clock_ms());
+            let _ = planes.calls.finish_browser_request(
+                &key.0,
+                &key.1,
+                reply,
+                CallDispatchEvidence::default(),
+                wall_clock_ms(),
+            );
             return;
         }
         let Some(job) = state.jobs.get_mut(&key) else {
@@ -327,19 +331,19 @@ async fn execute(
     call_key: &str,
     resume: BrowserResume,
     cancel: &CancelHandle,
-) -> (Frame, bool) {
+) -> (Frame, CallDispatchEvidence) {
     if !still_live(planes, &resume) {
         let mut reply = resume.frame;
         reply.header.ty = FrameType::Response;
         reply.body=serde_json::to_vec(&json!({"outcome":"not_started","detail":{"consent":"approved","ask_id":resume.ask_id},"remedy":"Approved; call again to run it."})).unwrap();
-        return (reply, false);
+        return (reply, CallDispatchEvidence::default());
     }
     if cancel.is_cancelled() {
         let mut reply = resume.frame;
         reply.header.ty = FrameType::Response;
         reply.body =
             serde_json::to_vec(&json!({"outcome":"not_started","reason":"cancelled"})).unwrap();
-        return (reply, false);
+        return (reply, CallDispatchEvidence::default());
     }
     let (writer, mut replies) = mpsc::channel(16);
     let address = (
@@ -381,19 +385,19 @@ async fn execute(
             _ = &mut receive => {}
         }
     }
-    let dispatched = context
-        .dispatch
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|(witness, gate)| {
-            witness.committed() || gate.load(std::sync::atomic::Ordering::Acquire)
-        });
+    let evidence = context.dispatch.lock().unwrap().as_ref().map_or_else(
+        CallDispatchEvidence::default,
+        |(witness, gate)| CallDispatchEvidence {
+            committed: witness.committed(),
+            gate_dispatched: gate.load(std::sync::atomic::Ordering::Acquire),
+            ..CallDispatchEvidence::default()
+        },
+    );
     let reply = terminal.unwrap_or_else(|| {
         let mut reply = resume.frame;
         reply.header.ty = FrameType::Response;
         reply.body = serde_json::to_vec(&json!({"outcome":"outcome_unknown"})).unwrap();
         reply
     });
-    (reply, dispatched)
+    (reply, evidence)
 }

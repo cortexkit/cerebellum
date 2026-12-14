@@ -14,6 +14,8 @@ pub mod pointer_sensitivity;
 pub mod render;
 pub mod session;
 pub mod source;
+#[cfg(any(windows, test))]
+pub(crate) mod suspended_launch;
 
 use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
 

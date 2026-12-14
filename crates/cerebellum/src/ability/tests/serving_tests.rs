@@ -81,6 +81,7 @@ impl StatusSource for Data {
         Ok(SourceRead {
             containers: self.containers.clone(),
             time_zone: self.zone.clone(),
+            omitted: 0,
             records: self
                 .items
                 .iter()

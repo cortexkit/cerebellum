@@ -2858,27 +2858,6 @@ impl BrowserSessions {
         }
     }
 
-    /// Wait for another thread's teardown of this route to finish. This joins
-    /// a teardown, so it recovers a poisoned lock like the teardown does. A
-    /// session whose custody shutdown had to leave held never leaves the
-    /// route, so that ends the wait too.
-    pub fn wait_until_inactive(&self, route_key: &str) {
-        let mut registry = recovered(self.registry());
-        loop {
-            let Some(cell) = registry
-                .routes
-                .get(route_key)
-                .and_then(|route| route.active.as_ref())
-            else {
-                return;
-            };
-            if recovered(cell.meta()).lifecycle == Lifecycle::CustodyHeld {
-                return;
-            }
-            registry = recovered(registry.wait(&self.registry.1));
-        }
-    }
-
     /// Poison the session registry's lock by panicking on a thread that holds
     /// it, so tests can drive every entry point over a poisoned lock.
     #[doc(hidden)]
@@ -3421,67 +3400,6 @@ impl BrowserSessions {
         }
     }
 
-    /// Tear down every session whose browser has exited on its own, after
-    /// running the write backstop on each.
-    ///
-    /// Asks each browser's exit probe, which never waits for a call in
-    /// progress. A browser without a probe is checked through its driver slot
-    /// only when that slot is free; a busy one is looked at on the next sweep,
-    /// and its call in progress fails on its own if the browser is gone.
-    ///
-    /// A session with an operation still pending is skipped and revisited on
-    /// the next sweep: its teardown would wait for that operation, and one
-    /// session's stuck operation must not stall the sweep for every other.
-    pub fn observe_exits_all(&self, config: &BrowserConfig) {
-        for cell in self.active_cells_recovering() {
-            self.write_backstop(&cell);
-            let backstop_fired = {
-                let meta = recovered(cell.meta());
-                if meta.lifecycle != Lifecycle::Ready
-                    || (meta.terminal.is_some() && !meta.backstop_fired)
-                {
-                    continue;
-                }
-                meta.backstop_fired
-            };
-            // A browser the backstop killed is gone whatever its probe says.
-            let exited = (backstop_fired && self.cell_killed(&cell))
-                || match cell.exit_probe.get() {
-                    Some(probe) => probe.generation_gone(),
-                    None => cell.try_driver().is_some_and(|driver| {
-                        driver
-                            .as_ref()
-                            .is_some_and(|process| process.generation_gone())
-                    }),
-                };
-            if !exited {
-                continue;
-            }
-            {
-                // Checked and recorded under the same meta lock: with no
-                // operation pending and the terminal set, none can be
-                // admitted, so the teardown below never waits on one.
-                let mut meta = recovered(cell.meta());
-                if meta.lifecycle != Lifecycle::Ready
-                    || meta.pending_operations != 0
-                    || (meta.terminal.is_some() && !meta.backstop_fired)
-                {
-                    continue;
-                }
-                meta.terminal
-                    .get_or_insert(BrowserSessionTerminalOutcome::BrowserCrashed);
-            }
-            cell.notify();
-            // The collected session itself, not whatever the route holds
-            // now, so a session that replaced it is not torn down.
-            self.finish_teardown(
-                &cell,
-                BrowserSessionTerminalOutcome::BrowserCrashed,
-                configured_grace(config),
-            );
-        }
-    }
-
     /// End a ready session one of whose CDP commands has run past its own cap
     /// plus the backstop slack, whoever holds the driver lock. Such a command
     /// is a write blocked on a wedged pipe, so nothing is sent over that pipe:
@@ -3508,12 +3426,6 @@ impl BrowserSessions {
         cell.notify();
         if !self.kill_cell(cell, false) {
             self.hold_custody(cell, Lifecycle::Ready);
-        }
-    }
-
-    pub fn expire_all<C: MonotonicClock>(&self, clock: &C, config: &BrowserConfig) {
-        for cell in self.active_cells_recovering() {
-            self.expire_cell(&cell, clock, config);
         }
     }
 
@@ -3703,9 +3615,9 @@ impl BrowserSessions {
     /// [`Self::teardown_route`] in two halves. The first runs here and takes
     /// only the brief registry and meta locks: it marks the route's session
     /// terminal with `reason`, so no further call is admitted on it, and pins
-    /// the teardown to that session. The returned second half is the ordinary
-    /// bounded teardown (the configured grace, then the existing kill rules)
-    /// and blocks, so a caller runs it on the blocking pool. Pinned to the
+    /// the teardown to that session. The returned second half can wait for
+    /// launch, running operations, or another teardown to finish, so callers
+    /// run it on the blocking pool rather than the receive loop. Pinned to the
     /// session marked here, it can never close a browser launched on the route
     /// afterwards. `None` when the route has no unfinished session.
     pub fn begin_teardown_route(
@@ -8441,4 +8353,5 @@ pub mod connection_worker;
 mod held_idle;
 mod image_operations;
 mod shutdown_threads;
+mod sweep;
 pub(crate) use held_idle::IdleHold;

@@ -41,6 +41,18 @@ fn connection_test_config() -> ModuleConfig {
     }
 }
 
+fn connection_test_browser_config() -> BrowserConfig {
+    BrowserConfig {
+        executable_path: None,
+        expected_identity: None,
+        launch_handshake_deadline_ms: 10,
+        termination_grace_period_ms: 10,
+        browser_idle_timeout_ms: 100,
+        browser_exit_observation_deadline_ms: 10,
+        navigation_settle_deadline_ms: 10,
+    }
+}
+
 #[tokio::test]
 async fn writer_failure_ends_connection_while_read_is_parked() {
     // A true vanished TCP peer requires a packet-filter rule that silently
@@ -67,6 +79,51 @@ async fn writer_failure_ends_connection_while_read_is_parked() {
         message == "writer-side sentinel" || message == "frame I/O error: writer-side sentinel",
         "unexpected writer error: {message}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_route_goodbye_allows_the_next_frame_while_launch_is_pending() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::default()),
+        Some(connection_test_browser_config()),
+        JournalPersistence::Isolated,
+    );
+    let goodbye = Frame::build(FrameType::Goodbye, control_flags(), 7, 1, 0, vec![]).unwrap();
+    install_test_bind(&planes.routes, &goodbye);
+    let facts = planes.routes.get(7, 1).unwrap();
+    assert!(facts.scope.is_none() && facts.admits_session_calls());
+    let route = facts.identity.conversation_key.clone();
+    assert!(matches!(
+        planes.sessions.acquire_launch_slot(&route),
+        browser_session::LaunchSlot::Acquired { .. }
+    ));
+
+    let (writer, mut replies) = mpsc::channel(8);
+    let dispatch = tokio::spawn({
+        let planes = planes.clone();
+        async move {
+            // Handle the frames in order, as the receive loop does.
+            assert!(handle_frame(goodbye, &writer, &planes).await.unwrap());
+            let ping = Frame::build(FrameType::Ping, control_flags(), 0, 0, 1, vec![]).unwrap();
+            assert!(handle_frame(ping, &writer, &planes).await.unwrap());
+        }
+    });
+    let reply = tokio::time::timeout(HANG_GUARD, replies.recv()).await;
+    let status = planes.sessions.status(
+        &route,
+        &cerebellum_core::clock::FakeClock::new(),
+        std::time::SystemTime::now(),
+    );
+    // Let teardown finish even if the frame handler blocked on the launch.
+    planes.sessions.abandon_launch_slot(&route);
+    dispatch.await.unwrap();
+
+    let pong = reply
+        .expect("the receive loop waited for the pending launch during GOODBYE")
+        .expect("the next frame should produce a reply");
+    assert_eq!(pong.header.ty, FrameType::Pong);
+    assert_eq!(pong.header.corr, 1);
+    assert_eq!(status["terminal_outcome"], "route_unbound", "{status}");
 }
 
 /// A cut daemon sends no GOODBYE and no drain; the module learns by EOF.
@@ -126,15 +183,7 @@ async fn shutdown_connection(drain: bool, twice: bool) {
         }
     }
 
-    let browser = BrowserConfig {
-        executable_path: None,
-        expected_identity: None,
-        launch_handshake_deadline_ms: 10,
-        termination_grace_period_ms: 10,
-        browser_idle_timeout_ms: 100,
-        browser_exit_observation_deadline_ms: 10,
-        navigation_settle_deadline_ms: 10,
-    };
+    let browser = connection_test_browser_config();
     let config = connection_test_config();
     let planes = Planes::with_browser_config_journaling(
         Arc::new(HealthState::with_config(config.health)),

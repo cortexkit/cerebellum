@@ -7,11 +7,15 @@ use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::{
     Foundation::{
-        APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, HANDLE, WAIT_TIMEOUT,
+        CompareObjectHandles, APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ,
+        HANDLE, WAIT_TIMEOUT,
     },
     Storage::{
         FileSystem::{GetFinalPathNameByHandleW, FILE_EXECUTE, FILE_SHARE_READ, SYNCHRONIZE},
-        Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName, GetPackageFullName},
+        Packaging::Appx::{
+            GetApplicationUserModelId, GetPackageFamilyName, GetPackageFullName,
+            GetPackagePathByFullName2, PackagePathType_Install,
+        },
     },
     System::SystemInformation::GetSystemWindowsDirectoryW,
     System::Threading::{
@@ -42,6 +46,30 @@ pub enum ImageMappingReading {
 
 #[derive(Debug)]
 pub struct LockedImageFile(File);
+
+#[cfg(debug_assertions)]
+pub fn set_sparse_file(file: &File) -> io::Result<()> {
+    // FSCTL_SET_SPARSE requests that unwritten ranges of a fixture consume no disk space.
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+    let mut returned = 0;
+    // No input or output buffer is required when enabling sparse storage.
+    let ok = unsafe {
+        windows_sys::Win32::System::IO::DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Open a file without sharing writes or deletes. Execute access is required
 /// by the kernel's image-mapping query; this operation never executes the file.
@@ -113,6 +141,11 @@ pub struct ProcessPackageFields {
 }
 
 impl RetainedProcessHandle {
+    pub fn same_process_object(&self, other: &Self) -> bool {
+        // Both handles remain open and refer to process objects.
+        unsafe { CompareObjectHandles(self.raw_handle(), other.raw_handle()) != 0 }
+    }
+
     pub fn package_full_name(&self) -> io::Result<Option<String>> {
         process_string(self.raw_handle(), GetPackageFullName)
     }
@@ -153,21 +186,71 @@ impl RetainedProcessHandle {
         let mut handle = file.file().as_raw_handle();
         // The undocumented query reads a HANDLE from this buffer. Both the
         // supplied file handle and the process handle remain owned and open.
-        let status = unsafe {
-            NtQueryInformationProcess(
-                self.raw_handle(),
-                PROCESS_IMAGE_FILE_MAPPING,
-                (&mut handle as *mut HANDLE).cast(),
-                std::mem::size_of::<HANDLE>() as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        if status == 0 {
-            file_identity(file.file()).map(ImageMappingReading::SameFile)
-        } else {
-            Ok(ImageMappingReading::NtStatus(status))
+        let query = crate::desk_step!("NtQueryInformationProcess(ProcessImageFileMapping)", {
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    self.raw_handle(),
+                    PROCESS_IMAGE_FILE_MAPPING,
+                    (&mut handle as *mut HANDLE).cast(),
+                    std::mem::size_of::<HANDLE>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(status)
+            }
+        });
+        match query {
+            Ok(()) => crate::desk_step!("image_mapping.file_identity", file_identity(file.file()))
+                .map(ImageMappingReading::SameFile),
+            Err(status) => Ok(ImageMappingReading::NtStatus(status)),
         }
     }
+}
+
+/// Read the package's Install path, not its mutable or effective path.
+pub fn package_install_path(full_name: &str) -> io::Result<PathBuf> {
+    if full_name.is_empty() || full_name.contains('\0') {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let name: Vec<_> = full_name.encode_utf16().chain([0]).collect();
+    let mut length = 0;
+    // The full name is NUL terminated; a null output probes the required size.
+    let status = unsafe {
+        GetPackagePathByFullName2(
+            name.as_ptr(),
+            PackagePathType_Install,
+            &mut length,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_INSUFFICIENT_BUFFER {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    if !(2..=32768).contains(&length) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut path = vec![0; length as usize];
+    // The buffer has the probed capacity, in UTF-16 code units.
+    let status = unsafe {
+        GetPackagePathByFullName2(
+            name.as_ptr(),
+            PackagePathType_Install,
+            &mut length,
+            path.as_mut_ptr(),
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let path = path
+        .get(..length as usize)
+        .and_then(|path| path.strip_suffix(&[0]))
+        .filter(|path| !path.is_empty() && !path.contains(&0))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(PathBuf::from(OsString::from_wide(path)))
 }
 
 fn process_string(

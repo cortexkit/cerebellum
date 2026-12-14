@@ -54,6 +54,11 @@ pub(super) fn certify_press_reply_windows(
     let Some(mut seen) = sessions.last_seen(conversation, grant) else {
         return;
     };
+    // Marks carried over from before the press describe the comparison
+    // baseline, not the windows this press actually showed.
+    if seen.at < press_at {
+        return;
+    }
     let (Reading::Read(previous), Reading::Read(focused), Reading::Read(Some(focused_window))) =
         (&seen.windows, &seen.focused, &seen.window)
     else {

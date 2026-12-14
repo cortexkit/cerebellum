@@ -73,6 +73,8 @@ struct State {
     preparing: HashSet<String>,
     #[cfg(test)]
     remove_retired_once: Option<fn(&Directory, &str) -> io::Result<()>>,
+    #[cfg(test)]
+    before_prefetched_read: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Debug)]
@@ -132,6 +134,11 @@ impl CopyStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[cfg(test)]
+    pub(super) fn before_prefetched_read(&self, before: impl FnOnce() + Send + 'static) {
+        self.lock().before_prefetched_read = Some(Box::new(before));
+    }
+
     /// Load from the expected digests of an applied package, not from disk metadata.
     pub(crate) fn load(self: &Arc<Self>, spec: &CopySpec) -> Result<LoadedCopy, CopyInvalid> {
         #[cfg(test)]
@@ -173,6 +180,10 @@ impl CopyStore {
             return Err(invalid());
         }
         let mut state = self.lock();
+        #[cfg(test)]
+        if let Some(before) = state.before_prefetched_read.take() {
+            before();
+        }
         let root = match Directory::open(&self.root, false) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,

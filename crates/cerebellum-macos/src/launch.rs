@@ -1371,6 +1371,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     use std::path::PathBuf;
     use std::process::Command;
@@ -1390,8 +1391,8 @@ mod tests {
     /// on a removable volume, and every rebuild is a new binary that asks
     /// again. `/tmp` is on the internal disk. The copy is named by its
     /// content, so one build reuses one path rather than copying per test.
-    /// A plain `Command` launch keeps the launcher's responsibility, never
-    /// prompts in its own name, and does not need this.
+    /// A plain `Command` launch usually inherits a live responsible process,
+    /// so macOS attributes privacy requests to that process instead.
     fn relocated_test_executable() -> PathBuf {
         let bytes = fs::read(std::env::current_exe().expect("test executable"))
             .expect("read test executable");
@@ -1513,6 +1514,67 @@ mod tests {
     fn disclaim_makes_fixture_its_own_responsible_process() {
         let _serial = serialize_launch_fixtures();
         let fixture = relocated_test_executable();
+        // When an upstream responsible process exits, macOS can report each
+        // descendant as self-responsible even for ordinary spawns. Use one
+        // live, disclaimed launcher for both children so only the spawn
+        // attribute differs.
+        let (launcher, mut observations) = spawn_barred_socket(
+            &fixture,
+            &[
+                "--ignored".into(),
+                "--exact".into(),
+                "launch::tests::responsibility_fixture_launcher".into(),
+            ],
+        )
+        .unwrap();
+        let launcher = launcher.release().unwrap();
+        let launcher_pid = launcher.generation().pid;
+        let exit = launcher.watch_exit().unwrap();
+        observations
+            .set_read_timeout(Some(Duration::from_secs(35)))
+            .unwrap();
+        let mut report = String::new();
+        observations
+            .read_to_string(&mut report)
+            .expect("read responsibility contrast from launcher");
+        assert!(exit.wait(Duration::from_secs(5)).unwrap());
+        launcher.wait().unwrap();
+        let values = report
+            .split_ascii_whitespace()
+            .map(|pid| pid.parse::<u32>().unwrap())
+            .collect::<Vec<_>>();
+        let [launcher_owner, control_pid, control_owner, disclaimed_pid, disclaimed_owner] =
+            values[..]
+        else {
+            panic!("expected five PIDs from the launcher, got {report:?}");
+        };
+        assert_eq!(
+            launcher_owner, launcher_pid,
+            "launcher must own responsibility"
+        );
+        assert_ne!(
+            control_owner, control_pid,
+            "control must distinguish inheritance from disclaim"
+        );
+        assert_eq!(
+            control_owner, launcher_owner,
+            "control must inherit launcher responsibility"
+        );
+        assert_eq!(
+            disclaimed_owner, disclaimed_pid,
+            "disclaimed fixture must own its privacy responsibility"
+        );
+    }
+
+    #[test]
+    #[ignore = "spawned by the responsibility contrast test"]
+    fn responsibility_fixture_launcher() {
+        // SAFETY: the socket launch contract gives this child ownership of fd 3.
+        let mut observations = unsafe { std::os::unix::net::UnixStream::from_raw_fd(3) };
+        let responsible = crate::responsible_pid(std::process::id())
+            .expect("launcher must report a responsible process");
+        writeln!(observations, "{responsible}").unwrap();
+        let fixture = relocated_test_executable();
         let directory = TestDirectory::new("responsibility");
         for disclaim in [false, true] {
             let report = directory.join(if disclaim { "disclaimed" } else { "inherited" });
@@ -1551,17 +1613,7 @@ mod tests {
             let responsible: u32 = contents.parse().unwrap();
             let pid = child.generation().pid;
             child.terminate_and_reap().unwrap();
-            if disclaim {
-                assert_eq!(
-                    responsible, pid,
-                    "disclaimed fixture must own its privacy responsibility"
-                );
-            } else {
-                assert_ne!(
-                    responsible, pid,
-                    "control must inherit launcher responsibility"
-                );
-            }
+            writeln!(observations, "{pid} {responsible}").unwrap();
         }
     }
 

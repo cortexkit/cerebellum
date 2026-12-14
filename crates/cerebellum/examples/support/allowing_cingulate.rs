@@ -18,7 +18,13 @@ use std::sync::Arc;
 use cerebellum::cingulate_client::live_call::LiveCall;
 use cerebellum::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use cerebellum::cingulate_client::{Reply, ScriptedCingulate};
+#[cfg(windows)]
+use cerebellum_computer::platform::ProcessGrant;
+#[cfg(windows)]
+use cerebellum_windows::{retain_image_process, ProcessStartTime, RetainedProcessHandle};
 use serde_json::{json, Value};
+#[cfg(windows)]
+use std::sync::Mutex;
 
 /// The choices a probe may take, narrowest reusable grant first.
 const PREFERRED: [&str; 3] = ["allow_30m", "computer_30m", "allow_once"];
@@ -26,26 +32,97 @@ const PREFERRED: [&str; 3] = ["allow_30m", "computer_30m", "allow_once"];
 /// The option a probe answers with, or None when the card offers none of
 /// the choices a probe may take.
 pub fn probe_choice(request: &Value) -> Option<&'static str> {
+    choose(request, &PREFERRED)
+}
+
+fn choose(request: &Value, preferred: &[&'static str]) -> Option<&'static str> {
     let offered: Vec<&str> = request["options"]
         .as_array()?
         .iter()
         .filter_map(|option| option["id"].as_str())
         .collect();
-    PREFERRED.into_iter().find(|id| offered.contains(id))
+    preferred.iter().copied().find(|id| offered.contains(id))
+}
+
+#[cfg(windows)]
+fn running_app_choice(request: &Value, owned_target: Option<&str>) -> Option<&'static str> {
+    let target = owned_target?;
+    (request["scope"]["app"].as_str() == Some(target)
+        && request["options"]
+            .as_array()?
+            .iter()
+            .any(|option| option["id"] == "allow_running_app"))
+    .then_some("allow_running_app")
+}
+
+#[cfg(windows)]
+struct RunningApp {
+    target: String,
+    process: RetainedProcessHandle,
+}
+
+#[cfg(windows)]
+pub struct RunningAppPermit<'a>(&'a Mutex<Option<RunningApp>>);
+
+#[cfg(windows)]
+impl Drop for RunningAppPermit<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().take();
+    }
 }
 
 /// Opens one scripted route per card, naming its card `<prefix><n>`.
 pub struct AllowingCingulate {
     prefix: &'static str,
     next: AtomicU64,
+    choices: Option<&'static [&'static str]>,
+    #[cfg(windows)]
+    cards: Arc<Mutex<Vec<Value>>>,
+    #[cfg(windows)]
+    running_app: Arc<Mutex<Option<RunningApp>>>,
 }
 
 impl AllowingCingulate {
     pub fn new(prefix: &'static str) -> Self {
+        Self::with_choices(prefix, None)
+    }
+
+    pub fn with_choices(prefix: &'static str, choices: Option<&'static [&'static str]>) -> Self {
         Self {
             prefix,
             next: AtomicU64::new(1),
+            choices,
+            #[cfg(windows)]
+            cards: Arc::default(),
+            #[cfg(windows)]
+            running_app: Arc::default(),
         }
+    }
+
+    #[cfg(windows)]
+    pub fn cards(&self) -> Arc<Mutex<Vec<Value>>> {
+        Arc::clone(&self.cards)
+    }
+
+    /// Let the next call answer a process-only card for a fixture the probe owns.
+    #[cfg(windows)]
+    pub fn allow_running_app(&self, grant: &ProcessGrant) -> Result<RunningAppPermit<'_>, String> {
+        let process = retain_image_process(grant.pid)
+            .map_err(|error| format!("could not retain owned fixture process: {error:?}"))?;
+        if !matches!(process.creation_time(), ProcessStartTime::Started(start)
+            if grant.process_generation_evidence.parse::<u64>() == Ok(start))
+        {
+            return Err("owned fixture process generation changed".into());
+        }
+        let mut allowed = self.running_app.lock().unwrap();
+        if allowed.is_some() {
+            return Err("a fixture process is already awaiting approval".into());
+        }
+        *allowed = Some(RunningApp {
+            target: grant.bundle_identity.clone(),
+            process,
+        });
+        Ok(RunningAppPermit(&self.running_app))
     }
 }
 
@@ -62,14 +139,29 @@ impl CingulateOpener for AllowingCingulate {
             );
             let script = ScriptedCingulate::new();
             // Opening a route can first flush reports for earlier grants.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let script = script.accept_execution_reports();
+            #[cfg(target_os = "macos")]
+            let script = if self.choices.is_some() {
+                script.accept_execution_reports()
+            } else {
+                script
+            };
             script.then(
                 "consent.request",
                 Reply::Result(json!({"elicitation_id": id})),
             );
             let inner = script.open(live).await?;
-            Ok(Box::new(AllowingRoute { script, inner, id }) as Box<dyn CingulateRoute>)
+            Ok(Box::new(AllowingRoute {
+                script,
+                inner,
+                id,
+                choices: self.choices,
+                #[cfg(windows)]
+                cards: Arc::clone(&self.cards),
+                #[cfg(windows)]
+                running_app: Arc::clone(&self.running_app),
+            }) as Box<dyn CingulateRoute>)
         })
     }
 }
@@ -79,6 +171,11 @@ struct AllowingRoute {
     script: Arc<ScriptedCingulate>,
     inner: Box<dyn CingulateRoute>,
     id: String,
+    choices: Option<&'static [&'static str]>,
+    #[cfg(windows)]
+    cards: Arc<Mutex<Vec<Value>>>,
+    #[cfg(windows)]
+    running_app: Arc<Mutex<Option<RunningApp>>>,
 }
 
 impl CingulateRoute for AllowingRoute {
@@ -92,12 +189,32 @@ impl CingulateRoute for AllowingRoute {
         params: Value,
     ) -> BoxFuture<'a, Result<Value, CallError>> {
         if method == "consent.request" {
-            let answer = match probe_choice(&params) {
+            let choice = match self.choices {
+                Some(choices) => choose(&params, choices),
+                None => probe_choice(&params),
+            };
+            #[cfg(windows)]
+            let choice = {
+                let allowed = self.running_app.lock().unwrap();
+                let target = allowed
+                    .as_ref()
+                    .filter(|app| app.process.process_wait_pending())
+                    .map(|app| app.target.as_str());
+                running_app_choice(&params, target).or(choice)
+            };
+            #[cfg(windows)]
+            self.cards.lock().unwrap().push(json!({
+                "options": params["options"],
+                "answer": choice.unwrap_or("deny"),
+            }));
+            let answer = match choice {
                 Some(choice) => {
+                    #[cfg(not(windows))]
                     println!("  QUESTION {} -> ANSWER {choice}", params["message"]);
                     json!({"elicitation_id": self.id, "state": "answered", "answered_choice_id": choice})
                 }
                 None => {
+                    #[cfg(not(windows))]
                     println!(
                         "  QUESTION {} offers no probe choice; declining",
                         params["message"]
@@ -135,5 +252,23 @@ mod tests {
         let stripped_takeover = card(&["allow_once", "deny"]);
         assert_eq!(probe_choice(&stripped_takeover), Some("allow_once"));
         assert_eq!(probe_choice(&card(&["allow_always", "deny"])), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_desk_running_app_choice_requires_the_exact_owned_target_and_offer() {
+        use super::running_app_choice;
+
+        let mut request = card(&["allow_running_app", "deny"]);
+        request["scope"]["app"] = json!("owned fixture");
+        assert_eq!(probe_choice(&request), None);
+        assert_eq!(running_app_choice(&request, None), None);
+        assert_eq!(running_app_choice(&request, Some("another fixture")), None);
+        assert_eq!(
+            running_app_choice(&request, Some("owned fixture")),
+            Some("allow_running_app")
+        );
+        request["options"] = card(&["deny"])["options"].clone();
+        assert_eq!(running_app_choice(&request, Some("owned fixture")), None);
     }
 }

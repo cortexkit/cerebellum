@@ -2,7 +2,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cerebellum_computer::platform::vocabulary::validate_capability_result;
-use cerebellum_linux::atspi::fixture::{disconnect_client, Effects, TestAtspiBus};
+use cerebellum_linux::atspi::fixture::{disconnect_client, Effects, KeyboardFocus, TestAtspiBus};
 use cerebellum_linux::{process_generation, ProcessGeneration, ProcessGenerationReading};
 use subc_protocol::FrameType;
 use tokio::sync::oneshot;
@@ -964,6 +964,82 @@ async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
         assert_eq!(changed["reason"], "secure_field_focused", "{changed}");
         assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 2);
     }
+}
+
+#[tokio::test]
+async fn linux_semantic_press_after_slow_post_write_focus_read() {
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Semantic Editor").await;
+    let other = bus.app("Unrelated Editor").await;
+    other.effects.window_inactive.store(true, Ordering::SeqCst);
+    let (planes, _) = rig(SessionKind::X11, bus.selected.clone(), false);
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Semantic Editor"}),
+        || {},
+    )
+    .await;
+    let entry = element(&read, "Message");
+    let button = element(&read, "Apply");
+
+    write_with_slow_post_write_focus(&planes, &editor.effects, &entry).await;
+    *editor.effects.keyboard_focus.lock().unwrap() = None;
+
+    let pressed = wire(&planes, "press_element", json!({"element_id":button})).await;
+    assert_eq!(pressed["outcome"], "completed", "{pressed}");
+    assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 2);
+    assert_eq!(other.effects.posts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn linux_semantic_press_refuses_focus_change_after_slow_post_write_focus_read() {
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Semantic Editor").await;
+    let (planes, _) = rig(SessionKind::X11, bus.selected.clone(), false);
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Semantic Editor"}),
+        || {},
+    )
+    .await;
+    let entry = element(&read, "Message");
+    let button = element(&read, "Apply");
+
+    write_with_slow_post_write_focus(&planes, &editor.effects, &entry).await;
+    *editor.effects.keyboard_focus.lock().unwrap() = Some(Box::new(|| KeyboardFocus::None));
+
+    let pressed = wire(&planes, "press_element", json!({"element_id":button})).await;
+    assert_eq!(pressed["outcome"], "state_changed_by_person", "{pressed}");
+    assert_eq!(pressed["reason"], "focus_changed", "{pressed}");
+    assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 1);
+}
+
+async fn write_with_slow_post_write_focus(
+    planes: &crate::Planes,
+    effects: &Arc<Effects>,
+    entry: &str,
+) {
+    let posted = Arc::downgrade(effects);
+    *effects.keyboard_focus.lock().unwrap() = Some(Box::new(move || {
+        // After the setter, report the same focus but miss the short focus
+        // deadline while still answering within the tree read's longer bound.
+        if posted.upgrade().unwrap().posts.load(Ordering::SeqCst) != 0 {
+            KeyboardFocus::Slow
+        } else {
+            KeyboardFocus::Entry
+        }
+    }));
+    let written = wire(
+        planes,
+        "write_text",
+        json!({"element_id":entry,"text":"Hello 🦀","write_mode":"replace_value"}),
+    )
+    .await;
+    assert_eq!(written["outcome"], "completed", "{written}");
+    assert_eq!(written["effect_status"], "effect_observed", "{written}");
+    assert!(state_text(&written).contains("Hello 🦀"), "{written}");
 }
 
 #[tokio::test]

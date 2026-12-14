@@ -43,6 +43,77 @@ shell_exit_plan() {
   if printf '%s\n' "$plan" | grep -Fxq 'A|shell-exit-traps'; then return 1; fi
 }
 
+release_script_include_plan() {
+  local metadata plan
+  metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
+  plan="$(cd "$repo_root" && plan_for_files 'scripts/release-build.sh' "$metadata")" || return 1
+  if ! grep -Fxq 'T|cerebellum-macos|probe_release_isolation' <<< "$plan"; then
+    echo 'scripts/release-build.sh did not select cerebellum-macos:probe_release_isolation'
+    return 1
+  fi
+}
+
+rust_include_plans() (
+  local fixture="$scratch/include-plans" metadata plan selected
+  mkdir -p "$fixture/fixture/src" "$fixture/fixture/tests/nested" || return 1
+  cd "$fixture" && git init -q || return 1
+  cat >fixture/src/lib.rs <<'RS'
+/* A nested comment /* ends here */, not at include_str!(unknown!()). */
+const EXAMPLE: &str = r#"include_bytes!(unknown!())"#;
+const MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../library.txt"));
+RS
+  echo 'mod check;' >fixture/tests/nested/main.rs
+  cat >fixture/tests/nested/check.rs <<'RS'
+const BYTES: &[u8] = include_bytes /* a comment before the bang */ ![
+    r#"../../../assets/deleted data.bin"#,
+];
+RS
+  : >fixture/tests/other.rs
+  metadata="$(python3 - <<'PY'
+import json
+from pathlib import Path
+
+root = Path('fixture').resolve()
+print(json.dumps({'packages': [{
+    'name': 'fixture',
+    'manifest_path': str(root / 'Cargo.toml'),
+    'targets': [
+        {'name': name, 'kind': [kind], 'src_path': str(root / source)}
+        for name, kind, source in [
+            ('fixture', 'lib', 'src/lib.rs'),
+            ('nested', 'test', 'tests/nested/main.rs'),
+            ('other', 'test', 'tests/other.rs'),
+        ]
+    ],
+}]}))
+PY
+)" || return 1
+
+  # A deleted asset must still select the nested target that included it.
+  plan="$(plan_for_files 'assets/deleted data.bin' "$metadata")" || return 1
+  selected="$(grep -E '^[PLT]\|' <<< "$plan" || :)"
+  if [ "$selected" != 'T|fixture|nested' ]; then
+    printf 'Expected only the nested target; selected:\n%s\n' "$selected"
+    return 1
+  fi
+
+  plan="$(plan_for_files 'library.txt' "$metadata")" || return 1
+  selected="$(grep -E '^[PLT]\|' <<< "$plan" || :)"
+  if [ "$selected" != $'P|fixture\nL|fixture' ]; then
+    printf 'Expected only the library target; selected:\n%s\n' "$selected"
+    return 1
+  fi
+
+  printf '%s\n' 'const UNKNOWN: &str = include_str!(env!("GENERATED_TEST_PATH"));' >fixture/tests/other.rs
+  plan="$(plan_for_files 'possibly-generated.txt' "$metadata" 2>"$scratch/include-warning")" || return 1
+  selected="$(grep -E '^[PLT]\|' <<< "$plan" || :)"
+  if [ "$selected" != $'P|fixture\nL|fixture\nT|fixture|nested\nT|fixture|other' ]; then
+    printf 'Expected all tests after an unresolved include; selected:\n%s\n' "$selected"
+    return 1
+  fi
+  grep -F 'cannot resolve include path in fixture/tests/other.rs:1; selecting all tests for fixture' "$scratch/include-warning"
+)
+
 browser_source_plan() {
   local metadata plan path
   metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
@@ -79,6 +150,15 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire conformance flow_live it || return 1
   expect_source_suites crates/cerebellum/src/browser_session.rs \
     browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum/src/user_browser_bridge/session.rs \
+    bridge_peer_ci browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum/src/doctor.rs conformance doctor doctor_windows it || return 1
+  expect_source_suites crates/cerebellum/src/doctor/linux/edit.rs conformance doctor it || return 1
+  expect_source_suites crates/cerebellum/src/doctor/windows/manifest.rs conformance doctor_windows it || return 1
+  expect_source_suites crates/cerebellum/src/cdp/windows.rs \
+    browser_own_golden browser_session_wire conformance flow_live it windows_chrome_devtools_pipe || return 1
+  expect_source_suites crates/cerebellum-windows/src/devtools_pipe/reader.rs windows_chrome_devtools_pipe || return 1
+  expect_source_suites crates/cerebellum-windows/src/writability.rs doctor_windows || return 1
   expect_source_suites crates/cerebellum/src/computer_grants.rs \
     computer_grant_store_health conformance flow_live format_floor it || return 1
   expect_source_suites crates/cerebellum/src/computer_capability/mod.rs \
@@ -416,10 +496,22 @@ print('FAST GATE FINGERPRINT: head=' + '0' * 40 + ' base=' + '1' * 40 +
 PY
 }
 
+# These fixtures check macOS phase order and the exclusion of window-server
+# tests in a VM. Test-support filtering and the file-size scan need a real workspace.
+stub_workspace_checks() {
+  local script
+  printf '%s\n' 'run_test_support_checks() { return 0; }' >"$1/scripts/lib/test-support-gate.sh" || return 1
+  for script in file-size-check.test.sh file-size-check.sh; do
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$1/scripts/$script" &&
+      chmod +x "$1/scripts/$script" || return 1
+  done
+}
+
 mac_clippy_pipeline() {
   local fixture="$scratch/mac-fixture" calls="$scratch/mac-cargo.calls" status
   mkdir -p "$fixture/scripts/lib" "$fixture/bin" \
-    "$fixture/crates/cerebellum/src" "$fixture/crates/cerebellum-linux/src"
+    "$fixture/crates/cerebellum/src" "$fixture/crates/cerebellum/tests" \
+    "$fixture/crates/cerebellum-linux/src" "$fixture/crates/cerebellum-linux/tests"
   cp "$repo_root/scripts/fast-gate.sh" "$fixture/scripts/"
   cp "$repo_root/scripts/lib/fast-gate-phases.sh" \
     "$repo_root/scripts/lib/fast-gate-plan.sh" \
@@ -431,6 +523,7 @@ mac_clippy_pipeline() {
     "$repo_root/scripts/lib/gate-cargo-test.sh" \
     "$repo_root/scripts/lib/fast-gate-fingerprint.py" \
     "$repo_root/scripts/lib/process-table-probe.py" "$fixture/scripts/lib/"
+  stub_workspace_checks "$fixture" || return 1
   printf '#!/usr/bin/env bash\necho Darwin\n' >"$fixture/bin/uname"
   cat >"$fixture/bin/cargo" <<'SH'
 #!/usr/bin/env bash
@@ -445,6 +538,8 @@ SH
   chmod +x "$fixture/bin/cargo" "$fixture/bin/uname"
   printf 'fixture\n' >"$fixture/crates/cerebellum/src/lib.rs"
   printf 'fixture\n' >"$fixture/crates/cerebellum-linux/src/lib.rs"
+  : >"$fixture/crates/cerebellum/tests/it.rs"
+  : >"$fixture/crates/cerebellum-linux/tests/it.rs"
   (
     cd "$fixture" || exit 1
     git init -q && git config user.email fixture@example.invalid && git config user.name fixture || exit 1
@@ -453,24 +548,31 @@ SH
     FIXTURE_METADATA="$(python3 - <<'PY'
 from pathlib import Path
 import json
+
+def package(name):
+    root = Path('crates', name).resolve()
+    return {'name': name, 'manifest_path': str(root / 'Cargo.toml'), 'targets': [
+        {'name': name, 'kind': ['lib'], 'src_path': str(root / 'src/lib.rs')},
+        {'name': 'it', 'kind': ['test'], 'src_path': str(root / 'tests/it.rs')},
+    ]}
+
 print(json.dumps({'packages': [
-    {'name': name, 'manifest_path': str(Path('crates', name, 'Cargo.toml').resolve()),
-     'targets': [{'name': name, 'kind': ['lib']}, {'name': 'it', 'kind': ['test']}]}
-    for name in ('cerebellum', 'cerebellum-linux')]}))
+    package(name) for name in ('cerebellum', 'cerebellum-linux')]}))
 PY
 )"
     export FIXTURE_METADATA
     printf 'changed\n' >crates/cerebellum/src/lib.rs
     : >"$CALL_LOG"
-    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-pipeline" 2>&1 || exit 1
+    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-pipeline" 2>&1 || { cat "$scratch/mac-pipeline"; exit 1; }
     python3 - "$CALL_LOG" <<'PY'
 from pathlib import Path
 import sys
 calls = Path(sys.argv[1]).read_text().splitlines()
 lint = calls.index('clippy --locked -p cerebellum --all-targets -- -D warnings')
 probe = calls.index('clippy --locked -p cerebellum --example app_use_desk_probe --features desk-probe -- -D warnings')
+probe_lib = calls.index('test --locked -p cerebellum --features desk-probe --lib --no-run')
 tests = next(i for i, line in enumerate(calls) if line.startswith('test --locked -p cerebellum --lib'))
-assert lint < probe < tests
+assert lint < probe < probe_lib < tests
 PY
     [ "$?" -eq 0 ] || exit 1
     printf 'fixture\n' >crates/cerebellum/src/lib.rs
@@ -512,6 +614,7 @@ mac_vm_pipeline() {
     "$repo_root/scripts/lib/gate-cargo-test.sh" \
     "$repo_root/scripts/lib/fast-gate-fingerprint.py" \
     "$repo_root/scripts/lib/process-table-probe.py" "$fixture/scripts/lib/"
+  stub_workspace_checks "$fixture" || return 1
   printf '#!/usr/bin/env bash\necho Darwin\n' >"$fixture/bin/uname"
   cat >"$fixture/bin/cargo" <<'SH'
 #!/usr/bin/env bash
@@ -550,14 +653,17 @@ PY
     printf 'changed\n' >crates/cerebellum-macos/tests/preview_hide.rs
     # Control: the local form runs the desk suite and builds the desk probe.
     : >"$CALL_LOG"
-    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-vm-local" 2>&1 || exit 1
+    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-vm-local" 2>&1 || { cat "$scratch/mac-vm-local"; exit 1; }
     grep -Fq 'test --locked -p cerebellum-macos --test preview_hide' "$CALL_LOG" || exit 1
     grep -Fq 'desk-probe' "$CALL_LOG" || exit 1
-    # VM form: the same diff skips both with NOT VERIFIED, never silently.
+    # VM form: the same diff skips the desk suite and the probe example
+    # build with NOT VERIFIED, never silently, but still compiles the
+    # desk-probe lib tests, which need no signing identity or desk.
     : >"$CALL_LOG"
     ./scripts/fast-gate.sh --part mac --vm --base HEAD >"$scratch/mac-vm-remote" 2>&1 || exit 1
     ! grep -Fq -- '--test preview_hide' "$CALL_LOG" || exit 1
-    ! grep -Fq 'desk-probe' "$CALL_LOG" || exit 1
+    ! grep -Fq 'app_use_desk_probe' "$CALL_LOG" || exit 1
+    grep -Fq 'test --locked -p cerebellum --features desk-probe --lib --no-run' "$CALL_LOG" || exit 1
     grep -Fq 'clippy --locked -p cerebellum-macos --all-targets -- -D warnings' "$CALL_LOG" || exit 1
     grep -Fq 'test --locked -p cerebellum-macos --lib' "$CALL_LOG" || exit 1
     grep -Fq '==> SKIP: cerebellum-macos:preview_hide (no window-server session in the macOS VM; local only)' "$scratch/mac-vm-remote" || exit 1
@@ -591,6 +697,8 @@ combined_missing() {
 
 check 'a browser-only source diff selects browser_session_wire' browser_source_plan
 check 'every scripts change selects the fail-closed EXIT source check' shell_exit_plan
+check 'a release-build.sh change selects probe_release_isolation' release_script_include_plan
+check 'Rust includes select their targets and unknown paths select the whole crate' rust_include_plans
 check 'standalone source areas select their binaries without unrelated suites' standalone_source_plans
 check 'every standalone cerebellum binary has source coverage or an unconditional phase' standalone_source_coverage
 check 'a stale lock naming a reused live pid is not refused' reused_pid_lock
@@ -608,8 +716,8 @@ check '--part mac keeps platform binaries and excludes Linux-only checks' mac_mo
 check '--part mac --vm defers desk phases with NOT VERIFIED; --remote/--vm reject anything but --part mac' remote_vm_arg_validation
 check '--part mac --remote dispatches to the macOS VM with a 60 min timeout, without vcpus or net' mac_remote_dispatch
 check '--vm defers exactly the window-server desk suites' vm_local_only_predicate
-check 'Mac clippy, then the desk-probe build, precede tests; a lint failure stops both; Linux-only changes skip them' mac_clippy_pipeline
-check 'the VM form builds and unit-tests but defers the desk suite and probe build as NOT VERIFIED' mac_vm_pipeline
+check 'Mac clippy, then the desk-probe builds, precede tests; a lint failure stops both; Linux-only changes skip them' mac_clippy_pipeline
+check 'the VM form builds and unit-tests but defers the desk suite and probe example build as NOT VERIFIED' mac_vm_pipeline
 check 'default mode collects both halves and reports a runner connection failure' combined_mode
 check 'default mode preserves NOT VERIFIED from the Mac half' combined_skip
 check 'default mode refuses mismatched tree fingerprints and names both' combined_mismatch

@@ -317,17 +317,47 @@ pub(crate) fn person_check_before_action(
         }
         Some(change) => Ok(PersonCheck::Changed(change)),
         None => match source.frontmost_pid() {
-            Some(pid) if pid != grant.pid => Ok(PersonCheck::Unchanged),
+            Some(pid) if pid != grant.pid => {
+                #[cfg(windows)]
+                cerebellum_windows::desk_note!(
+                    "person_check.observer",
+                    "branch=background_no_coverage_required"
+                );
+                Ok(PersonCheck::Unchanged)
+            }
             Some(_) => match source.hardware_input(grant) {
                 Ok((since, latest)) if since <= seen.at => {
                     Ok(person_change(&seen, &now, true, latest)
                         .map_or(PersonCheck::Unchanged, PersonCheck::Changed))
                 }
-                _ => Err(()),
+                Ok(_) => {
+                    #[cfg(windows)]
+                    cerebellum_windows::desk_note!(
+                        "person_check.observer",
+                        "branch=foreground_coverage_started_after_read"
+                    );
+                    Err(())
+                }
+                Err(_error) => {
+                    #[cfg(windows)]
+                    cerebellum_windows::desk_note!(
+                        "person_check.observer",
+                        "branch=foreground_coverage_error unsupported_on_platform={}",
+                        matches!(_error, ElementActionError::UnsupportedOnPlatform)
+                    );
+                    Err(())
+                }
             },
             #[cfg(target_os = "linux")]
             None if source.x11_has_no_active_window() => Ok(PersonCheck::Unchanged),
-            None => Err(()),
+            None => {
+                #[cfg(windows)]
+                cerebellum_windows::desk_note!(
+                    "person_check.observer",
+                    "branch=foreground_unreadable"
+                );
+                Err(())
+            }
         },
     }
 }
@@ -1733,10 +1763,28 @@ pub(crate) fn settle_and_observe_view(
                     };
                 if done {
                     let observed = sessions.observe(conversation_key, grant, &read);
-                    let seen = SeenMarks {
+                    let mut seen = SeenMarks {
                         after_agent_input: true,
                         ..seen
                     };
+                    // A missed reading says nothing about whether focus or the
+                    // window moved. Keep the last reading for that comparison,
+                    // and keep counting hardware input from when it was taken.
+                    let focus_unreadable = matches!(seen.focused, Reading::Unreadable);
+                    let window_unreadable = matches!(seen.window, Reading::Unreadable);
+                    if let Some(previous) = (focus_unreadable || window_unreadable)
+                        .then(|| sessions.last_seen(conversation_key, grant))
+                        .flatten()
+                    {
+                        if focus_unreadable && matches!(previous.focused, Reading::Read(_)) {
+                            seen.focused = previous.focused;
+                            seen.at = seen.at.min(previous.at);
+                        }
+                        if window_unreadable && matches!(previous.window, Reading::Read(_)) {
+                            seen.window = previous.window;
+                            seen.at = seen.at.min(previous.at);
+                        }
+                    }
                     sessions.remember_seen(conversation_key, grant, seen);
                     let pressed_shown = pressed_before.as_ref().is_some_and(|(pressed, _)| {
                         let id = pressed.element_id;
@@ -2777,11 +2825,17 @@ where
         let sessions = management.app_state_sessions().clone();
         let conversation_key = conversation_key.to_string();
         let checked = grant.clone();
-        let change = tokio::task::spawn_blocking(move || {
+        let check = move || {
             let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(checked.pid, None);
             person_check_before_action(source.as_ref(), &sessions, &conversation_key, &checked)
-        })
-        .await;
+        };
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        let check = cerebellum_windows::desk_trace::carry(check);
+        let change = tokio::task::spawn_blocking(check).await;
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        if change.is_err() {
+            cerebellum_windows::desk_note!("person_check.observer", "branch=worker_did_not_return");
+        }
         match change {
             Ok(Ok(PersonCheck::Changed(change))) => Some(state_changed_by_person_reply(
                 &management.application_name(grant),

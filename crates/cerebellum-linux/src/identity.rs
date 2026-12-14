@@ -611,12 +611,29 @@ fn check_exe(path: &Path, metadata: &Metadata) -> Result<(), Refusal> {
 }
 
 fn check_basename(path: &Path) -> Result<(), Refusal> {
-    let basename = path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or(AppIdentityUnproven)?;
+    match basename_kind(path) {
+        BasenameKind::MissingOrNonUtf8 | BasenameKind::NamespaceHelper => Err(AppIdentityUnproven),
+        BasenameKind::DesktopOrOperator => Err(OperatorAppBlocked),
+        BasenameKind::Interpreter => Err(InterpreterHostedImage),
+        BasenameKind::Other => Ok(()),
+    }
+}
+
+/// What a path's name is associated with, without a launch or identity verdict.
+pub enum BasenameKind {
+    MissingOrNonUtf8,
+    NamespaceHelper,
+    DesktopOrOperator,
+    Interpreter,
+    Other,
+}
+
+pub fn basename_kind(path: &Path) -> BasenameKind {
+    let Some(basename) = path.file_name().and_then(OsStr::to_str) else {
+        return BasenameKind::MissingOrNonUtf8;
+    };
     if matches!(basename, "xdg-dbus-proxy" | "bwrap") {
-        return Err(AppIdentityUnproven);
+        return BasenameKind::NamespaceHelper;
     }
     let prefix = |prefixes: &[&str]| prefixes.iter().any(|p| basename.starts_with(p));
     if matches!(
@@ -644,7 +661,7 @@ fn check_basename(path: &Path) -> Result<(), Refusal> {
                     && (dir.starts_with("/usr/libexec") || dir.starts_with("/usr/lib"))
             })
     {
-        return Err(OperatorAppBlocked);
+        return BasenameKind::DesktopOrOperator;
     }
     if matches!(
         basename,
@@ -671,9 +688,9 @@ fn check_basename(path: &Path) -> Result<(), Refusal> {
         .and_then(|p| p.components().next())
         .is_some_and(|c| c.as_os_str().as_bytes().starts_with(b"electron"))
     {
-        return Err(InterpreterHostedImage);
+        return BasenameKind::Interpreter;
     }
-    Ok(())
+    BasenameKind::Other
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -686,7 +703,7 @@ enum Algorithm {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ImageKey {
+pub struct ImageKey {
     dev: u64,
     ino: u64,
     size: u64,

@@ -13,7 +13,7 @@ use cerebellum_ability::{
     filter::TaggedItem,
     ical::{Calendar, ParseError},
     ids::validate_id,
-    items::{Container, Group, GroupKind},
+    items::{Contact, Container, Group, GroupKind},
     time::SourceTimeZone,
     vcard, BoundScope, Item, Token, ValidatedArgs,
 };
@@ -236,6 +236,7 @@ impl ReadAccess for Access {
             containers: sources.iter().map(|s| s.uid.clone()).collect(),
             time_zone: None,
             records: vec![],
+            omitted: 0,
         };
         if !scope.ids().is_subset(&read.containers) {
             return Err(Refusal::ScopeStale);
@@ -284,8 +285,8 @@ impl ReadAccess for Access {
             self.check()?;
             let mut client = self.bus.borrow_mut().open_client(source)?;
             let actual_source = client.source_uid().to_owned();
-            // Filter before parsing, too. A misdirected client must not leak an
-            // unbound source's text or malformed-object presence through get.
+            // Filter before parsing so neither a refusal nor an omission count
+            // can expose a malformed object from an unbound source.
             if !scope.ids().contains(&actual_source) {
                 continue;
             }
@@ -303,6 +304,24 @@ impl ReadAccess for Access {
                 client.objects()?
             };
             for text in objects {
+                if token == Token::Contacts {
+                    // Each EDS object should contain exactly one vCard. A get
+                    // must fail if that one card cannot be read.
+                    let Some([mut contact]): Option<[Contact; 1]> = vcard::parse(&text)
+                        .ok()
+                        .and_then(|cards| cards.try_into().ok())
+                    else {
+                        if get {
+                            return Err(Refusal::SourceFailed);
+                        }
+                        read.omitted += 1;
+                        continue;
+                    };
+                    contact.id = encode_id(&actual_source, &contact.id)?;
+                    contact.groups = vec![actual_source.clone()];
+                    read.records.push(record(Item::Contact(contact)));
+                    continue;
+                }
                 read.records.extend(project(
                     token,
                     args,
@@ -340,23 +359,6 @@ fn project(
         | ParseError::IdTooLong => Refusal::SourceFailed,
     };
     let items: Vec<Item> = match token {
-        Token::Contacts => {
-            // EDS returns individual vCards. Silently dropping a malformed card
-            // would return an incomplete successful page. Returning partial
-            // results with an error disclosure needs a wire-contract change.
-            // A get parses only its own card, not malformed siblings.
-            let contacts = vcard::parse(text).map_err(|_| Refusal::SourceFailed)?;
-            if contacts.len() != 1 {
-                return Err(Refusal::SourceFailed);
-            }
-            contacts
-                .into_iter()
-                .map(|mut c| {
-                    c.groups = vec![source.to_owned()];
-                    Item::Contact(c)
-                })
-                .collect()
-        }
         Token::Calendar | Token::Reminders => {
             // Parse one UID at a time, keeping its master and overrides together.
             let calendar = Calendar::parse(text, zone).map_err(failed)?;
@@ -397,7 +399,6 @@ fn project(
         .map(|mut item| {
             let encoded = encode_id(source, item.id())?;
             match &mut item {
-                Item::Contact(c) => c.id = encoded,
                 Item::Event(e) => e.id = encoded,
                 Item::Reminder(r) => r.id = encoded,
                 _ => return Err(Refusal::SourceFailed),

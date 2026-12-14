@@ -3,7 +3,7 @@ use std::io;
 use std::mem::{size_of, MaybeUninit};
 use std::os::windows::io::AsRawHandle;
 use windows_sys::Win32::Storage::FileSystem::{
-    FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,4 +44,23 @@ pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
         volume_serial_number: info.VolumeSerialNumber,
         file_id: info.FileId.Identifier,
     })
+}
+
+/// Read the filesystem's metadata change time, separate from the last write time.
+pub fn file_change_time(file: &File) -> io::Result<i64> {
+    let mut info = MaybeUninit::<FILE_BASIC_INFO>::uninit();
+    // The handle remains open and the writable buffer matches the FileBasicInfo request.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Windows initializes the buffer on success.
+    Ok(unsafe { info.assume_init() }.ChangeTime)
 }

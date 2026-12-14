@@ -14,7 +14,7 @@ default = []
 # lives in cerebellum-core.
 test-observer = ["cerebellum-core/test-observer"]
 # Keep display capture out of default builds; only the manual desk probe opts in.
-desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cerebellum-computer/desk-probe"]
+desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cerebellum-computer/desk-probe", "cerebellum-windows/desk-probe"]
 # Stock Chrome for Testing has an ad-hoc loader signature, not Google's
 # Developer ID. This weaker pin is for operator-approved browser tests only;
 # cerebellum-macos rejects the feature in signing-attested release builds.
@@ -57,7 +57,7 @@ cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
 cerebellum-ability-host = { path = "../cerebellum-ability-host" }
 base64 = "0.22"
-cortexkit-bus-naming = "=0.5.12"
+cortexkit-bus-naming = "=0.5.22"
 cortexkit-bus-client = "=0.5.5"
 cortexkit-bus-nats = "=0.5.10"
 cortexkit-bus-trait = "=0.3.1"
@@ -189,6 +189,15 @@ required-features = ["desk-probe"]
 name = "linux_desk_check"
 required-features = ["desk-probe"]
 test = true
+
+[[example]]
+name = "linux_abilities_desk_check"
+required-features = ["desk-probe"]
+test = true
+
+[[example]]
+name = "windows_desk_check"
+required-features = ["desk-probe"]
 
 [[example]]
 name = "needs_front_alternatives_probe"

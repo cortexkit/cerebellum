@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod browser_lifecycle_tests;
+
 /// Wait for consent and window handover, not the person's sign-in. The durable
 /// obligation is saved before replying so a restart can settle it, and only
 /// closed outcome codes, never the captured header, enter the late entry.
@@ -233,9 +236,9 @@ async fn journal_capture_outcome(
 /// itself is.
 ///
 /// A call carrying a key is recorded under `(route principal, call_key)`
-/// before it can do anything, and a resend of the same key is answered from
-/// that record instead of running again. A call without a key runs exactly as
-/// it always has. `tool.withdraw` also arrives here: it is a tool-provider
+/// before it can do anything. Only the original caller and tool may replay
+/// its reply, and only if the route still admits the call. A call without a
+/// key runs exactly as it always has. `tool.withdraw` is a tool-provider
 /// operation on the same route, so it takes the tool envelope, never the
 /// management one.
 pub(super) async fn handle_keyed_tool_request(
@@ -401,13 +404,14 @@ pub(super) async fn handle_keyed_tool_request_inner(
         }
         return handle_tool_request(frame, writer, planes, &observation).await;
     };
+    let name = object.get("name").and_then(Value::as_str);
     let flat_tool = matches!(
-        object.get("name").and_then(Value::as_str),
+        name,
         Some(flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE)
     );
-    let ability_tool = object["name"] == flat_tools::ABILITY_USE;
+    let ability_tool = name == Some(flat_tools::ABILITY_USE);
     let mut call = frame;
-    call.body = serde_json::to_vec(&Value::Object(object)).map_err(ModuleError::Json)?;
+    call.body = serde_json::to_vec(&object).map_err(ModuleError::Json)?;
     // Without an accepted bind there is no principal to record the call under.
     // Nothing is lost by not recording it: `handle_tool_request` refuses any
     // call on an unbound route (`route_not_bound`) before it does anything.
@@ -441,13 +445,24 @@ pub(super) async fn handle_keyed_tool_request_inner(
             .as_ref()
             .map(call_records::ScopeIdentity::from_stamp);
         let scope = if facts.is_runner_head_route() {
-            call_records::CallScope::Required(scope.expect("admitted runner has a head stamp"))
+            call_records::CallScope::RunnerHead(scope.expect("admitted runner has a head stamp"))
         } else {
             call_records::CallScope::Recorded(scope)
         };
+        let agent = if ability_tool {
+            crate::ability_use::agent(&facts)
+        } else {
+            facts
+                .agent_project_id_attested
+                .then_some(facts.identity.agent_project_id.as_str())
+                .filter(|agent| !agent.is_empty())
+        };
+        let replay_tool = call_records::ReplayTool {
+            name: name.map(str::to_owned),
+            agent: agent.map(str::to_owned),
+            action: replay_action(name, object.get("arguments")),
+        };
         let origin = origin.clone();
-        let ability_agent =
-            ability_tool.then(|| crate::ability_use::agent(&facts).map(str::to_owned));
         begin_call_record(planes, (ver, channel, epoch, corr), move || {
             calls.begin_tool(
                 &principal,
@@ -456,14 +471,53 @@ pub(super) async fn handle_keyed_tool_request_inner(
                 scope,
                 origin,
                 wall_clock_ms(),
-                ability_agent,
+                Some(replay_tool),
             )
         })
         .await
     };
-    // A previous call result must not bypass current route admission. Preserve
-    // that historical record, but do not expose its reply through a flow route.
-    if !matches!(&begun, Begin::Execute(_)) {
+    if let Begin::Replay(reply) | Begin::AbilityReplay(reply, _) = &begun {
+        // The journal only returns a cached reply with matching caller facts
+        // and a remembered original action.
+        let name = name.expect("a replay has a recorded tool name");
+        let action = reply
+            .action
+            .as_ref()
+            .expect("a replay has a recorded action");
+        let Some(capability) =
+            admitted_capability(name, planes, planes.browser_dispatch_admitted())
+        else {
+            return tool_provider::send_error(
+                if flat_tool {
+                    cortexkit_role_tool_provider::errors::tool_disabled(name)
+                } else {
+                    cortexkit_role_tool_provider::errors::unknown_tool(name)
+                },
+                (ver, channel, epoch, corr),
+                writer,
+            )
+            .await;
+        };
+        if refuse_tool_admission(
+            &facts,
+            &object,
+            name,
+            capability,
+            planes,
+            writer,
+            (ver, channel, epoch, corr),
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        if let Some(refusal) = action_route_refusal(action, &facts) {
+            return refusal.send(writer, (ver, channel, epoch, corr)).await;
+        }
+    } else if !matches!(
+        &begun,
+        Begin::Execute(_) | Begin::ReplayRefused | Begin::ScopeMismatch
+    ) {
         if let Some(refusal) = session_flow_refusal(&facts) {
             return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
         }
@@ -527,7 +581,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
                 epoch,
                 corr,
                 "call_result_not_retained",
-                "this call key cannot replay a reply outside its original tool and scope",
+                "this call key cannot replay a reply outside its original caller and tool",
             )
             .await;
         }
@@ -1269,6 +1323,14 @@ pub(super) fn admitted_capability<'a>(
 ) -> Option<&'a str> {
     let known_capability = dispatchable_tool_with_browser(name, browser_admitted)
         .or_else(|| browser::fill::admitted(name, &planes.browser, browser_admitted));
+    #[cfg(windows)]
+    let known_capability = if crate::windows_desktop::is_row(name) {
+        crate::windows_desktop::dispatchable(name, &planes.computer_admitted).then_some(name)
+    } else {
+        known_capability.or_else(|| {
+            crate::windows_desktop::dispatchable(name, &planes.computer_admitted).then_some(name)
+        })
+    };
     #[cfg(all(test, target_os = "windows"))]
     let known_capability = known_capability.or_else(|| {
         // An opted-in fixture supplies the computer plane in place of the
@@ -1315,6 +1377,206 @@ pub(super) fn windows_tool_refusal(
     }
     let _ = (planes, name, arguments);
     None
+}
+
+/// Route admission is shared by new calls and cached replies. A replay does
+/// not dispatch again, but still exposes data to the receiving conversation.
+async fn refuse_tool_admission(
+    facts: &AcceptedBindFacts,
+    object: &serde_json::Map<String, Value>,
+    name: &str,
+    capability: &str,
+    planes: &Planes,
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+) -> Result<bool, ModuleError> {
+    if let Some(refusal) = session_flow_refusal(facts) {
+        send_tool_response(writer, ver, channel, epoch, corr, refusal).await?;
+    } else if !facts.admits_session_calls() {
+        send_session_caller_not_admitted(writer, ver, channel, epoch, corr, facts).await?;
+    } else if let Err(error) = tool_provider::check_tool_call(object, planes) {
+        tool_provider::send_error(error, (ver, channel, epoch, corr), writer).await?;
+    } else {
+        let scope_capability = if name == flat_tools::ABILITY_USE {
+            flat_tools::ABILITY_USE_CAPABILITY
+        } else {
+            capability
+        };
+        if facts.allows_capability(scope_capability) {
+            return Ok(false);
+        }
+        ActionRouteRefusal::Capability
+            .send(writer, (ver, channel, epoch, corr))
+            .await?;
+    }
+    Ok(true)
+}
+
+fn translate_flat_tool(
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<flat_tools::FlatDispatch>, flat_tools::InvalidFlatRequest> {
+    match name {
+        flat_tools::BROWSER_USE => flat_tools::translate_browser(arguments).map(Some),
+        flat_tools::COMPUTER_USE => flat_tools::translate_computer(arguments).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn replay_action(
+    name: Option<&str>,
+    arguments: Option<&Value>,
+) -> journal::call_records::ReplayAction {
+    use flat_tools::FlatDispatch;
+    use journal::call_records::ReplayAction;
+    let (Some(name), Some(arguments)) = (name, arguments) else {
+        return ReplayAction::NoDispatch;
+    };
+    match translate_flat_tool(name, arguments) {
+        Ok(Some(
+            FlatDispatch::Browser { capability, .. } | FlatDispatch::Computer { capability, .. },
+        )) => ReplayAction::Plane(capability),
+        Ok(Some(FlatDispatch::BrowserKey { .. })) => ReplayAction::Plane(browser::CLICK.to_owned()),
+        Ok(Some(FlatDispatch::UserBrowser {
+            action, capability, ..
+        })) => ReplayAction::UserBrowser { action, capability },
+        Ok(Some(FlatDispatch::Management { method, .. })) => ReplayAction::Management(method),
+        Ok(None) if name != flat_tools::ABILITY_USE => ReplayAction::Plane(name.to_owned()),
+        Ok(None) | Err(_) => ReplayAction::NoDispatch,
+    }
+}
+
+enum ActionRouteRefusal {
+    Reply(Value),
+    Capability,
+    Provider(ErrorBody),
+}
+
+impl ActionRouteRefusal {
+    async fn send(
+        self,
+        writer: &mpsc::Sender<Frame>,
+        (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    ) -> Result<(), ModuleError> {
+        match self {
+            Self::Reply(reply) => {
+                send_tool_response(writer, ver, channel, epoch, corr, reply).await
+            }
+            Self::Provider(error) => {
+                tool_provider::send_error(error, (ver, channel, epoch, corr), writer).await
+            }
+            Self::Capability => {
+                send_route_error(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    "capability_denied",
+                    "capability is outside the effective capability scope",
+                )
+                .await
+            }
+        }
+    }
+}
+
+fn action_route_refusal(
+    action: &journal::call_records::ReplayAction,
+    facts: &AcceptedBindFacts,
+) -> Option<ActionRouteRefusal> {
+    use journal::call_records::ReplayAction;
+    match action {
+        ReplayAction::NoDispatch => None,
+        ReplayAction::Plane(name) => plane_action_route_refusal(facts, name)
+            .or_else(|| browser_control_route_refusal(facts, name))
+            .map(ActionRouteRefusal::Reply),
+        ReplayAction::UserBrowser { action, capability } => {
+            user_browser_call_mode_refusal(facts, &json!(action))
+                .map(ActionRouteRefusal::Provider)
+                .or_else(|| user_browser_route_refusal(facts, capability.as_deref()))
+        }
+        ReplayAction::Management(method) => {
+            management_dispatch::action_route_refusal(facts, method).map(ActionRouteRefusal::Reply)
+        }
+    }
+}
+
+fn unattended_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
+    (facts.flow_id.is_some() && !facts.acts_as_agent)
+        .then(|| flow_consent_refusal("unattended_flow"))
+}
+
+pub(super) fn user_browser_call_mode_refusal(
+    facts: &AcceptedBindFacts,
+    action: &Value,
+) -> Option<ErrorBody> {
+    // A codemode run can use the person's Chrome only through the already
+    // admitted conversation route that owns its tabs and session.
+    (facts.call_mode == subc_protocol::call_mode::CallMode::Codemode
+        && facts.codemode_head.is_none())
+    .then(|| ErrorBody {
+        code: "call_mode_unsupported".into(),
+        message: "a codemode route without an admitted head run cannot use the user-browser plane"
+            .into(),
+        detail: Some(json!({"tool":flat_tools::BROWSER_USE,"mode":"codemode","action":action})),
+    })
+}
+
+pub(super) fn plane_action_route_refusal(facts: &AcceptedBindFacts, name: &str) -> Option<Value> {
+    if let Some(refusal) = unattended_flow_refusal(facts) {
+        return Some(refusal);
+    }
+    if matches!(
+        name,
+        "computer.takeover_move"
+            | "computer.takeover_click"
+            | "computer.takeover_drag"
+            | "computer.takeover_scroll"
+    ) {
+        if facts.flow_id.is_some() {
+            return Some(flow_consent_refusal("takeover_not_for_flows"));
+        }
+        if codemode::legacy_run(facts) {
+            return Some(agent_run_consent_refusal());
+        }
+    }
+    None
+}
+
+pub(super) fn browser_control_route_refusal(
+    facts: &AcceptedBindFacts,
+    name: &str,
+) -> Option<Value> {
+    if !browser_session::CONTROL_TOOLS.contains(&name) {
+        return None;
+    }
+    facts.control_operation_refusal(name).map(|refusal| {
+        json!({
+            "outcome": "authorization_denied",
+            "reason": refusal.reason_code(),
+            "remedy": facts.control_refusal_remedy(refusal),
+        })
+    })
+}
+
+fn user_browser_route_refusal(
+    facts: &AcceptedBindFacts,
+    capability: Option<&str>,
+) -> Option<ActionRouteRefusal> {
+    if let Some(refusal) = unattended_flow_refusal(facts) {
+        return Some(ActionRouteRefusal::Reply(refusal));
+    }
+    let capability = capability?;
+    // The selector cannot widen route admission. open_tab and claim_tab
+    // have launch's authority, not a separate grant from the caller.
+    if !facts.allows_capability(capability) {
+        return Some(ActionRouteRefusal::Capability);
+    }
+    browser_control_route_refusal(facts, capability).map(|mut refusal| {
+        refusal["browser"] = json!("user");
+        ActionRouteRefusal::Reply(refusal)
+    })
 }
 
 pub(super) async fn handle_tool_request_inner(
@@ -1510,43 +1772,18 @@ pub(super) async fn handle_tool_request_inner(
     // behind it. Set after the route lookup and read by nothing below that
     // admits, refuses or keys the call.
     accepted_facts.identity.origin = call.origin.clone();
-    // Session admission, before the capability scope and before anything
-    // below reads a grant, asks a person or reserves a journal entry; see
-    // `send_session_caller_not_admitted`. Every tool call acts in the route's
-    // conversation, so no tool is served outside one.
-    if let Some(refusal) = session_flow_refusal(&accepted_facts) {
-        return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
-    }
-    if !accepted_facts.admits_session_calls() {
-        return send_session_caller_not_admitted(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            &accepted_facts,
-        )
-        .await;
-    }
-    if let Err(error) = tool_provider::check_tool_call(object, planes) {
-        return tool_provider::send_error(error, (ver, channel, epoch, corr), writer).await;
-    }
-    let scope_capability = if name == flat_tools::ABILITY_USE {
-        flat_tools::ABILITY_USE_CAPABILITY
-    } else {
-        capability_name
-    };
-    if !accepted_facts.allows_capability(scope_capability) {
-        return send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "capability_denied",
-            "capability is outside the effective capability scope",
-        )
-        .await;
+    if refuse_tool_admission(
+        &accepted_facts,
+        object,
+        name,
+        capability_name,
+        planes,
+        writer,
+        (ver, channel, epoch, corr),
+    )
+    .await?
+    {
+        return Ok(());
     }
 
     if name == flat_tools::ABILITY_USE {
@@ -1577,40 +1814,20 @@ pub(super) async fn handle_tool_request_inner(
         return send_route_error(writer, ver, channel, epoch, corr, code, message).await;
     }
 
-    let translated = if name == flat_tools::COMPUTER_USE {
-        match flat_tools::translate_computer(arguments) {
-            Ok(dispatch) => Some(dispatch),
-            Err(error) => {
-                return send_invalid_request_response(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    &error.field,
-                    error.reason,
-                )
-                .await
-            }
+    let translated = match translate_flat_tool(name, arguments) {
+        Ok(dispatch) => dispatch,
+        Err(error) => {
+            return send_invalid_request_response(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                &error.field,
+                error.reason,
+            )
+            .await;
         }
-    } else if name == flat_tools::BROWSER_USE {
-        match flat_tools::translate_browser(arguments) {
-            Ok(dispatch) => Some(dispatch),
-            Err(error) => {
-                return send_invalid_request_response(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    &error.field,
-                    error.reason,
-                )
-                .await
-            }
-        }
-    } else {
-        None
     };
     if let Some(flat_tools::FlatDispatch::Management { method, params }) = translated.as_ref() {
         let mut management_frame = frame.clone();
@@ -1634,39 +1851,8 @@ pub(super) async fn handle_tool_request_inner(
         arguments,
     }) = translated.as_ref()
     {
-        if accepted_facts.flow_id.is_some() && !accepted_facts.acts_as_agent {
-            return send_tool_response(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                flow_consent_refusal("unattended_flow"),
-            )
-            .await;
-        }
-        if let Some(capability) = capability {
-            // The selector cannot widen the route's capability admission. In
-            // particular, open_tab and claim_tab have launch's exact authority.
-            if !accepted_facts.allows_capability(capability) {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "capability_denied",
-                    "capability is outside the effective capability scope",
-                )
-                .await;
-            }
-            if let Some(refusal) = browser_session::CONTROL_TOOLS
-                .contains(&capability.as_str())
-                .then(|| accepted_facts.control_operation_refusal(capability))
-                .flatten()
-            {
-                return send_tool_response(writer, ver, channel, epoch, corr, json!({"browser":"user","outcome":"authorization_denied","reason":refusal.reason_code(),"remedy":accepted_facts.control_refusal_remedy(refusal)})).await;
-            }
+        if let Some(refusal) = user_browser_route_refusal(&accepted_facts, capability.as_deref()) {
+            return refusal.send(writer, (ver, channel, epoch, corr)).await;
         }
         call.commit_point_follows();
         // Claims, snapshots, refs and the extension's own route bookkeeping
@@ -2161,8 +2347,14 @@ pub(super) async fn handle_browser_control(
                 Ok(result) => result,
                 Err(_) => return json!({"outcome":"internal_failure"}),
             };
-            if result["outcome"] == "closed" {
-                planes.browser.end_context(&accepted.identity, false).await;
+            if let Some(id) = result["browser_session_id"]
+                .as_str()
+                .filter(|_| result["outcome"] == "closed")
+            {
+                planes
+                    .browser
+                    .end_session_context(&accepted.identity.conversation_key, id)
+                    .await;
             }
             result
         }
@@ -2252,102 +2444,15 @@ pub(super) async fn handle_browser_control(
                 }))
             };
             match launch {
-                Ok(browser_session::LaunchedBrowser {
-                    process,
-                    cleanup,
-                    executable_identity_checkpoints,
-                }) => {
-                    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
-                    let established = planes.sessions.establish_ready(
-                        &accepted.identity.conversation_key,
-                        accepted.identity.profile_disposition,
+                Ok(browser) => {
+                    publish_browser_launch(
+                        planes,
+                        &accepted.identity,
                         config,
-                        clock,
-                        process,
-                        cleanup,
-                    );
-                    #[cfg(all(windows, windows_agent_browser_reviewed))]
-                    let established = match planes.sessions.try_establish_ready(
-                        &accepted.identity.conversation_key,
-                        accepted.identity.profile_disposition,
-                        config,
-                        clock,
-                        process,
-                        cleanup,
-                    ) {
-                        Ok(ready) => Some(ready),
-                        Err(browser) => {
-                            let refusal = tokio::task::spawn_blocking(move || {
-                                crate::browser_launch_service::reap_unpublished(browser)
-                            })
-                            .await
-                            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}));
-                            planes
-                                .sessions
-                                .abandon_launch_slot(&accepted.identity.conversation_key);
-                            planes.browser.end_context(&accepted.identity, false).await;
-                            return refusal;
-                        }
-                    };
-                    let Some((id, lease, cancelled)) = established else {
-                        planes
-                            .sessions
-                            .abandon_launch_slot(&accepted.identity.conversation_key);
-                        planes.browser.end_context(&accepted.identity, false).await;
-                        return json!({"outcome": "internal_failure"});
-                    };
-                    if cancelled {
-                        let sessions = planes.sessions.clone();
-                        let route_key = accepted.identity.conversation_key.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            sessions.wait_until_inactive(&route_key)
-                        })
-                        .await;
-                        planes.browser.end_context(&accepted.identity, false).await;
-                        return json!({
-                            "outcome": "launch_cancelled",
-                            "browser_session_id": id,
-                        });
-                    }
-                    if planes
-                        .browser
-                        .open_context(accepted.identity.clone())
-                        .await
-                        .is_err()
-                    {
-                        let sessions = planes.sessions.clone();
-                        let route = accepted.identity.conversation_key.clone();
-                        let config = config.clone();
-                        if on_call_blocking_pool(move || {
-                            sessions.teardown_route(
-                                &route,
-                                browser_session::BrowserSessionTerminalOutcome::CdpFailure,
-                                &config,
-                            )
-                        })
-                        .await
-                        .is_err()
-                        {
-                            return json!({"outcome":"internal_failure"});
-                        }
-                        let terminal = planes.sessions.status(
-                            &accepted.identity.conversation_key,
-                            clock,
-                            std::time::SystemTime::now(),
-                        );
-                        return if terminal["outcome"] == "cleanup_failure" {
-                            terminal
-                        } else {
-                            json!({"outcome": "internal_failure"})
-                        };
-                    }
-                    json!({
-                        "outcome": "launched",
-                        "browser_session_id": id,
-                        "profile_disposition": accepted.identity.profile_disposition.as_str(),
-                        "executable_identity_checkpoints": executable_identity_checkpoints,
-                        "lease": lease.as_json(clock, std::time::SystemTime::now()),
-                    })
+                        &browser_session_id,
+                        browser,
+                    )
+                    .await
                 }
                 Err(outcome) => {
                     planes
@@ -2359,6 +2464,72 @@ pub(super) async fn handle_browser_control(
         }
         _ => json!({"outcome": "internal_failure"}),
     }
+}
+
+async fn publish_browser_launch(
+    planes: &Planes,
+    identity: &cerebellum_core::identity::RouteIdentity,
+    config: &BrowserConfig,
+    session_id: &str,
+    browser: browser_session::LaunchedBrowser,
+) -> Value {
+    let browser_session::LaunchedBrowser {
+        process,
+        cleanup,
+        executable_identity_checkpoints,
+    } = browser;
+    let key = &identity.conversation_key;
+    let clock = planes.lease_clock.as_ref();
+    let established = planes
+        .browser
+        .publish_session_context(identity.clone(), session_id, || {
+            planes.sessions.try_establish_ready(
+                key,
+                identity.profile_disposition,
+                config,
+                clock,
+                process,
+                cleanup,
+            )
+        })
+        .await;
+    let (id, lease, cancelled) = match established {
+        Ok(ready) => ready,
+        Err(browser) => {
+            #[cfg(all(windows, windows_agent_browser_reviewed))]
+            let refusal = tokio::task::spawn_blocking(move || {
+                crate::browser_launch_service::reap_unpublished(browser)
+            })
+            .await
+            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}));
+            #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
+            let refusal = {
+                drop(browser);
+                json!({"outcome": "internal_failure"})
+            };
+            planes.sessions.abandon_launch_slot(key);
+            planes.browser.end_session_context(key, session_id).await;
+            return refusal;
+        }
+    };
+    if cancelled {
+        let sessions = planes.sessions.clone();
+        let route_key = key.clone();
+        let cancelled_id = id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            sessions.wait_for_retirement(&route_key, Some(&cancelled_id));
+        })
+        .await;
+        planes.browser.end_session_context(key, session_id).await;
+        return json!({"outcome": "launch_cancelled", "browser_session_id": id});
+    }
+    json!({
+        "outcome": "launched",
+        "browser_session_id": id,
+        "profile_disposition": identity.profile_disposition.as_str(),
+        "executable_identity_checkpoints": executable_identity_checkpoints,
+        "lease": lease.as_json(clock, std::time::SystemTime::now()),
+    })
 }
 
 /// Report the configured executable's state only on the path that starts a

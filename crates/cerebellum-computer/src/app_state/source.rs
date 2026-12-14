@@ -829,6 +829,22 @@ pub trait AppStateSource: Send + Sync {
         }
     }
 
+    /// Read the Windows inventory with an advisory title hint, not a filter.
+    #[cfg(windows)]
+    fn installed_apps_for_list(
+        &self,
+        timeout: Duration,
+        _text_filter: Option<&str>,
+    ) -> InstalledApps {
+        self.installed_apps(timeout)
+    }
+
+    /// Read installed candidates for an open, within the same inventory budget.
+    #[cfg(windows)]
+    fn installed_apps_for_open_app(&self, timeout: Duration, _target: &str) -> InstalledApps {
+        self.installed_apps(timeout)
+    }
+
     /// Read and validate the signature of the selected bundle on disk.
     fn bundle_signature(&self, _app: &InstalledApp) -> Result<BundleSignature, AppStateReadError> {
         Err(AppStateReadError::UnsupportedOnPlatform)
@@ -854,16 +870,66 @@ pub trait AppStateSource: Send + Sync {
         Err(OpenAppError::Failed)
     }
 
-    /// Launch independently of this module's lifetime, without activation
-    /// requested. On Windows a Win32 child uses the user's environment but
-    /// inherits neither handles nor job membership. Bound the waits for the
-    /// process and its first eligible window.
+    /// Launch without requesting activation. Bound the waits for the process
+    /// and its first eligible window.
     fn open_app(
         &self,
         _app: &InstalledApp,
         _bounds: OpenAppBounds,
     ) -> Result<OpenedApp, OpenAppError> {
         Err(OpenAppError::Failed)
+    }
+
+    /// Launch a new app in the same Windows job object as the cerebellum
+    /// process. Check the call's gate before making the child runnable.
+    #[cfg(windows)]
+    fn open_app_with_resume_gate(
+        &self,
+        _app: &InstalledApp,
+        _bounds: OpenAppBounds,
+        _gate: &dyn WindowsLaunchGate,
+    ) -> Result<OpenedApp, OpenAppError> {
+        Err(OpenAppError::Failed)
+    }
+}
+
+/// A new Windows launch can refuse the image or ask to make its initial
+/// thread runnable. The call serializes these decisions with its stop.
+#[cfg(any(windows, test))]
+pub trait WindowsLaunchGate {
+    /// Reserve the right to create a suspended child before making the native call.
+    fn begin_creation(&self) -> bool {
+        true
+    }
+    fn refuse_image(&self);
+    /// Run only the non-blocking native resume and return its result, or None
+    /// if a stop already won. Do not do cleanup or tracing inside `native`.
+    fn resume(
+        &self,
+        native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
+    ) -> Option<Result<(), WindowsResumeFailure>>;
+    /// Creation failed, the child exited, or resume transferred ownership.
+    fn creation_released(&self) {}
+    /// The child's exit is unconfirmed but its creation handle is queued for reaping.
+    fn unconfirmed_exit(&self) {}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsResumeFailure {
+    NotResumed,
+    /// A zero previous suspend count does not prove that the child never ran.
+    AlreadyRunnable,
+}
+
+#[cfg(windows)]
+impl WindowsLaunchGate for crate::dispatch::OpenGate {
+    fn refuse_image(&self) {}
+
+    fn resume(
+        &self,
+        native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
+    ) -> Option<Result<(), WindowsResumeFailure>> {
+        Some(native())
     }
 }
 
@@ -972,6 +1038,14 @@ pub enum OpenAppError {
     RunningChanged,
     ElevationRequired,
     IdentityMismatch,
+    #[cfg(any(windows, test))]
+    StoppedBeforeResume,
+    #[cfg(any(windows, test))]
+    ResumeFailed,
+    #[cfg(any(windows, test))]
+    ResumeOutcomeUnknown,
+    #[cfg(windows)]
+    PendingReap,
 }
 
 /// The reader for a platform with none: every read is refused by name.

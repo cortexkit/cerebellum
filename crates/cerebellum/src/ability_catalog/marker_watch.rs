@@ -1,4 +1,4 @@
-//! Reconcile on bus changes and flushed prefetch replies without polling.
+//! Reconcile on markers and flushed prefetch replies, with timed reads when unwatched.
 
 #[cfg(test)]
 pub(super) mod test_bus;
@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 #[cfg(not(test))]
@@ -20,14 +21,19 @@ use serde_json::{json, Map, Value};
 use tokio::task::JoinHandle;
 use tokio::{
     sync::{watch, Notify, Semaphore},
-    time::Instant,
+    time::{sleep, sleep_until, Instant},
 };
 
-use super::{reader::CHECK_READ_BUDGET, reconcile::reporting, Consumer};
+use super::{
+    reader::CHECK_READ_BUDGET,
+    reconcile::{reporting, Failure},
+    Consumer,
+};
 #[cfg(not(test))]
 use crate::module_runtime::shared_bus::SharedBus;
 
 const WATCH_REFUSED: &str = "ability_install_watch_refused";
+const RETRY_DELAY: Duration = Duration::from_secs(30);
 static REFUSALS: AtomicU64 = AtomicU64::new(0);
 static LAST_REFUSAL: Mutex<Option<WatchRefusal>> = Mutex::new(None);
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -73,8 +79,12 @@ fn with_last_refusal<T>(use_detail: impl FnOnce(&mut Option<WatchRefusal>) -> T)
     )
 }
 
-pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
+pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>, consumer: Option<&Consumer>) {
     metrics.insert(WATCH_REFUSED.into(), json!(REFUSALS.load(Relaxed)));
+    metrics.insert(
+        "ability_install_fallback_active".into(),
+        json!(consumer.is_some_and(|consumer| *consumer.triggers.fallback_active.borrow())),
+    );
     let detail = with_last_refusal(|last| {
         last.as_ref()
             .map(|last| json!({"method": last.method, "code": last.code}))
@@ -88,6 +98,7 @@ pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
 pub(crate) struct Triggers {
     retry_connection: Notify,
     flushed_prefetches: Semaphore,
+    fallback_active: watch::Sender<bool>,
 }
 
 impl Default for Triggers {
@@ -95,6 +106,7 @@ impl Default for Triggers {
         Self {
             retry_connection: Notify::new(),
             flushed_prefetches: Semaphore::new(0),
+            fallback_active: watch::Sender::new(false),
         }
     }
 }
@@ -107,6 +119,11 @@ impl Triggers {
     pub(crate) fn prefetch_sent(&self) {
         self.flushed_prefetches.add_permits(1);
         self.wake_connection();
+    }
+
+    fn set_fallback_active(&self, active: bool) {
+        self.fallback_active
+            .send_if_modified(|previous| std::mem::replace(previous, active) != active);
     }
 }
 
@@ -200,22 +217,73 @@ async fn run<B: Bus, F: Future<Output = Result<B, ()>>>(
     consumer: &Consumer,
     connect: impl Fn() -> F,
 ) {
-    // Keep consuming flush notifications even while the bus is unavailable.
-    tokio::join!(watch_bus(consumer, connect), after_prefetches(consumer));
+    let _fallback = FallbackStatus(&consumer.triggers);
+    consumer.triggers.set_fallback_active(true);
+    // Both timed fallback and local triggers are independent of bus availability.
+    tokio::join!(
+        watch_bus(consumer, connect),
+        after_local_triggers(consumer),
+        fallback_reads(consumer),
+    );
 }
 
-async fn after_prefetches(consumer: &Consumer) {
+struct FallbackStatus<'a>(&'a Triggers);
+
+impl Drop for FallbackStatus<'_> {
+    fn drop(&mut self) {
+        self.0.set_fallback_active(false);
+    }
+}
+
+async fn fallback_reads(consumer: &Consumer) {
+    let mut active = consumer.triggers.fallback_active.subscribe();
+    // One delayed read covers a generation published around startup, even if
+    // the watch is healthy by then. After that, only downtime starts a fallback timer.
+    sleep(RETRY_DELAY).await;
+    let _ = refresh(consumer).await;
     loop {
-        consumer
-            .triggers
-            .flushed_prefetches
-            .acquire()
-            .await
-            .expect("prefetch queue is never closed")
-            .forget();
-        let _ = consumer
-            .reconcile_installations(None, Instant::now() + CHECK_READ_BUDGET)
-            .await;
+        if active.wait_for(|active| *active).await.is_err() {
+            return;
+        }
+        let elapsed = tokio::select! {
+            biased;
+            _ = active.wait_for(|active| !active) => false,
+            () = sleep(RETRY_DELAY) => true,
+        };
+        if elapsed {
+            let _ = refresh(consumer).await;
+        }
+    }
+}
+
+async fn refresh(consumer: &Consumer) -> Result<(), Failure> {
+    consumer
+        .reconcile_installations(None, Instant::now() + CHECK_READ_BUDGET)
+        .await
+}
+
+async fn after_local_triggers(consumer: &Consumer) {
+    loop {
+        let deferred = tokio::select! {
+            permit = consumer.triggers.flushed_prefetches.acquire() => {
+                permit.expect("prefetch queue is never closed").forget();
+                false
+            }
+            () = copy_retry_ready(consumer) => true,
+        };
+        if refresh(consumer).await.is_err() && deferred {
+            consumer
+                .installations()
+                .expect("a deferred retry requires a reconciler")
+                .back_off_copy_retry(Instant::now() + RETRY_DELAY);
+        }
+    }
+}
+
+async fn copy_retry_ready(consumer: &Consumer) {
+    match consumer.installations() {
+        Some(installations) => installations.wait_for_copy_retry().await,
+        None => pending().await,
     }
 }
 
@@ -228,6 +296,7 @@ async fn watch_bus<B: Bus, F: Future<Output = Result<B, ()>>>(
         let mut retry = consumer.triggers.retry_connection.notified();
         if let Ok(bus) = connect().await {
             watch_connection(consumer, &bus, &mut processed).await;
+            consumer.triggers.set_fallback_active(true);
             // A trigger from before the established connection ended does not
             // authorize another dial after terminal credential failure.
             retry = consumer.triggers.retry_connection.notified();
@@ -244,25 +313,21 @@ async fn watch_connection(
     let mut state = bus.state();
     let mut replacements = bus.replacements();
     loop {
+        consumer.triggers.set_fallback_active(true);
         let connected = *state.borrow_and_update() == ConnectionState::Connected;
         replacements.borrow_and_update();
         let mut reports = connected
             .then(|| consumer.installations().map(reporting::Connection::new))
             .flatten();
         let mut watch = if connected {
-            let _ = consumer
-                .reconcile_installations(None, Instant::now() + CHECK_READ_BUDGET)
-                .await;
+            let _ = refresh(consumer).await;
             // Reopen the watch to replay the latest marker even if the SDK
             // already delivered its revision before a failed reconcile.
-            bus.markers()
-                .await
-                .inspect(|_| with_last_refusal(|last| *last = None))
-                .map_err(|refusal| record_watch_refusal(&state, &replacements, refusal))
-                .ok()
+            open_watch(consumer, bus, &state, &replacements).await
         } else {
             None
         };
+        let mut retry_at = (connected && watch.is_none()).then(|| Instant::now() + RETRY_DELAY);
         loop {
             let delivery = tokio::select! {
                 biased;
@@ -278,6 +343,11 @@ async fn watch_connection(
                     if let Some(reports) = &mut reports {
                         reports.drain(consumer).await;
                     }
+                    continue;
+                }
+                () = wait_until(retry_at) => {
+                    watch = open_watch(consumer, bus, &state, &replacements).await;
+                    retry_at = watch.is_none().then(|| Instant::now() + RETRY_DELAY);
                     continue;
                 }
                 delivery = next_marker(&mut watch) => delivery,
@@ -296,9 +366,37 @@ async fn watch_connection(
                 Err(refusal) => {
                     record_watch_refusal(&state, &replacements, refusal);
                     watch = None;
+                    consumer.triggers.set_fallback_active(true);
+                    retry_at = Some(Instant::now() + RETRY_DELAY);
                 }
             }
         }
+    }
+}
+
+async fn open_watch(
+    consumer: &Consumer,
+    bus: &impl Bus,
+    state: &watch::Receiver<ConnectionState>,
+    replacements: &watch::Receiver<u64>,
+) -> Option<Box<dyn Markers>> {
+    match bus.markers().await {
+        Ok(watch) => {
+            with_last_refusal(|last| *last = None);
+            consumer.triggers.set_fallback_active(false);
+            Some(watch)
+        }
+        Err(refusal) => {
+            record_watch_refusal(state, replacements, refusal);
+            None
+        }
+    }
+}
+
+async fn wait_until(at: Option<Instant>) {
+    match at {
+        Some(at) => sleep_until(at).await,
+        None => pending().await,
     }
 }
 

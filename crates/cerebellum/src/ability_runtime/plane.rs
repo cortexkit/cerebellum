@@ -283,6 +283,60 @@ impl<'a> PlaneCall<'a> {
         }
     }
 
+    async fn serve_browser_control(&self, name: &str, arguments: &Value) -> SeamOutcome {
+        // Check operation authority even when launch is part of navigation.
+        // Refusals and successes go through the control's own result schema.
+        let result = match crate::tool_dispatch::browser_control_route_refusal(self.facts, name) {
+            Some(refusal) => refusal,
+            None => handle_browser_control(name, arguments, self.facts, self.planes).await,
+        };
+        SeamOutcome::from_plane(
+            self.planes.browser.finish_reply(name, result),
+            None,
+            browser::RESULT_SCHEMA_VIOLATION_CODE,
+        )
+    }
+
+    async fn start_browser_for_navigation(&self) -> Result<(), SeamOutcome> {
+        let terminal = TerminalArbiter::current();
+        let stopped = || {
+            terminal.as_ref().is_some_and(|terminal| {
+                if crate::call_context::CALL_DEADLINE
+                    .try_with(|deadline| tokio::time::Instant::now() >= *deadline)
+                    .unwrap_or(false)
+                {
+                    terminal.stop(crate::TerminalCause::Deadline);
+                }
+                terminal.gate.stopped()
+            })
+        };
+        if self.suppressed(true)
+            || stopped()
+            || terminal
+                .as_ref()
+                .is_some_and(|terminal| !terminal.begin_own_browser_startup())
+        {
+            return Err(SeamOutcome::Suppressed);
+        }
+        let reply =
+            Box::pin(self.serve_browser_control(browser_session::BROWSER_LAUNCH, &json!({}))).await;
+        let value = match &reply {
+            SeamOutcome::Reply { value, .. } => Some(value),
+            _ => None,
+        };
+        if let Some(terminal) = &terminal {
+            terminal.finish_own_browser_startup(value);
+        }
+        if stopped() || self.suppressed(true) {
+            return Err(SeamOutcome::Suppressed);
+        }
+        if value.is_some_and(|value| value["outcome"] == "launched") {
+            Ok(())
+        } else {
+            Err(reply)
+        }
+    }
+
     async fn serve(&self, dispatch: PlaneDispatch<'_>) -> SeamOutcome {
         let planes = self.planes;
         let accepted_facts = self.facts;
@@ -312,49 +366,13 @@ impl<'a> PlaneCall<'a> {
             }
             PlaneDispatch::Legacy { name, arguments } => (name, arguments),
         };
-        if accepted_facts.flow_id.is_some() && !accepted_facts.acts_as_agent {
-            return SeamOutcome::reply(flow_consent_refusal("unattended_flow"), None);
-        }
-        if accepted_facts.flow_id.is_some()
-            && matches!(
-                name,
-                "computer.takeover_move"
-                    | "computer.takeover_click"
-                    | "computer.takeover_drag"
-                    | "computer.takeover_scroll"
-            )
+        if let Some(refusal) =
+            crate::tool_dispatch::plane_action_route_refusal(accepted_facts, name)
         {
-            return SeamOutcome::reply(flow_consent_refusal("takeover_not_for_flows"), None);
-        }
-        if codemode::legacy_run(accepted_facts)
-            && matches!(
-                name,
-                "computer.takeover_move"
-                    | "computer.takeover_click"
-                    | "computer.takeover_drag"
-                    | "computer.takeover_scroll"
-            )
-        {
-            return SeamOutcome::reply(agent_run_consent_refusal(), None);
+            return SeamOutcome::reply(refusal, None);
         }
         if browser_session::CONTROL_TOOLS.contains(&name) {
-            // The admission refusal is a reply of this capability like any other,
-            // so it goes through the same boundary. A refusal returned from above
-            // `finish_reply` is never checked against the declared vocabulary, and
-            // it is the reply a caller on a misconfigured route receives first.
-            let result = match accepted_facts.control_operation_refusal(name) {
-                Some(refusal) => json!({
-                    "outcome": "authorization_denied",
-                    "reason": refusal.reason_code(),
-                    "remedy": accepted_facts.control_refusal_remedy(refusal),
-                }),
-                None => handle_browser_control(name, arguments, accepted_facts, planes).await,
-            };
-            return SeamOutcome::from_plane(
-                planes.browser.finish_reply(name, result),
-                None,
-                browser::RESULT_SCHEMA_VIOLATION_CODE,
-            );
+            return Box::pin(self.serve_browser_control(name, arguments)).await;
         }
 
         // Routed by which plane serves the capability, before the browser handler
@@ -508,23 +526,41 @@ impl<'a> PlaneCall<'a> {
         if capability != browser::BrowserCapability::WaitFor {
             call.commit_point_follows();
         }
-        let serve = Box::pin(serve_browser_with_consent(
-            planes,
-            accepted_facts,
-            self.conversation_key,
-            (channel, epoch, corr),
-            capability,
-            arguments,
-            BROWSER_CONSENT_PARK_LIMIT
-                .try_with(|limit| *limit)
-                .unwrap_or(Duration::from_secs(120)),
-        ));
-        let result = match dispatch {
-            PlaneDispatch::Flat(flat_tools::FlatDispatch::BrowserKey { key, .. }) => {
-                browser::keys::PRESS_KEY.scope(*key, serve).await
-            }
-            _ => serve.await,
+        let serve = || {
+            Box::pin(serve_browser_with_consent(
+                planes,
+                accepted_facts,
+                self.conversation_key,
+                (channel, epoch, corr),
+                capability,
+                arguments,
+                BROWSER_CONSENT_PARK_LIMIT
+                    .try_with(|limit| *limit)
+                    .unwrap_or(Duration::from_secs(120)),
+            ))
         };
+        let mut result = match dispatch {
+            PlaneDispatch::Flat(flat_tools::FlatDispatch::BrowserKey { key, .. }) => {
+                browser::keys::PRESS_KEY.scope(*key, serve()).await
+            }
+            _ => serve().await,
+        };
+        // Let normal navigation validate the request and authorize the site
+        // before starting anything. `no_session` at admission means no
+        // navigation was dispatched; the call still holds its conversation lane.
+        if self.inner.is_none()
+            && matches!(dispatch, PlaneDispatch::Flat(FlatDispatch::Browser { .. }))
+            && capability == browser::BrowserCapability::Navigate
+            && result
+                .as_ref()
+                .is_ok_and(|reply| reply["outcome"] == "no_session")
+            && !accepted_facts.identity.witness.committed()
+        {
+            if let Err(outcome) = self.start_browser_for_navigation().await {
+                return outcome;
+            }
+            result = serve().await;
+        }
         if self.suppressed(true) {
             return SeamOutcome::Suppressed;
         }

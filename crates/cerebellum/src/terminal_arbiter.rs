@@ -14,6 +14,11 @@ use crate::{
     RequestCancellationGuard,
 };
 
+mod computer_stop;
+use computer_stop::{computer_stop_capability, finish_computer_stop_reply};
+#[cfg(test)]
+mod computer_stop_tests;
+
 #[cfg(test)]
 pub(crate) use cerebellum_computer::fronting_clock::now as fronting_now;
 
@@ -52,8 +57,12 @@ fn unsettled_release_lock_ended(since_ms: u64) {
 pub struct DispatchGate(
     std::sync::atomic::AtomicU8,
     std::sync::Mutex<Option<Arc<crate::grant_enforcement::CallGrants>>>,
-    std::sync::Mutex<Vec<(Arc<crate::cingulate_client::desk::ConsentDesk>, String)>>,
+    std::sync::Mutex<consent_execution::Cards>,
 );
+
+const MUTATION_BEGUN: u8 = 1;
+const DISPATCH_STOPPED: u8 = 2;
+const BLOCK_MUTATION_BEGUN: u8 = 4;
 
 impl DispatchGate {
     pub(crate) fn bind_grants(&self, grants: Arc<crate::grant_enforcement::CallGrants>) {
@@ -85,10 +94,15 @@ impl DispatchGate {
         }
         let mut bits = self.0.load(SeqCst);
         loop {
-            if bits & 2 != 0 {
+            if bits & DISPATCH_STOPPED != 0 {
                 return false;
             }
-            match self.0.compare_exchange(bits, bits | 1, SeqCst, SeqCst) {
+            match self.0.compare_exchange(
+                bits,
+                bits | MUTATION_BEGUN | BLOCK_MUTATION_BEGUN,
+                SeqCst,
+                SeqCst,
+            ) {
                 Ok(_) => return true,
                 Err(current) => bits = current,
             }
@@ -96,11 +110,14 @@ impl DispatchGate {
     }
 
     pub fn stopped(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst) & 2 != 0
+        self.0.load(std::sync::atomic::Ordering::SeqCst) & DISPATCH_STOPPED != 0
     }
 
     fn stop(&self) -> bool {
-        self.0.fetch_or(2, std::sync::atomic::Ordering::SeqCst) & 1 != 0
+        self.0
+            .fetch_or(DISPATCH_STOPPED, std::sync::atomic::Ordering::SeqCst)
+            & MUTATION_BEGUN
+            != 0
     }
 }
 
@@ -1293,10 +1310,43 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     }
 }
 
+#[derive(Default)]
+enum OwnBrowserStartup {
+    #[default]
+    NotStarted,
+    Pending,
+    Ready,
+    Refused(Value),
+}
+
+impl OwnBrowserStartup {
+    fn annotate_deadline(&self, body: &mut Value) {
+        match self {
+            Self::NotStarted => {}
+            Self::Pending => {
+                body["remedy"] = json!("The browser didn't finish starting before the time limit. It may still start. Navigation was not sent. Call status, then navigate again.");
+            }
+            Self::Ready => {
+                body["remedy"] = json!("The browser started, but navigation was not sent before the time limit. Navigate again.");
+            }
+            Self::Refused(refusal) => *body = refusal.clone(),
+        }
+    }
+}
+
 pub(crate) struct TerminalState {
     pub(crate) chosen: Option<Frame>,
     pub(crate) cause: Option<TerminalCause>,
     pub(crate) possibly_dispatched: bool,
+    own_browser_startup: OwnBrowserStartup,
+    #[cfg(any(windows, test))]
+    windows_launch: windows_launch::WindowsLaunch,
+    #[cfg(any(windows, test))]
+    creation_cleanup: windows_launch::CreationCleanup,
+    #[cfg(any(windows, test))]
+    launch_generation: u64,
+    #[cfg(ability_package_host_reviewed)]
+    ability_blocks: Option<ability_blocks::Blocks>,
     reply_finalized: bool,
     step: CallStep,
     release: Option<ReleaseJob>,
@@ -1316,10 +1366,19 @@ pub(crate) struct TerminalState {
 }
 
 type TerminalHook = Box<dyn FnOnce() + Send>;
+#[cfg(ability_package_host_reviewed)]
+mod ability_blocks;
+mod consent_execution;
 mod late_fronting;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) mod probe_timing;
 pub(crate) mod restore_preparation;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_launch;
+#[cfg(test)]
+mod windows_launch_wire_tests;
+#[cfg(all(test, ability_package_host_reviewed))]
+pub(crate) use consent_execution_tests::approved_app_cards;
 #[cfg(test)]
 pub(crate) use late_fronting::hold_watch_for_test;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -1340,6 +1399,8 @@ pub struct TerminalArbiter {
     pub(crate) state: std::sync::Mutex<TerminalState>,
     request: Frame,
     changed: tokio::sync::Notify,
+    #[cfg(test)]
+    stop_lock_probe: std::sync::Mutex<Option<std::sync::mpsc::Sender<bool>>>,
     #[cfg(ability_package_host_reviewed)]
     packaged_invocation: std::sync::atomic::AtomicBool,
     consent_desk: std::sync::Mutex<Option<Arc<crate::cingulate_client::desk::ConsentDesk>>>,
@@ -1367,6 +1428,15 @@ impl TerminalArbiter {
                 chosen: None,
                 cause: None,
                 possibly_dispatched: false,
+                own_browser_startup: OwnBrowserStartup::NotStarted,
+                #[cfg(any(windows, test))]
+                windows_launch: windows_launch::WindowsLaunch::OtherCall,
+                #[cfg(any(windows, test))]
+                creation_cleanup: windows_launch::CreationCleanup::NotStarted,
+                #[cfg(any(windows, test))]
+                launch_generation: 0,
+                #[cfg(ability_package_host_reviewed)]
+                ability_blocks: None,
                 reply_finalized: false,
                 step: CallStep::Admission,
                 release: None,
@@ -1377,6 +1447,8 @@ impl TerminalArbiter {
             }),
             request,
             changed: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            stop_lock_probe: std::sync::Mutex::default(),
             #[cfg(ability_package_host_reviewed)]
             packaged_invocation: std::sync::atomic::AtomicBool::new(false),
             consent_desk: std::sync::Mutex::new(None),
@@ -1389,6 +1461,24 @@ impl TerminalArbiter {
 
     pub fn current() -> Option<Arc<Self>> {
         CALL_TERMINAL.try_with(Arc::clone).ok()
+    }
+
+    pub(crate) fn begin_own_browser_startup(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.chosen.is_some() {
+            return false;
+        }
+        state.own_browser_startup = OwnBrowserStartup::Pending;
+        true
+    }
+
+    pub(crate) fn finish_own_browser_startup(&self, reply: Option<&Value>) {
+        let mut state = self.state.lock().unwrap();
+        state.own_browser_startup = match reply {
+            Some(reply) if reply["outcome"] == "launched" => OwnBrowserStartup::Ready,
+            Some(reply) => OwnBrowserStartup::Refused(reply.clone()),
+            None => OwnBrowserStartup::NotStarted,
+        };
     }
 
     #[cfg(ability_package_host_reviewed)]
@@ -1499,94 +1589,6 @@ impl TerminalArbiter {
             .clone()
     }
 
-    /// Grant application is not execution. Retain the answered card until the
-    /// action's single terminal decision establishes what actually happened.
-    pub(crate) fn track_consent(
-        &self,
-        desk: Arc<crate::cingulate_client::desk::ConsentDesk>,
-        id: &str,
-    ) {
-        if !desk
-            .raised(id)
-            .is_some_and(|card| card.lifecycle.answered && card.lifecycle.final_report.is_none())
-        {
-            return;
-        }
-        let mut cards = self.gate.2.lock().unwrap();
-        if !cards.iter().any(|(_, existing)| existing == id) {
-            cards.push((desk, id.to_string()));
-        }
-    }
-
-    pub(crate) fn track_grant_consent(&self, id: &str) {
-        if let Some(desk) = self.consent_desk.lock().unwrap().clone() {
-            self.track_consent(desk, id);
-        }
-    }
-
-    fn finish_consent(&self, reply: &Frame) {
-        use crate::cingulate_client::wire::{Execution, ExecutionReason};
-        let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-        let dispatched = self.state.lock().unwrap().possibly_dispatched
-            || self.gate.0.load(std::sync::atomic::Ordering::SeqCst) & 1 != 0;
-        let outcome = body["outcome"].as_str().unwrap_or_default();
-        if outcome == "consent_pending" && !dispatched {
-            // A grant can authorize classification before the action needs a
-            // second permission. Waiting for that answer is not a refusal of
-            // the earlier grant; its card still belongs to a future retry.
-            return;
-        }
-        let refused_before_dispatch =
-            body["input_dispatched"] == false || body["detail"]["dispatched"] == false;
-        let success = reply.header.ty == FrameType::Response
-            && matches!(
-                outcome,
-                "ok" | "completed"
-                    | "launched"
-                    | "launched_no_window"
-                    | "already_running"
-                    | "navigated"
-                    | "opened"
-                    | "clicked"
-                    | "typed"
-                    | "snapshot"
-                    | "screenshot"
-                    | "read"
-            );
-        if success
-            && serde_json::from_slice::<Value>(&self.request.body)
-                .ok()
-                .is_some_and(|request| {
-                    request["name"] == "browser_use"
-                        && request["arguments"]["action"] == "open_grant"
-                })
-        {
-            // Saving or checking permission does not run the browser action
-            // that will eventually consume it.
-            return;
-        }
-        let execution = if matches!(outcome, "dispatch_outcome_unknown" | "outcome_unknown") {
-            Execution::OutcomeUnknown
-        } else if body["effect_status"] == "not_dispatched" {
-            Execution::ApprovedNotExecuted
-        } else if success {
-            Execution::Executed
-        } else if refused_before_dispatch {
-            Execution::ApprovedNotExecuted
-        } else if dispatched {
-            Execution::Executed
-        } else {
-            Execution::ApprovedNotExecuted
-        };
-        let reason = (execution == Execution::ApprovedNotExecuted).then(|| {
-            crate::computer_grants::execution_refusal_reason(&body)
-                .unwrap_or(ExecutionReason::RefusedAtDispatch)
-        });
-        for (desk, id) in self.gate.2.lock().unwrap().iter() {
-            let _ = desk.finish_execution(id, execution, reason);
-        }
-    }
-
     /// Accounting guards can outlive a reply during worker cleanup, but may
     /// no longer authorize a new consent route or card once it is finalized.
     pub(crate) fn consent_call_held(&self) -> bool {
@@ -1683,6 +1685,16 @@ impl TerminalArbiter {
     }
 
     fn choose(&self, result: Option<Frame>, cause: TerminalCause) -> bool {
+        #[cfg(test)]
+        if result.is_none() {
+            if let Some(probe) = self.stop_lock_probe.lock().unwrap().take() {
+                let blocked = matches!(
+                    self.state.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                let _ = probe.send(blocked);
+            }
+        }
         let mut state = self.state.lock().unwrap();
         if state.chosen.is_some() {
             return false;
@@ -1700,29 +1712,38 @@ impl TerminalArbiter {
         for watcher in std::mem::take(&mut state.reply_watchers) {
             let _ = watcher.send(result.is_none());
         }
-        state.possibly_dispatched = dispatched || committed;
+        let possible = dispatched || committed;
+        // Keep the audit evidence above. A suspended Windows creation is an
+        // audited act even though it has not yet run the application.
+        #[cfg(any(windows, test))]
+        let possible = state.windows_launch.may_have_resumed().unwrap_or(possible);
+        #[cfg(ability_package_host_reviewed)]
+        let possible = state
+            .ability_blocks
+            .as_ref()
+            .map_or(possible, |blocks| blocks.may_have_acted(&state, &self.gate));
+        state.possibly_dispatched = possible;
         state.chosen = Some(result.unwrap_or_else(|| {
-            let possible = dispatched || committed;
-            let body = if possible {
+            #[cfg(any(windows, test))]
+            let launch_refusal = (!self.packaged_invocation()
+                && matches!(cause, TerminalCause::Cancelled))
+            .then(|| state.windows_launch.refusal_reply())
+            .flatten();
+            #[cfg(not(any(windows, test)))]
+            let launch_refusal: Option<Value> = None;
+            let body = if let Some(refusal) = launch_refusal {
+                refusal
+            } else if possible {
                 // Consent can be the last checkpoint even after its approval
                 // starts a mutation. The gate/witness is stronger evidence:
                 // never describe a possibly dispatched action as still queued
                 // or waiting for permission.
-                let step = match state.step {
-                    CallStep::Admission
-                    | CallStep::Queue
-                    | CallStep::Consent
-                    | CallStep::Preflight => CallStep::Dispatch,
-                    step => step,
-                };
-                json!({"outcome":"dispatch_outcome_unknown",
-                    "effect_status":"effect_indeterminate", "detail":{
-                        "reason":cause.name(), "dispatched":true, "step":step.name(),
-                        "held_state":if state.release.is_some() { "unknown" } else { "none_held" }},
-                    "remedy":"read the state before retrying"})
+                unknown_dispatch_reply(Some(cause), state.step, state.release.is_some())
             } else if matches!(cause, TerminalCause::Deadline) {
                 json!({"outcome":"action_deadline_exceeded",
                     "detail":{"dispatched":false,"step":state.step.name()}})
+            } else if self.is_open_app() {
+                json!({"outcome":cause.name(), "detail":{"dispatched":false}})
             } else {
                 let request: Value =
                     serde_json::from_slice(&self.request.body).unwrap_or(Value::Null);
@@ -1841,6 +1862,31 @@ impl TerminalArbiter {
         if matches!(cause, TerminalCause::Deadline) {
             return;
         }
+        #[cfg(any(windows, test))]
+        if !self.packaged_invocation()
+            && matches!(cause, TerminalCause::Cancelled)
+            && matches!(
+                state.windows_launch,
+                windows_launch::WindowsLaunch::ImageRefused
+                    | windows_launch::WindowsLaunch::ResumeFailed
+            )
+        {
+            return;
+        }
+        #[cfg(any(windows, test))]
+        if state.creation_cleanup != windows_launch::CreationCleanup::NotStarted
+            && reply.header.ty != FrameType::Response
+        {
+            // An in-flight creation can still require cleanup evidence in the
+            // capability response, or be reported as indeterminate at egress.
+            return;
+        }
+        if matches!(cause, TerminalCause::Cancelled)
+            && reply.header.ty != FrameType::Response
+            && self.is_open_app()
+        {
+            return;
+        }
         // The inventory has no cancelled result. A cooperative worker cannot
         // substitute one for the transport cancellation already chosen.
         if matches!(cause, TerminalCause::Cancelled)
@@ -1880,6 +1926,46 @@ impl TerminalArbiter {
             state.chosen = Some(reply);
         }
     }
+
+    fn is_open_app(&self) -> bool {
+        serde_json::from_slice::<Value>(&self.request.body).is_ok_and(|request| {
+            request["name"] == "computer.open_app"
+                || (request["name"] == flat_tools::COMPUTER_USE
+                    && request["arguments"]["action"] == "open_app")
+        })
+    }
+}
+
+impl TerminalState {
+    fn launch_execution(&self) -> Option<crate::cingulate_client::wire::Execution> {
+        #[cfg(any(windows, test))]
+        return self.windows_launch.execution();
+        #[cfg(not(any(windows, test)))]
+        None
+    }
+}
+
+fn unknown_dispatch_reply(cause: Option<TerminalCause>, step: CallStep, release: bool) -> Value {
+    let step = match step {
+        CallStep::Admission | CallStep::Queue | CallStep::Consent | CallStep::Preflight => {
+            CallStep::Dispatch
+        }
+        step => step,
+    };
+    let mut body = json!({"outcome":"dispatch_outcome_unknown",
+        "effect_status":"effect_indeterminate", "detail":{
+            "dispatched":true, "step":step.name(),
+            "held_state":if release { "unknown" } else { "none_held" }},
+        "remedy":"read the state before retrying"});
+    if let Some(cause) = cause {
+        body["detail"]["reason"] = json!(cause.name());
+    }
+    body
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn unknown_open_app_dispatch_reply() -> Value {
+    unknown_dispatch_reply(None, CallStep::Dispatch, false)
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_arbitrated_route(
@@ -1995,7 +2081,10 @@ pub(crate) async fn run_arbitrated_route(
         )
     };
     if let Some(mut chosen) = chosen {
-        if release.is_none() && restore.is_none() && !finished {
+        let cooperative_end = (release.is_none() && restore.is_none() && !finished).then(|| {
+            tokio::time::Instant::now() + Duration::from_millis(budgets::RELEASE_BUDGET_MS)
+        });
+        if let Some(cleanup_end) = cooperative_end {
             // When no held-input release or restore is needed, use their
             // RELEASE_BUDGET_MS allowance for cooperative cancellation
             // cleanup, so the call can end its consent wait before the caller
@@ -2012,9 +2101,7 @@ pub(crate) async fn run_arbitrated_route(
                     }
                 }
             };
-            let _ =
-                tokio::time::timeout(Duration::from_millis(budgets::RELEASE_BUDGET_MS), cleanup)
-                    .await;
+            let _ = tokio::time::timeout_at(cleanup_end, cleanup).await;
         }
         while let Ok(out) = outgoing.try_recv() {
             if terminal_frame(&out, request) {
@@ -2023,17 +2110,48 @@ pub(crate) async fn run_arbitrated_route(
                 let _ = tokio::time::timeout_at(connection_end, send(&writer, out)).await;
             }
         }
-        let computer_stop = {
+        let (open_app_stop, computer_stop) = {
             let mut state = terminal.state.lock().unwrap();
+            #[cfg(any(windows, test))]
+            windows_launch::finalize_stop(
+                &mut state,
+                cooperative_end,
+                terminal.packaged_invocation(),
+            );
             state.reply_finalized = true;
             if let Some(reply) = &state.chosen {
                 chosen = reply.clone();
             }
-            matches!(
-                state.cause,
-                Some(TerminalCause::Cancelled | TerminalCause::Deadline)
+            // The launch worker may have settled during cooperative cleanup. Only
+            // describe launch separately if the call never committed navigation.
+            if matches!(state.cause, Some(TerminalCause::Deadline))
+                && !state.possibly_dispatched
+                && !matches!(state.own_browser_startup, OwnBrowserStartup::NotStarted)
+            {
+                chosen = rebuild_body(chosen, |body| {
+                    state.own_browser_startup.annotate_deadline(body);
+                });
+            }
+            (
+                state.cause.is_some() && terminal.is_open_app(),
+                matches!(
+                    state.cause,
+                    Some(TerminalCause::Cancelled | TerminalCause::Deadline)
+                ),
             )
         };
+        if open_app_stop {
+            chosen = rebuild_body(chosen, |body| {
+                if body["outcome"] == "cancelled" {
+                    // The shared computer queue's legacy refusal counts
+                    // attempts, which is not an open_app result field.
+                    body.as_object_mut()
+                        .expect("open_app result is an object")
+                        .remove("attempts");
+                    body["detail"]["dispatched"] = json!(false);
+                }
+            });
+        }
         // Held-input release first, then the restore, within one shared
         // RELEASE_BUDGET_MS: restoring while a key may still be held would
         // deliver it to the previous application.
@@ -2083,7 +2201,7 @@ pub(crate) async fn run_arbitrated_route(
                 chosen = rebuild_body(chosen, |body| cell.disclose(body, decided));
             }
         }
-        if computer_stop && chosen.header.ty == FrameType::Response {
+        if open_app_stop || computer_stop {
             chosen = finish_computer_stop_reply(&terminal.request, chosen, &planes);
         }
         if serde_json::from_slice::<Value>(&chosen.body)
@@ -2165,62 +2283,6 @@ pub(crate) async fn run_arbitrated_route(
     });
 }
 
-fn computer_stop_capability(request: &Value) -> Option<crate::computer_capability::Servable> {
-    let name = request["name"].as_str()?;
-    let translated;
-    let name = if name == flat_tools::COMPUTER_USE {
-        translated = flat_tools::computer_capability(request["arguments"]["action"].as_str()?)?;
-        &translated
-    } else {
-        name
-    };
-    crate::computer_capability::servable(name)
-}
-
-/// A stop can answer without the computer plane's worker returning. Check the
-/// result after held-input release and restore have added their disclosures.
-fn finish_computer_stop_reply(request: &Frame, reply: Frame, planes: &Planes) -> Frame {
-    use crate::computer::platform::vocabulary::validate_capability_result;
-
-    let (Ok(request_body), Ok(body)) = (
-        serde_json::from_slice::<Value>(&request.body),
-        serde_json::from_slice::<Value>(&reply.body),
-    ) else {
-        return reply;
-    };
-    let Some(capability) = computer_stop_capability(&request_body).map(|row| row.capability())
-    else {
-        return reply;
-    };
-    let result = 'validate: {
-        #[cfg(all(test, target_os = "macos"))]
-        if let Some(plane) = &planes.computer_for_test {
-            break 'validate plane.finish_reply(capability, body);
-        }
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        if let Ok(plane) = &planes.computer {
-            break 'validate plane.finish_reply(capability, body);
-        }
-        // A stop can beat the worker's refusal when no plane is available.
-        validate_capability_result(capability.capability_id(), &body).map(|()| body)
-    };
-    match result {
-        Ok(body) => rebuild_body(reply, |value| *value = body),
-        Err(error) => {
-            let header = &reply.header;
-            crate::build_error_frame(
-                header.ver,
-                header.channel,
-                header.epoch,
-                header.corr,
-                crate::browser::RESULT_SCHEMA_VIOLATION_CODE,
-                &error.to_string(),
-            )
-            .expect("terminal error frame fits")
-        }
-    }
-}
-
 /// Keep a release that outlived its window running detached until it ends.
 fn detach_release(release_job: tokio::task::JoinHandle<HeldState>, planes: &Planes) {
     let detached = planes.health.enter_detached_worker();
@@ -2289,6 +2351,91 @@ mod consent_execution_tests {
         fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
             *self.0.lock().unwrap() = cards.to_vec();
             Ok(())
+        }
+    }
+
+    pub(super) fn approved_launch_card() -> Arc<ConsentDesk> {
+        approved_app_cards(&[("el_launch", "target")])
+    }
+
+    pub(crate) fn approved_app_cards(apps: &[(&str, &str)]) -> Arc<ConsentDesk> {
+        Arc::new(ConsentDesk::with_store(
+            Arc::new(ScriptedCingulate::new()),
+            Arc::new(Saved(std::sync::Mutex::new(
+                apps.iter()
+                    .map(|&(id, app)| RaisedCard {
+                        elicitation_id: id.into(),
+                        session: SessionKey {
+                            owner: "owner".into(),
+                            scope_ref: "scope".into(),
+                            scope_epoch: 1,
+                        },
+                        kind: CardKind::AppControl,
+                        subject: app.into(),
+                        grant_ids: vec!["allow_30m".into()],
+                        decline_id: "deny".into(),
+                        next_steps: Default::default(),
+                        applied: true,
+                        lifecycle: CardLifecycle {
+                            answered: true,
+                            ..Default::default()
+                        },
+                    })
+                    .collect(),
+            ))),
+        ))
+    }
+
+    #[test]
+    fn windows_launch_no_resume_does_not_execute_the_approved_card() {
+        for (worker_reply, result) in [
+            (false, json!({"outcome":"cancelled"})),
+            (
+                true,
+                json!({"outcome":"launch_failed","detail":{"reason":"pending_reap"}}),
+            ),
+        ] {
+            let desk = approved_launch_card();
+            let request = Frame::build(
+                FrameType::Request,
+                control_flags(),
+                1,
+                1,
+                1,
+                br#"{"name":"computer_use","arguments":{"action":"open_app"}}"#.to_vec(),
+            )
+            .unwrap();
+            let terminal = TerminalArbiter::new(request);
+            terminal.track_consent(Arc::clone(&desk), "el_launch");
+            terminal.prepare_windows_launch();
+            assert!(terminal.gate.begin_mutation());
+            if worker_reply {
+                assert!(terminal.complete(
+                    Frame::build(
+                        FrameType::Response,
+                        control_flags(),
+                        1,
+                        1,
+                        1,
+                        serde_json::to_vec(&result).unwrap()
+                    )
+                    .unwrap()
+                ));
+            } else {
+                assert!(terminal.stop(TerminalCause::Cancelled));
+            }
+            let reply = terminal.state.lock().unwrap().chosen.clone().unwrap();
+            terminal.finish_consent(&reply);
+            assert_eq!(
+                desk.raised("el_launch")
+                    .unwrap()
+                    .lifecycle
+                    .final_report
+                    .unwrap()
+                    .execution,
+                Execution::ApprovedNotExecuted,
+                "{result}"
+            );
         }
     }
 
@@ -2548,6 +2695,186 @@ mod arbiter_egress_tests {
             .unwrap()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_cancel_with_stuck_cleanup_is_unknown_on_wire() {
+        windows_stuck_cleanup_reply(TerminalCause::Cancelled).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_deadline_with_stuck_cleanup_is_unknown_on_wire() {
+        windows_stuck_cleanup_reply(TerminalCause::Deadline).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_close_with_stuck_cleanup_is_unknown_on_wire() {
+        windows_stuck_cleanup_reply(TerminalCause::RouteClosed).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_drain_with_stuck_cleanup_is_unknown_on_wire() {
+        windows_stuck_cleanup_reply(TerminalCause::Draining).await;
+    }
+
+    async fn windows_stuck_cleanup_reply(cause: TerminalCause) {
+        use crate::cingulate_client::wire::Execution;
+
+        let (body, execution) = windows_stop_reply(cause, false, false).await;
+        assert_eq!(body["outcome"], "dispatch_outcome_unknown", "{body}");
+        assert!(
+            body["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("read the state before retrying"),
+            "{body}"
+        );
+        assert_eq!(body["detail"]["reason"], cause.name(), "{body}");
+        assert_eq!(
+            (&body["detail"]["dispatched"], execution),
+            (&json!(false), Execution::ApprovedNotExecuted),
+            "{body}"
+        );
+        assert!(body.get("effect_status").is_none(), "{body}");
+        assert_eq!(body["detail"]["exit_confirmed"], false, "{body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_cancel_before_creation_marks_no_dispatch_on_wire() {
+        let (body, _) = windows_stop_reply(TerminalCause::Cancelled, true, false).await;
+        assert_eq!(body["outcome"], "cancelled", "{body}");
+        assert_eq!(body["detail"]["dispatched"], false, "{body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_cancel_with_queued_reap_evidence_validates_on_wire() {
+        let (body, _) = windows_stop_reply(TerminalCause::Cancelled, false, true).await;
+        assert_eq!(body["outcome"], "cancelled", "{body}");
+        assert_eq!(body["detail"]["exit_confirmed"], false, "{body}");
+        computer::platform::vocabulary::validate_capability_result("computer.open_app", &body)
+            .unwrap_or_else(|error| panic!("{body}: {error}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_launch_stop_result_validation_withholds_invalid_body_on_wire() {
+        let mut planes = crate::tests::management_bound_planes(1, 1);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let input = std::sync::Mutex::new(Some((ready, finished)));
+        planes.route_test_handler = Some(Arc::new(move || {
+            let (ready, finished) = input.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                let terminal = TerminalArbiter::current().unwrap();
+                ready.send(()).unwrap();
+                finished.await.unwrap();
+                terminal.preserve_stop_refusal(frame(
+                    FrameType::Response,
+                    1,
+                    br#"{"outcome":"cancelled","detail":{"exit_confirmed":"not a boolean"}}"#
+                        .to_vec(),
+                ));
+            })
+        }));
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_frame(open_app_request(), &tx, &planes)
+            .await
+            .unwrap();
+        started.await.unwrap();
+        handle_frame(frame(FrameType::Cancel, 1, Vec::new()), &tx, &planes)
+            .await
+            .unwrap();
+        finish.send(()).unwrap();
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply.header.ty, FrameType::Error, "{:?}", reply.body);
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"], "computer_result_schema_violation", "{body}");
+    }
+
+    pub(super) fn open_app_request() -> Frame {
+        frame(
+            FrameType::Request,
+            1,
+            br#"{"name":"computer_use","arguments":{"action":"open_app","target":"test app"}}"#
+                .to_vec(),
+        )
+    }
+
+    async fn windows_stop_reply(
+        cause: TerminalCause,
+        before_create: bool,
+        queued: bool,
+    ) -> (Value, crate::cingulate_client::wire::Execution) {
+        let mut planes = crate::tests::management_bound_planes(1, 1);
+        let desk = super::consent_execution_tests::approved_launch_card();
+        let worker_desk = Arc::clone(&desk);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let input = std::sync::Mutex::new(Some((ready, finished)));
+        planes.route_test_handler = Some(Arc::new(move || {
+            let (ready, finished) = input.lock().unwrap().take().unwrap();
+            let desk = Arc::clone(&worker_desk);
+            Box::pin(async move {
+                let terminal = TerminalArbiter::current().unwrap();
+                terminal.track_consent(desk, "el_launch");
+                let permit = terminal.prepare_windows_launch();
+                assert!(terminal.gate.begin_mutation());
+                if !before_create {
+                    assert!(terminal.begin_windows_creation(permit));
+                }
+                ready.send(()).unwrap();
+                let _ = finished.await;
+                if before_create {
+                    assert!(
+                        !terminal.begin_windows_creation(permit),
+                        "Cancel won before native create"
+                    );
+                } else if queued {
+                    terminal.note_unconfirmed_windows_exit(permit);
+                } else {
+                    terminal.release_windows_creation(permit);
+                }
+            })
+        }));
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_frame(open_app_request(), &tx, &planes)
+            .await
+            .unwrap();
+        started.await.unwrap();
+        let stopped_at = match cause {
+            TerminalCause::Deadline => {
+                let (envelope_ms, _) = route_limits(&open_app_request(), &planes);
+                tokio::time::advance(Duration::from_millis(envelope_ms)).await;
+                tokio::time::Instant::now()
+            }
+            _ => {
+                let at = tokio::time::Instant::now();
+                handle_frame(stop_frame(cause), &tx, &planes).await.unwrap();
+                at
+            }
+        };
+        assert!(rx.try_recv().is_err(), "Stop bypassed route cleanup");
+        let mut finish = Some(finish);
+        if before_create || queued {
+            finish.take().unwrap().send(()).unwrap();
+        }
+        let reply = rx.recv().await.unwrap();
+        if let Some(finish) = finish {
+            assert!(stopped_at.elapsed() >= Duration::from_millis(budgets::RELEASE_BUDGET_MS));
+            finish.send(()).unwrap();
+            while planes.health.detached_workers() != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(rx.try_recv().is_err(), "late cleanup sent another terminal");
+        }
+        assert_eq!(reply.header.ty, FrameType::Response);
+        let execution = desk
+            .raised("el_launch")
+            .unwrap()
+            .lifecycle
+            .final_report
+            .unwrap()
+            .execution;
+        (serde_json::from_slice(&reply.body).unwrap(), execution)
+    }
+
     #[test]
     fn terminal_hooks_run_once_per_terminal_and_never_after_it() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -2743,231 +3070,6 @@ mod arbiter_egress_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn computer_stop_replies_match_their_frozen_schemas() {
-        use computer::platform::vocabulary::validate_capability_result;
-
-        let cases = [
-            ("open_app", json!({"target":"Editor"})),
-            ("read_state", json!({"target":"Editor"})),
-            ("press_element", json!({"element_id":"element"})),
-            ("press_point", json!({"image_id":"image", "x":1, "y":2})),
-            (
-                "write_text",
-                json!({"element_id":"element", "text":"test", "write_mode":"replace_value"}),
-            ),
-            ("type", json!({"target":"Editor", "text":"test"})),
-            ("keys", json!({"target":"Editor", "keys":["return"]})),
-            (
-                "takeover_move",
-                json!({"image_id":"image", "to":{"x":1,"y":2}}),
-            ),
-            ("takeover_click", json!({"image_id":"image", "x":1, "y":2})),
-            (
-                "takeover_drag",
-                json!({"image_id":"image", "from":{"x":1,"y":2}, "to":{"x":3,"y":4}}),
-            ),
-            (
-                "takeover_scroll",
-                json!({"target":"Editor", "axis":"vertical", "amount_lines":1}),
-            ),
-            (
-                "wait",
-                json!({"app":"Editor", "predicate":"element_present Identifier=save", "timeout_ms":1000}),
-            ),
-            ("list_apps", json!({})),
-        ];
-        let mut failures = Vec::new();
-        for (action, arguments) in cases {
-            let capability = format!("computer.{action}");
-            for flat in [false, true] {
-                let mut arguments = arguments.clone();
-                let name = if flat {
-                    arguments["action"] = json!(action);
-                    flat_tools::COMPUTER_USE
-                } else {
-                    &capability
-                };
-                let request = frame(
-                    FrameType::Request,
-                    1,
-                    serde_json::to_vec(&json!({"name":name, "arguments":arguments})).unwrap(),
-                );
-                for (cause, dispatched) in [
-                    (TerminalCause::Cancelled, false),
-                    (TerminalCause::Deadline, false),
-                    (TerminalCause::Cancelled, true),
-                    (TerminalCause::Deadline, true),
-                ] {
-                    // Inventory and predicate polling don't dispatch a mutation.
-                    if dispatched && matches!(action, "list_apps" | "wait") {
-                        continue;
-                    }
-                    let reply = stop_computer_call(request.clone(), cause, dispatched).await;
-                    let body: Value = serde_json::from_slice(&reply.body).unwrap();
-                    let case = format!(
-                        "{name} ({capability}), {}, dispatched={dispatched}",
-                        cause.name()
-                    );
-                    if action == "list_apps" && matches!(cause, TerminalCause::Cancelled) {
-                        if reply.header.ty != FrameType::Error || body["code"] != "cancelled" {
-                            failures.push(format!(
-                                "{case}: expected a cancelled route error, got {body}"
-                            ));
-                        }
-                        continue;
-                    }
-                    let outcome = if dispatched {
-                        "dispatch_outcome_unknown"
-                    } else {
-                        cause.name()
-                    };
-                    assert_eq!(body["outcome"], outcome, "{case}: {body}");
-                    assert_eq!(reply.header.ty, FrameType::Response, "{case}: {body}");
-                    if let Err(error) = validate_capability_result(&capability, &body) {
-                        failures.push(format!("{case}: {error}"));
-                        continue;
-                    }
-                    if dispatched {
-                        assert_eq!(body["detail"]["reason"], cause.name(), "{case}: {body}");
-                        assert_eq!(body["detail"]["dispatched"], true, "{case}: {body}");
-                    } else if matches!(cause, TerminalCause::Deadline) {
-                        assert_eq!(body["detail"]["dispatched"], false, "{case}: {body}");
-                    } else if action == "wait" {
-                        assert_eq!(body["attempts"], 0, "{case}: {body}");
-                    } else if matches!(action, "type" | "keys") {
-                        assert_eq!(body["posts_returned"], 0, "{case}: {body}");
-                        assert_eq!(body["effect_status"], "not_dispatched", "{case}: {body}");
-                    }
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    async fn stop_computer_call(request: Frame, cause: TerminalCause, dispatched: bool) -> Frame {
-        let mut planes = crate::tests::management_bound_planes(2, 1);
-        planes.routes.insert(
-            1,
-            1,
-            crate::AcceptedBindFacts::from_bind(
-                &crate::tests::bind_identity_for_test(),
-                None,
-                None,
-                None,
-                &subc_protocol::RouteTarget::ToolProvider {
-                    module_id: "cerebellum".into(),
-                },
-            ),
-        );
-        let (ready, started) = tokio::sync::oneshot::channel();
-        let (finish, ended) = tokio::sync::oneshot::channel();
-        let input = std::sync::Mutex::new(Some((ready, ended)));
-        planes.route_test_handler = Some(Arc::new(move || {
-            let (ready, ended) = input.lock().unwrap().take().unwrap();
-            Box::pin(async move {
-                let terminal = TerminalArbiter::current().unwrap();
-                terminal.set_step(if dispatched {
-                    CallStep::Dispatch
-                } else {
-                    CallStep::Preflight
-                });
-                if dispatched {
-                    assert!(terminal.gate.begin_mutation());
-                }
-                ready.send(()).unwrap();
-                ended.await.unwrap();
-                assert!(!terminal.gate.begin_mutation());
-            })
-        }));
-        let (envelope_ms, _) = route_limits(&request, &planes);
-        let (tx, mut rx) = mpsc::channel(8);
-        handle_frame(request, &tx, &planes).await.unwrap();
-        started.await.unwrap();
-        match cause {
-            TerminalCause::Cancelled => {
-                handle_frame(frame(FrameType::Cancel, 1, Vec::new()), &tx, &planes)
-                    .await
-                    .unwrap();
-            }
-            TerminalCause::Deadline => {
-                tokio::time::advance(Duration::from_millis(envelope_ms)).await
-            }
-            _ => unreachable!(),
-        }
-        let reply = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
-            .await
-            .expect("a stopped call must reply")
-            .unwrap();
-        finish.send(()).unwrap();
-        while planes.health.detached_workers() != 0 {
-            tokio::task::yield_now().await;
-        }
-        assert!(rx.try_recv().is_err(), "one terminal reply");
-        reply
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn computer_stop_checks_a_cooperative_worker_reply_before_forwarding() {
-        for (action, expected) in [
-            ("read_state", "computer_result_schema_violation"),
-            ("list_apps", "cancelled"),
-        ] {
-            let planes = crate::tests::management_bound_planes(1, 1);
-            let request = frame(
-                FrameType::Request,
-                1,
-                serde_json::to_vec(
-                    &json!({"name":flat_tools::COMPUTER_USE, "arguments":{"action":action}}),
-                )
-                .unwrap(),
-            );
-            let cancellation = planes.cancellations.register(request_id(&request));
-            let cancel = cancellation.handle.clone();
-            let guard = Arc::new(planes.health.enter_request());
-            let terminal = Arc::new(TerminalArbiter::new(request));
-            let (proxy, outgoing) = mpsc::channel(8);
-            let (tx, mut rx) = mpsc::channel(8);
-            let (ready, started) = tokio::sync::oneshot::channel();
-            let worker = async move {
-                let stop = TerminalArbiter::current().unwrap().watch_reply();
-                ready.send(()).unwrap();
-                assert!(stop.await.unwrap());
-                send(
-                    &proxy,
-                    frame(
-                        FrameType::Response,
-                        1,
-                        br#"{"outcome":"cancelled","attempts":0}"#.to_vec(),
-                    ),
-                )
-                .await
-            };
-            let end = tokio::time::Instant::now() + crate::test_support::HANG_GUARD;
-            tokio::join!(
-                run_arbitrated_route(
-                    worker,
-                    outgoing,
-                    tx,
-                    planes,
-                    cancellation,
-                    guard,
-                    terminal,
-                    end,
-                    end
-                ),
-                async {
-                    started.await.unwrap();
-                    cancel.cancel();
-                },
-            );
-            let reply = rx.recv().await.unwrap();
-            let body: Value = serde_json::from_slice(&reply.body).unwrap();
-            assert_eq!(reply.header.ty, FrameType::Error, "{action}: {body}");
-            assert_eq!(body["code"], expected, "{action}: {body}");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn management_envelope_replies_and_counts_worker_until_it_really_ends() {
         let mut planes = crate::tests::management_bound_planes(1, 1);
         let (ready, started) = tokio::sync::oneshot::channel();
@@ -3084,25 +3186,7 @@ mod arbiter_egress_tests {
             let (tx, mut rx) = mpsc::channel(8);
             handle_frame(request(), &tx, &planes).await.unwrap();
             started.await.unwrap();
-            let stop = match cause {
-                TerminalCause::Cancelled => frame(FrameType::Cancel, 1, Vec::new()),
-                TerminalCause::RouteClosed => frame(FrameType::Goodbye, 0, Vec::new()),
-                TerminalCause::Draining => Frame::build_with_version(
-                    PROTOCOL_VERSION,
-                    FrameType::Push,
-                    control_flags(),
-                    0,
-                    0,
-                    0,
-                    serde_json::to_vec(
-                        &json!({"op":"module.draining","reason":"restart","deadline_ms":123}),
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-                TerminalCause::Deadline => unreachable!(),
-            };
-            handle_frame(stop, &tx, &planes).await.unwrap();
+            handle_frame(stop_frame(cause), &tx, &planes).await.unwrap();
             let reply = rx.recv().await.unwrap();
             let body: Value = serde_json::from_slice(&reply.body).unwrap();
             assert_eq!(body["outcome"], "dispatch_outcome_unknown");
@@ -3113,6 +3197,27 @@ mod arbiter_egress_tests {
                 tokio::task::yield_now().await;
             }
             assert!(rx.try_recv().is_err());
+        }
+    }
+
+    fn stop_frame(cause: TerminalCause) -> Frame {
+        match cause {
+            TerminalCause::Cancelled => frame(FrameType::Cancel, 1, Vec::new()),
+            TerminalCause::RouteClosed => frame(FrameType::Goodbye, 0, Vec::new()),
+            TerminalCause::Draining => Frame::build_with_version(
+                PROTOCOL_VERSION,
+                FrameType::Push,
+                control_flags(),
+                0,
+                0,
+                0,
+                serde_json::to_vec(
+                    &json!({"op":"module.draining","reason":"restart","deadline_ms":123}),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            TerminalCause::Deadline => unreachable!(),
         }
     }
 

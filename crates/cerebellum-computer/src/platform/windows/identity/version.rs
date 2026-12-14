@@ -1,6 +1,8 @@
 //! Read the image's own version resource from its locked bytes, not an
 //! adjacent language DLL or a second open of the image path.
 
+use std::io::{Read, Seek, SeekFrom};
+
 type ReadResult<T> = Result<T, ()>;
 
 fn word(bytes: &[u8], offset: usize) -> ReadResult<usize> {
@@ -29,17 +31,41 @@ struct Section {
     length: usize,
 }
 
-pub(super) fn image_version(bytes: &[u8]) -> ReadResult<VersionFacts> {
-    if !bytes.starts_with(b"MZ") {
+fn checked_range(len: usize, offset: usize, size: usize) -> ReadResult<()> {
+    (offset.checked_add(size).ok_or(())? <= len)
+        .then_some(())
+        .ok_or(())
+}
+
+fn read_at(
+    reader: &mut (impl Read + Seek),
+    len: usize,
+    offset: usize,
+    size: usize,
+) -> ReadResult<Vec<u8>> {
+    checked_range(len, offset, size)?;
+    let mut bytes = vec![0; size];
+    reader
+        .seek(SeekFrom::Start(offset as u64))
+        .map_err(|_| ())?;
+    reader.read_exact(&mut bytes).map_err(|_| ())?;
+    Ok(bytes)
+}
+
+pub(super) fn read_image_version(
+    reader: &mut (impl Read + Seek),
+    len: usize,
+) -> ReadResult<VersionFacts> {
+    let dos = read_at(reader, len, 0, 64)?;
+    if !dos.starts_with(b"MZ") {
         return Err(());
     }
-    let pe = dword(bytes, 60)?;
-    let coff = bytes
-        .get(pe..)
-        .and_then(|b| b.strip_prefix(b"PE\0\0"))
-        .ok_or(())?;
+    let pe = dword(&dos, 60)?;
+    let header = read_at(reader, len, pe, 24)?;
+    let coff = header.strip_prefix(b"PE\0\0").ok_or(())?;
     let optional_size = word(coff, 16)?;
-    let optional = span(coff, 20, optional_size)?;
+    let optional_offset = pe.checked_add(24).ok_or(())?;
+    let optional = &read_at(reader, len, optional_offset, optional_size)?;
     let dir = match word(optional, 0)? {
         0x10b => 96,
         0x20b => 112,
@@ -56,22 +82,24 @@ pub(super) fn image_version(bytes: &[u8]) -> ReadResult<VersionFacts> {
     let (cert_offset, cert_length) = data_directory(4)?;
     let has_certificate_table = cert_offset != 0 || cert_length != 0;
     let size_of_headers = dword(optional, 60)?;
+    checked_range(len, 0, size_of_headers)?;
     if has_certificate_table {
         // The certificate table is excluded from Authenticode hashing; no
         // part of the headers or mapped resource sections may overlap it.
         if cert_length == 0 || cert_offset < size_of_headers || cert_offset % 8 != 0 {
             return Err(());
         }
-        span(bytes, cert_offset, cert_length)?;
+        checked_range(len, cert_offset, cert_length)?;
     }
-    let section_table = span(coff, 20 + optional_size, 40 * word(coff, 2)?)?;
+    let section_offset = optional_offset.checked_add(optional_size).ok_or(())?;
+    let section_table = read_at(reader, len, section_offset, 40 * word(coff, 2)?)?;
     let mut sections = Vec::<Section>::new();
     for entry in section_table.as_chunks::<40>().0 {
         let virtual_address = dword(entry, 12)?;
         let length = dword(entry, 16)?;
         let offset = dword(entry, 20)?;
         if length != 0 {
-            span(bytes, offset, length)?;
+            checked_range(len, offset, length)?;
             if offset < size_of_headers || (has_certificate_table && offset + length > cert_offset)
             {
                 return Err(());
@@ -90,7 +118,7 @@ pub(super) fn image_version(bytes: &[u8]) -> ReadResult<VersionFacts> {
     {
         return Err(());
     }
-    let translate = |address: usize, length: usize| -> ReadResult<&[u8]> {
+    let translate = |address: usize, length: usize| -> ReadResult<usize> {
         let mut candidates = sections.iter().filter_map(|section| {
             let relative = address.checked_sub(section.virtual_address)?;
             (relative.checked_add(length)? <= section.length).then(|| section.offset + relative)
@@ -99,7 +127,8 @@ pub(super) fn image_version(bytes: &[u8]) -> ReadResult<VersionFacts> {
         if candidates.next().is_some() {
             return Err(());
         }
-        span(bytes, offset, length)
+        checked_range(len, offset, length)?;
+        Ok(offset)
     };
     let (resource, resource_length) = data_directory(2)?;
     let mut facts = VersionFacts {
@@ -111,9 +140,11 @@ pub(super) fn image_version(bytes: &[u8]) -> ReadResult<VersionFacts> {
         return Ok(facts);
     }
     let directory = translate(resource, resource_length)?;
-    // Invalid or conflicting version data does not provide a program name.
-    let mut values = Vec::new();
-    if versions(directory, &translate, &mut values).is_ok() {
+    let read_directory = |offset: usize, size: usize| {
+        checked_range(resource_length, offset, size)?;
+        Ok(directory + offset)
+    };
+    if let Some(values) = versions(reader, len, read_directory, translate)? {
         facts.original_filename = unanimous(&values, |v| v.0.as_deref());
         facts.description = unanimous(&values, |v| v.1.as_deref());
     }
@@ -130,37 +161,64 @@ fn unanimous(values: &[Strings], get: impl Fn(&Strings) -> Option<&str>) -> Opti
         .then(|| name.to_owned())
 }
 
-fn entries(directory: &[u8], offset: usize) -> ReadResult<impl Iterator<Item = &[u8; 8]>> {
-    let header = span(directory, offset, 16)?;
-    let count = word(header, 12)? + word(header, 14)?;
-    Ok(span(directory, offset + 16, count * 8)?
-        .as_chunks::<8>()
-        .0
-        .iter())
+fn entries(
+    reader: &mut (impl Read + Seek),
+    len: usize,
+    directory: &impl Fn(usize, usize) -> ReadResult<usize>,
+    offset: usize,
+    remaining: &mut usize,
+) -> ReadResult<Vec<u8>> {
+    let header = read_at(reader, len, directory(offset, 16)?, 16)?;
+    let count = word(&header, 12)? + word(&header, 14)?;
+    // Count directories as well as entries, including empty or repeated directories.
+    *remaining = remaining.checked_sub(count + 1).ok_or(())?;
+    read_at(reader, len, directory(offset + 16, count * 8)?, count * 8)
 }
 
-fn versions<'a>(
-    directory: &[u8],
-    translate: &impl Fn(usize, usize) -> ReadResult<&'a [u8]>,
-    values: &mut Vec<Strings>,
-) -> ReadResult<()> {
-    for kind in entries(directory, 0)? {
+fn versions(
+    reader: &mut (impl Read + Seek),
+    len: usize,
+    directory: impl Fn(usize, usize) -> ReadResult<usize>,
+    translate: impl Fn(usize, usize) -> ReadResult<usize>,
+) -> ReadResult<Option<Vec<Strings>>> {
+    let mut remaining = 16_384;
+    let mut values = Vec::new();
+    let mut valid = true;
+    let mut leaves = 0;
+    for kind in entries(reader, len, &directory, 0, &mut remaining)?
+        .as_chunks::<8>()
+        .0
+    {
         if dword(kind, 0)? != 16 {
             continue;
         }
         let names = subdirectory(kind)?;
-        for name in entries(directory, names)? {
-            for language in entries(directory, subdirectory(name)?)? {
-                let leaf = span(directory, dword(language, 4)?, 16)?;
-                let version = translate(dword(leaf, 0)?, dword(leaf, 4)?)?;
-                version_strings(version, values)?;
-                if values.len() > 256 {
+        for name in entries(reader, len, &directory, names, &mut remaining)?
+            .as_chunks::<8>()
+            .0
+        {
+            let languages = entries(reader, len, &directory, subdirectory(name)?, &mut remaining)?;
+            for language in languages.as_chunks::<8>().0 {
+                let leaf = read_at(reader, len, directory(dword(language, 4)?, 16)?, 16)?;
+                let size = dword(&leaf, 4)?;
+                let offset = translate(dword(&leaf, 0)?, size)?;
+                // The version block has a 16-bit length. Allow alignment padding,
+                // but never read an arbitrarily large resource as version data.
+                leaves += 1;
+                if size > 65_536 || leaves > 256 {
                     return Err(());
+                }
+                let version = read_at(reader, len, offset, size)?;
+                // Malformed version strings provide no program name. Continue
+                // checking pointers so an invalid string cannot mask a bad span.
+                if valid && (version_strings(&version, &mut values).is_err() || values.len() > 256)
+                {
+                    valid = false;
                 }
             }
         }
     }
-    Ok(())
+    Ok(valid.then_some(values))
 }
 
 fn subdirectory(entry: &[u8]) -> ReadResult<usize> {
@@ -271,6 +329,10 @@ fn version_strings(bytes: &[u8], values: &mut Vec<Strings>) -> ReadResult<()> {
 mod tests {
     use super::*;
 
+    fn image_version(bytes: &[u8]) -> ReadResult<VersionFacts> {
+        read_image_version(&mut std::io::Cursor::new(bytes), bytes.len())
+    }
+
     fn set16(bytes: &mut [u8], offset: usize, value: u16) {
         bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
     }
@@ -371,6 +433,13 @@ mod tests {
                 .original_filename,
             None
         );
+    }
+
+    #[test]
+    fn windows_stream_image_refuses_a_version_leaf_outside_the_file() {
+        let mut bytes = version_image(&["Fixture.exe"]);
+        set32(&mut bytes, 512 + 72, 8192);
+        assert!(image_version(&bytes).is_err());
     }
 
     #[test]

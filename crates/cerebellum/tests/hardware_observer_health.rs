@@ -38,9 +38,13 @@ async fn health_reports_hardware_observer_without_starting_it() {
     } else {
         "platform_unsupported"
     };
-    assert_eq!(
-        metrics["hardwareInputObserver"],
-        json!({"state": state, "disabled_reenabled_count": 0,
-            "install_failure_count": 0, "coverage_gap_count": 0, "last_problem": null})
-    );
+    let expected = json!({"state": state, "disabled_reenabled_count": 0,
+        "install_failure_count": 0, "coverage_gap_count": 0, "last_problem": null});
+    #[cfg(windows)]
+    let expected = {
+        let mut expected = expected;
+        expected["untagged_mouse_echo_count"] = json!(0);
+        expected
+    };
+    assert_eq!(metrics["hardwareInputObserver"], expected);
 }

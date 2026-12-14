@@ -470,6 +470,9 @@ fn build_with_browser_config_and_provenance(
         // The project's own name, shown under the plain name in Settings.
         .module_name(Some("Cerebellum".to_string()))
         .expect("the hardcoded module name is valid display text")
+        // The Lucide icon Settings shows beside the module's name.
+        .icon("mouse-pointer-click")
+        .expect("the hardcoded module icon is a valid icon name")
         // Sandboxed catalog abilities count as Cerebellum's own code.
         .hosts_third_party_code(false)
         .provider_declarations(Some(callosum_declarations()))
@@ -901,6 +904,7 @@ mod tests {
             Some("Browser and Computer Use")
         );
         assert_eq!(manifest.module_name.as_deref(), Some("Cerebellum"));
+        assert_eq!(manifest.icon.as_deref(), Some("mouse-pointer-click"));
     }
 
     /// A dirty tree names no commit.

@@ -179,14 +179,24 @@ fn operation<T: Send + 'static>(
     work: impl FnOnce(&ScopedUia, &RetainedProcessHandle) -> ReadResult<T> + Send + 'static,
 ) -> ReadResult<T> {
     require_default_desktop()?;
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    let trace = cerebellum_windows::desk_trace::Context::capture();
     with_scoped_uia(pid, generation, end, move |uia| {
-        let process = retain(pid, generation)?;
-        let result = work(uia, &process)?;
-        current(&process, generation)?;
-        if !is_default_desktop() {
-            return Err(ReadError::NotInspectable);
+        let run = || {
+            let process = retain(pid, generation)?;
+            let result = work(uia, &process)?;
+            current(&process, generation)?;
+            if !is_default_desktop() {
+                return Err(ReadError::NotInspectable);
+            }
+            Ok(result)
+        };
+        // Carry the diagnostic scope across the thread boundary to the UIA worker.
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        if let Some(trace) = trace {
+            return trace.run(run);
         }
-        Ok(result)
+        run()
     })
 }
 
@@ -395,49 +405,55 @@ impl WindowsAppStateSource {
         let raw = operation(pid, generation, end, move |uia, process| {
             let windows = windows(process, pid, end)?;
             let active = values
-                .then(|| active_window(&windows).ok().flatten())
+                .then(|| {
+                    cerebellum_windows::desk_step!(
+                        "uia.focus.active_window",
+                        active_window(&windows)
+                    )
+                    .ok()
+                    .flatten()
+                })
                 .flatten();
-            let mut raw = RawAppState {
-                roots: Vec::new(),
-                focused: None,
-                unreadable_subtrees: windows.unreadable,
-                read_bound_reached: false,
-            };
+            cerebellum_windows::desk_note!(
+                "uia.focus.active_selection",
+                "values={values} unreadable_windows={} active_in_scope={} hwndFocus={:?}",
+                windows.unreadable,
+                active.is_some(),
+                active.and_then(|(_, info)| info.focus)
+            );
+            let mut focused = None;
             let mut count = bounds.max_elements;
-            for window in &windows.eligible {
-                let scope = UiWindow::new(uia, process, pid, generation, window);
-                let tree = scope.and_then(|scope| {
+            let mut raw = collect_forest(
+                windows.unreadable,
+                windows.eligible.iter().map(|window| {
+                    let scope = UiWindow::new(uia, process, pid, generation, window)?;
                     let mut root =
                         scope.tree(scope.root(), bounds.max_depth, &mut count, values)?;
                     let is_active =
                         active.is_some_and(|(active, _)| active.root.number == window.root.number);
                     root.focused_window = is_active;
-                    if values && is_active {
-                        if let Some((_, info)) = active {
-                            raw.focused = scope.focused(info.focus).ok().flatten();
-                        }
-                    }
+                    let focus = active.filter(|_| is_active).and_then(|(_, info)| {
+                        cerebellum_windows::desk_step!(
+                            "uia.focus.tree_resolution",
+                            scope.focused(info.focus)
+                        )
+                        .ok()
+                        .flatten()
+                    });
                     scope.confirm()?;
+                    if is_active {
+                        focused = focus;
+                    }
                     Ok(root)
-                });
-                match tree {
-                    Ok(root) => {
-                        raw.unreadable_subtrees += unreadable_children(&root);
-                        raw.roots.push(root);
-                    }
-                    Err(ReadError::Bound) => {
-                        raw.read_bound_reached = true;
-                        break;
-                    }
-                    Err(
-                        error @ (ReadError::Deadline
-                        | ReadError::Gone
-                        | ReadError::Replaced
-                        | ReadError::Permission),
-                    ) => return Err(error),
-                    Err(_) => raw.unreadable_subtrees += 1,
-                }
-            }
+                }),
+            )?;
+            cerebellum_windows::desk_note!(
+                "uia.tree.forest",
+                "unreadable_subtrees={} read_bound_reached={}",
+                raw.unreadable_subtrees,
+                raw.read_bound_reached
+            );
+            raw.focused = focused;
             Ok(raw)
         })?;
         let mut cache = self
@@ -462,6 +478,46 @@ impl WindowsAppStateSource {
             .collect();
         Ok(RawAppState { roots, ..raw })
     }
+}
+
+fn collect_forest(
+    unreadable_windows: usize,
+    trees: impl IntoIterator<Item = ReadResult<RawElement>>,
+) -> ReadResult<RawAppState> {
+    let mut raw = RawAppState {
+        roots: Vec::new(),
+        focused: None,
+        unreadable_subtrees: unreadable_windows,
+        read_bound_reached: false,
+    };
+    for tree in trees {
+        match tree {
+            Ok(root) => {
+                raw.unreadable_subtrees += unreadable_children(&root);
+                raw.roots.push(root);
+            }
+            Err(ReadError::Bound) => {
+                raw.read_bound_reached = true;
+                break;
+            }
+            Err(
+                error @ (ReadError::Deadline
+                | ReadError::Gone
+                | ReadError::Replaced
+                | ReadError::Permission),
+            ) => {
+                return Err(error);
+            }
+            Err(_error) => {
+                cerebellum_windows::desk_note!(
+                    "uia.tree.unreadable",
+                    "phase=window error={_error:?}"
+                );
+                raw.unreadable_subtrees += 1;
+            }
+        }
+    }
+    Ok(raw)
 }
 
 fn unreadable_children(root: &RawElement) -> usize {
@@ -768,9 +824,29 @@ impl AppStateSource for WindowsAppStateSource {
     }
 
     fn installed_apps(&self, timeout: Duration) -> InstalledApps {
+        self.installed_apps_for_list(timeout, None)
+    }
+
+    fn installed_apps_for_list(
+        &self,
+        timeout: Duration,
+        text_filter: Option<&str>,
+    ) -> InstalledApps {
+        cerebellum_windows::desk_note!(
+            "WindowsAppStateSource::installed_apps",
+            "launch_inventory={} budget={timeout:?}",
+            self.launch.is_some()
+        );
         self.launch
             .as_ref()
-            .map(|launch| launch.listed(timeout))
+            .map(|launch| launch.listed(timeout, text_filter))
+            .unwrap_or_default()
+    }
+
+    fn installed_apps_for_open_app(&self, timeout: Duration, target: &str) -> InstalledApps {
+        self.launch
+            .as_ref()
+            .map(|launch| launch.listed_for_open_app(timeout, target))
             .unwrap_or_default()
     }
 
@@ -791,12 +867,20 @@ impl AppStateSource for WindowsAppStateSource {
         app: &InstalledApp,
         bounds: OpenAppBounds,
     ) -> Result<OpenedApp, OpenAppError> {
-        super::launch::open(
-            self.launch.as_ref().ok_or(OpenAppError::Failed)?,
-            app,
-            bounds,
-            self.app_blocked,
-        )
+        self.open_app_with_resume_gate(app, bounds, &crate::dispatch::OpenGate)
+    }
+
+    fn open_app_with_resume_gate(
+        &self,
+        app: &InstalledApp,
+        bounds: OpenAppBounds,
+        gate: &dyn WindowsLaunchGate,
+    ) -> Result<OpenedApp, OpenAppError> {
+        let inventory = cerebellum_windows::desk_step!(
+            "launch.pre_create.admitted_launch_inventory",
+            self.launch.as_ref().ok_or(OpenAppError::Failed)
+        )?;
+        super::launch::open(inventory, app, bounds, self.app_blocked, gate)
     }
 
     fn opened_running_app(

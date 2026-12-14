@@ -2191,6 +2191,7 @@ async fn route_unbind_runs_the_same_reap_then_cleanup_ladder() {
     assert!(cerebellum::handle_frame_for_test(goodbye, &tx, &planes)
         .await
         .unwrap());
+    effect_seen(&launcher, "cleanup").await;
     assert_eq!(
         launcher.effects.lock().unwrap().as_slice(),
         ["graceful", "grace_wait", "force", "reap", "cleanup"]
@@ -3681,6 +3682,10 @@ fn recording_planes(launcher: &Arc<RecordingLauncher>) -> Planes {
     planes.launch_service = Some(launcher.clone());
     planes
 }
+
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // Uses the agent browser surface.
+#[path = "browser_session_wire/cold_navigation.rs"]
+mod cold_navigation;
 
 // Closing a browser marks the conversation's page context ended. A later
 // launch on the same conversation is a new browser, and its pages must be

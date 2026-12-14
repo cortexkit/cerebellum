@@ -31,6 +31,8 @@ pub(super) trait Observer: Send + Sync {
     fn probe(&self) -> HeartbeatProbe;
     fn echo(&self, probe: HeartbeatProbe, watcher: &mut SeizeWatcher) -> HeartbeatObservation;
     fn snapshot(&self) -> Option<HardwareInputSnapshot>;
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn desk_consumed(&self, _phase: &'static str) {}
     fn may_front(&self) -> bool {
         true
     }
@@ -121,6 +123,8 @@ struct WindowsBracketHost<'a, D: Desktop> {
     bound_ms: u64,
     denied: bool,
     unit: Option<Unit<'a, D::Window>>,
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    drain_phase: &'static str,
 }
 
 fn stop(failure: ProcessEventRefusal) -> SequencePostFailure {
@@ -170,9 +174,18 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
         {
             return false;
         }
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        {
+            self.drain_phase = "after_front_start_drain";
+        }
         let accepted = self.desk.activate(&self.target);
         self.denied = !accepted && self.desk.is_foreground(&self.previous);
         accepted
+    }
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn begin_without_switch(&mut self, _: u32) -> bool {
+        self.drain_phase = "after_front_start_drain";
+        true
     }
     fn front_request_definitively_denied(&self) -> bool {
         self.denied
@@ -192,12 +205,21 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
         self.observer.idle()
     }
     fn drain(&mut self, tap: &Self::Tap) -> Vec<SourcedInputEvent> {
-        tap.drain()
+        let events = tap.drain();
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        if !events.is_empty() {
+            tap.desk_consumed(self.drain_phase);
+        }
+        events
     }
     fn post_heartbeat(&mut self) -> HeartbeatProbe {
         if self.safe_to_start() {
             self.observer.probe()
         } else {
+            cerebellum_windows::desk_note!(
+                "input_observer.liveness",
+                "stage=recipient_recheck_refused"
+            );
             // A zero source pid can never satisfy the shared echo check.
             HeartbeatProbe {
                 marker: crate::dispatch::HeartbeatMarker::new(0),
@@ -212,6 +234,10 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
         probe: HeartbeatProbe,
         watcher: &mut SeizeWatcher,
     ) -> HeartbeatObservation {
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        {
+            self.drain_phase = "pre_front_drain";
+        }
         if probe.our_pid == 0 {
             HeartbeatObservation::Missed
         } else {
@@ -364,18 +390,21 @@ fn run<D: Desktop>(
         Ok(outcome.report)
     };
     let Some(observer) = observer else {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=missing_observer");
         return refused(hooks, BracketStop::ObserverUnavailable);
     };
     if cancelled() {
         return refused(hooks, BracketStop::Cancelled);
     }
     if !desk.safe() {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=desktop_changed");
         return refused(hooks, BracketStop::ObserverUnavailable);
     }
     let Some(previous) = desk.foreground().and_then(|hwnd| desk.bind(hwnd)) else {
         return refused(hooks, BracketStop::PreviousUnknown);
     };
     if !desk.safe_integrity(&previous) {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=previous_integrity");
         return refused(hooks, BracketStop::ObserverUnavailable);
     }
     let target = Arc::new(target()?);
@@ -396,6 +425,8 @@ fn run<D: Desktop>(
         bound_ms: plan.maximum_interval_ms,
         denied: false,
         unit,
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        drain_phase: "initial_drain",
     };
     let mut read = read.map(|read| {
         let desk = &desk;
@@ -422,6 +453,16 @@ pub(in crate::platform::windows) enum NativeWork<'a> {
     Dispatch(&'a crate::platform::synthetic::SyntheticAction),
 }
 
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+thread_local! {
+    static DESK_LOSE_COVERAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+pub fn desk_lose_coverage_on_next_read() {
+    DESK_LOSE_COVERAGE.set(true);
+}
+
 pub(in crate::platform::windows) fn run_native(
     target: &ProcessGrant,
     bound: u64,
@@ -430,6 +471,8 @@ pub(in crate::platform::windows) fn run_native(
     cancelled: &dyn Fn() -> bool,
     work: NativeWork<'_>,
 ) -> Result<BracketReport, DriverError> {
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    let desk_lose_coverage = DESK_LOSE_COVERAGE.take();
     let refuse = |hooks: &mut dyn FrontedDispatchHooks, stop| {
         let report = refusal(stop);
         report_finished(hooks, &report, false);
@@ -439,18 +482,25 @@ pub(in crate::platform::windows) fn run_native(
         return refuse(hooks, BracketStop::Cancelled);
     }
     let Some(lane) = take_foreground_lane() else {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=native_lane_busy");
         return refuse(hooks, BracketStop::ObserverUnavailable);
     };
     // Check the input desktop and the current foreground window before
     // subscribing to input or sending probes.
     if !desktop_safe() {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=unsafe_desktop");
         return refuse(hooks, BracketStop::ObserverUnavailable);
     }
     let Some(previous) = foreground_window_number().and_then(|hwnd| Binding::read(hwnd, None))
     else {
         return refuse(hooks, BracketStop::PreviousUnknown);
     };
-    if !previous.safe_integrity() || !previous.is_foreground() {
+    if !previous.safe_integrity() {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=previous_integrity");
+        return refuse(hooks, BracketStop::ObserverUnavailable);
+    }
+    if !previous.is_foreground() {
+        cerebellum_windows::desk_note!("input_observer.preflight", "refused=foreground_changed");
         return refuse(hooks, BracketStop::ObserverUnavailable);
     }
     let picture = matches!(&work, NativeWork::Read(_));
@@ -521,6 +571,12 @@ pub(in crate::platform::windows) fn run_native(
             Work::Read(&mut |binding| {
                 if observer.may_front() {
                     super::super::picture::with_fronted_window(binding, read);
+                    // Fail closed only after the actual view bracket reaches
+                    // its fronted callback, using the native observer's loss path.
+                    #[cfg(all(feature = "desk-probe", debug_assertions))]
+                    if desk_lose_coverage {
+                        observer.desk_lose_coverage();
+                    }
                 }
             }),
         );
