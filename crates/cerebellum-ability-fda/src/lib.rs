@@ -1059,6 +1059,43 @@ mod tests {
         helper.close();
     }
 
+    /// The mail page query selects recipients by ROWID, so a recipients table
+    /// whose ROWID is missing or may repeat is not recognized.
+    #[test]
+    fn recipients_without_a_unique_rowid_are_not_recognized() {
+        for (recipients, expected) in [
+            (
+                "CREATE TABLE recipients (message, address, type, position,
+                    PRIMARY KEY (message, address, type, position)) WITHOUT ROWID",
+                "format_unrecognized",
+            ),
+            (
+                "CREATE TABLE recipients (ROWID, message, address, type, position)",
+                "format_unrecognized",
+            ),
+            (
+                "CREATE TABLE recipients (ROWID INTEGER PRIMARY KEY, message, address, type, position)",
+                "granted",
+            ),
+            (
+                "CREATE TABLE recipients (message, address, type, position)",
+                "granted",
+            ),
+        ] {
+            let fx = Fixture::new();
+            fx.database(MAIL_DB, Token::Mail)
+                .execute_batch(&format!("DROP TABLE recipients; {recipients};"))
+                .unwrap();
+            let mut helper = fx.start();
+            assert_eq!(
+                helper.status(&[Token::Mail]),
+                status(&[(Token::Mail, expected)]),
+                "{recipients}"
+            );
+            helper.close();
+        }
+    }
+
     #[test]
     fn choices_use_only_container_labels_and_mail_list_carries_the_same_title_and_account() {
         let fx = Fixture::new();

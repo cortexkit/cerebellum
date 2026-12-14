@@ -42,8 +42,12 @@ const MAIL: &[Table] = &[
     table!(messages: ROWID, mailbox, date_received, sender, subject, read, flagged, deleted),
     table!(addresses: ROWID, address, comment),
     table!(subjects: ROWID, subject),
-    table!(recipients: message, address, type, position),
+    RECIPIENTS,
 ];
+
+// The mail page query also selects these rows by ROWID; see
+// `rowid_names_one_row`.
+const RECIPIENTS: Table = table!(recipients: message, address, type, position);
 
 pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
     match token {
@@ -93,7 +97,48 @@ pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bo
             return Ok(false);
         }
     }
-    Ok(true)
+    // The mail page query selects recipients by ROWID.
+    Ok(token != Token::Mail || rowid_names_one_row(reader, &RECIPIENTS)?)
+}
+
+/// Whether `ROWID` in `table` resolves to exactly one row. It does when the
+/// table keeps SQLite's implicit rowid, or when it declares a column named
+/// ROWID that is its whole primary key. A `WITHOUT ROWID` table without such
+/// a column has no ROWID at all, and any other declared ROWID column may
+/// repeat.
+fn rowid_names_one_row(reader: &SqliteReader, table: &Table) -> SqliteResult<bool> {
+    let mut declared_key = None;
+    let mut key_columns = 0;
+    // table_info rows: cid, name, type, notnull, dflt_value, pk.
+    reader.query(table.info, [], |row| {
+        let key = row.get::<_, i64>(5)?;
+        if key > 0 {
+            key_columns += 1;
+        }
+        if row.get::<_, String>(1)?.eq_ignore_ascii_case("rowid") {
+            declared_key = Some(key);
+        }
+        Ok(())
+    })?;
+    if let Some(key) = declared_key {
+        return Ok(key == 1 && key_columns == 1);
+    }
+    let mut sql = String::new();
+    reader.query(
+        "SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+        [table.name],
+        |row| {
+            sql = row.get::<_, Option<String>>(0)?.unwrap_or_default();
+            Ok(())
+        },
+    )?;
+    // Any mention of the clause is refused, even inside a comment or default,
+    // so unusual spelling can only make the store unrecognized.
+    let compact: String = sql
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    Ok(!compact.to_ascii_uppercase().contains("WITHOUTROWID"))
 }
 
 macro_rules! chats {
