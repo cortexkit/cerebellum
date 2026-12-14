@@ -572,6 +572,12 @@ impl Planes {
                         context.permissions.clone(),
                         self.computer_admitted
                             .contains(crate::windows_desktop::LAUNCH_ROW),
+                        self.computer_admitted.contains("computer.press_element")
+                            && computer::platform::windows::picture::fronting_flags(
+                                &context.inputs,
+                                context.startup.windows_elevation,
+                            )
+                            .0,
                     );
             }
         }

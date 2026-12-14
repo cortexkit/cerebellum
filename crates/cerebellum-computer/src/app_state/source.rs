@@ -766,7 +766,8 @@ pub trait AppStateSource: Send + Sync {
     /// event content or target attribution. The guard uses this signal only
     /// when the target is frontmost at check time.
     /// `Ok((coverage_start, latest))` certifies continuous observation since
-    /// `coverage_start`; `latest` excludes synthetic input.
+    /// `coverage_start`; `latest` excludes input attributed to the module.
+    /// Windows also treats unattributed injected input as person activity.
     /// An unavailable observer must not fall back to sender-blind HID ages.
     fn hardware_input(
         &self,

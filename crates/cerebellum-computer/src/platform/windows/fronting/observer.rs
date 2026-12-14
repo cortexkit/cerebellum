@@ -4,6 +4,9 @@
 //! heartbeat window; it can't hide a real move.
 
 use super::super::observer_heartbeat::Window;
+use super::super::person_input::{
+    is_person_input_heartbeat, note_swallowed_foreign_input, process_input_tag,
+};
 use super::super::*;
 use super::{now_ms, Observer};
 use crate::dispatch::{
@@ -92,7 +95,12 @@ impl Record {
     fn new() -> Self {
         fn fresh_tag() -> usize {
             static NONCE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-            RandomState::new().hash_one(NONCE_COUNTER.fetch_add(1, Relaxed)) as usize | 1
+            let random = RandomState::new().hash_one(NONCE_COUNTER.fetch_add(1, Relaxed));
+            if usize::BITS == 64 {
+                (((random as u32 | 1) as u64) << 32 | u64::from(process_input_tag())) as usize
+            } else {
+                random as usize | 1
+            }
         }
         let tag = fresh_tag();
         // Give the one heartbeat batch a fresh private marker tag. Its marker
@@ -211,6 +219,17 @@ impl Record {
                 up: true,
                 injected: true,
                 ..
+            } if is_person_input_heartbeat(tag, key) => {
+                // Let the watch see its marker without counting it as person
+                // input or as confirmation that a posted action was delivered.
+                false
+            }
+            RawInputEvent::Keyboard {
+                tag,
+                key,
+                up: true,
+                injected: true,
+                ..
             } if tag == self.heartbeat_tag && key == u32::from(UNASSIGNED) => {
                 #[cfg(all(feature = "desk-probe", debug_assertions))]
                 self.desk_hook(event, Some(Use::MarkerEcho));
@@ -314,6 +333,9 @@ impl Record {
             }
             RawInputEvent::Keyboard { event_tick, .. }
             | RawInputEvent::Mouse { event_tick, .. } => {
+                // Raw Input may not see an event the routing hook suppresses.
+                // Invalidate continuity without recording a hook timestamp.
+                note_swallowed_foreign_input();
                 if self.hold_untagged_move(event) {
                     return true;
                 }
@@ -795,6 +817,30 @@ impl Observer for NativeObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passes_only_the_pending_raw_input_watch_marker_through_the_hook() {
+        let record = Record::new();
+        record.armed.store(true, Release);
+        let held = std::cell::RefCell::new(Vec::new());
+        let key = |tag, up| RawInputEvent::Keyboard {
+            tag,
+            key: u32::from(UNASSIGNED),
+            flags: 0,
+            up,
+            injected: true,
+            event_tick: input_tick(),
+        };
+        super::super::super::person_input::with_test_marker(|tag| {
+            assert!(!record.observe(key(tag, true), &held));
+            assert_eq!(record.person.load(Acquire), NEVER);
+            assert_eq!(record.marker.load(Acquire), 0);
+            assert!(record.observe(key(record.tag, true), &held));
+            assert_eq!(record.marker.load(Acquire), 1);
+            assert!(record.observe(key(tag, false), &held));
+            assert_ne!(record.person.load(Acquire), NEVER);
+        });
+    }
 
     #[test]
     fn rewritten_mouse_tag_still_proves_the_native_observers_liveness() {

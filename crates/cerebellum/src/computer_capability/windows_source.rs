@@ -59,6 +59,7 @@ impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B,
         &mut self,
         permissions: cerebellum_computer::platform::PermissionLivenessReport,
         launch_admitted: bool,
+        person_input_admitted: bool,
     ) {
         let mut source = WindowsAppStateSource::new(windows_identity::blocked);
         desk_note!(
@@ -75,6 +76,12 @@ impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B,
             ) {
                 source = inventory_source;
             }
+        }
+        if person_input_admitted
+            && permissions.state(cerebellum_computer::platform::PermissionService::InputMonitoring)
+                == cerebellum_computer::platform::PermissionLiveness::Live
+        {
+            source = source.with_person_input_watch();
         }
         self.app_state_source = Arc::new(source);
         // Windows takes no call-time permission recheck; only macOS input

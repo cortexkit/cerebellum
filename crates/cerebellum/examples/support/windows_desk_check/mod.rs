@@ -34,6 +34,7 @@ use crate::allowing_cingulate::AllowingCingulate;
 
 mod fixture;
 mod handoff;
+mod raw_input;
 mod rows;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -383,6 +384,18 @@ pub(super) fn main() -> i32 {
 
 fn run_approved() -> i32 {
     let operator_handoff = match env::args().nth(1).as_deref() {
+        Some("--raw-input-attended") if env::args().nth(2).is_none() => {
+            let Ok(mut run) = Run::prepare(false) else {
+                return 2;
+            };
+            return match raw_input::run(&mut run) {
+                Ok(()) => i32::from(run.failures != 0),
+                Err(error) => {
+                    let _ = run.line(format_args!("raw_input aborted: {error}"));
+                    2
+                }
+            };
+        }
         Some("--operator-handoff") if env::args().nth(2).is_none() => true,
         Some(mode) => return fixture::helper(mode),
         None => false,

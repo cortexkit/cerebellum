@@ -11,11 +11,7 @@ name = "cerebellum_windows"
 path = "src/lib.rs"
 
 [features]
-desk-probe = [
-    "windows-sys/Win32_Graphics_Gdi",
-    "windows-sys/Win32_System_LibraryLoader",
-    "windows-sys/Win32_UI_Input",
-]
+desk-probe = []
 bridge-test-identities = []
 spawn-test-fixtures = [
     "windows-sys/Win32_System_ProcessStatus",
@@ -58,6 +54,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -71,6 +68,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",
@@ -80,12 +78,8 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-# The scoped UI Automation tests look up their own module handle to register a
-# disposable window class. Only tests need this binding.
-[target.'cfg(target_os = "windows")'.dev-dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_System_LibraryLoader"] }

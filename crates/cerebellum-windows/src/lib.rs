@@ -95,6 +95,10 @@ pub mod process;
 mod process_readings;
 #[cfg(windows)]
 pub mod profile_fs;
+#[cfg(windows)]
+mod raw_input;
+#[cfg(windows)]
+pub use raw_input::{RawInputReading, RawInputSignal, RawInputSink};
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub mod raw_input_probe;
