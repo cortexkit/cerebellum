@@ -1,0 +1,580 @@
+//! Attended measurements against the app-use probe's single owned document.
+
+use super::read_state_outline;
+use serde_json::{json, Value};
+use std::future::Future;
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+
+const TARGET: &str = "com.apple.TextEdit";
+const WITNESS_LIMIT: Duration = Duration::from_secs(3);
+const WATCH_INTERVAL: Duration = Duration::from_millis(2);
+const QUIET: Duration = Duration::from_millis(cerebellum::budgets::LATE_ACTIVATION_WATCH_MS + 100);
+const TYPE_CHARS: usize = 240;
+const DRAG_POSTS: u64 = 3;
+
+pub(super) fn large_document() -> String {
+    let paragraph = "A scratch paragraph created for the TextEdit change-report check.\\par\n";
+    format!("{{\\rtf1\\ansi\n{}}}", paragraph.repeat(4096))
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceKeyState(table: i32, key: u16) -> bool;
+    fn CGEventSourceFlagsState(table: i32) -> u64;
+    fn CGEventSourceButtonState(table: i32, button: u32) -> bool;
+}
+
+const PUBLIC_TABLES: [i32; 2] = [0, 1];
+
+fn button_down(table: i32) -> bool {
+    // Both public state tables accept the left button (0); reading posts no event.
+    unsafe { CGEventSourceButtonState(table, 0) }
+}
+
+fn held_input() -> [Value; 2] {
+    PUBLIC_TABLES.map(|table| {
+        // The private state table is not queryable. The two public tables
+        // report macOS virtual keycodes, not typed characters or their target.
+        let keys: Vec<_> = (0..128)
+            .filter(|key| unsafe { CGEventSourceKeyState(table, *key) })
+            .collect();
+        let flags = unsafe { CGEventSourceFlagsState(table) };
+        json!({"table": table, "keys": keys, "modifiers": flags & 0x9e0000, "left_button": button_down(table)})
+    })
+}
+
+fn clear(state: &[Value; 2]) -> bool {
+    state.iter().all(|table| {
+        table["keys"] == json!([]) && table["modifiers"] == 0 && table["left_button"] == false
+    })
+}
+
+fn millis(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+fn reply_evidence(reply: &Value) -> Value {
+    json!({
+        "outcome": reply["outcome"], "reason": reply["reason"],
+        "effect_status": reply["effect_status"], "posts_returned": reply["posts_returned"],
+        "fronting": reply["fronting"], "detail": reply["detail"], "remedy": reply["remedy"],
+    })
+}
+
+async fn witness<T>(
+    notify: oneshot::Sender<()>,
+    mut observe: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let start = Instant::now();
+    while start.elapsed() < WITNESS_LIMIT && !notify.is_closed() {
+        if let Some(value) = observe() {
+            return notify.send(()).ok().map(|()| value);
+        }
+        tokio::time::sleep(WATCH_INTERVAL).await;
+    }
+    // Dropping the sender also requests Cancel, to stop a call that stalled
+    // before its witness. That cannot count as a mid-sequence observation.
+    None
+}
+
+fn cancelled_midstream(reply: &Value, full_posts: u64) -> bool {
+    reply["outcome"] == "cancelled"
+        && reply["posts_returned"]
+            .as_u64()
+            .is_some_and(|posts| (1..full_posts).contains(&posts))
+}
+
+fn finish_cancel(witnessed: bool, confirmed: bool, released: bool) -> i32 {
+    if !released {
+        eprintln!("FAIL held input is still reported; stop the run and release any physically held key or button");
+        1
+    } else if !witnessed {
+        eprintln!("UNMEASURABLE: Cancel was not witnessed during the live sequence");
+        2
+    } else if !confirmed {
+        eprintln!("FAIL the terminal reply or final read did not confirm partial cancellation");
+        1
+    } else {
+        println!("PASS correlated Cancel interrupted a live sequence; public input state is clear");
+        0
+    }
+}
+
+pub(super) async fn cancel_type<F: Future<Output = Value>>(
+    safe_to_start: impl Fn() -> bool,
+    text_length: impl Fn() -> Result<usize, String>,
+    call: impl FnOnce(Value, oneshot::Receiver<()>) -> F,
+) -> i32 {
+    let before = held_input();
+    if !safe_to_start() || !clear(&before) || text_length() != Ok(0) {
+        eprintln!("UNMEASURABLE: need an empty owned TextEdit and no held input");
+        return 2;
+    }
+    let (notify, trigger) = oneshot::channel();
+    let (reply, at_cancel) = tokio::join!(
+        call(
+            json!({"target": TARGET, "text": "x".repeat(TYPE_CHARS)}),
+            trigger
+        ),
+        witness(notify, || text_length()
+            .ok()
+            .filter(|len| (1..TYPE_CHARS).contains(len))),
+    );
+    let after = held_input();
+    let final_length = safe_to_start().then(|| text_length().ok()).flatten();
+    println!(
+        "RECORD cancel_type {}",
+        json!({
+            "sent_chars": TYPE_CHARS, "chars_at_cancel": at_cancel, "final_chars": final_length,
+            "before": before, "after": after, "reply": reply_evidence(&reply),
+        })
+    );
+    finish_cancel(
+        at_cancel.is_some(),
+        cancelled_midstream(&reply, 2 * TYPE_CHARS as u64)
+            && final_length.is_some_and(|len| (1..TYPE_CHARS).contains(&len)),
+        clear(&after),
+    )
+}
+
+pub(super) struct PointerImage {
+    id: String,
+    width: u64,
+    height: u64,
+}
+
+impl PointerImage {
+    pub(super) fn from_reply(reply: &Value) -> Option<Self> {
+        let image = reply.get("image")?;
+        let id = image.get("image_id")?.as_str()?.to_owned();
+        let width = image.get("width_px")?.as_u64()?;
+        let height = image.get("height_px")?.as_u64()?;
+        (reply["outcome"] == "completed" && !id.is_empty() && width >= 200 && height >= 200)
+            .then_some(Self { id, width, height })
+    }
+
+    fn drag(&self) -> Value {
+        // Stay in the editor content, away from title, scroll and window controls.
+        json!({"image_id": self.id, "from": {"x": self.width / 3, "y": self.height / 2},
+            "to": {"x": self.width / 2, "y": self.height * 2 / 3}})
+    }
+
+    fn click(&self) -> Value {
+        json!({"image_id": self.id, "x": self.width / 2, "y": self.height / 2})
+    }
+}
+
+pub(super) async fn cancel_drag<F: Future<Output = Value>>(
+    safe_to_start: impl Fn() -> bool,
+    image: PointerImage,
+    call: impl FnOnce(Value, oneshot::Receiver<()>) -> F,
+) -> i32 {
+    let before = held_input();
+    if !safe_to_start() || !clear(&before) {
+        eprintln!("UNMEASURABLE: need the owned editor, original foreground and no held input");
+        return 2;
+    }
+    let (notify, trigger) = oneshot::channel();
+    let started = Instant::now();
+    let (reply, at_cancel) = tokio::join!(
+        call(image.drag(), trigger),
+        witness(notify, || {
+            let left_button = PUBLIC_TABLES.map(button_down);
+            left_button
+                .into_iter()
+                .any(|down| down)
+                .then(|| json!({"ms": millis(started.elapsed()), "left_button": left_button}))
+        }),
+    );
+    let after = held_input();
+    println!(
+        "RECORD cancel_drag {}",
+        json!({
+            "button_at_cancel": at_cancel, "full_posts": DRAG_POSTS, "before": before,
+            "after": after, "reply": reply_evidence(&reply),
+        })
+    );
+    finish_cancel(
+        at_cancel.is_some(),
+        safe_to_start() && cancelled_midstream(&reply, DRAG_POSTS),
+        clear(&after),
+    )
+}
+
+fn control_id(outline: &str, role: &str, title: &str) -> Option<String> {
+    let mut ids = outline.lines().filter_map(|line| {
+        let (id, description) = line.trim_start().split_once(' ')?;
+        let label = description.strip_prefix(role)?.strip_prefix(' ')?;
+        let label = if label.starts_with('(') {
+            label.split_once(") ")?.1
+        } else {
+            label
+        };
+        let rest = label.strip_prefix(title)?.trim();
+        // A closed-menu count may follow its title; a longer title is not the control.
+        (rest.is_empty() || rest.starts_with('[')).then(|| id.to_owned())
+    });
+    let id = ids.next()?;
+    ids.next().is_none().then_some(id)
+}
+
+fn whole_read(reply: &Value) -> bool {
+    reply["unreadable_subtrees"].as_u64() == Some(0)
+        && (reply.get("truncation").is_none() || reply["truncation"]["omitted_elements"] == 0)
+}
+
+fn ruler_shown(reply: &Value) -> bool {
+    read_state_outline(reply).is_some_and(|text| {
+        text.lines().any(|line| {
+            let line = line
+                .trim_start()
+                .trim_start_matches("+ ")
+                .trim_start_matches("~ ");
+            line.split_once(' ').is_some_and(|(_, description)| {
+                description == "ruler" || description.starts_with("ruler ")
+            })
+        })
+    })
+}
+
+pub(super) async fn fronted_press<F: Future<Output = Value>>(
+    pid: u32,
+    safe_to_start: impl Fn() -> bool,
+    call: impl Fn(&'static str, Value) -> F,
+) -> i32 {
+    if !safe_to_start() {
+        return 2;
+    }
+    let menu = call(
+        "computer.read_state",
+        json!({"target": TARGET, "zoom": "menubar"}),
+    )
+    .await;
+    let menu_text = read_state_outline(&menu).unwrap_or_default();
+    let mut id = control_id(menu_text, "menu item", "Show Ruler");
+    if id.is_none() {
+        if let Some(format) = control_id(menu_text, "menu bar item", "Format") {
+            if !safe_to_start() {
+                return 2;
+            }
+            let format = call(
+                "computer.read_state",
+                json!({"target": TARGET, "zoom": format}),
+            )
+            .await;
+            id = read_state_outline(&format)
+                .and_then(|text| control_id(text, "menu item", "Show Ruler"));
+        }
+    }
+    let Some(id) = id else {
+        eprintln!("UNMEASURABLE: the scratch rich-text document has no uniquely addressable Show Ruler menu item");
+        return 2;
+    };
+    if !safe_to_start() {
+        return 2;
+    }
+    let before = call("computer.read_state", json!({"target": TARGET})).await;
+    if before["outcome"] != "completed" || ruler_shown(&before) {
+        eprintln!("UNMEASURABLE: need a baseline with the scratch ruler hidden");
+        return 2;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if !safe_to_start() {
+        return 2;
+    }
+    let _ = cerebellum::desk_probe::take_fronting_timings();
+    let press = call(
+        "computer.press_element",
+        json!({"target": TARGET, "element_id": id}),
+    )
+    .await;
+    tokio::time::sleep(QUIET).await;
+    let front = take_timing(pid);
+    if !safe_to_start() {
+        eprintln!(
+            "UNMEASURABLE: after press the original foreground or scratch ownership was lost"
+        );
+        return 2;
+    }
+    let after = call("computer.read_state", json!({"target": TARGET})).await;
+    let front_ms = front.as_ref().and_then(|timing| timing.confirmed_front_ms);
+    let full_effect = after["outcome"] == "completed" && whole_read(&after) && ruler_shown(&after);
+    let report_effect = whole_read(&press) && ruler_shown(&press);
+    println!(
+        "RECORD fronted_press {}",
+        json!({
+            "control": "Show Ruler", "confirmed_front_ms": front_ms, "reply": reply_evidence(&press),
+            "state_report": press["state_report"], "report_unreadable_subtrees": press["unreadable_subtrees"],
+            "report_truncation": press["truncation"], "baseline_lines": read_state_outline(&before).map(|s| s.lines().count()),
+            "ruler_in_press_report": ruler_shown(&press), "ruler_in_complete_followup": full_effect,
+        })
+    );
+    if front_ms.is_none() || press["outcome"] != "completed" || !full_effect {
+        eprintln!("UNMEASURABLE: need a confirmed fronted press and a complete follow-up showing the ruler; a background-only press does not count");
+        2
+    } else if !report_effect {
+        eprintln!("FAIL the fronted change report was incomplete against the follow-up ruler read");
+        1
+    } else {
+        println!("PASS the fronted change report omitted no elements and included the independently read ruler");
+        0
+    }
+}
+
+fn take_timing(pid: u32) -> Option<cerebellum::desk_probe::FrontingTiming> {
+    cerebellum::desk_probe::take_fronting_timings()
+        .into_iter()
+        .find(|timing| timing.target_pid == pid)
+}
+
+fn confirmed_at(timing: &cerebellum::desk_probe::FrontingTiming) -> Option<Instant> {
+    Some(timing.front_requested_at? + Duration::from_secs_f64(timing.confirmed_front_ms? / 1000.0))
+}
+
+pub(super) async fn takeover_timing<F: Future<Output = Value>>(
+    pid: u32,
+    safe_to_start: impl Fn() -> bool,
+    mut image: PointerImage,
+    call: impl Fn(&'static str, Value) -> F,
+) -> i32 {
+    if !safe_to_start() || !clear(&held_input()) {
+        return 2;
+    }
+    let _ = take_timing(pid);
+    let started = Instant::now();
+    let cold = call("computer.takeover_click", image.click()).await;
+    let cold_call_ms = millis(started.elapsed());
+    tokio::time::sleep(QUIET).await;
+    let cold_front = take_timing(pid);
+    let front_ms = cold_front
+        .as_ref()
+        .and_then(|timing| timing.confirmed_front_ms.or(timing.late_landing_ms));
+    println!(
+        "RECORD takeover_cold {}",
+        json!({
+            "call_ms": cold_call_ms, "confirmed_front_ms": cold_front.as_ref().and_then(|timing| timing.confirmed_front_ms),
+            "late_landing_ms": cold_front.as_ref().and_then(|timing| timing.late_landing_ms),
+            "over_300_ms": front_ms.map(|ms| ms > 300.0), "reply": reply_evidence(&cold),
+        })
+    );
+    let mut measured = 0;
+    for delay_ms in [280_u64, 500, 750] {
+        if !safe_to_start() || !clear(&held_input()) {
+            eprintln!(
+                "UNMEASURABLE: front, ownership or held input changed; no further click attempted"
+            );
+            return 2;
+        }
+        let front = call(
+            "computer.read_state",
+            json!({"target": TARGET, "include_image": true, "bring_to_front": true}),
+        )
+        .await;
+        let front_timing = take_timing(pid);
+        let Some(at) = front_timing.as_ref().and_then(confirmed_at) else {
+            println!(
+                "RECORD takeover_after_front {}",
+                json!({"scheduled_ms": delay_ms, "own_front": reply_evidence(&front), "unmeasurable": "own front not confirmed"})
+            );
+            tokio::time::sleep(QUIET).await;
+            continue;
+        };
+        if let Some(new_image) = PointerImage::from_reply(&front) {
+            image = new_image;
+        }
+        tokio::time::sleep_until(tokio::time::Instant::from_std(
+            at + Duration::from_millis(delay_ms),
+        ))
+        .await;
+        if !safe_to_start() || !clear(&held_input()) {
+            eprintln!("UNMEASURABLE: front, ownership or held input changed before timed click");
+            return 2;
+        }
+        let click_ms = millis(at.elapsed());
+        let click = call("computer.takeover_click", image.click()).await;
+        println!(
+            "RECORD takeover_after_front {}",
+            json!({
+                "scheduled_ms": delay_ms, "click_started_ms": click_ms,
+                "own_front": reply_evidence(&front), "click": reply_evidence(&click),
+                "not_idle": click["outcome"] == "not_idle",
+            })
+        );
+        measured += usize::from(click_ms <= delay_ms as f64 + 50.0);
+        tokio::time::sleep(QUIET).await;
+        let _ = take_timing(pid);
+    }
+    println!(
+        "RECORD takeover_summary confirmed_cold={} timed_clicks={measured}/3",
+        front_ms.is_some()
+    );
+    if safe_to_start() && clear(&held_input()) && front_ms.is_some() && measured == 3 {
+        0
+    } else {
+        2
+    }
+}
+
+fn find_bar(reply: &Value) -> bool {
+    read_state_outline(reply).is_some_and(|outline| {
+        outline.lines().any(|line| {
+            line.contains("search field")
+                || (line.contains("text field")
+                    && (line.contains("Find") || line.contains("Search")))
+        })
+    })
+}
+
+pub(super) async fn first_chord<F: Future<Output = Value>>(
+    restarted: bool,
+    safe_to_start: impl Fn() -> bool,
+    baseline: &Value,
+    call: impl Fn(&'static str, Value) -> F,
+) -> i32 {
+    if !safe_to_start() || find_bar(baseline) {
+        eprintln!("UNMEASURABLE: need an owned TextEdit with the find bar closed");
+        return 2;
+    }
+    // Command-F must open the Find bar, not replace the selection through accessibility.
+    let first = call(
+        "computer.keys",
+        json!({"target": TARGET, "keys": ["command", "f"]}),
+    )
+    .await;
+    tokio::time::sleep(QUIET).await;
+    if !safe_to_start() {
+        return 2;
+    }
+    let after = call("computer.read_state", json!({"target": TARGET})).await;
+    let sent = first["posts_returned"].as_u64();
+    let effect = find_bar(&after);
+    println!(
+        "RECORD first_chord {}",
+        json!({
+            "restart": restarted, "reply": reply_evidence(&first), "find_bar_in_followup": effect,
+            "find_bar_readable": after["outcome"] == "completed",
+        })
+    );
+    if first["fronting"]["purpose"] != "needs_front" || after["outcome"] != "completed" {
+        eprintln!("UNMEASURABLE: did not exercise a readable needs-front chord");
+        2
+    } else if (restarted && sent.is_some_and(|n| n > 0) && effect)
+        || (!restarted
+            && sent.unwrap_or(0) == 0
+            && !effect
+            && first["fronting"]["restore"] == "restored")
+    {
+        println!("PASS first-chord observation matched the expected history condition");
+        0
+    } else {
+        eprintln!("FAIL unexpected first-chord result; compare stored calibration and native effect before concluding");
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_partial_cancel_is_midstream() {
+        for (outcome, posts, expected) in [
+            ("cancelled", 0, false),
+            ("cancelled", 1, true),
+            ("cancelled", 2, true),
+            ("cancelled", 3, false),
+            ("completed", 2, false),
+        ] {
+            assert_eq!(
+                cancelled_midstream(&json!({"outcome": outcome, "posts_returned": posts}), 3),
+                expected
+            );
+        }
+        assert!(!cancelled_midstream(&json!({"outcome": "cancelled"}), 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn witness_reports_only_after_sending_the_cancel_trigger() {
+        let (send, mut recv) = oneshot::channel();
+        let mut count = 0;
+        let seen = witness(send, || {
+            assert_eq!(recv.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            count += 1;
+            (count == 2).then_some(7)
+        })
+        .await;
+        assert_eq!(seen, Some(7));
+        assert_eq!(recv.try_recv(), Ok(()));
+
+        let (send, recv) = oneshot::channel();
+        drop(recv);
+        assert_eq!(
+            witness::<usize>(send, || panic!("the route has already finished")).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn witness_sends_cancel_to_the_registered_consumer_call() {
+        let calls = cerebellum::desk_probe::DeskProbeCalls::default();
+        let (entered, registered) = oneshot::channel::<cerebellum::CancelHandle>();
+        let observed = std::sync::Mutex::new(None);
+        let reply = calls
+            .serve_with_cancel(
+                "computer.type",
+                |cancel| async move {
+                    assert!(entered.send(cancel).is_ok());
+                    std::future::pending::<Value>().await
+                },
+                async {
+                    let handle = registered.await.expect("call started");
+                    assert!(!handle.is_cancelled());
+                    *observed.lock().unwrap() = Some(handle);
+                },
+            )
+            .await;
+        assert!(observed.into_inner().unwrap().unwrap().is_cancelled());
+        assert_eq!(reply["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn menu_lookup_accepts_disabled_state_but_not_lookalikes_or_ambiguity() {
+        let outline = "el1 menu item Show Ruler Guide\n  el2 menu item (disabled) Show Ruler\n";
+        assert_eq!(
+            control_id(outline, "menu item", "Show Ruler").as_deref(),
+            Some("el2")
+        );
+        assert_eq!(
+            control_id(
+                &format!("{outline}el3 menu item Show Ruler\n"),
+                "menu item",
+                "Show Ruler"
+            ),
+            None
+        );
+        assert_eq!(
+            control_id(
+                "el1 menu bar item Format  [9 children; closed]",
+                "menu bar item",
+                "Format"
+            )
+            .as_deref(),
+            Some("el1")
+        );
+    }
+
+    #[test]
+    fn the_ruler_must_be_a_reported_element_not_a_menu_title() {
+        assert!(!ruler_shown(
+            &json!({"outcome": "completed", "state_text": "+ el1 menu item Hide Ruler"})
+        ));
+        let reply =
+            json!({"outcome": "completed", "state_text": "+ el2 ruler", "unreadable_subtrees": 0});
+        assert!(ruler_shown(&reply));
+        assert!(whole_read(&reply));
+        let mut partial = reply;
+        partial["truncation"] = json!({"omitted_elements": 1});
+        assert!(!whole_read(&partial));
+    }
+}

@@ -388,6 +388,12 @@ mod imp {
             }
             #[cfg(feature = "desk-probe")]
             crate::macos::note_post_for_probe(pid);
+            #[cfg(feature = "desk-probe")]
+            crate::keyboard_probe_timing::measure(
+                crate::keyboard_probe_timing::Phase::SkyLightPost,
+                || post(pid, raw),
+            );
+            #[cfg(not(feature = "desk-probe"))]
             post(pid, raw);
             PostResult::Posted {
                 auth_attached: attach_auth,

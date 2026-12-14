@@ -32,12 +32,16 @@ const PREFERRED: [&str; 3] = ["allow_30m", "computer_30m", "allow_once"];
 /// The option a probe answers with, or None when the card offers none of
 /// the choices a probe may take.
 pub fn probe_choice(request: &Value) -> Option<&'static str> {
+    choose(request, &PREFERRED)
+}
+
+fn choose(request: &Value, preferred: &[&'static str]) -> Option<&'static str> {
     let offered: Vec<&str> = request["options"]
         .as_array()?
         .iter()
         .filter_map(|option| option["id"].as_str())
         .collect();
-    PREFERRED.into_iter().find(|id| offered.contains(id))
+    preferred.iter().copied().find(|id| offered.contains(id))
 }
 
 #[cfg(windows)]
@@ -71,6 +75,7 @@ impl Drop for RunningAppPermit<'_> {
 pub struct AllowingCingulate {
     prefix: &'static str,
     next: AtomicU64,
+    choices: Option<&'static [&'static str]>,
     #[cfg(windows)]
     cards: Arc<Mutex<Vec<Value>>>,
     #[cfg(windows)]
@@ -79,9 +84,14 @@ pub struct AllowingCingulate {
 
 impl AllowingCingulate {
     pub fn new(prefix: &'static str) -> Self {
+        Self::with_choices(prefix, None)
+    }
+
+    pub fn with_choices(prefix: &'static str, choices: Option<&'static [&'static str]>) -> Self {
         Self {
             prefix,
             next: AtomicU64::new(1),
+            choices,
             #[cfg(windows)]
             cards: Arc::default(),
             #[cfg(windows)]
@@ -131,6 +141,12 @@ impl CingulateOpener for AllowingCingulate {
             // Opening a route can first flush reports for earlier grants.
             #[cfg(any(target_os = "linux", windows))]
             let script = script.accept_execution_reports();
+            #[cfg(target_os = "macos")]
+            let script = if self.choices.is_some() {
+                script.accept_execution_reports()
+            } else {
+                script
+            };
             script.then(
                 "consent.request",
                 Reply::Result(json!({"elicitation_id": id})),
@@ -140,6 +156,7 @@ impl CingulateOpener for AllowingCingulate {
                 script,
                 inner,
                 id,
+                choices: self.choices,
                 #[cfg(windows)]
                 cards: Arc::clone(&self.cards),
                 #[cfg(windows)]
@@ -154,6 +171,7 @@ struct AllowingRoute {
     script: Arc<ScriptedCingulate>,
     inner: Box<dyn CingulateRoute>,
     id: String,
+    choices: Option<&'static [&'static str]>,
     #[cfg(windows)]
     cards: Arc<Mutex<Vec<Value>>>,
     #[cfg(windows)]
@@ -171,7 +189,10 @@ impl CingulateRoute for AllowingRoute {
         params: Value,
     ) -> BoxFuture<'a, Result<Value, CallError>> {
         if method == "consent.request" {
-            let choice = probe_choice(&params);
+            let choice = match self.choices {
+                Some(choices) => choose(&params, choices),
+                None => probe_choice(&params),
+            };
             #[cfg(windows)]
             let choice = {
                 let allowed = self.running_app.lock().unwrap();
