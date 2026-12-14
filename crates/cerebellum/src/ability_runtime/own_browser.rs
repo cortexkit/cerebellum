@@ -106,7 +106,10 @@ impl OwnBrowser {
             }
             // Registry close does not acquire the browser lane. Retiring the
             // plane's snapshots and refs can wait for a detached lane holder.
-            self.planes.browser.end_context(&self.identity, false).await;
+            self.planes
+                .browser
+                .end_session_context(&self.identity.conversation_key, &id)
+                .await;
         })
     }
 

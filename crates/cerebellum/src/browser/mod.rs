@@ -1422,6 +1422,7 @@ struct ContextState {
     action_outline: Option<Arc<state_text::action_report::Outline>>,
     tracker: Tracker,
     ended: bool,
+    browser_session_id: Option<String>,
     next_snapshot_seed: u64,
     /// Random bits mixed into every snapshot id this context mints. The
     /// counter alone restarts at zero whenever the module restarts, so
@@ -1479,6 +1480,7 @@ impl ContextState {
             action_outline: None,
             tracker: Tracker::default(),
             ended: false,
+            browser_session_id: None,
             next_snapshot_seed: 0,
             snapshot_nonce: new_snapshot_nonce(),
             refs: refs::StableRefs::default(),
@@ -2141,94 +2143,6 @@ impl BrowserPlane {
         }
     }
 
-    /// Test seam for the per-context dispatch lane.
-    ///
-    /// The lane's mutual exclusion is an ordering property with no observable
-    /// effect on any single call's result, so it cannot be asserted through the
-    /// public dispatch surface alone.  Exposing the guard lets a test hold two
-    /// lanes concurrently and observe that the same context never grants both.
-    #[doc(hidden)]
-    pub async fn lane_for_test(&self, key: &str) -> OwnedMutexGuard<()> {
-        self.lane(key).await
-    }
-
-    async fn lane(&self, key: &str) -> OwnedMutexGuard<()> {
-        let lane = {
-            let mut lanes = self.lanes.lock().await;
-            // Guards and waiters keep the strong reference. Never remove a
-            // live lane: replacing it would let two calls bypass each other.
-            lanes.retain(|_, lane| lane.strong_count() > 0);
-            match lanes.get(key).and_then(std::sync::Weak::upgrade) {
-                Some(lane) => lane,
-                None => {
-                    let lane = Arc::new(Mutex::new(()));
-                    lanes.insert(key.to_string(), Arc::downgrade(&lane));
-                    lane
-                }
-            }
-        };
-        lane.lock_owned().await
-    }
-    pub async fn open_context(&self, identity: RouteIdentity) -> Result<(), BrowserError> {
-        let _lane = self.lane(&identity.conversation_key).await;
-        let mut state = self.state.lock().await;
-        // A successful launch replaces all state from the previous browser,
-        // even if its idle or crash teardown did not mark that state ended.
-        // Discard snapshots, document epochs, page tracking and crash flags so
-        // the new browser cannot inherit a previous page's observations.
-        // Snapshot and ref counters carry over without their old bindings:
-        // restarting either counter would mint names a caller may still hold,
-        // allowing a stale name to address a different page. Snapshot ids
-        // also mix in the new context's random nonce, which keeps them
-        // distinct even when the module restarts and the counter is lost.
-        let key = identity.conversation_key.clone();
-        let next_snapshot_seed = state
-            .contexts
-            .get(&key)
-            .map_or(state.retired_snapshot_seed, |previous| {
-                previous.next_snapshot_seed
-            });
-        let mut refs = state.retired_refs.next_document();
-        if let Some(previous) = state.contexts.get(&key) {
-            refs.advance_past(&previous.refs);
-        }
-        let mut context = ContextState::new(identity);
-        context.refs = refs;
-        context.next_snapshot_seed = next_snapshot_seed;
-        state.contexts.insert(key.clone(), context);
-        // Dialogs, downloads and policy rejections queued for the previous
-        // browser describe pages that no longer exist; surfacing them from
-        // browser.wait_for on the new browser would report events it never had.
-        state.late_events.remove(&key);
-        Ok(())
-    }
-    pub async fn end_context(&self, identity: &RouteIdentity, _crashed: bool) {
-        let lane = self.lane(&identity.conversation_key).await;
-        {
-            let mut state = self.state.lock().await;
-            if let Some(mut context) = state.contexts.remove(&identity.conversation_key) {
-                context.snapshots.begin_teardown();
-                let _ = context.snapshots.complete_teardown();
-                // One lifetime-wide watermark prevents retired names from
-                // being recycled without keeping a tombstone per conversation.
-                state.retired_refs.advance_past(&context.refs);
-                state.retired_snapshot_seed =
-                    state.retired_snapshot_seed.max(context.next_snapshot_seed);
-            }
-            state.invocations.remove(&identity.conversation_key);
-            state.late_events.remove(&identity.conversation_key);
-        }
-        self.journal
-            .lock()
-            .await
-            .invocations
-            .remove(&identity.conversation_key);
-        drop(lane);
-        self.lanes
-            .lock()
-            .await
-            .retain(|_, lane| lane.strong_count() > 0);
-    }
     pub async fn queue_event(&self, identity: &RouteIdentity, event: LateEvent) {
         let mut state = self.state.lock().await;
         state
@@ -4092,6 +4006,7 @@ struct BrowserToolDefinition {
     result_schema: Value,
 }
 
+mod page_context;
 mod typing;
 
 fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {

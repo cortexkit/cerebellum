@@ -2324,6 +2324,7 @@ fn prepare_module(
     let idle_enforcer = browser_config.clone().map(|browser| {
         let sessions = planes.sessions.clone();
         let clock = Arc::clone(&planes.lease_clock);
+        let plane = Arc::clone(&planes.browser);
         tokio::spawn(async move {
             let period = Duration::from_millis(
                 browser
@@ -2333,14 +2334,9 @@ fn prepare_module(
             );
             loop {
                 tokio::time::sleep(period).await;
-                let sessions = sessions.clone();
-                let clock = Arc::clone(&clock);
-                let browser = browser.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    sessions.observe_exits_all(&browser);
-                    sessions.expire_all(clock.as_ref(), &browser);
-                })
-                .await;
+                plane
+                    .sweep_owned_contexts(sessions.clone(), Arc::clone(&clock), browser.clone())
+                    .await;
             }
         })
     });
