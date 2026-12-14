@@ -77,7 +77,9 @@ impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B,
             }
         }
         self.app_state_source = Arc::new(source);
-        self.permissions = permissions;
+        // Windows takes no call-time permission recheck; only macOS input
+        // permissions can recover after a false startup reading.
+        self.permissions = super::permissions::CallPermissions::fixed(permissions);
     }
 }
 

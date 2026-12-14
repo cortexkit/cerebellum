@@ -16,17 +16,33 @@ fn bus_names_used_by_cerebellum_are_pinned() {
             .unwrap(),
         "ck.test.live.thalamus-harness.turn_ended.v1"
     );
+    // Two durable readers: the cursor badge's turn events and the grant-revoke
+    // reader (`grant_revokes::transport`). Pin both exactly, so a renamed
+    // durable or a widened filter is caught here.
     let consumers: Vec<_> = EVENT_CONSUMERS
         .iter()
         .filter(|entry| entry.module_id == "cerebellum")
+        .map(|entry| {
+            (
+                entry.durable_name().unwrap().to_string(),
+                entry.filter_subjects.to_vec(),
+            )
+        })
         .collect();
-    assert_eq!(consumers.len(), 1);
-    assert_eq!(consumers[0].durable_name().unwrap(), "m_cerebellum");
     assert_eq!(
-        consumers[0].filter_subjects,
+        consumers,
         [
-            "event.thalamus-harness.turn_started.v1",
-            "event.thalamus-harness.turn_ended.v1",
+            (
+                "m_cerebellum".to_string(),
+                vec![
+                    "event.thalamus-harness.turn_started.v1",
+                    "event.thalamus-harness.turn_ended.v1",
+                ],
+            ),
+            (
+                "m_cerebellum_revokes".to_string(),
+                vec!["event.cingulate.grant_revoke.v1.cerebellum"],
+            ),
         ]
     );
     for (reader, subject) in [
