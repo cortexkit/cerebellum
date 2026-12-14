@@ -11,7 +11,7 @@ trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 cd "$scratch"
 # The build script's reviewed paths include .github/workflows/release.yml;
 # Cargo reruns a build script on every build while a watched path is missing.
-cp -R "$here/../crates" "$here" "$here/../.github" .
+cp -R "$here/../crates" "$here" "$here/../.github" "$here/../engram-catalog.json" .
 cat > Cargo.toml <<'EOF'
 [workspace]
 members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim"]
@@ -141,6 +141,13 @@ effective_desk_probe() {
 }
 expect_refused 'FDA helper with effective desk-probe cfg' 'desk-probe pairs this helper' effective_desk_probe
 
+key="fixture@$(git rev-parse HEAD)"
+reader_build --release
+printf '\n' >> engram-catalog.json
+git add engram-catalog.json
+git commit -qm 'Unreviewed backup catalog edit'
+expect_refused 'committed backup catalog edit' 'the key is stale' reader_build --release
+
 if [ "$failures" -ne 0 ]; then exit 1; fi
-echo 'Reader build review key cache: source, toolchain, Cargo configs and the effective FDA probe cfg checked'
+echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs and the effective FDA probe cfg checked'
 finished=1

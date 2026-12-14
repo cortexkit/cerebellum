@@ -171,11 +171,14 @@ fn every_listed_input_exists() {
         assert!(root.join(path).join("src").is_dir(), "{path}");
     }
     for path in [
+        ".github/required-checks.txt",
         ".github/workflows/release.yml",
+        ".github/workflows/tests.yml",
         "Cargo.toml",
         "Cargo.lock",
         "crates/cerebellum/src",
         "crates/release-cargo-config.rs",
+        "engram-catalog.json",
         "scripts/check-placed-hardening.sh",
         "scripts/check-repo-path-deps.sh",
         "scripts/lib/release_ci.py",
@@ -328,4 +331,19 @@ fn declarations_imports_and_includes_count_as_references() {
         r#"const EXCLUDED: &str = "crates/cerebellum/src/other_plane";"#,
         "other_plane"
     ));
+}
+
+#[test]
+fn non_reader_declarations_have_reasons() {
+    for (path, reason) in readers_review_paths::NON_READER_INPUTS {
+        assert!(workspace_root().join(path).is_file(), "missing: {path}");
+        assert!(
+            !reason.trim().is_empty() && reason.lines().count() == 1,
+            "expected a one-line reason: {path}"
+        );
+        assert!(
+            !readers_review_paths::reviewed_paths().any(|bound| Path::new(path).starts_with(bound)),
+            "already bound: {path}"
+        );
+    }
 }

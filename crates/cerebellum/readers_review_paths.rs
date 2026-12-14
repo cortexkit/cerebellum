@@ -15,8 +15,14 @@ pub(crate) const WORKSPACE_CRATES: &[&str] = &[
     "crates/cerebellum-macos",
 ];
 
+/// Release inputs outside the crate trees. `engram-catalog.json` is compiled
+/// into cerebellum-core and decides which stores a backup may carry off the
+/// machine, reader grants and call records included. The test workflow and
+/// required-checks list decide which CI evidence a release requires.
 pub(crate) const OTHER_INPUTS: &[&str] = &[
+    ".github/required-checks.txt",
     ".github/workflows/release.yml",
+    ".github/workflows/tests.yml",
     "Cargo.toml",
     "Cargo.lock",
     "crates/build-provenance.rs",
@@ -24,6 +30,7 @@ pub(crate) const OTHER_INPUTS: &[&str] = &[
     "crates/cerebellum-linux/Cargo.toml",
     "crates/cerebellum-native-host/Cargo.toml",
     "crates/cerebellum-windows/Cargo.toml",
+    "engram-catalog.json",
     "scripts/check-placed-hardening.sh",
     "scripts/check-repo-path-deps.sh",
     "scripts/desk-build-abilities.sh",
@@ -45,6 +52,16 @@ pub(crate) const TOOLCHAIN_PREFIX: &str = "rust-toolchain";
 /// each exclusion. None qualify: the shared crate root declares the other
 /// planes, and even a native reader call uses BrowserPlane to journal reads.
 pub(crate) const EXCLUDED: &[(&str, &str)] = &[];
+
+/// Files outside the bound paths that the release packages compile in, with
+/// the reason each one is not reader policy. The inventory test reads rustc's
+/// dependency files for a Darwin release check and refuses any other
+/// in-repository input outside the bound paths.
+#[allow(dead_code, reason = "read by the inventory test, not by build.rs")]
+pub(crate) const NON_READER_INPUTS: &[(&str, &str)] = &[(
+    "extension/terminal-read-only-methods.json",
+    "user_browser.rs embeds the browser's read-only CDP method set for timeout replies; no reader decision reads it",
+)];
 
 pub(crate) fn reviewed_paths() -> impl Iterator<Item = &'static str> {
     WORKSPACE_CRATES.iter().chain(OTHER_INPUTS).copied()
