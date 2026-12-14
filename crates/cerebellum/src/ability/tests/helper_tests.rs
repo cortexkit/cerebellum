@@ -1102,6 +1102,80 @@ async fn helper_choices_repage_with_accounts_and_fail_closed_on_invalid_pages() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn helper_choices_cap_each_account_and_the_bytes_one_enumeration_holds() {
+    use cerebellum_ability::page::{build_choices_page, ScopeChoice, CHOICE_LABEL_BYTES};
+
+    let token = Token::Calendar;
+    let request =
+        json!({"method":SCOPE_CHOICES,"params":{"token":token.as_str(),"key":"calendar"}});
+    let (planes, fake) = fixture_helper(Config::default());
+    for (bytes, accepted) in [(CHOICE_LABEL_BYTES, true), (CHOICE_LABEL_BYTES + 1, false)] {
+        fake.config.lock().unwrap().choice_replies = [Some(
+            json!({"choices":[{"id":"a","label":"Work","account":"a".repeat(bytes)}]}),
+        )]
+        .into();
+        let response = body(&reserved(&planes, request.clone()).await);
+        assert_eq!(
+            response.get("code").is_none(),
+            accepted,
+            "{bytes}: {response}"
+        );
+    }
+
+    // Eleven full pages, each within every per-page limit, hold more than
+    // 8 MiB of ids, labels and accounts. The last page ends the enumeration,
+    // so only the total cap can refuse it.
+    const PAGE: usize = 200;
+    const PAGES: usize = 11;
+    let id = |index: usize| format!("{index:06}{}", "x".repeat(2042));
+    let cursor_choices: Vec<_> = (0..PAGE * PAGES)
+        .map(|index| ScopeChoice {
+            id: id(index),
+            label: "Work".into(),
+            kind: None,
+            account: None,
+        })
+        .collect();
+    let mut cursor: Option<String> = None;
+    let mut replies = VecDeque::new();
+    for page in 0..PAGES {
+        let next = build_choices_page(
+            token,
+            "calendar",
+            Some(PAGE),
+            cursor.as_deref(),
+            cursor_choices.clone(),
+        )
+        .unwrap()
+        .next_cursor;
+        let choices: Vec<_> = (page * PAGE..(page + 1) * PAGE)
+            .map(|index| {
+                json!({"id": id(index), "label": "L".repeat(1024), "account": "A".repeat(1024)})
+            })
+            .collect();
+        let mut reply = json!({ "choices": choices });
+        if let Some(next) = &next {
+            reply["next_cursor"] = json!(next);
+        }
+        replies.push_back(Some(reply));
+        cursor = next;
+    }
+    assert!(cursor.is_none(), "the last page must end the enumeration");
+    fake.frames.lock().unwrap().clear();
+    fake.config.lock().unwrap().choice_replies = replies;
+    let response = body(&reserved(&planes, request).await);
+    assert_eq!(response["code"], "ability_source_failed", "{response}");
+    let pages_read = fake
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["method"] == "choices")
+        .count();
+    assert_eq!(pages_read, PAGES);
+}
+
+#[tokio::test(start_paused = true)]
 async fn helper_slow_preflight_leaves_only_the_remaining_source_budget_for_a_stalled_call() {
     let (planes, fake) = fixture_helper(Config {
         status_delay: Duration::from_secs(7),

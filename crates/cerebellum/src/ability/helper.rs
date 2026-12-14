@@ -377,6 +377,10 @@ async fn unavailable(
 
 // Bound one enumeration even if the helper keeps returning advancing cursors.
 const MAX_HELPER_CHOICE_PAGES: usize = 64;
+// Bound what one enumeration holds in memory. Every page is within its own
+// limits, but 64 full pages would still be about 50 MiB. Real calendars,
+// lists, groups, chats and mailboxes come to far less than this.
+const MAX_HELPER_CHOICE_BYTES: usize = 4 * MAX_PAGE_BYTES;
 
 async fn collect_choices(
     helper: &Manager,
@@ -388,6 +392,7 @@ async fn collect_choices(
     let context = CursorContext::for_choices(token, key).map_err(|_| Refusal::SourceFailed)?;
     let mut helper_cursor = None;
     let mut choices: Vec<ScopeChoice> = Vec::new();
+    let mut held_bytes = 0;
     for _ in 0..MAX_HELPER_CHOICE_PAGES {
         let result = helper
             .request(
@@ -420,6 +425,17 @@ async fn collect_choices(
             context
                 .validate_choice_position(next, &last.id)
                 .map_err(|_| Refusal::SourceFailed)?;
+        }
+        held_bytes += page
+            .iter()
+            .map(|choice| {
+                choice.id.len()
+                    + choice.label.len()
+                    + choice.account.as_ref().map_or(0, String::len)
+            })
+            .sum::<usize>();
+        if held_bytes > MAX_HELPER_CHOICE_BYTES {
+            return Err(Refusal::SourceFailed);
         }
         choices.extend(page);
         if tokio::time::Instant::now() >= deadline {
@@ -619,6 +635,7 @@ fn validate_choices(
                 .map(|value| {
                     value
                         .as_str()
+                        .filter(|account| account.len() <= CHOICE_LABEL_BYTES)
                         .map(str::to_owned)
                         .ok_or(Refusal::SourceFailed)
                 })

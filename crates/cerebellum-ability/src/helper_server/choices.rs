@@ -52,7 +52,7 @@ pub(super) fn choice_page(
         id,
         mut label,
         kind,
-        account,
+        mut account,
     } in source()?
     {
         if validate_id("id", &id).is_err() {
@@ -62,6 +62,10 @@ pub(super) fn choice_page(
             return Err(ErrorCode::AbilitySourceFailed);
         }
         caps::cut_string(&mut label, CHOICE_LABEL_BYTES);
+        // The host refuses a longer account, which only ever qualifies a label.
+        if let Some(account) = &mut account {
+            caps::cut_string(account, CHOICE_LABEL_BYTES);
+        }
         choices.push(Choice {
             id,
             label,

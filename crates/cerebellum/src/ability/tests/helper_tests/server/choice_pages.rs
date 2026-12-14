@@ -3,7 +3,7 @@ use std::path::Path;
 use cerebellum_ability::{
     helper_server::{Server, SystemClock, Transport},
     items::GroupKind,
-    page::{ScopeChoice, MAX_PAGE_BYTES},
+    page::{ScopeChoice, CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
 };
 use tokio::{
     io::{self as async_io, AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -97,6 +97,12 @@ impl Transport for BlockingTransport {
     }
 }
 
+/// An account as the helper sends it: cut to the serialized label bound.
+fn cut(mut account: String) -> String {
+    cerebellum_ability::caps::cut_string(&mut account, CHOICE_LABEL_BYTES);
+    account
+}
+
 fn choice(id: impl Into<String>, label: impl Into<String>, account: Option<String>) -> ScopeChoice {
     ScopeChoice {
         id: id.into(),
@@ -130,44 +136,66 @@ async fn offer(choices: Vec<ScopeChoice>) -> (Result<Vec<ScopeChoice>, PickError
 }
 
 #[tokio::test]
-async fn byte_cut_choice_pages_keep_raw_accounts_and_qualify_labels_on_the_card() {
-    // Both accounts fit as raw text, but their JSON escapes push the array
-    // past the byte bound before it reaches the second Work choice.
-    let large_account = "\0".repeat(180_000);
+async fn byte_cut_choice_pages_keep_capped_accounts_and_qualify_labels_on_the_card() {
+    // Each filler fits every per-choice bound, but the JSON escapes of its
+    // id and account push the array past the byte bound before the
+    // 200-choice limit, so the second Work choice is on page two. The
+    // account's six-byte escapes fit the serialized label bound uncut.
+    let filler_account = "\0".repeat(CHOICE_LABEL_BYTES / 6);
+    let fillers = (0..190).map(|n| {
+        choice(
+            format!("c{n:04}{}", "\0".repeat(2043)),
+            "Other",
+            Some(filler_account.clone()),
+        )
+    });
     let cut_label = "x".repeat(1023);
-    let (result, calls) = offer(vec![
+    let mut choices = vec![
         choice("d", "Work", Some("Personal".into())),
-        choice("c", "Other", Some(large_account.clone())),
-        choice("b", format!("{cut_label}é"), Some(large_account.clone())),
+        // The helper cuts an account to the label bound before the host sees it.
+        choice("b", format!("{cut_label}é"), Some("\0".repeat(1500))),
         choice("a", "Work", Some("Company".into())),
         choice("", "invalid", None),
         choice("é".repeat(1025), "invalid", None),
-    ])
-    .await;
+    ];
+    choices.extend(fillers);
+    let (result, calls) = offer(choices).await;
     let choices = result.unwrap();
     assert_calls(&calls, &["factory", "status", "choices", "choices"]);
+    assert_eq!(choices.len(), 193);
+    let last = choices.len() - 1;
     assert_eq!(
-        choices
-            .iter()
-            .map(|choice| choice.id.as_str())
-            .collect::<Vec<_>>(),
-        ["a", "b", "c", "d"]
+        [
+            choices[0].id.as_str(),
+            choices[1].id.as_str(),
+            choices[last].id.as_str()
+        ],
+        ["a", "b", "d"]
     );
+    assert!(choices[2..last]
+        .iter()
+        .all(|choice| choice.id.starts_with('c')));
     assert_eq!(choices[1].label, cut_label);
-    assert_eq!(choices[1].account.as_deref(), Some(large_account.as_str()));
-    assert_eq!(choices[2].account.as_deref(), Some(large_account.as_str()));
+    assert_eq!(
+        choices[1].account.as_deref(),
+        Some(cut("\0".repeat(1500)).as_str())
+    );
+    assert_eq!(choices[2].account.as_deref(), Some(filler_account.as_str()));
     assert_eq!(choices[0].label, "Work");
-    assert_eq!(choices[3].label, "Work");
+    assert_eq!(choices[last].label, "Work");
     assert_eq!(choices[0].account.as_deref(), Some("Company"));
-    assert_eq!(choices[3].account.as_deref(), Some("Personal"));
+    assert_eq!(choices[last].account.as_deref(), Some("Personal"));
     let options = store_options(&choices);
     assert_eq!(options[0], "Work · Company");
-    assert_eq!(options[3], "Work · Personal");
+    assert_eq!(options[last], "Work · Personal");
 }
 
 #[tokio::test]
-async fn choice_too_large_for_an_empty_page_refuses() {
+async fn an_account_longer_than_a_label_is_cut_so_the_choice_still_fits_a_page() {
+    // An account only qualifies a label on the card, so the helper cuts it to
+    // the label bound; one choice can no longer outgrow a whole page this way.
     let account = "\0".repeat(MAX_PAGE_BYTES / 6 + 1);
+    let cut_account = cut(account.clone());
     let (replies, calls) = choice_replies(
         &[Request::Choices {
             token: Token::Calendar,
@@ -180,7 +208,9 @@ async fn choice_too_large_for_an_empty_page_refuses() {
     .await;
     assert_eq!(
         replies,
-        [json!({"type":"error", "code":"ability_source_failed"})]
+        [json!({"type":"result", "value": {"choices": [
+            {"id":"a", "label":"Work", "account": cut_account}
+        ]}})]
     );
     assert_calls(&calls, &["factory", "choices"]);
 }
