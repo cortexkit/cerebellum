@@ -6,6 +6,7 @@ const BLOCKED_REMEDY: &str = "Chrome blocked navigation to this site before send
 
 #[derive(serde::Serialize)]
 pub(super) struct Policy {
+    fail_closed_on_cancel: bool,
     origins: BTreeSet<String>,
     domains: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,6 +35,8 @@ impl Context<'_> {
     ) -> Policy {
         let hazards = site_demand_hazards(severity, hazards.clone());
         let mut policy = Policy {
+            // Older extensions reject the new field before dispatching input.
+            fail_closed_on_cancel: true,
             origins: invocation_grants
                 .into_iter()
                 .filter(|grant| grant.covers(&grant.origin, severity, &hazards))

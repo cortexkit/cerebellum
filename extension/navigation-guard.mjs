@@ -8,7 +8,8 @@ const suffixOf = (host, suffix) => host === suffix || host.endsWith(`.${suffix}`
 export function validateNavigationPolicy(policy) {
   const pub = policy?.public_sites;
   const settle = policy?.settle;
-  if (!fields(policy, ["origins", "domains", "public_sites", "settle"])
+  if (!fields(policy, ["origins", "domains", "public_sites", "settle", "fail_closed_on_cancel"])
+      || policy.fail_closed_on_cancel !== true
       || !strings(policy.origins) || !strings(policy.domains)
       || (pub !== undefined && (!fields(pub, ["rules", "excluded_suffixes"]) || typeof pub.rules !== "string"
         || pub.rules.length > 512 * 1024 || !strings(pub.excluded_suffixes)))
@@ -63,7 +64,7 @@ export class NavigationGuard {
     this.listener = (source, method, params) => {
       if (source.tabId !== tabId || method !== "Fetch.requestPaused" || !this.sessions.has(source.sessionId)) return;
       const url = webOrigin(params.request?.url);
-      const allow = this.stopping || this.covered(url);
+      const allow = this.covered(url);
       // Fetch sees each redirect hop as a new request. As with the first
       // request, a denied hop is never continued, even on a CDP error.
       const task = this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
@@ -104,6 +105,10 @@ export class NavigationGuard {
     if (this.failed) throw new Refusal("cdp_error");
   }
 
+  async drain() {
+    await Promise.allSettled([...this.pending]);
+  }
+
   async finish() {
     if (this.finishing) return this.finishing;
     this.stopping = true;
@@ -117,7 +122,7 @@ export class NavigationGuard {
           try { await this.send(sessionId ? { tabId: this.tabId, sessionId } : { tabId: this.tabId }, "Fetch.disable"); }
           catch { if (this.sessions.has(sessionId)) this.failed = true; }
         }));
-        await Promise.allSettled([...this.pending]);
+        await this.drain();
       } finally { this.close(); }
     })();
     return this.finishing;

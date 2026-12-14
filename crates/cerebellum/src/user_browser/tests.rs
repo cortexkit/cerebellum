@@ -885,7 +885,7 @@ fn execute(
         .unwrap_or_else(|| tab.url.clone());
     let commands = command["commands"].as_array().unwrap();
     if command.get("navigation_guard").is_some()
-        && matches!(state.extension_revision, Some(Some(revision)) if revision < 14)
+        && matches!(state.extension_revision, Some(Some(revision)) if revision < 15)
     {
         return Err("invalid_plan".into());
     }

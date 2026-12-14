@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { navigationMatcher, webOrigin } from "../navigation-guard.mjs";
-import { setup } from "./harness.mjs";
+import { route, setup } from "./harness.mjs";
+import { deferred } from "./fake-chrome.mjs";
 
-const policy = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 } };
+const policy = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true };
 
 test("the grant matcher uses exact origins, HTTPS domain boundaries and listed public names", () => {
   const allows = url => navigationMatcher({
@@ -40,7 +41,12 @@ for (const child of [false, true]) {
       if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
         pause({ tabId: 1 }, "person", "https://denied.example/");
         pause({ ...root, sessionId: "unrelated" }, "other-target", "https://denied.example/");
-        if (child) event.emit(root, "Target.attachedToTarget", { sessionId: "child", targetInfo: { targetId: "child-frame", type: "iframe" }, waitingForDebugger: true });
+        if (child) {
+          // A target that isn't waiting may send its first request immediately.
+          f.chrome.debugger.attachChild(root, "child", { targetId: "child-frame", type: "iframe" }, () => {
+            pause(source, "first", "https://example.com/redirect");
+          });
+        }
         else pause(source, "first", "https://example.com/redirect");
       }
       if (method === "Runtime.runIfWaitingForDebugger") pause(source, "first", "https://example.com/redirect");
@@ -59,6 +65,44 @@ for (const child of [false, true]) {
     assert.equal(order.length, count);
   });
 }
+
+test("cancel fails a document paused in cleanup instead of releasing it to the network", async () => {
+  const f = await setup();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const pressed = deferred();
+  const pendingPress = deferred();
+  const send = f.chrome.debugger.sendCommand;
+  const detach = f.chrome.debugger.detach;
+  const answers = [];
+  let paused = false;
+  const pause = target => {
+    if (paused) return;
+    paused = true;
+    f.chrome.debugger.onEvent.emit(target, "Fetch.requestPaused", {
+      requestId: "cancelled-document", request: { url: "https://denied.example/" }, resourceType: "Document",
+    });
+  };
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+      pressed.resolve();
+      return pendingPress.promise;
+    }
+    if (method === "Fetch.disable") pause(target);
+    if (params?.requestId === "cancelled-document") answers.push(method);
+    return send(target, method, params);
+  };
+  f.chrome.debugger.detach = target => {
+    pause(target);
+    return detach(target);
+  };
+  const state = await f.agent.prepare(route, { ...f.input(epoch), navigation_guard: policy }, 50);
+  const execution = assert.rejects(f.agent.execute(state), error => ["cancelled", "navigation_blocked"].includes(error.reason));
+  await pressed.promise;
+  await f.agent.cancel(state);
+  pendingPress.resolve({});
+  await execution;
+  assert.deepEqual(answers, ["Fetch.failRequest"]);
+});
 
 test("Fetch setup failure refuses before input", async () => {
   const f = await setup();

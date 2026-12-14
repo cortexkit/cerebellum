@@ -283,12 +283,14 @@ and observes its load status and requests until quiet or the deadline. It does
 not send input or establish a new interaction baseline.
 
 For input and navigation plans, the adapter sends `navigation_guard` with
-`origins` and `domains` arrays, a `settle:{ms,quiet_ms}` bound, and optionally
+`origins` and `domains` arrays, a `settle:{ms,quiet_ms}` bound,
+`fail_closed_on_cancel:true` (required as of revision 15), and optionally
 `public_sites:{rules,excluded_suffixes}`. The latter supplies the adapter's
 pinned public suffix rules and excluded DNS suffixes for an AllSites grant.
 The extension enables request-stage CDP `Fetch` for `Document` on that tab
-and its iframe targets before dispatch, and disables it at the end of settle
-or on cleanup. Each redirect hop is checked independently. The reply reports
+and its iframe targets before dispatch. Each redirect hop is checked
+independently. On cancellation the guard keeps checking paused requests until
+the debugger detaches, without waiting for settle. The reply reports
 `navigation_settled`; a confirmed block instead refuses with
 `navigation_blocked` and the target's HTTP(S) `origin`, never its URL path.
 

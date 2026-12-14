@@ -361,7 +361,11 @@ export class Agent {
       try {
         try { await this.releaseHeld(state); } finally {
           state.navigationNetwork?.close();
-          await state.navigationGuard?.finish();
+          // On cancel, disabling Fetch would release paused document requests
+          // before the debugger detaches. Answer those already delivered and
+          // keep checking new pauses until Chrome actually detaches.
+          if (state.cancelled) await state.navigationGuard?.drain();
+          else await state.navigationGuard?.finish();
         }
       } finally {
         // Keep the window open until Chrome actually detaches, even if the
@@ -370,6 +374,7 @@ export class Agent {
         const pending = this.chrome.debugger.detach({ tabId: state.tabId }).then(() => {
           probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_done" });
           state.attached = false;
+          state.navigationGuard?.close();
           state.frames?.close();
           this.epochs.endAction(state.actionWindow);
           if (state.cancelled) this.active.delete(state);
@@ -507,7 +512,7 @@ export class Agent {
     } catch (error) {
       this.settleClickNavigation(state, false);
       await this.releaseHeld(state);
-      try { await this.finishNavigation(state, state.input || state.navigationDispatched); }
+      try { if (!state.cancelled) await this.finishNavigation(state, state.input || state.navigationDispatched); }
       catch (guardError) { if (guardError.reason === "navigation_blocked") error = guardError; }
       if (error instanceof Refusal) {
         if (state.input) error.detail.input_dispatched = true;
@@ -553,7 +558,7 @@ export class Agent {
           }
         } finally {
           state.navigationNetwork?.close();
-          await state.navigationGuard.finish();
+          if (!state.cancelled) await state.navigationGuard.finish();
           state.navigationGuard.check(state.navigationDispatched);
         }
       })();

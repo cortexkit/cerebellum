@@ -21,6 +21,8 @@ export function fakeChrome() {
   const localStore = {};
   const observations = new Map();
   const sentinels = new Map();
+  const autoAttach = new Map();
+  const targetKey = target => JSON.stringify([target.tabId, target.sessionId]);
   let nextDocument = 0;
   let nextTab = 10;
   // Chrome gives every new group a fresh id; the first one here is 7.
@@ -118,10 +120,17 @@ export function fakeChrome() {
     webRequest: { onBeforeRequest: new Event(), onResponseStarted: new Event(), onCompleted: new Event(), onErrorOccurred: new Event() },
     debugger: {
       onEvent: new Event(), onDetach: new Event(),
+      attachChild(source, sessionId, targetInfo, beforeUnpaused) {
+        const options = autoAttach.get(targetKey(source));
+        const waitingForDebugger = !!options?.waitForDebuggerOnStart;
+        if (!waitingForDebugger) beforeUnpaused?.();
+        this.onEvent.emit(source, "Target.attachedToTarget", { sessionId, targetInfo, waitingForDebugger });
+      },
       async attach(target, version) { calls.push(["attach", target, version]); },
       async detach(target) { calls.push(["detach", target]); },
       async sendCommand(target, method, params) {
         calls.push(["cdp", target, method, params]);
+        if (method === "Target.setAutoAttach") autoAttach.set(targetKey(target), params);
         if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", loaderId: "loader", url: tabData.get(target.tabId)?.url ?? "about:blank" } } };
         if (method === "Page.createIsolatedWorld") return { executionContextId: 55 };
         if (method === "Runtime.evaluate") return { result: { value: true } };

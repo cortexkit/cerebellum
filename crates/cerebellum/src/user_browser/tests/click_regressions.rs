@@ -62,11 +62,11 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
 }
 
 #[tokio::test]
-async fn revision_thirteen_refuses_a_guarded_input_plan() {
+async fn revision_fourteen_refuses_a_guarded_input_plan() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-    fixture.state.lock().unwrap().extension_revision = Some(Some(13));
+    fixture.state.lock().unwrap().extension_revision = Some(Some(14));
 
     let (reply, _) = fixture
         .call(
@@ -76,8 +76,8 @@ async fn revision_thirteen_refuses_a_guarded_input_plan() {
         )
         .await;
     assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-    assert_eq!(reply["detail"]["extension_revision"], 13, "{reply}");
-    assert_eq!(reply["detail"]["required_revision"], 14, "{reply}");
+    assert_eq!(reply["detail"]["extension_revision"], 14, "{reply}");
+    assert_eq!(reply["detail"]["required_revision"], 15, "{reply}");
     assert_eq!(reply["input_dispatched"], false, "{reply}");
     assert!(
         reply["remedy"].as_str().unwrap().contains("reload"),
@@ -89,7 +89,7 @@ async fn revision_thirteen_refuses_a_guarded_input_plan() {
         state
             .commands
             .iter()
-            .any(|plan| plan.get("navigation_guard").is_some()),
+            .any(|plan| plan["navigation_guard"]["fail_closed_on_cancel"] == true),
         "the refusal must come from the guarded plan, not an earlier read"
     );
 }

@@ -33,7 +33,7 @@ fn assert_blocked(reply: ActionOutcome, denied_origin: &str, input: bool) {
 pub(super) async fn blocks_unapproved_document_requests(bridge: &UserBrowserBridge, base: &str) {
     let denied = std::env::var("CK_BRIDGE_CI_NAVIGATION_DENIED").unwrap();
     let child = base.replace("127.0.0.1", "localhost");
-    let guard = json!({"origins":[base,child],"domains":[],"settle":{"ms":3000,"quiet_ms":500}});
+    let guard = json!({"origins":[base,child],"domains":[],"settle":{"ms":3000,"quiet_ms":500},"fail_closed_on_cancel":true});
 
     let tab = open(bridge).await;
     let hop = invoke(
