@@ -1,4 +1,5 @@
 use super::{rebuild_body, TerminalArbiter, TerminalCause};
+use cerebellum_computer::app_state::source::WindowsResumeFailure;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6,6 +7,7 @@ pub(super) enum WindowsLaunch {
     OtherCall,
     Preparing,
     ImageRefused,
+    ResumeFailed,
     MayHaveResumed,
 }
 
@@ -13,8 +15,16 @@ impl WindowsLaunch {
     pub(super) fn may_have_resumed(self) -> Option<bool> {
         match self {
             Self::OtherCall => None,
-            Self::Preparing | Self::ImageRefused => Some(false),
+            Self::Preparing | Self::ImageRefused | Self::ResumeFailed => Some(false),
             Self::MayHaveResumed => Some(true),
+        }
+    }
+
+    pub(super) fn refusal_reply(self) -> Option<Value> {
+        match self {
+            Self::ImageRefused => Some(image_refusal_reply()),
+            Self::ResumeFailed => Some(resume_failure_reply()),
+            _ => None,
         }
     }
 }
@@ -25,6 +35,18 @@ pub(crate) fn image_refusal_reply() -> Value {
         "detail": {"reason": "identity_indeterminate"},
         "remedy": "The application identity could not be confirmed. This launch did not run the application."
     })
+}
+
+pub(crate) fn resume_failure_reply() -> Value {
+    json!({
+        "outcome": "launch_failed",
+        "detail": {"dispatched": false, "step": "dispatch"},
+        "remedy": "The initial thread could not be resumed. This launch did not run the application."
+    })
+}
+
+pub(crate) fn mark_exit_unconfirmed(body: &mut Value) {
+    body["detail"]["exit_confirmed"] = json!(false);
 }
 
 impl TerminalArbiter {
@@ -50,16 +72,36 @@ impl TerminalArbiter {
         }
     }
 
-    pub(crate) fn begin_windows_resume(&self) -> bool {
+    pub(crate) fn resume_windows_launch(
+        &self,
+        resume: impl FnOnce() -> Result<(), WindowsResumeFailure>,
+    ) -> Option<Result<(), WindowsResumeFailure>> {
         let mut state = self.state.lock().unwrap();
         if state.chosen.is_some()
             || self.gate.stopped()
             || state.windows_launch != WindowsLaunch::Preparing
         {
-            return false;
+            return None;
         }
-        state.windows_launch = WindowsLaunch::MayHaveResumed;
-        true
+        // ResumeThread does not wait for the child to run. Hold the lock only
+        // across that call and publication so stop cannot precede an issued
+        // resume or mistake a known failure for a possibly dispatched launch.
+        let result = resume();
+        state.windows_launch = match result {
+            Ok(()) | Err(WindowsResumeFailure::AlreadyRunnable) => WindowsLaunch::MayHaveResumed,
+            Err(WindowsResumeFailure::NotResumed) => WindowsLaunch::ResumeFailed,
+        };
+        Some(result)
+    }
+
+    pub(crate) fn note_unconfirmed_windows_exit(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.windows_exit_unconfirmed = true;
+        if !state.reply_finalized && state.cause.is_some() {
+            if let Some(reply) = &mut state.chosen {
+                *reply = rebuild_body(reply.clone(), mark_exit_unconfirmed);
+            }
+        }
     }
 }
 
@@ -100,7 +142,7 @@ mod tests {
     fn windows_launch_cancel_before_resume_is_definite_even_after_audit_commit() {
         let (terminal, cancel) = prepared();
         cancel.cancel();
-        assert!(!terminal.begin_windows_resume());
+        assert_eq!(terminal.resume_windows_launch(|| panic!("stop won")), None);
         assert_eq!(
             reply(&terminal),
             json!({"outcome":"cancelled", "attempts":0})
@@ -121,7 +163,7 @@ mod tests {
                 terminal.refuse_windows_launch_image();
                 cancel.cancel();
             }
-            assert!(!terminal.begin_windows_resume());
+            assert_eq!(terminal.resume_windows_launch(|| panic!("stop won")), None);
             let body = reply(&terminal);
             assert_eq!(body["outcome"], "launch_failed", "{body}");
             assert_eq!(body["detail"]["reason"], "identity_indeterminate", "{body}");
@@ -130,14 +172,76 @@ mod tests {
     }
 
     #[test]
-    fn windows_launch_cancel_after_resume_admission_stays_indeterminate() {
+    fn windows_launch_cancel_after_successful_resume_stays_indeterminate() {
         let (terminal, cancel) = prepared();
-        assert!(terminal.begin_windows_resume());
+        assert_eq!(terminal.resume_windows_launch(|| Ok(())), Some(Ok(())));
         cancel.cancel();
         terminal.refuse_windows_launch_image();
         let body = reply(&terminal);
         assert_eq!(body["outcome"], "dispatch_outcome_unknown", "{body}");
         assert_eq!(body["detail"]["dispatched"], true, "{body}");
         assert_eq!(body["detail"]["held_state"], "none_held", "{body}");
+    }
+
+    fn stop_during_resume(native_success: bool) -> (bool, Value) {
+        use std::sync::{mpsc::sync_channel, TryLockError};
+
+        let (terminal, cancel) = prepared();
+        std::thread::scope(|scope| {
+            let (entered, in_resume) = sync_channel(0);
+            let (release, can_return) = sync_channel(0);
+            let running = terminal.clone();
+            let worker = scope.spawn(move || {
+                running.resume_windows_launch(|| {
+                    entered.send(()).unwrap();
+                    can_return.recv().unwrap();
+                    native_success
+                        .then_some(())
+                        .ok_or(WindowsResumeFailure::NotResumed)
+                })
+            });
+            in_resume.recv().unwrap();
+            let (attempting_stop, stop_started) = sync_channel(0);
+            let stopping = terminal.clone();
+            let stopper = scope.spawn(move || {
+                let locked = matches!(stopping.state.try_lock(), Err(TryLockError::WouldBlock));
+                attempting_stop.send(locked).unwrap();
+                cancel.cancel();
+            });
+            let locked_during_resume = stop_started.recv().unwrap();
+            release.send(()).unwrap();
+            assert_eq!(
+                worker.join().unwrap(),
+                Some(
+                    native_success
+                        .then_some(())
+                        .ok_or(WindowsResumeFailure::NotResumed)
+                )
+            );
+            stopper.join().unwrap();
+            if !native_success {
+                terminal.note_unconfirmed_windows_exit();
+            }
+            (locked_during_resume, reply(&terminal))
+        })
+    }
+
+    #[test]
+    fn windows_launch_stop_during_native_resume_is_serialized() {
+        let (locked, body) = stop_during_resume(true);
+        assert!(
+            locked,
+            "stop could choose a reply before native resume returned"
+        );
+        assert_eq!(body["outcome"], "dispatch_outcome_unknown", "{body}");
+        assert_eq!(body["detail"]["dispatched"], true, "{body}");
+    }
+
+    #[test]
+    fn windows_launch_stop_during_failed_resume_is_definite() {
+        let (_, body) = stop_during_resume(false);
+        assert_eq!(body["outcome"], "launch_failed", "{body}");
+        assert_eq!(body["detail"]["dispatched"], false, "{body}");
+        assert_eq!(body["detail"]["exit_confirmed"], false, "{body}");
     }
 }

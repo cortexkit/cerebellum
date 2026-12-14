@@ -898,15 +898,31 @@ pub trait AppStateSource: Send + Sync {
 #[cfg(any(windows, test))]
 pub trait WindowsLaunchGate {
     fn refuse_image(&self);
-    fn begin_resume(&self) -> bool;
+    /// Run only the non-blocking native resume and return its result, or None
+    /// if a stop already won. Do not do cleanup or tracing inside `native`.
+    fn resume(
+        &self,
+        native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
+    ) -> Option<Result<(), WindowsResumeFailure>>;
+    fn unconfirmed_exit(&self) {}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsResumeFailure {
+    NotResumed,
+    /// A zero previous suspend count does not prove that the child never ran.
+    AlreadyRunnable,
 }
 
 #[cfg(windows)]
 impl WindowsLaunchGate for crate::dispatch::OpenGate {
     fn refuse_image(&self) {}
 
-    fn begin_resume(&self) -> bool {
-        true
+    fn resume(
+        &self,
+        native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
+    ) -> Option<Result<(), WindowsResumeFailure>> {
+        Some(native())
     }
 }
 
@@ -1017,6 +1033,10 @@ pub enum OpenAppError {
     IdentityMismatch,
     #[cfg(any(windows, test))]
     StoppedBeforeResume,
+    #[cfg(any(windows, test))]
+    ResumeFailed,
+    #[cfg(windows)]
+    PendingReap,
 }
 
 /// The reader for a platform with none: every read is refused by name.

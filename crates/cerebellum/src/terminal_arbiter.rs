@@ -1254,6 +1254,8 @@ pub(crate) struct TerminalState {
     pub(crate) possibly_dispatched: bool,
     #[cfg(any(windows, test))]
     windows_launch: windows_launch::WindowsLaunch,
+    #[cfg(any(windows, test))]
+    windows_exit_unconfirmed: bool,
     reply_finalized: bool,
     step: CallStep,
     release: Option<ReleaseJob>,
@@ -1326,6 +1328,8 @@ impl TerminalArbiter {
                 possibly_dispatched: false,
                 #[cfg(any(windows, test))]
                 windows_launch: windows_launch::WindowsLaunch::OtherCall,
+                #[cfg(any(windows, test))]
+                windows_exit_unconfirmed: false,
                 reply_finalized: false,
                 step: CallStep::Admission,
                 release: None,
@@ -1645,12 +1649,12 @@ impl TerminalArbiter {
         state.possibly_dispatched = possible;
         state.chosen = Some(result.unwrap_or_else(|| {
             #[cfg(any(windows, test))]
-            let image_refusal = (matches!(cause, TerminalCause::Cancelled)
-                && state.windows_launch == windows_launch::WindowsLaunch::ImageRefused)
-                .then(windows_launch::image_refusal_reply);
+            let launch_refusal = matches!(cause, TerminalCause::Cancelled)
+                .then(|| state.windows_launch.refusal_reply())
+                .flatten();
             #[cfg(not(any(windows, test)))]
-            let image_refusal: Option<Value> = None;
-            let body = if let Some(refusal) = image_refusal {
+            let launch_refusal: Option<Value> = None;
+            let body = if let Some(refusal) = launch_refusal {
                 refusal
             } else if possible {
                 // Consent can be the last checkpoint even after its approval
@@ -1686,6 +1690,14 @@ impl TerminalArbiter {
                 } else {
                     json!({"outcome":cause.name()})
                 }
+            };
+            #[cfg(any(windows, test))]
+            let body = if state.windows_exit_unconfirmed {
+                let mut body = body;
+                windows_launch::mark_exit_unconfirmed(&mut body);
+                body
+            } else {
+                body
             };
             Frame::build_with_version(
                 self.request.header.ver,

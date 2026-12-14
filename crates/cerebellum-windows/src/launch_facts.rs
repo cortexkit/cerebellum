@@ -30,9 +30,8 @@ use windows_sys::Win32::{
         },
         JobObjects::IsProcessInJob,
         Threading::{
-            CreateProcessW, GetCurrentProcess, GetProcessTimes, ResumeThread, TerminateProcess,
-            WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
-            STARTUPINFOW,
+            CreateProcessW, GetCurrentProcess, GetProcessTimes, ResumeThread, WaitForSingleObject,
+            CREATE_SUSPENDED, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
         },
     },
     UI::{
@@ -53,35 +52,33 @@ impl SuspendedProcess {
         self.process.as_ref().expect("owned suspended process")
     }
 
-    pub fn resume(mut self) -> io::Result<RetainedProcessHandle> {
+    /// ResumeThread returns the previous suspend count, or u32::MAX on failure.
+    /// Leave the creation handle owned by this object unless the count was one.
+    pub fn resume(&mut self) -> Result<RetainedProcessHandle, u32> {
         use std::os::windows::io::AsRawHandle;
-        // Only a previous count of one confirms the initial thread is runnable.
-        if unsafe { ResumeThread(self.thread.as_raw_handle()) } != 1 {
-            return Err(io::Error::last_os_error());
+        let previous = unsafe { ResumeThread(self.thread.as_raw_handle()) };
+        if previous != 1 {
+            return Err(previous);
         }
         Ok(self.process.take().expect("owned suspended process"))
     }
 
-    /// Terminate and wait on the process object returned by CreateProcessW,
-    /// never on a handle reopened by PID. Drop retries termination if the
-    /// exit cannot be confirmed within the wait.
-    pub fn terminate_and_wait(mut self, timeout_ms: u32) -> io::Result<()> {
-        let process = self.process();
-        let terminate = process.terminate();
-        if process.wait_for_exit_signal(timeout_ms)? {
+    pub fn wait_for_exit(&mut self, timeout_ms: u32) -> io::Result<bool> {
+        if self.process().wait_for_exit_signal(timeout_ms)? {
             self.process.take();
-            return Ok(());
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        terminate?;
-        Err(io::ErrorKind::TimedOut.into())
     }
 }
 
 impl Drop for SuspendedProcess {
     fn drop(&mut self) {
         if let Some(process) = &self.process {
-            // The only handle this cleanup can use came from our own CreateProcessW.
-            unsafe { TerminateProcess(process.raw_handle(), 1) };
+            // Fallback for unwinding and final teardown. Never reopen by PID.
+            let _ = process.terminate();
+            let _ = process.wait_for_exit_signal(0);
         }
     }
 }

@@ -1,7 +1,9 @@
 //! Windows launch admission combines shortcut, image and window readings
 //! to select a classic executable and verify the window it opens.
+//! The job check accepts any job; the supervisor's job forbids breakaway.
 
 mod inventory;
+mod reap;
 mod windows;
 
 #[cfg(all(feature = "desk-probe", not(debug_assertions)))]
@@ -12,6 +14,7 @@ pub mod desk_probe;
 
 pub use inventory::InstalledWindowsEntry;
 pub(super) use inventory::LaunchInventory;
+pub use reap::pending_reap_count;
 pub(super) use windows::{observe_running, open};
 
 use super::identity::{Principal, IDENTITY_BOUND};

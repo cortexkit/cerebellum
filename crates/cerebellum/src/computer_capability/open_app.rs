@@ -209,7 +209,12 @@ where
         let work = super::quarantine::CallWork::current();
         #[cfg(windows)]
         let resume_gate = (native_windows_app(&app) && running.is_none() && request.url.is_none())
-            .then(|| windows::ResumeGate::prepare(work.terminal.clone(), context.cancel.clone()));
+            .then(|| {
+                Arc::new(windows::ResumeGate::prepare(
+                    work.terminal.clone(),
+                    context.cancel.clone(),
+                ))
+            });
         #[cfg(windows)]
         let guarded_windows_launch = resume_gate.is_some();
         let conversation_key = context.identity.conversation_key.clone();
@@ -235,8 +240,14 @@ where
             // Windows launch, a second boundary protects the suspended child's
             // transition to a runnable application.
             if !work.begin_mutation() {
-                let _ = audit
-                    .finalize_rejected(reservation, br#"{"outcome":"dispatch_stopped"}"#.to_vec());
+                let summary: &[u8] = br#"{"outcome":"dispatch_stopped"}"#;
+                #[cfg(windows)]
+                let summary = if guarded_windows_launch {
+                    &br#"{"outcome":"dispatch_stopped","detail":{"dispatched":false,"step":"dispatch"}}"#[..]
+                } else {
+                    summary
+                };
+                let _ = audit.finalize_rejected(reservation, summary.to_vec());
                 return super::quarantine::stopped_before_dispatch_reply();
             }
             let dispatch =
@@ -262,6 +273,8 @@ where
             self.fronting_admission(&context.consent, false).mode == AppUse::Background;
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
+        #[cfg(windows)]
+        let launch_resume_gate = resume_gate.clone();
         let open = move || {
             let _ax = launch_work.bound_ax();
             #[cfg(windows)]
@@ -301,7 +314,7 @@ where
                 // platform was asked to open the app as a real launch attempt.
                 launch_started.store(true, Ordering::Release);
                 #[cfg(windows)]
-                if let Some(gate) = &resume_gate {
+                if let Some(gate) = launch_resume_gate.as_deref() {
                     return source.open_app_with_resume_gate(&launching, bounds, gate);
                 }
                 if let Some(url) = url {
@@ -365,7 +378,11 @@ where
                 | OpenAppError::IdentityMismatch,
             ) => {}
             #[cfg(windows)]
-            Err(OpenAppError::StoppedBeforeResume) => {}
+            Err(
+                OpenAppError::StoppedBeforeResume
+                | OpenAppError::ResumeFailed
+                | OpenAppError::PendingReap,
+            ) => {}
         }
         let mut reply = match opened {
             Ok(opened) => json!({
@@ -408,7 +425,20 @@ where
             }),
             #[cfg(windows)]
             Err(OpenAppError::StoppedBeforeResume) => json!({"outcome":"cancelled", "attempts":0}),
+            #[cfg(windows)]
+            Err(OpenAppError::ResumeFailed) => {
+                crate::terminal_arbiter::windows_launch::resume_failure_reply()
+            }
+            #[cfg(windows)]
+            Err(OpenAppError::PendingReap) => json!({
+                "outcome":"launch_failed", "detail":{"reason":"pending_reap"},
+                "remedy":"The launcher is still waiting for rejected children to exit. No new application was started."
+            }),
         };
+        #[cfg(windows)]
+        let exit_unconfirmed = resume_gate
+            .as_deref()
+            .is_some_and(windows::ResumeGate::exit_unconfirmed);
         // Foreground mode brings the opened application to the front through
         // the same one-way front and guards every action uses: once a running
         // application is found, or a launch reports its first window. The
@@ -486,11 +516,20 @@ where
         // window content, request text, PID or frontmost state.
         let summary = json!({"app":{"name":app.name,"bundle_identity":app.bundle_identity},"outcome":reply["outcome"]});
         #[cfg(windows)]
-        let summary = if matches!(opened, Err(OpenAppError::StoppedBeforeResume)) {
+        let summary = {
             let mut summary = summary;
-            summary["detail"] = json!({"dispatched": false, "step": "dispatch"});
-            summary
-        } else {
+            // A cancellation can still win after the audit row is finalized.
+            // Record the resume evidence regardless of whether stop has won yet.
+            if opened.is_err()
+                && resume_gate
+                    .as_deref()
+                    .is_some_and(|gate| !gate.resume_may_have_run())
+            {
+                summary["detail"] = json!({"dispatched": false, "step": "dispatch"});
+            }
+            if exit_unconfirmed {
+                crate::terminal_arbiter::windows_launch::mark_exit_unconfirmed(&mut summary);
+            }
             summary
         };
         if cerebellum_computer::audit::lock_audit(&self.audit)
@@ -502,6 +541,10 @@ where
             .is_err()
         {
             reply = json!({"outcome":"audit_unavailable", "remedy":"the application may have launched, but its outcome could not be journaled; list_apps before retrying"});
+        }
+        #[cfg(windows)]
+        if exit_unconfirmed {
+            crate::terminal_arbiter::windows_launch::mark_exit_unconfirmed(&mut reply);
         }
         admission.decorate(&mut reply);
         reply

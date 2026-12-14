@@ -5,10 +5,11 @@ use super::super::{
     },
 };
 use super::inventory::{Fresh, LaunchInventory};
+use super::reap::ReapQueue;
 use crate::app_state::source::{
-    InstalledApp, OpenAppBounds, OpenAppError, OpenedApp, WindowsLaunchGate,
+    InstalledApp, OpenAppBounds, OpenAppError, OpenedApp, WindowsLaunchGate, WindowsResumeFailure,
 };
-use crate::app_state::suspended_launch::finish_suspended;
+use crate::app_state::suspended_launch::{finish_suspended, verify_child, SuspendedChild};
 use crate::platform::ProcessGrant;
 use cerebellum_windows::{
     current_process_in_job, desk_note, desk_step, desktop_window_numbers, file_identity,
@@ -76,6 +77,7 @@ fn start_shortcut(
     fresh: &Fresh,
     end: Instant,
     gate: &dyn WindowsLaunchGate,
+    reap: &ReapQueue,
 ) -> Result<RetainedProcessHandle, OpenAppError> {
     if !may_start() {
         desk_note!("launch.pre_create", "start_shortcut caller guard refused");
@@ -97,50 +99,60 @@ fn start_shortcut(
         );
         return Err(OpenAppError::Failed);
     }
+    let reap = reap.reserve().ok_or(OpenAppError::PendingReap)?;
     let child = suspended_process(&fresh.final_path).map_err(launch_error)?;
     let matches_image = matches!(child.process().image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected);
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     let matches_image = matches_image & !super::desk_probe::observe(child.process());
-    finish_suspended(
-        child,
-        matches_image,
-        gate,
-        |child| verify_suspended(child, end),
-        discard_suspended,
-        |child| desk_step!("launch.ResumeThread", child.resume()).map_err(launch_error),
+    desk_step!(
+        "launch.finish_suspended",
+        finish_suspended(
+            child,
+            matches_image,
+            gate,
+            |child| verify_suspended(child, end),
+            |child| reap.retain(child)
+        )
     )
 }
 
 fn verify_suspended(child: &SuspendedProcess, end: Instant) -> Result<(), OpenAppError> {
     // Windows puts a directly created child in the module's job by default.
     // Check membership before resuming so an uncontained child cannot run.
-    if !matches!(child.process().in_job(), Ok(true)) {
-        desk_note!(
-            "launch.post_create",
-            "child has no confirmed job membership"
-        );
-        return Err(OpenAppError::Failed);
-    }
-    if !may_target(child.process()) {
-        desk_note!("launch.post_create", "child token guard refused");
-        return Err(OpenAppError::Failed);
-    }
-    if Instant::now() >= end {
-        desk_note!("launch.post_create", "process deadline before resume");
-        return Err(OpenAppError::TimedOut);
-    }
-    Ok(())
+    verify_child(
+        desk_step!("launch.post_create.in_job", child.process().in_job()),
+        || {
+            let allowed = may_target(child.process());
+            if !allowed {
+                desk_note!("launch.post_create", "child token guard refused");
+            }
+            allowed
+        },
+        || Instant::now() >= end,
+    )
 }
 
-fn discard_suspended(child: SuspendedProcess, _reason: OpenAppError) {
-    desk_note!(
-        "launch.post_create",
-        "discarding suspended child: {_reason:?}"
-    );
-    let _ = desk_step!(
-        "launch.suspended.terminate_and_wait",
-        child.terminate_and_wait(1000)
-    );
+impl SuspendedChild for SuspendedProcess {
+    type Process = RetainedProcessHandle;
+
+    fn resume(&mut self) -> Result<Self::Process, WindowsResumeFailure> {
+        // Do not trace inside the terminal's resume lock.
+        self.resume().map_err(|previous| match previous {
+            0 => WindowsResumeFailure::AlreadyRunnable,
+            _ => WindowsResumeFailure::NotResumed,
+        })
+    }
+
+    fn terminate(&self) -> std::io::Result<()> {
+        desk_step!("launch.suspended.terminate", self.process().terminate())
+    }
+
+    fn wait_for_exit(&mut self, timeout_ms: u32) -> std::io::Result<bool> {
+        desk_step!(
+            "launch.suspended.wait_for_exit",
+            self.wait_for_exit(timeout_ms)
+        )
+    }
 }
 
 pub(in crate::platform::windows) fn open(
@@ -175,11 +187,8 @@ pub(in crate::platform::windows) fn open(
     .into_iter()
     .collect();
     let launched = dispatch(&fresh.principal, || {
-        start_shortcut(&fresh, process_end, gate)
+        start_shortcut(&fresh, process_end, gate, &inventory.reap)
     })?;
-    if Instant::now() >= process_end {
-        return Err(OpenAppError::TimedOut);
-    }
     let started = Instant::now();
     let end = ready.min(started + bounds.window_timeout);
     let mut opened = OpenedApp {

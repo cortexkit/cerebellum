@@ -1,11 +1,12 @@
 use super::{AppStateSource, InstalledApp, ResolvedInstalled, Value};
 use crate::computer_capability::{fronting::Fronting, target_resolution::names_in_part};
 use cerebellum_computer::app_state::source::{
-    AppStateReadError, RunningAppInstance, WindowsLaunchGate,
+    AppStateReadError, RunningAppInstance, WindowsLaunchGate, WindowsResumeFailure,
 };
 use cerebellum_computer::platform::windows::{fronting::BackgroundForeground, identity::Principal};
 use serde_json::json;
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,6 +15,8 @@ const SESSION_WRITABLE_REMEDY: &str = "Can't be opened from the app list. Ask th
 pub(super) struct ResumeGate {
     terminal: Option<Arc<crate::TerminalArbiter>>,
     cancel: crate::CancelHandle,
+    exit_unconfirmed: AtomicBool,
+    resume_may_have_run: AtomicBool,
 }
 
 impl ResumeGate {
@@ -24,7 +27,20 @@ impl ResumeGate {
         if let Some(terminal) = &terminal {
             terminal.prepare_windows_launch();
         }
-        Self { terminal, cancel }
+        Self {
+            terminal,
+            cancel,
+            exit_unconfirmed: AtomicBool::new(false),
+            resume_may_have_run: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn exit_unconfirmed(&self) -> bool {
+        self.exit_unconfirmed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn resume_may_have_run(&self) -> bool {
+        self.resume_may_have_run.load(Ordering::Acquire)
     }
 }
 
@@ -35,12 +51,29 @@ impl WindowsLaunchGate for ResumeGate {
         }
     }
 
-    fn begin_resume(&self) -> bool {
-        !self.cancel.is_cancelled()
-            && self
-                .terminal
-                .as_ref()
-                .is_none_or(|terminal| terminal.begin_windows_resume())
+    fn resume(
+        &self,
+        native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
+    ) -> Option<Result<(), WindowsResumeFailure>> {
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        let result = if let Some(terminal) = &self.terminal {
+            terminal.resume_windows_launch(native)
+        } else {
+            Some(native())
+        };
+        if result.is_some_and(|result| result != Err(WindowsResumeFailure::NotResumed)) {
+            self.resume_may_have_run.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn unconfirmed_exit(&self) {
+        self.exit_unconfirmed.store(true, Ordering::Release);
+        if let Some(terminal) = &self.terminal {
+            terminal.note_unconfirmed_windows_exit();
+        }
     }
 }
 

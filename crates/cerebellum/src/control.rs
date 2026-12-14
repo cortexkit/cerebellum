@@ -465,6 +465,8 @@ async fn send_principal_denied(
 ///   be persisted;
 /// - on Linux, `desktopReaperWaitFailures`, detached desktop child waits that
 ///   failed, including failures after the launch reply was sent;
+/// - on Windows, `windowsAppLaunchPendingReaps`, rejected app processes whose
+///   creation handles are retained because their exit was not confirmed;
 /// - on macOS, `previewCaptureRequests` and `previewFramesWritten`, how many
 ///   capture requests the background-mode preview has made and how many frame
 ///   lines it has written to the agent-cursor helper since the process
@@ -560,6 +562,11 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         metrics.insert(
             "desktopReaperWaitFailures".into(),
             json!(cerebellum_linux::desktop_reaper_wait_failures()),
+        );
+        #[cfg(windows)]
+        metrics.insert(
+            "windowsAppLaunchPendingReaps".into(),
+            json!(cerebellum_computer::platform::windows::launch::pending_reap_count()),
         );
         #[cfg(all(windows, windows_agent_browser_reviewed))]
         {

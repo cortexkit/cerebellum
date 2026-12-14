@@ -235,6 +235,7 @@ pub(crate) struct LaunchInventory {
     verifier: mpsc::SyncSender<()>,
     reader: mpsc::SyncSender<ReadWork>,
     name_blocked: fn(&str) -> bool,
+    pub(super) reap: Arc<super::reap::ReapQueue>,
 }
 
 impl LaunchInventory {
@@ -294,6 +295,7 @@ impl LaunchInventory {
             verifier,
             reader,
             name_blocked,
+            reap: Arc::default(),
         })
     }
 
@@ -716,6 +718,7 @@ mod wait_tests {
                 verifier,
                 reader: mpsc::sync_channel(1).0,
                 name_blocked: |_| false,
+                reap: Arc::default(),
             },
             wake,
             Candidate {
