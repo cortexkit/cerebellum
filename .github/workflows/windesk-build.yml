@@ -153,3 +153,13 @@ jobs:
           set -euo pipefail
           cargo build --locked -p cerebellum-windows --target x86_64-pc-windows-msvc --features desk-probe --example windows_raw_input_probe
           target/x86_64-pc-windows-msvc/debug/examples/windows_raw_input_probe.exe
+      - name: App launch cleanup and resume evidence
+        if: always()
+        shell: bash
+        run: |
+          set +e; rc=0
+          cargo test --locked -p cerebellum-computer --features desk-probe --lib windows_launch_owns_cleanup_when_desk_callback_panics -- --nocapture || rc=1
+          cargo test --locked -p cerebellum --lib windows_launch_worker_cancel_and_unknown_resume_survive_wire_validation -- --nocapture || rc=1
+          cargo test --locked -p cerebellum --lib windows_launch_ || rc=1
+          cargo test --locked -p cerebellum-computer --lib suspended_launch_ || rc=1
+          exit $rc
