@@ -1305,10 +1305,35 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     }
 }
 
+#[derive(Default)]
+enum OwnBrowserStartup {
+    #[default]
+    NotStarted,
+    Pending,
+    Ready,
+    Refused(Value),
+}
+
+impl OwnBrowserStartup {
+    fn annotate_deadline(&self, body: &mut Value) {
+        match self {
+            Self::NotStarted => {}
+            Self::Pending => {
+                body["remedy"] = json!("The browser didn't finish starting before the time limit. It may still start. Navigation was not sent. Call status, then navigate again.");
+            }
+            Self::Ready => {
+                body["remedy"] = json!("The browser started, but navigation was not sent before the time limit. Navigate again.");
+            }
+            Self::Refused(refusal) => *body = refusal.clone(),
+        }
+    }
+}
+
 pub(crate) struct TerminalState {
     pub(crate) chosen: Option<Frame>,
     pub(crate) cause: Option<TerminalCause>,
     pub(crate) possibly_dispatched: bool,
+    own_browser_startup: OwnBrowserStartup,
     #[cfg(any(windows, test))]
     windows_launch: windows_launch::WindowsLaunch,
     #[cfg(any(windows, test))]
@@ -1398,6 +1423,7 @@ impl TerminalArbiter {
                 chosen: None,
                 cause: None,
                 possibly_dispatched: false,
+                own_browser_startup: OwnBrowserStartup::NotStarted,
                 #[cfg(any(windows, test))]
                 windows_launch: windows_launch::WindowsLaunch::OtherCall,
                 #[cfg(any(windows, test))]
@@ -1430,6 +1456,24 @@ impl TerminalArbiter {
 
     pub fn current() -> Option<Arc<Self>> {
         CALL_TERMINAL.try_with(Arc::clone).ok()
+    }
+
+    pub(crate) fn begin_own_browser_startup(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.chosen.is_some() {
+            return false;
+        }
+        state.own_browser_startup = OwnBrowserStartup::Pending;
+        true
+    }
+
+    pub(crate) fn finish_own_browser_startup(&self, reply: Option<&Value>) {
+        let mut state = self.state.lock().unwrap();
+        state.own_browser_startup = match reply {
+            Some(reply) if reply["outcome"] == "launched" => OwnBrowserStartup::Ready,
+            Some(reply) => OwnBrowserStartup::Refused(reply.clone()),
+            None => OwnBrowserStartup::NotStarted,
+        };
     }
 
     #[cfg(ability_package_host_reviewed)]
@@ -2062,6 +2106,16 @@ pub(crate) async fn run_arbitrated_route(
             state.reply_finalized = true;
             if let Some(reply) = &state.chosen {
                 chosen = reply.clone();
+            }
+            // The launch worker may have settled during cooperative cleanup. Only
+            // describe launch separately if the call never committed navigation.
+            if matches!(state.cause, Some(TerminalCause::Deadline))
+                && !state.possibly_dispatched
+                && !matches!(state.own_browser_startup, OwnBrowserStartup::NotStarted)
+            {
+                chosen = rebuild_body(chosen, |body| {
+                    state.own_browser_startup.annotate_deadline(body);
+                });
             }
             state.cause.is_some() && terminal.is_open_app()
         };
