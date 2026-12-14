@@ -1601,6 +1601,10 @@ impl Rig {
 }
 
 fn under_terminal() -> Arc<crate::TerminalArbiter> {
+    terminal_for(json!({"name":"computer_use"}))
+}
+
+fn terminal_for(request: Value) -> Arc<crate::TerminalArbiter> {
     use subc_protocol::{Frame, FrameType, PROTOCOL_VERSION};
     Arc::new(crate::TerminalArbiter::new(
         Frame::build_with_version(
@@ -1610,7 +1614,7 @@ fn under_terminal() -> Arc<crate::TerminalArbiter> {
             1,
             1,
             1,
-            serde_json::to_vec(&json!({"name":"computer_use"})).unwrap(),
+            serde_json::to_vec(&request).unwrap(),
         )
         .unwrap(),
     ))
@@ -2780,13 +2784,9 @@ async fn cancelled_open_app_block_reports_an_admitted_focus_write_without_launch
     cancelled_focus_reports_possible_dispatch(terminal).await;
 }
 
-async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::TerminalArbiter>) {
+fn running_second_copy() -> support::Desk {
     use cerebellum_computer::app_state::source::RunningAppInstance;
 
-    let management = apps_management();
-    Who::fixture()
-        .grant(&management, support::TARGET_BUNDLE_ID)
-        .await;
     let desk = installed_desk(true);
     let mut second_copy = desk.state().installed.apps[0].clone();
     second_copy.path = "/Users/fixture/Applications/Safari.app".into();
@@ -2796,7 +2796,15 @@ async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::Terminal
         process: support::grant(),
         executable_path,
     }];
-    let rig = rig_with(AppUse::Foreground, desk, management);
+    desk
+}
+
+async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::TerminalArbiter>) {
+    let management = apps_management();
+    Who::fixture()
+        .grant(&management, support::TARGET_BUNDLE_ID)
+        .await;
+    let rig = rig_with(AppUse::Foreground, running_second_copy(), management);
     let stopping = terminal.clone();
     rig.screen.state().after_granted_front = Some(support::DeskHook(Arc::new(move || {
         assert!(stopping.stop(crate::TerminalCause::Cancelled));
@@ -2810,6 +2818,33 @@ async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::Terminal
     let reply = terminal.chosen_body_for_test().unwrap();
     assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
     assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
+}
+
+#[tokio::test]
+async fn cancelled_open_app_before_admission_sends_neither_request() {
+    use super::open_app::OPEN_APP_AUDIT_ACK;
+
+    for desk in [running_second_copy(), installed_desk(false)] {
+        let management = apps_management();
+        Who::fixture()
+            .grant(&management, support::TARGET_BUNDLE_ID)
+            .await;
+        let rig = rig_with(AppUse::Foreground, desk, management);
+        let terminal =
+            terminal_for(json!({"name":"computer_use", "arguments":{"action":"open_app"}}));
+        let stopping = terminal.clone();
+        let work_reply = OPEN_APP_AUDIT_ACK
+            .scope(
+                Arc::new(move || assert!(stopping.stop(crate::TerminalCause::Cancelled))),
+                rig.call_under(&terminal, "computer.open_app", json!({"target":"Safari"})),
+            )
+            .await;
+        assert!(rig.screen.log().is_empty(), "{work_reply}");
+        assert!(rig.desk.state().opens.is_empty(), "{work_reply}");
+        let reply = terminal.chosen_body_for_test().unwrap();
+        assert_eq!(reply["outcome"], "cancelled", "{reply}");
+        assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
+    }
 }
 
 // ---------------------------------------------------------------------------

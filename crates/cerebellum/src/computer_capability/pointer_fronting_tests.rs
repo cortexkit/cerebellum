@@ -1025,6 +1025,30 @@ async fn pointer_audit_stalled_writer_closes_timed_out_reservation_without_posts
 }
 
 #[tokio::test]
+async fn pointer_fronting_lock_timeout_closes_reservation_without_posts() {
+    let (rig, image_id) = fixture().await;
+    let held = rig
+        .lock
+        .take(&crate::CancelHandle::pending())
+        .await
+        .unwrap();
+    let reply = rig
+        .call_under(
+            &under_terminal(),
+            "computer.takeover_click",
+            json!({"image_id":image_id,"x":10,"y":20}),
+        )
+        .await;
+    assert_eq!(
+        reply["fronting"]["not_fronted_reason"], "fronting_busy",
+        "{reply}"
+    );
+    assert!(rig.lock.held(), "fixture still owns the fronting lock");
+    drop(held);
+    assert_no_action_reservation(&rig);
+}
+
+#[tokio::test]
 async fn pointer_audit_driver_hook_refusals_close_reservation_without_posts() {
     for pointer in [true, false] {
         let (rig, image_id) = fixture().await;
