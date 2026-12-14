@@ -11,7 +11,9 @@ function webHost(value) {
 }
 
 function exactOrigins(origins) {
-  return [...new Set(origins)].filter(origin => webHost(origin) && new URL(origin).origin === origin);
+  // URL parsing alone does not reject every Chrome URL-filter operator. An origin
+  // containing one cannot be interpolated as an exact match.
+  return [...new Set(origins)].filter(origin => !/[|*^]/.test(origin) && webHost(origin) && new URL(origin).origin === origin);
 }
 
 export class PopupNavigationRules {

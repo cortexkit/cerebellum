@@ -27,7 +27,7 @@ test("pre-request popup rules are installed before input and removed after settl
     return get(id);
   };
   await f.run({ ...f.input(epoch), navigation_guard: {
-    ...policy, origins: [...policy.origins, "http://127.0.0.1:8080"], domains: ["granted.example"],
+    ...policy, origins: [...policy.origins, "http://127.0.0.1:8080", "https://*.example.net"], domains: ["granted.example"],
     public_sites: { rules: "com\n", excluded_suffixes: [] },
   } });
   const condition = { initiatorDomains: ["example.com"], resourceTypes: ["main_frame", "sub_frame"], excludedTabIds: [1, 3] };
