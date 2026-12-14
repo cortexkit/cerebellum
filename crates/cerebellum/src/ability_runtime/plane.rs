@@ -312,44 +312,21 @@ impl<'a> PlaneCall<'a> {
             }
             PlaneDispatch::Legacy { name, arguments } => (name, arguments),
         };
-        if accepted_facts.flow_id.is_some() && !accepted_facts.acts_as_agent {
-            return SeamOutcome::reply(flow_consent_refusal("unattended_flow"), None);
-        }
-        if accepted_facts.flow_id.is_some()
-            && matches!(
-                name,
-                "computer.takeover_move"
-                    | "computer.takeover_click"
-                    | "computer.takeover_drag"
-                    | "computer.takeover_scroll"
-            )
+        if let Some(refusal) =
+            crate::tool_dispatch::plane_action_route_refusal(accepted_facts, name)
         {
-            return SeamOutcome::reply(flow_consent_refusal("takeover_not_for_flows"), None);
-        }
-        if codemode::legacy_run(accepted_facts)
-            && matches!(
-                name,
-                "computer.takeover_move"
-                    | "computer.takeover_click"
-                    | "computer.takeover_drag"
-                    | "computer.takeover_scroll"
-            )
-        {
-            return SeamOutcome::reply(agent_run_consent_refusal(), None);
+            return SeamOutcome::reply(refusal, None);
         }
         if browser_session::CONTROL_TOOLS.contains(&name) {
             // The admission refusal is a reply of this capability like any other,
             // so it goes through the same boundary. A refusal returned from above
             // `finish_reply` is never checked against the declared vocabulary, and
             // it is the reply a caller on a misconfigured route receives first.
-            let result = match accepted_facts.control_operation_refusal(name) {
-                Some(refusal) => json!({
-                    "outcome": "authorization_denied",
-                    "reason": refusal.reason_code(),
-                    "remedy": accepted_facts.control_refusal_remedy(refusal),
-                }),
-                None => handle_browser_control(name, arguments, accepted_facts, planes).await,
-            };
+            let result =
+                match crate::tool_dispatch::browser_control_route_refusal(accepted_facts, name) {
+                    Some(refusal) => refusal,
+                    None => handle_browser_control(name, arguments, accepted_facts, planes).await,
+                };
             return SeamOutcome::from_plane(
                 planes.browser.finish_reply(name, result),
                 None,

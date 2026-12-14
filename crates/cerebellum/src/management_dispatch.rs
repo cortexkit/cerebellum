@@ -186,6 +186,36 @@ pub(super) async fn deny_image_resolve(
     .await
 }
 
+/// Route restrictions for management actions, including those reached through
+/// a keyed browser tool. A replay must not bypass these restrictions.
+pub(super) fn action_route_refusal(facts: &AcceptedBindFacts, method: &str) -> Option<Value> {
+    let attended_action = matches!(
+        method,
+        management::OPEN_GRANT
+            | management::IMPORT_LOGIN
+            | management::CAPTURE_LOGIN
+            | management::PRESENT
+            | management::CLEAR_LAUNCH_RECOVERY
+            | management::REBIND_PROFILE_ROOT
+    );
+    if attended_action
+        && (codemode::legacy_run(facts)
+            || (facts.call_mode == subc_protocol::call_mode::CallMode::Codemode
+                && matches!(
+                    method,
+                    management::CLEAR_LAUNCH_RECOVERY | management::REBIND_PROFILE_ROOT
+                )))
+    {
+        return Some(agent_run_consent_refusal());
+    }
+    // Machine-wide operator operations and attended actions are not available
+    // to flows, even when a flow is acting for its owner.
+    if facts.flow_id.is_some() && (attended_action || is_operator_operation(method)) {
+        return Some(flow_consent_refusal("unattended_flow"));
+    }
+    None
+}
+
 pub(super) async fn handle_management_request_observed(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -299,45 +329,8 @@ pub(super) async fn handle_management_request_observed(
         )
         .await;
     }
-    // Operator operations (list or revoke grants, profile-root rebind, and
-    // launch-recovery clear) administer machine-wide grants and browser state.
-    // A flow route never gets them, even when acting for its owner.
-    if (codemode::legacy_run(facts)
-        || (facts.call_mode == subc_protocol::call_mode::CallMode::Codemode
-            && matches!(
-                method,
-                management::CLEAR_LAUNCH_RECOVERY | management::REBIND_PROFILE_ROOT
-            )))
-        && matches!(
-            method,
-            management::OPEN_GRANT
-                | management::IMPORT_LOGIN
-                | management::CAPTURE_LOGIN
-                | management::PRESENT
-                | management::CLEAR_LAUNCH_RECOVERY
-                | management::REBIND_PROFILE_ROOT
-        )
-    {
-        return send_tool_response(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            agent_run_consent_refusal(),
-        )
-        .await;
-    }
-    if facts.flow_id.is_some() && is_operator_operation(method) {
-        return send_tool_response(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            flow_consent_refusal("unattended_flow"),
-        )
-        .await;
+    if let Some(refusal) = action_route_refusal(facts, method) {
+        return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
     }
     if method == management::WOULD_ASK
         && !cerebellum_core::principal::admits_session_calls(&facts.principal)
@@ -376,27 +369,6 @@ pub(super) async fn handle_management_request_observed(
     };
     if let Some(refusal) = session_flow_refusal(facts) {
         return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
-    }
-    if facts.flow_id.is_some()
-        && matches!(
-            method,
-            management::OPEN_GRANT
-                | management::IMPORT_LOGIN
-                | management::CAPTURE_LOGIN
-                | management::PRESENT
-                | management::CLEAR_LAUNCH_RECOVERY
-                | management::REBIND_PROFILE_ROOT
-        )
-    {
-        return send_tool_response(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            flow_consent_refusal("unattended_flow"),
-        )
-        .await;
     }
     #[cfg(windows)]
     if planes.enforce_windows_browser_refusals() {

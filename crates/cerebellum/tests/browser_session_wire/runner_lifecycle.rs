@@ -296,57 +296,51 @@ async fn describe_scope(output: &mut mpsc::Receiver<Frame>, scope_ref: &str) -> 
 
 #[tokio::test]
 async fn replayed_screenshot_cannot_resolve_after_end_even_when_close_was_lost() {
-    use cerebellum::journal::call_records::{Begin, DispatchEvidence, ScopeIdentity, Settlement};
-
     let planes = runner_browser().await;
     bind_image_broker(&planes).await;
-    let handle = capture(&planes, HEAD, "s-1");
-    // Keep an actual keyed-reply entry so the caller can replay the handle
-    // after the daemon ends the scope, but before any local close/purge.
-    let facts = planes.routes.accepted_bind_for_test(HEAD, 3).unwrap();
-    let now = cerebellum::wall_clock_ms_for_test();
-    let key = "screenshot-replay";
-    let Begin::Execute(ticket) = planes.calls.begin_scoped(
-        "reserved:thalamus-harness",
-        key,
-        CHAT,
-        Some(ScopeIdentity::from_stamp(facts.scope.as_ref().unwrap())),
-        now,
-    ) else {
-        panic!("a new call key must execute");
-    };
-    let reply = Frame::build(
-        FrameType::Response,
-        cerebellum::control_flags(),
-        HEAD,
-        3,
-        7,
-        serde_json::to_vec(&json!({"outcome":"ok", "image_handle":handle})).unwrap(),
-    )
-    .unwrap();
-    planes.calls.settle(
-        ticket,
-        Settlement::from_reply(
-            &reply,
-            DispatchEvidence {
-                committed: true,
-                ..Default::default()
-            },
-        ),
-        now,
-    );
+    grant_browser(&planes, "https://requested.example:8443", vec![]).await;
+    grant_browser(&planes, "https://landed.example:8443", vec![]).await;
     let (writer, mut output) = mpsc::channel(8);
-    assert!(planes.scopes.control.connect(&writer));
-    let replayed = exchange(
+    let navigated = exchange(
         &planes,
         &writer,
         &mut output,
-        keyed_on(HEAD, 8, "browser_use", json!({"action":"screenshot"}), key),
+        request_on(
+            HEAD,
+            6,
+            "browser_use",
+            json!({
+                "action":"navigate", "url":"https://requested.example:8443/",
+                "intent":"open the page for a screenshot", "wait":"settle",
+                "severity":{"tier":1, "credential":false, "financial":false},
+            }),
+        ),
     )
     .await;
+    assert_eq!(body(&navigated)["outcome"], "ok", "{}", body(&navigated));
+
+    // Let normal keyed admission record the screenshot and its caller.
+    let key = "screenshot-replay";
+    let screenshot = |corr| {
+        keyed_on(
+            HEAD,
+            corr,
+            "browser_use",
+            json!({"action":"screenshot"}),
+            key,
+        )
+    };
+    let captured = exchange(&planes, &writer, &mut output, screenshot(7)).await;
+    let captured_body = body(&captured);
+    assert_eq!(captured_body["outcome"], "ok", "{captured_body}");
+    let handle = captured_body["image_handle"]
+        .as_str()
+        .expect("screenshot has a handle");
+    assert!(planes.scopes.control.connect(&writer));
+    let replayed = exchange(&planes, &writer, &mut output, screenshot(8)).await;
     assert_eq!(body(&replayed)["image_handle"], handle);
 
-    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image("s-1", handle), &writer, &planes)
         .await
         .unwrap();
     let query = describe_scope(&mut output, "s-1").await;
