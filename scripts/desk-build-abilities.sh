@@ -106,7 +106,7 @@ desk_build_self_test() (
   mkdir -p "$1/target/scratch"
   scratch_root="$(cd -P -- "$1/target/scratch" && pwd -P)"
   scratch="$(mktemp -d "$scratch_root/desk-build-abilities.XXXXXXXX")"
-  trap 'rm -rf -- "$scratch"' EXIT
+  trap 'fail_closed_exit rm -rf -- "$scratch"' EXIT
   test_repo="$scratch/checkout"
   installed="$scratch/installed module"
   reached="$scratch/build-called"
@@ -162,9 +162,12 @@ desk_build_self_test() (
     return 1
   fi
   echo 'ok - staged cards reach the build with the installed directory and HEAD'
+  finished=1
 )
 
 repo_root="$(cd -P -- "$(dirname -- "$0")/.." >/dev/null && pwd -P)"
+# shellcheck source=lib/fail-closed-exit.sh
+source "$repo_root/scripts/lib/fail-closed-exit.sh"
 if [ "$#" -eq 1 ] && [ "$1" = --self-test ]; then
   desk_build_self_test "$repo_root"
 else
