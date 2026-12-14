@@ -40,6 +40,8 @@ const _: () = assert!(
 );
 
 // Pure Rust, so its tests run on every host.
+#[cfg(all(target_os = "macos", feature = "ability-pim"))]
+pub mod ability_store;
 pub mod ax_budget;
 // The accessibility traversal is compiled for unit tests on every host, so its
 // input-bound checks run even where the macOS framework APIs are unavailable.
