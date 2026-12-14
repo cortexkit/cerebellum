@@ -2,6 +2,7 @@ use super::*;
 
 mod click_regressions;
 mod press_key;
+mod prompts;
 use click_regressions::click;
 #[test]
 fn user_actions_require_explicit_tabs_and_closed_arguments() {
@@ -870,6 +871,9 @@ fn execute(
     }
     if tab.owner != Some(route) {
         return Err("tab_not_claimed_by_route".into());
+    }
+    if name == "present" {
+        return Ok((json!({"tab":handle,"connection_epoch":epoch}), true));
     }
     assert_eq!(name, "cdp");
     let child_url = state
@@ -1921,6 +1925,7 @@ async fn root_only_snapshots_disclose_unknown_readiness_without_rejecting_empty_
         let mut state = fixture.state.lock().unwrap();
         state.top_level_only = true;
         state.ax_override = Some(json!({"nodes":[root]}));
+        state.dom_override = Some(prompts::no_prompt_dom());
     }
     let (snapshot, cards) = fixture.snapshot(1, &tab, "allow_30m").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
@@ -2005,7 +2010,11 @@ async fn snapshot_byte_budget_is_disclosed_as_partial() {
 async fn unmatched_filters_on_a_complete_user_page_are_explicit() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
-    fixture.state.lock().unwrap().top_level_only = true;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.top_level_only = true;
+        state.dom_override = Some(prompts::no_prompt_dom());
+    }
     for filter in [
         json!({"text_filter":"ersion|ifecycle|ncryption|ock"}),
         json!({"role_filter":["checkbox"]}),
@@ -2035,7 +2044,11 @@ async fn stale_frame_omission_is_not_an_early_capture_stop() {
     for mode in ["actionable", "ax", "dom_full"] {
         let fixture = Fixture::new();
         let tab = fixture.claim(1).await;
-        fixture.state.lock().unwrap().child_ax_unavailable = true;
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.child_ax_unavailable = true;
+            state.dom_override = Some(prompts::no_prompt_dom());
+        }
         for max_bytes in [4000, 14000] {
             let mut args = json!({"browser":"user","action":"snapshot","tab":tab,"mode":mode,"max_bytes":max_bytes});
             if mode == "actionable" {
@@ -3062,6 +3075,20 @@ async fn screenshot_returns_a_liftable_image_object_without_flat_base64() {
 }
 
 /// The `DOM.scrollIntoViewIfNeeded` steps the double ran, in order.
+fn last_scroll_plan(fixture: &Fixture) -> Value {
+    sent(fixture, "cdp")
+        .into_iter()
+        .rev()
+        .find(|plan| {
+            plan["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["method"] == "DOM.scrollIntoViewIfNeeded")
+        })
+        .expect("scroll plan")
+}
+
 fn scroll_steps(fixture: &Fixture) -> Vec<Value> {
     sent(fixture, "cdp")
         .iter()
@@ -3112,7 +3139,7 @@ async fn user_scroll_moves_the_page_and_the_next_read_still_works() {
     );
     assert!(steps[0].get("frame_id").is_none());
 
-    let plan = sent(&fixture, "cdp").last().unwrap().clone();
+    let plan = last_scroll_plan(&fixture);
     assert_eq!(
         plan["commands"],
         json!([
@@ -3219,7 +3246,7 @@ async fn user_scroll_brings_a_ref_into_view_in_its_frame() {
         reply["state_text"],
         format!("Scrolled {go} into view.\nThe page moved from x 0, y 0 to x 0, y 300; the viewport is 100 x 100 px.\nThe page is 5000 px tall, unchanged so far; content it loads after the scroll shows on the next read.")
     );
-    let plan = sent(&fixture, "cdp").last().unwrap().clone();
+    let plan = last_scroll_plan(&fixture);
     let steps = plan["commands"].as_array().unwrap();
     let methods: Vec<_> = steps
         .iter()

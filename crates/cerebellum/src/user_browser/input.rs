@@ -158,12 +158,25 @@ async fn input_inner(
             BTreeSet::new(),
         )
         .await?;
+    let mut classification_commands = flattened_document();
+    if action == "click_point" {
+        classification_commands.splice(
+            0..0,
+            [
+                command("Accessibility.enable", json!({})),
+                command(
+                    "Accessibility.getFullAXTree",
+                    json!({"frameId":frame.frame_id}),
+                ),
+            ],
+        );
+    }
     let observed = context
         .cdp_frame(
             tab,
             Some(snapshot.interaction),
             &frame,
-            flattened_document(),
+            classification_commands,
         )
         .await?;
     let (dom_object, mut classification) = classify_frame_capture(
@@ -173,6 +186,19 @@ async fn input_inner(
         snapshot.interaction,
         "input.classify_flattened_document",
     )?;
+    let sign_in_control = match action {
+        "click" => snapshot
+            .refs
+            .get(args["ref"].as_str().unwrap())
+            .and_then(|shown| shown.role_name.as_ref())
+            .is_some_and(prompts::sign_in_control),
+        "click_point" => observed.results[1]["nodes"]
+            .as_array()
+            .and_then(|nodes| typing::role_name(nodes, classification.activation_backend_node_id))
+            .as_ref()
+            .is_some_and(prompts::sign_in_control),
+        _ => false,
+    };
     let click_destination = (!keyboard)
         .then(|| {
             crate::browser::navigation::click_destination(dom_object, &classification, &frame.url)
@@ -209,10 +235,17 @@ async fn input_inner(
         }
     }
     if key.is_some_and(|key| key.field_refusal(&classification).is_some()) {
-        return Err(type_field_refusal(&classification).expect("sensitive field refusal"));
+        let mut reply = type_field_refusal(&classification).expect("sensitive field refusal");
+        if let Some(person) = prompts::probe(context, tab, current, Some(&read_grant)).await {
+            prompts::add(&mut reply, person);
+        }
+        return Err(reply);
     }
     if action == "type" {
-        if let Some(reply) = type_field_refusal(&classification) {
+        if let Some(mut reply) = type_field_refusal(&classification) {
+            if let Some(person) = prompts::probe(context, tab, current, Some(&read_grant)).await {
+                prompts::add(&mut reply, person);
+            }
             return Err(reply);
         }
         let target = crate::browser::navigation::type_target_from_capture(
@@ -234,6 +267,19 @@ async fn input_inner(
         {
             return Err(refusal("target_not_interactive"));
         }
+    }
+    if action == "click_point" && sign_in_control {
+        // A screenshot has no outline for the existing after-click diff.
+        // Take an authorized baseline so the hint requires an actual comparison.
+        let _ = Box::pin(capture(
+            context,
+            tab,
+            &json!({}),
+            current,
+            &read_grant,
+            None,
+        ))
+        .await;
     }
     let authorized_action = if action == "click_point" {
         Action::ClickPoint
@@ -350,9 +396,11 @@ async fn input_inner(
                 .state()
                 .claims
                 .insert(opened.tab.clone(), context.route);
-            return Ok(
-                json!({"browser":"user","outcome":"ok","tab":opened.tab,"connection_epoch":context.connection,"interaction_epoch":opened.interaction_epoch,"input_dispatched":false}),
-            );
+            let mut reply = json!({"browser":"user","outcome":"ok","tab":opened.tab,"connection_epoch":context.connection,"interaction_epoch":opened.interaction_epoch,"input_dispatched":false});
+            if let Some(person) = prompts::probe(context, tab, current, Some(&once)).await {
+                prompts::add(&mut reply, person);
+            }
+            return Ok(reply);
         }
     }
     let physical_input = !keyboard && !native_option
@@ -727,6 +775,7 @@ async fn input_inner(
     if popup {
         reply["popup_activated_briefly"] = json!(true);
     }
+    let downloaded = download.is_some();
     if let Some(download) = download {
         let attributed = origin(&download.url).is_ok_and(|download_origin| {
             let exact = click_destination
@@ -747,7 +796,7 @@ async fn input_inner(
         });
     }
     if dispatched {
-        Box::pin(settle::readback(
+        let unchanged = Box::pin(settle::readback(
             context,
             tab,
             current,
@@ -757,6 +806,11 @@ async fn input_inner(
             &mut reply,
         ))
         .await;
+        if sign_in_control && unchanged && !popup && !downloaded && !POPUP_SEEN.with(Cell::get) {
+            if let Some(text) = reply["state_text"].as_str() {
+                reply["state_text"] = json!(format!("{text}{}\n", prompts::CLICK_HINT));
+            }
+        }
     }
     Ok(reply)
 }

@@ -25,6 +25,8 @@ mod scroll;
 mod snapshot_capture;
 pub mod state_text;
 mod url_privacy;
+mod user_result;
+pub(crate) use user_result::validate_user_browser_result;
 pub(crate) mod zoom;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -5142,26 +5144,6 @@ pub fn validate_browser_result(
     }
 }
 
-/// The extension target has tab-scoped results, not owned-process sessions.
-/// Keep its closed vocabulary separate so existing own replies remain fixed.
-pub(crate) fn validate_user_browser_result(
-    action: &str,
-    result: &Value,
-) -> Result<(), CapabilityResultValidationError> {
-    let schema = user_browser_result_schema(action);
-    let mut violations = Vec::new();
-    collect_result_violations(&schema, result, "$", &mut violations);
-    violations.sort();
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(CapabilityResultValidationError::ReplyViolations {
-            capability_id: format!("browser:user:{action}"),
-            violations,
-        })
-    }
-}
-
 pub(crate) fn user_browser_result_schema(action: &str) -> Value {
     let mut schema = if matches!(action, "revoke_access" | crate::management::REVOKE_ACCESS) {
         let mut schema = revoke_access_result_schema();
@@ -5222,8 +5204,7 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
             &["browser", "outcome"],
         )
     };
-    let embedded = schema.clone();
-    schema["properties"]["read_page"] = embedded;
+    user_result::add_page_and_handoff(&mut schema, action);
     if matches!(action, "click" | "click_point" | "type" | "press_key") {
         schema["properties"]["state_report"] = enum_schema(&["diff", "replacement", "snapshot"]);
     }

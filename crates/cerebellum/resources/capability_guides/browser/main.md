@@ -33,11 +33,12 @@ Refs last while their element exists on the same page. They go stale when the pa
 ## Your browser or the person's Chrome
 
 - `browser: "own"` is your own persistent Chrome profile, with your own sign-ins. `launch` opens it; `close` with the `browser_session_id` from `launch` closes it.
-- `browser: "user"` is the person's signed-in Chrome, through the CortexKit extension. You see only tabs in its Agent group: ones the person hands you and ones you open. `open_tab` opens a background tab (with a `url`, the site is checked first). `status` lists handed tabs; `claim_tab` with a `tab` handle takes one. Every page action there needs `tab`. `close` takes no arguments; it releases your tabs and never closes them. `launch`, `present`, `resume`, `import_login`, `capture_login` and `fill_login` refuse here.
+- `browser: "user"` is the person's signed-in Chrome, through the CortexKit extension. You see only tabs in its Agent group: ones the person hands you and ones you open. `open_tab` opens a background tab. If you give it a `url`, you need permission for that site before the tab opens. `status` lists handed tabs; `claim_tab` with a `tab` handle takes one. Every page action there needs `tab`. `close` takes no arguments; it releases your tabs and never closes them. `launch`, `import_login`, `capture_login` and `fill_login` refuse here.
 - Both browsers support `wait: "settle"` on navigate, snapshot and screenshot. A timeout does not mean input failed; the page may still be changing. Approvals in the person's Chrome are separate from your own browser's.
 - Prefer asking the person to hand you a tab over opening their private sites in your own browser.
 - In the person's Chrome, text reads mask some field values as a help, not a promise: a picture can still show them. Ask the person to approve the embedded site if you need to read it.
-- When a page in the person's Chrome asks them to sign in or confirm (for example a password or sudo prompt), tell the person and wait for them to do it; never fill it in or navigate away to avoid it.
+- If a reply reports `needs_person` with `kind: "sign_in"` or `"confirm"` and a `site`, message the person and call `present`. Don't fill the form in or navigate away. In the person's Chrome, `present` and `resume` take `tab`, not `origin`. `present` brings that tab and its Chrome window to the front. Reads still work; page actions refuse with `human_in_control` until `resume`, a read or action sees the prompt is gone, or 10 minutes pass.
+- You can't see passkey, Touch ID or other Chrome or system dialogs in reads or screenshots. If a sign-in click shows no change and the reply warns a system prompt may be open, tell the person, use `present`, and wait. Don't click again to test it.
 
 ## Approval levels
 

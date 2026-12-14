@@ -59,10 +59,11 @@ export function validatePlan(plan) {
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
     open_tab: ["version", "action", "url", "opener_tab"], claim_tab: ["version", "action", "tab"],
+    present: ["version", "action", "tab"],
     cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"],
   }[plan.action];
   if (!fields || !closed(plan, fields)) throw new Refusal("invalid_plan", "use a supported extension action");
-  if (["claim_tab", "cdp"].includes(plan.action) && typeof plan.tab !== "string") throw new Refusal("invalid_plan");
+  if (["claim_tab", "present", "cdp"].includes(plan.action) && typeof plan.tab !== "string") throw new Refusal("invalid_plan");
   if ("url" in plan && typeof plan.url !== "string" || "opener_tab" in plan && typeof plan.opener_tab !== "string") throw new Refusal("invalid_plan");
   if (plan.action === "cdp") {
     if (!Array.isArray(plan.commands) || !plan.commands.length || plan.commands.length > 256) throw new Refusal("invalid_plan");
@@ -277,11 +278,13 @@ export class Agent {
 
   async guard(state) {
     this.alive(state);
+    let tab;
     if (state.tabId !== undefined) {
-      await this.tabs.eligible(state.tabId);
+      tab = await this.tabs.eligible(state.tabId);
       if (this.claims.get(state.tabId) !== state.route) throw new Refusal("tab_not_claimed", "claim the tab before using it");
     }
     this.alive(state);
+    return tab;
   }
 
   async prepare(route, command, epoch) {
@@ -433,6 +436,26 @@ export class Agent {
   async execute(state) {
     const p = state.plan;
     await this.guard(state);
+    if (p.action === "present") {
+      state.tabId = (await this.tabs.resolve(p.tab)).tabId;
+      await this.guard(state);
+      // Only explicit present and popup focus restore (events.mjs) may
+      // activate a tab or focus a window. Reads and page input stay in the background.
+      state.input = true;
+      try {
+        await bounded(this.chrome.tabs.update(state.tabId, { active: true }), "reply");
+      } catch {
+        throw new Refusal("present_failed", "call present");
+      }
+      const tab = await this.guard(state);
+      try {
+        await bounded(this.chrome.windows.update(tab.windowId, { focused: true }), "reply");
+      } catch {
+        throw new Refusal("present_failed", "call present");
+      }
+      this.alive(state);
+      return { tab: p.tab, connection_epoch: state.epoch };
+    }
     if (p.action === "status") {
       const visible = [];
       // list() has just checked each member's membership; checking it again

@@ -247,6 +247,10 @@ def download_site(root):
                     body = body.replace(b"/attachment/own", b"#own-click")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+            elif self.path == "/present":
+                body = b"<!doctype html><title>Present fixture</title><p>Bring this tab forward.</p>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
             elif self.path in ("/attachment/background", "/attachment/active"):
                 body = b"disposable fixture attachment\n"
                 self.send_response(200)
@@ -542,6 +546,7 @@ class DownloadInputTrace:
         self.completed = set()
         self.errors = []
         self.details = {}
+        self.presented = False
 
     def observe_windows(self, case, phase):
         windows = x11_input_windows(self.pid)
@@ -594,6 +599,44 @@ class DownloadInputTrace:
                 self.arm(case)
             if case not in self.completed and (self.root / f"trace-{case}-ended").is_file():
                 self.collect(case)
+
+    def poll_present(self):
+        ready = self.root / "present-ready"
+        go = self.root / "present-go"
+        if ready.is_file() and not go.exists():
+            url = self.url + "present"
+            evaluate(self.call, self.worker, """(async url => {
+                let tab;
+                const deadline = Date.now() + 2000;
+                while (!tab && Date.now() < deadline) {
+                    tab = (await chrome.tabs.query({})).find(tab => tab.url === url);
+                    if (!tab) await new Promise(resolve => setTimeout(resolve, 20));
+                }
+                if (!tab || tab.active) throw new Error("present fixture tab must start in the background");
+                const calls = [];
+                for (const [kind, api] of [["tab", chrome.tabs], ["window", chrome.windows]]) {
+                    const update = api.update.bind(api);
+                    api.update = async (id, changes) => {
+                        const result = await update(id, changes);
+                        calls.push([kind, id, changes]);
+                        return result;
+                    };
+                }
+                globalThis.__ckPresentFixture = {tab, calls};
+                return true;
+            })(""" + json.dumps(url) + ")")
+            go.touch(exist_ok=False)
+        if not self.presented and (self.root / "present-ended").is_file():
+            observed = evaluate(self.call, self.worker, """(async () => {
+                const {tab, calls} = globalThis.__ckPresentFixture;
+                return {calls, tabId:tab.id, windowId:tab.windowId, active:(await chrome.tabs.get(tab.id)).active};
+            })()""")
+            assert observed["active"] and observed["calls"] == [
+                ["tab", observed["tabId"], {"active": True}],
+                ["window", observed["windowId"], {"focused": True}],
+            ], observed
+            print(f"Fixture present activated the tab and called Chrome window focus: {observed}", flush=True)
+            self.presented = True
 
     def dump(self):
         for case, details in self.details.items():
@@ -686,6 +729,7 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
                 raise RuntimeError("native host refused its real browser parent; see parent-refusal.json")
             if trace:
                 trace.poll()
+                trace.poll_present()
             return listener.poll() is not None
 
         try:
@@ -693,6 +737,7 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
             if trace:
                 # The listener may leave its last marker between poll() and exit.
                 trace.poll()
+                trace.poll_present()
                 own_style_control(trace.call, trace.url, exited)
             assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
             assert call is not None, "the navigation fixture needs the launcher's CDP pipe"
@@ -704,7 +749,7 @@ def exercise(browser, method, root, env, profile, extension, listener, download_
             call("Page.navigate", {"url": f"{denied}/person-control"}, session_id=target)
             wait_for("outside-plan navigation to the same origin", (root / "person-control").exists, exited, 5)
             if trace:
-                assert trace.completed == {"background", "active"} and not trace.errors, (trace.completed, trace.errors)
+                assert trace.completed == {"background", "active"} and not trace.errors and trace.presented, (trace.completed, trace.errors, trace.presented)
                 trace.dump()
         except Exception:
             if trace:

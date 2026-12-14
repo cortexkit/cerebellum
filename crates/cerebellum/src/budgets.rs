@@ -669,8 +669,9 @@ pub const BROWSER_ACTIONS: [ActionBudget; 12] = [
 // another session never supplies a fresh allowance. A top-level snapshot uses:
 // initial document + post-consent document + AX/DOM + optional HTML + confirm = 5.
 pub const USER_SNAPSHOT_PLANS: u64 = 2 + 2 + 1;
-// Screenshot: two document reads + one image plan + confirmation.
-pub const USER_SCREENSHOT_PLANS: u64 = 2 + 1 + 1;
+// Screenshot: two document reads, image capture, a document recheck, and a
+// top-document read for sign-in prompts.
+pub const USER_SCREENSHOT_PLANS: u64 = 2 + 1 + 1 + 1;
 // Click: document + classify + quad + verify(document, DOM) + position(hit,
 // DOM) + input + landed document = 9. Press and release share one attachment.
 pub const USER_CLICK_PLANS: u64 = 1 + 1 + 1 + 2 + 2 + 1 + 1;
@@ -683,9 +684,9 @@ pub const USER_TYPE_PLANS: u64 = 1 + 1 + 3 * (2 + 1) + 1 + 2 + 1;
 // (AX/DOM, confirm). Navigation cannot request dom_full. Commit polling is
 // variable-length and shares one phase cap.
 pub const USER_NAVIGATE_PLANS: u64 = 2 + 1 + 2;
-// Scroll: document + (root element and viewport read) + scroll = 3. A ref
-// scroll needs no root-element read, so it uses one fewer.
-pub const USER_SCROLL_PLANS: u64 = 1 + 1 + 1;
+// Scroll: document, root element and viewport, scroll, and a top-document read
+// for sign-in prompts. Scrolling to a snapshot ref does not read the root element.
+pub const USER_SCROLL_PLANS: u64 = 1 + 1 + 1 + 1;
 pub const USER_NAVIGATION_READ_MS: u64 =
     crate::user_browser::NAVIGATION_READ_DEADLINE.as_millis() as u64;
 // Reserve one queue wait, two acknowledgement caps per planned attachment,
@@ -718,6 +719,8 @@ user_budget!(USER_OPEN_TAB, "open_tab", 1, 2, 0);
 user_budget!(USER_CLAIM_TAB, "claim_tab", 1, 2, 0);
 user_budget!(USER_STATUS, "status", 1, 1, 0);
 user_budget!(USER_CLOSE, "close", 1, 1, 0);
+user_budget!(USER_PRESENT, "present", 1, 2, 0);
+budget!(USER_RESUME, "resume", [("journal", STORE_MS, 1)]);
 user_budget!(USER_SNAPSHOT, "snapshot", USER_SNAPSHOT_PLANS, 3, 0);
 user_budget!(USER_SCREENSHOT, "screenshot", USER_SCREENSHOT_PLANS, 2, 0);
 user_budget!(USER_NAVIGATE, "navigate", USER_NAVIGATE_PLANS, 3, 1);
@@ -738,11 +741,13 @@ budget!(
     [("store", STORE_MS, 2)]
 );
 budget!(USER_UNSUPPORTED, "unsupported", [("journal", STORE_MS, 1)]);
-pub const USER_BROWSER_ACTIONS: [ActionBudget; 13] = [
+pub const USER_BROWSER_ACTIONS: [ActionBudget; 15] = [
     USER_OPEN_TAB,
     USER_CLAIM_TAB,
     USER_STATUS,
     USER_CLOSE,
+    USER_PRESENT,
+    USER_RESUME,
     USER_SNAPSHOT,
     USER_SCREENSHOT,
     USER_NAVIGATE,
@@ -763,11 +768,7 @@ pub fn user_browser(action: &str) -> Option<&'static ActionBudget> {
         action
     };
     lookup(&USER_BROWSER_ACTIONS, action).or_else(|| {
-        matches!(
-            action,
-            "launch" | "present" | "resume" | "import_login" | "capture_login"
-        )
-        .then_some(&USER_UNSUPPORTED)
+        matches!(action, "launch" | "import_login" | "capture_login").then_some(&USER_UNSUPPORTED)
     })
 }
 

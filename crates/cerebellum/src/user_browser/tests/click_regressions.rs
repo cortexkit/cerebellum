@@ -206,6 +206,7 @@ pub(super) fn attach_download_reply(
 #[tokio::test]
 async fn click_only_attributes_a_download_to_the_clicked_site_under_the_grant() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().dom_override = Some(super::prompts::no_prompt_dom());
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let request = click(&tab, &snapshot, &reference(&snapshot, "Go"));
@@ -225,7 +226,7 @@ async fn click_only_attributes_a_download_to_the_clicked_site_under_the_grant() 
 async fn cross_origin_download_requires_the_exact_authorized_link_destination() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
-    let mut capture = dom(false, false, false, false);
+    let mut capture = super::prompts::no_prompt_dom();
     capture["nodes"][2] = json!({"nodeId":3,"parentId":2,"backendNodeId":3,"nodeType":1,"nodeName":"A","localName":"a","attributes":["href","https://ungranted.example/attachment?report=one#link"]});
     fixture.state.lock().unwrap().dom_override = Some(capture);
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;

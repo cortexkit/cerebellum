@@ -74,7 +74,42 @@ async fn signed_listener_round_trips_with_real_extension() {
             failed.is_empty(),
             "download fixture cases failed: {failed:?}"
         );
+        exercise_present(&bridge, &coord, &format!("{url}present")).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_present(
+    bridge: &cerebellum::user_browser_bridge::UserBrowserBridge,
+    coord: &Path,
+    url: &str,
+) {
+    use cerebellum::user_browser_bridge::{Route, Terminal};
+    let route = Route {
+        channel: 1,
+        epoch: 1,
+    };
+    let invoke = |command| async move {
+        bridge
+            .invoke(route, command, cerebellum::CancelHandle::pending())
+            .await
+    };
+    let opened = invoke(json!({"version":2,"action":"open_tab","url":url})).await;
+    assert_eq!(opened.terminal, Terminal::Completed, "{opened:?}");
+    let tab = opened.result.unwrap()["tab"].clone();
+    fs::write(coord.join("present-ready"), []).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !coord.join("present-go").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the launcher did not arm observation for the background tab");
+    let presented = invoke(json!({"version":2,"action":"present","tab":tab})).await;
+    assert_eq!(presented.terminal, Terminal::Completed, "{presented:?}");
+    assert_eq!(presented.input_dispatched, Some(true));
+    assert_eq!(presented.result.unwrap()["tab"], tab);
+    fs::write(coord.join("present-ended"), []).unwrap();
 }
 
 #[cfg(target_os = "linux")]

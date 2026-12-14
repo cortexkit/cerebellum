@@ -10,6 +10,7 @@ const REPLACEMENT: &str = "State replaced:\n";
 const CURRENT: &str = "Current state:\n";
 const TRUNCATED: &str =
     "… more changes not shown: the diff stops at 4 KB; snapshot to see the rest\n";
+pub(crate) const NO_CHANGE: &str = "No change seen since the last read.\n";
 pub(crate) const SETTLEMENT_UNCONFIRMED: &str =
     "Settlement was not confirmed; the page may still be changing.";
 
@@ -171,7 +172,7 @@ fn changes(before: &Outline, after: &Outline) -> RenderedState {
         text.push_str(if before.incomplete || after.incomplete {
             "No change seen in the captured part of the page.\n"
         } else {
-            "No change seen since the last read.\n"
+            NO_CHANGE
         });
     }
     RenderedState {
