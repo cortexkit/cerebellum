@@ -22,6 +22,8 @@ const LEFT: u8 = 1;
 const SHOWING: usize = 25;
 type Point = (i16, i16);
 
+mod replay;
+
 impl Source {
     fn pointer_floor(
         &self,
@@ -522,6 +524,7 @@ impl Posting<'_> {
             deadline: cutoff.and_then(CutoffGate::deadline),
         };
         let mut press_time = None;
+        let mut press_posted_at = None;
         let mut last_post: Option<Instant> = None;
         let stop = || {
             if stopped() {
@@ -619,6 +622,26 @@ impl Posting<'_> {
                     }
                     _ => None,
                 };
+                if let (Event::Button(_, false), Some(posted_at)) = (event, press_posted_at) {
+                    // A window manager's synchronous grab may still hold the
+                    // press. Wait for its replay before the release, without
+                    // a server grab, so the release does not queue behind
+                    // the frozen pointer. The checks below then run on the
+                    // state after the wait.
+                    let press = replay::Press {
+                        time: press_time,
+                        approved_client: held
+                            .press
+                            .as_ref()
+                            .and_then(|(_, press)| press.approved_client),
+                        posted_at,
+                    };
+                    let end = replay::wait_end(&press, cutoff.and_then(CutoffGate::reserve_start));
+                    replay::await_press_replay(seat, &mut held.capture, &press, end, &mut || {
+                        stop()?;
+                        person()
+                    })?;
+                }
                 let leaf = check(point, event, held.button(), report.posts_returned != 0)?;
                 if matches!(event, Event::Motion(_)) && x.pointer_position().ok() == Some(point) {
                     continue;
@@ -649,6 +672,7 @@ impl Posting<'_> {
                         .as_ref()
                         .and_then(|recorder| recorder.start(x).ok());
                 }
+                let posting_at = Instant::now();
                 let observed = seat.post_pointer(
                     event,
                     baseline.inputs,
@@ -667,6 +691,9 @@ impl Posting<'_> {
                     },
                 )?;
                 last_post = Some(Instant::now());
+                if down {
+                    press_posted_at = Some(posting_at);
+                }
                 report.posts_returned += 1;
                 report.generation_verifications += 1;
                 if up {
@@ -1313,6 +1340,7 @@ mod tests {
                 Err(error) => (None, Some(error)),
             };
             let mut debt = None;
+            let posted_at = Instant::now();
             let down = seat
                 .post_pointer(
                     Event::Button(LEFT, true),
@@ -1325,14 +1353,32 @@ mod tests {
                 .unwrap()
                 .unwrap();
             // Openbox freezes the pointer on its passive button grab until
-            // it replays the press. Wait for GTK to confirm that handoff
-            // before testing drag or release delivery.
+            // it replays the press. For the click, the production wait for
+            // that replay runs before the release, with no fixture barrier.
+            // The drag keeps the barrier: its first motion would otherwise
+            // meet the freeze, and that wait covers only the release.
             let pressed = format!("{expected_count} {}\n", expected_count - 1);
-            assert_eq!(
-                wait_for_events(&pressed),
-                pressed,
-                "GTK 4 {gesture} press delivery"
-            );
+            if end.is_none() {
+                let replayed = replay::Press {
+                    time: down.button_time,
+                    approved_client: press.approved_client,
+                    posted_at,
+                };
+                replay::await_press_replay(
+                    &seat,
+                    &mut capture,
+                    &replayed,
+                    replay::wait_end(&replayed, None),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            } else {
+                assert_eq!(
+                    wait_for_events(&pressed),
+                    pressed,
+                    "GTK 4 {gesture} press delivery"
+                );
+            }
             if let Some(end) = end {
                 assert!(buttons_match(&seat, Some(LEFT)).unwrap());
                 seat.post_pointer(
@@ -1433,6 +1479,102 @@ mod tests {
             assert!(all_up, "GTK 4 {gesture} left a button held");
             assert_eq!(received, expected_events, "GTK 4 {gesture} deliveries");
         }
+    }
+
+    #[test]
+    #[ignore = "requires the GTK 4 fixture and private Xvfb/Openbox holding its replay past the wait bound"]
+    fn native_x11_gtk4_release_past_the_wait_bound() {
+        // Openbox is made to hold its first replay longer than the release
+        // wait and the late drain together. The release then goes out at
+        // the bound, once, and is reported as unknown, as before the wait.
+        let display = std::env::var("DISPLAY").unwrap();
+        let state = std::env::var("CK_GTK_POINTER_STATE").unwrap();
+        let events = || std::fs::read_to_string(&state).unwrap();
+        assert_eq!(events(), "0 0\n");
+        let server = x11::ProvenX11Server::for_fixture(&display, None).unwrap();
+        let seat = Arc::new(Seat::open_proven(&server).unwrap());
+        let x = &seat.connection;
+        let id = x.active_window().unwrap().unwrap();
+        let (left, top) = x.translate(id, x.root()).unwrap();
+        let point = (left as i16 + 35, top as i16 + 35);
+        let target = Arc::new(seat.record(id).unwrap());
+        let recorder = x.button_recorder().unwrap();
+        let press = PointerPress::new(target.clone(), target).unwrap();
+        let approved_client = press.approved_client;
+        x.post_pointer_motion(point).unwrap();
+        let before = seat.sample().unwrap();
+        let mut held = Held {
+            seat: &seat,
+            press: Some((LEFT, press)),
+            debt: None,
+            capture: Some(recorder.start(x).unwrap()),
+            deadline: None,
+        };
+        let posted_at = Instant::now();
+        let down = seat
+            .post_pointer(
+                Event::Button(LEFT, true),
+                before.inputs,
+                Some(x.prepare_pointer_press(LEFT)),
+                &mut held.debt,
+                &mut held.capture,
+                || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        let replayed = replay::Press {
+            time: down.button_time,
+            approved_client,
+            posted_at,
+        };
+        let end = replay::wait_end(&replayed, None);
+        replay::await_press_replay(&seat, &mut held.capture, &replayed, end, &mut || Ok(()))
+            .unwrap();
+        let waited = posted_at.elapsed();
+        assert!(waited >= replay::PRESS_BOUND, "{waited:?}");
+        button::start_recording(x);
+        let released = seat
+            .post_pointer(
+                Event::Button(LEFT, false),
+                before.inputs,
+                None,
+                &mut held.debt,
+                &mut held.capture,
+                || Ok(()),
+            )
+            .unwrap();
+        let second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = second.clone();
+        button::before_next_button_release(x, move |_| {
+            sent.store(true, std::sync::atomic::Ordering::Release)
+        });
+        let disposition = held.release();
+        let trace = button::finish_recording(x);
+        println!(
+            "gtk4 click past the wait bound: waited={waited:?} release={:?} held_state={disposition:?} \
+             release_transactions={} seat_live={}",
+            released.as_ref().err(),
+            trace.grabs.len(),
+            seat.is_live(),
+        );
+        assert_eq!(released.err(), Some(input::UNAVAILABLE));
+        assert_eq!(trace.grabs.len(), 1, "a second release transaction ran");
+        assert!(
+            !second.load(std::sync::atomic::Ordering::Acquire),
+            "a second up was sent"
+        );
+        // Once Openbox replays, GTK gets the press and then the one release.
+        let until = Instant::now() + Duration::from_secs(2);
+        while events() != "1 1\n" && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(events(), "1 1\n");
+        let peer = x.reopen_proven().unwrap();
+        assert!(peer
+            .all_master_pointer_buttons()
+            .unwrap()
+            .iter()
+            .all(|(_, mask)| mask.iter().all(|&word| word == 0)));
     }
 
     const ROOT: u32 = 1;

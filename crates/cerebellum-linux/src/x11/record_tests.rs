@@ -364,7 +364,10 @@ fn stalled_create_confirmation_still_frees_the_context() {
     let (control_wire, mut peer) = wire();
     let control = control(control_wire);
     let (data, _unused) = wire();
-    let recorder = ButtonRecorder(data);
+    let recorder = ButtonRecorder {
+        wire: data,
+        xinput: None,
+    };
     let server = thread::spawn(move || {
         peer.record_extension();
         let id = peer.context(record::CREATE_CONTEXT_REQUEST);
@@ -386,7 +389,10 @@ fn failed_enable_reply_frees_context_and_keeps_control_usable() {
     let (control_wire, mut peer) = wire();
     let control = control(control_wire);
     let (data, mut data_peer) = wire();
-    let recorder = ButtonRecorder(data);
+    let recorder = ButtonRecorder {
+        wire: data,
+        xinput: None,
+    };
     let server = thread::spawn(move || {
         peer.record_extension();
         let id = peer.context(record::CREATE_CONTEXT_REQUEST);
@@ -414,7 +420,10 @@ fn failed_final_free_retires_control() {
     let (control_wire, mut peer) = wire();
     let control = control(control_wire);
     let (data, mut data_peer) = wire();
-    let recorder = ButtonRecorder(data);
+    let recorder = ButtonRecorder {
+        wire: data,
+        xinput: None,
+    };
     let server = thread::spawn(move || {
         peer.record_extension();
         let id = peer.context(record::CREATE_CONTEXT_REQUEST);

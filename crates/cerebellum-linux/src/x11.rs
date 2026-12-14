@@ -32,7 +32,9 @@ use x11rb::x11_utils::Serialize as _;
 
 const MAX_PROPERTY_WINDOWS: u32 = 4096;
 const MAX_CAPTURE_PIXELS: u32 = 16 * 1024 * 1024;
-const IO_LIMIT: Duration = Duration::from_millis(75);
+/// The I/O limit of one X11 exchange, and the setup allowance an owed
+/// pointer release gets before its up goes out.
+pub const IO_LIMIT: Duration = Duration::from_millis(75);
 // x11rb assigns a sequence number before polling for writes. Once a read
 // request starts, give its bytes a short chance to finish without shifting
 // the reply deadline. An unfinished write can corrupt sequence or framing.
@@ -48,7 +50,9 @@ pub(crate) mod server;
 mod write_trace;
 pub use button::{PointerRelease, PreparedPointerPress, ReleaseWindow, ServerGrab};
 pub use keyboard::{KeyboardGrab, KeyboardGrabMods};
-pub use record::{ButtonCapture, ButtonDelivery, ButtonRecorder};
+pub use record::{
+    AllowKind, AllowRequest, ButtonCapture, ButtonDelivery, ButtonRecorder, Recorded,
+};
 pub use server::ProvenX11Server;
 
 #[cfg(feature = "x11-test-support")]

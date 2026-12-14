@@ -1,6 +1,7 @@
 //! Release recordings and a racing tooltip on a private Xvfb display.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use x11rb::connection::Connection as _;
@@ -367,5 +368,89 @@ impl Tooltip {
                 _ => release_event(&event),
             })
             .collect()
+    }
+}
+
+// Core `AllowEvents` modes a [`SyncGrabOwner`] script can send.
+pub const ASYNC_POINTER: u8 = 0;
+pub const SYNC_POINTER: u8 = 1;
+pub const REPLAY_POINTER: u8 = 2;
+
+/// A client holding a synchronous passive button-1 grab on a window, as a
+/// window manager does for click-to-focus. The first press on the window
+/// freezes the pointer and is delivered to this client. It then sends the
+/// scripted core `AllowEvents` requests, each at its delay after the press
+/// arrived. Dropping it closes its connection, which ends any grab left.
+pub struct SyncGrabOwner {
+    done: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Vec<Duration>>>,
+}
+
+impl SyncGrabOwner {
+    pub fn open(display: &str, window: u32, script: Vec<(Duration, u8)>) -> Self {
+        let (client, _) = x11rb::connect(Some(display)).unwrap();
+        client
+            .grab_button(
+                false,
+                window,
+                x::EventMask::BUTTON_PRESS | x::EventMask::BUTTON_RELEASE,
+                x::GrabMode::SYNC,
+                x::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x::ButtonIndex::M1,
+                x::ModMask::ANY,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
+        let thread = std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            let pressed = loop {
+                if finished.load(Ordering::Acquire) || std::time::Instant::now() >= until {
+                    return Vec::new();
+                }
+                match client.poll_for_event().unwrap() {
+                    Some(Event::ButtonPress(_)) => break std::time::Instant::now(),
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_micros(200)),
+                }
+            };
+            let mut sent = Vec::new();
+            for (delay, mode) in script {
+                std::thread::sleep(
+                    (pressed + delay).saturating_duration_since(std::time::Instant::now()),
+                );
+                client
+                    .allow_events(x::Allow::from(mode), x11rb::CURRENT_TIME)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                sent.push(pressed.elapsed());
+            }
+            sent
+        });
+        Self {
+            done,
+            thread: Some(thread),
+        }
+    }
+
+    /// Wait for the script to finish; when each request went out, measured
+    /// from the press's arrival. Empty if no press arrived.
+    pub fn finish(mut self) -> Vec<Duration> {
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for SyncGrabOwner {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
