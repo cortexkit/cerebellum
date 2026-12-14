@@ -34,6 +34,25 @@ actions. If you interact with or activate a controlled tab, an old snapshot can
 no longer authorize input: the agent must read again. A worker reconnect also
 invalidates old snapshots; commands are never replayed.
 
+## Sign-in and confirmation
+
+When a handed tab's page displays a credential prompt, reads and action replies
+can include `needs_person: {kind, site}`. `kind` is `sign_in`, or `confirm` when
+the site shows evidence of an existing sign-in. The agent should tell you and
+bring the tab to you with `{"browser":"user","action":"present","tab":"…"}`. It
+should not fill the form in or navigate away. Chrome is only brought to the front
+for this handoff when the agent calls `present` explicitly.
+
+While you have the tab, the agent can read it but its page actions refuse with
+`human_in_control`. The handoff ends when a read or action sees the prompt is
+gone, after 10 minutes, or when the agent calls
+`{"browser":"user","action":"resume","tab":"…"}`. Both actions take `tab`, not `origin`.
+
+The agent can't see passkey, Touch ID, security-key, or other Chrome or system
+dialogs in reads or screenshots. If a sign-in click appears to change nothing,
+the agent may be told that one of those dialogs is waiting; it should message
+you, bring the tab forward with `present`, and wait.
+
 ## Snapshot completeness
 
 Navigation confirms the committed document, not page or network settlement, and

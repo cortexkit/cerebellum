@@ -1,0 +1,195 @@
+use super::*;
+
+const SITE: &str = "https://example.com";
+const REMEDY: &str = "This page needs the person to sign in or confirm. Tell them, and use present to bring the tab to them; don't fill it in or navigate away.";
+const HINT: &str = "Chrome or the system may be asking the person to confirm (for example a passkey or Touch ID). Tell them and wait; use present to bring the tab to them.";
+
+pub(super) fn no_prompt_dom() -> Value {
+    let mut document = dom(false, false, false, false);
+    document["nodes"][4]["attributes"] = json!(["type", "text"]);
+    document
+}
+
+fn page(fixture: &Fixture, button: &str, field: &[&str], visible: bool) {
+    let mut tree = ax();
+    tree["nodes"][1]["name"]["value"] = json!(button);
+    tree["nodes"][3]["ignored"] = json!(!visible);
+    tree["nodes"][0]["childIds"] = json!(["button", "text", "secret"]);
+    tree["nodes"].as_array_mut().unwrap().pop();
+    let mut document = dom(false, false, false, false);
+    document["nodes"][4]["attributes"] = json!(field);
+    let mut state = fixture.state.lock().unwrap();
+    state.top_level_only = true;
+    state.settled = true;
+    state.ax_override = Some(tree);
+    state.dom_override = Some(document);
+}
+
+async fn call(f: &Fixture, tab: &str, action: &str) -> Value {
+    f.call(
+        1,
+        json!({"browser":"user", "action":action, "tab":tab}),
+        "allow_30m",
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn reads_report_visible_top_document_credential_prompts() {
+    let f = Fixture::new();
+    let tab = f.claim(1).await;
+    for (field, visible, kind) in [
+        (&["type", "password"][..], false, None),
+        (&["type", "password"][..], true, Some("sign_in")),
+        (
+            &["autocomplete", "one-time-code"][..],
+            true,
+            Some("sign_in"),
+        ),
+        (
+            &["autocomplete", "username webauthn"][..],
+            true,
+            Some("sign_in"),
+        ),
+    ] {
+        page(&f, "Go", field, visible);
+        for action in ["snapshot", "screenshot"] {
+            let reply = call(&f, &tab, action).await;
+            assert_eq!(reply["outcome"], "ok", "{reply}");
+            if let Some(kind) = kind {
+                assert_eq!(
+                    reply["needs_person"],
+                    json!({"kind":kind,"site":SITE}),
+                    "{reply}"
+                );
+                assert_eq!(reply["remedy"], REMEDY);
+            } else {
+                assert!(reply.get("needs_person").is_none(), "{reply}");
+            }
+        }
+    }
+    page(&f, "Sign out", &["type", "text"], true);
+    let _ = call(&f, &tab, "snapshot").await;
+    page(&f, "Continue", &["type", "password"], true);
+    let reply = call(&f, &tab, "snapshot").await;
+    assert_eq!(
+        reply["needs_person"],
+        json!({"kind":"confirm","site":SITE}),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_handoff_blocks_only_actions_until_resumed_or_the_prompt_clears() {
+    let f = Fixture::new();
+    let tab = f.claim(1).await;
+    page(&f, "Go", &["type", "password"], true);
+    let _ = call(&f, &tab, "snapshot").await;
+    let present = call(&f, &tab, "present").await;
+    assert_eq!(present["outcome"], "presented", "{present}");
+    assert_eq!(present["expires_in_ms"], 600_000);
+    assert_eq!(call(&f, &tab, "present").await["outcome"], "handoff_open");
+    let read = call(&f, &tab, "snapshot").await;
+    assert_eq!(read["needs_person"]["kind"], "sign_in", "{read}");
+    let scroll = json!({"browser":"user","action":"scroll","tab":tab,"direction":"down"});
+    let held = f.call(1, scroll.clone(), "allow_30m").await.0;
+    assert_eq!(held["reason"], "human_in_control", "{held}");
+    assert_eq!(held["needs_person"]["kind"], "sign_in", "{held}");
+    assert_eq!(held["input_dispatched"], false);
+    assert!(!f.state.lock().unwrap().scrolled);
+    let resumed = call(&f, &tab, "resume").await;
+    assert_eq!(resumed["outcome"], "resumed", "{resumed}");
+    assert_eq!(resumed["handoff"], "closed_by_caller");
+    assert_eq!(call(&f, &tab, "present").await["outcome"], "presented");
+    page(&f, "Go", &["type", "text"], true);
+    let scrolled = f.call(1, scroll, "allow_30m").await.0;
+    assert_eq!(scrolled["outcome"], "ok", "{scrolled}");
+    assert_eq!(call(&f, &tab, "resume").await["outcome"], "no_handoff");
+    assert_eq!(
+        f.state
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|command| command["action"] == "present")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn reads_end_a_handoff_when_the_prompt_disappears_and_time_ends_it_even_if_the_prompt_stays()
+{
+    let f = Fixture::new();
+    let tab = f.claim(1).await;
+    page(&f, "Go", &["type", "password"], true);
+    assert_eq!(
+        call(&f, &tab, "snapshot").await["needs_person"]["kind"],
+        "sign_in"
+    );
+    assert_eq!(call(&f, &tab, "present").await["outcome"], "presented");
+    page(&f, "Go", &["type", "text"], true);
+    assert!(call(&f, &tab, "snapshot")
+        .await
+        .get("needs_person")
+        .is_none());
+    assert_eq!(call(&f, &tab, "resume").await["outcome"], "no_handoff");
+
+    page(&f, "Go", &["type", "password"], true);
+    assert_eq!(
+        call(&f, &tab, "snapshot").await["needs_person"]["kind"],
+        "sign_in"
+    );
+    assert_eq!(call(&f, &tab, "present").await["outcome"], "presented");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    tokio::time::resume();
+    let scroll = f.call(1, page_scroll(&tab, "down"), "allow_30m").await.0;
+    assert_eq!(scroll["outcome"], "ok", "{scroll}");
+    assert_eq!(scroll["needs_person"]["kind"], "sign_in", "{scroll}");
+}
+
+#[tokio::test]
+async fn a_visible_credential_form_is_reported_without_a_visible_password_field() {
+    let f = Fixture::new();
+    let tab = f.claim(1).await;
+    page(&f, "Continue", &["type", "password"], false);
+    {
+        let mut state = f.state.lock().unwrap();
+        state.dom_override.as_mut().unwrap()["nodes"][4]["parentId"] = json!(7);
+        state.submit_button = true;
+    }
+    let reply = call(&f, &tab, "snapshot").await;
+    assert_eq!(
+        reply["needs_person"],
+        json!({"kind":"sign_in","site":SITE}),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn only_an_unchanged_sign_in_click_gets_the_system_prompt_hint() {
+    let f = Fixture::new();
+    let tab = f.claim(1).await;
+    for (label, landing, hint) in [
+        ("Go", None, false),
+        ("Continue with a passkey", None, true),
+        ("Sign in", Some("https://example.com/next"), false),
+    ] {
+        page(&f, label, &["type", "text"], true);
+        f.state.lock().unwrap().click_landing = landing.map(str::to_owned);
+        let read = call(&f, &tab, "snapshot").await;
+        let reply = f.call(1, json!({
+            "browser":"user", "action":"click", "tab":tab,
+            "ref":reference(&read, label), "snapshot_id":read["snapshot_id"],
+            "intent":"click fixture control", "severity":{"tier":2,"credential":false,"financial":false}
+        }), "allow_30m").await.0;
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(
+            reply["state_text"].as_str().unwrap().contains(HINT),
+            hint,
+            "{reply}"
+        );
+    }
+}

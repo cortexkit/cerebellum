@@ -392,6 +392,7 @@ struct State {
     ended_routes: BTreeSet<Route>,
     in_flight: BTreeMap<Route, usize>,
     claims: BTreeMap<String, Route>,
+    prompts: BTreeMap<String, prompts::TabPrompts>,
     unobserved_blank: BTreeSet<String>,
     /// Tabs that have had a reply reporting `settled: false` since they were
     /// claimed. Settlement is never observed on the person's browser, so the
@@ -436,6 +437,7 @@ impl UserBrowser {
         let mut state = self.state();
         state.claims.retain(|_, owner| *owner != route);
         let claimed: BTreeSet<_> = state.claims.keys().cloned().collect();
+        state.prompts.retain(|tab, _| claimed.contains(tab));
         state.unobserved_blank.retain(|tab| claimed.contains(tab));
         state.settlement_noted.retain(|tab| claimed.contains(tab));
         state
@@ -1904,6 +1906,8 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
             | "type"
             | "click_point"
             | "claim_tab"
+            | "present"
+            | "resume"
     ) {
         fields.insert("tab".into(), json!({"type":"string","minLength":1}));
     }
@@ -1941,10 +1945,7 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
     }
     // Own-only management actions are refused as unsupported, not decoded into
     // own-browser login or handoff requests.
-    if matches!(
-        action,
-        "present" | "resume" | "import_login" | "capture_login"
-    ) {
+    if matches!(action, "import_login" | "capture_login") {
         return Ok(());
     }
     for (field, value) in object {
@@ -1956,7 +1957,7 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
         }
     }
     let mut required: Vec<&str> = crate::flat_tools::browser_required_fields(action).to_vec();
-    if action == "close" {
+    if matches!(action, "close" | "present") {
         required.clear();
     }
     if matches!(
@@ -1969,6 +1970,8 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
             | "press_key"
             | "type"
             | "click_point"
+            | "present"
+            | "resume"
     ) {
         required.push("tab");
     }
@@ -2548,10 +2551,7 @@ async fn serve_inner(
 ) -> Result<Value, Value> {
     let bridge = &planes.user_browser;
     let target = bridge.target();
-    if matches!(
-        action,
-        "launch" | "present" | "resume" | "import_login" | "capture_login"
-    ) {
+    if matches!(action, "launch" | "import_login" | "capture_login") {
         let mut reply = refusal("unsupported_action");
         reply["remedy"] = json!("Load the extension, then use open_tab or claim_tab; login and launch tools apply only to browser:own.");
         return Err(reply);
@@ -2819,6 +2819,9 @@ async fn serve_inner(
         return Ok(json!({"browser":"user","outcome":"ok","origin":site,"input_dispatched":false}));
     }
     let tab = args["tab"].as_str().expect("validated tab");
+    if matches!(action, "present" | "resume") {
+        return prompts::control(&context, tab).await;
+    }
     // A read issued just after a navigation can arrive before the new
     // document's observer is installed. Wait for it, bounded, rather than
     // refusing a read the caller cannot postpone. Input does not wait: it
@@ -2828,7 +2831,9 @@ async fn serve_inner(
     let current = if matches!(action, "snapshot" | "screenshot") {
         context.observed_document(tab).await?
     } else {
-        context.document(tab).await?
+        let current = context.document(tab).await?;
+        prompts::guard_action(&context, tab, &current).await?;
+        current
     };
     let created_blank = action == "navigate"
         && current.committed.url == "about:blank"
@@ -2865,6 +2870,9 @@ async fn serve_inner(
         };
         if action == "screenshot" {
             let mut reply = screenshot::capture(&context, tab, args, &observed, &once).await?;
+            if let Some(person) = prompts::probe(&context, tab, &observed, Some(&once)).await {
+                prompts::add(&mut reply, person);
+            }
             if let Some(settled) = settlement {
                 state_text::action_report::mark_settlement(&mut reply, settled);
             }
@@ -3009,7 +3017,10 @@ async fn navigate(
         // read that cannot be taken is reported beside the committed outcome,
         // never as a refusal of the navigation itself.
         reply["read_page"] = match read_landed_page(context, tab, args, landed, once).await {
-            Ok(read) => read,
+            Ok(read) => {
+                prompts::add(&mut reply, read["needs_person"].clone());
+                read
+            }
             Err(mut refused) => {
                 if refused.get("remedy").is_none() {
                     refused["remedy"] =
@@ -3018,6 +3029,8 @@ async fn navigate(
                 refused
             }
         };
+    } else if let Some(person) = prompts::probe(context, tab, &landed, Some(once)).await {
+        prompts::add(&mut reply, person);
     }
     Ok(reply)
 }
@@ -3182,6 +3195,7 @@ async fn capture_attempt(
     let mut zoom_target = None;
     let mut zoom_notice = String::new();
     let mut omitted_frames = 0;
+    let mut prompt_page = None;
     let zoom_ref = args["zoom"].as_str();
     let expected_zoom =
         zoom.and_then(|snapshot| zoom_ref.and_then(|reference| snapshot.refs.get(reference)));
@@ -3313,18 +3327,7 @@ async fn capture_attempt(
                 tab,
                 Some(document.interaction),
                 frame,
-                vec![
-                    command("Accessibility.enable", json!({})),
-                    command(
-                        "Accessibility.getFullAXTree",
-                        json!({"frameId":frame.frame_id}),
-                    ),
-                    command("DOM.enable", json!({})),
-                    command(
-                        "DOM.getFlattenedDocument",
-                        json!({"depth":-1,"pierce":true}),
-                    ),
-                ],
+                prompts::commands(frame),
             )
             .await;
         let plan = match plan {
@@ -3384,6 +3387,9 @@ async fn capture_attempt(
             }
             Err(reply) => return Err(reply),
         };
+        if frame.parent_id.is_none() {
+            prompt_page = Some(prompts::Page::from_capture(&observation, dom, frame));
+        }
         ax_truncated |= observation.ax_truncated;
         refs_truncated |= observation.refs_truncated;
         let remaining = crate::snapshot_store::MAX_REFS.saturating_sub(records.len());
@@ -3922,6 +3928,11 @@ async fn capture_attempt(
     if popup {
         reply["popup_activated_briefly"] = json!(true);
     }
+    if let Some(person) =
+        prompt_page.and_then(|page| prompts::observe(context, tab, document, page))
+    {
+        prompts::add(&mut reply, person);
+    }
     Ok(reply)
 }
 
@@ -4084,7 +4095,7 @@ async fn scroll(
         return Err(epoch_moved(false, current.interaction_cause.as_deref()));
     }
     let site = origin(&current.committed.url)?;
-    context
+    let once = context
         .authorize(
             &site,
             Severity::new(authorization::OBSERVE, false, false),
@@ -4208,6 +4219,9 @@ async fn scroll(
     });
     if plan.popup {
         reply["popup_activated_briefly"] = json!(true);
+    }
+    if let Some(person) = prompts::probe(context, tab, current, Some(&once)).await {
+        prompts::add(&mut reply, person);
     }
     Ok(reply)
 }
@@ -4461,6 +4475,7 @@ mod session_claims;
 use session_claims::SessionClaims;
 mod input;
 mod observer;
+mod prompts;
 mod screenshot;
 mod settle;
 mod typing;

@@ -31,7 +31,7 @@ pub(super) async fn readback(
     once: &InvocationGrant,
     destinations: &BTreeMap<String, InvocationGrant>,
     reply: &mut Value,
-) {
+) -> bool {
     let outline = {
         let state = context.target().state();
         state
@@ -71,7 +71,7 @@ pub(super) async fn readback(
     .await;
     let Ok((landed, grant)) = ready else {
         action_report::add_to_reply(reply, None, false);
-        return;
+        return false;
     };
     let settled = observe(context, tab, &landed).await.unwrap_or(false);
     let read = Readback {
@@ -86,4 +86,15 @@ pub(super) async fn readback(
         )
         .await;
     action_report::add_to_reply(reply, page.as_ref().ok(), settled);
+    if let Ok(page) = page {
+        prompts::add(reply, page["needs_person"].clone());
+        settled && !readback_changed(before, &landed, &page)
+    } else {
+        false
+    }
+}
+
+fn readback_changed(before: &Document, landed: &Document, page: &Value) -> bool {
+    before.committed != landed.committed
+        || page["state_text"] != state_text::action_report::NO_CHANGE
 }
