@@ -20,6 +20,8 @@ use crate::{
     AcceptedBindFacts,
 };
 
+#[cfg(all(feature = "desk-probe", any(target_os = "macos", all(test, unix))))]
+pub mod desk;
 mod eds;
 mod helper;
 mod journal;
