@@ -331,7 +331,7 @@ async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
     stop(task).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
     let mut rig = Rig::new(false, false);
     let (task, bus) = rig.watch();

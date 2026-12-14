@@ -1198,6 +1198,7 @@ mod tests {
                 "ability_access.revoke",
                 "ability_access.get",
                 "ability_access.list",
+                "ability_access.guides",
                 crate::management::WOULD_ASK,
                 crate::management::OPEN_TARGET,
                 crate::management::LIST_APP_GRANTS,
