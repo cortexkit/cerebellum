@@ -203,7 +203,7 @@ fn qualify_choice_labels(choices: &mut [ScopeChoice]) {
     }
 }
 
-fn cut_page<T: Serialize>(
+pub(crate) fn cut_page<T: Serialize>(
     items: Vec<T>,
     limit: usize,
     context: &CursorContext,

@@ -1,5 +1,6 @@
 //! Wire contract and synchronous dispatcher for the out-of-process ability helpers.
 
+mod choices;
 mod dispatch;
 mod framing;
 #[cfg(unix)]

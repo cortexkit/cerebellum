@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::{page::ScopeChoice, Token};
 
 use super::{
+    choices::choice_page,
     framing::{discard_input, is_timeout, read_request, write_reply, IDLE_BACKSTOP},
     ErrorCode, PermissionStatus, Reply, Request, TokenStatus, Transport,
 };
@@ -282,12 +283,15 @@ fn dispatch(
             Setup::Decided(status) => Reply::Setup { status },
             Setup::Prompting => Reply::Prompting,
         }),
-        Request::Choices { token, .. } => {
-            let _choices = store.choices(token, deadline)?;
-            // Until the helper can preserve account fields and validate the
-            // cursor identifying the previous page's last choice, refuse picks.
-            Err(ErrorCode::AbilitySourceFailed)
-        }
+        Request::Choices {
+            token,
+            key,
+            limit,
+            cursor,
+        } => choice_page(token, &key, limit, cursor.as_deref(), || {
+            store.choices(token, deadline)
+        })
+        .map(|value| Reply::Result { value }),
         Request::Call {
             token,
             op,

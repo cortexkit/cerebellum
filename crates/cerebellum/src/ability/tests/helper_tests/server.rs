@@ -19,6 +19,9 @@ use crate::ability_helper::{
     self as host, ErrorCode, PermissionStatus, Reply, Request, TokenStatus,
 };
 
+#[path = "server/choice_pages.rs"]
+mod choice_pages;
+
 type Reads = VecDeque<(Duration, VecDeque<u8>)>;
 type Writes = Vec<(Duration, Vec<u8>)>;
 type Calls = Arc<Mutex<Vec<(&'static str, ThreadId)>>>;
@@ -192,6 +195,7 @@ impl Block {
 struct TestStore {
     calls: Calls,
     prompting: bool,
+    choices: Arc<[ScopeChoice]>,
     call_result: Value,
     block_call: Option<Block>,
     block_proceed: Option<Block>,
@@ -230,7 +234,7 @@ impl Store for TestStore {
 
     fn choices(&mut self, _: Token, _: Instant) -> Result<Vec<ScopeChoice>, ErrorCode> {
         self.record("choices");
-        Ok(Vec::new())
+        Ok(self.choices.to_vec())
     }
 
     fn call(
