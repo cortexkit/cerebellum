@@ -694,9 +694,28 @@ async fn standing_owner_grant_gets_past_consent_without_asking() {
     let (mut client, channel, epoch) = route(&fixture, "basal").await;
     let body = call(&mut client, channel, epoch, "browser_use", navigation()).await;
     assert_ne!(body["outcome"], "consent_unavailable", "{body}");
+    // Cold navigation launches the browser before dispatching the navigate.
+    // The fixture configures an intentionally invalid browser executable, so a
+    // call past consent reaches launch and is refused there. `call` already
+    // proves no consent card was raised: the reply arrives as a Response with
+    // no follow-up elicitation frame.
     assert_eq!(
-        body["outcome"], "no_session",
-        "standing grant must reach browser session dispatch: {body}"
+        body["outcome"], "executable_missing",
+        "standing grant must get the flow's call past consent to browser launch: {body}"
+    );
+    let expected_path = fixture
+        .directory
+        .join("browser-launched")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        body["expected_path"].as_str(),
+        Some(expected_path.as_str()),
+        "launch refusal must name the fixture's configured executable path: {body}"
+    );
+    assert!(
+        body.get("ask_id").is_none() && body.pointer("/detail/grant_request").is_none(),
+        "no consent card may be raised for the standing-grant flow call: {body}"
     );
     assert!(
         fixture.journal().is_file(),
