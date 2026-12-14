@@ -160,7 +160,7 @@ async fn launch(run: &mut Run, probe: &Probe) -> Result<()> {
                 let gone = child.process.wait_for_exit_signal(750).ok() == Some(true);
                 let pass = gone
                     && if stop {
-                        reply["outcome"] == "cancelled" && reply["attempts"] == 0
+                        reply["outcome"] == "cancelled" && reply["detail"]["dispatched"] == false
                     } else {
                         reply["outcome"] == "launch_failed"
                             && reply["detail"]["reason"] == "identity_indeterminate"
