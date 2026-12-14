@@ -565,6 +565,8 @@ where
 pub struct UnixCdpPipe {
     command: std::os::unix::net::UnixStream,
     response: std::os::unix::net::UnixStream,
+    #[cfg(test)]
+    write_timeout_observer: Option<std::sync::mpsc::Sender<Duration>>,
 }
 
 #[cfg(unix)]
@@ -574,7 +576,24 @@ impl UnixCdpPipe {
         response: std::os::unix::net::UnixStream,
     ) -> io::Result<Self> {
         response.set_nonblocking(true)?;
-        Ok(Self { command, response })
+        Ok(Self {
+            command,
+            response,
+            #[cfg(test)]
+            write_timeout_observer: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_with_write_timeout_observer(
+        command: std::os::unix::net::UnixStream,
+        response: std::os::unix::net::UnixStream,
+        write_timeout_observer: std::sync::mpsc::Sender<Duration>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            write_timeout_observer: Some(write_timeout_observer),
+            ..Self::new(command, response)?
+        })
     }
 }
 
@@ -602,6 +621,10 @@ impl CdpPipeIo for UnixCdpPipe {
                 // Recompute after partial writes and interruptions: a socket
                 // timeout alone would give each write a fresh grace period.
                 self.command.set_write_timeout(Some(remaining))?;
+                #[cfg(test)]
+                if let Some(observer) = &self.write_timeout_observer {
+                    let _ = observer.send(remaining);
+                }
                 match self.command.write(bytes) {
                     Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
                     Ok(written) => bytes = &bytes[written..],
