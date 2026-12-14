@@ -433,17 +433,15 @@ enum Interference {
 }
 
 fn late_release_with(interference: Interference) {
-    let rig = rig();
+    let display = std::env::var("CK_X11_POINTER_DISPLAY").unwrap();
     let authority = std::env::var_os("XAUTHORITY").unwrap();
-    let server = x11::ProvenX11Server::for_fixture(&rig.display, Some(authority.as_ref())).unwrap();
+    let server = x11::ProvenX11Server::for_fixture(&display, Some(authority.as_ref())).unwrap();
     let other = x11::Connection::open_proven(&server).unwrap();
-    let added = matches!(interference, Interference::ForeignDevice).then(|| {
-        // Created before the seat's first drain, so its hierarchy change is
-        // not part of the late drain.
-        let master = button::second_pointer(&other);
-        rig.seat.sample().unwrap();
-        master
-    });
+    // A new master is a hierarchy change, which retires an open seat. Add it
+    // before the seat opens, so only its device's input meets the late drain.
+    let added =
+        matches!(interference, Interference::ForeignDevice).then(|| button::second_pointer(&other));
+    let rig = rig();
     let owner = SyncGrabOwner::open(
         &rig.display,
         rig.target.window,
