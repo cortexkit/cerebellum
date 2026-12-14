@@ -1,6 +1,12 @@
 import { Refusal } from "./errors.mjs";
 
 const unavailable = () => new Refusal("cdp_error", "reload the CortexKit extension in chrome://extensions and read again");
+export const navigationGuardBusy = () => new Refusal("navigation_guard_busy",
+  "Chrome is still protecting the previous action. Wait a few seconds, then read the tab again before retrying.");
+
+// Chrome's transient user activation can open a popup after the tab settles.
+const USER_ACTIVATION_MS = 5000;
+const RULE_REMOVAL_RETRY_MS = 250;
 
 function webHost(value) {
   try {
@@ -17,9 +23,10 @@ function exactOrigins(origins) {
 }
 
 export class PopupNavigationRules {
-  constructor(chrome) {
+  constructor(chrome, activationMs = USER_ACTIVATION_MS) {
     this.chrome = chrome;
     this.api = chrome.declarativeNetRequest;
+    this.activationMs = activationMs;
     // Session rules can outlive a service worker that Chrome stops. Nothing
     // else in this extension uses them; clear them before a guarded plan arms.
     this.ready = Promise.resolve().then(async () => {
@@ -29,18 +36,35 @@ export class PopupNavigationRules {
     this.ready.catch(() => {});
   }
 
-  reserve(tabId, policy) {
-    if (this.active) throw unavailable();
-    const scope = new Scope(this, tabId, policy);
+  async reserve(tabId, policy, wait = async () => { throw navigationGuardBusy(); }) {
+    // Settle timing doesn't change the restriction applied to requests. Sort
+    // the grants so an equivalent plan does not wait behind its own rules.
+    const key = JSON.stringify([tabId, exactOrigins(policy.origins).sort(),
+      [...new Set(policy.domains)].sort(), policy.public_sites?.rules,
+      [...new Set(policy.public_sites?.excluded_suffixes)].sort()]);
+    while (this.active) {
+      const current = this.active;
+      if (current.key === key && !current.leased && !current.closed && !current.failed) {
+        current.leased = true;
+        clearTimeout(current.expiry);
+        return current;
+      }
+      await wait(current.changed.promise);
+    }
+    const scope = new Scope(this, tabId, policy, key);
     this.active = scope;
     return scope;
   }
 }
 
 class Scope {
-  constructor(owner, tabId, policy) {
+  constructor(owner, tabId, policy, key) {
     this.owner = owner;
     this.tabId = tabId;
+    this.key = key;
+    this.leased = true;
+    this.changed = Promise.withResolvers();
+    this.until = 0;
     this.origins = exactOrigins(policy.origins);
     // A granted popup can immediately initiate a new navigation without a
     // debugger attached to its tab. Guard its host before the opener can run.
@@ -52,12 +76,12 @@ class Scope {
   enqueue(work) {
     this.pending = this.pending.then(async () => {
       if (!this.closed) await work();
-    }).catch(() => { throw unavailable(); });
+    }).catch(() => { this.failed = true; throw unavailable(); });
     return this.pending;
   }
 
   arm() {
-    return this.enqueue(async () => {
+    return this.arming ??= this.enqueue(async () => {
       const { chrome, api } = this.owner;
       const [tabs, frames, existing] = await Promise.all([
         chrome.tabs.query({}), chrome.webNavigation.getAllFrames({ tabId: this.tabId }), api.getSessionRules(),
@@ -103,18 +127,37 @@ class Scope {
     await this.owner.api.updateSessionRules({ removeRuleIds: this.ids, addRules });
   }
 
+  noteInput() { this.until = performance.now() + this.owner.activationMs; }
+
+  release() {
+    this.leased = false;
+    const remaining = this.until - performance.now();
+    const change = this.changed;
+    this.changed = Promise.withResolvers();
+    change.resolve();
+    if (remaining <= 0) return this.close();
+    this.expiry = setTimeout(() => { void this.close(); }, Math.ceil(remaining));
+  }
+
   close() {
     if (this.closing) return this.closing;
     this.closed = true;
+    clearTimeout(this.expiry);
     // A Chrome update may finish after cancellation. Order removal after the
     // last write and hold the reservation until Chrome confirms removal.
-    this.closing = this.pending.catch(() => {}).then(async () => {
-      if (this.ids.length) {
-        const remove = () => this.owner.api.updateSessionRules({ removeRuleIds: this.ids });
-        await remove().catch(remove);
-      }
-      this.owner.active = null;
-    }).catch(() => { throw unavailable(); });
+    this.closing = this.pending.catch(() => {}).then(() => this.remove());
     return this.closing;
+  }
+
+  async remove() {
+    try {
+      if (this.ids.length) await this.owner.api.updateSessionRules({ removeRuleIds: this.ids });
+    } catch {
+      // Don't let a later plan inherit or replace rules Chrome hasn't removed.
+      setTimeout(() => { void this.remove(); }, RULE_REMOVAL_RETRY_MS);
+      return;
+    }
+    this.owner.active = null;
+    this.changed.resolve();
   }
 }

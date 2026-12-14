@@ -1,5 +1,5 @@
 import { observerUnavailable } from "./epochs.mjs";
-import { bounded, Refusal } from "./errors.mjs";
+import { bounded, DEADLINES, Refusal } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, NATIVE_SELECT_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
 import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
@@ -10,7 +10,7 @@ import { FOCUS_EMULATION, FRAME_INPUT_METHODS, requirePaintedFrame } from "./inp
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, watchNetwork } from "./settle.mjs";
 import { NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
-import { PopupNavigationRules } from "./popup-navigation-rules.mjs";
+import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
 
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -384,7 +384,7 @@ export class Agent {
             return state.navigationGuard?.close();
           });
           await bounded(pending, "cancel");
-        } finally { await state.navigationGuard?.popups.close(); }
+        } finally { await state.navigationGuard?.close(); }
       }
     }).finally(() => { state.detaching = null; });
     return state.detaching;
@@ -404,10 +404,12 @@ export class Agent {
       let unconfirmed = !state.attached;
       if (state.attached) {
         for (const [key, { target, method, params }] of [...state.held]) {
+          state.navigationGuard?.popups.noteInput();
           try {
             await bounded(this.chrome.debugger.sendCommand(target, method, params), "reply");
             state.held.delete(key);
           } catch { unconfirmed = true; }
+          finally { state.navigationGuard?.popups.noteInput(); }
         }
       }
       if (unconfirmed) throw new Refusal("input_release_unconfirmed", "read again", { input_dispatched: true });
@@ -445,6 +447,7 @@ export class Agent {
   }
 
   async execute(state) {
+    state.replyDeadline = performance.now() + DEADLINES.reply;
     const p = state.plan;
     await this.guard(state);
     if (p.action === "present") {
@@ -534,10 +537,26 @@ export class Agent {
     const policy = state.plan.navigation_guard;
     if (!policy || state.navigationGuard) return;
     const root = { tabId: state.tabId };
-    state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, this.popupNavigationRules);
-    state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
     try {
-      await state.navigationGuard.popups.arm();
+      const popups = await this.popupNavigationRules.reserve(state.tabId, policy, async changed => {
+        this.alive(state);
+        const remaining = Math.floor(state.replyDeadline - performance.now());
+        if (remaining <= 0) throw navigationGuardBusy();
+        try {
+          const cancelled = new Promise((_, reject) => {
+            state.cancelWait = () => reject(new Refusal("cancelled"));
+          });
+          await bounded(Promise.race([changed, cancelled]), "reply", remaining);
+          this.alive(state);
+        } catch (error) {
+          if (error.reason === "reply_deadline") throw navigationGuardBusy();
+          throw error;
+        } finally { delete state.cancelWait; }
+      });
+      try { this.alive(state); } catch (error) { await popups.release(); throw error; }
+      state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, popups);
+      state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
+      await popups.arm();
       await state.frames.guardNavigations(state.navigationGuard);
       state.navigationNetwork = watchNetwork(this.chrome, root, true);
       await state.navigationNetwork.ready();
@@ -667,6 +686,7 @@ export class Agent {
         if (state.plan.navigation_guard && !state.navigationGuard && (kind === "input" || kind === "navigate")) {
           await this.startNavigation(state);
           if (scope) await state.frames.resolve(command);
+          if (kind === "input") await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
           await this.guard(state);
           if (kind === "input" && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
           if (kind === "input" && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
@@ -714,9 +734,11 @@ export class Agent {
           result = await screenshotFrameRects(state.frames, command.params);
         } else {
           if (click) state.clickObservation = click;
+          if (kind === "input") state.navigationGuard?.popups.noteInput();
           try {
             result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");
           } finally {
+            if (kind === "input") state.navigationGuard?.popups.noteInput();
             if (discharged?.startsWith("mouse:")) state.popupAttributionEnded = true;
           }
           if (focusPreparation) {

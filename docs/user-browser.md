@@ -27,11 +27,14 @@ specific opener. They only allow
 exact granted origins: destinations covered only by a domain or public-site
 grant can still be blocked. Other tabs
 already open when the guard starts are excluded. For that brief window a new
-tab you open from any of those hosts can be affected too.
+tab you open from any of those hosts can be affected too. The popup rules stay
+armed after the debugger detaches, for about five seconds from the agent's
+last input. That covers delayed popups while Chrome still recognizes the input.
 The guard does not cover popup requests for which Chrome reports no matching
 initiator, prerendering, fetch, XHR, beacons, or images. On cancellation the guard
 rejects debugger-paused navigations still waiting for its approval before
-detaching. Loads that start after it detaches are not stopped. Reading or acting
+detaching. After detach, only loads matched by the remaining popup rules are
+stopped. Reading or acting
 on the resulting page or frame still requires its site's permission.
 
 If Chrome prompts after you update the extension, open **`chrome://extensions`**

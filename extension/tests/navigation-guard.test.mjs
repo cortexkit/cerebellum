@@ -3,12 +3,76 @@ import { test } from "node:test";
 import { navigationMatcher, webOrigin } from "../navigation-guard.mjs";
 import { BrowserEvents } from "../events.mjs";
 import { PopupNavigationRules } from "../popup-navigation-rules.mjs";
-import { route, setup, turn } from "./harness.mjs";
+import { route, setup as setupExtension, turn } from "./harness.mjs";
 import { deferred } from "./fake-chrome.mjs";
 
 const policy = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true, guard_popups: true };
 
-test("pre-request popup rules are installed before input and removed after settle", async () => {
+async function setup() {
+  const f = await setupExtension();
+  f.agent.popupNavigationRules = new PopupNavigationRules(f.chrome, 0);
+  return f;
+}
+
+test("popup document rules remain after settle detaches the debugger", async t => {
+  const f = await setupExtension();
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  f.chrome.tabData.get(2).status = "complete";
+  const epoch = (await f.fresh()).interaction_epoch;
+  await f.run({ ...f.input(epoch), navigation_guard: policy });
+  assert.equal(f.agent.active.size, 0, "the debugger plan finished");
+  assert.ok((await f.chrome.declarativeNetRequest.getSessionRules()).some(rule => rule.action.type === "block"),
+    "an activation-triggered popup can still open after settle");
+});
+
+test("the same policy reuses its scope; a different one waits for Chrome to remove it", async t => {
+  const { chrome } = await setup();
+  const rules = new PopupNavigationRules(chrome, 10_000);
+  const first = await rules.reserve(2, policy);
+  t.after(() => rules.active?.close());
+  await first.arm();
+  first.noteInput();
+  first.release();
+  const second = await rules.reserve(2, { ...policy, settle: { ms: 10, quiet_ms: 1 } });
+  assert.equal(first, second);
+  const wait = deferred();
+  const different = rules.reserve(2, { ...policy, origins: [...policy.origins, "https://different.example"] }, changed => {
+    wait.resolve();
+    return changed;
+  });
+  await wait.promise;
+  assert.equal(rules.active, second);
+  second.noteInput();
+  second.release();
+  assert.equal(rules.active, second, "new input extended the same scope");
+  await second.close();
+  assert.notEqual(await different, second);
+  assert.deepEqual(await chrome.declarativeNetRequest.getSessionRules(), []);
+});
+
+test("rule removal retries without releasing the previous scope too early", async () => {
+  const { chrome } = await setup();
+  const rules = new PopupNavigationRules(chrome);
+  const scope = await rules.reserve(2, policy);
+  await scope.arm();
+  const dnr = chrome.declarativeNetRequest;
+  const update = dnr.updateSessionRules;
+  let attempts = 0;
+  dnr.updateSessionRules = async change => {
+    if (!change.addRules && ++attempts <= 2) throw new Error("temporary removal failure");
+    return update(change);
+  };
+  await scope.release();
+  await assert.rejects(rules.reserve(2, policy), { reason: "navigation_guard_busy" });
+  assert.notEqual((await dnr.getSessionRules()).length, 0);
+  const next = await rules.reserve(2, policy, changed => changed);
+  assert.notEqual(next, scope);
+  assert.equal(attempts, 3);
+  assert.deepEqual(await dnr.getSessionRules(), []);
+  await next.release();
+});
+
+test("pre-request popup rules are installed before input and cover settle", async () => {
   const f = await setup();
   f.chrome.tabData.get(2).status = "complete";
   const epoch = (await f.fresh()).interaction_epoch;
@@ -46,7 +110,7 @@ test("arm reads initiator hosts from both the page and its current frames", asyn
     { frameId: 0, url: "https://example.com/page" },
     { frameId: 17, url: "https://iframe.example:33/child" },
   ];
-  const scope = new PopupNavigationRules(chrome).reserve(2, policy);
+  const scope = await new PopupNavigationRules(chrome).reserve(2, policy);
   await scope.arm();
   try {
     const rules = await chrome.declarativeNetRequest.getSessionRules();

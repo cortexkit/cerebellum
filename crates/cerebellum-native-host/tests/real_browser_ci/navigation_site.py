@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 
 
-POPUP_CASES = ("direct", "hop", "meta", "script")
+POPUP_CASES = ("direct", "hop", "meta", "script", "delayed")
 
 
 @contextlib.contextmanager
@@ -26,7 +26,7 @@ def navigation_site(root):
         def do_GET(self):
             if self.path in ("/blocked-main", "/blocked-frame", "/blocked-new-tab", "/person-control",
                               "/blocked-popup-direct", "/blocked-popup-hop", "/person-during-popup",
-                              "/blocked-popup-meta", "/blocked-popup-script"):
+                              "/blocked-popup-meta", "/blocked-popup-script", "/blocked-popup-delayed"):
                 (root / self.path[1:]).touch()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -79,6 +79,7 @@ fetch('/ready-person');
                         "hop": "/popup-hop-redirect",
                         "meta": f"http://localhost:{self.server.server_port}/popup-landing-meta",
                         "script": f"http://localhost:{self.server.server_port}/popup-landing-script",
+                        "delayed": f"{denied}/blocked-popup-delayed",
                     }[case]
                     body = f'''<!doctype html><title>Popup trigger</title>
 <button style="position:fixed;left:8px;top:8px;width:144px;height:60px">Open popup</button>
@@ -86,7 +87,9 @@ fetch('/ready-person');
 const channel = new BroadcastChannel('popup-fixture');
 document.querySelector('button').onclick = () => {{
   if ('{case}' === 'direct') channel.postMessage('go');
-  if (window.open('{popup}')) fetch('/opened-popup-{case}', {{keepalive:true}});
+  const openPopup = () => {{ if (window.open('{popup}')) fetch('/opened-popup-{case}', {{keepalive:true}}); }};
+  if ('{case}' === 'delayed') setTimeout(openPopup, 1500);
+  else openPopup();
 }};
 </script>'''
                 else:

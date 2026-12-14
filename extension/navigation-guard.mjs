@@ -55,11 +55,11 @@ export function navigationMatcher({ origins, domains, public_sites: sites }) {
 }
 
 export class NavigationGuard {
-  constructor(chrome, tabId, policy, popupRules) {
+  constructor(chrome, tabId, policy, popups) {
     this.chrome = chrome;
     this.tabId = tabId;
     this.covered = navigationMatcher(policy);
-    this.popups = popupRules.reserve(tabId, policy);
+    this.popups = popups;
     this.sessions = new Map();
     this.pending = new Set();
     this.listener = (source, method, params) => {
@@ -134,24 +134,24 @@ export class NavigationGuard {
     if (this.finishing) return this.finishing;
     this.stopping = true;
     this.finishing = (async () => {
-      try {
-        // Keep answering events until disable completes on each live session.
-        // If a disable fails, the caller still detaches the entire tab target.
-        await Promise.allSettled([...this.sessions].map(async ([sessionId, enabling]) => {
-          await enabling.catch(() => {});
-          if (!this.sessions.has(sessionId)) return;
-          try { await this.send(sessionId ? { tabId: this.tabId, sessionId } : { tabId: this.tabId }, "Fetch.disable"); }
-          catch { if (this.sessions.has(sessionId)) this.failed = true; }
-        }));
-        await this.drain();
-      } finally { await this.close(); }
+      // Keep answering events until disable completes on each live session.
+      // If a disable fails, the caller still detaches the entire tab target.
+      await Promise.allSettled([...this.sessions].map(async ([sessionId, enabling]) => {
+        await enabling.catch(() => {});
+        if (!this.sessions.has(sessionId)) return;
+        try { await this.send(sessionId ? { tabId: this.tabId, sessionId } : { tabId: this.tabId }, "Fetch.disable"); }
+        catch { if (this.sessions.has(sessionId)) this.failed = true; }
+      }));
+      await this.drain();
     })();
     return this.finishing;
   }
 
   close() {
+    if (this.closing) return this.closing;
     this.stopping = true;
     this.chrome.debugger.onEvent.removeListener(this.listener);
-    return this.popups.close().finally(() => this.chrome.webNavigation.onErrorOccurred.removeListener(this.navigationError));
+    this.chrome.webNavigation.onErrorOccurred.removeListener(this.navigationError);
+    return this.closing = Promise.resolve(this.popups.release());
   }
 }

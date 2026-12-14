@@ -828,9 +828,9 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             return listener.poll() is not None
 
         try:
-            # Each popup can need a passive paint wait followed by a resize and
-            # a second wait. Leave room for both before the listener deadline.
-            wait_for("signed listener fixture", finished, exited, 75)
+            # Each popup can need two paint waits and the next tab must also
+            # wait for the previous input's guard to expire.
+            wait_for("signed listener fixture", finished, exited, 100)
             if trace:
                 # The listener may leave its last marker between poll() and exit.
                 trace.poll()
@@ -842,6 +842,7 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
                 assert (root / f"served-{case}-redirect").exists(), f"no {case} redirect was requested"
                 assert not (root / f"blocked-{case}").exists(), f"an unapproved {case} request reached the server"
             assert not (root / "blocked-popup-direct").exists(), "an unapproved direct popup request reached the server"
+            assert not (root / "blocked-popup-delayed").exists(), "an unapproved popup reached the server after settle"
             from navigation_site import POPUP_CASES
 
             for case in POPUP_CASES:
