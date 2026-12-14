@@ -38,6 +38,9 @@ pub(super) struct SourceRead {
     /// Required for every events/reminders list and get, even an empty read.
     pub time_zone: Option<String>,
     pub records: Vec<SourceRecord>,
+    /// Unparseable contacts from bound address books, counted before filtering
+    /// or paging because their fields and sort keys are unknown.
+    pub omitted: usize,
 }
 
 pub(super) struct SourceRecord {
@@ -252,7 +255,11 @@ fn read_available(
             let operation = token.operation(&op).expect("validated operation");
             if operation.is_list {
                 let page = build_page(token, &op, &args, &scope, items).map_err(failed)?;
-                serde_json::to_value(page).map_err(failed)
+                let mut value = serde_json::to_value(page).map_err(failed)?;
+                if read.omitted != 0 {
+                    value["omitted"] = serde_json::json!(read.omitted);
+                }
+                Ok(value)
             } else {
                 let id = args.as_json()["id"].as_str().expect("validated get id");
                 let mut candidates = items.into_iter().filter(|item| item.item.id() == id);

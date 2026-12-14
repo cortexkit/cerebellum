@@ -96,6 +96,7 @@ impl StatusSource for FakeStore {
                 .map(str::to_owned)
                 .collect(),
             time_zone: Some("America/New_York".into()),
+            omitted: 0,
             records: self
                 .events
                 .iter()

@@ -226,16 +226,17 @@ pub fn shortenable_members(kind: ItemKind) -> &'static [&'static str] {
 
 pub fn result_schema(op: &Operation) -> Value {
     if op.is_list {
-        object(
-            vec![
-                (
-                    "items",
-                    json!({"type": "array", "items": item_schema(op.item_kind)}),
-                ),
-                ("next_cursor", json!({"type": "string"})),
-            ],
-            &["items"],
-        )
+        let mut properties = vec![
+            (
+                "items",
+                json!({"type": "array", "items": item_schema(op.item_kind)}),
+            ),
+            ("next_cursor", json!({"type": "string"})),
+        ];
+        if op.item_kind == ItemKind::Contact {
+            properties.push(("omitted", json!({"type": "integer", "minimum": 1})));
+        }
+        object(properties, &["items"])
     } else {
         object(vec![("item", item_schema(op.item_kind))], &["item"])
     }

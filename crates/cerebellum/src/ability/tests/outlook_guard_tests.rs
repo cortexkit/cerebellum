@@ -53,6 +53,7 @@ impl StatusSource for OutlookMembers {
             containers: ["bound".to_owned()].into(),
             time_zone: Some("UTC".into()),
             records: vec![],
+            omitted: 0,
         })
     }
 }
