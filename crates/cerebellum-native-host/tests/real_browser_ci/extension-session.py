@@ -288,6 +288,14 @@ def fixture_target(call, kind, url):
     return targets[0]
 
 
+def initial_window_ready(call):
+    for target in call("Target.getTargets", {})["targetInfos"]:
+        if target["type"] == "page" and target["url"] == "about:blank":
+            window = call("Browser.getWindowForTarget", {"targetId": target["targetId"]})
+            return "windowId" in window
+    return False
+
+
 def attach_target(call, target, *, timeout=5):
     return call("Target.attachToTarget", {"targetId": target, "flatten": True}, timeout=timeout)["sessionId"]
 
@@ -746,12 +754,14 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
     args = [str(browser), f"--user-data-dir={profile}", "--site-per-process",
             "--host-resolver-rules=MAP ck-peer.example.net 127.0.0.1", "--no-proxy-server"]
     if WINDOWS:
-        args.append("--enable-logging=stderr")
+        args.extend(["--enable-logging=stderr", "--no-first-run"])
     with contextlib.ExitStack() as stack:
         args.append("--enable-unsafe-extension-debugging")
         if method != "cdp":
             args.append(f"--load-extension={extension}")
         args.append("--remote-debugging-pipe")
+        if WINDOWS:
+            args.append("about:blank")
         command_read, command_write = os.pipe()
         response_read, response_write = os.pipe()
         child_in = stack.enter_context(os.fdopen(command_read, "rb"))
@@ -770,6 +780,10 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             if not WINDOWS:
                 version = call("Browser.getVersion", {}, timeout=15)
                 print(f"Linux launcher CDP pipe ready: {version['product']}", flush=True)
+            else:
+                # The extension can connect before Windows Chrome has a normal
+                # window. Its first background tab needs an existing window.
+                wait_for("initial Chrome window", lambda: initial_window_ready(call), exited, 15)
             if method == "cdp":
                 installed = call("Extensions.loadUnpacked", {"path": str(extension)}, timeout=20)
                 assert installed.get("id") == EXTENSION_ID, installed
