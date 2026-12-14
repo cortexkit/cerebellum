@@ -15,9 +15,9 @@ fn client_extents(x: &x11::Connection, xid: u32) -> (i32, i32, i32, i32) {
     (left, top, rect.width.into(), rect.height.into())
 }
 
-/// The handed-off remedy, written out here so a change to the product
+/// The late-restore remedy, written out here so a change to the product
 /// wording fails these tests.
-const HANDED_OFF: &str = "The previous app wasn't fully restored during the action. Browser and Computer Use makes one more attempt when the person isn't using the computer, and it may already be done. Check which app is in front before sending more input.";
+const HANDED_OFF: &str = "The previous app wasn't fully restored during the action. Browser and Computer Use may try once more while the person isn't using the computer, and may already have done so; a new call to that app ends that try. Check which app is in front before sending more input.";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_keyboard_matrix() {

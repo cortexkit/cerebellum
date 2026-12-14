@@ -403,8 +403,7 @@ async fn queue_late_reply(
 
 #[tokio::test]
 async fn a_queued_terminal_reply_does_not_start_the_late_restore_until_flushed() {
-    assert_restore_waits_for_flush(screen(true), crate::computer::dispatch::LATE_RESTORE_REMEDY)
-        .await;
+    assert_restore_waits_for_flush(screen(true), "The previous app wasn't fully restored during the action. Browser and Computer Use may try once more while the person isn't using the computer, and may already have done so; a new call to that app ends that try. Check which app is in front before sending more input.").await;
 }
 
 #[cfg(target_os = "linux")]
@@ -425,10 +424,7 @@ async fn assert_restore_waits_for_flush(shared: SharedScreen, expected_remedy: &
     let (writer, flushed, reply) = queue_late_reply(&planes).await;
     assert_eq!(reply["outcome"], "restore_failed");
     assert_eq!(reply["fronting"]["restore"], "failed");
-    assert!(
-        reply["remedy"].as_str().unwrap().contains(expected_remedy),
-        "{reply}"
-    );
+    assert_eq!(reply["remedy"], expected_remedy, "{reply}");
     assert!(
         tokio::time::timeout(Duration::from_millis(100), recorder.notified())
             .await
@@ -590,6 +586,135 @@ async fn an_unwinding_route_worker_still_hands_an_expired_restore_to_the_watch()
     );
 }
 
+#[tokio::test]
+async fn a_panicking_worker_destructor_does_not_skip_the_late_restore() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("injected panic dropping the route future after its poll unwound");
+        }
+    }
+
+    let shared = screen(true);
+    let recorder = Arc::new(tokio::sync::Notify::new());
+    let planes = crate::tests::management_bound_planes(1, 1);
+    let request = request();
+    let cancellation = planes.cancellations.register(request_id(&request));
+    let guard = Arc::new(planes.health.enter_request());
+    let terminal = Arc::new(TerminalArbiter::new(request));
+    let worker_screen = Arc::clone(&shared);
+    let worker_recorder = Arc::clone(&recorder);
+    let bomb = PanicOnDrop;
+    // The bomb is stored in the root future, not a local dropped while its
+    // poll unwinds. Only the arbiter dropping that future sets it off.
+    let worker = std::future::poll_fn(move |_| {
+        let _keep_alive = &bomb;
+        let terminal = TerminalArbiter::current().unwrap();
+        let recorded = Arc::clone(&worker_recorder);
+        terminal.set_late_fronting_recorder(Arc::new(move |_| recorded.notify_one()));
+        let cell = expired_cell(&terminal, &worker_screen, &Arc::new(AtomicUsize::new(0)));
+        assert!(matches!(
+            cell.decide().restore,
+            RestoreStatus::Failed { .. }
+        ));
+        panic!("injected route worker unwind after its restore decision");
+    });
+    let (_proxy, outgoing) = mpsc::channel(8);
+    let (writer, _rx) = mpsc::channel(8);
+    let end = tokio::time::Instant::now() + crate::test_support::HANG_GUARD;
+    run_arbitrated_route(
+        worker,
+        outgoing,
+        writer,
+        planes,
+        cancellation,
+        guard,
+        terminal,
+        end,
+        end,
+    )
+    .await;
+    tokio::time::timeout(crate::test_support::HANG_GUARD, recorder.notified())
+        .await
+        .unwrap();
+    assert_eq!(shared.lock().unwrap().requests, [PREVIOUS]);
+}
+
+#[test]
+fn an_inline_restore_unwind_settles_the_claim_without_a_join_fallback() {
+    let shared = screen(true);
+    let releases = Arc::new(AtomicUsize::new(0));
+    let terminal = TerminalArbiter::new(request());
+    let (cell, _, _) = bounded_cell(
+        &terminal,
+        &shared,
+        &releases,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+    );
+    cell.front_confirmed();
+    shared.lock().unwrap().before_native_restore = Some(Box::new(|| {
+        panic!("injected panic at the native write after claiming the restore host");
+    }));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let now = fronting_now();
+        cell.decide_after_release(true, now, now);
+    }));
+    assert!(result.is_err());
+    assert!(matches!(
+        cell.decided().map(|decision| decision.restore),
+        Some(RestoreStatus::Failed { .. })
+    ));
+    assert!(cell.inner().deciding.is_none());
+    assert_eq!(releases.load(SeqCst), 1);
+    assert!(shared.lock().unwrap().requests.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_late_replies_keep_named_remedies_for_an_unconfirmed_front_or_lost_coverage() {
+    for (confirmed, unavailable) in [(false, false), (true, true)] {
+        let shared = screen(true);
+        let terminal = TerminalArbiter::new(request());
+        let (cell, _, _) = bounded_cell(
+            &terminal,
+            &shared,
+            &Arc::new(AtomicUsize::new(0)),
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+        );
+        if confirmed {
+            cell.front_confirmed();
+        }
+        let (_claim, _, host) = cell.take_host_to_decide().ok().unwrap();
+        let remedy = if confirmed {
+            "Could not confirm a return from \"Editor\" to \"Terminal\"; switch back to \"Terminal\" if needed"
+        } else {
+            "Watch for \"Editor\": it may come forward late; switch back to \"Terminal\" if needed"
+        };
+        let decided = cell.complete_x11(
+            cerebellum_computer::platform::linux::input::bracket::X11RestoreDecision {
+                outcome: crate::computer::dispatch::RestoreOutcome {
+                    restore: cell.failed().restore,
+                    input_coverage_unavailable: unavailable,
+                    person_input_during_fronting: false,
+                    finished_at_ms: 0,
+                    restore_ms: None,
+                },
+                late: true,
+                remedy: Some(remedy.into()),
+            },
+            Some(host),
+        );
+        let mut reply = json!({"outcome": "completed"});
+        cell.disclose(&mut reply, decided);
+        assert_eq!(
+            reply["remedy"], remedy,
+            "confirmed={confirmed}, unavailable={unavailable}"
+        );
+    }
+}
+
 #[test]
 fn abandon_leaves_the_lock_with_an_owner_inside_the_restore_decision() {
     let shared = screen(true);
@@ -643,6 +768,155 @@ fn abandon_leaves_the_lock_with_an_owner_inside_the_restore_decision() {
         "{in_progress}"
     );
     assert!(in_progress["oldest_age_ms"].is_u64(), "{in_progress}");
+}
+
+async fn abort_before_restore_handoff(terminal: Arc<TerminalArbiter>) {
+    tokio::time::pause();
+    let (release_started, waiting_for_release) = tokio::sync::oneshot::channel();
+    terminal.set_release(async move {
+        release_started.send(()).unwrap();
+        std::future::pending::<HeldState>().await
+    });
+    assert!(terminal.complete(
+        Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Response,
+            control_flags(),
+            1,
+            1,
+            1,
+            br#"{"outcome":"ok"}"#.to_vec()
+        )
+        .unwrap()
+    ));
+    let planes = crate::tests::management_bound_planes(1, 1);
+    let cancellation = planes.cancellations.register(request_id(&terminal.request));
+    let guard = Arc::new(planes.health.enter_request());
+    let (_proxy, outgoing) = mpsc::channel(8);
+    let (writer, _rx) = mpsc::channel(8);
+    let end = tokio::time::Instant::now() + crate::test_support::HANG_GUARD;
+    let task = tokio::spawn(run_arbitrated_route(
+        async { Ok(()) },
+        outgoing,
+        writer,
+        planes,
+        cancellation,
+        guard,
+        Arc::clone(&terminal),
+        end,
+        end,
+    ));
+    tokio::time::timeout(crate::test_support::HANG_GUARD, waiting_for_release)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(terminal.state.lock().unwrap().restore.is_none());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::resume();
+}
+
+fn forgo_recorder(terminal: &TerminalArbiter) -> mpsc::UnboundedReceiver<Value> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    terminal.set_late_fronting_recorder(Arc::new(move |outcome| {
+        sender.send(outcome).unwrap();
+    }));
+    receiver
+}
+
+async fn assert_forgone_without_writing(
+    cell: &RestoreCell,
+    shared: &SharedScreen,
+    releases: &AtomicUsize,
+    mut outcomes: mpsc::UnboundedReceiver<Value>,
+) {
+    assert_eq!(
+        releases.load(SeqCst),
+        1,
+        "the abandoned watch kept the fronting lock"
+    );
+    assert!(!cell.late_watch_pending());
+    let outcome = tokio::time::timeout(crate::test_support::HANG_GUARD, outcomes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome["restore"], "failed");
+    assert_eq!(outcome["target_pid"], TARGET);
+    assert!(shared.lock().unwrap().requests.is_empty());
+}
+
+fn expired_cell(
+    terminal: &TerminalArbiter,
+    shared: &SharedScreen,
+    releases: &Arc<AtomicUsize>,
+) -> Arc<RestoreCell> {
+    let (cell, gate, _) = bounded_cell(terminal, shared, releases, Duration::ZERO, Duration::ZERO);
+    cell.front_confirmed();
+    let past = std::time::Instant::now() - Duration::from_millis(1);
+    gate.set_bound(past, past);
+    cell
+}
+
+#[tokio::test]
+async fn arbiter_abort_forgoes_a_pending_restore_without_waiting_for_the_last_cell_reference() {
+    let shared = screen(true);
+    let releases = Arc::new(AtomicUsize::new(0));
+    let terminal = Arc::new(TerminalArbiter::new(request()));
+    let cell = expired_cell(&terminal, &shared, &releases);
+    assert!(matches!(
+        cell.decide().restore,
+        RestoreStatus::Failed { .. }
+    ));
+    assert!(cell.late_watch_pending());
+    let outcomes = forgo_recorder(&terminal);
+    abort_before_restore_handoff(terminal).await;
+    assert_forgone_without_writing(&cell, &shared, &releases, outcomes).await;
+}
+
+#[tokio::test]
+async fn arbiter_abort_keeps_the_deciding_owners_lock_then_forgoes_its_late_restore() {
+    let shared = screen(true);
+    let releases = Arc::new(AtomicUsize::new(0));
+    let terminal = Arc::new(TerminalArbiter::new(request()));
+    let cell = expired_cell(&terminal, &shared, &releases);
+    let (_claim, confirmed, host) = cell.take_host_to_decide().ok().unwrap();
+    let mut outcomes = forgo_recorder(&terminal);
+    abort_before_restore_handoff(terminal).await;
+    assert_eq!(releases.load(SeqCst), 0);
+    assert!(cell.decided().is_none());
+    assert!(outcomes.try_recv().is_err());
+
+    cell.finish_decision(
+        crate::computer::dispatch::RestoreOutcome {
+            restore: cell.failed().restore,
+            input_coverage_unavailable: false,
+            person_input_during_fronting: false,
+            finished_at_ms: 0,
+            restore_ms: None,
+        },
+        true,
+        confirmed,
+        0,
+        host,
+    );
+    assert_forgone_without_writing(&cell, &shared, &releases, outcomes).await;
+}
+
+#[tokio::test]
+async fn a_duplicate_late_watch_registration_forgoes_the_new_restore() {
+    let shared = screen(true);
+    let releases = Arc::new(AtomicUsize::new(0));
+    let terminal = TerminalArbiter::new(request());
+    let cell = expired_cell(&terminal, &shared, &releases);
+    assert!(matches!(
+        cell.decide().restore,
+        RestoreStatus::Failed { .. }
+    ));
+    let held = late_fronting::hold_watch_for_test(Arc::as_ptr(&shared) as usize, TARGET);
+    let outcomes = forgo_recorder(&terminal);
+    terminal.start_late_fronting(Some(&cell));
+    assert_forgone_without_writing(&cell, &shared, &releases, outcomes).await;
+    assert!(!held.stopped());
 }
 
 #[tokio::test]

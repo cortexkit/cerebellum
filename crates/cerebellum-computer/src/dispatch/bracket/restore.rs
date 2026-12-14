@@ -15,7 +15,7 @@
 use super::{FrontingBracketHost, RestoreStatus, FRONTING_POLL_MS};
 
 /// Remedy for a restore that did not finish during the action and left cleanup to continue.
-pub const LATE_RESTORE_REMEDY: &str = "The previous app wasn't fully restored during the action. Browser and Computer Use makes one more attempt when the person isn't using the computer, and it may already be done. Check which app is in front before sending more input.";
+pub const LATE_RESTORE_REMEDY: &str = "The previous app wasn't fully restored during the action. Browser and Computer Use may try once more while the person isn't using the computer, and may already have done so; a new call to that app ends that try. Check which app is in front before sending more input.";
 
 /// How long a restore waits for the previous application to come back to the
 /// front, in milliseconds, counted from the restore request.

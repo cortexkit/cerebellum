@@ -59,15 +59,16 @@
 //!   deadline before writing, a restore request that can no longer be made is
 //!   refused, the restore reports failed, the miss is counted
 //!   (`frontingRestoreExpiredAtWrite`, with known native stalls counted
-//!   apart from our own overruns), and terminal cleanup starts the bounded
-//!   late watch when it has the obligation. The reply says the restore was
-//!   handed off only once the watch holds it. The watch puts the previous
-//!   application back only while the target is still in front and continuous
-//!   input observation shows no person input.
+//!   apart from our own overruns). Terminal cleanup can prepare a bounded
+//!   late watch once the owner gives up the obligation. The watch waits for
+//!   the reply to flush; if the flush is missed, cleanup allows only a short
+//!   restore attempt instead. The reply can say that a restore may still
+//!   happen. A late write requires the target to remain in front and
+//!   continuous input observation to show no person input.
 //! - **Our own work overruns the reserve**: winding down the bracket or
 //!   preparing the restore can take longer than the reserve allowed. A miss
 //!   attributed to our own work (`frontingRestoreExpiredAtWriteInternal`)
-//!   also refuses the timed write and hands it to the late watch.
+//!   also refuses the timed write and can leave it for a late watch.
 //! - **A key release that has not settled**: the restore waits for it, since
 //!   restoring under a held key would hand that key to the previous
 //!   application. A release that settles before the deadline is followed by
