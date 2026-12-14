@@ -20,6 +20,10 @@
 //!   there. No new press or self-contained post begins preparation in the
 //!   reserve. In-flight work can still finish, and the owner can still wind
 //!   down the bracket, release held input and prepare the restore.
+//!   The adaptive reserve adds recent maxima for individual stages, which
+//!   can come from different decisions. This can start the reserve earlier
+//!   than the old maximum of per-decision sums (for example, 80 ms instead
+//!   of 50 ms). The 100 ms cap and the absolute write deadline are unchanged.
 //! - **The deadline**: the first native restore request must be made by it.
 //!   A request that can no longer be made by then is refused, reported as a
 //!   failed restore. The bounded late watch starts at terminal cleanup,

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
@@ -10,9 +10,8 @@ use tokio::sync::mpsc;
 
 use crate::egress::{request_id, terminal_frame};
 use crate::{
-    budgets, call_context, control_flags, flat_tools, forward_recording_reply, send,
-    settle_call_record, wall_clock_ms, ModuleError, PendingSettlement, Planes,
-    RequestCancellationGuard,
+    budgets, call_context, control_flags, flat_tools, send, settle_call_record, wall_clock_ms,
+    ModuleError, PendingSettlement, Planes, RequestCancellationGuard,
 };
 
 mod computer_stop;
@@ -40,7 +39,6 @@ static UNSETTLED_RELEASE_LOCKS: Mutex<UnsettledReleases> = Mutex::new(UnsettledR
     total: 0,
 });
 static RESTORE_FORGONE: AtomicU64 = AtomicU64::new(0);
-static DECIDING_RESTORES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 
 /// Active locks, wall-clock milliseconds since the oldest began waiting
 /// past the reply, and the total number of replies sent before release.
@@ -64,44 +62,9 @@ fn unsettled_release_lock_ended(since_ms: u64) {
     }
 }
 
+/// Counts restore obligations closed as forgone and late watches that could not start or unwound.
 pub(crate) fn restore_forgone() -> u64 {
     RESTORE_FORGONE.load(Ordering::Relaxed)
-}
-
-/// Active owner decisions and the monotonic age of the oldest, in milliseconds.
-pub(crate) fn deciding_restores() -> (usize, Option<u64>) {
-    let active = DECIDING_RESTORES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let oldest_age = active
-        .iter()
-        .min()
-        .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
-    (active.len(), oldest_age)
-}
-
-struct DecidingRestore(Instant);
-
-impl DecidingRestore {
-    fn begin() -> Self {
-        let started = Instant::now();
-        DECIDING_RESTORES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(started);
-        Self(started)
-    }
-}
-
-impl Drop for DecidingRestore {
-    fn drop(&mut self) {
-        let mut active = DECIDING_RESTORES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = active.iter().position(|at| *at == self.0) {
-            active.swap_remove(index);
-        }
-    }
 }
 
 /// Tracks whether ordinary external mutations may start. Once a terminal
@@ -429,8 +392,7 @@ struct RestoreCellInner {
     /// The first restore request missed its deadline, so the late watch is
     /// owed the obligation.
     handoff_owed: bool,
-    /// The late watch took the host and the fronting lock. Only from here may
-    /// a reply say the restore was handed off.
+    /// The late watch took the host and fronting lock, even if it has since finished.
     watch_holds: bool,
     late_start: Option<Box<dyn FnOnce() + Send>>,
     /// The restore host, which carries the previous application's identity
@@ -712,7 +674,7 @@ impl RestoreCell {
             FrontAttemptState::Dispatching { front_instant_ms }
             | FrontAttemptState::Dispatched { front_instant_ms } => front_instant_ms,
         };
-        let (confirmed, mut host) = match self.take_host_to_decide() {
+        let (_claim, confirmed, mut host) = match self.take_host_to_decide() {
             Ok(claim) => claim,
             Err(decided) => return decided,
         };
@@ -741,6 +703,7 @@ impl RestoreCell {
             host: host.as_mut(),
             _target: self.target_pid,
             write_deadline,
+            late_permit: None,
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &self.probe_timing,
         };
@@ -848,16 +811,18 @@ impl RestoreCell {
         }
     }
 
-    fn take_host_to_decide(&self) -> Result<(bool, Box<dyn RestoreHost>), RestoreDecided> {
+    fn take_host_to_decide(&self) -> Result<ClaimedRestore<'_>, RestoreDecided> {
         let mut inner = self.inner();
         if let Some(decided) = inner.decided {
             return Err(decided);
         }
         let Some(host) = inner.host.take() else {
-            return Err(self.failed());
+            // Only the owner calls this. A retry during its unwind cannot
+            // restore without the host and must settle the cell for waiters.
+            return Err(self.forgo_locked(inner));
         };
         inner.deciding = Some(DecidingRestore::begin());
-        Ok((inner.front_confirmed, host))
+        Ok((ForgoClaimOnUnwind(self), inner.front_confirmed, host))
     }
 
     /// Record a decision the owner made: a first request refused at the
@@ -968,8 +933,8 @@ impl RestoreCell {
             FrontAttemptState::Dispatching { front_instant_ms }
             | FrontAttemptState::Dispatched { front_instant_ms } => front_instant_ms,
         };
-        let mut host = match self.take_host_to_decide() {
-            Ok((_, host)) => host,
+        let (_claim, _, mut host) = match self.take_host_to_decide() {
+            Ok(claim) => claim,
             Err(decided) => return decided,
         };
         #[cfg(target_os = "linux")]
@@ -983,6 +948,7 @@ impl RestoreCell {
                 host: host.as_mut(),
                 _target: self.target_pid,
                 write_deadline: None,
+                late_permit: None,
                 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
                 probe_timing: &self.probe_timing,
             };
@@ -1118,6 +1084,15 @@ impl RestoreCell {
         }
         if let RestoreStatus::Failed { left_in_front } = decided.restore {
             object.insert("outcome".into(), json!("restore_failed"));
+            let inner = self.inner();
+            let late_cleanup = inner.handoff_owed
+                || inner.watch_holds
+                || inner.pending_since.is_some()
+                || (self.gate.deadline().is_some()
+                    && inner.late_start.is_some()
+                    && inner.decided.is_none());
+            #[cfg(target_os = "linux")]
+            let late_cleanup = late_cleanup || inner.x11_late_pending;
             let remedy = if left_in_front == Some(self.target_pid) {
                 format!(
                     "{} was left in front; switch back to the application you were using",
@@ -1127,20 +1102,12 @@ impl RestoreCell {
                 "the application that was in front before could not be put back; switch back to the application you were using".to_owned()
             };
             #[cfg(target_os = "linux")]
-            let remedy = {
-                let inner = self.inner();
-                if inner.x11_late_pending
-                    && inner.front_confirmed
-                    && !decided.input_coverage_unavailable
-                {
-                    // `target_fronted` stays false: the previous window was
-                    // not put back within the bound. `fronting.fronted`
-                    // still reports the confirmed front.
-                    cerebellum_computer::platform::linux::input::bracket::HANDED_OFF_REMEDY
-                        .to_owned()
-                } else {
-                    inner.x11_remedy.clone().unwrap_or(remedy)
-                }
+            let remedy = inner.x11_remedy.clone().unwrap_or(remedy);
+            drop(inner);
+            let remedy = if late_cleanup {
+                crate::computer::dispatch::LATE_RESTORE_REMEDY.to_owned()
+            } else {
+                remedy
             };
             // A shortcut that already sent keys keeps saying which.
             let sent = object
@@ -1148,23 +1115,10 @@ impl RestoreCell {
                 .and_then(Value::as_str)
                 .and_then(crate::computer_capability::keystrokes::keys_sent_in)
                 .map(str::to_owned);
-            let mut remedy = match sent {
+            let remedy = match sent {
                 Some(sent) => format!("{sent} {remedy}"),
                 None => remedy,
             };
-            let inner = self.inner();
-            if inner.handoff_owed && inner.watch_holds {
-                remedy.push_str(". The first restore request missed its deadline; the restore was handed off to a short-lived watcher that can retry only while the target remains in front and continuous input observation shows no person input.");
-            } else if inner.handoff_owed
-                || (self.gate.deadline().is_some()
-                    && inner.late_start.is_some()
-                    && inner.decided.is_none())
-            {
-                // The owner has not decided, or has missed the deadline but
-                // the late watch does not hold the obligation yet: nothing
-                // may be said to be handed off until it does.
-                remedy.push_str(". Restore cleanup is still running; if its first request misses the deadline, a short-lived watcher can retry only while the target remains in front and continuous input observation shows no person input.");
-            }
             object.insert("remedy".into(), json!(remedy));
         } else if let RestoreStatus::SkippedPerson { now_front } = decided.restore {
             let explanation = if decided.input_coverage_unavailable {
@@ -1242,6 +1196,7 @@ struct RestoreDecisionHost<'a> {
     /// The owner's first restore request's deadline, when it has one. The
     /// late watch has none.
     write_deadline: Option<restore_preparation::WriteDeadline>,
+    late_permit: Option<&'a dyn Fn() -> bool>,
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     probe_timing: &'a probe_timing::ProbeTiming,
 }
@@ -1289,6 +1244,7 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     fn request_front(&mut self, pid: u32) -> bool {
         let mut check = restore_preparation::NativeWriteCheck {
             deadline: self.write_deadline.as_mut(),
+            late_permit: self.late_permit,
         };
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         {
@@ -1306,6 +1262,7 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     fn request_front_fallback(&mut self, pid: u32) -> bool {
         let mut check = restore_preparation::NativeWriteCheck {
             deadline: self.write_deadline.as_mut(),
+            late_permit: self.late_permit,
         };
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         {
@@ -1427,6 +1384,9 @@ mod consent_execution;
 mod late_fronting;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) mod probe_timing;
+mod restore_claim;
+pub(crate) use restore_claim::deciding_restores;
+use restore_claim::{ClaimedRestore, DecidingRestore, ForgoClaimOnUnwind};
 pub(crate) mod restore_preparation;
 #[cfg(any(windows, test))]
 pub(crate) mod windows_launch;
@@ -1453,6 +1413,7 @@ pub struct TerminalArbiter {
     pub(crate) gate_dispatched: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) state: std::sync::Mutex<TerminalState>,
     request: Frame,
+    delivery: Option<crate::egress::DeliveryId>,
     changed: tokio::sync::Notify,
     #[cfg(test)]
     stop_lock_probe: std::sync::Mutex<Option<std::sync::mpsc::Sender<bool>>>,
@@ -1473,6 +1434,15 @@ tokio::task_local! {
 }
 
 impl TerminalArbiter {
+    pub(crate) fn with_delivery(mut self, delivery: Option<crate::egress::DeliveryId>) -> Self {
+        self.delivery = delivery;
+        self
+    }
+
+    pub(crate) fn delivery(&self) -> Option<crate::egress::DeliveryId> {
+        self.delivery
+    }
+
     pub(crate) fn new(request: Frame) -> Self {
         Self {
             gate: DispatchGate::default(),
@@ -1501,6 +1471,7 @@ impl TerminalArbiter {
                 reply_watchers: Vec::new(),
             }),
             request,
+            delivery: None,
             changed: tokio::sync::Notify::new(),
             #[cfg(test)]
             stop_lock_probe: std::sync::Mutex::default(),
@@ -2043,12 +2014,26 @@ pub(crate) async fn run_arbitrated_route(
     // Supply in-flight accounting only while polling active route work. After
     // its terminal reply, the worker keeps its lane guards until it ends, but
     // the detached-worker counter replaces its in-flight request count.
-    let mut worker = Box::pin(worker);
+    let mut worker = Some(Box::pin(worker));
     let guarded = std::future::poll_fn(move |cx| {
         let guard = worker_execution.lock().unwrap().clone();
-        match guard {
-            Some(guard) => call_context::ROUTE_GUARD.sync_scope(guard, || worker.as_mut().poll(cx)),
-            None => worker.as_mut().poll(cx),
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let worker = worker.as_mut().expect("route worker still active");
+            match guard {
+                Some(guard) => {
+                    call_context::ROUTE_GUARD.sync_scope(guard, || worker.as_mut().poll(cx))
+                }
+                None => worker.as_mut().poll(cx),
+            }
+        }));
+        match polled {
+            Ok(result) => result,
+            Err(_) => {
+                // Drop the worker's guards before terminal cleanup waits for
+                // its restore. An unwind must not bypass that cleanup.
+                worker.take();
+                std::task::Poll::Ready(Err(ModuleError::Message("route worker unwound".into())))
+            }
         }
     });
     let mut job = Box::pin(call_context::CALL_DEADLINE.scope(
@@ -2244,7 +2229,7 @@ pub(crate) async fn run_arbitrated_route(
             detach_release(release_job, &planes);
         }
         let receipt = restore.as_ref().map(|cell| {
-            let (receipt, flushed) = tokio::sync::oneshot::channel();
+            let (receipt, flushed) = crate::egress::flush_receipt();
             terminal.handoff_late_fronting(Some(cell), Some(late_fronting::Delivery::new(flushed)));
             receipt
         });
@@ -2275,7 +2260,9 @@ pub(crate) async fn run_arbitrated_route(
             // routes. Queued browser calls that produced Error(cancelled) above
             // still send that frame and await the writer's flush acknowledgement.
             drop(receipt);
-            planes.egress_deadlines.delivered(&[request]);
+            if let Some(delivery) = terminal.delivery() {
+                planes.egress_deadlines.delivered(&[delivery]);
+            }
             if let Some(mut pending) = pending {
                 if let Some(ticket) = pending.ticket.take() {
                     let calls = Arc::clone(&planes.calls);
@@ -2286,20 +2273,16 @@ pub(crate) async fn run_arbitrated_route(
                 }
             }
         } else {
-            if let Some(receipt) = receipt {
-                planes.egress_deadlines.track_reply_flush(&chosen, receipt);
-            }
-            let queued = tokio::time::timeout_at(connection_end, async {
+            let _ = tokio::time::timeout_at(connection_end, async {
                 if let Some(mut pending) = pending {
-                    forward_recording_reply(chosen, &mut pending, &writer, &planes).await
-                } else {
-                    send(&writer, chosen).await
+                    crate::tool_dispatch::record_reply(&chosen, &mut pending, &planes).await;
                 }
+                planes
+                    .egress_deadlines
+                    .send_terminal(&writer, chosen, terminal.delivery(), receipt)
+                    .await
             })
             .await;
-            if !matches!(queued, Ok(Ok(()))) {
-                planes.egress_deadlines.abandon_reply_flush(request);
-            }
         }
     } else {
         if let Some(cell) = restore {
@@ -2714,824 +2697,7 @@ mod consent_execution_tests {
 }
 
 #[cfg(test)]
-mod arbiter_egress_tests {
-    use super::*;
-    use crate::egress::{drain_writer, ConnectionDeadlines};
-    use crate::{
-        browser, build_error_frame, computer, handle_frame, management, route_limits,
-        run_connection, write_frame, BrowserSurface, HealthConfig, ModuleConfig, EGRESS_BUFFER,
-        HELLO_CORR, PROTOCOL_VERSION,
-    };
-    use std::future::Future;
-    use std::path::PathBuf;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use subc_protocol::session::ModuleControlResponse;
-    use tokio::io::AsyncWrite;
-
-    fn frame(ty: FrameType, corr: u64, body: Vec<u8>) -> Frame {
-        Frame::build_with_version(PROTOCOL_VERSION, ty, control_flags(), 1, 1, corr, body).unwrap()
-    }
-
-    fn hello_ack() -> Frame {
-        Frame::build_with_version(
-            PROTOCOL_VERSION,
-            FrameType::HelloAck,
-            control_flags(),
-            0,
-            0,
-            HELLO_CORR,
-            serde_json::to_vec(
-                &json!({"negotiated_ver":PROTOCOL_VERSION,"subc_ops":[],"subc_capabilities":[]}),
-            )
-            .unwrap(),
-        )
-        .unwrap()
-    }
-
-    fn request() -> Frame {
-        frame(
-            FrameType::Request,
-            1,
-            serde_json::to_vec(&json!({
-                "method":management::OPEN_TARGET,"params":{"bundle_identity":"com.example.Nothing"}
-            }))
-            .unwrap(),
-        )
-    }
-
-    fn body(terminal: &TerminalArbiter) -> Value {
-        serde_json::from_slice(&terminal.state.lock().unwrap().chosen.as_ref().unwrap().body)
-            .unwrap()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn windows_launch_cancel_with_stuck_cleanup_is_unknown_on_wire() {
-        windows_stuck_cleanup_reply(TerminalCause::Cancelled).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn windows_launch_deadline_with_stuck_cleanup_is_unknown_on_wire() {
-        windows_stuck_cleanup_reply(TerminalCause::Deadline).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn windows_launch_close_with_stuck_cleanup_is_unknown_on_wire() {
-        windows_stuck_cleanup_reply(TerminalCause::RouteClosed).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn windows_launch_drain_with_stuck_cleanup_is_unknown_on_wire() {
-        windows_stuck_cleanup_reply(TerminalCause::Draining).await;
-    }
-
-    async fn windows_stuck_cleanup_reply(cause: TerminalCause) {
-        use crate::cingulate_client::wire::Execution;
-
-        let (body, execution) = windows_stop_reply(cause, false, false).await;
-        assert_eq!(body["outcome"], "dispatch_outcome_unknown", "{body}");
-        assert!(
-            body["remedy"]
-                .as_str()
-                .unwrap()
-                .contains("read the state before retrying"),
-            "{body}"
-        );
-        assert_eq!(body["detail"]["reason"], cause.name(), "{body}");
-        assert_eq!(
-            (&body["detail"]["dispatched"], execution),
-            (&json!(false), Execution::ApprovedNotExecuted),
-            "{body}"
-        );
-        assert!(body.get("effect_status").is_none(), "{body}");
-        assert_eq!(body["detail"]["exit_confirmed"], false, "{body}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn windows_launch_cancel_before_creation_marks_no_dispatch_on_wire() {
-        let (body, _) = windows_stop_reply(TerminalCause::Cancelled, true, false).await;
-        assert_eq!(body["outcome"], "cancelled", "{body}");
-        assert_eq!(body["detail"]["dispatched"], false, "{body}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn windows_launch_cancel_with_queued_reap_evidence_validates_on_wire() {
-        let (body, _) = windows_stop_reply(TerminalCause::Cancelled, false, true).await;
-        assert_eq!(body["outcome"], "cancelled", "{body}");
-        assert_eq!(body["detail"]["exit_confirmed"], false, "{body}");
-        computer::platform::vocabulary::validate_capability_result("computer.open_app", &body)
-            .unwrap_or_else(|error| panic!("{body}: {error}"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn windows_launch_stop_result_validation_withholds_invalid_body_on_wire() {
-        let mut planes = crate::tests::management_bound_planes(1, 1);
-        let (ready, started) = tokio::sync::oneshot::channel();
-        let (finish, finished) = tokio::sync::oneshot::channel();
-        let input = std::sync::Mutex::new(Some((ready, finished)));
-        planes.route_test_handler = Some(Arc::new(move || {
-            let (ready, finished) = input.lock().unwrap().take().unwrap();
-            Box::pin(async move {
-                let terminal = TerminalArbiter::current().unwrap();
-                ready.send(()).unwrap();
-                finished.await.unwrap();
-                terminal.preserve_stop_refusal(frame(
-                    FrameType::Response,
-                    1,
-                    br#"{"outcome":"cancelled","detail":{"exit_confirmed":"not a boolean"}}"#
-                        .to_vec(),
-                ));
-            })
-        }));
-        let (tx, mut rx) = mpsc::channel(8);
-        handle_frame(open_app_request(), &tx, &planes)
-            .await
-            .unwrap();
-        started.await.unwrap();
-        handle_frame(frame(FrameType::Cancel, 1, Vec::new()), &tx, &planes)
-            .await
-            .unwrap();
-        finish.send(()).unwrap();
-        let reply = rx.recv().await.unwrap();
-        assert_eq!(reply.header.ty, FrameType::Error, "{:?}", reply.body);
-        let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(body["code"], "computer_result_schema_violation", "{body}");
-    }
-
-    pub(super) fn open_app_request() -> Frame {
-        frame(
-            FrameType::Request,
-            1,
-            br#"{"name":"computer_use","arguments":{"action":"open_app","target":"test app"}}"#
-                .to_vec(),
-        )
-    }
-
-    async fn windows_stop_reply(
-        cause: TerminalCause,
-        before_create: bool,
-        queued: bool,
-    ) -> (Value, crate::cingulate_client::wire::Execution) {
-        let mut planes = crate::tests::management_bound_planes(1, 1);
-        let desk = super::consent_execution_tests::approved_launch_card();
-        let worker_desk = Arc::clone(&desk);
-        let (ready, started) = tokio::sync::oneshot::channel();
-        let (finish, finished) = tokio::sync::oneshot::channel();
-        let input = std::sync::Mutex::new(Some((ready, finished)));
-        planes.route_test_handler = Some(Arc::new(move || {
-            let (ready, finished) = input.lock().unwrap().take().unwrap();
-            let desk = Arc::clone(&worker_desk);
-            Box::pin(async move {
-                let terminal = TerminalArbiter::current().unwrap();
-                terminal.track_consent(desk, "el_launch");
-                let permit = terminal.prepare_windows_launch();
-                assert!(terminal.gate.begin_mutation());
-                if !before_create {
-                    assert!(terminal.begin_windows_creation(permit));
-                }
-                ready.send(()).unwrap();
-                let _ = finished.await;
-                if before_create {
-                    assert!(
-                        !terminal.begin_windows_creation(permit),
-                        "Cancel won before native create"
-                    );
-                } else if queued {
-                    terminal.note_unconfirmed_windows_exit(permit);
-                } else {
-                    terminal.release_windows_creation(permit);
-                }
-            })
-        }));
-        let (tx, mut rx) = mpsc::channel(8);
-        handle_frame(open_app_request(), &tx, &planes)
-            .await
-            .unwrap();
-        started.await.unwrap();
-        let stopped_at = match cause {
-            TerminalCause::Deadline => {
-                let (envelope_ms, _) = route_limits(&open_app_request(), &planes);
-                tokio::time::advance(Duration::from_millis(envelope_ms)).await;
-                tokio::time::Instant::now()
-            }
-            _ => {
-                let at = tokio::time::Instant::now();
-                handle_frame(stop_frame(cause), &tx, &planes).await.unwrap();
-                at
-            }
-        };
-        assert!(rx.try_recv().is_err(), "Stop bypassed route cleanup");
-        let mut finish = Some(finish);
-        if before_create || queued {
-            finish.take().unwrap().send(()).unwrap();
-        }
-        let reply = rx.recv().await.unwrap();
-        if let Some(finish) = finish {
-            assert!(stopped_at.elapsed() >= Duration::from_millis(budgets::RELEASE_BUDGET_MS));
-            finish.send(()).unwrap();
-            while planes.health.detached_workers() != 0 {
-                tokio::task::yield_now().await;
-            }
-            assert!(rx.try_recv().is_err(), "late cleanup sent another terminal");
-        }
-        assert_eq!(reply.header.ty, FrameType::Response);
-        let execution = desk
-            .raised("el_launch")
-            .unwrap()
-            .lifecycle
-            .final_report
-            .unwrap()
-            .execution;
-        (serde_json::from_slice(&reply.body).unwrap(), execution)
-    }
-
-    #[test]
-    fn terminal_hooks_run_once_per_terminal_and_never_after_it() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let causes: [Option<TerminalCause>; 5] = [
-            None,
-            Some(TerminalCause::Deadline),
-            Some(TerminalCause::Cancelled),
-            Some(TerminalCause::RouteClosed),
-            Some(TerminalCause::Draining),
-        ];
-        for cause in causes {
-            let terminal = TerminalArbiter::new(request());
-            let runs = Arc::new(AtomicUsize::new(0));
-            let counted = Arc::clone(&runs);
-            assert!(terminal.publish_or_close(Box::new(move || {
-                counted.fetch_add(1, SeqCst);
-            })));
-            assert_eq!(runs.load(SeqCst), 0, "a hook runs only at the terminal");
-            match cause {
-                Some(cause) => assert!(terminal.stop(cause)),
-                None => assert!(terminal.complete(frame(
-                    FrameType::Response,
-                    1,
-                    br#"{"outcome":"ok"}"#.to_vec()
-                ))),
-            }
-            assert_eq!(runs.load(SeqCst), 1, "the hook ran once at the terminal");
-            assert!(!terminal.stop(TerminalCause::Cancelled));
-            assert_eq!(runs.load(SeqCst), 1, "a second choice runs nothing");
-            let late = Arc::new(AtomicUsize::new(0));
-            let counted = Arc::clone(&late);
-            assert!(
-                !terminal.publish_or_close(Box::new(move || {
-                    counted.fetch_add(1, SeqCst);
-                })),
-                "registration after the terminal is reported to the caller"
-            );
-            assert_eq!(late.load(SeqCst), 0, "and its hook is never run");
-        }
-    }
-
-    #[test]
-    fn second_terminal_cannot_replace_success_or_unknown_and_seals_dispatch() {
-        let success = TerminalArbiter::new(request());
-        assert!(success.gate.begin_mutation());
-        assert!(success.complete(frame(
-            FrameType::Response,
-            1,
-            br#"{"outcome":"ok"}"#.to_vec()
-        )));
-        assert!(!success.stop(TerminalCause::Deadline));
-        assert_eq!(body(&success)["outcome"], "ok");
-        assert!(!success.gate.begin_mutation());
-
-        let expired = TerminalArbiter::new(request());
-        assert!(expired.gate.begin_mutation());
-        expired.set_step(CallStep::Dispatch);
-        assert!(expired.stop(TerminalCause::Deadline));
-        assert!(!expired.complete(frame(
-            FrameType::Response,
-            1,
-            br#"{"outcome":"ok"}"#.to_vec()
-        )));
-        assert!(!expired.stop(TerminalCause::Cancelled));
-        assert_eq!(body(&expired)["outcome"], "dispatch_outcome_unknown");
-        assert_eq!(
-            body(&expired)["detail"]["reason"],
-            "action_deadline_exceeded"
-        );
-        assert!(!expired.gate.begin_mutation());
-        assert!(expired
-            .gate_dispatched
-            .load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[test]
-    fn cooperative_stop_keeps_legacy_refusal_but_not_success_or_late_reply() {
-        let terminal = TerminalArbiter::new(request());
-        terminal.stop(TerminalCause::Cancelled);
-        let refusal =
-            build_error_frame(PROTOCOL_VERSION, 1, 1, 1, "cancelled", "cancelled in queue")
-                .unwrap();
-        terminal.preserve_stop_refusal(refusal.clone());
-        assert_eq!(
-            terminal.state.lock().unwrap().chosen.as_ref(),
-            Some(&refusal)
-        );
-        terminal.preserve_stop_refusal(frame(
-            FrameType::Response,
-            1,
-            br#"{"outcome":"ok","detail":{"decision":"cancelled"}}"#.to_vec(),
-        ));
-        assert_eq!(
-            terminal.state.lock().unwrap().chosen.as_ref(),
-            Some(&refusal)
-        );
-        terminal.state.lock().unwrap().reply_finalized = true;
-        terminal.preserve_stop_refusal(
-            build_error_frame(PROTOCOL_VERSION, 1, 1, 1, "cancelled", "late replacement").unwrap(),
-        );
-        assert_eq!(
-            terminal.state.lock().unwrap().chosen.as_ref(),
-            Some(&refusal)
-        );
-
-        let unknown = TerminalArbiter::new(request());
-        assert!(unknown.gate.begin_mutation());
-        unknown.stop(TerminalCause::Cancelled);
-        unknown.preserve_stop_refusal(refusal);
-        assert_eq!(body(&unknown)["outcome"], "dispatch_outcome_unknown");
-    }
-
-    #[test]
-    fn terminal_shapes_pass_frozen_schemas_in_every_named_phase() {
-        for step in [
-            CallStep::Admission,
-            CallStep::Queue,
-            CallStep::Consent,
-            CallStep::Preflight,
-            CallStep::Dispatch,
-            CallStep::Release,
-        ] {
-            let deadline = TerminalArbiter::new(request());
-            deadline.set_step(step);
-            deadline.stop(TerminalCause::Deadline);
-            browser::validate_browser_result("browser.navigate", &body(&deadline)).unwrap();
-            computer::platform::vocabulary::validate_capability_result(
-                "computer.read_state",
-                &body(&deadline),
-            )
-            .unwrap();
-            fronting_terminal_bodies_pass(&body(&deadline));
-            for cause in [
-                TerminalCause::Deadline,
-                TerminalCause::Cancelled,
-                TerminalCause::RouteClosed,
-                TerminalCause::Draining,
-            ] {
-                let unknown = TerminalArbiter::new(request());
-                unknown.set_step(step);
-                unknown.witness.mark_committed();
-                unknown.stop(cause);
-                let reply = body(&unknown);
-                assert_eq!(
-                    reply["detail"]["step"],
-                    if matches!(step, CallStep::Release) {
-                        "release"
-                    } else {
-                        "dispatch"
-                    }
-                );
-                browser::validate_browser_result("browser.navigate", &reply).unwrap();
-                browser::validate_browser_result(management::CAPTURE_LOGIN, &reply).unwrap();
-                computer::platform::vocabulary::validate_capability_result(
-                    "computer.read_state",
-                    &reply,
-                )
-                .unwrap();
-                fronting_terminal_bodies_pass(&reply);
-            }
-        }
-    }
-
-    /// Every terminal body is checked against each fronting row's result
-    /// schema, as it is and as it reads after a front: carrying `fronting`,
-    /// and with a failed restore turning the outcome into `restore_failed`
-    /// while the body's `detail` and `effect_status` are kept. Each reply must
-    /// satisfy the whole result schema, including the keystroke rows.
-    fn fronting_terminal_bodies_pass(terminal: &Value) {
-        use computer::platform::vocabulary::validate_capability_result;
-        let mut fronted = terminal.clone();
-        fronted["fronting"] = json!({"mode":"background", "fronted":true,
-            "purpose":"needs_front", "restore":"restored"});
-        let mut restore_failed = fronted.clone();
-        restore_failed["fronting"]["restore"] = json!("failed");
-        restore_failed["outcome"] = json!("restore_failed");
-        restore_failed["remedy"] =
-            json!("Mail was left in front; switch back to the application you were using");
-        for capability in [
-            "computer.read_state",
-            "computer.press_element",
-            "computer.press_point",
-            "computer.write_text",
-            "computer.type",
-            "computer.keys",
-            "computer.open_app",
-        ] {
-            for reply in [terminal, &fronted, &restore_failed] {
-                validate_capability_result(capability, reply)
-                    .unwrap_or_else(|error| panic!("{capability}: {reply}: {error}"));
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn management_envelope_replies_and_counts_worker_until_it_really_ends() {
-        let mut planes = crate::tests::management_bound_planes(1, 1);
-        let (ready, started) = tokio::sync::oneshot::channel();
-        let (finish, ended) = tokio::sync::oneshot::channel();
-        let inputs = std::sync::Mutex::new(Some((ready, ended)));
-        planes.route_test_handler = Some(Arc::new(move || {
-            let (ready, ended) = inputs.lock().unwrap().take().unwrap();
-            Box::pin(async move {
-                let terminal = TerminalArbiter::current().unwrap();
-                terminal.set_step(CallStep::Dispatch);
-                assert!(terminal.gate.begin_mutation());
-                ready.send(()).unwrap();
-                ended.await.unwrap();
-                assert!(!terminal.gate.begin_mutation());
-            })
-        }));
-        let (tx, mut rx) = mpsc::channel(8);
-        let arrival = tokio::time::Instant::now();
-        let (envelope_ms, reply_ms) = route_limits(&request(), &planes);
-        handle_frame(request(), &tx, &planes).await.unwrap();
-        started.await.unwrap();
-        tokio::time::advance(Duration::from_millis(envelope_ms)).await;
-        let reply = rx.recv().await.unwrap();
-        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(reply["outcome"], "dispatch_outcome_unknown");
-        assert_eq!(reply["detail"]["step"], "dispatch");
-        assert!(arrival.elapsed() <= Duration::from_millis(reply_ms));
-        let ModuleControlResponse::HealthCheck {
-            status,
-            metrics: Some(metrics),
-            ..
-        } = planes.health.report()
-        else {
-            panic!("health report")
-        };
-        assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
-        assert_eq!(metrics["detachedWorkers"], 1);
-        assert_eq!(metrics["inFlightActions"], 0);
-        finish.send(()).unwrap();
-        while planes.health.detached_workers() != 0 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            rx.try_recv().is_err(),
-            "late completion sent a second terminal"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn envelope_expiry_names_each_phase_through_production_route() {
-        for step in [
-            CallStep::Admission,
-            CallStep::Queue,
-            CallStep::Consent,
-            CallStep::Preflight,
-            CallStep::Dispatch,
-        ] {
-            let mut planes = crate::tests::management_bound_planes(1, 1);
-            let (ready, started) = tokio::sync::oneshot::channel();
-            let (finish, finished) = tokio::sync::oneshot::channel();
-            let input = std::sync::Mutex::new(Some((ready, finished)));
-            planes.route_test_handler = Some(Arc::new(move || {
-                let (ready, finished) = input.lock().unwrap().take().unwrap();
-                Box::pin(async move {
-                    let terminal = TerminalArbiter::current().unwrap();
-                    terminal.set_step(step);
-                    ready.send(()).unwrap();
-                    let _ = finished.await;
-                    assert!(!terminal.gate.begin_mutation());
-                })
-            }));
-            let (envelope_ms, reply_ms) = route_limits(&request(), &planes);
-            let arrival = tokio::time::Instant::now();
-            let (tx, mut rx) = mpsc::channel(8);
-            handle_frame(request(), &tx, &planes).await.unwrap();
-            started.await.unwrap();
-            tokio::time::advance(Duration::from_millis(envelope_ms)).await;
-            let reply = rx.recv().await.unwrap();
-            let body: Value = serde_json::from_slice(&reply.body).unwrap();
-            assert_eq!(body["outcome"], "action_deadline_exceeded");
-            assert_eq!(body["detail"]["step"], step.name());
-            assert_eq!(body["detail"]["dispatched"], false);
-            browser::validate_browser_result(management::CAPTURE_LOGIN, &body).unwrap();
-            assert!(arrival.elapsed() <= Duration::from_millis(reply_ms));
-            finish.send(()).unwrap();
-            while planes.health.detached_workers() != 0 {
-                tokio::task::yield_now().await;
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cancel_close_and_drain_after_dispatch_keep_one_unknown_terminal() {
-        for cause in [
-            TerminalCause::Cancelled,
-            TerminalCause::RouteClosed,
-            TerminalCause::Draining,
-        ] {
-            let mut planes = crate::tests::management_bound_planes(1, 1);
-            let (ready, started) = tokio::sync::oneshot::channel();
-            let (finish, finished) = tokio::sync::oneshot::channel();
-            let input = std::sync::Mutex::new(Some((ready, finished)));
-            planes.route_test_handler = Some(Arc::new(move || {
-                let (ready, finished) = input.lock().unwrap().take().unwrap();
-                Box::pin(async move {
-                    let terminal = TerminalArbiter::current().unwrap();
-                    terminal.set_step(CallStep::Dispatch);
-                    assert!(terminal.gate.begin_mutation());
-                    ready.send(()).unwrap();
-                    let _ = finished.await;
-                    assert!(!terminal.gate.begin_mutation());
-                })
-            }));
-            let (tx, mut rx) = mpsc::channel(8);
-            handle_frame(request(), &tx, &planes).await.unwrap();
-            started.await.unwrap();
-            handle_frame(stop_frame(cause), &tx, &planes).await.unwrap();
-            let reply = rx.recv().await.unwrap();
-            let body: Value = serde_json::from_slice(&reply.body).unwrap();
-            assert_eq!(body["outcome"], "dispatch_outcome_unknown");
-            assert_eq!(body["detail"]["reason"], cause.name());
-            assert_eq!(planes.health.detached_workers(), 1);
-            finish.send(()).unwrap();
-            while planes.health.detached_workers() != 0 {
-                tokio::task::yield_now().await;
-            }
-            assert!(rx.try_recv().is_err());
-        }
-    }
-
-    fn stop_frame(cause: TerminalCause) -> Frame {
-        match cause {
-            TerminalCause::Cancelled => frame(FrameType::Cancel, 1, Vec::new()),
-            TerminalCause::RouteClosed => frame(FrameType::Goodbye, 0, Vec::new()),
-            TerminalCause::Draining => Frame::build_with_version(
-                PROTOCOL_VERSION,
-                FrameType::Push,
-                control_flags(),
-                0,
-                0,
-                0,
-                serde_json::to_vec(
-                    &json!({"op":"module.draining","reason":"restart","deadline_ms":123}),
-                )
-                .unwrap(),
-            )
-            .unwrap(),
-            TerminalCause::Deadline => unreachable!(),
-        }
-    }
-
-    struct NeverWriter;
-    impl AsyncWrite for NeverWriter {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            Poll::Pending
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Pending
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn successful_enqueue_is_not_delivery_and_never_writer_fails_connection() {
-        let planes = crate::tests::management_bound_planes(1, 1);
-        let deadlines = Arc::clone(&planes.egress_deadlines);
-        let (mut peer, mut reader) = tokio::io::duplex(64 * 1024);
-        write_frame(&mut peer, &hello_ack()).await.unwrap();
-        write_frame(&mut peer, &request()).await.unwrap();
-        let config = ModuleConfig {
-            connection_file_path: PathBuf::new(),
-            module_id: "egress-test".into(),
-            health: HealthConfig::DEFAULT,
-            agent_cursor: false,
-            browser: BrowserSurface::NotConfigured,
-        };
-        let arrival = tokio::time::Instant::now();
-        let (_, reply_ms) = route_limits(&request(), &planes);
-        let result = run_connection(&mut reader, NeverWriter, &config, planes).await;
-        assert!(
-            matches!(result, Err(ModuleError::Message(message)) if message.contains("terminal delivery deadline"))
-        );
-        assert_eq!(arrival.elapsed(), Duration::from_millis(reply_ms));
-        assert_eq!(deadlines.pending.lock().unwrap().len(), 1);
-    }
-
-    struct MeteredWriter {
-        rate: u64,
-        waiting: Option<Pin<Box<tokio::time::Sleep>>>,
-        bytes: Arc<std::sync::atomic::AtomicU64>,
-        flushed: Arc<std::sync::atomic::AtomicU64>,
-        flushes: Arc<std::sync::atomic::AtomicUsize>,
-        start: tokio::time::Instant,
-        flush_time: Duration,
-    }
-    impl MeteredWriter {
-        fn new(rate: u64) -> Self {
-            Self {
-                rate,
-                waiting: None,
-                bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                flushed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                start: tokio::time::Instant::now(),
-                flush_time: Duration::ZERO,
-            }
-        }
-        fn wait_until(&mut self, cx: &mut Context<'_>, end: tokio::time::Instant) -> Poll<()> {
-            let sleep = self
-                .waiting
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(end)));
-            if sleep.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-            self.waiting = None;
-            Poll::Ready(())
-        }
-    }
-    impl AsyncWrite for MeteredWriter {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            let bytes = self.bytes.load(std::sync::atomic::Ordering::SeqCst) + buf.len() as u64;
-            let end = self.start
-                + self.flush_time
-                + Duration::from_nanos((bytes * 1_000_000_000).div_ceil(self.rate));
-            if self.wait_until(cx, end).is_pending() {
-                return Poll::Pending;
-            }
-            self.bytes
-                .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::SeqCst);
-            Poll::Ready(Ok(buf.len()))
-        }
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            let bytes = self.bytes.load(std::sync::atomic::Ordering::SeqCst);
-            let flush_time = self.flush_time + Duration::from_millis(budgets::EGRESS_FLUSH_MS);
-            let end = self.start
-                + flush_time
-                + Duration::from_nanos((bytes * 1_000_000_000).div_ceil(self.rate));
-            if self.wait_until(cx, end).is_pending() {
-                return Poll::Pending;
-            }
-            self.flush_time = flush_time;
-            self.flushed.store(
-                self.bytes.load(std::sync::atomic::Ordering::SeqCst),
-                std::sync::atomic::Ordering::SeqCst,
-            );
-            self.flushes
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Poll::Ready(Ok(()))
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn continuous_producers_cannot_defer_flush_past_one_buffer() {
-        let deadlines = Arc::new(ConnectionDeadlines::default());
-        let (tx, rx) = mpsc::channel(EGRESS_BUFFER);
-        let writer = MeteredWriter::new(budgets::EGRESS_MIN_BYTES_PER_S);
-        let bytes = Arc::clone(&writer.bytes);
-        let flushed = Arc::clone(&writer.flushed);
-        let flushes = Arc::clone(&writer.flushes);
-        let message = frame(FrameType::Push, 2, vec![0; 8192]);
-        let frame_bytes = subc_protocol::HEADER_LEN as u64 + message.body.len() as u64;
-        for _ in 0..EGRESS_BUFFER {
-            tx.send(message.clone()).await.unwrap();
-        }
-        let producer = tokio::spawn(async move {
-            loop {
-                if tx.send(message.clone()).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let job = tokio::spawn(drain_writer(writer, rx, deadlines));
-        while flushes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            tokio::time::advance(Duration::from_millis(1)).await;
-            if flushes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                assert!(
-                    bytes.load(std::sync::atomic::Ordering::SeqCst)
-                        <= EGRESS_BUFFER as u64 * frame_bytes,
-                    "writer passed a full batch without flushing"
-                );
-            }
-        }
-        assert_eq!(
-            flushed.load(std::sync::atomic::Ordering::SeqCst),
-            EGRESS_BUFFER as u64 * frame_bytes
-        );
-        job.abort();
-        producer.abort();
-        let _ = job.await;
-        let _ = producer.await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn maximum_frames_at_throughput_floor_deliver_within_egress_budget() {
-        let deadlines = Arc::new(ConnectionDeadlines::default());
-        let (tx, rx) = mpsc::channel(EGRESS_BUFFER);
-        let arrival = tokio::time::Instant::now();
-        let writer = MeteredWriter::new(budgets::EGRESS_MIN_BYTES_PER_S);
-        let flushed = Arc::clone(&writer.flushed);
-        let job = tokio::spawn(drain_writer(writer, rx, Arc::clone(&deadlines)));
-        // Use real maximum-size frame bodies; the writer charges actual bytes,
-        // including transport framing, rather than a scaled timing surrogate.
-        for _ in 0..2 * EGRESS_BUFFER - 1 {
-            tx.send(frame(
-                FrameType::Push,
-                2,
-                vec![0; subc_protocol::MAX_FRAME_BODY_LEN as usize],
-            ))
-            .await
-            .unwrap();
-        }
-        let end = arrival + Duration::from_millis(budgets::EGRESS_SEND_MS);
-        deadlines.arm((1, 1, 1), end);
-        tx.send(frame(
-            FrameType::Response,
-            1,
-            vec![0; subc_protocol::MAX_FRAME_BODY_LEN as usize],
-        ))
-        .await
-        .unwrap();
-        let delivered = async {
-            loop {
-                let changed = deadlines.changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if deadlines.pending.lock().unwrap().is_empty() {
-                    break;
-                }
-                changed.await;
-            }
-        };
-        tokio::select! {
-            biased;
-            _ = delivered => {},
-            _ = deadlines.expired() => panic!("floor-rate peer lost its delivery deadline at {:?}; flushed {}", arrival.elapsed(), flushed.load(std::sync::atomic::Ordering::SeqCst)),
-        }
-        assert!(arrival.elapsed() <= Duration::from_millis(budgets::EGRESS_SEND_MS));
-        assert_eq!(
-            flushed.load(std::sync::atomic::Ordering::SeqCst),
-            2 * EGRESS_BUFFER as u64
-                * (subc_protocol::HEADER_LEN as u64 + subc_protocol::MAX_FRAME_BODY_LEN as u64)
-        );
-        job.abort();
-        let _ = job.await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn below_floor_and_waiting_producers_fail_connection_by_deadline() {
-        let planes = crate::tests::management_bound_planes(1, 1);
-        let deadlines = Arc::clone(&planes.egress_deadlines);
-        let (mut peer, mut reader) = tokio::io::duplex(64 * 1024);
-        write_frame(&mut peer, &hello_ack()).await.unwrap();
-        let (_, reply_ms) = route_limits(&request(), &planes);
-        for corr in 1..=3 * EGRESS_BUFFER as u64 {
-            let mut request = request();
-            request.header.corr = corr;
-            write_frame(&mut peer, &request).await.unwrap();
-        }
-        let config = ModuleConfig {
-            connection_file_path: PathBuf::new(),
-            module_id: "egress-test".into(),
-            health: HealthConfig::DEFAULT,
-            agent_cursor: false,
-            browser: BrowserSurface::NotConfigured,
-        };
-        let arrival = tokio::time::Instant::now();
-        // One byte per second is below the declared floor and leaves more than
-        // two channel buffers' worth of independent route senders suspended.
-        let writer = MeteredWriter::new(1);
-        let flushed = Arc::clone(&writer.flushed);
-        let result = run_connection(&mut reader, writer, &config, planes).await;
-        assert!(
-            matches!(result, Err(ModuleError::Message(message)) if message.contains("terminal delivery deadline"))
-        );
-        assert_eq!(arrival.elapsed(), Duration::from_millis(reply_ms));
-        assert!(deadlines.pending.lock().unwrap().len() > 2 * EGRESS_BUFFER);
-        assert_eq!(flushed.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-}
+mod arbiter_egress_tests;
 
 #[cfg(test)]
 mod terminal_suffix_tests {
@@ -3724,6 +2890,7 @@ mod restore_slot_tests {
         requested_at: Vec<std::time::Instant>,
         focus_delay: Option<Duration>,
         focus_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        before_native_restore: Option<Box<dyn FnOnce() + Send>>,
         #[cfg(target_os = "linux")]
         x11: bool,
         /// Release and restore steps in the order they happened.
@@ -3747,6 +2914,7 @@ mod restore_slot_tests {
             requested_at: Vec::new(),
             focus_delay: None,
             focus_gate: None,
+            before_native_restore: None,
             #[cfg(target_os = "linux")]
             x11: false,
             log: Vec::new(),
@@ -3838,6 +3006,17 @@ mod restore_slot_tests {
                 screen.frontmost = Some(pid);
             }
             true
+        }
+        fn request_front_while(
+            &mut self,
+            pid: u32,
+            check: &mut dyn cerebellum_computer::platform::RestoreWriteCheck,
+        ) -> bool {
+            let before = self.0.lock().unwrap().before_native_restore.take();
+            if let Some(before) = before {
+                before();
+            }
+            check.permit() && self.request_front(pid)
         }
         fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
             self.0.lock().unwrap().snapshot
@@ -4003,6 +3182,15 @@ mod restore_slot_tests {
         recorder: &Arc<tokio::sync::Notify>,
         suppress: bool,
     ) -> Planes {
+        late_reply_fixture_with_unwind(shared, recorder, suppress, false)
+    }
+
+    fn late_reply_fixture_with_unwind(
+        shared: &SharedScreen,
+        recorder: &Arc<tokio::sync::Notify>,
+        suppress: bool,
+        unwind: bool,
+    ) -> Planes {
         let inputs = Mutex::new(Some((Arc::clone(shared), Arc::clone(recorder))));
         let mut planes = crate::tests::management_bound_planes(1, 1);
         planes.route_test_handler = Some(Arc::new(move || {
@@ -4025,6 +3213,10 @@ mod restore_slot_tests {
                     RestoreStatus::Failed { .. }
                 ));
                 assert!(shared.lock().unwrap().requests.is_empty());
+                assert!(
+                    !unwind,
+                    "injected route worker unwind after its restore decision"
+                );
                 let (ty, body) = if suppress {
                     // A route closed before dispatch owes no response.
                     (FrameType::Error, br#"{"outcome":"route_closed"}"#.to_vec())
@@ -4079,7 +3271,11 @@ mod restore_slot_tests {
 
     #[tokio::test]
     async fn a_queued_terminal_reply_does_not_start_the_late_restore_until_flushed() {
-        assert_restore_waits_for_flush(screen(true), "the restore was handed off").await;
+        assert_restore_waits_for_flush(
+            screen(true),
+            crate::computer::dispatch::LATE_RESTORE_REMEDY,
+        )
+        .await;
     }
 
     #[cfg(target_os = "linux")]
@@ -4161,7 +3357,11 @@ mod restore_slot_tests {
         let shared = screen(true);
         let recorder = Arc::new(tokio::sync::Notify::new());
         let planes = late_reply_fixture(&shared, &recorder, false);
-        let (writer, flushed, _) = queue_late_reply(&planes).await;
+        let (writer, flushed, reply) = queue_late_reply(&planes).await;
+        assert_eq!(
+            reply["remedy"],
+            crate::computer::dispatch::LATE_RESTORE_REMEDY
+        );
         let stall = budgets::LATE_ACTIVATION_WATCH_MS - crate::computer::dispatch::RESTORE_WAIT_MS;
         shared.lock().unwrap().now = stall;
         tokio::time::advance(Duration::from_millis(stall)).await;
@@ -4187,6 +3387,78 @@ mod restore_slot_tests {
             "flush launched a watcher after the stall cleanup had claimed the restore"
         );
         assert_eq!(shared.lock().unwrap().requests, [PREVIOUS]);
+    }
+
+    #[tokio::test]
+    async fn a_late_restore_rechecks_its_deadline_at_the_native_write() {
+        assert_late_native_write_is_refused(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_late_restore_rechecks_cancel_at_the_native_write() {
+        assert_late_native_write_is_refused(false).await;
+    }
+
+    async fn assert_late_native_write_is_refused(expire: bool) {
+        let shared = screen(true);
+        let recorder = Arc::new(tokio::sync::Notify::new());
+        let planes = late_reply_fixture(&shared, &recorder, false);
+        let namespace = planes.cancellations.namespace();
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let at_write = Arc::clone(&reached);
+        {
+            let mut screen = shared.lock().unwrap();
+            if expire {
+                screen.now = budgets::LATE_ACTIVATION_WATCH_MS - 1_000;
+            }
+            screen.before_native_restore = Some(Box::new(move || {
+                at_write.store(true, SeqCst);
+                if expire {
+                    // This is native preparation after the watch admitted
+                    // the attempt; the fake host clock does not advance here.
+                    std::thread::sleep(Duration::from_millis(1_050));
+                } else {
+                    cancel_late_fronting_request(namespace, (1, 1, 1));
+                }
+            }));
+        }
+        let (tx, rx) = mpsc::channel(8);
+        let writer = tokio::spawn(crate::egress::drain_writer(
+            tokio::io::sink(),
+            rx,
+            Arc::clone(&planes.egress_deadlines),
+        ));
+        handle_frame(request(), &tx, &planes).await.unwrap();
+        drop(tx);
+        tokio::time::timeout(crate::test_support::HANG_GUARD, recorder.notified())
+            .await
+            .unwrap();
+        assert!(
+            reached.load(SeqCst),
+            "the watch must reach its native permit check"
+        );
+        assert!(
+            shared.lock().unwrap().requests.is_empty(),
+            "the final check must refuse the restore write"
+        );
+        writer.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unwinding_route_worker_still_hands_an_expired_restore_to_the_watch() {
+        let shared = screen(true);
+        let recorder = Arc::new(tokio::sync::Notify::new());
+        let planes = late_reply_fixture_with_unwind(&shared, &recorder, false, true);
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_frame(request(), &tx, &planes).await.unwrap();
+        tokio::time::timeout(crate::test_support::HANG_GUARD, recorder.notified())
+            .await
+            .unwrap();
+        assert_eq!(shared.lock().unwrap().requests, [PREVIOUS]);
+        assert!(
+            rx.try_recv().is_err(),
+            "the worker sent no terminal reply before unwinding"
+        );
     }
 
     #[test]
@@ -4338,12 +3610,9 @@ mod restore_slot_tests {
         assert_eq!(reply["outcome"], "restore_failed");
         assert_eq!(reply["fronting"]["restore"], "failed");
         assert_eq!(reply["effect_status"], "effect_indeterminate");
-        assert!(
-            reply["remedy"]
-                .as_str()
-                .unwrap()
-                .contains("restore was handed off"),
-            "{reply}"
+        assert_eq!(
+            reply["remedy"],
+            crate::computer::dispatch::LATE_RESTORE_REMEDY
         );
         let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
         while releases.load(SeqCst) == 0 && std::time::Instant::now() < end {
@@ -4358,7 +3627,7 @@ mod restore_slot_tests {
     }
 
     #[test]
-    fn a_missed_deadline_is_disclosed_as_handed_off_only_once_the_watch_holds_it() {
+    fn a_missed_deadline_uses_historical_wording_before_and_after_the_watch_takes_it() {
         let shared = screen(true);
         let releases = Arc::new(AtomicUsize::new(0));
         let terminal = TerminalArbiter::new(request());
@@ -4387,16 +3656,16 @@ mod restore_slot_tests {
             cell.disclose(&mut reply, decided);
             reply["remedy"].as_str().unwrap().to_owned()
         };
-        let before = remedy(&cell);
-        assert!(
-            !before.contains("handed off") && before.contains("still running"),
-            "a known miss the watch does not hold yet is not a handoff: {before}"
+        assert!(!cell.inner().watch_holds);
+        assert_eq!(
+            remedy(&cell),
+            crate::computer::dispatch::LATE_RESTORE_REMEDY
         );
         drop(hold);
-        let after = remedy(&cell);
-        assert!(
-            after.contains("restore was handed off"),
-            "the watch holds it now: {after}"
+        assert!(cell.inner().watch_holds);
+        assert_eq!(
+            remedy(&cell),
+            crate::computer::dispatch::LATE_RESTORE_REMEDY
         );
     }
 
@@ -5225,7 +4494,7 @@ mod restore_slot_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_write_refused_at_its_deadline_is_disclosed_as_handed_off_once_the_watch_holds_it() {
+    async fn a_write_refused_at_its_deadline_keeps_historical_wording_after_cancel() {
         let shared = screen(true);
         let releases = Arc::new(AtomicUsize::new(0));
         let mut planes = crate::tests::management_bound_planes(1, 1);
@@ -5287,11 +4556,7 @@ mod restore_slot_tests {
         let reply: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply["outcome"], "restore_failed");
         let remedy = reply["remedy"].as_str().unwrap();
-        assert!(
-            remedy.contains("restore was handed off"),
-            "a known miss the watch holds is disclosed as a handoff: {remedy}"
-        );
-        assert!(!remedy.contains("still running"), "{remedy}");
+        assert_eq!(remedy, crate::computer::dispatch::LATE_RESTORE_REMEDY);
         let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
         while releases.load(SeqCst) == 0 {
             assert!(

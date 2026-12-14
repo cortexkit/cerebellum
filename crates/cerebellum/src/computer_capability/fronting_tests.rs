@@ -474,6 +474,7 @@ struct ScreenState {
     late_watch_after_ms: u64,
     coverage_start_ms: u64,
     restore_started: Option<Arc<tokio::sync::Notify>>,
+    panic_in_restore_focus: bool,
     restore_until: Option<Arc<std::sync::atomic::AtomicBool>>,
     picture_read_ms: u64,
     after_picture_bracket: Option<support::DeskHook>,
@@ -582,6 +583,7 @@ impl Screen {
                     + cerebellum_computer::dispatch::RESTORE_WAIT_MS,
                 coverage_start_ms: 0,
                 restore_started: None,
+                panic_in_restore_focus: false,
                 restore_until: None,
                 measured_restore_ms: Some(0),
                 log: Vec::new(),
@@ -735,6 +737,14 @@ impl FrontingRestoreHost for FakeRestore {
         self.0.advance(milliseconds);
     }
     fn frontmost_pid(&mut self) -> Option<u32> {
+        let panic = {
+            let mut state = self.0.state();
+            if state.panic_in_restore_focus {
+                state.log.push("restore focus read".into());
+            }
+            state.panic_in_restore_focus
+        };
+        assert!(!panic, "injected panic in restore focus read");
         self.0.frontmost()
     }
     fn request_front(&mut self, pid: u32) -> bool {
@@ -1595,6 +1605,76 @@ fn under_terminal() -> Arc<crate::TerminalArbiter> {
         )
         .unwrap(),
     ))
+}
+
+async fn restore_parts(lock: &FrontingLock) -> ObligationParts {
+    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose};
+    ObligationParts {
+        terminal: under_terminal(),
+        lock: Some(Box::new(
+            lock.take(&crate::CancelHandle::pending()).await.unwrap(),
+        )),
+        target_name: "Mail".into(),
+        mode: FrontingMode::Background,
+        purpose: FrontingPurpose::NeedsFront,
+        restore_fallback: true,
+    }
+}
+
+async fn generic_restore_cell(
+    lock: &FrontingLock,
+    screen: &Screen,
+) -> Arc<crate::terminal_arbiter::RestoreCell> {
+    let (cell, bound) = restore_parts(lock)
+        .await
+        .register(
+            PREVIOUS,
+            TARGET,
+            Box::new(FakeRestore(screen.clone())),
+            None,
+        )
+        .unwrap();
+    assert!(bound);
+    assert!(cell.begin_front_attempt(0));
+    cell.front_attempt_returned();
+    cell.front_confirmed();
+    cell
+}
+
+#[tokio::test]
+async fn generic_restore_forgoes_if_the_scoped_thread_cannot_start() {
+    let desk = mail_desk();
+    let screen = Screen::new(&desk);
+    screen.state().panic_in_restore_focus = true;
+    let lock = FrontingLock::isolated();
+    let cell = generic_restore_cell(&lock, &screen).await;
+    REFUSE_NEXT_RESTORE_THREAD.set(true);
+    let failed = RestoreStatus::Failed {
+        left_in_front: Some(TARGET),
+    };
+    assert_eq!(decide_with_restore_budget(&cell).restore, failed);
+    assert_eq!(cell.decided().map(|d| d.restore), Some(failed));
+    assert!(!lock.held());
+    assert!(
+        screen.state().log.is_empty(),
+        "the restore must not run inline"
+    );
+}
+
+#[tokio::test]
+async fn generic_restore_forgoes_if_its_thread_panics_after_claiming_the_host() {
+    let desk = mail_desk();
+    let screen = Screen::new(&desk);
+    screen.state().panic_in_restore_focus = true;
+    let lock = FrontingLock::isolated();
+    let cell = generic_restore_cell(&lock, &screen).await;
+    let failed = RestoreStatus::Failed {
+        left_in_front: Some(TARGET),
+    };
+    assert_eq!(decide_with_restore_budget(&cell).restore, failed);
+    assert_eq!(cell.decided().map(|d| d.restore), Some(failed));
+    assert!(!lock.held());
+    assert_eq!(screen.state().log, ["restore focus read"]);
 }
 
 /// Foreground mode: a read of an application in the background brings it to

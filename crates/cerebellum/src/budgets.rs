@@ -76,9 +76,9 @@ pub const RESTORE_PREPARATION_RESERVE_MS: u64 = 50;
 /// Extra room above a measured preparation for variation in caller-side work.
 pub const RESTORE_PREPARATION_SLACK_MS: u64 = 10;
 /// The most the restore reserve starts early: half the bracket, to leave
-/// time to act. Two named exceptions can leave the target in front past the
-/// bound. A key release unsettled at the deadline holds the restore until it
-/// settles confirmed. Uncapped work can stall: window-server setup and focus,
+/// time to act. A key release unsettled at the deadline holds the restore
+/// until it settles confirmed. In-flight work may overrun the reserve or
+/// deadline, including window-server setup and focus,
 /// listing or visibility reads; event posts, auth preparation and
 /// `AXIsProcessTrusted`; a process lookup; capture or a pixel copy while
 /// holding the lock the caller needs to mark the capture `abandoned` on

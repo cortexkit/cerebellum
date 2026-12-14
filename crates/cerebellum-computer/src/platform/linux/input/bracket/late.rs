@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 /// The remedy for a restore handed to the late watch after the target was
 /// confirmed in front or the return request was already sent.
-pub const HANDED_OFF_REMEDY: &str = "The switch back may still finish after this reply, so check which window is in front before sending more keys.";
+pub const HANDED_OFF_REMEDY: &str = crate::dispatch::LATE_RESTORE_REMEDY;
 
 pub struct X11RestoreDecision {
     pub outcome: RestoreOutcome,

@@ -90,6 +90,65 @@ struct Served {
     management: Arc<crate::management::ManagementPlane>,
 }
 
+#[tokio::test]
+async fn windows_picture_restore_panic_completes_the_claimed_obligation() {
+    use super::super::{
+        read_image::ImageReadTrace,
+        read_image_background::{capture, PicturePlan},
+    };
+    use cerebellum_computer::dispatch::RestoreStatus;
+
+    let desk = mail_desk();
+    let screen = Screen::new(&desk);
+    screen.state().panic_in_restore_focus = true;
+    let lock = FrontingLock::isolated();
+    let mut plan = PicturePlan::new(Instant::now() + Duration::from_secs(2), Some(Ok(())));
+    plan.prepare(Ok(restore_parts(&lock).await));
+    let hooks = plan.hooks_for_test();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let trace = ImageReadTrace {
+        evidence: Default::default(),
+        withholding: Default::default(),
+        fronting_bound_ms: Default::default(),
+        background_fronting: Default::default(),
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        capture(
+            PictureBackend(
+                Reading::Missing(ImageUnavailable::CaptureFailed),
+                Arc::clone(&attempts),
+            ),
+            &support::grant(),
+            &plan,
+            None,
+            None,
+            &trace,
+            &|| FakeDriver {
+                screen: screen.clone(),
+                hooks: None,
+                pointer_guard: None,
+            },
+        )
+    }));
+    assert_eq!(
+        screen.state().log,
+        ["front:4242", "read", "restore focus read"]
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let cell = hooks.cell().expect("picture registered the restore");
+    assert!(
+        matches!(
+            cell.decided().map(|d| d.restore),
+            Some(RestoreStatus::Failed {
+                left_in_front: Some(TARGET)
+            })
+        ),
+        "the restore must record a decision after taking the host"
+    );
+    assert!(!lock.held(), "the live cell must release the fronting lock");
+    assert!(matches!(result, Ok(Err(ImageUnavailable::RestoreFailed))));
+}
+
 async fn read<S: cerebellum_core::journal::JournalStorage + Send + 'static>(
     reading: Reading,
     argument: Option<bool>,

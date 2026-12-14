@@ -129,14 +129,15 @@ pub(super) fn bracket_foreground_detail(observed: Option<Option<u32>>) -> String
     }
 }
 
-pub(super) fn expiry_handed_off(reply: &Value, bound_ms: u64) -> bool {
+pub(super) fn expiry_reported_for_late_cleanup(reply: &Value, bound_ms: u64) -> bool {
     reply["fronting"]["fronted"] == true
         && reply["outcome"] == "restore_failed"
         && reply["fronting"]["restore"] == "failed"
         && reply["interval_ms"].as_u64().is_some_and(|ms| ms > bound_ms)
-        // The reply includes this sentence only once the late watch owns the restore.
+        // The reply records the earlier restore result. A separate cleanup
+        // record confirms whether cleanup finished.
         && reply["remedy"].as_str().is_some_and(|remedy| {
-            remedy.contains("The first restore request missed its deadline; the restore was handed off")
+            remedy.contains(cerebellum_computer::dispatch::LATE_RESTORE_REMEDY)
         })
 }
 
@@ -354,28 +355,33 @@ mod tests {
     }
 
     #[test]
-    fn windows_desk_bracket_expiry_requires_a_missed_deadline_handoff_not_early_restore() {
+    fn windows_desk_bracket_expiry_requires_a_missed_deadline_and_late_cleanup_remedy() {
         let reply = serde_json::json!({
             "fronting": {"fronted": true, "restore": "failed"},
             "interval_ms": 679,
             "outcome": "restore_failed",
             "stop": "None",
-            "remedy": "desk fixture was left in front. The first restore request missed its deadline; the restore was handed off to a short-lived watcher."
+            "remedy": cerebellum_computer::dispatch::LATE_RESTORE_REMEDY
         });
-        assert!(expiry_handed_off(&reply, 500), "run 22 reached the handoff");
+        assert!(expiry_reported_for_late_cleanup(&reply, 500));
 
         let mut no_handoff = reply.clone();
-        no_handoff["remedy"] = serde_json::json!("Restore cleanup is still running; if its first request misses the deadline, a short-lived watcher can retry.");
-        assert!(!expiry_handed_off(&no_handoff, 500));
+        no_handoff["remedy"] = serde_json::json!(
+            "Mail was left in front; switch back to the application you were using"
+        );
+        assert!(!expiry_reported_for_late_cleanup(&no_handoff, 500));
 
         let mut early = reply.clone();
         early["fronting"]["restore"] = serde_json::json!("restored");
-        assert!(!expiry_handed_off(&early, 500));
-        assert!(!expiry_handed_off(&reply, 679), "no measured overrun");
+        assert!(!expiry_reported_for_late_cleanup(&early, 500));
+        assert!(
+            !expiry_reported_for_late_cleanup(&reply, 679),
+            "no measured overrun"
+        );
 
         let mut unfronted = reply;
         unfronted["fronting"]["fronted"] = false.into();
-        assert!(!expiry_handed_off(&unfronted, 500));
+        assert!(!expiry_reported_for_late_cleanup(&unfronted, 500));
     }
 
     #[test]

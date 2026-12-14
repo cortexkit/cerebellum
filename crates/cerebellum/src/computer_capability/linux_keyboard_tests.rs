@@ -17,7 +17,7 @@ fn client_extents(x: &x11::Connection, xid: u32) -> (i32, i32, i32, i32) {
 
 /// The handed-off remedy, written out here so a change to the product
 /// wording fails these tests.
-const HANDED_OFF: &str = "The switch back may still finish after this reply, so check which window is in front before sending more keys.";
+const HANDED_OFF: &str = "The previous app wasn't fully restored during the action. Browser and Computer Use makes one more attempt when the person isn't using the computer, and it may already be done. Check which app is in front before sending more input.";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a private Xvfb display"]
 async fn native_x11_keyboard_matrix() {

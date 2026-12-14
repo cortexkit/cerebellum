@@ -471,7 +471,7 @@ async fn a_resumed_continuation_leaves_no_delivery_deadline_on_the_live_connecti
         tokio::time::timeout(HANG_GUARD, async {
             let delivering = || {
                 let pending = planes.egress_deadlines.pending.lock().unwrap();
-                pending.keys().any(|request| request.2 == *corr)
+                pending.keys().any(|delivery| delivery.request.2 == *corr)
             };
             while delivering() {
                 tokio::task::yield_now().await;

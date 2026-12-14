@@ -1,5 +1,6 @@
 //! Request delivery deadlines and bounded write-and-flush batches.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -12,7 +13,17 @@ use crate::ability_catalog::marker_watch::Triggers;
 use crate::budgets::EGRESS_SEND_MS;
 use crate::{write_frame, ModuleError, EGRESS_BUFFER};
 
+mod attachment;
+mod flush_receipt;
+use attachment::{Attachments, TerminalDelivery};
+pub(crate) use flush_receipt::{flush_receipt, FlushAck, FlushReceipt};
+
 pub(crate) type RequestId = (u16, u32, u64);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DeliveryId {
+    pub(crate) request: RequestId,
+    generation: u64,
+}
 
 pub(crate) fn request_id(frame: &Frame) -> RequestId {
     (frame.header.channel, frame.header.epoch, frame.header.corr)
@@ -20,23 +31,17 @@ pub(crate) fn request_id(frame: &Frame) -> RequestId {
 
 #[derive(Default)]
 pub(crate) struct ConnectionDeadlines {
-    pub(crate) pending: std::sync::Mutex<std::collections::BTreeMap<RequestId, PendingDelivery>>,
+    pub(crate) pending: std::sync::Mutex<std::collections::BTreeMap<DeliveryId, PendingDelivery>>,
     pub(crate) changed: tokio::sync::Notify,
+    next: AtomicU64,
     display: OnceLock<Arc<crate::tool_display::Records>>,
-    writer_stopped: std::sync::atomic::AtomicBool,
+    attachments: Attachments,
 }
 
 pub(crate) struct PendingDelivery {
     end: tokio::time::Instant,
     display_read: Option<DisplayReadReply>,
     ready_prefetch: Option<([u8; 32], Arc<Triggers>)>,
-    reply_flush: Option<ReplyFlush>,
-}
-
-struct ReplyFlush {
-    ty: FrameType,
-    body_digest: [u8; 32],
-    receipt: tokio::sync::oneshot::Sender<()>,
 }
 
 struct DisplayReadReply {
@@ -54,36 +59,44 @@ impl ConnectionDeadlines {
         );
     }
 
-    pub(crate) fn arm(&self, request: RequestId, end: tokio::time::Instant) {
-        self.pending
-            .lock()
-            .unwrap()
-            .entry(request)
-            .or_insert(PendingDelivery {
+    pub(crate) fn arm(&self, request: RequestId, end: tokio::time::Instant) -> DeliveryId {
+        let id = DeliveryId {
+            request,
+            generation: self.next.fetch_add(1, Ordering::Relaxed),
+        };
+        self.pending.lock().unwrap().insert(
+            id,
+            PendingDelivery {
                 end,
                 display_read: None,
                 ready_prefetch: None,
-                reply_flush: None,
-            });
+            },
+        );
         self.changed.notify_waiters();
+        id
     }
 
     /// Keep the confirmation with the delivery deadline, so losing a route
     /// also discards unflushed confirmations. Match the body as arbitration
     /// can replace a reply with a refusal on the same correlation.
     pub(crate) fn track_display_read(&self, reply: &Frame, id: String) {
+        let Some(delivery) =
+            crate::TerminalArbiter::current().and_then(|terminal| terminal.delivery())
+        else {
+            return;
+        };
         let body_digest = Sha256::digest(&reply.body).into();
-        if let Some(pending) = self.pending.lock().unwrap().get_mut(&request_id(reply)) {
+        if let Some(pending) = self.pending.lock().unwrap().get_mut(&delivery) {
             pending.display_read = Some(DisplayReadReply { id, body_digest });
         }
     }
 
-    fn prepare_display_read(&self, frame: &Frame) -> Option<String> {
+    fn prepare_display_read(&self, frame: &Frame, delivery: DeliveryId) -> Option<String> {
         if frame.header.ty != FrameType::Response {
             return None;
         }
         let pending = self.pending.lock().unwrap();
-        let read = pending.get(&request_id(frame))?.display_read.as_ref()?;
+        let read = pending.get(&delivery)?.display_read.as_ref()?;
         let digest: [u8; 32] = Sha256::digest(&frame.body).into();
         (digest == read.body_digest).then(|| read.id.clone())
     }
@@ -91,57 +104,48 @@ impl ConnectionDeadlines {
     // The request worker only queues a response. Arbitration or a write error
     // can still prevent it from being sent, so wake reconciliation after flush.
     pub(crate) fn track_ready_prefetch(&self, reply: &Frame, triggers: Arc<Triggers>) {
-        if let Some(pending) = self.pending.lock().unwrap().get_mut(&request_id(reply)) {
+        let Some(delivery) =
+            crate::TerminalArbiter::current().and_then(|terminal| terminal.delivery())
+        else {
+            return;
+        };
+        if let Some(pending) = self.pending.lock().unwrap().get_mut(&delivery) {
             pending.ready_prefetch = Some((Sha256::digest(&reply.body).into(), triggers));
         }
     }
 
-    fn prepare_ready_prefetch(&self, frame: &Frame) -> Option<Arc<Triggers>> {
+    fn prepare_ready_prefetch(&self, frame: &Frame, delivery: DeliveryId) -> Option<Arc<Triggers>> {
         if frame.header.ty != FrameType::Response {
             return None;
         }
         let pending = self.pending.lock().unwrap();
-        let (expected, triggers) = pending.get(&request_id(frame))?.ready_prefetch.as_ref()?;
+        let (expected, triggers) = pending.get(&delivery)?.ready_prefetch.as_ref()?;
         let digest: [u8; 32] = Sha256::digest(&frame.body).into();
         (digest == *expected).then(|| triggers.clone())
     }
 
     /// Only the finalized terminal frame can acknowledge this receipt.
-    pub(crate) fn track_reply_flush(
+    pub(crate) async fn send_terminal(
         &self,
-        reply: &Frame,
-        receipt: tokio::sync::oneshot::Sender<()>,
-    ) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut pending = self.pending.lock().unwrap();
-        if receipt.is_closed() || self.writer_stopped.load(Relaxed) {
+        writer: &mpsc::Sender<Frame>,
+        frame: Frame,
+        id: Option<DeliveryId>,
+        ack: Option<FlushAck>,
+    ) -> Result<(), ModuleError> {
+        let Some(id) = id else {
+            drop(ack);
+            return crate::send(writer, frame).await;
+        };
+        debug_assert!(terminal_frame(&frame, id.request));
+        self.attachments
+            .send(writer, frame, TerminalDelivery { id, ack })
+            .await
+    }
+
+    pub(crate) fn delivered(&self, requests: &[DeliveryId]) {
+        if requests.is_empty() {
             return;
         }
-        if let Some(delivery) = pending.get_mut(&request_id(reply)) {
-            delivery.reply_flush = Some(ReplyFlush {
-                ty: reply.header.ty,
-                body_digest: Sha256::digest(&reply.body).into(),
-                receipt,
-            });
-        }
-    }
-
-    pub(crate) fn abandon_reply_flush(&self, request: RequestId) {
-        if let Some(delivery) = self.pending.lock().unwrap().get_mut(&request) {
-            delivery.reply_flush.take();
-        }
-    }
-
-    fn prepare_reply_flush(&self, frame: &Frame) -> Option<tokio::sync::oneshot::Sender<()>> {
-        let mut pending = self.pending.lock().unwrap();
-        let delivery = pending.get_mut(&request_id(frame))?;
-        let receipt = delivery.reply_flush.as_ref()?;
-        let digest: [u8; 32] = Sha256::digest(&frame.body).into();
-        (frame.header.ty == receipt.ty && digest == receipt.body_digest)
-            .then(|| delivery.reply_flush.take().unwrap().receipt)
-    }
-
-    pub(crate) fn delivered(&self, requests: &[RequestId]) {
         let mut pending = self.pending.lock().unwrap();
         for request in requests {
             pending.remove(request);
@@ -197,52 +201,56 @@ struct WriterLifetime(Arc<ConnectionDeadlines>);
 
 impl Drop for WriterLifetime {
     fn drop(&mut self) {
-        let mut pending = self.0.pending.lock().unwrap();
-        self.0
-            .writer_stopped
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        for delivery in pending.values_mut() {
-            delivery.reply_flush.take();
-        }
+        self.0.attachments.stop();
     }
 }
 
+struct WriterQueue {
+    // Stop attachments before the receiver can discard its queued frames.
+    lifetime: WriterLifetime,
+    rx: mpsc::Receiver<Frame>,
+}
+
 #[cfg(test)]
-pub(crate) async fn drain_writer<W>(
+pub(crate) fn drain_writer<W>(
     write_half: W,
     rx: mpsc::Receiver<Frame>,
     deadlines: Arc<ConnectionDeadlines>,
-) -> Result<(), ModuleError>
+) -> impl std::future::Future<Output = Result<(), ModuleError>>
 where
     W: AsyncWrite + Unpin,
 {
-    drain_writer_until(write_half, rx, deadlines, std::future::pending()).await
+    drain_writer_until(write_half, rx, deadlines, std::future::pending(), None)
 }
 
 /// [`drain_writer`] for a connection whose shutdown owns its egress. Once
 /// `closing` resolves the queue stops admitting frames, even while a detached
 /// worker still holds a sender, and what is already queued gets one final
 /// write and flush bounded by [`EGRESS_SEND_MS`].
-pub(crate) fn drain_writer_until<W>(
+fn drain_writer_until<W>(
     write_half: W,
     rx: mpsc::Receiver<Frame>,
     deadlines: Arc<ConnectionDeadlines>,
     closing: impl std::future::Future<Output = ()>,
+    sender: Option<mpsc::WeakSender<Frame>>,
 ) -> impl std::future::Future<Output = Result<(), ModuleError>>
 where
     W: AsyncWrite + Unpin,
 {
     // Drop outstanding receipts even if the writer is aborted before its
     // first poll or before it reaches the reply in the queue.
-    let lifetime = WriterLifetime(deadlines);
-    async move { drain_writer_inner(write_half, rx, closing, lifetime).await }
+    deadlines.attachments.start(sender);
+    let queue = WriterQueue {
+        lifetime: WriterLifetime(deadlines),
+        rx,
+    };
+    async move { drain_writer_inner(write_half, queue, closing).await }
 }
 
 async fn drain_writer_inner<W>(
     write_half: W,
-    mut rx: mpsc::Receiver<Frame>,
+    mut queue: WriterQueue,
     closing: impl std::future::Future<Output = ()>,
-    lifetime: WriterLifetime,
 ) -> Result<(), ModuleError>
 where
     W: AsyncWrite + Unpin,
@@ -252,9 +260,9 @@ where
     let mut final_flush = None;
     loop {
         let frame = tokio::select! {
-            frame = rx.recv() => frame,
+            frame = queue.rx.recv() => frame,
             () = &mut closing, if final_flush.is_none() => {
-                rx.close();
+                queue.rx.close();
                 final_flush = Some(tokio::time::Instant::now() + Duration::from_millis(EGRESS_SEND_MS));
                 continue;
             }
@@ -262,9 +270,11 @@ where
         let Some(frame) = frame else {
             break;
         };
+        let deadlines = &queue.lifetime.0;
+        let delivery = deadlines.attachments.take(&frame);
         bounded(
             final_flush,
-            write_batch(&mut writer, frame, &mut rx, &lifetime.0),
+            write_batch(&mut writer, frame, delivery, &mut queue.rx, deadlines),
         )
         .await?;
     }
@@ -292,6 +302,7 @@ async fn bounded(
 async fn write_batch<W>(
     writer: &mut BufWriter<W>,
     frame: Frame,
+    delivery: Option<TerminalDelivery>,
     rx: &mut mpsc::Receiver<Frame>,
     deadlines: &ConnectionDeadlines,
 ) -> Result<(), ModuleError>
@@ -303,15 +314,20 @@ where
     let mut display_reads = Vec::new();
     let mut ready_prefetches = Vec::new();
     let mut reply_flushes = Vec::new();
-    if matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
-        delivered.push(request_id(&frame));
-        reply_flushes.extend(deadlines.prepare_reply_flush(&frame));
-        ready_prefetches.extend(deadlines.prepare_ready_prefetch(&frame));
-        if let Some(display) = deadlines.display.get() {
-            displays.extend(display.prepare(&frame));
-            display_reads.extend(deadlines.prepare_display_read(&frame));
+    let mut prepare = |frame: &Frame, delivery: Option<TerminalDelivery>| {
+        if matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
+            if let Some(TerminalDelivery { id, ack }) = delivery {
+                reply_flushes.extend(ack);
+                delivered.push(id);
+                ready_prefetches.extend(deadlines.prepare_ready_prefetch(frame, id));
+                display_reads.extend(deadlines.prepare_display_read(frame, id));
+            }
+            if let Some(display) = deadlines.display.get() {
+                displays.extend(display.prepare(frame));
+            }
         }
-    }
+    };
+    prepare(&frame, delivery);
     write_frame(writer, &frame)
         .await
         .map_err(|e| ModuleError::Message(e.to_string()))?;
@@ -322,27 +338,16 @@ where
         let Ok(frame) = rx.try_recv() else {
             break;
         };
-        if matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
-            delivered.push(request_id(&frame));
-            reply_flushes.extend(deadlines.prepare_reply_flush(&frame));
-            ready_prefetches.extend(deadlines.prepare_ready_prefetch(&frame));
-            if let Some(display) = deadlines.display.get() {
-                displays.extend(display.prepare(&frame));
-                display_reads.extend(deadlines.prepare_display_read(&frame));
-            }
-        }
+        let delivery = deadlines.attachments.take(&frame);
+        prepare(&frame, delivery);
         write_frame(writer, &frame)
             .await
             .map_err(|e| ModuleError::Message(e.to_string()))?;
     }
-    writer
-        .flush()
+    flush_receipt::flush(writer, reply_flushes)
         .await
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     deadlines.delivered(&delivered);
-    for receipt in reply_flushes {
-        let _ = receipt.send(());
-    }
     for triggers in ready_prefetches {
         triggers.prefetch_sent();
     }
@@ -388,6 +393,7 @@ where
         rx,
         Arc::clone(&deadlines),
         closing,
+        Some(tx.downgrade()),
     ));
     let mut loop_task = Box::pin(run_loop(tx.clone()));
 
@@ -438,6 +444,54 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn identical_wire_terminals_settle_only_their_own_request_generation() {
+        let deadlines = ConnectionDeadlines::default();
+        let end = tokio::time::Instant::now() + crate::test_support::HANG_GUARD;
+        let first = deadlines.arm((9, 1, 1), end);
+        let second = deadlines.arm((9, 1, 1), end);
+        let (tx, mut rx) = mpsc::channel(4);
+        deadlines.attachments.start(Some(tx.downgrade()));
+        let (first_ack, first_receipt) = flush_receipt();
+        let (second_ack, second_receipt) = flush_receipt();
+        let terminal = || frame(FrameType::Response, 1);
+        deadlines
+            .send_terminal(&tx, terminal(), Some(first), Some(first_ack))
+            .await
+            .unwrap();
+
+        let (_unused, mut empty) = mpsc::channel(1);
+        let mut writer = BufWriter::new(tokio::io::sink());
+        let untracked = terminal();
+        let attachment = deadlines.attachments.take(&untracked);
+        write_batch(&mut writer, untracked, attachment, &mut empty, &deadlines)
+            .await
+            .unwrap();
+        assert_eq!(deadlines.pending.lock().unwrap().len(), 2);
+
+        let queued = rx.recv().await.unwrap();
+        let attachment = deadlines.attachments.take(&queued);
+        write_batch(&mut writer, queued, attachment, &mut empty, &deadlines)
+            .await
+            .unwrap();
+        assert!(!deadlines.pending.lock().unwrap().contains_key(&first));
+        assert!(deadlines.pending.lock().unwrap().contains_key(&second));
+        assert!(first_receipt.flushed_before_cleanup(end).await);
+
+        tx.send(terminal()).await.unwrap();
+        deadlines
+            .send_terminal(&tx, terminal(), Some(second), Some(second_ack))
+            .await
+            .unwrap();
+        let queued = rx.recv().await.unwrap();
+        let attachment = deadlines.attachments.take(&queued);
+        write_batch(&mut writer, queued, attachment, &mut rx, &deadlines)
+            .await
+            .unwrap();
+        assert!(deadlines.pending.lock().unwrap().is_empty());
+        assert!(second_receipt.flushed_before_cleanup(end).await);
+    }
+
     /// A route worker detached past its terminal deadline keeps a sender to
     /// forward progress frames. When the connection loop ends, shutdown must
     /// still close egress and return, flushing what was already queued,
@@ -475,15 +529,18 @@ mod tests {
     async fn shutdown_still_delivers_an_owed_terminal_reply() {
         let (mut peer, socket) = tokio::io::duplex(1 << 16);
         let deadlines = Arc::new(ConnectionDeadlines::default());
-        deadlines.arm(
+        let delivery = deadlines.arm(
             (9, 1, 2),
             tokio::time::Instant::now() + crate::test_support::HANG_GUARD,
         );
-        let connection = drive_connection(socket, deadlines, |tx| async move {
+        let connection = drive_connection(socket, Arc::clone(&deadlines), |tx| async move {
             let worker = tx.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                worker.send(frame(FrameType::Response, 2)).await.unwrap();
+                deadlines
+                    .send_terminal(&worker, frame(FrameType::Response, 2), Some(delivery), None)
+                    .await
+                    .unwrap();
             });
             Ok(())
         });
