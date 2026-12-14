@@ -387,29 +387,48 @@ async fn input_inner(
                 context.route,
                 &context.cancel,
                 "open_tab",
-                json!({"url":url,"opener_tab":tab}),
+                json!({}),
                 Some(context.connection),
             )
             .await?;
             let opened: Claimed = decode("tab_reply", raw)?;
-            if opened.connection_epoch != context.connection {
+            if opened.connection_epoch != context.connection
+                || context.bridge().connected_epoch() != Some(context.connection)
+            {
                 return Err(read_again(false));
             }
-            context
-                .target()
-                .state()
-                .claims
-                .insert(opened.tab.clone(), context.route);
-            let grant = destination_grants.get(&destination).unwrap_or(&once);
-            if context.restrict_frames(grant) {
-                check_opened_link(context, &opened.tab, grant)
-                    .await
-                    .map_err(|mut reply| {
-                        reply["tab"] = json!(opened.tab);
-                        reply
-                    })?;
+            {
+                let mut state = context.target().state();
+                if state.ended_routes.contains(&context.route)
+                    || state.connection != Some(context.connection)
+                {
+                    return Err(refusal("route_closed"));
+                }
+                state.claims.insert(opened.tab.clone(), context.route);
+                // Chrome's _blank links are openerless by default. Opening a
+                // blank without an opener also lets the guarded first load run
+                // when Chrome cannot yet install a document observer.
+                state.unobserved_blank.insert(opened.tab.clone());
             }
-            let mut reply = json!({"browser":"user","outcome":"ok","tab":opened.tab,"connection_epoch":context.connection,"interaction_epoch":opened.interaction_epoch,"input_dispatched":false});
+            let grant = destination_grants.get(&destination).unwrap_or(&once);
+            let navigated = async {
+                let blank = context.document(&opened.tab).await?;
+                navigate_with_policy(
+                    context,
+                    &opened.tab,
+                    &json!({"url":url}),
+                    &blank,
+                    grant,
+                    policy(),
+                )
+                .await
+            }
+            .await
+            .map_err(|mut reply| {
+                reply["tab"] = json!(opened.tab);
+                reply
+            })?;
+            let mut reply = json!({"browser":"user","outcome":"ok","tab":opened.tab,"connection_epoch":context.connection,"interaction_epoch":navigated["interaction_epoch"],"input_dispatched":false});
             if let Some(person) = prompts::probe(context, tab, current, Some(&once)).await {
                 prompts::add(&mut reply, person);
             }
@@ -841,36 +860,6 @@ fn download_url_matches(declared: &str, observed: &str) -> bool {
         crate::network::url::CanonicalUrl::parse(url.split('#').next().unwrap_or_default()).ok()
     };
     request_url(declared).is_some_and(|declared| request_url(observed) == Some(declared))
-}
-
-async fn check_opened_link(
-    context: &Context<'_>,
-    tab: &str,
-    grant: &InvocationGrant,
-) -> Result<(), Value> {
-    let deadline = tokio::time::Instant::now() + NAVIGATION_READ_DEADLINE;
-    let mut ticks = tokio::time::interval(Duration::from_millis(25));
-    while tokio::time::Instant::now() < deadline {
-        ticks.tick().await;
-        let landed = context.document(tab).await?;
-        if landed.committed.url == "about:blank" {
-            continue;
-        }
-        let site = origin(&landed.committed.url)?;
-        let peer = context.peer_scope(&site, landed.root_network());
-        return if context.granted_with_peer(
-            &site,
-            Severity::new(1, false, false),
-            &BTreeSet::new(),
-            Some(grant),
-            peer,
-        ) {
-            Ok(())
-        } else {
-            Err(peer.refusal())
-        };
-    }
-    Err(refusal("navigation_read_deadline"))
 }
 
 fn focus_emulation() -> Value {

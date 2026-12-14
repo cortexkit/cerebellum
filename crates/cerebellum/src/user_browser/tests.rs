@@ -2822,15 +2822,17 @@ async fn explicit_new_tab_links_are_background_opens_and_script_popup_flags_surf
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_ne!(reply["tab"], tab);
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
-    assert!(fixture
-        .state
-        .lock()
-        .unwrap()
-        .commands
+    // A _blank link needs no opener. Create the tab blank so its first
+    // network request (and each redirect) runs under the navigation guard.
+    let open = sent(&fixture, "open_tab").pop().unwrap();
+    assert!(open.get("opener_tab").is_none(), "{open}");
+    assert!(open.get("url").is_none(), "{open}");
+    assert!(sent(&fixture, "cdp")
         .iter()
-        .any(|command| command["action"] == "open_tab"
-            && command["opener_tab"] == tab
-            && command["url"] == "https://example.com/new"));
+        .any(|plan| plan["tab"] == reply["tab"]
+            && plan["navigation_guard"]["origins"] == json!(["https://example.com"])
+            && plan["commands"][0]
+                == command("Page.navigate", json!({"url":"https://example.com/new"}))));
     fixture.state.lock().unwrap().new_tab_link = false;
     fixture.state.lock().unwrap().popup = true;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_origin_always").await;

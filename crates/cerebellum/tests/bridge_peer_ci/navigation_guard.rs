@@ -46,6 +46,20 @@ pub(super) async fn blocks_unapproved_document_requests(bridge: &UserBrowserBrid
     .await;
     assert_blocked(hop, &denied, false);
 
+    // Rust handles an explicit _blank link as an openerless background tab,
+    // then a guarded Page.navigate. The adapter test checks that routing;
+    // this fixture checks the same sequence against a real redirect response.
+    let new_tab = open(bridge).await;
+    let hop = invoke(
+        bridge,
+        json!({
+            "version":2,"action":"cdp","tab":new_tab,"navigation_guard":guard,
+            "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/new-tab-redirect")}}]
+        }),
+    )
+    .await;
+    assert_blocked(hop, &denied, false);
+
     let tab = open(bridge).await;
     let loaded = invoke(
         bridge,

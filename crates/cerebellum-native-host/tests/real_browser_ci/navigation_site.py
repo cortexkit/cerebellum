@@ -21,7 +21,7 @@ def serve(handler):
 def navigation_site(root):
     class Denied(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path in ("/blocked-main", "/blocked-frame", "/person-control"):
+            if self.path in ("/blocked-main", "/blocked-frame", "/blocked-new-tab", "/person-control"):
                 (root / self.path[1:]).touch()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -33,8 +33,8 @@ def navigation_site(root):
 
         class Allowed(BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path in ("/main-redirect", "/frame-redirect"):
-                    case = self.path[1:].split("-", 1)[0]
+                if self.path in ("/main-redirect", "/frame-redirect", "/new-tab-redirect"):
+                    case = self.path[1:].removesuffix("-redirect")
                     (root / f"served-{case}-redirect").touch()
                     self.send_response(302)
                     self.send_header("Location", f"{denied}/blocked-{case}")

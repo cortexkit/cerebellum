@@ -3022,6 +3022,18 @@ async fn navigate(
     current: &Document,
     once: &InvocationGrant,
 ) -> Result<Value, Value> {
+    let policy = context.navigation_policy(once.severity, &once.hazards, [once]);
+    navigate_with_policy(context, tab, args, current, once, policy).await
+}
+
+async fn navigate_with_policy(
+    context: &Context<'_>,
+    tab: &str,
+    args: &Value,
+    current: &Document,
+    once: &InvocationGrant,
+    policy: navigation_guard::Policy,
+) -> Result<Value, Value> {
     let observed = context.document(tab).await?;
     let created_blank = current.committed.url == "about:blank"
         && observed.committed.url == "about:blank"
@@ -3042,7 +3054,6 @@ async fn navigate(
     if !created_blank {
         bind_observer_continuity(observed.observer_continuity);
     }
-    let policy = context.navigation_policy(once.severity, &once.hazards, [once]);
     let navigation = context
         .cdp_with_navigation_policy(
             tab,

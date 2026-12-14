@@ -817,7 +817,7 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
             assert call is not None, "the navigation fixture needs the launcher's CDP pipe"
             base, denied = navigation
-            for case in ("main", "frame"):
+            for case in ("main", "frame", "new-tab"):
                 assert (root / f"served-{case}-redirect").exists(), f"no {case} redirect was requested"
                 assert not (root / f"blocked-{case}").exists(), f"an unapproved {case} request reached the server"
             target = attach_target(call, fixture_target(call, "page", f"{base}/frame-trigger"))
