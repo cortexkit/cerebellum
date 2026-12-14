@@ -973,6 +973,7 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
             "ability_access.revoke",
             "ability_access.get",
             "ability_access.list",
+            "ability_access.guides",
             "grants.would_ask",
             "computer.open_target",
             "computer.list_app_grants",

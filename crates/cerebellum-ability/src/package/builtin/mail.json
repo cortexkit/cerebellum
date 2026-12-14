@@ -1,6 +1,7 @@
 {
   "format": "ck-ability/1",
   "name": "@cortexkit/ability-mail",
+  "namespace": "mail",
   "operations": [
     {
       "acts": false,

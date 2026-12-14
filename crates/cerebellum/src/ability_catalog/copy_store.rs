@@ -169,6 +169,21 @@ impl CopyStore {
         })
     }
 
+    /// The guide's archive path and digest, read from an applied copy's stored
+    /// `ck.json`. The copy keeps no guide text; the catalog archive has it.
+    pub(crate) fn guide_reference(&self, spec: &CopySpec) -> io::Result<(String, MemberDigest)> {
+        let _state = self.lock();
+        let root = Directory::open(&self.root, false)?;
+        let directory = root.child(copy_name(spec)?)?;
+        let manifest = read_member(&directory, MANIFEST, &spec.manifest)?;
+        let inventory = parse_inventory(&manifest, &spec.pin).map_err(|_| invalid())?;
+        if inventory.spec != *spec {
+            return Err(invalid());
+        }
+        let (path, digest) = inventory.guide();
+        Ok((path.to_owned(), digest.clone()))
+    }
+
     /// Fall back to the catalog if the copy is missing or we cleared a retired leftover.
     pub(super) fn load_prefetched(
         self: &Arc<Self>,

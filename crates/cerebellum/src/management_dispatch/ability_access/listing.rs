@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use cerebellum_ability::package::{builtin_guide, builtin_manifest, parse_builtin};
 use serde_json::{json, Value};
 
 use super::{builtins, covering, state};
@@ -39,15 +40,15 @@ pub(crate) fn listed_abilities(
             version.acts,
             row,
         );
-        if matches!(view, ListView::Unknown) {
-            let names: Vec<_> = manifest["operations"]
-                .as_array()
-                .expect("validated operations")
-                .iter()
-                .map(|operation| &operation["name"])
-                .collect();
-            entry["operations"] = json!(names);
-        }
+        let names: Vec<_> = manifest["operations"]
+            .as_array()
+            .expect("validated operations")
+            .iter()
+            .map(|operation| &operation["name"])
+            .collect();
+        // Both views list each operation by the exact action `ability_use` takes.
+        entry["operations"] = json!(names);
+        add_namespace(view, &mut entry, package.namespace());
         entries.insert(version.ability, entry);
     }
     if let Some(catalog) = catalog {
@@ -70,13 +71,91 @@ pub(crate) fn listed_abilities(
             if let Some(code) = catalog.unavailable(installed) {
                 entry["unavailable"] = json!(code);
             }
-            if let (ListView::Unknown, Some(operations)) = (view, &installed.operations) {
+            // Records written before operation names were kept list none.
+            if let Some(operations) = &installed.operations {
                 entry["operations"] = json!(operations);
             }
+            add_namespace(view, &mut entry, installed.namespace.as_deref());
             entries.entry(name.clone()).or_insert(entry);
         }
     }
     Ok(entries.into_values().collect())
+}
+
+/// Settings rows carry the namespace codemode names the ability by. A package
+/// published without one has no `namespace` member, and codemode leaves it out.
+fn add_namespace(view: ListView, entry: &mut Value, namespace: Option<&str>) {
+    if let (ListView::Settings, Some(namespace)) = (view, namespace) {
+        entry["namespace"] = json!(namespace);
+    }
+}
+
+/// One row per ability turned on for `agent`, with its guide. A built-in row
+/// carries the guide as `guide: {text}`. An installed row carries
+/// `guide: {path, sha256}`, naming the guide file in the package's catalog
+/// archive, because the installed copy keeps no guide text. Installed
+/// abilities that can't be used, or whose copy can't be read, are left out.
+/// The caller holds `serving`, as for the list.
+pub(crate) fn turned_on_guides(
+    store: &AbilityGrants,
+    planes: &Planes,
+    catalog: Option<&Reconciler>,
+    agent: &str,
+) -> Result<Vec<Value>, StoreError> {
+    let rows = store.rows_for_agent(agent)?;
+    let rows: BTreeMap<_, _> = rows.iter().map(|row| (row.ability.as_str(), row)).collect();
+    let mut guides = BTreeMap::new();
+    for &token in planes.management.abilities.platform.tokens() {
+        let package =
+            parse_builtin(builtin_manifest(token)).expect("the compiled-in manifest is valid");
+        let version = AbilityVersion::from_package(&package);
+        if covering(rows.get(version.ability.as_str()).copied(), &version).is_none() {
+            continue;
+        }
+        let manifest = package.manifest();
+        let mut entry = json!({
+            "ability": version.ability,
+            "title": manifest["title"],
+            "version": manifest["version"],
+            "guide": {"text": builtin_guide(token)},
+        });
+        add_namespace(ListView::Settings, &mut entry, package.namespace());
+        guides.insert(version.ability, entry);
+    }
+    let copies = planes
+        .catalog
+        .as_ref()
+        .and_then(|consumer| consumer.copies.as_ref());
+    if let (Some(catalog), Some(copies)) = (catalog, copies) {
+        for (name, installed) in &catalog.applied_snapshot().packages {
+            let covered = rows.get(name.as_str()).is_some_and(|row| {
+                row.reach_digest == installed.reach_digest && (row.acts_allowed || !installed.acts)
+            });
+            if !installed.is_root()
+                || !covered
+                || catalog.unavailable(installed).is_some()
+                || guides.contains_key(name)
+            {
+                continue;
+            }
+            let Ok((path, digest)) = copies.guide_reference(&installed.copy) else {
+                continue;
+            };
+            let mut entry = json!({
+                "ability": name,
+                "title": installed.title,
+                "version": installed.copy.pin.version,
+                "guide": {"path": path, "sha256": digest.sha256},
+            });
+            add_namespace(
+                ListView::Settings,
+                &mut entry,
+                installed.namespace.as_deref(),
+            );
+            guides.insert(name.clone(), entry);
+        }
+    }
+    Ok(guides.into_values().collect())
 }
 
 fn entry(

@@ -4114,13 +4114,14 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                                 | "ability_access.revoke"
                                 | "ability_access.get"
                                 | "ability_access.list"
+                                | "ability_access.guides"
                         )
                     )
                 });
                 removed += before - operations.len();
             }
         }
-        assert_eq!(removed, 5);
+        assert_eq!(removed, 6);
         assert_eq!(removed_tools, 1);
         #[cfg(target_os = "linux")]
         let manifest = {

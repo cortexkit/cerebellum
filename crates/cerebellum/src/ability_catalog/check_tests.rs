@@ -22,6 +22,9 @@ use super::{
 
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 1;
+/// The default guide text. `Fixture::publish` replaces it with a guide that
+/// names the fixture's operations, so edits to the manifest stay installable.
+const PLACEHOLDER_GUIDE: &[u8] = b"# Sample ability\n";
 
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -54,8 +57,25 @@ impl Fixture {
             ck,
             ability_path: "ability.json".into(),
             module_path: "module.wasm".into(),
-            extra: vec![("GUIDE.md".into(), b"# Sample ability\n".to_vec())],
+            extra: vec![("GUIDE.md".into(), PLACEHOLDER_GUIDE.to_vec())],
         }
+    }
+
+    /// A guide that passes the staging check for the fixture as edited: it
+    /// names the catalog namespace, if any, and every declared operation.
+    fn passing_guide(&self) -> Vec<u8> {
+        let mut guide = String::from_utf8(PLACEHOLDER_GUIDE.to_vec()).unwrap();
+        if let Some(namespace) = self.ck["body"]["ability"]["namespace"].as_str() {
+            guide.push_str(&format!("\nNamespace: {namespace}\n"));
+        }
+        if let Some(operations) = self.ability["operations"].as_array() {
+            let names: Vec<_> = operations
+                .iter()
+                .filter_map(|operation| operation["name"].as_str())
+                .collect();
+            guide.push_str(&format!("\nOperations: {}\n", names.join(", ")));
+        }
+        guide.into_bytes()
     }
 
     fn with_member_paths(mut self, manifest: &str, module: &str) -> Self {
@@ -74,6 +94,13 @@ impl Fixture {
         mut self,
         edit: impl FnOnce(&mut Vec<u8>, &mut Vec<(String, Vec<u8>)>),
     ) -> Published {
+        let guide = self.passing_guide();
+        for (path, bytes) in &mut self.extra {
+            // Tests that set their own guide bytes keep them exactly.
+            if path == "GUIDE.md" && bytes.as_slice() == PLACEHOLDER_GUIDE {
+                *bytes = guide.clone();
+            }
+        }
         let mut ability = serde_json::to_vec(&self.ability).unwrap();
         ability.push(b' ');
         let mut files = vec![
@@ -316,6 +343,7 @@ pub(super) fn consumer_request(method: &str, packages: &[Value]) -> Frame {
     )
 }
 
+mod guide;
 mod install_review_vectors;
 #[path = "prefetch_tests.rs"]
 mod prefetch_tests;

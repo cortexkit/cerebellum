@@ -9,6 +9,7 @@ mod lookup;
 #[cfg(ability_package_host_reviewed)]
 mod packed_install;
 mod pin_status;
+mod records;
 mod stop_use;
 mod use_reports;
 mod watch_triggers;

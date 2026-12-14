@@ -982,14 +982,20 @@ budget!(
     ability_access::LIST,
     [("store", STORE_MS, 1)]
 );
+budget!(
+    MANAGEMENT_ABILITY_ACCESS_GUIDES,
+    ability_access::GUIDES,
+    [("store", STORE_MS, 1)]
+);
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 24] = [
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 25] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
     MANAGEMENT_ABILITY_ACCESS_REVOKE,
     MANAGEMENT_ABILITY_ACCESS_GET,
     MANAGEMENT_ABILITY_ACCESS_LIST,
+    MANAGEMENT_ABILITY_ACCESS_GUIDES,
     MANAGEMENT_WOULD_ASK,
     MANAGEMENT_OPEN_TARGET,
     MANAGEMENT_LIST_APP_GRANTS,
@@ -1170,7 +1176,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 24] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 25] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1181,6 +1187,7 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 24] = [
     management_limits(MANAGEMENT_ABILITY_ACCESS_REVOKE, 0, 0),
     management_limits(MANAGEMENT_ABILITY_ACCESS_GET, 0, 0),
     management_limits(MANAGEMENT_ABILITY_ACCESS_LIST, 0, 0),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_GUIDES, 0, 0),
     management_limits(MANAGEMENT_WOULD_ASK, 0, 0),
     management_limits(MANAGEMENT_OPEN_TARGET, 0, CONSENT_PARK_LIMIT_MS),
     management_limits(MANAGEMENT_LIST_APP_GRANTS, 0, 0),
@@ -1575,6 +1582,7 @@ mod tests {
             (MANAGEMENT_ABILITY_ACCESS_REVOKE, 2 * STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_GET, STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_LIST, STORE_MS),
+            (MANAGEMENT_ABILITY_ACCESS_GUIDES, STORE_MS),
         ];
         assert_eq!(expected.len(), MANAGEMENT_ACTIONS.len());
         for (budget, total) in expected {
@@ -1781,6 +1789,7 @@ mod tests {
             (ability_access::REVOKE, 0, 0),
             (ability_access::GET, 0, 0),
             (ability_access::LIST, 0, 0),
+            (ability_access::GUIDES, 0, 0),
         ];
         assert_eq!(expected.len(), management::OPERATIONS.len());
         assert_eq!(expected.len(), MANAGEMENT_LIMITS.len());

@@ -2,6 +2,7 @@
 
 mod builtin;
 mod directory;
+mod guide;
 mod members;
 mod scan;
 mod schema;
@@ -13,7 +14,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 
-pub use builtin::builtin_manifest;
+pub use builtin::{builtin_guide, builtin_manifest};
+pub use guide::{
+    check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,
+    RESERVED_NAMESPACES,
+};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 10 * 1024 * 1024;
@@ -30,6 +35,7 @@ const BUILTIN_NAMES: [&str; 5] = [
 #[derive(Debug)]
 pub struct Package {
     manifest: Value,
+    namespace: Option<String>,
     operation_schemas: BTreeMap<String, OperationSchemas>,
     module: Option<Vec<u8>>,
     package_digest: String,
@@ -40,6 +46,28 @@ impl Package {
     /// The validated manifest, including the original operation schemas.
     pub fn manifest(&self) -> &Value {
         &self.manifest
+    }
+
+    /// The short name codemode gives this ability, if it declares one.
+    ///
+    /// A built-in declares it in its manifest. An installed package declares it
+    /// in its catalog entry, which the catalog reader attaches with
+    /// [`Package::with_namespace`] after checking it.
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
+    }
+
+    /// Attach the namespace an installed package's catalog entry declares.
+    /// Returns `None` if the namespace is not a valid form.
+    pub fn with_namespace(mut self, namespace: Option<String>) -> Option<Self> {
+        if namespace
+            .as_deref()
+            .is_some_and(|name| !valid_namespace(name))
+        {
+            return None;
+        }
+        self.namespace = namespace;
+        Some(self)
     }
 
     /// The checked input and output schemas for a named operation.
@@ -231,7 +259,9 @@ fn parse(
     // Keep serde_json's 128-level limit on the whole JSON document. A document
     // beyond it is refused at the root before we can check individual schema depths.
     let manifest = serde_json::from_slice(bytes).map_err(|_| invalid("", ManifestNotJson))?;
-    let (name, operation_schemas) = members::check(&manifest)?;
+    // Only a built-in names its namespace in the manifest; an installed
+    // package names it in its catalog entry instead.
+    let (name, namespace, operation_schemas) = members::check(&manifest, module.is_none())?;
     if module.is_some() && BUILTIN_NAMES.contains(&name) {
         return Err(invalid("/name", BuiltinName));
     }
@@ -267,8 +297,10 @@ fn parse(
             .sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
     }
     let reach_digest = format!("sha256:{:x}", Sha256::digest(canonical_json_bytes(&reach)));
+    let namespace = namespace.map(str::to_owned);
     Ok(Package {
         manifest,
+        namespace,
         operation_schemas,
         module,
         package_digest,

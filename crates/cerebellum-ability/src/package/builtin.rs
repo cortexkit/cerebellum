@@ -11,6 +11,18 @@ pub fn builtin_manifest(token: Token) -> &'static [u8] {
     }
 }
 
+/// The compiled-in guide for a personal-store reader, written for a model
+/// that calls the ability from a codemode program.
+pub fn builtin_guide(token: Token) -> &'static str {
+    match token {
+        Token::Calendar => include_str!("builtin/calendar.md"),
+        Token::Reminders => include_str!("builtin/reminders.md"),
+        Token::Contacts => include_str!("builtin/contacts.md"),
+        Token::Messages => include_str!("builtin/messages.md"),
+        Token::Mail => include_str!("builtin/mail.md"),
+    }
+}
+
 #[cfg(test)]
 #[path = "builtin/tests.rs"]
 mod tests;

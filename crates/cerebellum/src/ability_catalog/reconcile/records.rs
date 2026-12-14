@@ -43,6 +43,10 @@ pub(crate) struct InstalledPackage {
     pub(crate) acts: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) operations: Option<Vec<String>>,
+    /// The catalog entry's namespace. Records written before namespaces, and
+    /// versions published without one, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) namespace: Option<String>,
     pub(crate) unsupported: Option<Unsupported>,
     pub(crate) revoked: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -97,6 +101,7 @@ impl InstalledPackage {
                     })
                     .collect(),
             ),
+            namespace: package.namespace().map(str::to_owned),
             unsupported,
             revoked: false,
             unlocked: false,

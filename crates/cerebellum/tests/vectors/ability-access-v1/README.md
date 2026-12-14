@@ -18,6 +18,25 @@ wire. `SHA256SUMS` hashes the complete files, including their final newline.
 | `get` | `get.none` before grant and after revoke; `get.granted` after grant. |
 | `list` | `list.granted` shows a durable calendar grant; `list.none` shows the same abilities without any covering grant. `list.unavailable` shows four catalog-installed rows that cannot be used, one per `unavailable` code (`ability_changed`, `ability_version_revoked`, `platform_unlisted`, `reach_unenforceable`); `list.unavailable-host` shows a catalog-installed row with `ability_host_unavailable`. Both reuse the `list` request. The revoked row keeps its covering grant, so a row can read `granted` and `unavailable` at once. |
 | `revoke` | `revoke` returns `none`. |
+| `guides` | `guides` returns one row per ability turned on for the agent, sorted by ability name. A built-in row carries `guide: {text}`; an installed row carries `guide: {path, sha256}`, naming the guide file in its catalog archive. |
+
+Each `list` row also carries `operations`, the exact `action` strings
+`ability_use` takes, and `namespace`, the short name codemode calls the
+ability by (`tools.<namespace>.<operation>`, with each `.` in the action
+written as `_`). An installed package published without a namespace has no
+`namespace` member. Cerebellum lists every declared namespace as is, clashes
+included; codemode settles clashes when a program starts.
+
+Automations may call `list` from a flow route, for the agent its daemon scope
+stamp names. `list.automation` is that reply for an Alfonso with the built-in
+Calendar and the installed `@acme/ability-planner` turned on. The planner
+declares `calendar`, the same as the built-in, and `@acme/ability-browser-notes`
+declares `browser_use`, the name of a tool. `list.foreign-agent` shows a run
+asking for another agent: it gets `operator_authority_required`, which
+Automations treats as no abilities. A run may call no other `ability_access`
+method. The `guides` sample comes from the same Alfonso. These samples are
+recorded with the built-in rows for Linux and the host review key set, so the
+installed rows are not marked `ability_host_unavailable`.
 
 Each `list` row and successful `choices` reply includes the ability's manifest
 `title`, exactly as it appears in `target.label` on the confirmation card shown
