@@ -6,7 +6,8 @@ use cerebellum_linux::desktop_entry::Snapshot;
 use cerebellum_linux::identity::IdentityReader;
 use cerebellum_linux::session::Environment;
 use cerebellum_linux::{
-    spawn_desktop_barred, DesktopChild, DesktopExit, ProcessControlError, ProcessGeneration,
+    spawn_desktop_barred, DesktopBarredChild, DesktopChild, DesktopExit, DesktopReaper,
+    ProcessControlError, ProcessGeneration,
 };
 
 mod program;
@@ -62,20 +63,44 @@ pub fn release(
         .check_paths_unchanged()
         .map_err(|reason| reason.reason())?;
     check_cancelled()?;
-    let child = release_at_boundary(begin_release, |enter| {
-        child.release_at_detach(reaper, enter)
-    })?;
+    let child = release_at_boundary(child, reaper, begin_release)?;
     Ok(Released {
         child,
         pid: generation.pid,
     })
 }
 
-fn release_at_boundary<T, F: FnOnce() -> bool>(
-    admit: F,
-    release: impl FnOnce(F) -> Result<Option<T>, ProcessControlError>,
-) -> Result<T, &'static str> {
-    release(admit)
+trait Detach {
+    type Reaper;
+    type Released;
+
+    fn release_at_detach(
+        self,
+        reaper: Self::Reaper,
+        enter: impl FnOnce() -> bool,
+    ) -> Result<Option<Self::Released>, ProcessControlError>;
+}
+
+impl Detach for DesktopBarredChild {
+    type Reaper = DesktopReaper;
+    type Released = DesktopChild;
+
+    fn release_at_detach(
+        self,
+        reaper: DesktopReaper,
+        enter: impl FnOnce() -> bool,
+    ) -> Result<Option<DesktopChild>, ProcessControlError> {
+        DesktopBarredChild::release_at_detach(self, reaper, enter)
+    }
+}
+
+fn release_at_boundary<T: Detach>(
+    child: T,
+    reaper: T::Reaper,
+    enter: impl FnOnce() -> bool,
+) -> Result<T::Released, &'static str> {
+    child
+        .release_at_detach(reaper, enter)
         .map_err(|_| "image_replaced_since_launch")?
         .ok_or("cancelled")
 }
@@ -94,7 +119,36 @@ impl Released {
 mod tests {
     use super::*;
     use crate::app_state::LaunchLatch;
-    use std::sync::Barrier;
+    use std::{cell::Cell, sync::Barrier};
+
+    struct StoppedChild<'a>(&'a Cell<bool>);
+
+    impl Detach for StoppedChild<'_> {
+        type Reaper = ();
+        type Released = &'static str;
+
+        fn release_at_detach(
+            self,
+            (): (),
+            enter: impl FnOnce() -> bool,
+        ) -> Result<Option<Self::Released>, ProcessControlError> {
+            self.0.set(true);
+            Ok(enter().then_some("native release issued"))
+        }
+    }
+
+    #[test]
+    fn linux_open_app_admits_only_after_the_detach_generation_check() {
+        let checked = Cell::new(false);
+        let result = release_at_boundary(StoppedChild(&checked), (), || {
+            assert!(
+                checked.get(),
+                "admission preceded the final generation read"
+            );
+            true
+        });
+        assert_eq!(result, Ok("native release issued"));
+    }
 
     #[test]
     fn linux_open_app_stop_and_native_release_order_on_the_latch() {
@@ -104,21 +158,18 @@ mod tests {
             let resume = Barrier::new(2);
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| {
-                    release_at_boundary(
-                        || {
-                            if stop_first {
-                                arrived.wait();
-                                resume.wait();
-                            }
-                            let admitted = latch.start();
-                            if !stop_first {
-                                arrived.wait();
-                                resume.wait();
-                            }
-                            admitted
-                        },
-                        |enter| Ok(enter().then_some("native release issued")),
-                    )
+                    release_at_boundary(StoppedChild(&Cell::new(false)), (), || {
+                        if stop_first {
+                            arrived.wait();
+                            resume.wait();
+                        }
+                        let admitted = latch.start();
+                        if !stop_first {
+                            arrived.wait();
+                            resume.wait();
+                        }
+                        admitted
+                    })
                 });
                 arrived.wait();
                 let may_have_run = latch.stop();
