@@ -1763,10 +1763,28 @@ pub(crate) fn settle_and_observe_view(
                     };
                 if done {
                     let observed = sessions.observe(conversation_key, grant, &read);
-                    let seen = SeenMarks {
+                    let mut seen = SeenMarks {
                         after_agent_input: true,
                         ..seen
                     };
+                    // A missed reading says nothing about whether focus or the
+                    // window moved. Keep the last reading for that comparison,
+                    // and keep counting hardware input from when it was taken.
+                    let focus_unreadable = matches!(seen.focused, Reading::Unreadable);
+                    let window_unreadable = matches!(seen.window, Reading::Unreadable);
+                    if let Some(previous) = (focus_unreadable || window_unreadable)
+                        .then(|| sessions.last_seen(conversation_key, grant))
+                        .flatten()
+                    {
+                        if focus_unreadable && matches!(previous.focused, Reading::Read(_)) {
+                            seen.focused = previous.focused;
+                            seen.at = seen.at.min(previous.at);
+                        }
+                        if window_unreadable && matches!(previous.window, Reading::Read(_)) {
+                            seen.window = previous.window;
+                            seen.at = seen.at.min(previous.at);
+                        }
+                    }
                     sessions.remember_seen(conversation_key, grant, seen);
                     let pressed_shown = pressed_before.as_ref().is_some_and(|(pressed, _)| {
                         let id = pressed.element_id;
