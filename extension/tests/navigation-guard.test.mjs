@@ -77,6 +77,8 @@ test("present has its own fields without displacing a guarded frame-aware CDP pl
   f.chrome.tabData.get(2).status = "complete";
   const present = { version: 2, action: "present", tab: f.record.handle };
   await assert.rejects(f.run({ ...present, navigation_guard: policy }), { reason: "invalid_plan" });
+  assert.ok(!f.chrome.calls.some(([kind]) => kind === "restoreTab"));
+  assert.deepEqual(await f.run(present), { tab: present.tab, connection_epoch: 50 });
   const { interaction_epoch } = await f.fresh();
   const plan = {
     ...f.cdp([
@@ -99,6 +101,5 @@ test("present has its own fields without displacing a guarded frame-aware CDP pl
   await assert.rejects(f.run(plan), error => error.reason === "navigation_blocked"
     && error.detail.origin === "https://denied.example" && error.detail.input_dispatched === true);
   assert.ok(f.chrome.calls.some(call => call[2] === "Fetch.failRequest" && call[3].requestId === "focus-nav"));
-  assert.ok(!f.chrome.calls.some(([kind]) => kind === "restoreTab"));
-  assert.deepEqual(await f.run(present), { tab: present.tab, connection_epoch: 50 });
+  assert.equal(f.chrome.calls.filter(([kind]) => kind === "restoreTab").length, 1);
 });

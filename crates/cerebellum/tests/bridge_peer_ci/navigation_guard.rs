@@ -56,6 +56,10 @@ pub(super) async fn blocks_unapproved_document_requests(bridge: &UserBrowserBrid
     )
     .await;
     assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+    // A hidden tab can accept DOM.focus without delivering the page's focus
+    // event. Present the fixture tab before taking the input baseline.
+    let presented = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
+    assert_eq!(presented.terminal, Terminal::Completed, "{presented:?}");
     // Focus triggers a script navigation from an existing out-of-process
     // child. No simulated Chrome events or request interception are supplied
     // by the test. The launcher checks both HTTP servers' request markers.
