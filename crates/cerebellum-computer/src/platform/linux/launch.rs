@@ -5,7 +5,9 @@ use std::time::Duration;
 use cerebellum_linux::desktop_entry::Snapshot;
 use cerebellum_linux::identity::IdentityReader;
 use cerebellum_linux::session::Environment;
-use cerebellum_linux::{spawn_desktop_barred, DesktopChild, DesktopExit, ProcessGeneration};
+use cerebellum_linux::{
+    spawn_desktop_barred, DesktopChild, DesktopExit, ProcessControlError, ProcessGeneration,
+};
 
 mod program;
 pub use program::program_from_readings;
@@ -60,10 +62,8 @@ pub fn release(
         .check_paths_unchanged()
         .map_err(|reason| reason.reason())?;
     check_cancelled()?;
-    let child = release_at_boundary(begin_release, || {
-        child
-            .release(reaper)
-            .map_err(|_| "image_replaced_since_launch")
+    let child = release_at_boundary(begin_release, |enter| {
+        child.release_at_detach(reaper, enter)
     })?;
     Ok(Released {
         child,
@@ -71,14 +71,13 @@ pub fn release(
     })
 }
 
-fn release_at_boundary<T>(
-    admit: impl FnOnce() -> bool,
-    release: impl FnOnce() -> Result<T, &'static str>,
+fn release_at_boundary<T, F: FnOnce() -> bool>(
+    admit: F,
+    release: impl FnOnce(F) -> Result<Option<T>, ProcessControlError>,
 ) -> Result<T, &'static str> {
-    if !admit() {
-        return Err("cancelled");
-    }
-    release()
+    release(admit)
+        .map_err(|_| "image_replaced_since_launch")?
+        .ok_or("cancelled")
 }
 
 impl Released {
@@ -118,7 +117,7 @@ mod tests {
                             }
                             admitted
                         },
-                        || Ok("native release issued"),
+                        |enter| Ok(enter().then_some("native release issued")),
                     )
                 });
                 arrived.wait();
