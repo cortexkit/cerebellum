@@ -10,7 +10,7 @@ fn main() -> ExitCode {
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
     use cerebellum_ability::helper_server::{Server, SystemClock, UnixTransport};
-    use cerebellum_ability_pim::PimStore;
+    use cerebellum_ability_pim::open_store;
     use cerebellum_macos::{
         apply_network_sandbox, current_process_leaf_sha1, inherited_socket::open_helper_socket,
         peer_satisfies_requirement,
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
         transport,
         SystemClock,
         build_commit(env!("CEREBELLUM_BUILD_TREE"), env!("CEREBELLUM_BUILD_REV")).to_owned(),
-        PimStore::default,
+        open_store,
         || current_process_leaf_sha1(SIGNING_LIMIT).ok(),
         |transport, leaf| {
             let mut requirement = String::from(

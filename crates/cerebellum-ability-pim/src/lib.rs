@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "macos")]
 
-//! EventKit reads for the PIM helper. The dispatcher owns the worker thread and
-//! bounds framework calls, including the asynchronous Reminders fetch.
+//! EventKit and Contacts reads for the PIM helper. The dispatcher owns the
+//! worker thread and bounds store reads, including the asynchronous Reminders fetch.
 
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 use cerebellum_ability::{
     events::{occurrence_id, overlaps_window, parse_occurrence_id},
     filter::{scoped_get, TaggedItem},
     helper_server::{ErrorCode, PermissionStatus, Setup, Store, TokenStatus},
-    items::{Container, Event, Item, Reminder},
+    items::{Contact, Container, Event, Group, GroupKind, Item, LabeledValue, Reminder},
     page::{build_page, ScopeChoice},
     schema::MAX_WINDOW_MS,
     time::{NaiveDate, ReminderDue, SourceTimeZone},
@@ -18,8 +18,9 @@ use cerebellum_ability::{
 };
 use cerebellum_macos::{
     ability_store::{
-        event_date_bounds, CalendarReading, DueDateComponents, EventReading, EventStore,
-        ReminderReading,
+        event_date_bounds, AccessCompletion, CalendarReading, ContactReading, ContactsStore,
+        ContainerReading, DueDateComponents, EventReading, EventStore, GroupReading,
+        LabeledValue as LabeledReading, ReminderReading,
     },
     system_time_zone_name,
 };
@@ -30,60 +31,94 @@ const FAILED: ErrorCode = ErrorCode::AbilitySourceFailed;
 const NOT_FOUND: ErrorCode = ErrorCode::AbilityItemNotFound;
 
 #[derive(Default)]
-pub struct PimStore {
-    event_store: Option<EventStore>,
+struct Framework {
+    events: Option<EventStore>,
+    contacts: Option<ContactsStore>,
 }
 
-impl PimStore {
-    fn event_store(&mut self) -> &EventStore {
-        self.event_store.get_or_insert_with(EventStore::open)
+pub fn open_store() -> impl Store {
+    PimStore(Framework::default())
+}
+
+trait PimFramework: 'static {
+    fn event_store(&mut self) -> &EventStore;
+    fn contacts_store(&mut self) -> &impl ContactSource;
+    fn authorization_status(&self, token: Token) -> Option<isize>;
+    fn request_access(&mut self, token: Token) -> Result<AccessCompletion>;
+}
+
+impl Framework {
+    fn open_contacts(&mut self) -> &ContactsStore {
+        self.contacts.get_or_insert_with(ContactsStore::open)
     }
 }
 
-fn permission(token: Token) -> PermissionStatus {
-    let raw = match token {
-        Token::Calendar => EventStore::event_authorization_status(),
-        Token::Reminders => EventStore::reminder_authorization_status(),
-        _ => return PermissionStatus::Restricted,
-    };
-    match raw {
-        0 => PermissionStatus::Undecided,
-        2 => PermissionStatus::Denied,
-        3 => PermissionStatus::Granted,
-        4 => PermissionStatus::WriteOnly,
+impl PimFramework for Framework {
+    fn event_store(&mut self) -> &EventStore {
+        self.events.get_or_insert_with(EventStore::open)
+    }
+
+    fn contacts_store(&mut self) -> &impl ContactSource {
+        self.open_contacts()
+    }
+
+    fn authorization_status(&self, token: Token) -> Option<isize> {
+        Some(match token {
+            Token::Calendar => EventStore::event_authorization_status(),
+            Token::Reminders => EventStore::reminder_authorization_status(),
+            Token::Contacts => ContactsStore::authorization_status(),
+            _ => return None,
+        })
+    }
+
+    fn request_access(&mut self, token: Token) -> Result<AccessCompletion> {
+        match token {
+            Token::Calendar => self.event_store().request_full_access_to_events(),
+            Token::Reminders => self.event_store().request_full_access_to_reminders(),
+            Token::Contacts => self.open_contacts().request_access(),
+            _ => return Err(FAILED),
+        }
+        .map_err(|_| FAILED)
+    }
+}
+
+struct PimStore<F>(F);
+
+fn permission(framework: &impl PimFramework, token: Token) -> PermissionStatus {
+    match (token, framework.authorization_status(token)) {
+        (_, Some(0)) => PermissionStatus::Undecided,
+        (_, Some(2)) => PermissionStatus::Denied,
+        (_, Some(3)) => PermissionStatus::Granted,
+        (Token::Calendar | Token::Reminders, Some(4)) => PermissionStatus::WriteOnly,
         _ => PermissionStatus::Restricted,
     }
 }
 
-impl Store for PimStore {
+impl<F: PimFramework> Store for PimStore<F> {
     fn status(&mut self, tokens: &[Token], _: Instant) -> Result<Vec<TokenStatus>> {
         Ok(tokens
             .iter()
             .map(|&token| TokenStatus {
                 token,
-                status: permission(token),
+                status: permission(&self.0, token),
             })
             .collect())
     }
 
     fn setup(&mut self, token: Token, _: Instant) -> Result<Setup> {
-        Ok(match permission(token) {
+        Ok(match permission(&self.0, token) {
             PermissionStatus::Undecided => Setup::Prompting,
             decided => Setup::Decided(decided),
         })
     }
 
     fn proceed(&mut self, token: Token) -> Result<PermissionStatus> {
-        let current = permission(token);
+        let current = permission(&self.0, token);
         if current != PermissionStatus::Undecided {
             return Ok(current);
         }
-        let completion = match token {
-            Token::Calendar => self.event_store().request_full_access_to_events(),
-            Token::Reminders => self.event_store().request_full_access_to_reminders(),
-            _ => return Err(FAILED),
-        };
-        let status = permission(token);
+        let completion = self.0.request_access(token);
+        let status = permission(&self.0, token);
         Ok(
             if completion.is_ok_and(|result| result.error.is_none())
                 && status != PermissionStatus::Undecided
@@ -96,17 +131,25 @@ impl Store for PimStore {
     }
 
     fn choices(&mut self, token: Token, _: Instant) -> Result<Vec<ScopeChoice>> {
-        if permission(token) != PermissionStatus::Granted {
+        if permission(&self.0, token) != PermissionStatus::Granted {
             return Err(FAILED);
         }
-        let store = self.event_store();
         let readings: Vec<_> = match token {
-            Token::Calendar => store
+            Token::Calendar => self
+                .0
+                .event_store()
                 .event_calendars()
                 .iter()
                 .map(|c| c.reading())
                 .collect(),
-            Token::Reminders => store.reminder_lists().iter().map(|c| c.reading()).collect(),
+            Token::Reminders => self
+                .0
+                .event_store()
+                .reminder_lists()
+                .iter()
+                .map(|c| c.reading())
+                .collect(),
+            Token::Contacts => return contact_choices(self.0.contacts_store()),
             _ => return Err(FAILED),
         };
         Ok(readings.into_iter().map(calendar_choice).collect())
@@ -120,17 +163,17 @@ impl Store for PimStore {
         scope: &Value,
         _: Instant,
     ) -> Result<Value> {
-        if permission(token) != PermissionStatus::Granted {
+        if permission(&self.0, token) != PermissionStatus::Granted {
             return Err(FAILED);
         }
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
         let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
-        let store = self.event_store();
         match token {
             Token::Calendar => {
                 let calendars = bound_calendars(
                     &scope,
-                    store
+                    self.0
+                        .event_store()
                         .event_calendars()
                         .into_iter()
                         .map(|c| (c.reading(), c)),
@@ -150,7 +193,11 @@ impl Store for PimStore {
             Token::Reminders => {
                 let lists = bound_calendars(
                     &scope,
-                    store.reminder_lists().into_iter().map(|c| (c.reading(), c)),
+                    self.0
+                        .event_store()
+                        .reminder_lists()
+                        .into_iter()
+                        .map(|c| (c.reading(), c)),
                 )?;
                 let zone = system_zone()?;
                 if op == "lists.list" {
@@ -162,8 +209,184 @@ impl Store for PimStore {
                 }
                 reminder_call(op, &args, &scope, zone, readings)
             }
+            Token::Contacts => contact_call(self.0.contacts_store(), op, &args, &scope),
             _ => Err(FAILED),
         }
+    }
+}
+
+enum ContactContainer {
+    Group(GroupReading),
+    Account(ContainerReading),
+}
+
+impl ContactContainer {
+    fn id(&self) -> String {
+        match self {
+            Self::Group(group) => format!("g:{}", group.identifier),
+            Self::Account(account) => format!("a:{}", account.identifier),
+        }
+    }
+
+    fn kind(&self) -> GroupKind {
+        match self {
+            Self::Group(_) => GroupKind::Group,
+            Self::Account(_) => GroupKind::Account,
+        }
+    }
+
+    fn name(self) -> String {
+        match self {
+            Self::Group(group) => group.name,
+            Self::Account(account) => account.name,
+        }
+    }
+}
+
+trait ContactSource {
+    fn group_readings(&self) -> Result<Vec<GroupReading>>;
+    fn account_readings(&self) -> Result<Vec<ContainerReading>>;
+    fn group_accounts(&self, id: &str) -> Result<Vec<ContainerReading>>;
+    fn records(&self, container: &ContactContainer) -> Result<Vec<ContactReading>>;
+}
+
+impl ContactSource for ContactsStore {
+    fn group_readings(&self) -> Result<Vec<GroupReading>> {
+        self.groups().map_err(|_| FAILED)
+    }
+
+    fn account_readings(&self) -> Result<Vec<ContainerReading>> {
+        self.containers().map_err(|_| FAILED)
+    }
+
+    fn group_accounts(&self, id: &str) -> Result<Vec<ContainerReading>> {
+        self.containers_for_group(id).map_err(|_| FAILED)
+    }
+
+    fn records(&self, container: &ContactContainer) -> Result<Vec<ContactReading>> {
+        match container {
+            ContactContainer::Group(group) => self.contacts_in_group(&group.identifier),
+            ContactContainer::Account(account) => self.contacts_in_container(&account.identifier),
+        }
+        .map_err(|_| FAILED)
+    }
+}
+
+fn contact_containers(
+    source: &impl ContactSource,
+) -> Result<impl Iterator<Item = ContactContainer>> {
+    Ok(source
+        .group_readings()?
+        .into_iter()
+        .map(ContactContainer::Group)
+        .chain(
+            source
+                .account_readings()?
+                .into_iter()
+                .map(ContactContainer::Account),
+        ))
+}
+
+fn contact_choices(source: &impl ContactSource) -> Result<Vec<ScopeChoice>> {
+    contact_containers(source)?
+        .map(|container| {
+            let account = match &container {
+                ContactContainer::Group(group) => source
+                    .group_accounts(&group.identifier)?
+                    .into_iter()
+                    .next()
+                    .map(|account| account.name),
+                ContactContainer::Account(_) => None,
+            };
+            Ok(ScopeChoice {
+                id: container.id(),
+                kind: Some(container.kind()),
+                label: container.name(),
+                account,
+            })
+        })
+        .collect()
+}
+
+fn project_contact(reading: ContactReading) -> Contact {
+    fn optional(value: String) -> Option<String> {
+        (!value.is_empty()).then_some(value)
+    }
+
+    fn values(readings: Vec<LabeledReading>) -> Vec<LabeledValue> {
+        readings
+            .into_iter()
+            .map(|LabeledReading { label, value }| LabeledValue { label, value })
+            .collect()
+    }
+
+    Contact {
+        id: reading.identifier,
+        given_name: optional(reading.given_name),
+        family_name: optional(reading.family_name),
+        organization: optional(reading.organization_name),
+        emails: values(reading.emails),
+        phones: values(reading.phones),
+        ..Default::default()
+    }
+}
+
+fn contact_call(
+    source: &impl ContactSource,
+    op: &str,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+) -> Result<Value> {
+    let mut available: BTreeMap<_, _> = contact_containers(source)?
+        .map(|container| (container.id(), container))
+        .collect();
+    let bound = scope
+        .ids()
+        .iter()
+        .map(|id| {
+            available
+                .remove(id)
+                .map(|container| (id, container))
+                .ok_or(ErrorCode::AbilityScopeStale)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    if op == "groups.list" {
+        return item_page(
+            op,
+            args,
+            scope,
+            bound.into_iter().map(|(id, container)| {
+                Item::Group(Group {
+                    id: id.clone(),
+                    kind: container.kind(),
+                    title: Some(container.name()),
+                    truncated: Vec::new(),
+                })
+            }),
+        );
+    }
+
+    let only_id = args.as_json()["id"].as_str();
+    let mut contacts = BTreeMap::new();
+    for (id, container) in bound {
+        for reading in source.records(&container)? {
+            if only_id.is_some_and(|id| id != reading.identifier) {
+                continue;
+            }
+            // A successful bound predicate is membership evidence for the
+            // individual record it returned, not for other linked records.
+            let contact = contacts
+                .entry(reading.identifier.clone())
+                .or_insert_with(|| project_contact(reading));
+            contact.groups.push(id.clone());
+        }
+    }
+
+    if let Some(id) = only_id {
+        get_item(scope, contacts.remove(id).map(Item::Contact))
+    } else {
+        item_page(op, args, scope, contacts.into_values().map(Item::Contact))
     }
 }
 
@@ -435,6 +658,506 @@ fn reminder_call(
         Err(NOT_FOUND)
     } else {
         item_page(op, args, scope, items)
+    }
+}
+
+#[cfg(test)]
+mod contacts_setup_tests {
+    use super::*;
+    use cerebellum_ability::helper_server::{Reply, Request, Server, SystemClock, UnixTransport};
+    use cerebellum_macos::ability_store::FrameworkError;
+    use serde_json::json;
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        sync::{Arc, Mutex},
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReadOp {
+        Authorization(Token),
+        Prompt(Token),
+        OpenContacts,
+        Groups,
+        Accounts,
+        Records(String),
+    }
+
+    type Trace = Arc<Mutex<Vec<ReadOp>>>;
+
+    struct FixtureContacts {
+        trace: Trace,
+        second_group: bool,
+    }
+
+    impl FixtureContacts {
+        fn record(&self, action: ReadOp) {
+            self.trace.lock().unwrap().push(action);
+        }
+    }
+
+    fn account(identifier: &str, name: &str) -> ContainerReading {
+        ContainerReading {
+            identifier: identifier.into(),
+            name: name.into(),
+        }
+    }
+
+    fn group(identifier: &str) -> GroupReading {
+        GroupReading {
+            identifier: identifier.into(),
+            name: "Friends".into(),
+        }
+    }
+
+    fn record(identifier: &str, given_name: &str, email: &str) -> ContactReading {
+        ContactReading {
+            identifier: identifier.into(),
+            given_name: given_name.into(),
+            family_name: String::new(),
+            organization_name: "Fixture Lab".into(),
+            emails: vec![LabeledReading {
+                label: Some("work".into()),
+                value: email.into(),
+            }],
+            phones: vec![LabeledReading {
+                label: None,
+                value: "+1-202-555-0101".into(),
+            }],
+        }
+    }
+
+    impl ContactSource for FixtureContacts {
+        fn group_readings(&self) -> Result<Vec<GroupReading>> {
+            self.record(ReadOp::Groups);
+            let mut groups = vec![group("local")];
+            if self.second_group {
+                groups.push(group("neighbor"));
+            }
+            Ok(groups)
+        }
+
+        fn account_readings(&self) -> Result<Vec<ContainerReading>> {
+            self.record(ReadOp::Accounts);
+            Ok(vec![
+                account("neighbor", "Friends"),
+                account("local", "Local"),
+            ])
+        }
+
+        fn group_accounts(&self, id: &str) -> Result<Vec<ContainerReading>> {
+            Ok(vec![match id {
+                "local" => account("local", "Local"),
+                "neighbor" => account("neighbor", "Friends"),
+                _ => panic!("invented group: {id}"),
+            }])
+        }
+
+        fn records(&self, container: &ContactContainer) -> Result<Vec<ContactReading>> {
+            let id = container.id();
+            self.record(ReadOp::Records(id.clone()));
+            let local = || record("10-linked-local", "Alex", "alex@bound.example");
+            let neighbor = || record("11-linked-remote", "Alex", "alex@unbound.example");
+            Ok(match id.as_str() {
+                "g:local" => vec![local()],
+                "a:local" => vec![
+                    record("20-account-only", "Alexander", "p@bound.example"),
+                    local(),
+                    record("00-nonmatching", "Sam", "sam@bound.example"),
+                ],
+                "g:neighbor" | "a:neighbor" => vec![neighbor()],
+                _ => panic!("invented container: {id}"),
+            })
+        }
+    }
+
+    struct FixtureFramework {
+        statuses: [isize; 3],
+        completion: Option<(isize, Result<AccessCompletion>)>,
+        contacts: FixtureContacts,
+    }
+
+    impl FixtureFramework {
+        fn new(status: isize) -> Self {
+            Self {
+                statuses: [status; 3],
+                completion: None,
+                contacts: FixtureContacts {
+                    trace: Trace::default(),
+                    second_group: false,
+                },
+            }
+        }
+
+        fn index(token: Token) -> usize {
+            match token {
+                Token::Calendar => 0,
+                Token::Reminders => 1,
+                Token::Contacts => 2,
+                _ => panic!("not a PIM token: {token:?}"),
+            }
+        }
+    }
+
+    impl PimFramework for FixtureFramework {
+        fn event_store(&mut self) -> &EventStore {
+            panic!("synthetic tests must not open EventKit")
+        }
+
+        fn contacts_store(&mut self) -> &impl ContactSource {
+            self.contacts.record(ReadOp::OpenContacts);
+            &self.contacts
+        }
+
+        fn authorization_status(&self, token: Token) -> Option<isize> {
+            self.contacts.record(ReadOp::Authorization(token));
+            Some(self.statuses[Self::index(token)])
+        }
+
+        fn request_access(&mut self, token: Token) -> Result<AccessCompletion> {
+            self.contacts.record(ReadOp::Prompt(token));
+            let (after, result) = self.completion.take().expect("no prompt authorized");
+            self.statuses[Self::index(token)] = after;
+            result
+        }
+    }
+
+    fn scope() -> Value {
+        json!({"group": ["g:local", "a:local"]})
+    }
+
+    fn call(store: &mut PimStore<FixtureFramework>, op: &str, args: Value) -> Result<Value> {
+        store.call(Token::Contacts, op, &args, &scope(), Instant::now())
+    }
+
+    fn ids(page: &Value) -> Vec<&str> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect()
+    }
+
+    fn serve(framework: FixtureFramework) -> (UnixStream, JoinHandle<()>) {
+        let (mut client, helper) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let server = thread::spawn(move || {
+            Server::new(
+                UnixTransport::new(helper).unwrap(),
+                SystemClock,
+                "fixture-revision".into(),
+                || PimStore(framework),
+                || Some(()),
+                |_, ()| true,
+            )
+            .serve();
+        });
+        assert_eq!(
+            read_reply(&mut client),
+            json!({"type":"hello", "build_commit":"fixture-revision"})
+        );
+        (client, server)
+    }
+
+    fn send(client: &mut UnixStream, request: Request) {
+        let body = serde_json::to_vec(&request).unwrap();
+        client
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        client.write_all(&body).unwrap();
+    }
+
+    fn read_reply(client: &mut UnixStream) -> Value {
+        let mut length = [0; 4];
+        client.read_exact(&mut length).unwrap();
+        let mut body = vec![0; u32::from_be_bytes(length) as usize];
+        client.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[test]
+    fn contact_choices_keep_group_accounts_but_do_not_self_qualify_accounts() {
+        let mut framework = FixtureFramework::new(3);
+        framework.contacts.second_group = true;
+        let (mut client, server) = serve(framework);
+        send(
+            &mut client,
+            Request::Choices {
+                token: Token::Contacts,
+                key: "group".into(),
+                limit: None,
+                cursor: None,
+            },
+        );
+        assert_eq!(
+            read_reply(&mut client),
+            json!({
+                "type": "result", "value": {"choices": [
+                    {"id":"a:local", "label":"Local", "kind":"account"},
+                    {"id":"a:neighbor", "label":"Friends", "kind":"account"},
+                    {"id":"g:local", "label":"Friends", "kind":"group", "account":"Local"},
+                    {"id":"g:neighbor", "label":"Friends", "kind":"group", "account":"Friends"}
+                ]}
+            })
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn group_pages_walk_only_the_bound_group_and_account() {
+        let mut store = PimStore(FixtureFramework::new(3));
+        let first = call(&mut store, "groups.list", json!({"limit":1})).unwrap();
+        assert_eq!(
+            first["items"],
+            json!([
+                {"id":"a:local","kind":"account","title":"Local","truncated":[]}
+            ])
+        );
+        let second = call(
+            &mut store,
+            "groups.list",
+            json!({"cursor":first["next_cursor"],"limit":2}),
+        )
+        .unwrap();
+        assert_eq!(
+            second,
+            json!({"items":[
+                {"id":"g:local","kind":"group","title":"Friends","truncated":[]}
+            ]})
+        );
+    }
+
+    #[test]
+    fn contact_pages_and_get_use_only_individual_records_from_bound_ids() {
+        let mut store = PimStore(FixtureFramework::new(3));
+        let first = call(&mut store, "contacts.list", json!({"limit":1})).unwrap();
+        assert_eq!(ids(&first), ["00-nonmatching"]);
+        let second = call(
+            &mut store,
+            "contacts.list",
+            json!({"cursor":first["next_cursor"],"limit":2}),
+        )
+        .unwrap();
+        assert_eq!(ids(&second), ["10-linked-local", "20-account-only"]);
+        assert!(second.get("next_cursor").is_none());
+
+        let shared = json!({
+            "id":"10-linked-local", "groups":["a:local", "g:local"],
+            "given_name":"Alex", "family_name":null, "organization":"Fixture Lab",
+            "emails":[{"label":"work","value":"alex@bound.example"}],
+            "phones":[{"label":null,"value":"+1-202-555-0101"}], "truncated":[]
+        });
+        assert_eq!(second["items"][0], shared);
+        assert_eq!(second["items"][1]["groups"], json!(["a:local"]));
+        assert_eq!(
+            call(&mut store, "contacts.get", json!({"id":"10-linked-local"})).unwrap(),
+            shared
+        );
+
+        let filtered = call(
+            &mut store,
+            "contacts.list",
+            json!({"query":"LEX", "limit":1}),
+        )
+        .unwrap();
+        assert_eq!(filtered["items"], json!([shared]));
+        let rest = call(
+            &mut store,
+            "contacts.list",
+            json!({
+                "query":"LEX", "limit":2, "cursor":filtered["next_cursor"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ids(&rest), ["20-account-only"]);
+        assert!(rest.get("next_cursor").is_none());
+        assert_eq!(
+            call(
+                &mut store,
+                "contacts.list",
+                json!({"query":"unbound.example"})
+            )
+            .unwrap(),
+            json!({"items":[]})
+        );
+
+        for id in ["11-linked-remote", "invented"] {
+            let code = call(&mut store, "contacts.get", json!({"id":id})).unwrap_err();
+            assert_eq!(
+                serde_json::to_vec(&Reply::Error { code }).unwrap(),
+                br#"{"type":"error","code":"ability_item_not_found"}"#
+            );
+        }
+        let trace = store.0.contacts.trace.lock().unwrap();
+        assert_eq!(trace.len(), 8 * 6);
+        for call in trace.as_chunks::<6>().0 {
+            assert_eq!(
+                *call,
+                [
+                    ReadOp::Authorization(Token::Contacts),
+                    ReadOp::OpenContacts,
+                    ReadOp::Groups,
+                    ReadOp::Accounts,
+                    ReadOp::Records("a:local".into()),
+                    ReadOp::Records("g:local".into()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn stale_scope_refuses_every_contact_call_before_any_record_fetch() {
+        let mut store = PimStore(FixtureFramework::new(3));
+        let stale_scope = json!({"group": ["a:local", "g:removed"]});
+        for (op, args) in [
+            ("groups.list", json!({})),
+            ("contacts.list", json!({})),
+            ("contacts.get", json!({"id":"10-linked-local"})),
+        ] {
+            assert!(matches!(
+                store.call(Token::Contacts, op, &args, &stale_scope, Instant::now()),
+                Err(ErrorCode::AbilityScopeStale)
+            ));
+        }
+        assert_eq!(store.0.contacts.trace.lock().unwrap().len(), 3 * 4);
+        assert!(!store
+            .0
+            .contacts
+            .trace
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, ReadOp::Records(_))));
+    }
+
+    #[test]
+    fn status_and_setup_map_authorization_without_opening_a_store() {
+        use PermissionStatus::*;
+
+        let tokens = [Token::Calendar, Token::Reminders, Token::Contacts];
+        for (raw, expected) in [
+            (0, [Undecided; 3]),
+            (1, [Restricted; 3]),
+            (2, [Denied; 3]),
+            (3, [Granted; 3]),
+            (4, [WriteOnly, WriteOnly, Restricted]),
+            (57, [Restricted; 3]),
+        ] {
+            let now = Instant::now();
+            let mut store = PimStore(FixtureFramework::new(raw));
+            for (reply, (token, status)) in store
+                .status(&tokens, now)
+                .unwrap()
+                .into_iter()
+                .zip(tokens.into_iter().zip(expected))
+            {
+                assert_eq!((reply.token, reply.status), (token, status));
+                match store.setup(token, now).unwrap() {
+                    Setup::Prompting => assert_eq!(status, Undecided),
+                    Setup::Decided(decision) => {
+                        assert_ne!(decision, Undecided);
+                        assert_eq!(decision, status);
+                    }
+                }
+            }
+            if raw != 3 {
+                assert!(matches!(
+                    store.choices(Token::Contacts, now),
+                    Err(ErrorCode::AbilitySourceFailed)
+                ));
+                assert!(matches!(
+                    call(&mut store, "contacts.list", json!({})),
+                    Err(ErrorCode::AbilitySourceFailed)
+                ));
+            }
+            assert!(store
+                .0
+                .contacts
+                .trace
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|op| matches!(op, ReadOp::Authorization(_))));
+        }
+    }
+
+    #[test]
+    fn setup_waits_for_proceed_and_rechecks_only_the_requested_permission() {
+        let success = || {
+            Ok(AccessCompletion {
+                access: true,
+                error: None,
+            })
+        };
+        let failure = || {
+            Ok(AccessCompletion {
+                access: false,
+                error: Some(FrameworkError {
+                    domain: "fixture".into(),
+                    code: 1,
+                }),
+            })
+        };
+
+        for (token, after, completion, expected) in [
+            (Token::Calendar, 3, success(), "granted"),
+            (Token::Reminders, 4, success(), "write_only"),
+            (Token::Contacts, 4, success(), "restricted"),
+            (Token::Contacts, 0, success(), "denied"),
+            (Token::Contacts, 0, failure(), "denied"),
+            (Token::Contacts, 3, failure(), "denied"),
+            (Token::Contacts, 3, Err(FAILED), "denied"),
+        ] {
+            let mut framework = FixtureFramework::new(0);
+            framework.completion = Some((after, completion));
+            let trace = framework.contacts.trace.clone();
+            let (mut client, server) = serve(framework);
+            send(&mut client, Request::Setup { token });
+            assert_eq!(read_reply(&mut client), json!({"type":"prompting"}));
+            assert_eq!(*trace.lock().unwrap(), [ReadOp::Authorization(token)]);
+            send(&mut client, Request::Proceed);
+            assert_eq!(
+                read_reply(&mut client),
+                json!({"type":"setup", "status":expected})
+            );
+            drop(client);
+            server.join().unwrap();
+            assert_eq!(
+                *trace.lock().unwrap(),
+                [
+                    ReadOp::Authorization(token),
+                    ReadOp::Authorization(token),
+                    ReadOp::Prompt(token),
+                    ReadOp::Authorization(token),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn setup_eof_and_unmatched_proceed_do_not_request_access() {
+        let framework = FixtureFramework::new(0);
+        let trace = framework.contacts.trace.clone();
+        let (mut client, server) = serve(framework);
+        send(&mut client, Request::Proceed);
+        assert_eq!(
+            read_reply(&mut client),
+            json!({"type":"error", "code":"ability_source_failed"})
+        );
+        assert!(trace.lock().unwrap().is_empty());
+
+        let token = Token::Contacts;
+        send(&mut client, Request::Setup { token });
+        assert_eq!(read_reply(&mut client), json!({"type":"prompting"}));
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(*trace.lock().unwrap(), [ReadOp::Authorization(token)]);
     }
 }
 
