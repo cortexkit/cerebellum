@@ -187,8 +187,19 @@ fn start_run_named(fixture: &Fixture, name: &str, args: Value, key: Option<&str>
     }
 }
 
+/// Decode and validate every structured reply this suite records from a
+/// tool-result/v1 route before a test inspects its person-browser payload.
+fn validate_tool_result(reply: &Value) {
+    let typed: cortexkit_role_tool_provider::result::ToolResult =
+        serde_json::from_value(reply.clone())
+            .unwrap_or_else(|error| panic!("not tool-result/v1: {error}: {reply}"));
+    cortexkit_role_tool_provider::result::validate(&typed)
+        .unwrap_or_else(|error| panic!("invalid tool-result/v1: {error}: {reply}"));
+}
+
 /// The user-browser reply inside the run's tool-result/v1 result.
 fn structured(reply: &Value) -> &Value {
+    validate_tool_result(reply);
     &reply["structuredContent"]
 }
 
@@ -987,6 +998,52 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
         "both explicit requests open exactly one tab"
     );
     assert!(!fixture.planes.calls.has_pending_consents());
+}
+
+#[tokio::test]
+async fn user_navigate_terminal_reply_is_tool_result_v1_after_an_origin_refusal() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let navigate = |url: &str| {
+        json!({"browser":"user","action":"navigate","tab":tab,
+            "url":url,"intent":"read the page",
+            "severity":{"tier":1,"credential":false,"financial":false}})
+    };
+    let mut facts = fixture.planes.routes.get(1, 1).unwrap();
+    facts.consumer_capabilities =
+        vec![cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string()];
+    fixture.planes.routes.insert(1, 1, facts);
+    let refused = fixture
+        .finish(fixture.start_arbitrated(navigate("about:blank")))
+        .await;
+    validate_tool_result(&refused);
+    assert_eq!(
+        structured(&refused)["reason"],
+        "ungrantable_origin",
+        "{refused}"
+    );
+
+    fixture.state.lock().unwrap().hang_method = Some("Page.navigate");
+    tokio::time::pause();
+    let reply = clocked_reply(
+        fixture.start_arbitrated_with_limit(
+            navigate("https://github.com/cortexkit"),
+            Duration::from_secs(1),
+        ),
+        8,
+    )
+    .await;
+    validate_tool_result(&reply);
+    assert_eq!(
+        structured(&reply)["outcome"],
+        "dispatch_outcome_unknown",
+        "{reply}"
+    );
+    assert_eq!(
+        structured(&reply)["detail"]["reason"],
+        "action_deadline_exceeded",
+        "{reply}"
+    );
 }
 
 /// A fixture whose head already holds a standing site grant for

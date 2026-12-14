@@ -1,7 +1,7 @@
 //! Model-facing projection belongs to the provider; structured replies retain
 //! the identifiers and outcomes programs need without repeating image bytes in text.
 
-use crate::ModuleError;
+use crate::{Frame, ModuleError, Planes};
 use cortexkit_role_tool_provider::result::{self, ContentPart, ImageContent, ToolResult};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
@@ -284,6 +284,57 @@ fn strip_inline_image(result: &mut ToolResult, reason: &str) -> Option<String> {
 
 pub(crate) fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
     encode_with_held(reply, None)
+}
+
+/// Apply the route's negotiated result format to a terminal reply chosen outside
+/// the tool handler's task-local scope. Ordinary handler replies already arrive
+/// encoded; terminal fallbacks and old cached replies can still be legacy JSON.
+/// In either case the bytes that leave must decode and validate as the format
+/// the caller declared.
+pub(crate) fn finish_arbitrated_response(
+    planes: &Planes,
+    request: &Frame,
+    mut response: Frame,
+) -> Frame {
+    if response.header.ty != subc_protocol::FrameType::Response {
+        return response;
+    }
+    let Ok(request_body) = serde_json::from_slice::<Value>(&request.body) else {
+        return response;
+    };
+    let tool = request_body["name"].as_str();
+    let negotiated = tool.is_some_and(|tool| {
+        matches!(
+            tool,
+            crate::flat_tools::BROWSER_USE
+                | crate::flat_tools::COMPUTER_USE
+                | crate::flat_tools::ABILITY_USE
+        )
+    }) && planes
+        .routes
+        .get(request.header.channel, request.header.epoch)
+        .is_some_and(|facts| {
+            cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                facts.consumer_capabilities(),
+            )
+        });
+    if !negotiated {
+        return response;
+    }
+    if let Ok(result) = serde_json::from_slice::<ToolResult>(&response.body) {
+        if result::validate(&result).is_ok() {
+            return response;
+        }
+    }
+
+    let reply = serde_json::from_slice::<Value>(&response.body)
+        .unwrap_or_else(|_| json!({"outcome":"outcome_unknown"}));
+    let reply = reply.get("structuredContent").cloned().unwrap_or(reply);
+    response.body = encode(reply).expect("a terminal reply projects to tool-result/v1");
+    let result: ToolResult = serde_json::from_slice(&response.body)
+        .expect("the encoded terminal reply decodes as tool-result/v1");
+    result::validate(&result).expect("the encoded terminal reply is valid tool-result/v1");
+    response
 }
 
 pub(crate) fn encode_with_held(
