@@ -33,7 +33,7 @@ desk-x64 setup::tests::windows_desk_activation_requires_both_owners_and_foregrou
 desk-x64 setup::tests::windows_desk_block_hold_outlasts_two_uia_windows
 desk-x64 setup::tests::windows_desk_bracket_distinguishes_no_callback_from_no_foreground
 desk-x64 setup::tests::windows_desk_bracket_expiry_requires_a_definite_late_restore_decision
-desk-x64 setup::tests::windows_desk_bracket_expiry_requires_a_missed_deadline_handoff_not_early_restore
+desk-x64 setup::tests::windows_desk_bracket_expiry_requires_a_missed_deadline_and_late_cleanup_remedy
 desk-x64 setup::tests::windows_desk_bracket_waits_for_idle_before_dispatch
 desk-x64 setup::tests::windows_desk_freshness_uses_measured_image_phase_not_whole_read
 desk-x64 setup::tests::windows_desk_handoff_frame_is_readable_and_centered_on_its_monitor
