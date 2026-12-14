@@ -96,6 +96,7 @@ done
 sed '/<key>com.apple.security.personal-information.calendars<\/key>/i\
 <key>com.apple.security.personal-information.calendar&#115;</key><false/>
 ' "$PIM_ENTITLEMENTS" > "$TMP_DIR/pim-duplicate.plist"
+sed 's/<dict>/<dict xmlns="urn:fixture">/' "$TMP_DIR/pim-duplicate.plist" > "$TMP_DIR/pim-namespaced.plist"
 cat > "$TMP_DIR/pim-plus-library-validation.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -137,6 +138,9 @@ done
 expect "a duplicate key in the reviewed plist is refused" 1 \
   "duplicate entitlement key: com.apple.security.personal-information.calendars" \
   "$CHECK" --entitlements "$TMP_DIR/pim-duplicate.plist" "$TMP_DIR/pim"
+expect "a namespace cannot hide duplicate reviewed keys" 1 \
+  "namespaces are not allowed in entitlement plists" \
+  "$CHECK" --entitlements "$TMP_DIR/pim-namespaced.plist" "$TMP_DIR/pim"
 expect "the PIM helper's entitlements fail where none are expected" 1 \
   "carries com.apple.security.personal-information" "$CHECK" "$TMP_DIR/pim"
 expect "an entitlement beyond the reviewed set fails, named" 1 \

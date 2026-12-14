@@ -105,12 +105,18 @@ for arch in $archs; do
     echo "NOT HARDENED: $where: could not read the entitlements with codesign -d --entitlements -." >&2
     problems=$((problems + 1))
   elif ! keys="$(printf '%s' "$entitlements" | python3 -c '
+from io import BytesIO
 import plistlib, sys
 import xml.etree.ElementTree as ET
 
 def load_entitlements(data):
+    # ElementTree expands namespace-qualified tags, while plistlib does not.
+    # Refuse namespaces before using bare tag names to find duplicate keys.
+    document = ET.iterparse(BytesIO(data), events=("start-ns",))
+    for _ in document:
+        sys.exit("namespaces are not allowed in entitlement plists")
     # Check each XML dictionary before plistlib can collapse repeated keys.
-    for dictionary in ET.fromstring(data).iter("dict"):
+    for dictionary in document.root.iter("dict"):
         seen = set()
         for element in dictionary.findall("key"):
             key = "".join(element.itertext())
