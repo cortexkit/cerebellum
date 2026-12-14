@@ -1904,14 +1904,8 @@ async fn display_read_with_a_lost_reply_keeps_its_pointer_readable_after_restart
         bind_display_reader(&planes, reader());
         (planes, events)
     };
-    let request = |planes: &Planes, pointer: &Value| {
-        let frame =
-            frame(json!({"name":cortexkit_role_tool_display::DISPLAY_READ,"arguments":pointer}));
-        planes.egress_deadlines.arm(
-            request_id(&frame),
-            tokio::time::Instant::now() + crate::test_support::HANG_GUARD,
-        );
-        frame
+    let request = |pointer: &Value| {
+        frame(json!({"name":cortexkit_role_tool_display::DISPLAY_READ,"arguments":pointer}))
     };
     let write = DisplayWrite::new(
         reader(),
@@ -1932,7 +1926,7 @@ async fn display_read_with_a_lost_reply_keeps_its_pointer_readable_after_restart
         let pointer = serde_json::from_slice(&bus.writes.lock().unwrap()[0].bytes).unwrap();
 
         let (tx, rx) = mpsc::channel(8);
-        handle_route_request(request(&planes, &pointer), &tx, &planes)
+        crate::handle_frame(request(&pointer), &tx, &planes)
             .await
             .unwrap();
         drop(tx);
@@ -1948,7 +1942,7 @@ async fn display_read_with_a_lost_reply_keeps_its_pointer_readable_after_restart
 
     let (planes, events) = open(an_hour_later);
     let (tx, rx) = mpsc::channel(8);
-    handle_route_request(request(&planes, &pointer), &tx, &planes)
+    crate::handle_frame(request(&pointer), &tx, &planes)
         .await
         .unwrap();
     drop(tx);

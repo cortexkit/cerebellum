@@ -70,11 +70,13 @@ pub(crate) fn expired_internal() -> u64 {
 /// inside its deadline.
 pub(super) struct NativeWriteCheck<'a> {
     pub(super) deadline: Option<&'a mut WriteDeadline>,
+    pub(super) late_permit: Option<&'a dyn Fn() -> bool>,
 }
 
 impl RestoreWriteCheck for NativeWriteCheck<'_> {
     fn permit(&mut self) -> bool {
         self.deadline.as_mut().is_none_or(|guard| guard.permit())
+            && self.late_permit.is_none_or(|permit| permit())
     }
 
     fn identity_read(&mut self, started: Instant, finished: Instant) {

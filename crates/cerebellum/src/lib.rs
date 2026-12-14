@@ -3574,11 +3574,11 @@ async fn handle_frame(
             let connection_end = arrived + Duration::from_millis(reply_ms);
             // A resumed held call replies on a private channel, never this
             // connection's writer, so nothing would clear its deadline here.
-            if !browser_held::resuming() {
+            let delivery = (!browser_held::resuming()).then(|| {
                 planes
                     .egress_deadlines
-                    .arm(request_id(&frame), connection_end);
-            }
+                    .arm(request_id(&frame), connection_end)
+            });
             if planes.draining.load(std::sync::atomic::Ordering::Acquire) {
                 let (reason, deadline_ms) =
                     planes.drain_notice.get().expect("drain notice published");
@@ -3605,7 +3605,10 @@ async fn handle_frame(
                     .map_err(ModuleError::Json)?,
                 )
                 .map_err(|e| ModuleError::Message(e.to_string()))?;
-                send(writer, refusal).await?;
+                planes
+                    .egress_deadlines
+                    .send_terminal(writer, refusal, delivery, None)
+                    .await?;
                 return Ok(true);
             }
             let cancellation = planes.cancellations.register((
@@ -3621,7 +3624,7 @@ async fn handle_frame(
             let guard = Arc::new(planes.health.enter_request());
             let writer = writer.clone();
             let planes = planes.clone();
-            let terminal = Arc::new(TerminalArbiter::new(frame.clone()));
+            let terminal = Arc::new(TerminalArbiter::new(frame.clone()).with_delivery(delivery));
             *cancellation.handle.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
             let (proxy, outgoing) = mpsc::channel(16);
             let worker_planes = planes.clone();

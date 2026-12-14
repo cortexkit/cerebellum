@@ -195,11 +195,11 @@ pub(super) fn note_landing(target: u32, latency: u64) {
 
 pub(super) struct Delivery {
     runtime: tokio::runtime::Handle,
-    flushed: tokio::sync::oneshot::Receiver<()>,
+    flushed: crate::egress::FlushReceipt,
 }
 
 impl Delivery {
-    pub(super) fn new(flushed: tokio::sync::oneshot::Receiver<()>) -> Self {
+    pub(super) fn new(flushed: crate::egress::FlushReceipt) -> Self {
         Self {
             runtime: tokio::runtime::Handle::current(),
             flushed,
@@ -256,44 +256,70 @@ fn start_with(
     }
 }
 
-fn launch(
-    delivery: Option<Delivery>,
-    remaining_ms: u64,
+struct Prepared<F> {
     record: LateRecord,
-    job: impl FnOnce(Run) -> Option<Value> + Send + 'static,
-) {
-    let start = move |run| {
+    job: Option<F>,
+}
+
+impl<F> Prepared<F> {
+    fn start(mut self, run: Run)
+    where
+        F: FnOnce(Run) -> Option<Value> + Send + 'static,
+    {
+        let job = self.job.take().expect("only a prepared watch can start");
         start_with(
-            record,
+            self.record.clone(),
             move || job(run),
             |work| std::thread::Builder::new().spawn(work).map(drop),
         );
+    }
+}
+
+impl<F> Drop for Prepared<F> {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            // An unpolled or aborted waiter still owns its registration and
+            // lock. Release both before recording the forgo.
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(job)));
+            let _ = catch_unwind(AssertUnwindSafe(|| self.record.forgo()));
+        }
+    }
+}
+
+fn launch(
+    delivery: Option<Delivery>,
+    watch_end: std::time::Instant,
+    record: LateRecord,
+    job: impl FnOnce(Run) -> Option<Value> + Send + 'static,
+) {
+    let prepared = Prepared {
+        record,
+        job: Some(job),
     };
     let Some(Delivery { runtime, flushed }) = delivery else {
         // A worker that finishes without choosing a reply has no flush to await.
-        start(Run::Watch);
+        prepared.start(Run::Watch);
         return;
     };
     let cleanup_at = {
         // The restore owner or a picture read may finish on a native thread.
         let _entered = runtime.enter();
         tokio::time::Instant::now()
-            + Duration::from_millis(
-                remaining_ms.saturating_sub(crate::computer::dispatch::RESTORE_WAIT_MS),
-            )
+            + watch_end
+                .saturating_duration_since(std::time::Instant::now())
+                .saturating_sub(Duration::from_millis(
+                    crate::computer::dispatch::RESTORE_WAIT_MS,
+                ))
     };
     runtime.spawn(async move {
-        if matches!(
-            tokio::time::timeout_at(cleanup_at, flushed).await,
-            Ok(Ok(()))
-        ) {
-            start(Run::Watch);
+        if flushed.flushed_before_cleanup(cleanup_at).await {
+            prepared.start(Run::Watch);
         } else {
             // A failed send still owes cleanup. A stalled flush also yields
             // to cleanup before the original cutoff: returning the person's
             // focus takes precedence over waiting for the reply. Both paths
             // consume the same job, so a later flush cannot restore again.
-            start(Run::Cleanup);
+            prepared.start(Run::Cleanup);
         }
     });
 }
@@ -333,25 +359,30 @@ pub(super) fn handoff(
         target,
         previous,
     };
-    let remaining_ms = if delivery.is_some() {
-        match catch_unwind(AssertUnwindSafe(|| host.now_ms())) {
-            Ok(now) => budgets::LATE_ACTIVATION_WATCH_MS.saturating_sub(now.saturating_sub(since)),
-            Err(_) => {
-                drop(host);
-                drop(lock);
-                record.forgo();
-                return;
-            }
+    let sampled_at = std::time::Instant::now();
+    let watch_end = match catch_unwind(AssertUnwindSafe(|| host.now_ms())) {
+        Ok(now) => {
+            sampled_at
+                + Duration::from_millis(
+                    // The host rounds its elapsed clock down to milliseconds.
+                    // Do not turn the fractional remainder into extra write time.
+                    budgets::LATE_ACTIVATION_WATCH_MS
+                        .saturating_sub(now.saturating_sub(since).saturating_add(1)),
+                )
         }
-    } else {
-        0
+        Err(_) => {
+            drop(host);
+            drop(lock);
+            record.forgo();
+            return;
+        }
     };
     #[cfg(target_os = "linux")]
     if is_x11 {
         let restore = x11::prepare(host, lock, request, route_namespace, stop);
         // X11 uses one bounded routine for both modes. Its saved state decides
         // whether to issue a restore or only confirm an earlier request.
-        launch(delivery, remaining_ms, record, move |_| restore());
+        launch(delivery, watch_end, record, move |_| restore());
         return;
     }
     let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -372,8 +403,7 @@ pub(super) fn handoff(
             },
         );
     }
-    // The handoff owns the host and lock even while delivery is pending.
-    // Only now may the reply say the restore was handed off.
+    // The prepared watch owns the host and lock even while delivery is pending.
     cell.inner().watch_holds = true;
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     let probe_timing = cell.probe_timing.clone();
@@ -382,22 +412,20 @@ pub(super) fn handoff(
         stop: Arc::clone(&stop),
         done,
     };
-    launch(delivery, remaining_ms, record, move |run| {
+    launch(delivery, watch_end, record, move |run| {
         #[cfg(windows)]
         subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
         let _lock = lock;
         #[cfg(target_os = "macos")]
-        let _ax = cerebellum_macos::ax_budget::bound_messages_until(
-            std::time::Instant::now()
-                + Duration::from_millis(
-                    budgets::LATE_ACTIVATION_WATCH_MS
-                        .saturating_sub(host.now_ms().saturating_sub(since)),
-                ),
-        );
+        let _ax = cerebellum_macos::ax_budget::bound_messages_until(watch_end);
+        let before_end = || std::time::Instant::now() < watch_end;
+        let watch_permit = || before_end() && stop.load(Ordering::Acquire) == 0;
+        let cleanup_permit = || before_end() && stop.load(Ordering::Acquire) != 1;
         let mut adapter = RestoreDecisionHost {
             host: host.as_mut(),
             _target: target,
             write_deadline: None,
+            late_permit: Some(&watch_permit),
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &probe_timing,
         };
@@ -410,7 +438,7 @@ pub(super) fn handoff(
             crate::computer::dispatch::LateWatch::WholeWindow { already_restored },
             &|| run == Run::Cleanup || stop.load(Ordering::Acquire) != 0,
         );
-        let (mut restore, latency, input) =
+        let (mut restore, latency, mut input) =
             (ended.restore, ended.first_landing_ms, ended.person_input);
         let mut coverage_lost = ended.coverage_lost;
         // Closing the route or cleaning up without a flush does not wait for
@@ -424,6 +452,7 @@ pub(super) fn handoff(
                 since,
             )
         {
+            adapter.late_permit = Some(&cleanup_permit);
             let last = crate::computer::dispatch::watch_late_activation_ending(
                 &mut adapter,
                 previous,
@@ -435,6 +464,7 @@ pub(super) fn handoff(
             );
             restore = last.restore;
             coverage_lost = last.coverage_lost;
+            input |= last.person_input;
         }
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         probe_timing.watch_finished(restore);
@@ -442,7 +472,7 @@ pub(super) fn handoff(
         // not extend the fronting lock or hold up a new call on this app.
         drop(_lock);
         drop(registered);
-        let status = recorded_restore(restore, coverage_lost);
+        let status = recorded_restore(restore, coverage_lost, input);
         Some(json!({"cleanup": "restore", "target_pid": target,
             "previous_pid": previous, "restore": status,
             "person_input_during_fronting": input,
@@ -452,20 +482,22 @@ pub(super) fn handoff(
 
 /// The late watch record's `restore` word. A watch that left focus alone
 /// because the input observer lost coverage records `skipped_coverage`,
-/// distinct from `skipped_person` (person input, or a third application in
-/// front). The record is open completion JSON in the journal, read as
-/// opaque bytes, so a new word needs no journal format change and an older
-/// reader reads it like any other.
+/// distinct from `skipped_person` (observed input) and `skipped_stale`
+/// (focus no longer matches the restore).
 fn recorded_restore(
     restore: crate::computer::dispatch::RestoreStatus,
     coverage_lost: bool,
+    person_input: bool,
 ) -> &'static str {
     match restore {
         crate::computer::dispatch::RestoreStatus::Restored => "restored",
         crate::computer::dispatch::RestoreStatus::SkippedPerson { .. } if coverage_lost => {
             "skipped_coverage"
         }
-        crate::computer::dispatch::RestoreStatus::SkippedPerson { .. } => "skipped_person",
+        crate::computer::dispatch::RestoreStatus::SkippedPerson { .. } if person_input => {
+            "skipped_person"
+        }
+        crate::computer::dispatch::RestoreStatus::SkippedPerson { .. } => "skipped_stale",
         _ => "failed",
     }
 }
@@ -500,6 +532,44 @@ pub(crate) fn hold_watch_for_test(domain: usize, pid: u32) -> HeldWatchForTest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutting_down_before_the_waiter_polls_records_the_prepared_watch_as_forgone() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let held = hold_watch_for_test(usize::MAX - 4, u32::MAX - 4);
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&outcomes);
+        let (_ack, receipt) = crate::egress::flush_receipt();
+        {
+            let _entered = runtime.enter();
+            launch(
+                Some(Delivery::new(receipt)),
+                std::time::Instant::now() + Duration::from_secs(5),
+                LateRecord {
+                    target: u32::MAX - 4,
+                    previous: 100,
+                    recorder: Some(Arc::new(move |outcome| {
+                        assert!(!WATCHES
+                            .lock()
+                            .unwrap()
+                            .contains_key(&(usize::MAX - 4, u32::MAX - 4)));
+                        recorded.lock().unwrap().push(outcome);
+                    })),
+                },
+                move |_| {
+                    let _held = held;
+                    panic!("a waiter that never polled must not start a watch");
+                },
+            );
+        }
+        drop(runtime);
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0]["restore"], "failed");
+    }
 
     #[test]
     fn late_watch_creation_failure_records_one_forgo_and_drops_registration() {
@@ -609,15 +679,20 @@ mod record_tests {
     #[test]
     fn a_watch_stopped_by_lost_coverage_is_recorded_apart_from_a_person() {
         let skipped = RestoreStatus::SkippedPerson { now_front: None };
-        assert_eq!(recorded_restore(skipped, true), "skipped_coverage");
-        assert_eq!(recorded_restore(skipped, false), "skipped_person");
-        assert_eq!(recorded_restore(RestoreStatus::Restored, true), "restored");
+        assert_eq!(recorded_restore(skipped, true, false), "skipped_coverage");
+        assert_eq!(recorded_restore(skipped, false, true), "skipped_person");
+        assert_eq!(recorded_restore(skipped, false, false), "skipped_stale");
+        assert_eq!(
+            recorded_restore(RestoreStatus::Restored, true, false),
+            "restored"
+        );
         assert_eq!(
             recorded_restore(
                 RestoreStatus::Failed {
                     left_in_front: None
                 },
-                false
+                false,
+                false,
             ),
             "failed"
         );

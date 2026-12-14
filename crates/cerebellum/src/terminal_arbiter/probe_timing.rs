@@ -798,6 +798,7 @@ mod tests {
                 host: &mut host,
                 _target: 42,
                 write_deadline: None,
+                late_permit: None,
                 probe_timing: &probe,
             },
             7,

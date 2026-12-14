@@ -951,6 +951,11 @@ pub(super) async fn forward_recording_reply(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
 ) -> Result<(), ModuleError> {
+    record_reply(&out, pending, planes).await;
+    send(writer, out).await
+}
+
+pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, planes: &Planes) {
     let is_reply = matches!(out.header.ty, FrameType::Response | FrameType::Error)
         && (out.header.channel, out.header.epoch, out.header.corr) == pending.request;
     if is_reply {
@@ -987,12 +992,12 @@ pub(super) async fn forward_recording_reply(
                     .load(std::sync::atomic::Ordering::SeqCst),
                 unattributed_commit: cerebellum_core::dispatch_witness::unattributed_commit_count()
                     != pending.unattributed_at_start,
-                refused_before_dispatch: refused_before_dispatch(&out),
+                refused_before_dispatch: refused_before_dispatch(out),
             };
             // Freeze the evidence and reply before detaching the write, so late
             // worker completion cannot replace the terminal settlement.
             let calls = Arc::clone(&planes.calls);
-            let settlement = journal::call_records::Settlement::from_reply(&out, evidence);
+            let settlement = journal::call_records::Settlement::from_reply(out, evidence);
             // Register before queueing: a caller can withdraw as soon as this
             // frame is sent, even if the settlement exhausts its wait budget.
             let transition = planes.call_record_workers.track_settlement(&ticket);
@@ -1003,7 +1008,6 @@ pub(super) async fn forward_recording_reply(
             .await;
         }
     }
-    send(writer, out).await
 }
 
 /// `tool.withdraw {call_key, scope?, carrier?}`: what became of a recorded

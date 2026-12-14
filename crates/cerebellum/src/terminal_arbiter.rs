@@ -10,9 +10,8 @@ use tokio::sync::mpsc;
 
 use crate::egress::{request_id, terminal_frame};
 use crate::{
-    budgets, call_context, control_flags, flat_tools, forward_recording_reply, send,
-    settle_call_record, wall_clock_ms, ModuleError, PendingSettlement, Planes,
-    RequestCancellationGuard,
+    budgets, call_context, control_flags, flat_tools, send, settle_call_record, wall_clock_ms,
+    ModuleError, PendingSettlement, Planes, RequestCancellationGuard,
 };
 
 mod computer_stop;
@@ -393,8 +392,7 @@ struct RestoreCellInner {
     /// The first restore request missed its deadline, so the late watch is
     /// owed the obligation.
     handoff_owed: bool,
-    /// The late watch took the host and the fronting lock. Only from here may
-    /// a reply say the restore was handed off.
+    /// The late watch took the host and fronting lock, even if it has since finished.
     watch_holds: bool,
     late_start: Option<Box<dyn FnOnce() + Send>>,
     /// The restore host, which carries the previous application's identity
@@ -705,6 +703,7 @@ impl RestoreCell {
             host: host.as_mut(),
             _target: self.target_pid,
             write_deadline,
+            late_permit: None,
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &self.probe_timing,
         };
@@ -949,6 +948,7 @@ impl RestoreCell {
                 host: host.as_mut(),
                 _target: self.target_pid,
                 write_deadline: None,
+                late_permit: None,
                 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
                 probe_timing: &self.probe_timing,
             };
@@ -1084,6 +1084,15 @@ impl RestoreCell {
         }
         if let RestoreStatus::Failed { left_in_front } = decided.restore {
             object.insert("outcome".into(), json!("restore_failed"));
+            let inner = self.inner();
+            let late_cleanup = inner.handoff_owed
+                || inner.watch_holds
+                || inner.pending_since.is_some()
+                || (self.gate.deadline().is_some()
+                    && inner.late_start.is_some()
+                    && inner.decided.is_none());
+            #[cfg(target_os = "linux")]
+            let late_cleanup = late_cleanup || inner.x11_late_pending;
             let remedy = if left_in_front == Some(self.target_pid) {
                 format!(
                     "{} was left in front; switch back to the application you were using",
@@ -1093,20 +1102,12 @@ impl RestoreCell {
                 "the application that was in front before could not be put back; switch back to the application you were using".to_owned()
             };
             #[cfg(target_os = "linux")]
-            let remedy = {
-                let inner = self.inner();
-                if inner.x11_late_pending
-                    && inner.front_confirmed
-                    && !decided.input_coverage_unavailable
-                {
-                    // `target_fronted` stays false: the previous window was
-                    // not put back within the bound. `fronting.fronted`
-                    // still reports the confirmed front.
-                    cerebellum_computer::platform::linux::input::bracket::HANDED_OFF_REMEDY
-                        .to_owned()
-                } else {
-                    inner.x11_remedy.clone().unwrap_or(remedy)
-                }
+            let remedy = inner.x11_remedy.clone().unwrap_or(remedy);
+            drop(inner);
+            let remedy = if late_cleanup {
+                crate::computer::dispatch::LATE_RESTORE_REMEDY.to_owned()
+            } else {
+                remedy
             };
             // A shortcut that already sent keys keeps saying which.
             let sent = object
@@ -1114,23 +1115,10 @@ impl RestoreCell {
                 .and_then(Value::as_str)
                 .and_then(crate::computer_capability::keystrokes::keys_sent_in)
                 .map(str::to_owned);
-            let mut remedy = match sent {
+            let remedy = match sent {
                 Some(sent) => format!("{sent} {remedy}"),
                 None => remedy,
             };
-            let inner = self.inner();
-            if inner.handoff_owed && inner.watch_holds {
-                remedy.push_str(". The first restore request missed its deadline; the restore was handed off to a short-lived watcher that can retry only while the target remains in front and continuous input observation shows no person input.");
-            } else if inner.handoff_owed
-                || (self.gate.deadline().is_some()
-                    && inner.late_start.is_some()
-                    && inner.decided.is_none())
-            {
-                // The owner has not decided, or has missed the deadline but
-                // the late watch does not hold the obligation yet: nothing
-                // may be said to be handed off until it does.
-                remedy.push_str(". Restore cleanup is still running; if its first request misses the deadline, a short-lived watcher can retry only while the target remains in front and continuous input observation shows no person input.");
-            }
             object.insert("remedy".into(), json!(remedy));
         } else if let RestoreStatus::SkippedPerson { now_front } = decided.restore {
             let explanation = if decided.input_coverage_unavailable {
@@ -1208,6 +1196,7 @@ struct RestoreDecisionHost<'a> {
     /// The owner's first restore request's deadline, when it has one. The
     /// late watch has none.
     write_deadline: Option<restore_preparation::WriteDeadline>,
+    late_permit: Option<&'a dyn Fn() -> bool>,
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     probe_timing: &'a probe_timing::ProbeTiming,
 }
@@ -1255,6 +1244,7 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     fn request_front(&mut self, pid: u32) -> bool {
         let mut check = restore_preparation::NativeWriteCheck {
             deadline: self.write_deadline.as_mut(),
+            late_permit: self.late_permit,
         };
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         {
@@ -1272,6 +1262,7 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     fn request_front_fallback(&mut self, pid: u32) -> bool {
         let mut check = restore_preparation::NativeWriteCheck {
             deadline: self.write_deadline.as_mut(),
+            late_permit: self.late_permit,
         };
         #[cfg(all(feature = "desk-probe", target_os = "macos"))]
         {
@@ -1422,6 +1413,7 @@ pub struct TerminalArbiter {
     pub(crate) gate_dispatched: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) state: std::sync::Mutex<TerminalState>,
     request: Frame,
+    delivery: Option<crate::egress::DeliveryId>,
     changed: tokio::sync::Notify,
     #[cfg(test)]
     stop_lock_probe: std::sync::Mutex<Option<std::sync::mpsc::Sender<bool>>>,
@@ -1442,6 +1434,15 @@ tokio::task_local! {
 }
 
 impl TerminalArbiter {
+    pub(crate) fn with_delivery(mut self, delivery: Option<crate::egress::DeliveryId>) -> Self {
+        self.delivery = delivery;
+        self
+    }
+
+    pub(crate) fn delivery(&self) -> Option<crate::egress::DeliveryId> {
+        self.delivery
+    }
+
     pub(crate) fn new(request: Frame) -> Self {
         Self {
             gate: DispatchGate::default(),
@@ -1470,6 +1471,7 @@ impl TerminalArbiter {
                 reply_watchers: Vec::new(),
             }),
             request,
+            delivery: None,
             changed: tokio::sync::Notify::new(),
             #[cfg(test)]
             stop_lock_probe: std::sync::Mutex::default(),
@@ -2023,12 +2025,26 @@ pub(crate) async fn run_arbitrated_route(
     // Supply in-flight accounting only while polling active route work. After
     // its terminal reply, the worker keeps its lane guards until it ends, but
     // the detached-worker counter replaces its in-flight request count.
-    let mut worker = Box::pin(worker);
+    let mut worker = Some(Box::pin(worker));
     let guarded = std::future::poll_fn(move |cx| {
         let guard = worker_execution.lock().unwrap().clone();
-        match guard {
-            Some(guard) => call_context::ROUTE_GUARD.sync_scope(guard, || worker.as_mut().poll(cx)),
-            None => worker.as_mut().poll(cx),
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let worker = worker.as_mut().expect("route worker still active");
+            match guard {
+                Some(guard) => {
+                    call_context::ROUTE_GUARD.sync_scope(guard, || worker.as_mut().poll(cx))
+                }
+                None => worker.as_mut().poll(cx),
+            }
+        }));
+        match polled {
+            Ok(result) => result,
+            Err(_) => {
+                // Drop the worker's guards before terminal cleanup waits for
+                // its restore. An unwind must not bypass that cleanup.
+                worker.take();
+                std::task::Poll::Ready(Err(ModuleError::Message("route worker unwound".into())))
+            }
         }
     });
     let mut job = Box::pin(call_context::CALL_DEADLINE.scope(
@@ -2220,7 +2236,7 @@ pub(crate) async fn run_arbitrated_route(
             detach_release(release_job, &planes);
         }
         let receipt = restore.as_ref().map(|cell| {
-            let (receipt, flushed) = tokio::sync::oneshot::channel();
+            let (receipt, flushed) = crate::egress::flush_receipt();
             terminal.handoff_late_fronting(Some(cell), Some(late_fronting::Delivery::new(flushed)));
             receipt
         });
@@ -2251,7 +2267,9 @@ pub(crate) async fn run_arbitrated_route(
             // routes. Queued browser calls that produced Error(cancelled) above
             // still send that frame and await the writer's flush acknowledgement.
             drop(receipt);
-            planes.egress_deadlines.delivered(&[request]);
+            if let Some(delivery) = terminal.delivery() {
+                planes.egress_deadlines.delivered(&[delivery]);
+            }
             if let Some(mut pending) = pending {
                 if let Some(ticket) = pending.ticket.take() {
                     let calls = Arc::clone(&planes.calls);
@@ -2262,20 +2280,16 @@ pub(crate) async fn run_arbitrated_route(
                 }
             }
         } else {
-            if let Some(receipt) = receipt {
-                planes.egress_deadlines.track_reply_flush(&chosen, receipt);
-            }
-            let queued = tokio::time::timeout_at(connection_end, async {
+            let _ = tokio::time::timeout_at(connection_end, async {
                 if let Some(mut pending) = pending {
-                    forward_recording_reply(chosen, &mut pending, &writer, &planes).await
-                } else {
-                    send(&writer, chosen).await
+                    crate::tool_dispatch::record_reply(&chosen, &mut pending, &planes).await;
                 }
+                planes
+                    .egress_deadlines
+                    .send_terminal(&writer, chosen, terminal.delivery(), receipt)
+                    .await
             })
             .await;
-            if !matches!(queued, Ok(Ok(()))) {
-                planes.egress_deadlines.abandon_reply_flush(request);
-            }
         }
     } else {
         if let Some(cell) = restore {
@@ -2883,6 +2897,7 @@ mod restore_slot_tests {
         requested_at: Vec<std::time::Instant>,
         focus_delay: Option<Duration>,
         focus_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        before_native_restore: Option<Box<dyn FnOnce() + Send>>,
         #[cfg(target_os = "linux")]
         x11: bool,
         /// Release and restore steps in the order they happened.
@@ -2906,6 +2921,7 @@ mod restore_slot_tests {
             requested_at: Vec::new(),
             focus_delay: None,
             focus_gate: None,
+            before_native_restore: None,
             #[cfg(target_os = "linux")]
             x11: false,
             log: Vec::new(),
@@ -2997,6 +3013,17 @@ mod restore_slot_tests {
                 screen.frontmost = Some(pid);
             }
             true
+        }
+        fn request_front_while(
+            &mut self,
+            pid: u32,
+            check: &mut dyn cerebellum_computer::platform::RestoreWriteCheck,
+        ) -> bool {
+            let before = self.0.lock().unwrap().before_native_restore.take();
+            if let Some(before) = before {
+                before();
+            }
+            check.permit() && self.request_front(pid)
         }
         fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
             self.0.lock().unwrap().snapshot
@@ -3162,6 +3189,15 @@ mod restore_slot_tests {
         recorder: &Arc<tokio::sync::Notify>,
         suppress: bool,
     ) -> Planes {
+        late_reply_fixture_with_unwind(shared, recorder, suppress, false)
+    }
+
+    fn late_reply_fixture_with_unwind(
+        shared: &SharedScreen,
+        recorder: &Arc<tokio::sync::Notify>,
+        suppress: bool,
+        unwind: bool,
+    ) -> Planes {
         let inputs = Mutex::new(Some((Arc::clone(shared), Arc::clone(recorder))));
         let mut planes = crate::tests::management_bound_planes(1, 1);
         planes.route_test_handler = Some(Arc::new(move || {
@@ -3184,6 +3220,10 @@ mod restore_slot_tests {
                     RestoreStatus::Failed { .. }
                 ));
                 assert!(shared.lock().unwrap().requests.is_empty());
+                assert!(
+                    !unwind,
+                    "injected route worker unwind after its restore decision"
+                );
                 let (ty, body) = if suppress {
                     // A route closed before dispatch owes no response.
                     (FrameType::Error, br#"{"outcome":"route_closed"}"#.to_vec())
@@ -3238,7 +3278,11 @@ mod restore_slot_tests {
 
     #[tokio::test]
     async fn a_queued_terminal_reply_does_not_start_the_late_restore_until_flushed() {
-        assert_restore_waits_for_flush(screen(true), "the restore was handed off").await;
+        assert_restore_waits_for_flush(
+            screen(true),
+            crate::computer::dispatch::LATE_RESTORE_REMEDY,
+        )
+        .await;
     }
 
     #[cfg(target_os = "linux")]
@@ -3320,7 +3364,11 @@ mod restore_slot_tests {
         let shared = screen(true);
         let recorder = Arc::new(tokio::sync::Notify::new());
         let planes = late_reply_fixture(&shared, &recorder, false);
-        let (writer, flushed, _) = queue_late_reply(&planes).await;
+        let (writer, flushed, reply) = queue_late_reply(&planes).await;
+        assert_eq!(
+            reply["remedy"],
+            crate::computer::dispatch::LATE_RESTORE_REMEDY
+        );
         let stall = budgets::LATE_ACTIVATION_WATCH_MS - crate::computer::dispatch::RESTORE_WAIT_MS;
         shared.lock().unwrap().now = stall;
         tokio::time::advance(Duration::from_millis(stall)).await;
@@ -3346,6 +3394,78 @@ mod restore_slot_tests {
             "flush launched a watcher after the stall cleanup had claimed the restore"
         );
         assert_eq!(shared.lock().unwrap().requests, [PREVIOUS]);
+    }
+
+    #[tokio::test]
+    async fn a_late_restore_rechecks_its_deadline_at_the_native_write() {
+        assert_late_native_write_is_refused(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_late_restore_rechecks_cancel_at_the_native_write() {
+        assert_late_native_write_is_refused(false).await;
+    }
+
+    async fn assert_late_native_write_is_refused(expire: bool) {
+        let shared = screen(true);
+        let recorder = Arc::new(tokio::sync::Notify::new());
+        let planes = late_reply_fixture(&shared, &recorder, false);
+        let namespace = planes.cancellations.namespace();
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let at_write = Arc::clone(&reached);
+        {
+            let mut screen = shared.lock().unwrap();
+            if expire {
+                screen.now = budgets::LATE_ACTIVATION_WATCH_MS - 1_000;
+            }
+            screen.before_native_restore = Some(Box::new(move || {
+                at_write.store(true, SeqCst);
+                if expire {
+                    // This is native preparation after the watch admitted
+                    // the attempt; the fake host clock does not advance here.
+                    std::thread::sleep(Duration::from_millis(1_050));
+                } else {
+                    cancel_late_fronting_request(namespace, (1, 1, 1));
+                }
+            }));
+        }
+        let (tx, rx) = mpsc::channel(8);
+        let writer = tokio::spawn(crate::egress::drain_writer(
+            tokio::io::sink(),
+            rx,
+            Arc::clone(&planes.egress_deadlines),
+        ));
+        handle_frame(request(), &tx, &planes).await.unwrap();
+        drop(tx);
+        tokio::time::timeout(crate::test_support::HANG_GUARD, recorder.notified())
+            .await
+            .unwrap();
+        assert!(
+            reached.load(SeqCst),
+            "the watch must reach its native permit check"
+        );
+        assert!(
+            shared.lock().unwrap().requests.is_empty(),
+            "the final check must refuse the restore write"
+        );
+        writer.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unwinding_route_worker_still_hands_an_expired_restore_to_the_watch() {
+        let shared = screen(true);
+        let recorder = Arc::new(tokio::sync::Notify::new());
+        let planes = late_reply_fixture_with_unwind(&shared, &recorder, false, true);
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_frame(request(), &tx, &planes).await.unwrap();
+        tokio::time::timeout(crate::test_support::HANG_GUARD, recorder.notified())
+            .await
+            .unwrap();
+        assert_eq!(shared.lock().unwrap().requests, [PREVIOUS]);
+        assert!(
+            rx.try_recv().is_err(),
+            "the worker sent no terminal reply before unwinding"
+        );
     }
 
     #[test]
@@ -3497,12 +3617,9 @@ mod restore_slot_tests {
         assert_eq!(reply["outcome"], "restore_failed");
         assert_eq!(reply["fronting"]["restore"], "failed");
         assert_eq!(reply["effect_status"], "effect_indeterminate");
-        assert!(
-            reply["remedy"]
-                .as_str()
-                .unwrap()
-                .contains("restore was handed off"),
-            "{reply}"
+        assert_eq!(
+            reply["remedy"],
+            crate::computer::dispatch::LATE_RESTORE_REMEDY
         );
         let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
         while releases.load(SeqCst) == 0 && std::time::Instant::now() < end {
@@ -3517,7 +3634,7 @@ mod restore_slot_tests {
     }
 
     #[test]
-    fn a_missed_deadline_is_disclosed_as_handed_off_only_once_the_watch_holds_it() {
+    fn a_missed_deadline_uses_historical_wording_before_and_after_the_watch_takes_it() {
         let shared = screen(true);
         let releases = Arc::new(AtomicUsize::new(0));
         let terminal = TerminalArbiter::new(request());
@@ -3546,16 +3663,16 @@ mod restore_slot_tests {
             cell.disclose(&mut reply, decided);
             reply["remedy"].as_str().unwrap().to_owned()
         };
-        let before = remedy(&cell);
-        assert!(
-            !before.contains("handed off") && before.contains("still running"),
-            "a known miss the watch does not hold yet is not a handoff: {before}"
+        assert!(!cell.inner().watch_holds);
+        assert_eq!(
+            remedy(&cell),
+            crate::computer::dispatch::LATE_RESTORE_REMEDY
         );
         drop(hold);
-        let after = remedy(&cell);
-        assert!(
-            after.contains("restore was handed off"),
-            "the watch holds it now: {after}"
+        assert!(cell.inner().watch_holds);
+        assert_eq!(
+            remedy(&cell),
+            crate::computer::dispatch::LATE_RESTORE_REMEDY
         );
     }
 
@@ -4384,7 +4501,7 @@ mod restore_slot_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_write_refused_at_its_deadline_is_disclosed_as_handed_off_once_the_watch_holds_it() {
+    async fn a_write_refused_at_its_deadline_keeps_historical_wording_after_cancel() {
         let shared = screen(true);
         let releases = Arc::new(AtomicUsize::new(0));
         let mut planes = crate::tests::management_bound_planes(1, 1);
@@ -4446,11 +4563,7 @@ mod restore_slot_tests {
         let reply: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply["outcome"], "restore_failed");
         let remedy = reply["remedy"].as_str().unwrap();
-        assert!(
-            remedy.contains("restore was handed off"),
-            "a known miss the watch holds is disclosed as a handoff: {remedy}"
-        );
-        assert!(!remedy.contains("still running"), "{remedy}");
+        assert_eq!(remedy, crate::computer::dispatch::LATE_RESTORE_REMEDY);
         let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
         while releases.load(SeqCst) == 0 {
             assert!(

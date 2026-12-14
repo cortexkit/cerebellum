@@ -1296,8 +1296,9 @@ async fn fronting(
         let late_deadline = tokio::time::Instant::now() + late_wait;
         let observed = during.get().copied();
         let after = foreground_window_number();
-        let handed_off = row == "F.expiry" && crate::setup::expiry_handed_off(&report, bound_ms);
-        let late_restore = if handed_off {
+        let reported_late_cleanup =
+            row == "F.expiry" && crate::setup::expiry_reported_for_late_cleanup(&report, bound_ms);
+        let late_restore = if reported_late_cleanup {
             // Wait from the reply for the watcher's own result. The watch
             // itself budgets its retries from the original front request.
             tokio::time::timeout_at(late_deadline, late_receive.recv())
@@ -1330,7 +1331,7 @@ async fn fronting(
                             .is_some_and(|restore| restore.starts_with("SkippedPerson"))
                 }
                 "F.expiry" => {
-                    handed_off
+                    reported_late_cleanup
                         && late_restore
                             .as_ref()
                             .is_some_and(crate::setup::late_restore_settled)
@@ -1347,7 +1348,7 @@ async fn fronting(
         let during_detail = crate::setup::bracket_foreground_detail(observed);
         if row == "F.expiry" {
             run.line(format_args!(
-                "  {row} expiry_handed_off={handed_off} late_watch_result_within_{}ms_of_reply={late_restore:?}",
+                "  {row} expiry_reported_late_cleanup={reported_late_cleanup} late_watch_result_within_{}ms_of_reply={late_restore:?}",
                 late_wait.as_millis()
             ))?;
         }

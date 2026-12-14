@@ -745,14 +745,20 @@ async fn maximum_frames_at_throughput_floor_deliver_within_egress_budget() {
         .unwrap();
     }
     let end = arrival + Duration::from_millis(budgets::EGRESS_SEND_MS);
-    deadlines.arm((1, 1, 1), end);
-    tx.send(frame(
-        FrameType::Response,
-        1,
-        vec![0; subc_protocol::MAX_FRAME_BODY_LEN as usize],
-    ))
-    .await
-    .unwrap();
+    let delivery = deadlines.arm((1, 1, 1), end);
+    deadlines
+        .send_terminal(
+            &tx,
+            frame(
+                FrameType::Response,
+                1,
+                vec![0; subc_protocol::MAX_FRAME_BODY_LEN as usize],
+            ),
+            Some(delivery),
+            None,
+        )
+        .await
+        .unwrap();
     let delivered = async {
         loop {
             let changed = deadlines.changed.notified();
