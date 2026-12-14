@@ -7,8 +7,8 @@ mod event_kit;
 
 pub use contacts::{ContactReading, ContactsStore, ContainerReading, GroupReading, LabeledValue};
 pub use event_kit::{
-    CalendarReading, DueDateComponents, EventCalendar, EventReading, EventStore, ReminderList,
-    ReminderReading,
+    event_date_bounds, CalendarReading, DueDateComponents, EventCalendar, EventReading, EventStore,
+    ReminderList, ReminderReading,
 };
 
 use std::sync::mpsc;

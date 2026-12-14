@@ -12,6 +12,16 @@ use objc2_foundation::{
 
 use super::{wait_for_access_request, AccessCompletion, AccessRequestError};
 
+/// Foundation's distant date sentinels, as Unix seconds.
+pub fn event_date_bounds() -> (f64, f64) {
+    autoreleasepool(|_| {
+        (
+            NSDate::distantPast().timeIntervalSince1970(),
+            NSDate::distantFuture().timeIntervalSince1970(),
+        )
+    })
+}
+
 pub struct EventStore(Retained<EKEventStore>);
 
 impl EventStore {

@@ -398,6 +398,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerebellum-ability-pim"
+version = "0.1.0"
+dependencies = [
+ "cerebellum-ability",
+ "cerebellum-macos",
+ "chrono",
+ "serde_json",
+]
+
+[[package]]
 name = "cerebellum-bridge-protocol"
 version = "0.1.0"
 dependencies = [

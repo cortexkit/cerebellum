@@ -1,0 +1,17 @@
+[package]
+name = "cerebellum-ability-pim"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "macOS Calendar, Reminders and Contacts ability helper"
+
+[[bin]]
+name = "ck-cerebellum-pim"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cerebellum-ability = { path = "../cerebellum-ability" }
+cerebellum-macos = { path = "../cerebellum-macos", default-features = false, features = ["ability-pim"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde_json = { workspace = true }
