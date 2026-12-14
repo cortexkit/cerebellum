@@ -435,7 +435,11 @@ struct LateRecord {
     previous: u32,
 }
 
-type ForgoWrite = (LateFrontingRecorder, Value);
+type ForgoWrite = (
+    LateFrontingRecorder,
+    Value,
+    cerebellum_computer::audit::AuditPending,
+);
 const FORGO_QUEUE_CAPACITY: usize = 64;
 static JOURNAL_FAILURES: AtomicU64 = AtomicU64::new(0);
 
@@ -455,7 +459,7 @@ static FORGO_WRITER: LazyLock<Option<std::sync::mpsc::SyncSender<ForgoWrite>>> =
         std::thread::Builder::new()
             .name("late-fronting-forgo".into())
             .spawn(crate::thread_entry::protect(move || {
-                for (record, outcome) in receiver {
+                for (record, outcome, _pending) in receiver {
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| record(outcome))) {
                         discard_panic(payload);
                         note_late_fronting_journal_failure();
@@ -465,6 +469,15 @@ static FORGO_WRITER: LazyLock<Option<std::sync::mpsc::SyncSender<ForgoWrite>>> =
             .ok()
             .map(|_| sender)
     });
+
+fn queue_forgo(
+    sender: &std::sync::mpsc::SyncSender<ForgoWrite>,
+    shutdown: &Arc<cerebellum_computer::audit::AuditShutdown>,
+    record: LateFrontingRecorder,
+    outcome: Value,
+) -> bool {
+    sender.try_send((record, outcome, shutdown.track())).is_ok()
+}
 
 impl LateRecord {
     fn new(cell: &RestoreCell, recorder: Option<LateFrontingRecorder>) -> Self {
@@ -489,10 +502,14 @@ impl LateRecord {
             "person_input_during_fronting": false, "activation_latency_ms": null});
         // No persistence wait, even from a drop on a Tokio worker. The
         // native writer can drain the bounded queue after Tokio shuts down.
-        if !FORGO_WRITER
-            .as_ref()
-            .is_some_and(|sender| sender.try_send((Arc::clone(record), outcome)).is_ok())
-        {
+        if !FORGO_WRITER.as_ref().is_some_and(|sender| {
+            queue_forgo(
+                sender,
+                &cerebellum_computer::audit::process_audit_shutdown(),
+                Arc::clone(record),
+                outcome,
+            )
+        }) {
             note_late_fronting_journal_failure();
         }
     }
@@ -1003,6 +1020,24 @@ mod tests {
             caller, writer,
             "the waiter ran persistence on the Tokio worker"
         );
+    }
+
+    #[test]
+    fn a_queued_forgo_holds_the_audit_drain_until_forwarded() {
+        let shutdown = Arc::new(cerebellum_computer::audit::AuditShutdown::default());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let recorder: LateFrontingRecorder = Arc::new(|_| ());
+        assert!(queue_forgo(
+            &sender,
+            &shutdown,
+            recorder.clone(),
+            Value::Null
+        ));
+        assert!(!queue_forgo(&sender, &shutdown, recorder, Value::Null));
+        shutdown.stop_waiting();
+        assert!(!shutdown.drain(Duration::ZERO));
+        drop(receiver.try_recv().unwrap());
+        assert!(shutdown.drain(Duration::ZERO));
     }
 
     #[test]

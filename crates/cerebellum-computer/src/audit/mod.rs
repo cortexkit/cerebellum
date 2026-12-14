@@ -15,8 +15,8 @@ pub use token::{
     AuditToken,
 };
 pub use writer::{
-    audit_writer_failures, process_audit_shutdown, AuditReply, AuditShutdown, AuditWriter,
-    SharedAudit,
+    audit_writer_failures, process_audit_shutdown, AuditPending, AuditReply, AuditShutdown,
+    AuditWriter, SharedAudit,
 };
 
 use crate::dispatch::{AbortDecision, DispatchError};

@@ -1206,6 +1206,41 @@ fn image_custody_final_survives_a_stalled_writer_without_authorizing_release() {
     assert_eq!(result["element_count"], 7);
 }
 
+#[test]
+fn accepted_late_cleanup_is_written_after_shutdown_stops_waiters() {
+    use cerebellum_computer::audit::{AuditShutdown, AuditWriter};
+
+    let shutdown = Arc::new(AuditShutdown::default());
+    let writer = AuditWriter::with_shutdown(desk::audit(), shutdown.clone());
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let barrier = writer.request(move |_| {
+        stalled
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        Ok(())
+    });
+    let report = audit_thread::queue_late_cleanup(
+        &writer,
+        desk::identity(),
+        ComputerCapability::ReadState,
+        json!({"cleanup":"restore", "restore":"restored"}),
+    );
+    shutdown.stop_waiting();
+    assert!(!shutdown.drain(Duration::ZERO));
+    release.send(()).unwrap();
+    barrier.wait_for_completion().unwrap();
+    report.wait_for_completion().unwrap();
+    let row = writer
+        .request(|audit| Ok(audit.journal().export_bytes()))
+        .wait_for_completion()
+        .unwrap();
+    let row: Value = serde_json::from_slice(&row).unwrap();
+    assert_eq!(row["phase"], "finalized");
+    let material: Vec<u8> = serde_json::from_value(row["completed_result"].clone()).unwrap();
+    let material: Value = serde_json::from_slice(&material).unwrap();
+    assert_eq!(material["restore"], "restored");
+}
+
 fn action_descriptor() -> cerebellum_computer::audit::ComputerPlaneDescriptor {
     use cerebellum_computer::audit::{ComputerPlaneDescriptor, ObservationState};
     use cerebellum_computer::grounding::ContainmentRung;

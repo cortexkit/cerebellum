@@ -42,6 +42,12 @@ pub struct AuditShutdown {
 }
 
 impl AuditShutdown {
+    /// Include accepted work on a separate native queue in the same drain.
+    pub fn track(self: &Arc<Self>) -> AuditPending {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        AuditPending(self.clone())
+    }
+
     pub fn stop_waiting(&self) {
         self.stopped.store(true, Ordering::Release);
         self.wake();
@@ -67,16 +73,10 @@ impl AuditShutdown {
     }
 }
 
-struct Pending(Arc<AuditShutdown>);
+#[must_use = "keep the guard until the accepted work has finished or been refused"]
+pub struct AuditPending(Arc<AuditShutdown>);
 
-impl Pending {
-    fn new(shutdown: &Arc<AuditShutdown>) -> Self {
-        shutdown.pending.fetch_add(1, Ordering::AcqRel);
-        Self(shutdown.clone())
-    }
-}
-
-impl Drop for Pending {
+impl Drop for AuditPending {
     fn drop(&mut self) {
         self.0.pending.fetch_sub(1, Ordering::AcqRel);
         self.0.wake();
@@ -99,7 +99,7 @@ struct Slot {
     occupied: Arc<AtomicUsize>,
     // A native call can still own the reservation, with no request queued.
     // Bounded shutdown also gives it a chance to submit the final.
-    _pending: Pending,
+    _pending: AuditPending,
 }
 
 impl Drop for Slot {
@@ -132,6 +132,12 @@ pub struct AuditReply<X> {
 impl<X> AuditReply<X> {
     pub async fn receive(self) -> Result<X, ComputerAuditError> {
         self.reply.await.unwrap_or(Err(UNAVAILABLE))
+    }
+
+    /// Detached reporting threads wait for the real result even during drain.
+    /// Do not use this from a runtime thread or a runtime-owned blocking task.
+    pub fn wait_for_completion(self) -> Result<X, ComputerAuditError> {
+        self.reply.blocking_recv().unwrap_or(Err(UNAVAILABLE))
     }
 
     pub fn wait(mut self, deadline: Option<Instant>) -> Result<X, ComputerAuditError> {
@@ -234,7 +240,7 @@ where
             .ok()?;
         Some(Slot {
             occupied: self.occupied.clone(),
-            _pending: Pending::new(&self.shutdown),
+            _pending: self.shutdown.track(),
         })
     }
 
@@ -254,7 +260,7 @@ where
         if let Some(slot) = slot {
             let shutdown = self.shutdown.clone();
             let status = self.failed.clone();
-            let pending = Pending::new(&shutdown);
+            let pending = shutdown.track();
             // The codec reads scoped evidence, but the platform read ran on
             // the submitting thread. Give each job only its own evidence.
             #[cfg(target_os = "macos")]

@@ -1145,13 +1145,10 @@ where
             let identity = context.identity.clone();
             let capability = capability.capability();
             terminal.set_late_fronting_recorder(Arc::new(move |result| {
-                let identity = identity.clone();
-                let recorded = audit.transaction(None, move |audit| {
-                    audit
-                        .record_fronting_cleanup(identity, capability, result)
-                        .map(drop)
-                });
-                if recorded.wait(None).is_err() {
+                if audit_thread::queue_late_cleanup(&audit, identity.clone(), capability, result)
+                    .wait_for_completion()
+                    .is_err()
+                {
                     note_late_fronting_journal_failure();
                 }
             }));

@@ -20,6 +20,26 @@ pub(super) async fn wait<X>(
     Ok(value)
 }
 
+pub(super) fn queue_late_cleanup<R, T, S>(
+    audit: &SharedAudit<R, T, S>,
+    identity: JournalIdentity,
+    capability: ComputerCapability,
+    result: serde_json::Value,
+) -> AuditReply<()>
+where
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+{
+    // The restore has already ended. A shutdown signal cannot undo it or
+    // make an accepted report optional.
+    audit.request(move |audit| {
+        audit
+            .record_fronting_cleanup(identity, capability, result)
+            .map(drop)
+    })
+}
+
 pub(super) fn token<R, T, S>(
     audit: SharedAudit<R, T, S>,
     gate: Arc<dyn cerebellum_computer::dispatch::MutationGate>,
