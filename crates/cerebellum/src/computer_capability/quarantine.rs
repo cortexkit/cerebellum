@@ -26,6 +26,7 @@ use cerebellum_computer::platform::ProcessGrant;
 use serde_json::{json, Value};
 
 use crate::blocking_permits::CallPermits;
+use crate::terminal_arbiter::{capture_watch_generation, WatchGeneration};
 use crate::{CancelHandle, TerminalArbiter, TerminalCause};
 
 /// The call's terminal decision as a dispatch gate for blocking workers.
@@ -92,6 +93,7 @@ impl ExecutionQuarantine {
         action: &'static str,
         terminal: Option<Arc<TerminalArbiter>>,
     ) -> Arc<WorkerLease> {
+        let watch_cutoff = capture_watch_generation();
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         self.entries.lock().unwrap().push(Entry {
             id,
@@ -103,6 +105,7 @@ impl ExecutionQuarantine {
         Arc::new(WorkerLease {
             registry: Arc::clone(self),
             id,
+            watch_cutoff,
         })
     }
 
@@ -133,6 +136,7 @@ impl ExecutionQuarantine {
 pub(crate) struct WorkerLease {
     registry: Arc<ExecutionQuarantine>,
     id: u64,
+    watch_cutoff: WatchGeneration,
 }
 
 impl WorkerLease {
@@ -163,6 +167,7 @@ impl WorkerLease {
             crate::terminal_arbiter::stop_late_fronting_target(
                 terminal.fronting_domain.load(Ordering::Acquire),
                 grant.pid,
+                self.watch_cutoff,
                 deadline,
                 || terminal.gate.stopped() || cancel.is_cancelled(),
             )

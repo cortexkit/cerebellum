@@ -648,6 +648,22 @@ async fn binding_awaits_late_cleanup_without_blocking_the_tokio_worker() {
 }
 
 #[tokio::test]
+async fn late_fronting_bind_uses_admission_for_pending_watches() {
+    let registry = Arc::new(ExecutionQuarantine::default());
+    let call = terminal();
+    let domain = Arc::as_ptr(&registry) as usize;
+    call.fronting_domain.store(domain, Ordering::Release);
+    let older_stopped = crate::terminal_arbiter::hold_pending_watch_for_test(domain, 43, 42);
+    let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
+    let younger_stopped = crate::terminal_arbiter::hold_pending_watch_for_test(domain, 44, 42);
+    let work = CallWork::new(Some(call), Duration::from_secs(30), Some(lease), None);
+
+    assert_eq!(work.bind(&registry, &grant(42, EDITOR)).await, None);
+    assert!(older_stopped(), "missed the older pending watch");
+    assert!(!younger_stopped(), "stopped a younger pending watch");
+}
+
+#[tokio::test]
 async fn late_fronting_bind_uses_the_call_work_deadline() {
     assert_late_fronting_bind_deadline(Duration::from_millis(100), None).await;
 }
