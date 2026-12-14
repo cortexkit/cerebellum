@@ -20,8 +20,47 @@ fn read_order_with(
 }
 
 #[cfg(test)]
+const REQUIRE_PATH_FIXTURES: &str = "CEREBELLUM_REQUIRE_WINDOWS_PATH_FIXTURES";
+
+#[cfg(all(test, windows))]
+pub(crate) fn skip_path_fixture(fixture: &str, reason: &str) {
+    skip_or_fail_fixture(
+        std::env::var_os(REQUIRE_PATH_FIXTURES).as_deref(),
+        fixture,
+        reason,
+    );
+}
+
+#[cfg(test)]
+fn skip_or_fail_fixture(required: Option<&std::ffi::OsStr>, fixture: &str, reason: &str) {
+    assert!(
+        required != Some(std::ffi::OsStr::new("1")),
+        "{fixture} fixture unavailable: {reason} ({REQUIRE_PATH_FIXTURES}=1)"
+    );
+    eprintln!("skipping {fixture} test: {reason}");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    #[should_panic(expected = "8.3 alias fixture unavailable: short name not assigned")]
+    fn missing_path_fixture_fails_when_required() {
+        skip_or_fail_fixture(
+            Some(OsStr::new("1")),
+            "8.3 alias",
+            "short name not assigned",
+        );
+    }
+
+    #[test]
+    fn missing_path_fixture_can_skip_when_not_required() {
+        for value in [None, Some(OsStr::new("0"))] {
+            skip_or_fail_fixture(value, "8.3 alias", "short name not assigned");
+        }
+    }
 
     #[test]
     fn normalizes_both_name_readings_before_comparison() {

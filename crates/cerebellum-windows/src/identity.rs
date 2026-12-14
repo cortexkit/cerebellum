@@ -900,7 +900,10 @@ mod tests {
         let short = PathBuf::from(OsString::from_wide(&wide[..len]));
         let short_name = short.file_name().unwrap();
         if ordinal_eq_ignore_case(short_name, dir.file_name().unwrap()) {
-            eprintln!("skipping 8.3 alias test: the temp volume did not assign a short name");
+            crate::path_names::skip_path_fixture(
+                "8.3 alias",
+                "the temp volume did not assign a short name",
+            );
             return None;
         }
         Some(
@@ -1046,7 +1049,10 @@ mod tests {
                         | ERROR_NOT_SUPPORTED
                 )
             ) {
-                eprintln!("skipping case-sensitive test: test volume or runner refused the directory flag: {error}");
+                crate::path_names::skip_path_fixture(
+                    "case-sensitive",
+                    &format!("test volume or runner refused the directory flag: {error}"),
+                );
                 return;
             }
             panic!("setting case-sensitive fixture flag failed: {error}");

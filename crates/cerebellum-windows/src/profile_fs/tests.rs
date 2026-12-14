@@ -294,7 +294,10 @@ fn windows_profile_opens_a_short_name_root() {
         short.file_name().unwrap().to_str().unwrap(),
         path.file_name().unwrap().to_str().unwrap(),
     ) {
-        eprintln!("skipping 8.3 alias test: the temp volume did not assign a short name");
+        crate::path_names::skip_path_fixture(
+            "8.3 alias",
+            "the temp volume did not assign a short name",
+        );
         return;
     }
     let held = open_root(&short, false).expect("open the existing directory by its short name");
