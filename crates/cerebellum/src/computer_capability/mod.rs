@@ -467,8 +467,8 @@ impl Servable {
     }
 }
 
-pub(crate) fn cancel_before_dispatch(capability: Servable) -> Value {
-    let mut reply = json!({"outcome": "cancelled"});
+pub(crate) fn stop_before_dispatch(capability: Servable, outcome: &str) -> Value {
+    let mut reply = json!({"outcome": outcome});
     if matches!(capability.0, Served::Wait) {
         reply["attempts"] = json!(0);
     }
@@ -1019,6 +1019,15 @@ where
         capability: ComputerCapability,
         reply: Value,
     ) -> Result<Value, CapabilityResultValidationError> {
+        self.finish_reply_with(capability, reply, self.result_schema_enforcement)
+    }
+
+    pub(crate) fn finish_reply_with(
+        &self,
+        capability: ComputerCapability,
+        reply: Value,
+        enforcement: ResultSchemaEnforcement,
+    ) -> Result<Value, CapabilityResultValidationError> {
         let reply = cerebellum_computer::audit::FinalFrontingResult::new(reply).into_value();
         match validate_capability_result(capability.capability_id(), &reply) {
             Ok(()) => Ok(reply),
@@ -1031,7 +1040,7 @@ where
                 *occurrences = occurrences.saturating_add(1);
                 drop(findings);
 
-                match self.result_schema_enforcement {
+                match enforcement {
                     ResultSchemaEnforcement::DetectOnly => Ok(reply),
                     ResultSchemaEnforcement::Withhold => Err(error),
                 }

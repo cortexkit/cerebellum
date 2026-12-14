@@ -16,7 +16,7 @@ use crate::{
 };
 
 mod computer_stop;
-use computer_stop::{computer_stop_capability, finish_computer_stop_reply};
+use computer_stop::{computer_stop_capability, finish_computer_stop_reply, pre_dispatch_stop_body};
 #[cfg(test)]
 mod computer_stop_tests;
 
@@ -1812,26 +1812,15 @@ impl TerminalArbiter {
             } else {
                 let request: Value =
                     serde_json::from_slice(&self.request.body).unwrap_or(Value::Null);
-                if let Some(capability) = matches!(cause, TerminalCause::Cancelled)
-                    .then(|| computer_stop_capability(&request))
-                    .flatten()
+                if let Some(capability) =
+                    matches!(cause, TerminalCause::Cancelled | TerminalCause::Draining)
+                        .then(|| computer_stop_capability(&request))
+                        .flatten()
                 {
-                    if capability.capability()
-                        == crate::computer::audit::ComputerCapability::ListApps
-                    {
-                        let header = &self.request.header;
-                        // The inventory result schema has no cancelled outcome.
-                        return crate::build_error_frame(
-                            header.ver,
-                            header.channel,
-                            header.epoch,
-                            header.corr,
-                            "cancelled",
-                            "the application listing was cancelled",
-                        )
-                        .expect("terminal error frame fits");
+                    match pre_dispatch_stop_body(&self.request, capability, cause) {
+                        Ok(body) => body,
+                        Err(error) => return error,
                     }
-                    crate::computer_capability::cancel_before_dispatch(capability)
                 } else if request["name"].as_str().is_some_and(|name| {
                     name == flat_tools::BROWSER_USE || name.starts_with("browser.")
                 }) {
@@ -1952,9 +1941,9 @@ impl TerminalArbiter {
         {
             return;
         }
-        // The inventory has no cancelled result. A cooperative worker cannot
-        // substitute one for the transport cancellation already chosen.
-        if matches!(cause, TerminalCause::Cancelled)
+        // The inventory has no cancelled or draining result. Keep the route
+        // error rather than adopting a cooperative worker's response.
+        if matches!(cause, TerminalCause::Cancelled | TerminalCause::Draining)
             && reply.header.ty == FrameType::Response
             && state
                 .chosen
@@ -2201,7 +2190,11 @@ pub(crate) async fn run_arbitrated_route(
                 state.cause.is_some() && terminal.is_open_app(),
                 matches!(
                     state.cause,
-                    Some(TerminalCause::Cancelled | TerminalCause::Deadline)
+                    Some(
+                        TerminalCause::Cancelled
+                            | TerminalCause::Deadline
+                            | TerminalCause::Draining
+                    )
                 ),
             )
         };
