@@ -191,8 +191,8 @@ impl Store {
             self.quarantine(&self.path());
             return Ok(None);
         }
-        // Consume the approval before changing the registry, so a crash
-        // cannot replay it against the old directory identities.
+        // Consume the approval before changing the registry so normal process
+        // recovery does not have to rely on the registry generation changing.
         self.remove()?;
         Ok(entry.is_live(now).then_some(entry))
     }
