@@ -2229,11 +2229,7 @@ fn prepare_module(
         BrowserSurface::Available(browser) => Some(browser.clone()),
         BrowserSurface::NotConfigured | BrowserSurface::Refused(_) => None,
     };
-    let registry: Arc<dyn cingulate_client::desk::RegistryStore> =
-        match cingulate_client::desk::FileRegistryStore::production() {
-            Ok(store) => Arc::new(store),
-            Err(error) => Arc::new(consent_drain::UnavailableRegistry(error)),
-        };
+    let registry = consent_drain::production_registry(enable_user_bridge);
     let mut planes = Planes::with_browser_config(Arc::clone(&health_state), browser_config.clone())
         .with_cingulate(
             Arc::new(cingulate_client::route::DaemonCingulate::supervised(

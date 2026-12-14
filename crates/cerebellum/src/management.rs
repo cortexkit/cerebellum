@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolution};
@@ -2025,7 +2025,13 @@ impl ManagementPlane {
         else {
             return false;
         };
-        let _ = self.apply_profile_root_rebind_answer(ask_id, pending, ending);
+        let _ = self.apply_profile_root_rebind_answer(
+            ask_id,
+            pending,
+            ending,
+            #[cfg(windows)]
+            || true,
+        );
         true
     }
 
@@ -2034,6 +2040,7 @@ impl ManagementPlane {
         ask_id: &str,
         pending: PendingProfileRootRebind,
         ending: Option<&Ending>,
+        #[cfg(windows)] before_deadline: impl Fn() -> bool,
     ) -> Result<bool, Value> {
         note_reachability(
             &self.unreached_profile_root_rebinds,
@@ -2045,21 +2052,30 @@ impl ManagementPlane {
             return Ok(false);
         }
         let lifecycle = self.profile_lifecycle_for_rebind()?;
-        let at_unix_ms = crate::wall_clock_ms();
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| {
+                rebind_refusal_reply(RebindRefusal::Io(std::io::Error::other(error)))
+            })?;
+        let at_unix_ms = u64::try_from(elapsed.as_millis()).map_err(|error| {
+            rebind_refusal_reply(RebindRefusal::Io(std::io::Error::other(error)))
+        })?;
         let provenance = RebindProvenance {
             ask_id: ask_id.to_string(),
             conversation_key: pending.conversation_key,
             at_unix_ms,
         };
-        lifecycle
-            .registry()
-            .rebind_managed_root_from_preview(&provenance, &pending.preview)
-            .map(|_| true)
-            .map_err(|refusal| {
-                #[cfg(windows)]
-                let refusal = windows_rebind_pending::commit_refusal(refusal);
-                rebind_refusal_reply(refusal)
-            })
+        let registry = lifecycle.registry();
+        #[cfg(windows)]
+        let result =
+            registry.rebind_windows_from_preview(&provenance, &pending.preview, before_deadline);
+        #[cfg(not(windows))]
+        let result = registry.rebind_managed_root_from_preview(&provenance, &pending.preview);
+        result.map(|_| true).map_err(|refusal| {
+            #[cfg(windows)]
+            let refusal = windows_rebind_pending::commit_refusal(refusal);
+            rebind_refusal_reply(refusal)
+        })
     }
 
     pub async fn profile_root_rebind_pending_count(&self) -> usize {

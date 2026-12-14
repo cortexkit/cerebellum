@@ -201,6 +201,15 @@ struct Inspected {
 }
 
 impl ProfileRegistry {
+    pub(crate) fn rebind_windows_from_preview(
+        &self,
+        provenance: &RebindProvenance,
+        expected: &WindowsRebindReport,
+        before_deadline: impl Fn() -> bool,
+    ) -> Result<WindowsRebindReport, RebindRefusal> {
+        self.commit_windows_rebind(provenance, expected, File::sync_all, before_deadline)
+    }
+
     fn windows_rebind_root(
         &self,
         private: &PrivateDirectories,
@@ -331,6 +340,7 @@ impl ProfileRegistry {
         provenance: &RebindProvenance,
         expected: &WindowsRebindReport,
         sync: impl FnOnce(&File) -> io::Result<()>,
+        before_deadline: impl Fn() -> bool,
     ) -> Result<WindowsRebindReport, RebindRefusal> {
         let private = PrivateDirectories::read()?;
         let root = self.windows_rebind_root(&private)?;
@@ -341,6 +351,9 @@ impl ProfileRegistry {
             profile_holds,
             profiles_parent,
         } = self.inspect_windows_rebind_locked(&root, &private, Some(expected))?;
+        if !before_deadline() {
+            return Err(RebindRefusal::Io(io::ErrorKind::TimedOut.into()));
+        }
         private.append_record(
             &root,
             &WindowsRebindRecord {
@@ -386,6 +399,9 @@ impl ProfileRegistry {
         }
         for profile in &profile_holds {
             private.check_profile(profile)?;
+        }
+        if !before_deadline() {
+            return Err(RebindRefusal::Io(io::ErrorKind::TimedOut.into()));
         }
         staged.publish().map_err(RebindRefusal::Io)?;
         drop((profile_holds, profiles_parent));

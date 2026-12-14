@@ -2372,13 +2372,14 @@ impl ProfileRegistry {
         self.rebind_managed_root_checked(provenance, None)
     }
 
+    #[cfg(any(not(windows), test))]
     pub(crate) fn rebind_managed_root_from_preview(
         &self,
         provenance: &RebindProvenance,
         expected: &ActiveRebindReport,
     ) -> Result<ActiveRebindReport, RebindRefusal> {
         #[cfg(windows)]
-        return self.commit_windows_rebind(provenance, expected, File::sync_all);
+        return self.rebind_windows_from_preview(provenance, expected, || true);
         #[cfg(not(windows))]
         self.rebind_managed_root_checked(provenance, Some(expected))
     }

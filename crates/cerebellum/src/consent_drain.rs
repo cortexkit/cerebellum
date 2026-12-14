@@ -33,6 +33,12 @@ pub struct AppliedSettlement {
 /// `ApplyFailed` in that case, so the drain cannot ack before the holder's write.
 pub trait ConsentEffects: Send + Sync {
     fn has_pending(&self, card: &RaisedCard) -> bool;
+    #[cfg(windows)]
+    fn check_remote_pending(&self, _card: &RaisedCard) -> bool {
+        false
+    }
+    #[cfg(windows)]
+    fn discard_pending(&self, _card: &RaisedCard) {}
     fn apply(
         &self,
         card: &RaisedCard,
@@ -137,6 +143,33 @@ impl ConsentDrain {
                 // Absence of an adapter is not proof of a lost pending record.
                 continue;
             };
+            #[cfg(windows)]
+            if adapter.check_remote_pending(card) {
+                use crate::cingulate_client::wire::CardState;
+                // Only an admitted route can check a saved card with Cingulate.
+                // An answered grant still needs settlement from the feed.
+                match session.get(&card.elicitation_id).await {
+                    Ok(record)
+                        if record.elicitation_id == card.elicitation_id
+                            && record.state == CardState::Expired =>
+                    {
+                        adapter.discard_pending(card)
+                    }
+                    Ok(record)
+                        if record.elicitation_id == card.elicitation_id
+                            && record.state == CardState::Withdrawn =>
+                    {
+                        adapter.discard_pending(card);
+                        desk.forget(std::slice::from_ref(&card.elicitation_id));
+                    }
+                    Err(Ending::NoAnswer) => {
+                        adapter.discard_pending(card);
+                        desk.forget(std::slice::from_ref(&card.elicitation_id));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if card.kind.single_use() || card.lifecycle.deferred_use || adapter.has_pending(card) {
                 continue;
             }
@@ -248,6 +281,22 @@ impl CingulateOpener for UnconfiguredCingulate {
 /// Failure to resolve the production registry path is an unreadable registry,
 /// not permission to replace durable consent state with an empty memory store.
 pub(crate) struct UnavailableRegistry(pub String);
+
+pub(crate) fn production_registry(real_module: bool) -> Arc<dyn RegistryStore> {
+    #[cfg(not(windows))]
+    let _ = real_module;
+    match crate::cingulate_client::desk::FileRegistryStore::production() {
+        Ok(store) => {
+            #[cfg(windows)]
+            if real_module {
+                let cards = store.load().ok();
+                crate::management::windows_rebind_pending::sweep_at_startup(cards.as_deref());
+            }
+            Arc::new(store)
+        }
+        Err(error) => Arc::new(UnavailableRegistry(error)),
+    }
+}
 
 impl RegistryStore for UnavailableRegistry {
     fn load(&self) -> Result<Vec<RaisedCard>, String> {

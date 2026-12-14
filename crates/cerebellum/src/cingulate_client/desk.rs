@@ -658,8 +658,7 @@ pub enum Apply {
 pub struct DrainReport {
     /// Settlements applied in this pass, by elicitation id.
     pub applied: Vec<String>,
-    /// Settlements of this session's cards that the flow had no record for
-    /// ([`Apply::NoRecord`]): acknowledged without any effect.
+    /// Settlements of this session's cards acknowledged without any effect.
     pub without_effect: Vec<String>,
     /// Settlements of cards cerebellum did not raise on this session, which
     /// were not applied.
@@ -1577,6 +1576,16 @@ impl DeskSession<'_> {
         self.record(wire::CONSENT_GET, wire::id_params(elicitation_id))
             .await
             .map_err(|error| Ending::of_refusal(&error))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn delivered_rebind_deadline_ms(&self, card: &CardRequest) -> Option<u64> {
+        let features = super::features::negotiated(self.route.features());
+        let wire_card = card.clone().for_features(features);
+        let duration = wire_card.params.get("expires_in_ms")?.as_u64()?;
+        // Start the local cutoff before sending the request so round-trip
+        // delay cannot extend a finite deadline the person was shown.
+        Some((self.desk.clock)().saturating_add(duration))
     }
 
     /// Withdraw a card cerebellum raised. A card that already settled keeps

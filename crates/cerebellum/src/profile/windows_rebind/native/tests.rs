@@ -149,13 +149,18 @@ fn windows_rebind_moved_root_keeps_profiles_and_records_the_pins() {
     fs::rename(&first, &parked).unwrap();
     fs::rename(&parked, &first).unwrap();
     registry
-        .commit_windows_rebind(&provenance(), &preview, |file| {
-            assert!(
-                fs::rename(&first, &parked).is_err(),
-                "approval holds the profile through provenance sync"
-            );
-            file.sync_all()
-        })
+        .commit_windows_rebind(
+            &provenance(),
+            &preview,
+            |file| {
+                assert!(
+                    fs::rename(&first, &parked).is_err(),
+                    "approval holds the profile through provenance sync"
+                );
+                file.sync_all()
+            },
+            || true,
+        )
         .unwrap();
     fixture.assert_opens(&registry);
     let log: serde_json::Value = serde_json::from_slice(
@@ -282,7 +287,7 @@ fn windows_rebind_does_not_change_the_registry_if_provenance_sync_fails() {
     let preview = registry.preview_rebind().unwrap();
     let before = fixture.bytes();
     assert!(
-        matches!(registry.commit_windows_rebind(&provenance(), &preview, |_| Err(io::Error::other("injected provenance sync failure"))), Err(RebindRefusal::Io(error)) if error.to_string() == "injected provenance sync failure")
+        matches!(registry.commit_windows_rebind(&provenance(), &preview, |_| Err(io::Error::other("injected provenance sync failure")), || true), Err(RebindRefusal::Io(error)) if error.to_string() == "injected provenance sync failure")
     );
     assert_eq!(fixture.bytes(), before);
     assert_eq!(registry.preview_rebind().unwrap(), preview);
@@ -296,10 +301,15 @@ fn windows_rebind_rechecks_profile_dacl_after_provenance_sync() {
     let preview = registry.preview_rebind().unwrap();
     let profile = fixture.restored.join(&fixture.records[0].target);
     let before = fixture.bytes();
-    let result = registry.commit_windows_rebind(&provenance(), &preview, |file| {
-        file.sync_all()?;
-        windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&profile)
-    });
+    let result = registry.commit_windows_rebind(
+        &provenance(),
+        &preview,
+        |file| {
+            file.sync_all()?;
+            windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&profile)
+        },
+        || true,
+    );
     assert!(
         matches!(result, Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
     );
@@ -385,8 +395,17 @@ fn windows_rebind_refuses_linked_provenance_without_appending() {
     let preview = registry.preview_rebind().unwrap();
     let before = fixture.bytes();
     let shared = fixture.scratch.join("multi-link-fixture");
-    drop(cerebellum_core::private_fs::create_new_file(&shared).unwrap());
-    fs::hard_link(&shared, fixture.restored.join(PROFILE_ROOT_REBINDS_FILE)).unwrap();
+    let log = registry
+        .root
+        .native
+        .append_file_no_follow(OsStr::new(PROFILE_ROOT_REBINDS_FILE))
+        .unwrap();
+    assert_eq!(
+        descriptor_parts(&log.owner_and_dacl().unwrap()),
+        descriptor_parts(&windows_fs::private_file_security().unwrap())
+    );
+    drop(log);
+    fs::hard_link(fixture.restored.join(PROFILE_ROOT_REBINDS_FILE), &shared).unwrap();
     assert!(matches!(
         registry.rebind_managed_root_from_preview(&provenance(), &preview),
         Err(RebindRefusal::Io(_))
@@ -480,6 +499,7 @@ async fn windows_rebind_refuses_damaged_pending_cards_without_stranding_the_next
         let (report, calls) =
             pending::drain(&fixture.scratch, management(&fixture), expires - 1).await;
         assert_rebind_drain_refused(&report, &calls);
+        pending::assert_quarantined(&fixture.scratch);
         assert_eq!(fixture.bytes(), before);
         assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
     }
@@ -564,7 +584,7 @@ async fn windows_rebind_uses_the_saved_card_after_restart() {
     assert_eq!(log["elicited"]["ask_id"], "assigned-by-cingulate");
     assert_eq!(
         pending::allow(&fixture.scratch, &restarted, expires - 1),
-        Apply::NoRecord
+        Apply::RefusedAtDispatch
     );
 }
 
@@ -608,8 +628,70 @@ async fn windows_rebind_does_not_use_a_saved_card_at_its_deadline() {
     let before = fixture.bytes();
     assert_eq!(
         pending::allow(&fixture.scratch, &management(&fixture), expires),
-        Apply::NoRecord
+        Apply::RefusedAtDispatch
     );
     assert_eq!(fixture.bytes(), before);
     assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
+}
+
+#[tokio::test]
+async fn windows_rebind_startup_sweep_removes_expired_preview_and_orphan_temp() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let expires = save_question_for_restart(&fixture).await;
+    pending::assert_startup_sweep(&fixture.scratch, expires);
+}
+
+#[tokio::test]
+async fn windows_rebind_no_deadline_card_replaces_older_pending_for_the_root() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let expires = save_question_for_restart(&fixture).await;
+    let plane = management(&fixture);
+    let (_, question) = plane
+        .open_profile_root_rebind("other conversation", true)
+        .await;
+    pending::save_as(
+        &fixture.scratch,
+        &question.unwrap(),
+        "newer-card",
+        1001,
+        None,
+    );
+
+    let before = fixture.bytes();
+    assert_eq!(
+        pending::allow_id(&fixture.scratch, &plane, "assigned-by-cingulate", 1002),
+        Apply::RefusedAtDispatch
+    );
+    assert_eq!(fixture.bytes(), before);
+    assert_eq!(
+        pending::allow_id(&fixture.scratch, &plane, "newer-card", expires + 100_000),
+        Apply::Applied
+    );
+    fixture.assert_opens(&fixture.open());
+}
+
+#[test]
+fn windows_rebind_cannot_publish_if_deadline_passes_during_commit() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let before = fixture.bytes();
+    let live = std::cell::Cell::new(true);
+    let result = registry.commit_windows_rebind(
+        &provenance(),
+        &preview,
+        |file| {
+            file.sync_all()?;
+            live.set(false);
+            Ok(())
+        },
+        || live.get(),
+    );
+    assert!(
+        matches!(result, Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::TimedOut)
+    );
+    assert_eq!(fixture.bytes(), before);
 }
