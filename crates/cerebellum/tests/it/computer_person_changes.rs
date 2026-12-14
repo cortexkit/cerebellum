@@ -14,7 +14,7 @@ use cerebellum::computer_capability::{
     servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
 };
 use cerebellum::management::ManagementPlane;
-use cerebellum_computer::app_state::source::{ElementFacts, RawElement};
+use cerebellum_computer::app_state::source::{ElementFacts, ElementValue, RawElement};
 use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::platform::{
     AccessibilityTreeRequest, AccessibilityTreeResult, AttendancePreconditionRequest,
@@ -365,6 +365,63 @@ async fn an_app_only_focus_move_lets_the_press_through_and_says_so() {
     assert!(
         text.lines().any(|line| line.starts_with("Focus moved to ")
             && line.ends_with(" on its own since your last read.")),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn an_app_only_focus_move_after_a_missed_settle_is_disclosed() {
+    const MESSAGE: &str = "A settled draft";
+    let rig = rig().await;
+    let read = rig
+        .serve("computer.read_state", json!({"target": TARGET_BUNDLE_ID}))
+        .await;
+    assert_eq!(read["outcome"], "completed", "{read}");
+    let text = read["state_text"].as_str().unwrap();
+    let element = |label: &str| {
+        text.lines()
+            .find(|line| line.contains(label))
+            .and_then(|line| line.split_whitespace().next())
+            .unwrap_or_else(|| panic!("the read did not show {label}: {text}"))
+    };
+    {
+        let mut desk = rig.desk.state();
+        desk.elements
+            .get_mut(&COMPOSER)
+            .unwrap()
+            .facts
+            .value_settable = true;
+        let mut after = chat("Draft");
+        after[0].children.last_mut().unwrap().value = ElementValue::Text(MESSAGE.into());
+        desk.after_action = Some(after);
+        // The post-write tree is readable even when its separate focus sample misses.
+        desk.focus_after_action = Some(DeskFocus::Unreadable);
+    }
+    let written = rig
+        .serve(
+            "computer.write_text",
+            json!({"element_id": element("Composer"), "text": MESSAGE, "write_mode": "replace_value"}),
+        )
+        .await;
+    assert_eq!(written["outcome"], "completed", "{written}");
+    assert_eq!(written["effect_status"], "effect_observed", "{written}");
+    assert!(
+        written["state_text"].as_str().unwrap().contains(MESSAGE),
+        "{written}"
+    );
+
+    // The frontmost app moves focus without any hardware input or another read_state.
+    rig.desk.state().focus = DeskFocus::Element(11);
+    let reply = rig.press(element("Send")).await;
+
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(rig.presses(), [SEND]);
+    assert!(
+        reply["state_text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line == "Focus moved to a StaticText on its own since your last read."),
         "{reply}"
     );
 }
