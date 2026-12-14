@@ -274,6 +274,12 @@ start_parallel_phase "scripts/install-extension.test.sh" scripts/install-extensi
 start_parallel_phase "Linux release glibc floor" bash scripts/release/check-glibc.test.sh
 wait_parallel_phases
 
+# Mach-O linking and ad-hoc signing require macOS. Keep this phase separate
+# from the parallel scans because it also reads the workspace's Cargo tree.
+if [ "$(uname -s)" = Darwin ]; then
+  run_phase "macOS release helper image checks" bash scripts/release/check-helper-image.test.sh
+fi
+
 # Workers run only the source and script checks above before delivering: they
 # take about three minutes, need no workspace build, and catch rule breaks far from
 # the code a worker touched. Every gate run still does the full set below.

@@ -9,23 +9,35 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|_| {}));
+    after_network_sandbox(cerebellum_macos::apply_network_sandbox, serve)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn after_network_sandbox(
+    install: impl FnOnce() -> std::io::Result<()>,
+    serve: impl FnOnce() -> ExitCode,
+) -> ExitCode {
+    if install().is_err() {
+        return ExitCode::from(2);
+    }
+    serve()
+}
+
+#[cfg(target_os = "macos")]
+fn serve() -> ExitCode {
     use cerebellum_ability::helper_server::{Server, SystemClock, UnixTransport};
     use cerebellum_ability_fda::open_store;
     use cerebellum_macos::{
-        apply_network_sandbox, current_process_leaf_sha1, inherited_socket::open_helper_socket,
-        peer_satisfies_requirement,
+        current_process_leaf_sha1, inherited_socket::open_helper_socket, peer_satisfies_requirement,
     };
     use std::{fmt::Write, time::Duration};
 
     const SIGNING_LIMIT: Duration = Duration::from_secs(2);
 
-    std::panic::set_hook(Box::new(|_| {}));
     let Ok(transport) = open_helper_socket().and_then(UnixTransport::new) else {
         return ExitCode::from(2);
     };
-    if apply_network_sandbox().is_err() {
-        return ExitCode::from(2);
-    }
 
     Server::new(
         transport,
@@ -59,7 +71,46 @@ fn build_commit<'a>(tree: &str, revision: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::build_commit;
+    use super::{after_network_sandbox, build_commit, ExitCode};
+
+    #[test]
+    fn sandbox_failure_exits_before_hello_or_request() {
+        let exit = after_network_sandbox(
+            || Err(std::io::Error::other("profile did not install")),
+            || panic!("the helper started serving without Seatbelt"),
+        );
+        assert_eq!(exit, ExitCode::from(2));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "installs a process-wide Seatbelt profile; run alone with --ignored --exact"]
+    fn synthetic_files_are_readable_under_seatbelt() {
+        use cerebellum_macos::ability_store::StoreDirectory;
+        use std::{fs, io::Read, os::unix::fs::DirBuilderExt, path::Path};
+
+        let home = std::env::temp_dir().join(format!("ability-fda-probe-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+        let file = Path::new("synthetic.emlx");
+        fs::write(home.join(file), b"5\nhello").unwrap();
+
+        let exit = after_network_sandbox(cerebellum_macos::apply_network_sandbox, || {
+            let result = StoreDirectory::fixture_home(&home)
+                .and_then(|root| root.open_file(file))
+                .and_then(|mut source| {
+                    let mut data = Vec::new();
+                    source.read_to_end(&mut data)?;
+                    Ok(data)
+                });
+            fs::remove_dir_all(&home).unwrap();
+            assert_eq!(result.unwrap(), b"5\nhello");
+            ExitCode::SUCCESS
+        });
+        if exit != ExitCode::SUCCESS {
+            fs::remove_dir_all(&home).unwrap();
+        }
+        assert_eq!(exit, ExitCode::SUCCESS);
+    }
 
     #[test]
     fn provenance_discloses_only_a_known_clean_revision() {

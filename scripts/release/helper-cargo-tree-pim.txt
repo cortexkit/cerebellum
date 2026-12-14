@@ -1,0 +1,43 @@
+base64 v0.22.1
+bitflags v2.13.2
+block-buffer v0.10.4
+block2 v0.6.2
+cerebellum-ability v0.1.0 (crates/cerebellum-ability)
+cerebellum-ability-pim v0.1.0 (crates/cerebellum-ability-pim)
+cerebellum-macos v0.1.0 (crates/cerebellum-macos)
+cfg-if v1.0.4
+charset v0.1.5
+chrono v0.4.45
+chrono-tz v0.10.4
+cpufeatures v0.2.17
+crypto-common v0.1.7
+data-encoding v2.11.1
+digest v0.10.7
+encoding_rs v0.8.35
+generic-array v0.14.7
+itoa v1.0.18
+libc v0.2.189
+mailparse v0.16.1
+memchr v2.8.3
+num-traits v0.2.19
+objc2 v0.6.2
+objc2-contacts v0.3.2
+objc2-core-foundation v0.3.2
+objc2-encode v4.1.0
+objc2-event-kit v0.3.2
+objc2-foundation v0.3.2
+phf v0.12.1
+phf_shared v0.12.1
+proc-macro2 v1.0.107
+quote v1.0.47
+quoted_printable v0.5.2
+serde v1.0.229
+serde_core v1.0.229
+serde_derive v1.0.229 (proc-macro)
+serde_json v1.0.151
+sha2 v0.10.9
+siphasher v1.0.4
+syn v3.0.3
+typenum v1.20.1
+unicode-ident v1.0.24
+zmij v1.0.23
