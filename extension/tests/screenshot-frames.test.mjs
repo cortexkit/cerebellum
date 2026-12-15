@@ -33,7 +33,7 @@ function fixture({ complete = true, unknownOwner = false, unverifiable = false, 
           assert.notEqual(params.awaitPromise, true, "background masks must not await animation callbacks");
           if (unverifiable) return { exceptionDetails: {} };
           const rect = params.objectId === "81" ? [10, 20, 200, 300, 12, 23, rotated] : [1, 2, 45, 50, 1, 2, false];
-          return { result: { value: [rect, animatedOwner === params.objectId] } };
+          return { result: { value: [rect, animatedOwner === params.objectId ? "motion" : null] } };
         }
         default: assert.fail(method);
       }

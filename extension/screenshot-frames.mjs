@@ -5,6 +5,8 @@ const GEOMETRY_REMEDY = "Chrome could not verify the bounds of hidden embedded c
 const unavailable = () => new Refusal("screenshot_not_ready", GEOMETRY_REMEDY);
 const FULL_CAPTURE = "full_capture";
 const ownerNames = new Set(["iframe", "frame", "fencedframe", "portal", "object", "embed"]);
+const watchCauses = new WeakMap();
+const knownCauses = new Set([null, "invalid geometry", "motion", "mutation", "watch lost", "expiry"]);
 
 // The isolated world supplies browser getters instead of page wrappers. The
 // rectangle is local to this parent document, even in a shared CDP session.
@@ -45,8 +47,8 @@ const WATCH_BOX = `function(token, before) {
   const box = measure();
   if (before) {
     watches.get(this)?.stop();
-    const watch = { token, until: performance.now() + 2000, changed: !box || !still() };
-    const mutations = new MutationObserver(() => { watch.changed = true; });
+    const watch = { token, box, until: performance.now() + 2000, cause: !box ? 'invalid geometry' : !still() ? 'motion' : null };
+    const mutations = new MutationObserver(() => { watch.cause ??= 'mutation'; });
     mutations.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
     let raf, timeout;
     watch.stop = () => { mutations.disconnect(); cancelAnimationFrame(raf); clearTimeout(timeout); };
@@ -54,19 +56,24 @@ const WATCH_BOX = `function(token, before) {
     watches.set(this, watch);
     const tick = () => {
       const current = measure();
-      watch.changed ||= !current || !still() || current.some((value, i) => value !== box[i]);
-      if (!watch.changed) raf = requestAnimationFrame(tick);
+      watch.cause ??= !current ? 'invalid geometry' : !still() || current.some((value, i) => value !== box[i]) ? 'motion' : null;
+      if (!watch.cause) raf = requestAnimationFrame(tick);
     };
-    if (!watch.changed) raf = requestAnimationFrame(tick);
-    timeout = setTimeout(watch.stop, 2000);
-    return [box, watch.changed];
+    if (!watch.cause) raf = requestAnimationFrame(tick);
+    timeout = setTimeout(() => {
+      if (watch.hasPendingMutation()) watch.cause ??= 'mutation';
+      watch.stop();
+    }, 2000);
+    return [box, watch.cause];
   }
   const watch = watches.get(this);
-  if (watch?.token !== token) return [box, true];
-  const changed = watch.changed || watch.hasPendingMutation() || performance.now() >= watch.until || !box || !still();
+  if (watch?.token !== token) return [box, 'watch lost'];
+  const expired = performance.now() >= watch.until;
+  const cause = watch.cause ?? (watch.hasPendingMutation() ? 'mutation' : !box ? 'invalid geometry' : !still() ? 'motion'
+    : !expired ? null : box.some((value, i) => value !== watch.box[i]) ? 'motion' : 'expiry');
   watch.stop();
   watches.delete(this);
-  return [box, changed];
+  return [box, cause];
 }`;
 
 export async function screenshotFrameRects(frames, expected) {
@@ -102,6 +109,7 @@ export async function screenshotFrameRects(frames, expected) {
     }
 
     const boxes = new Map();
+    const causes = new Set();
     async function box(frame) {
       if (!boxes.has(frame.frame_id)) {
         const parent = byId.get(frame.parent_id);
@@ -115,15 +123,17 @@ export async function screenshotFrameRects(frames, expected) {
           arguments: [{ value: frames.screenshotWatch }, { value: before }],
         });
         const value = result.result?.value;
-        if (result.exceptionDetails || !Array.isArray(value) || value.length !== 2 || typeof value[1] !== "boolean") throw unavailable();
-        const [rect, moving] = value;
+        if (result.exceptionDetails || !Array.isArray(value) || value.length !== 2 || !knownCauses.has(value[1])) throw unavailable();
+        const [rect, cause] = value;
         const valid = Array.isArray(rect) && rect.length === 7 && rect.slice(0, 6).every(Number.isFinite)
           && typeof rect[6] === "boolean" && rect[0] < rect[2] && rect[1] < rect[3];
+        if (!valid) causes.add("invalid geometry");
+        if (cause) causes.add(cause);
         // A moving owner can leave both samples. Its contents cannot escape
         // the containing document's frame; if that is the top document, use
         // the entire captured image, even if panned or cropped. A transformed
         // ancestor covers its subtree.
-        boxes.set(frame.frame_id, moving || !valid
+        boxes.set(frame.frame_id, cause || !valid
           ? parent.parent_id ? [...parentBox.slice(0, 6), true] : FULL_CAPTURE
           : [...rect.slice(0, 6).map((edge, index) => edge + parentBox[4 + index % 2]), rect[6]]);
       }
@@ -134,7 +144,9 @@ export async function screenshotFrameRects(frames, expected) {
       const bounds = await box(byId.get(id));
       rects.push(bounds === FULL_CAPTURE ? FULL_CAPTURE : bounds.slice(0, 4));
     }
-    return { rects, mappings };
+    const sample = { rects, mappings };
+    watchCauses.set(sample, causes);
+    return sample;
   } catch (error) {
     frames.screenshotWatch = undefined;
     await frames.guard();
@@ -143,4 +155,20 @@ export async function screenshotFrameRects(frames, expected) {
   } finally {
     if (!before) frames.screenshotWatch = undefined;
   }
+}
+
+export async function retryExpiredScreenshot(frames, expected, before, after, capture) {
+  const last = watchCauses.get(after);
+  if (watchCauses.get(before)?.size !== 0 || last?.size !== 1 || !last.has("expiry") || !after.rects.includes(FULL_CAPTURE)) return;
+  const identity = JSON.stringify(before.mappings);
+  if (identity !== JSON.stringify(after.mappings)) return;
+
+  // The expired bitmap has no trustworthy bounds. Take a new screenshot
+  // between two new samples instead of applying newer bounds to older pixels.
+  const opened = await screenshotFrameRects(frames, expected);
+  if (identity !== JSON.stringify(opened.mappings)) throw unavailable();
+  const image = await capture();
+  const closed = await screenshotFrameRects(frames, expected);
+  if (watchCauses.get(opened).size || watchCauses.get(closed).size) closed.rects.fill(FULL_CAPTURE);
+  return { before: opened, image, after: closed };
 }

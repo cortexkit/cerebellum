@@ -13,7 +13,7 @@ use super::{invoke, refusal, Context};
 /// running an old unpacked copy that reports the same `version`, and replies
 /// from such a copy must refuse with a reload remedy instead of failing to
 /// decode.
-pub(crate) const EXTENSION_REVISION: u64 = 21;
+pub(crate) const EXTENSION_REVISION: u64 = 22;
 
 pub(super) const SETTLE_MIN_REVISION: u64 = 11;
 pub(super) const PAINT_INPUT_MIN_REVISION: u64 = 11;

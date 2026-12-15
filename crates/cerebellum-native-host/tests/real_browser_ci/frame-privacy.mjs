@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Frames } from "../../../../extension/frames.mjs";
-import { screenshotFrameRects } from "../../../../extension/screenshot-frames.mjs";
+import { retryExpiredScreenshot, screenshotFrameRects } from "../../../../extension/screenshot-frames.mjs";
 
 async function serve(t, host, markup, hostname = host) {
   const server = createServer((_, response) => {
@@ -79,29 +79,14 @@ function debuggerPipe(browser, input, output, navigation) {
   };
 }
 
-// Trace why the watch stopped trusting the iframe bounds, without changing its checks.
+// Measure the watch on the renderer's clock, without changing its checks.
 function traceWatch(declaration) {
   for (const [source, replacement] of [
-    ["function(token, before) {", `function(token, before) {
-      const trace = (value, causes, cause) => { if (value) causes.add(cause); return value; };`],
-    ["const watch = { token, until: performance.now()", `const openedAt = performance.now();
-      const watch = { token, openedAt, until: openedAt`],
-    ["const mutations = new MutationObserver(() => { watch.changed = true; });", `
-      watch.causes = new Set();
-      trace(watch.changed, watch.causes, box ? 'motion' : 'invalid geometry');
-      const mutations = new MutationObserver(() => { watch.changed = true; watch.causes.add('mutation'); });`],
-    ["!current || !still() || current.some((value, i) => value !== box[i])", `
-      trace(!current, watch.causes, 'invalid geometry')
-      || trace(!still() || current.some((value, i) => value !== box[i]), watch.causes, 'motion')`],
-    ["const changed = watch.changed ||", `const closedAt = performance.now();
-      const changed = watch.changed ||`],
-    ["watch.hasPendingMutation() || performance.now() >= watch.until || !box || !still()", `
-      trace(watch.hasPendingMutation(), watch.causes, 'mutation')
-      || trace(performance.now() >= watch.until, watch.causes, 'expiry')
-      || trace(!box, watch.causes, 'invalid geometry') || trace(!still(), watch.causes, 'motion')`],
-    ["return [box, true];", "return [[box, true], ['watch lost']];"],
-    ["return [box, changed];", "return [[box, changed], [...watch.causes], closedAt - watch.openedAt];"],
-    ["return [box, watch.changed];", "return [[box, watch.changed], [...watch.causes]];"],
+    ["const watch = { token, box, until: performance.now()", `const openedAt = performance.now();
+      const watch = { token, box, openedAt, until: openedAt`],
+    ["const expired = performance.now() >= watch.until;", `const closedAt = performance.now();
+      const expired = closedAt >= watch.until;`],
+    ["return [box, cause];", "return [[box, cause], closedAt - watch.openedAt];"],
   ]) {
     assert.ok(declaration.includes(source), `cannot trace the geometry watch: ${source}`);
     declaration = declaration.replace(source, replacement);
@@ -143,24 +128,20 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
   const chrome = debuggerPipe(browser, browser.stdio[windows ? 0 : 3], browser.stdio[windows ? 1 : 4],
     [{ frameId: 0, parentFrameId: -1, url: rootUrl }, { frameId: 1, parentFrameId: 0, url: childUrl }]);
   const command = chrome.debugger.sendCommand;
-  let watchCauses;
+  let watchCause;
   chrome.debugger.sendCommand = async (target, method, params) => {
     if (method !== "Runtime.callFunctionOn" || !params.functionDeclaration.includes("cortexkitScreenshotWatches")) {
       return command(target, method, params);
     }
     const reply = await command(target, method, { ...params, functionDeclaration: traceWatch(params.functionDeclaration) });
     if (Array.isArray(reply.result?.value)) {
-      const [geometry, causes, watchedMs] = reply.result.value;
-      reply.result.value = geometry;
-      watchCauses = causes;
-      const [box] = reply.result.value;
-      if (!watchCauses.length && (!Array.isArray(box) || box.length !== 7 || !box.slice(0, 6).every(Number.isFinite)
-          || typeof box[6] !== "boolean" || !(box[0] < box[2] && box[1] < box[3]))) {
-        watchCauses.push("invalid geometry");
-      }
+      let watchedMs;
+      if (typeof reply.result.value[1] === "number") [reply.result.value, watchedMs] = reply.result.value;
+      const [box, cause] = reply.result.value;
+      watchCause = cause;
       const phase = params.arguments[1].value ? "before" : "after";
       const duration = watchedMs === undefined ? "" : `; watch open to close: ${watchedMs.toFixed(1)} ms`;
-      t.diagnostic(`geometry ${phase}: ${JSON.stringify(geometry)}; cause: ${watchCauses.join(", ") || "none"}${duration}`);
+      t.diagnostic(`geometry ${phase}: ${JSON.stringify([box, cause !== null])}; cause: ${cause ?? "none"}${duration}`);
     }
     return reply;
   };
@@ -204,13 +185,17 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
   const bracketCapture = async (label, take, rects) => {
     const before = await screenshotFrameRects(frames, expected);
     assert.deepEqual(before.rects, rects, `${label}: mask before capture`);
-    const image = await take();
-    assert.deepEqual(await screenshotFrameRects(frames, expected), before, `${label}: mask after capture`);
-    return { image, before };
+    const image = await take(label);
+    const after = await screenshotFrameRects(frames, expected);
+    const result = await retryExpiredScreenshot(frames, expected, before, after, () => take(`${label} retry`))
+      ?? { before, image, after };
+    assert.deepEqual(result.before.rects, rects, `${label}: mask before returned capture`);
+    assert.deepEqual(result.after, result.before, `${label}: mask after returned capture`);
+    return result;
   };
   const hiddenRect = [[20, 20, 70, 70]];
-  const { image: whole } = await bracketCapture("hidden whole", () => shot("hidden whole", 0, 0, 100), hiddenRect);
-  const { image: region } = await bracketCapture("hidden region", () => shot("hidden region", 45, 45, 50), hiddenRect);
+  const { image: whole } = await bracketCapture("hidden whole", label => shot(label, 0, 0, 100), hiddenRect);
+  const { image: region } = await bracketCapture("hidden region", label => shot(label, 45, 45, 50), hiddenRect);
   assert.equal((await visibility()).result.value, "hidden", "capture must not select the tab");
   await chrome.selectFixture();
   assert.equal((await visibility()).result.value, "visible");
@@ -222,7 +207,7 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
   await sleep(2_100);
   await shot("expiry control region", 45, 45, 50);
   assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, ["full_capture"]);
-  assert.deepEqual(watchCauses, ["expiry"]);
+  assert.equal(watchCause, "expiry");
   await send("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: true });
   await send("Emulation.setTouchEmulationEnabled", { enabled: true });
   await send("Runtime.evaluate", { expression: "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))", awaitPromise: true });
@@ -243,7 +228,7 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
   }
   assert.ok(pannedViewport.scale > 1, JSON.stringify(pannedViewport));
   assert.ok(pannedViewport.offsetX > 1 && pannedViewport.offsetY > 1, JSON.stringify(pannedViewport));
-  const { image: panned, before: pannedBefore } = await bracketCapture("panned viewport", () => capture("panned viewport", {
+  const { image: panned, before: pannedBefore } = await bracketCapture("panned viewport", label => capture(label, {
     x: pannedViewport.pageX, y: pannedViewport.pageY,
     width: pannedViewport.clientWidth, height: pannedViewport.clientHeight, scale: 1,
   }), ["full_capture"]);

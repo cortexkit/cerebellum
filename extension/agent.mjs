@@ -4,7 +4,7 @@ import { classifyCommand, FRAME_RECTS_METHOD, NATIVE_SELECT_METHOD, resolveParam
 import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
-import { screenshotFrameRects } from "./screenshot-frames.mjs";
+import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
 import { FOCUS_EMULATION, FRAME_INPUT_METHODS, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
@@ -672,6 +672,7 @@ export class Agent {
   async runCommands(state) {
     const results = [];
     let frameMappings;
+    let previousCapture;
     if (state.plan.commands.some(command => command.frame_id || ["Page.getFrameTree", "DOM.getNodeForLocation", FRAME_RECTS_METHOD].includes(command.method))) {
       state.frames = new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await state.frames.start();
@@ -827,6 +828,17 @@ export class Agent {
           result = await new FrameGeometry(state.frames, mappings).hit({ x: command.params.x, y: command.params.y }, scope?.frame);
         } else if (command.method === FRAME_RECTS_METHOD) {
           result = await screenshotFrameRects(state.frames, command.params);
+          const opening = state.plan.commands[results.length - 2];
+          if (previousCapture && opening?.method === FRAME_RECTS_METHOD
+              && JSON.stringify(opening.params) === JSON.stringify(command.params)) {
+            const retry = await retryExpiredScreenshot(state.frames, command.params, results.at(-2).result, result,
+              () => state.frames.send(target, "Page.captureScreenshot", previousCapture));
+            if (retry) {
+              results.at(-2).result = retry.before;
+              results.at(-1).result = retry.image;
+              result = retry.after;
+            }
+          }
         } else {
           if (click) state.clickObservation = click;
           if (kind === "input") state.navigationGuard?.popups.noteInput();
@@ -846,6 +858,7 @@ export class Agent {
         state.navigationGuard?.check(state.navigationDispatched);
         if (scope) await state.frames.resolve(command, kind === "read" && !hasInput);
         results.push({ result });
+        previousCapture = !scope && command.method === "Page.captureScreenshot" ? command.params : undefined;
       } catch (error) {
         this.settleClickNavigation(state, false);
         if (error instanceof Refusal) throw error;
