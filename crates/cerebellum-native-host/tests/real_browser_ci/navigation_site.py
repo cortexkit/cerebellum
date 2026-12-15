@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 
 
-POPUP_CASES = ("direct", "hop", "meta", "script", "delayed")
+POPUP_CASES = ("direct", "hop", "meta", "script", "earlier", "delayed")
 
 
 @contextlib.contextmanager
@@ -26,7 +26,8 @@ def navigation_site(root):
         def do_GET(self):
             if self.path in ("/blocked-main", "/blocked-frame", "/blocked-new-tab", "/person-control",
                               "/blocked-popup-direct", "/blocked-popup-hop", "/person-during-popup",
-                              "/blocked-popup-meta", "/blocked-popup-script", "/blocked-popup-delayed"):
+                              "/blocked-popup-meta", "/blocked-popup-script", "/blocked-popup-delayed",
+                              "/blocked-popup-earlier"):
                 (root / self.path[1:]).touch()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -38,7 +39,7 @@ def navigation_site(root):
 
         class Allowed(BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path == "/ready-person" or self.path in {f"/opened-popup-{case}" for case in POPUP_CASES}:
+                if self.path in ("/ready-person", "/attempted-popup-earlier") or self.path in {f"/opened-popup-{case}" for case in POPUP_CASES}:
                     (root / self.path[1:]).touch()
                     self.send_response(204)
                     self.end_headers()
@@ -72,6 +73,9 @@ fetch('/ready-person');
                 elif self.path == "/popup-landing-script":
                     (root / "served-popup-script").touch()
                     body = f"<!doctype html><script>location.replace('{denied}/blocked-popup-script')</script>"
+                elif self.path == "/popup-landing-earlier":
+                    (root / "served-popup-earlier").touch()
+                    body = "<!doctype html><title>Earlier granted popup</title>"
                 elif self.path in {f"/popup-page-{case}" for case in POPUP_CASES}:
                     case = self.path.rsplit("-", 1)[1]
                     popup = {
@@ -80,14 +84,24 @@ fetch('/ready-person');
                         "meta": f"http://localhost:{self.server.server_port}/popup-landing-meta",
                         "script": f"http://localhost:{self.server.server_port}/popup-landing-script",
                         "delayed": f"{denied}/blocked-popup-delayed",
+                        "earlier": f"http://localhost:{self.server.server_port}/popup-landing-earlier",
                     }[case]
                     body = f'''<!doctype html><title>Popup trigger</title>
 <button style="position:fixed;left:8px;top:8px;width:144px;height:60px">Open popup</button>
 <script>
 const channel = new BroadcastChannel('popup-fixture');
+let previous;
 document.querySelector('button').onclick = () => {{
   if ('{case}' === 'direct') channel.postMessage('go');
-  const openPopup = () => {{ if (window.open('{popup}')) fetch('/opened-popup-{case}', {{keepalive:true}}); }};
+  if ('{case}' === 'earlier' && previous) {{
+    previous.location = '{denied}/blocked-popup-earlier';
+    fetch('/attempted-popup-earlier', {{keepalive:true}});
+    return;
+  }}
+  const openPopup = () => {{
+    previous = window.open('{popup}');
+    if (previous) fetch('/opened-popup-{case}', {{keepalive:true}});
+  }};
   if ('{case}' === 'delayed') setTimeout(openPopup, 1500);
   else openPopup();
 }};

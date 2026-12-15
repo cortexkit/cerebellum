@@ -830,7 +830,7 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
         try:
             # Each popup can need two paint waits and the next tab must also
             # wait for the previous input's guard to expire.
-            wait_for("signed listener fixture", finished, exited, 100)
+            wait_for("signed listener fixture", finished, exited, 120)
             if trace:
                 # The listener may leave its last marker between poll() and exit.
                 trace.poll()
@@ -843,6 +843,9 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
                 assert not (root / f"blocked-{case}").exists(), f"an unapproved {case} request reached the server"
             assert not (root / "blocked-popup-direct").exists(), "an unapproved direct popup request reached the server"
             assert not (root / "blocked-popup-delayed").exists(), "an unapproved popup reached the server after settle"
+            assert (root / "served-popup-earlier").exists(), "the earlier popup never landed on its granted site"
+            assert (root / "attempted-popup-earlier").exists(), "the later click did not navigate the earlier popup"
+            assert not (root / "blocked-popup-earlier").exists(), "the earlier popup reached an unapproved site"
             from navigation_site import POPUP_CASES
 
             for case in POPUP_CASES:

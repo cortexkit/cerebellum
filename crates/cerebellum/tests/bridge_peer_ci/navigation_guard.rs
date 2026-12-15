@@ -107,7 +107,7 @@ pub(super) async fn blocks_unapproved_document_requests(
     })
     .await
     .expect("the person's pre-existing tab did not install its test listener");
-    for case in ["direct", "hop", "meta", "script", "delayed"] {
+    for case in ["direct", "hop", "meta", "script", "earlier", "delayed"] {
         let tab = open(bridge).await;
         let loaded = invoke(
             bridge,
@@ -131,49 +131,66 @@ pub(super) async fn blocks_unapproved_document_requests(
         })
         .await
         .unwrap_or_else(|_| panic!("the {case} popup trigger did not draw its first frame"));
-        let (fresh, _) = read_control(bridge, &tab, "BUTTON").await;
-        let mut commands = vec![
-            json!({"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":40,"y":40,"button":"left","clickCount":1}}),
-            json!({"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":40,"y":40,"button":"left","clickCount":1}}),
-        ];
-        if case != "delayed" {
-            commands.push(json!({"method":"Extension.wait","params":{"ms":2000}}));
+        let clicked = click_popup(bridge, &tab, &guard, case != "delayed").await;
+        if ["delayed", "earlier"].contains(&case) {
+            assert_eq!(clicked.terminal, Terminal::Completed, "{case}: {clicked:?}");
+            assert_eq!(clicked.input_dispatched, Some(true), "{case}: {clicked:?}");
+        } else {
+            assert_blocked(case, clicked, &denied, true);
         }
-        let clicked = invoke(bridge, json!({
-            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
-            "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
-            "commands":commands
-        })).await;
-        assert_eq!(
-            clicked.terminal,
-            Terminal::Completed,
-            "{case} popup: {clicked:?}"
-        );
-        assert_eq!(
-            clicked.input_dispatched,
-            Some(true),
-            "{case} popup: {clicked:?}"
-        );
         let opened = coord.join(format!("opened-popup-{case}"));
         if case == "delayed" {
             assert!(
                 !opened.exists(),
                 "the delayed popup opened before the plan returned"
             );
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !opened.exists() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("the delayed popup never opened after settle");
-        } else {
-            assert!(opened.exists(), "the click did not open the {case} popup");
+        }
+        wait_marker(&opened).await;
+        if case == "earlier" {
+            wait_marker(&coord.join("served-popup-earlier")).await;
+            // Change the grants so the second click takes a fresh tab inventory
+            // and cannot reuse the scope in which the popup was a new tab.
+            let mut next = guard.clone();
+            next["domains"] = json!(["unused-fixture-grant.example.net"]);
+            let clicked = click_popup(bridge, &tab, &next, true).await;
+            assert_blocked("prior popup location assignment", clicked, &denied, true);
+            wait_marker(&coord.join("attempted-popup-earlier")).await;
         }
         if case == "direct" {
-            assert!(coord.join("person-during-popup").exists(), "the existing tab's same-initiator navigation did not reach the server during the plan");
+            wait_marker(&coord.join("person-during-popup")).await;
         }
     }
+}
+
+async fn wait_marker(marker: &Path) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !marker.is_file() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the fixture did not record {}", marker.display()));
+}
+
+async fn click_popup(
+    bridge: &UserBrowserBridge,
+    tab: &Value,
+    guard: &Value,
+    wait: bool,
+) -> ActionOutcome {
+    let (fresh, _) = read_control(bridge, tab, "BUTTON").await;
+    let mut commands = vec![
+        json!({"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":40,"y":40,"button":"left","clickCount":1}}),
+        json!({"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":40,"y":40,"button":"left","clickCount":1}}),
+    ];
+    if wait {
+        commands.push(json!({"method":"Extension.wait","params":{"ms":2000}}));
+    }
+    invoke(bridge, json!({
+        "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
+        "commands":commands
+    })).await
 }
 
 async fn read_control(bridge: &UserBrowserBridge, tab: &Value, node_name: &str) -> (Value, u64) {

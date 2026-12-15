@@ -26,13 +26,19 @@ the granted hosts (including subdomains), not against a specific opener. The
 rules allow exact granted origins, HTTPS destinations covered by a domain
 grant, and destinations covered by an all-public-sites grant where one exists.
 If the guard still blocks an approved site, the agent can ask you to open the
-page and hand over the tab instead of requesting the same grant. Other tabs
-already open when the guard starts are excluded. For that brief window a new
+page and hand over the tab instead of requesting the same grant. Already-open
+tabs are excluded unless they are in the Agent group or were opened by the
+handed tab or one of its popups. For that brief window a new
 tab you open from any of those hosts can be affected too. The popup rules stay
 armed after the debugger detaches, for about five seconds from the agent's
 last input. That covers delayed popups while Chrome still recognizes the input.
 The guard does not cover popup requests for which Chrome reports no matching
-initiator, prerendering, fetch, XHR, beacons, or images. On cancellation the guard
+initiator. For example, an activated sandboxed frame with an opaque origin can
+escape the host match if its sandbox allows popups. The handed tab's opener, if
+outside the Agent group, may be excluded. There is also a brief setup gap for a
+frame that commits a different host after the frame inventory is read and before
+debugger interception is active. The guard does not cover prerendering, fetch,
+XHR, beacons, or images. On cancellation the guard
 rejects debugger-paused navigations still waiting for its approval before
 detaching. After detach, only loads matched by the remaining popup rules are
 stopped. Reading or acting on the resulting page or frame still requires its

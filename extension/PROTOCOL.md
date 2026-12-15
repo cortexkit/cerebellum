@@ -293,14 +293,17 @@ and its iframe targets before dispatch. Each redirect hop is checked
 independently. On cancellation the guard fails paused requests it has not
 already approved until the debugger detaches, without waiting for settle.
 Revision 17 also installs Chrome session rules for popup and frame document
-requests. They exclude the other tabs already open and match initiator hosts
+requests. They exclude existing tabs outside the Agent group and the handed
+tab's opener-descendant chain, and match initiator hosts
 from the tab's frame inventory, granted hosts and continued document requests.
 The rules allow exact origins, HTTPS domain grants and sites covered by the
 pinned public suffix rules when a public-sites grant applies. Their five-second
 input activation window does not require the debugger to stay attached. An
 identical plan can reuse the rules; a different one waits for Chrome to confirm
 removal, or refuses with `navigation_guard_busy` at its deadline.
-A Chrome rule block need not report the blocked URL to the extension. The reply
+A Chrome rule block need not report the blocked URL to the extension. When
+Chrome identifies a new navigation target from the guarded tab or a related
+popup, its blocked-client errors can also inform the current plan. The reply
 reports `navigation_settled`; a detected block instead refuses with
 `navigation_blocked` or, for a covered destination blocked by Chrome,
 `granted_navigation_blocked`, and the target's HTTP(S) `origin`, never its path.

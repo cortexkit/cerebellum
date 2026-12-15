@@ -71,7 +71,7 @@ export function fakeChrome() {
       async get(id) { calls.push(["get", id]); if (!tabData.has(id)) throw new Error("closed"); return { ...tabData.get(id) }; },
       async query(query) {
         if (query.active === true && query.lastFocusedWindow === true) return [...tabData.values()].filter(tab => tab.active).map(({ id, windowId }) => ({ id, windowId }));
-        if (Object.keys(query).length === 0) return [...tabData.keys()].map(id => ({ id }));
+        if (Object.keys(query).length === 0) return [...tabData.values()].map(tab => ({ ...tab }));
         if (!Number.isInteger(query.groupId)) throw new Error("outside enumeration forbidden");
         calls.push(["query", query]);
         return [...tabData.values()].filter(tab => tab.groupId === query.groupId && (query.windowId === undefined || tab.windowId === query.windowId)).map(tab => ({ ...tab }));

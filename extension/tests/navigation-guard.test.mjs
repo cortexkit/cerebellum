@@ -118,6 +118,40 @@ test("arm reads initiator hosts from both the page and its current frames", asyn
   } finally { await scope.close(); }
 });
 
+test("an earlier popup, its descendants and Agent-group tabs are not exempt", async () => {
+  const { chrome, tabs } = await setup();
+  chrome.tabData.set(3, { id: 3, openerTabId: 2 });
+  chrome.tabData.set(4, { id: 4, openerTabId: 3 });
+  chrome.tabData.set(5, { id: 5, groupId: tabs.group.id });
+  chrome.tabData.set(6, { id: 6, openerTabId: 1 });
+  const scope = await new PopupNavigationRules(chrome).reserve(2, policy, undefined, tabs.group.id);
+  try {
+    await scope.arm();
+    const [block] = await chrome.declarativeNetRequest.getSessionRules();
+    assert.deepEqual(block.condition.excludedTabIds, [1, 6]);
+  } finally { await scope.close(); }
+});
+
+test("a client-blocked popup is reported to the plan that opened it", async () => {
+  const f = await setup();
+  f.chrome.tabData.get(2).status = "complete";
+  const epoch = (await f.fresh()).interaction_epoch;
+  const send = f.chrome.debugger.sendCommand;
+  const navigation = f.chrome.webNavigation;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+      navigation.onCreatedNavigationTarget.emit({ sourceTabId: 1, tabId: 6 });
+      navigation.onErrorOccurred.emit({ tabId: 6, error: "net::ERR_BLOCKED_BY_CLIENT", url: "https://unrelated.example/" });
+      navigation.onCreatedNavigationTarget.emit({ sourceTabId: 2, tabId: 7 });
+      navigation.onErrorOccurred.emit({ tabId: 7, error: "net::ERR_BLOCKED_BY_CLIENT", url: "https://denied.example/path" });
+    }
+    return send(target, method, params);
+  };
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: policy }), error => error.reason === "navigation_blocked"
+    && error.detail.origin === "https://denied.example" && error.detail.input_dispatched === true);
+  assert.equal(navigation.onCreatedNavigationTarget.listeners.size, 0);
+});
+
 test("worker startup removes abandoned session rules", async () => {
   const { chrome } = await setup();
   const dnr = chrome.declarativeNetRequest;

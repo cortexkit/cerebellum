@@ -89,8 +89,13 @@ export class NavigationGuard {
       }).finally(() => this.pending.delete(task));
       this.pending.add(task);
     };
+    const opened = new Set();
+    const related = id => id === tabId || popups.earlierPopups.has(id) || opened.has(id);
+    this.navigationTarget = ({ sourceTabId, tabId: newTabId }) => {
+      if (related(sourceTabId)) opened.add(newTabId);
+    };
     this.navigationError = ({ tabId: failedTabId, url, error }) => {
-      if (failedTabId !== tabId || error !== "net::ERR_BLOCKED_BY_CLIENT") return;
+      if (!related(failedTabId) || error !== "net::ERR_BLOCKED_BY_CLIENT") return;
       // Session rules can block a redirect before Fetch sees that hop. Keep
       // the denied origin so an unobservable Chrome error page does not hide
       // the block. Chrome's error does not identify which rule blocked it.
@@ -100,6 +105,7 @@ export class NavigationGuard {
       else this.blocked ??= destination.origin;
     };
     chrome.debugger.onEvent.addListener(this.listener);
+    chrome.webNavigation.onCreatedNavigationTarget.addListener(this.navigationTarget);
     chrome.webNavigation.onErrorOccurred.addListener(this.navigationError);
   }
 
@@ -156,6 +162,7 @@ export class NavigationGuard {
     if (this.closing) return this.closing;
     this.stopping = true;
     this.chrome.debugger.onEvent.removeListener(this.listener);
+    this.chrome.webNavigation.onCreatedNavigationTarget.removeListener(this.navigationTarget);
     this.chrome.webNavigation.onErrorOccurred.removeListener(this.navigationError);
     return this.closing = Promise.resolve(this.popups.release());
   }

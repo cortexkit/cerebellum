@@ -552,7 +552,7 @@ export class Agent {
           if (error.reason === "reply_deadline") throw navigationGuardBusy();
           throw error;
         } finally { delete state.cancelWait; }
-      });
+      }, this.tabs.group?.id);
       try { this.alive(state); } catch (error) { await popups.release(); throw error; }
       state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, popups);
       state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);

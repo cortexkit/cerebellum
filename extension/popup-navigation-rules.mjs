@@ -23,6 +23,15 @@ function exactOrigins(origins) {
   return [...new Set(origins)].filter(origin => !/[|*^]/.test(origin) && webHost(origin) && new URL(origin).origin === origin);
 }
 
+function openedFrom(tab, rootId, byId) {
+  const visited = new Set();
+  for (let opener = tab.openerTabId; byId.has(opener) && !visited.has(opener); opener = byId.get(opener).openerTabId) {
+    if (opener === rootId) return true;
+    visited.add(opener);
+  }
+  return false;
+}
+
 export class PopupNavigationRules {
   constructor(chrome, activationMs = USER_ACTIVATION_MS) {
     this.chrome = chrome;
@@ -37,10 +46,10 @@ export class PopupNavigationRules {
     this.ready.catch(() => {});
   }
 
-  async reserve(tabId, policy, wait = async () => { throw navigationGuardBusy(); }) {
+  async reserve(tabId, policy, wait = async () => { throw navigationGuardBusy(); }, groupId) {
     // Settle timing doesn't change the restriction applied to requests. Sort
     // the grants so an equivalent plan does not wait behind its own rules.
-    const key = JSON.stringify([tabId, exactOrigins(policy.origins).sort(),
+    const key = JSON.stringify([tabId, groupId, exactOrigins(policy.origins).sort(),
       [...new Set(policy.domains)].sort(), policy.public_sites?.rules,
       [...new Set(policy.public_sites?.excluded_suffixes)].sort()]);
     while (this.active) {
@@ -52,17 +61,19 @@ export class PopupNavigationRules {
       }
       await wait(current.changed.promise);
     }
-    const scope = new Scope(this, tabId, policy, key);
+    const scope = new Scope(this, tabId, policy, key, groupId);
     this.active = scope;
     return scope;
   }
 }
 
 class Scope {
-  constructor(owner, tabId, policy, key) {
+  constructor(owner, tabId, policy, key, groupId) {
     this.owner = owner;
     this.tabId = tabId;
     this.key = key;
+    this.groupId = groupId;
+    this.earlierPopups = new Set();
     this.leased = true;
     this.changed = Promise.withResolvers();
     this.until = 0;
@@ -89,11 +100,14 @@ class Scope {
       const [tabs, frames, existing] = await Promise.all([
         chrome.tabs.query({}), chrome.webNavigation.getAllFrames({ tabId: this.tabId }), api.getSessionRules(),
       ]);
-      // Only ids are used from the full tab inventory. Existing tabs other
-      // than the handed tab must be excluded even if they are on its host.
       if (!tabs.some(tab => tab.id === this.tabId) || !tabs.every(tab => Number.isSafeInteger(tab.id))
           || !frames?.some(frame => frame.frameId === 0 && typeof frame.url === "string")) throw unavailable();
-      this.excludedTabIds = tabs.map(tab => tab.id).filter(id => id !== this.tabId);
+      const byId = new Map(tabs.map(tab => [tab.id, tab]));
+      this.earlierPopups = new Set(tabs.filter(tab => openedFrom(tab, this.tabId, byId)).map(tab => tab.id));
+      // The handed document can still hold a WindowProxy for its earlier
+      // popups. Exempt only pre-existing tabs outside that tree and the Agent group.
+      this.excludedTabIds = tabs.filter(tab => tab.id !== this.tabId && !this.earlierPopups.has(tab.id)
+        && (this.groupId === undefined || tab.groupId !== this.groupId)).map(tab => tab.id);
       for (const frame of frames) {
         const host = webHost(frame.url);
         if (host) this.hosts.add(host);
