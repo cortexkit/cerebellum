@@ -58,6 +58,10 @@ use cingulate_answer::cingulate::ScriptedCarrier;
 #[path = "support/browser_stable_refs.rs"]
 mod stable_refs;
 
+#[path = "browser_session_wire/grant_answers.rs"]
+mod grant_answers;
+use grant_answers::{open_grant_and_allow, open_grant_and_allow_on_clock};
+
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 #[path = "support/browser_queue.rs"]
 mod browser_queue;
@@ -195,50 +199,6 @@ async fn bind_management_route(planes: &Planes) {
     .expect("the management route binds");
     let reply = replies.recv().await.expect("route.bind receives a reply");
     assert_eq!(reply.header.ty, FrameType::Response);
-}
-
-/// Send `browser.open_grant` with exactly `params`, allow the question, and
-/// wait until the grant is minted. Returns the `open_grant` reply, whose
-/// `severity_ceiling` is the ceiling the minted grant carries.
-async fn open_grant_and_allow(planes: &Planes, corr: u64, params: Value) -> Value {
-    let opening = Frame::build_with_version(
-        PROTOCOL_VERSION,
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        MANAGEMENT_CHANNEL,
-        MANAGEMENT_EPOCH,
-        corr,
-        serde_json::to_vec(&json!({
-            "method": cerebellum::management::OPEN_GRANT,
-            "params": params,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let reply = cingulate_answer::answer_cards(
-        planes,
-        opening,
-        json!({"decision": "allow_30m"}),
-        "browser.open_grant",
-    )
-    .await
-    .expect("the grant request and its question complete");
-    assert_eq!(reply["outcome"], "consent_pending", "{reply}");
-    tokio::time::timeout(HANG_GUARD, async {
-        while !planes
-            .management
-            .agent_grants()
-            .live_rows(None, planes.management.agent_grants().now_ms())
-            .unwrap()
-            .iter()
-            .any(|row| row.card_ref.as_deref() == reply["ask_id"].as_str())
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the affirmative answer mints a grant");
-    reply
 }
 
 /// The first ref a snapshot reply's page text names: a ref is the first word
@@ -1622,22 +1582,30 @@ async fn wire_click_without_a_covering_grant_dispatches_no_input() {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_grant_admits_it() {
+    use cerebellum::agent_grants::AgentGrants;
+    use cerebellum::browser_standing_grants::ManualWallClock;
+
     let launcher = Arc::new(RecordingLauncher {
         cross_site_link_target: true,
         ..RecordingLauncher::default()
     });
-    let mut planes = permission_support::planes(
+    let clock = Arc::new(ManualWallClock::at(100));
+    let grants =
+        Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone()));
+    let mut planes = permission_support::planes_with_grants(
         Arc::new(HealthState::new()),
         Some(config()),
         cerebellum::JournalPersistence::Isolated,
+        grants,
     );
     planes.launch_service = Some(launcher.clone());
     bind_management_route(&planes).await;
     // No hazards and no tier: the ordinary browsing grant, ceiling tier 2.
-    open_grant_and_allow(
+    open_grant_and_allow_on_clock(
         &planes,
         60,
         json!({"origins": ["https://page.example:8443"], "hazards": []}),
+        &clock,
     )
     .await;
     launch_at(&planes, &launcher.page, "https://page.example:8443").await;
@@ -1695,7 +1663,13 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
     );
 
     // Both the source and the declared landing origin must be authorized.
-    open_grant_and_allow(&planes, 63, refused["detail"]["grant_request"].clone()).await;
+    open_grant_and_allow_on_clock(
+        &planes,
+        63,
+        refused["detail"]["grant_request"].clone(),
+        &clock,
+    )
+    .await;
     let landing = invoke_existing(&planes, 64, "browser.click", click.clone()).await;
     let landing: Value = serde_json::from_slice(&landing.body).unwrap();
     assert_eq!(landing["outcome"], "consent_unavailable", "{landing}");
@@ -1712,7 +1686,13 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
         landing.get("state_report").is_none() && landing.get("state_text").is_none(),
         "{landing}"
     );
-    open_grant_and_allow(&planes, 65, landing["detail"]["grant_request"].clone()).await;
+    open_grant_and_allow_on_clock(
+        &planes,
+        65,
+        landing["detail"]["grant_request"].clone(),
+        &clock,
+    )
+    .await;
     let clicked = invoke_existing(&planes, 66, "browser.click", click).await;
     let clicked: Value = serde_json::from_slice(&clicked.body).unwrap();
     assert_eq!(clicked["outcome"], "ok", "{clicked}");

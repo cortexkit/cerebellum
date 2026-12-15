@@ -186,10 +186,11 @@ impl Site {
     }
 }
 
-fn sites(pending: &PendingBrowserGrant, choice: BrowserGrantChoice) -> HashSet<Site> {
+fn sites(pending: &PendingBrowserGrant, choice: BrowserGrantChoice) -> Vec<Site> {
     if choice.all_sites() {
-        return HashSet::from([Site::AllPublic]);
+        return vec![Site::AllPublic];
     }
+    let mut seen = HashSet::new();
     pending
         .authorized_origins
         .iter()
@@ -201,6 +202,7 @@ fn sites(pending: &PendingBrowserGrant, choice: BrowserGrantChoice) -> HashSet<S
             }
             Site::Origin(origin.clone())
         })
+        .filter(|site| seen.insert(site.clone()))
         .collect()
 }
 

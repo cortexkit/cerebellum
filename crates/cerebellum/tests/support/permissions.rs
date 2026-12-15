@@ -32,6 +32,20 @@ pub fn planes(
     config: Option<BrowserConfig>,
     journal: JournalPersistence,
 ) -> Planes {
+    planes_with_grants(
+        health,
+        config,
+        journal,
+        Arc::new(AgentGrants::in_memory(Some("test-machine".into()))),
+    )
+}
+
+pub fn planes_with_grants(
+    health: Arc<HealthState>,
+    config: Option<BrowserConfig>,
+    journal: JournalPersistence,
+    grants: Arc<AgentGrants>,
+) -> Planes {
     assert_eq!(journal, JournalPersistence::Isolated);
     let signed_in = Arc::new(SignedInDomains::default());
     attach(
@@ -42,7 +56,7 @@ pub fn planes(
             None,
             Some(signed_in.clone()),
         ),
-        Arc::new(AgentGrants::in_memory(Some("test-machine".into()))),
+        grants,
         Some(signed_in),
     )
 }
