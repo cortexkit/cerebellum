@@ -300,7 +300,7 @@ pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 #[cfg(target_os = "macos")]
 pub use network_sandbox::{apply_helper_sandbox, HelperSandbox};
 #[cfg(target_os = "macos")]
-pub use passwd::console_user_home;
+pub use passwd::{console_user_id, effective_user_id, home as user_home_for_uid};
 #[cfg(target_os = "macos")]
 pub use peer_attestation::{
     local_socket_peer_audit_token, local_socket_peer_pid, parent_peer_satisfies_requirement,

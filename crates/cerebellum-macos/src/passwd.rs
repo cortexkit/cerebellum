@@ -18,9 +18,8 @@ extern "C" {
     fn SCError() -> i32;
 }
 
-/// Home recorded for the primary console user, without using the process's
-/// environment. The lookup can block on directory services.
-pub fn console_user_home() -> io::Result<Option<PathBuf>> {
+/// UID reported by SystemConfiguration for the primary console, if logged in.
+pub fn console_user_id() -> io::Result<Option<libc::uid_t>> {
     let mut uid = libc::uid_t::MAX;
     // SAFETY: null requests a temporary store and no group ID. The UID output
     // is writable. A non-null name is a retained CFString from the Copy call.
@@ -34,7 +33,7 @@ pub fn console_user_home() -> io::Result<Option<PathBuf>> {
     };
     match name {
         Some(name) if name.to_string() == "loginwindow" => Ok(None),
-        Some(_) if uid != libc::uid_t::MAX => home(uid).map(Some),
+        Some(_) if uid != libc::uid_t::MAX => Ok(Some(uid)),
         Some(_) => Err(io::Error::other("console user ID is unreadable")),
         // SAFETY: SCError reads the calling thread's last framework error.
         None if unsafe { SCError() } == SC_STATUS_NO_KEY => Ok(None),
@@ -42,7 +41,14 @@ pub fn console_user_home() -> io::Result<Option<PathBuf>> {
     }
 }
 
-pub(crate) fn home(uid: libc::uid_t) -> io::Result<PathBuf> {
+/// Effective UID of the current process, read from the kernel.
+pub fn effective_user_id() -> libc::uid_t {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Home recorded for `uid` by directory services, without consulting the environment.
+pub fn home(uid: libc::uid_t) -> io::Result<PathBuf> {
     let mut buffer = vec![0; 1024];
     loop {
         let mut passwd = MaybeUninit::<libc::passwd>::uninit();

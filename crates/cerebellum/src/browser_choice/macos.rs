@@ -29,7 +29,12 @@ pub(crate) struct HeldExecutable {
 }
 
 trait BundleEvidence {
-    fn console_home(&self) -> io::Result<Option<PathBuf>>;
+    fn console_user_id(&self) -> io::Result<Option<u32>>;
+    fn effective_user_id(&self) -> u32;
+    fn home_for_uid(&self, uid: u32) -> io::Result<PathBuf>;
+    fn open_candidate(&self, bundle: &Path) -> io::Result<Option<InstalledFile>> {
+        InstalledFile::open(bundle)
+    }
     fn requirement(&self, bundle: &Path, requirement: &str) -> Result<BundleCodeReading, ()>;
     fn slice_identity(
         &self,
@@ -41,8 +46,16 @@ trait BundleEvidence {
 struct SystemEvidence;
 
 impl BundleEvidence for SystemEvidence {
-    fn console_home(&self) -> io::Result<Option<PathBuf>> {
-        cerebellum_macos::console_user_home()
+    fn console_user_id(&self) -> io::Result<Option<u32>> {
+        cerebellum_macos::console_user_id()
+    }
+
+    fn effective_user_id(&self) -> u32 {
+        cerebellum_macos::effective_user_id()
+    }
+
+    fn home_for_uid(&self, uid: u32) -> io::Result<PathBuf> {
+        cerebellum_macos::user_home_for_uid(uid)
     }
 
     fn requirement(&self, bundle: &Path, requirement: &str) -> Result<BundleCodeReading, ()> {
@@ -80,11 +93,19 @@ fn resolve_with(
     if let Some(proof) = read_candidate(evidence, machine_applications.join(BUNDLE_NAME), budget)? {
         return Ok(proof);
     }
-    let home = evidence.console_home();
+    let console = evidence.console_user_id();
     check_budget(budget)?;
-    let Some(home) = home.map_err(|_| ResolutionFailure::Unverified)? else {
-        return Err(ResolutionFailure::NotInstalled);
+    let Ok(Some(uid)) = console else {
+        return Err(ResolutionFailure::Unverified);
     };
+    // Fast user switching can put another account on the console. Only the
+    // current non-root process's own account is eligible for per-user discovery.
+    if uid == 0 || uid != evidence.effective_user_id() {
+        return Err(ResolutionFailure::Unverified);
+    }
+    let home = evidence.home_for_uid(uid);
+    check_budget(budget)?;
+    let home = home.map_err(|_| ResolutionFailure::Unverified)?;
     let bundle = home.join("Applications").join(BUNDLE_NAME);
     read_candidate(evidence, bundle, budget)?.ok_or(ResolutionFailure::NotInstalled)
 }
@@ -95,7 +116,7 @@ fn read_candidate(
     budget: ResolutionBudget,
 ) -> Result<Option<HeldExecutable>, ResolutionFailure> {
     check_budget(budget)?;
-    let image = InstalledFile::open(&bundle);
+    let image = evidence.open_candidate(&bundle);
     check_budget(budget)?;
     let Some(image) = image.map_err(|_| ResolutionFailure::Unverified)? else {
         return Ok(None);

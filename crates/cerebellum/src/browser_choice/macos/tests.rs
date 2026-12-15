@@ -12,6 +12,8 @@ use std::{
 
 const VERSION_A: &str = "11223344556677889900aabbccddeeff00112233";
 const VERSION_B: &str = "223344556677889900aabbccddeeff0011223344";
+const OWN_UID: u32 = 501;
+const OTHER_UID: u32 = 502;
 
 fn budget() -> ResolutionBudget {
     ResolutionBudget::until(Instant::now() + Duration::from_secs(10))
@@ -81,23 +83,52 @@ enum Reading {
     ReplacedDuringSlices,
 }
 
+#[derive(Clone)]
 struct FakeEvidence {
     home: PathBuf,
+    console: Result<Option<u32>, io::ErrorKind>,
+    effective: u32,
+    read_fixture_files: bool,
     reading: Reading,
     calls: Arc<Mutex<Vec<Call>>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
-    Home,
+    ConsoleUid,
+    EffectiveUid,
+    Home(u32),
+    Open(PathBuf),
     Requirement(PathBuf),
     Slices(PathBuf),
 }
 
 impl BundleEvidence for FakeEvidence {
-    fn console_home(&self) -> io::Result<Option<PathBuf>> {
-        self.calls.lock().unwrap().push(Call::Home);
-        Ok(Some(self.home.clone()))
+    fn console_user_id(&self) -> io::Result<Option<u32>> {
+        self.calls.lock().unwrap().push(Call::ConsoleUid);
+        self.console.map_err(io::Error::from)
+    }
+
+    fn effective_user_id(&self) -> u32 {
+        self.calls.lock().unwrap().push(Call::EffectiveUid);
+        self.effective
+    }
+
+    fn home_for_uid(&self, uid: u32) -> io::Result<PathBuf> {
+        self.calls.lock().unwrap().push(Call::Home(uid));
+        Ok(self.home.clone())
+    }
+
+    fn open_candidate(&self, bundle: &Path) -> io::Result<Option<InstalledFile>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::Open(bundle.to_owned()));
+        if self.read_fixture_files {
+            InstalledFile::open(bundle)
+        } else {
+            Ok(None)
+        }
     }
 
     fn requirement(&self, bundle: &Path, requirement: &str) -> Result<BundleCodeReading, ()> {
@@ -163,6 +194,9 @@ async fn installed_bundle_selection_detection_and_preflight_share_the_same_evide
     let user_bundle = Fixture::install(&fixture.home().join("Applications"));
     let mut fake = FakeEvidence {
         home: fixture.home(),
+        console: Ok(Some(OWN_UID)),
+        effective: OWN_UID,
+        read_fixture_files: true,
         reading: Reading::Approved(VERSION_A),
         calls: Arc::default(),
     };
@@ -170,6 +204,7 @@ async fn installed_bundle_selection_detection_and_preflight_share_the_same_evide
     let take_calls = || std::mem::take(&mut *calls.lock().unwrap());
     let expected_reads = |bundle: &Path| {
         vec![
+            Call::Open(bundle.to_owned()),
             Call::Requirement(bundle.to_owned()),
             Call::Slices(bundle.join(EXECUTABLE)),
         ]
@@ -177,17 +212,19 @@ async fn installed_bundle_selection_detection_and_preflight_share_the_same_evide
 
     let user = resolve_with(&fake, &machine, budget()).unwrap();
     assert_eq!(user.bundle, user_bundle);
-    let mut expected = vec![Call::Home];
+    let expected_user_lookup = [
+        Call::Open(Fixture::bundle(&machine)),
+        Call::ConsoleUid,
+        Call::EffectiveUid,
+        Call::Home(OWN_UID),
+    ];
+    let mut expected = Vec::from(expected_user_lookup);
     expected.extend(expected_reads(&user_bundle));
     assert_eq!(take_calls(), expected);
 
     let machine_bundle = Fixture::install(&machine);
     let detection_machine = machine.clone();
-    let detector = FakeEvidence {
-        calls: calls.clone(),
-        home: fixture.home(),
-        reading: fake.reading,
-    };
+    let detector = fake.clone();
     static WORKERS: ResolutionWorkers = ResolutionWorkers::new();
     let found = detection::detect(
         DetectionChoice::Automatic {
@@ -249,14 +286,14 @@ async fn installed_bundle_selection_detection_and_preflight_share_the_same_evide
         resolve_with(&fake, &machine, budget()).unwrap_err(),
         ResolutionFailure::Unverified
     );
-    assert!(take_calls().is_empty());
+    assert_eq!(take_calls(), [Call::Open(machine_bundle.clone())]);
     fs::remove_file(&machine_bundle).unwrap();
     fs::create_dir(&machine_bundle).unwrap();
     assert_eq!(
         resolve_with(&fake, &machine, budget()).unwrap_err(),
         ResolutionFailure::Unverified
     );
-    assert!(take_calls().is_empty());
+    assert_eq!(take_calls(), [Call::Open(machine_bundle.clone())]);
 
     fs::remove_dir(&machine_bundle).unwrap();
     fs::remove_dir_all(&user_bundle).unwrap();
@@ -264,12 +301,50 @@ async fn installed_bundle_selection_detection_and_preflight_share_the_same_evide
         resolve_with(&fake, &machine, budget()).unwrap_err(),
         ResolutionFailure::NotInstalled
     );
-    assert_eq!(take_calls(), [Call::Home]);
+    assert_eq!(
+        take_calls(),
+        [
+            Call::Open(machine_bundle),
+            Call::ConsoleUid,
+            Call::EffectiveUid,
+            Call::Home(OWN_UID),
+            Call::Open(user_bundle),
+        ]
+    );
     assert_eq!(
         resolve_with(&fake, &machine, ResolutionBudget::until(Instant::now())).unwrap_err(),
         ResolutionFailure::Expired
     );
     assert!(take_calls().is_empty());
+}
+
+#[test]
+fn machine_miss_does_not_consult_an_unavailable_or_other_accounts_home() {
+    let machine = Path::new("/fixture/Applications");
+    for (console, effective, reads_effective_uid) in [
+        (Ok(Some(OTHER_UID)), OWN_UID, true),
+        (Ok(None), OWN_UID, false),
+        (Err(io::ErrorKind::PermissionDenied), OWN_UID, false),
+        (Ok(Some(0)), 0, false),
+    ] {
+        let fake = FakeEvidence {
+            home: PathBuf::from("/fixture/Users/console"),
+            console,
+            effective,
+            read_fixture_files: false,
+            reading: Reading::Approved(VERSION_A),
+            calls: Arc::default(),
+        };
+        assert_eq!(
+            resolve_with(&fake, machine, budget()).unwrap_err(),
+            ResolutionFailure::Unverified
+        );
+        let mut expected = vec![Call::Open(Fixture::bundle(machine)), Call::ConsoleUid];
+        if reads_effective_uid {
+            expected.push(Call::EffectiveUid);
+        }
+        assert_eq!(*fake.calls.lock().unwrap(), expected);
+    }
 }
 
 #[tokio::test]
