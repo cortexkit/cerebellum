@@ -131,6 +131,18 @@ expect_isolated_environment RUSTC_WRAPPER=wrapper RUSTC_WORKSPACE_WRAPPER=worksp
 printf 'echo "untrusted Bash startup ran" >&2\nexit 99\n' > "$scratch/bash-startup"
 expect_isolated_environment BASH_ENV="$scratch/bash-startup"
 
+checks=$((checks + 1))
+status=0
+output=$(env -i PATH="$release_path" HOME="$scratch/machine-home" bash --noprofile --norc -c '
+  cargo() { return 99; }
+  export -f cargo
+  exec bash --noprofile --norc scripts/release-build.sh --readers-bound
+' 2>&1) || status=$?
+if [[ $status != 1 || $output != *'release builds refuse inherited Bash functions'* ]]; then
+  printf 'Expected a direct run to refuse the exported cargo function, got status %s:\n%s\n' "$status" "$output" >&2
+  failures=$((failures + 1))
+fi
+
 for arg in -vFtest-observer --manifest-path=other/Cargo.toml --target-dir=earlier --config=build.rustflags=[]; do
   checks=$((checks + 1))
   status=0

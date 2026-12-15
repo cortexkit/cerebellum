@@ -280,11 +280,10 @@ jobs:
             exit 1
           fi
 
-      - name: Prepare the open-platform key and trailer tool
+      - name: Prepare the open-platform key
         if: runner.os != 'macOS'
         shell: bash
         run: |
-          cargo build --locked --release -p cerebellum-bridge-protocol --bin peer-trailer
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$BRIDGE_REVIEW" ]]; then
             umask 077
             ephemeral="$RUNNER_TEMP/bridge-rehearsal.pem"
@@ -310,10 +309,24 @@ jobs:
             esac
             export CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$BRIDGE_PUBLIC_KEY"
           fi
-          release_binaries=$(mktemp -d)
+          release_tmp=$(mktemp -d)
+          release_binaries="$release_tmp/release"
+          mkdir -- "$release_binaries"
           source scripts/release/clean-env.sh
           release_build --output-dir "$release_binaries"
-          printf 'RELEASE_BINARIES=%s\n' "$release_binaries" >> "$GITHUB_ENV"
+          printf 'RELEASE_TOOLS_TARGET=%s/tools-target\nRELEASE_BINARIES=%s\n' \
+            "$release_tmp" "$release_binaries" >> "$GITHUB_ENV"
+
+      - name: Build the open-platform trailer tool
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          cargo build --locked --release --target-dir "$RELEASE_TOOLS_TARGET" \
+            -p cerebellum-bridge-protocol --bin peer-trailer
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          printf 'PEER_TRAILER=%s/release/peer-trailer%s\n' "$RELEASE_TOOLS_TARGET" "$suffix" >> "$GITHUB_ENV"
+
       - name: Sign reviewed Linux or Windows executables
         if: github.event_name == 'push' && env.BRIDGE_REVIEW != ''
         env:
@@ -329,9 +342,8 @@ jobs:
           while IFS= read -r line; do [[ -z "$line" ]] || printf '::add-mask::%s\n' "$line"; done <<< "$pem"
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          signer="target/release/peer-trailer$suffix"
-          printf '%s\n' "$pem" | "$signer" sign "$RELEASE_BINARIES/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION"
-          printf '%s\n' "$pem" | "$signer" sign "$RELEASE_BINARIES/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION"
+          printf '%s\n' "$pem" | "$PEER_TRAILER" sign "$RELEASE_BINARIES/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION"
+          printf '%s\n' "$pem" | "$PEER_TRAILER" sign "$RELEASE_BINARIES/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION"
           unset pem
 
       - name: Sign rehearsal executables with the disposable key
@@ -342,9 +354,8 @@ jobs:
           ephemeral="$RUNNER_TEMP/bridge-rehearsal.pem"
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          signer="target/release/peer-trailer$suffix"
-          "$signer" sign "$RELEASE_BINARIES/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
-          "$signer" sign "$RELEASE_BINARIES/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
+          "$PEER_TRAILER" sign "$RELEASE_BINARIES/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
+          "$PEER_TRAILER" sign "$RELEASE_BINARIES/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
 
       - name: Remove the disposable key
         if: ${{ always() && github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != '' }}
@@ -500,15 +511,14 @@ jobs:
                   bash ../scripts/check-placed-hardening.sh "${reviewed[@]}" "$image"
                 fi
               elif [[ -n "$BRIDGE_REVIEW" ]]; then
-                verifier="../target/release/peer-trailer$suffix"
                 if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
                   python -c 'import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=0.5)' \
-                    "$verifier" verify "$image" "$role" "$TARGET"
+                    "$PEER_TRAILER" verify "$image" "$role" "$TARGET"
                 else
-                  "$verifier" verify "$image" "$role" "$TARGET"
+                  "$PEER_TRAILER" verify "$image" "$role" "$TARGET"
                 fi
               else
-                ../target/release/peer-trailer"$suffix" assert-unsigned "$image"
+                "$PEER_TRAILER" assert-unsigned "$image"
               fi
               if [[ "$role" == helper ]]; then
                 if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
@@ -516,7 +526,8 @@ jobs:
                 else
                   bash ../scripts/release/check-helper-image.sh "$image" "${binary##*-}"
                 fi
-                cargo run --locked --quiet --manifest-path ../Cargo.toml -p cerebellum \
+                cargo run --locked --quiet --target-dir "$RELEASE_TOOLS_TARGET" \
+                  --manifest-path ../Cargo.toml -p cerebellum \
                   --example ability_helper_hello -- "$image" "$RELEASE_COMMIT"
               else
                 reported=$("$image" --version)

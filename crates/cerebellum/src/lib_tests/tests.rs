@@ -96,11 +96,11 @@ fn scope_admission_nondelegating_routes_do_not_read_or_offer_standing_grants() {
     }
 }
 
-/// The build script names exactly the attestations the compiler reads.
+/// The release launcher lists every attestation the compiler reads here.
 ///
 /// Compare the `option_env!` calls in the module source with the names in
-/// the release build script. A misspelling in either can set or read a
-/// variable the other does not know.
+/// `ATTESTATIONS`, the allow-list shared by the launcher and the build
+/// script. A misspelling can set or read a variable the other does not know.
 ///
 /// It fails CLOSED, which is what makes it worth a test: the build
 /// succeeds, the capability is silently withheld, and the gate report
@@ -108,9 +108,9 @@ fn scope_admission_nondelegating_routes_do_not_read_or_offer_standing_grants() {
 /// this existed -- a single transposed letter dropped computer.screenshot
 /// from a release build with no error anywhere.
 ///
-/// The script rejects an unknown CEREBELLUM_ variable at run time, which
-/// catches a typo in the script. This catches the other direction: a name
-/// changed here and not there.
+/// The launcher rejects an unknown CEREBELLUM_ variable, which catches a
+/// typo in the caller's environment. This catches names dropped from the
+/// allow-list or changed only in the compiler inputs.
 #[test]
 fn the_release_script_names_every_attestation_the_compiler_reads() {
     let source = concat!(
@@ -121,7 +121,14 @@ fn the_release_script_names_every_attestation_the_compiler_reads() {
         include_str!("../planes.rs"),
         include_str!("../release_inputs.rs"),
     );
-    let script = include_str!("../../../../scripts/release-build.sh");
+    let allowed: std::collections::BTreeSet<&str> =
+        include_str!("../../../../scripts/release/clean-env.sh")
+            .lines()
+            .skip_while(|line| *line != "readonly ATTESTATIONS=(")
+            .skip(1)
+            .take_while(|line| *line != ")")
+            .map(str::trim)
+            .collect();
 
     let read_here: std::collections::BTreeSet<&str> = source
         .split("option_env!(")
@@ -141,8 +148,8 @@ fn the_release_script_names_every_attestation_the_compiler_reads() {
 
     for name in &read_here {
         assert!(
-            script.contains(name),
-            "{name} is read by the compiler and absent from the release script, \
+            allowed.contains(name),
+            "{name} is read by the compiler and absent from the release allow-list, \
              so a release cannot bind it"
         );
     }

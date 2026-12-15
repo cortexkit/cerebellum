@@ -19,7 +19,11 @@
 # that announced it is one nobody can rebuild from.
 set -euo pipefail
 # Call release_build from clean-env.sh to start this Bash with a clean environment.
-# This check can refuse an unexpected variable but cannot undo shell startup.
+# These checks can refuse inherited functions and variables, but cannot undo shell startup.
+if [[ -n $(builtin declare -F) ]]; then
+  printf 'error: release builds refuse inherited Bash functions; use the clean release launcher.\n' >&2
+  exit 1
+fi
 source "$(dirname "${BASH_SOURCE[0]}")/release/clean-env.sh"
 while IFS= read -r name; do
   case "$name" in PWD | SHLVL | _) continue ;; esac
