@@ -11,6 +11,30 @@
 // revision 11 adds bounded page settlement and waits for a tab's first paint
 // before mouse or key input, since an unpainted tab drops input Chrome acks.
 // Revision 13 checks the fractional click point again immediately before input.
+// Revision 14 guards navigation during input plans.
+// Revision 14 verifies hidden-frame geometry before masking screenshot pixels.
+// Revision 14 presents a claimed tab to the person.
+// Revision 14 verifies connected public peers for all-public-sites grants.
+// Revision 15 keeps checking paused document requests during cancel cleanup.
+// Revision 15 samples hidden iframe bounds across screenshot capture.
+// Revision 16 guards popup document requests with Chrome session rules.
+// Revision 17 extends the popup guard and masks hidden frames in background tabs.
+// Revision 18 normalizes popup rule host keys and masks entire captures when needed.
+// Revision 19 keeps non-custody navigation blocks private and rechecks rule coverage before dispatch.
+// Revision 20 identifies the guard before dispatch, verifies live group membership
+// before input, guards cleanup releases, and withholds the blocked destination
+// and its grant status after custody changes.
+// Revision 21 waits for confirmed popup rules, checks the press hit after the
+// membership query, and invalidates custody detail when live membership differs.
+// Revision 22 retries a screenshot once when only its geometry watch expires.
+// Revision 23 withholds blocked destinations when any rule inventory sees a
+// custody break or Chrome reports an update to the Agent group. A membership
+// hint also invalidates the last group check before guarded input can dispatch.
+// Revision 24 also withholds blocked destinations after a settle poll sees
+// a tab outside the Agent group.
+// Revision 25 checks keyboard target focus from the frame's isolated world.
+// Revision 26 binds that check and a focus readback to guarded keyboard input.
+// Revision 27 can also confirm same-document focus traversal after Tab or Shift+Tab.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 13;
+export const EXTENSION_REVISION = 27;

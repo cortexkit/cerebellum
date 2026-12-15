@@ -25,6 +25,8 @@ mod scroll;
 mod snapshot_capture;
 pub mod state_text;
 mod url_privacy;
+mod user_result;
+pub(crate) use user_result::validate_user_browser_result;
 pub(crate) mod zoom;
 use zoom::zoom_target;
 
@@ -1915,6 +1917,34 @@ impl BrowserPlane {
                 input_dispatched,
                 key,
             )
+    }
+
+    /// Check the handoff after waiting for the journal lock, just before
+    /// recording a mutating user-browser dispatch.
+    pub(crate) async fn journal_user_browser_dispatch(
+        &self,
+        identity: &RouteIdentity,
+        action: &str,
+        key: Option<keys::Key>,
+        check_handoff: impl FnOnce() -> Result<(), Value>,
+    ) -> Result<Result<(), Value>, JournalError> {
+        self.with_ability_journal(|store| {
+            if let Err(refusal) = check_handoff() {
+                return Ok(Err(refusal));
+            }
+            if let Some(store) = store {
+                store.commit_user_browser(
+                    journal_identity(identity),
+                    action,
+                    None,
+                    "dispatch_committed",
+                    None,
+                    key,
+                )?;
+            }
+            Ok(Ok(()))
+        })
+        .await
     }
 
     /// Record one login-import decision without cookie names or values.
@@ -5114,26 +5144,6 @@ pub fn validate_browser_result(
     }
 }
 
-/// The extension target has tab-scoped results, not owned-process sessions.
-/// Keep its closed vocabulary separate so existing own replies remain fixed.
-pub(crate) fn validate_user_browser_result(
-    action: &str,
-    result: &Value,
-) -> Result<(), CapabilityResultValidationError> {
-    let schema = user_browser_result_schema(action);
-    let mut violations = Vec::new();
-    collect_result_violations(&schema, result, "$", &mut violations);
-    violations.sort();
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(CapabilityResultValidationError::ReplyViolations {
-            capability_id: format!("browser:user:{action}"),
-            violations,
-        })
-    }
-}
-
 pub(crate) fn user_browser_result_schema(action: &str) -> Value {
     let mut schema = if matches!(action, "revoke_access" | crate::management::REVOKE_ACCESS) {
         let mut schema = revoke_access_result_schema();
@@ -5147,7 +5157,7 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
                 "ask_id":string_schema(),
             "reason":string_schema(), "remedy":string_schema(),
             "settled":boolean_schema(), "settlement_reason":string_schema(),
-                "input_dispatched":{"anyOf":[boolean_schema(),{"type":"null"}]},
+                "input_dispatched":{"anyOf":[boolean_schema(),{"type":"null"}]}, "effect_status":enum_schema(&["not_dispatched", "effect_indeterminate"]),
                 "tab":string_schema(), "connected":boolean_schema(), "origin":string_schema(),
                 "connection_epoch":integer_schema(), "interaction_epoch":integer_schema(), "extension_revision":integer_schema(),
                 "tabs":{"type":"array","items":closed_object(json!({"tab":string_schema(),"claim":enum_schema(&["claimed_by_this_route","unclaimed_handed"]),"interaction_epoch":integer_schema()}), &["tab","claim","interaction_epoch"])},
@@ -5166,7 +5176,7 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
                 // A committed navigation whose landing page has no
                 // interaction observer yet says so instead of refusing.
                 "observer_available":boolean_schema(),
-                "detail":{"anyOf":[invalid_request_detail_result_schema(), closed_object(json!({"decision":string_schema()}), &["decision"]),
+                "detail":{"anyOf":[invalid_request_detail_result_schema(), closed_object(json!({"decision":string_schema()}), &["decision"]), closed_object(json!({"attempted_origin":string_schema()}), &["attempted_origin"]),
                     // Classification refusals expose only changed field names,
                     // never their previous or current DOM-derived values.
                     // The names are the compared record's own field names,
@@ -5194,8 +5204,7 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
             &["browser", "outcome"],
         )
     };
-    let embedded = schema.clone();
-    schema["properties"]["read_page"] = embedded;
+    user_result::add_page_and_handoff(&mut schema, action);
     if matches!(action, "click" | "click_point" | "type" | "press_key") {
         schema["properties"]["state_report"] = enum_schema(&["diff", "replacement", "snapshot"]);
     }

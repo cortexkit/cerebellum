@@ -9,11 +9,14 @@ const GROUP_TITLE = "Agent";
 const GROUP_COLOR = "blue";
 
 export class AgentTabs {
+  #group = null;
+
   constructor(chrome, onWithdraw = () => {}, onAdopt = async () => {}) {
     this.chrome = chrome;
     this.onWithdraw = onWithdraw;
     this.onAdopt = onAdopt;
-    this.group = null;
+    this.custodyGeneration = 0;
+    this.membershipHintGeneration = 0;
     this.tabs = new Map();
     this.extensionCreated = new Set();
     this.creations = new Set();
@@ -22,6 +25,28 @@ export class AgentTabs {
     this.browserStarted = false;
     this.readopted = false;
     this.ready = this.restore();
+  }
+
+  get group() { return this.#group; }
+  set group(group) {
+    if (this.#group !== group) this.custodyChanged();
+    this.#group = group;
+  }
+
+  custodyChanged() { this.custodyGeneration++; }
+
+  membershipHint() {
+    // A Chrome event can overtake a group check. Do not count the check's
+    // own comparison with recorded tabs as a newly delivered event.
+    this.membershipHintGeneration++;
+    this.custodyChanged();
+  }
+
+  remember(tabId, kind) {
+    const record = { handle: crypto.randomUUID(), kind };
+    this.tabs.set(tabId, record);
+    this.custodyChanged();
+    return record;
   }
 
   async restore() {
@@ -36,7 +61,7 @@ export class AgentTabs {
       this.group = { id: group.id, windowId: group.windowId };
       // Query by the recorded group id, never enumerate the person's other tabs.
       for (const tab of await this.chrome.tabs.query({ groupId: group.id })) {
-        this.tabs.set(tab.id, { handle: crypto.randomUUID(), kind: saved.kinds?.[tab.id] ?? "handed" });
+        this.remember(tab.id, saved.kinds?.[tab.id] ?? "handed");
       }
     } catch {
       this.group = null;
@@ -71,7 +96,7 @@ export class AgentTabs {
     }
     this.group = { id: record.id, windowId: record.windowId };
     this.readopted = true;
-    for (const tab of members) this.tabs.set(tab.id, { handle: crypto.randomUUID(), kind: "handed" });
+    for (const tab of members) this.remember(tab.id, "handed");
     this.adoptionDecision("none", "reload", "readopted_group");
     await this.save();
   }
@@ -121,6 +146,7 @@ export class AgentTabs {
 
   withdraw(tabId) {
     if (!this.tabs.delete(tabId)) return;
+    this.custodyChanged();
     this.onWithdraw(tabId);
     void this.save();
   }
@@ -144,8 +170,7 @@ export class AgentTabs {
     } else {
       await this.chrome.tabs.group({ groupId: this.group.id, tabIds: [tabId] });
     }
-    const record = { handle: crypto.randomUUID(), kind };
-    this.tabs.set(tabId, record);
+    const record = this.remember(tabId, kind);
     await this.save();
     await this.eligible(tabId);
     return record;
@@ -180,7 +205,7 @@ export class AgentTabs {
       this.adoptionDecision(tabId, source, "membership_changed_or_recorded");
       return false;
     }
-    this.tabs.set(tabId, { handle: crypto.randomUUID(), kind: "handed" });
+    this.remember(tabId, "handed");
     try {
       await this.save();
       await this.eligible(tabId);
@@ -260,8 +285,7 @@ export class AgentTabs {
     this.joining.add(tabId);
     try {
       await this.chrome.tabs.group({ groupId: this.group.id, tabIds: [tabId] });
-      const record = { handle: crypto.randomUUID(), kind: "opened" };
-      this.tabs.set(tabId, record);
+      const record = this.remember(tabId, "opened");
       await this.save();
       await this.eligible(tabId);
       return record;

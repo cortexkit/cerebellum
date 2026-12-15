@@ -1,0 +1,101 @@
+use super::*;
+
+pub(super) const APPROVAL_REMEDY: &str =
+    "Ask the person to approve the embedded site if you need to read it.";
+
+#[derive(Clone, Copy)]
+pub(super) struct ReadGrants<'a> {
+    pub(super) primary: &'a InvocationGrant,
+    pub(super) destinations: Option<&'a BTreeMap<String, InvocationGrant>>,
+}
+
+impl<'a> From<&'a InvocationGrant> for ReadGrants<'a> {
+    fn from(primary: &'a InvocationGrant) -> Self {
+        Self {
+            primary,
+            destinations: None,
+        }
+    }
+}
+
+impl ReadGrants<'_> {
+    pub(super) fn covers(self, context: &Context<'_>, origin: &str) -> bool {
+        let grant = self
+            .destinations
+            .and_then(|grants| grants.get(origin))
+            .or_else(|| (self.primary.origin == origin).then_some(self.primary));
+        // Use the input path's grant lookup: domain grants cover subdomains,
+        // and all-sites grants cover only public origins. Do not ask on a read.
+        context.granted(
+            origin,
+            Severity::new(1, false, false),
+            &BTreeSet::new(),
+            grant,
+        )
+    }
+}
+
+pub(super) fn hidden<'a>(
+    context: &Context<'_>,
+    document: &'a Document,
+    grants: ReadGrants<'_>,
+) -> BTreeMap<&'a str, Option<String>> {
+    let mut hidden = BTreeMap::new();
+    // collect_frames visits parents before their descendants. Only the first
+    // denied frame in each branch gets a marker; descendants disclose nothing.
+    for frame in &document.frames {
+        let Some(parent) = &frame.parent_id else {
+            continue;
+        };
+        if hidden.contains_key(parent.as_str()) {
+            hidden.insert(frame.frame_id.as_str(), None);
+        } else if !grants.covers(context, &frame.origin) {
+            let display_origin = if frame.origin == "null" {
+                origin(&frame.url).ok().unwrap_or_default()
+            } else {
+                frame.origin.clone()
+            };
+            let site = display_origin
+                .split_once("://")
+                .map_or("an unknown site", |(_, authority)| authority);
+            hidden.insert(
+                frame.frame_id.as_str(),
+                Some(format!("[Embedded content from {site} — not approved]")),
+            );
+        }
+    }
+    hidden
+}
+
+pub(super) fn is_marker(name: &str) -> bool {
+    name.starts_with("[embedded frame not readable:") || name.starts_with("[Embedded content from ")
+}
+
+pub(super) fn disclose_missing_markers<'a>(
+    text: &mut String,
+    markers: impl Iterator<Item = &'a str>,
+    budget: usize,
+) -> bool {
+    let mut seen = BTreeMap::new();
+    let mut cut = false;
+    for marker in markers {
+        let copies = seen
+            .entry(marker)
+            .or_insert_with(|| text.matches(marker).count());
+        if *copies > 0 {
+            *copies -= 1;
+            continue;
+        }
+        let separator = usize::from(!text.is_empty() && !text.ends_with('\n'));
+        if text.len() + separator + marker.len() + 1 > budget {
+            cut = true;
+            continue;
+        }
+        if separator != 0 {
+            text.push('\n');
+        }
+        text.push_str(marker);
+        text.push('\n');
+    }
+    cut
+}

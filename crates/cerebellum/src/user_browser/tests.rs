@@ -2,6 +2,7 @@ use super::*;
 
 mod click_regressions;
 mod press_key;
+mod prompts;
 use click_regressions::click;
 #[test]
 fn user_actions_require_explicit_tabs_and_closed_arguments() {
@@ -97,8 +98,9 @@ struct DoubleTab {
 #[derive(Default)]
 struct DoubleState {
     settled: bool,
+    attempted_navigation_after_click: Option<action_replies::BlockedNavigation>,
     click_landing: Option<String>,
-    screenshot_viewport: Option<(u32, u32)>,
+    screenshot_metrics: Option<Value>,
     tabs: BTreeMap<String, DoubleTab>,
     commands: Vec<Value>,
     inputs: Vec<String>,
@@ -111,8 +113,13 @@ struct DoubleState {
     type_resolved_backend: u64,
     type_dom_after_focus_check: Option<Value>,
     type_focus_checks_before_mutation: usize,
+    type_move_focus_after_probe: bool,
+    type_lose_focus_after_input: bool,
     captures: Vec<String>,
     redirect: Option<String>,
+    main_peer: Option<&'static str>,
+    child_peer: Option<&'static str>,
+    incomplete_frame_coverage: bool,
     human_before_input: bool,
     human_after_input: bool,
     popup: bool,
@@ -164,7 +171,7 @@ struct DoubleState {
     frame_pair: bool,
     stray_navigation: bool,
     stale_root_mapping: bool,
-    moving_child: bool,
+    frame_change: frame_privacy::FrameChange,
     child_loader: u64,
     child_ax_unavailable: bool,
     child_ax_oversized: bool,
@@ -253,15 +260,7 @@ fn same_url_push_state(tab: &DoubleTab) -> Value {
     ]})
 }
 
-/// `value` (a reply or refusal object) with the double's revision stamp.
-fn stamp_revision(state: &DoubleState, mut value: Value) -> Value {
-    match state.extension_revision {
-        None => value["extension_revision"] = json!(EXTENSION_REVISION),
-        Some(Some(revision)) => value["extension_revision"] = json!(revision),
-        Some(None) => {}
-    }
-    value
-}
+use action_replies::{extension_revision, stamp_revision};
 
 /// Cingulate as the site-card tests need it: every card is answered at once
 /// with the choice the current call was given, and the cards it was sent are
@@ -490,7 +489,11 @@ impl Fixture {
                         bridge.receive_for_policy_test(Message {
                             id: message.id,
                             epoch,
-                            body: MessageBody::Attached,
+                            body: MessageBody::Attached {
+                                extension_revision: extension_revision(
+                                    &worker_state.lock().unwrap(),
+                                ),
+                            },
                         });
                     }
                     MessageBody::Dispatch => {
@@ -510,6 +513,7 @@ impl Fixture {
                                         .any(|step| step["method"] == method)
                                 })))
                             || state.hang_action == command["action"].as_str();
+                        let inputs_before = state.inputs.len();
                         let result =
                             if state.unpainted_input && click_regressions::focus_only(&command) {
                                 Err("viewport_not_ready".into())
@@ -527,13 +531,18 @@ impl Fixture {
                             },
                         });
                         let body = match result {
+                             Ok(_) if input && action_replies::blocked_by_policy(&state, &command) =>
+                                 action_replies::blocked_reply(&state),
                             Ok(_) if input && state.observer_unavailable && state.observer_refusal_after_click => MessageBody::Refused {
                                 reason: stamp_revision(&state, json!({"reason":"observer_unavailable","observer_problem":"port_closed"})).to_string(),
                                 input_dispatched: true,
                                 detached: true,
                             },
-                            Ok((mut result, _)) => {
-                                if cdp {
+                             Ok((mut result, _)) => {
+                                 if cdp {
+                                     if command.get("navigation_guard").is_some() {
+                                         result["navigation_settled"] = json!(state.settled);
+                                     }
                                     if let Some(field) = state.drop_plan_reply_field {
                                         result.as_object_mut().unwrap().remove(field);
                                     }
@@ -544,10 +553,10 @@ impl Fixture {
                                     detached: true,
                                 }
                             }
-                            Err(reason) => MessageBody::Refused {
-                                reason: stamp_revision(&state, json!({"reason":reason,"remedy":if reason == "state_changed_by_person" { "read again" } else { "use an eligible claimed Agent-group tab" }})).to_string(),
-                                input_dispatched: false,
-                                detached: true,
+                             Err(reason) => MessageBody::Refused {
+                                 reason: stamp_revision(&state, json!({"reason":reason,"remedy":if reason == "state_changed_by_person" { "read again" } else { "use an eligible claimed Agent-group tab" }})).to_string(),
+                                 input_dispatched: reason == "type_focus_not_ready" && state.inputs.len() > inputs_before,
+                                 detached: true,
                             },
                         };
                         if cdp && state.stop_after_plan == Some(state.plan_count) {
@@ -865,29 +874,35 @@ fn execute(
     if tab.owner != Some(route) {
         return Err("tab_not_claimed_by_route".into());
     }
+    if name == "present" {
+        return Ok((json!({"tab":handle,"connection_epoch":epoch}), true));
+    }
     assert_eq!(name, "cdp");
-    let child_url = if let Some(url) = &state.child_url_override {
-        url.clone()
-    } else if state.same_origin_child {
-        tab.url.clone()
-    } else {
-        "https://ungranted.example/secret".into()
-    };
+    let child_url = state
+        .child_url_override
+        .clone()
+        .unwrap_or_else(|| tab.url.clone());
     let commands = command["commands"].as_array().unwrap();
+    if command.get("navigation_guard").is_some_and(|policy| {
+        matches!(state.extension_revision, Some(Some(revision)) if revision < 15
+            || revision == 15 && policy.get("guard_popups").is_some())
+    }) {
+        return Err("invalid_plan".into());
+    }
     let native_selection = commands
         .iter()
         .any(|command| command["method"] == input::NATIVE_SELECT_METHOD);
     if native_selection && matches!(state.extension_revision, Some(Some(4..=7))) {
         return Err("unsupported_cdp_method".into());
     }
-    if state.moving_child
+    if state.frame_change.document_changed()
         && commands
             .iter()
             .any(|command| command["method"] == "Page.getFrameTree")
     {
         state.child_loader += 1;
     }
-    let child_loader = if state.moving_child {
+    let child_loader = if state.frame_change.document_changed() {
         format!("foreign-loader-{}", state.child_loader)
     } else {
         "foreign-loader".into()
@@ -955,8 +970,18 @@ fn execute(
     // Each plan is a fresh debugger attachment, so agents enabled by an
     // earlier plan are disabled again, as in Chrome.
     let mut dom_enabled = false;
+    let mut keyboard_focus = None;
     for command in commands {
         let method = command["method"].as_str().unwrap();
+        if let Some(backend) = command["params"]["focusBackendNodeId"].as_u64() {
+            if state
+                .type_focused_backend
+                .is_some_and(|active| active != backend)
+            {
+                return Err("type_focus_not_ready".into());
+            }
+            keyboard_focus = Some(backend);
+        }
         let failure = native_select::configured_cdp_failure(method, &state.fail_method, &mut input)
             .or_else(|| {
                 // Chrome refuses a flattened document before DOM.enable.
@@ -983,9 +1008,10 @@ fn execute(
             }
             "Page.getFrameTree" => {
                 let mut tree = json!({"frameTree":{"frame":{"id":"main","loaderId":format!("l{}",tab.loader),"url":tab.url},"childFrames":[{"frame":{"id":"foreign","parentId":"main","loaderId":child_loader,"url":child_url}}]}});
+                tree["frame_coverage_complete"] = json!(!state.incomplete_frame_coverage);
                 if state.frame_pair {
                     for id in ["pair-one", "pair-two"] {
-                        tree["frameTree"]["childFrames"].as_array_mut().unwrap().push(json!({"frame":{"id":id,"parentId":"main","loaderId":"pair-loader","url":"https://pair.example/embedded"}}));
+                        tree["frameTree"]["childFrames"].as_array_mut().unwrap().push(json!({"frame":{"id":id,"parentId":"main","loaderId":"pair-loader","url":tab.url}}));
                     }
                 }
                 if state.top_level_only {
@@ -1147,10 +1173,8 @@ fn execute(
                 json!({"backendNodeId":click_regressions::hit_backend(state.label_hit_fixture, state.hit_backend, command),"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
             }
             "Page.getLayoutMetrics" => {
-                if let Some((width, height)) = state.screenshot_viewport {
-                    json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":width,"clientHeight":height,"scale":1},
-                        "cssLayoutViewport":{"clientWidth":width,"clientHeight":height},
-                        "layoutViewport":{"clientWidth":width * 2,"clientHeight":height * 2}})
+                if let Some(metrics) = &state.screenshot_metrics {
+                    metrics.clone()
                 } else if state.clipped_click {
                     json!({"layoutViewport":{"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800},"visualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800,"scale":1},"cssLayoutViewport":{"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400},"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400,"scale":1}})
                 } else {
@@ -1162,6 +1186,9 @@ fn execute(
             }
             "Page.captureScreenshot" => {
                 image_frames::screenshot_reply(&mut state.screenshot_images, command)
+            }
+            "Extension.frameRects" => {
+                frame_privacy::picture_rects(command, state.frame_change, results.len())
             }
             "DOM.resolveNode" => {
                 state.type_resolved_backend = command["params"]["backendNodeId"].as_u64().unwrap();
@@ -1178,17 +1205,21 @@ fn execute(
                     state.typed_selected = false;
                     state.typed_caret = state.typed_value.len();
                 }
-                let focused = state
-                    .type_focused_backend
-                    .is_none_or(|backend| backend == state.type_resolved_backend);
-                if declaration == functions::HAS_FOCUS {
-                    if state.type_focus_checks_before_mutation > 0 {
-                        state.type_focus_checks_before_mutation -= 1;
-                    } else if let Some(dom) = state.type_dom_after_focus_check.take() {
-                        state.dom_override = Some(dom);
-                    }
+                json!({"result":{"value":true}})
+            }
+            typing::HAS_FOCUS_METHOD => {
+                if state.type_focus_checks_before_mutation > 0 {
+                    state.type_focus_checks_before_mutation -= 1;
+                } else if let Some(dom) = state.type_dom_after_focus_check.take() {
+                    state.dom_override = Some(dom);
                 }
-                json!({"result":{"value":declaration != functions::HAS_FOCUS || focused}})
+                let focused = state.type_focused_backend.is_none_or(|backend| {
+                    command["params"]["backendNodeId"].as_u64() == Some(backend)
+                });
+                if state.type_move_focus_after_probe {
+                    state.type_focused_backend = Some(u64::MAX);
+                }
+                json!({"result":{"value":focused}})
             }
             "Input.insertText" => {
                 state.inputs.push(method.into());
@@ -1206,8 +1237,8 @@ fn execute(
             "Input.dispatchKeyEvent" => {
                 state.inputs.push(method.into());
                 if state.press_key_submits
-                    && command["params"]
-                        == json!({"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"text":"\r"})
+                    && command["params"]["type"] == "keyDown"
+                    && command["params"]["key"] == "Enter"
                 {
                     tab.url = "https://example.com/submitted".into();
                     tab.loader += 1;
@@ -1234,17 +1265,29 @@ fn execute(
             | "Emulation.setFocusEmulationEnabled" => json!({}),
             _ => panic!("unexpected CDP method: {method}"),
         };
+        if (method == "Input.insertText" || command["params"]["type"] == "keyUp")
+            && keyboard_focus.take().is_some()
+            && state.type_lose_focus_after_input
+        {
+            return Err("type_focus_not_ready".into());
+        }
         results.push(json!({"result":result}));
     }
     let mut mappings = vec![
         json!({"frame_id":"main","loader_id":format!("l{}",tab.loader),"session_id":"root","url":tab.url,"web_navigation_frame_id":0,"document_id":format!("main-{}",tab.loader)}),
     ];
+    if let Some(peer) = state.main_peer {
+        mappings[0]["remote_ip_address"] = json!(peer);
+    }
     if !state.top_level_only {
         mappings.push(json!({"frame_id":"foreign","parent_id":"main","loader_id":child_loader,"session_id":if state.same_origin_child {"root"} else {"child-target"},"url":child_url,"web_navigation_frame_id":7,"document_id":"child-doc"}));
+        if let Some(peer) = state.child_peer {
+            mappings[1]["remote_ip_address"] = json!(peer);
+        }
     }
     if state.frame_pair {
         for (id, web_id) in [("pair-one", 8), ("pair-two", 9)] {
-            let mut mapping = json!({"frame_id":id,"parent_id":"main","loader_id":"pair-loader","session_id":"root","url":"https://pair.example/embedded","web_navigation_frame_id":web_id});
+            let mut mapping = json!({"frame_id":id,"parent_id":"main","loader_id":"pair-loader","session_id":"root","url":tab.url,"web_navigation_frame_id":web_id});
             if state.ambiguous_frames {
                 mapping["unreadable_reason"] = json!("ambiguous");
                 mapping
@@ -1915,6 +1958,7 @@ async fn root_only_snapshots_disclose_unknown_readiness_without_rejecting_empty_
         let mut state = fixture.state.lock().unwrap();
         state.top_level_only = true;
         state.ax_override = Some(json!({"nodes":[root]}));
+        state.dom_override = Some(prompts::no_prompt_dom());
     }
     let (snapshot, cards) = fixture.snapshot(1, &tab, "allow_30m").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
@@ -1999,7 +2043,11 @@ async fn snapshot_byte_budget_is_disclosed_as_partial() {
 async fn unmatched_filters_on_a_complete_user_page_are_explicit() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
-    fixture.state.lock().unwrap().top_level_only = true;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.top_level_only = true;
+        state.dom_override = Some(prompts::no_prompt_dom());
+    }
     for filter in [
         json!({"text_filter":"ersion|ifecycle|ncryption|ock"}),
         json!({"role_filter":["checkbox"]}),
@@ -2029,7 +2077,11 @@ async fn stale_frame_omission_is_not_an_early_capture_stop() {
     for mode in ["actionable", "ax", "dom_full"] {
         let fixture = Fixture::new();
         let tab = fixture.claim(1).await;
-        fixture.state.lock().unwrap().child_ax_unavailable = true;
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.child_ax_unavailable = true;
+            state.dom_override = Some(prompts::no_prompt_dom());
+        }
         for max_bytes in [4000, 14000] {
             let mut args = json!({"browser":"user","action":"snapshot","tab":tab,"mode":mode,"max_bytes":max_bytes});
             if mode == "actionable" {
@@ -2788,15 +2840,17 @@ async fn explicit_new_tab_links_are_background_opens_and_script_popup_flags_surf
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_ne!(reply["tab"], tab);
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
-    assert!(fixture
-        .state
-        .lock()
-        .unwrap()
-        .commands
+    // A _blank link needs no opener. Create the tab blank so its first
+    // network request (and each redirect) runs under the navigation guard.
+    let open = sent(&fixture, "open_tab").pop().unwrap();
+    assert!(open.get("opener_tab").is_none(), "{open}");
+    assert!(open.get("url").is_none(), "{open}");
+    assert!(sent(&fixture, "cdp")
         .iter()
-        .any(|command| command["action"] == "open_tab"
-            && command["opener_tab"] == tab
-            && command["url"] == "https://example.com/new"));
+        .any(|plan| plan["tab"] == reply["tab"]
+            && plan["navigation_guard"]["origins"] == json!(["https://example.com"])
+            && plan["commands"][0]
+                == command("Page.navigate", json!({"url":"https://example.com/new"}))));
     fixture.state.lock().unwrap().new_tab_link = false;
     fixture.state.lock().unwrap().popup = true;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_origin_always").await;
@@ -2861,6 +2915,7 @@ async fn group_removal_while_consent_is_pending_returns_no_content_or_input() {
 #[tokio::test]
 async fn screenshot_points_use_echoed_pixels_and_refuse_changed_viewports_and_frames() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
     let tab = fixture.claim(1).await;
     let (image, _) = fixture
         .call(
@@ -3055,6 +3110,20 @@ async fn screenshot_returns_a_liftable_image_object_without_flat_base64() {
 }
 
 /// The `DOM.scrollIntoViewIfNeeded` steps the double ran, in order.
+fn last_scroll_plan(fixture: &Fixture) -> Value {
+    sent(fixture, "cdp")
+        .into_iter()
+        .rev()
+        .find(|plan| {
+            plan["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["method"] == "DOM.scrollIntoViewIfNeeded")
+        })
+        .expect("scroll plan")
+}
+
 fn scroll_steps(fixture: &Fixture) -> Vec<Value> {
     sent(fixture, "cdp")
         .iter()
@@ -3105,7 +3174,7 @@ async fn user_scroll_moves_the_page_and_the_next_read_still_works() {
     );
     assert!(steps[0].get("frame_id").is_none());
 
-    let plan = sent(&fixture, "cdp").last().unwrap().clone();
+    let plan = last_scroll_plan(&fixture);
     assert_eq!(
         plan["commands"],
         json!([
@@ -3212,7 +3281,7 @@ async fn user_scroll_brings_a_ref_into_view_in_its_frame() {
         reply["state_text"],
         format!("Scrolled {go} into view.\nThe page moved from x 0, y 0 to x 0, y 300; the viewport is 100 x 100 px.\nThe page is 5000 px tall, unchanged so far; content it loads after the scroll shows on the next read.")
     );
-    let plan = sent(&fixture, "cdp").last().unwrap().clone();
+    let plan = last_scroll_plan(&fixture);
     let steps = plan["commands"].as_array().unwrap();
     let methods: Vec<_> = steps
         .iter()
@@ -3471,107 +3540,6 @@ async fn popup_reports_from_metadata_plans_survive_terminal_refusals() {
     );
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
     assert!(fixture.state.lock().unwrap().captures.is_empty());
-}
-
-#[tokio::test]
-async fn typing_consumes_remote_objects_in_the_same_plan_that_resolves_them() {
-    let fixture = Fixture::new();
-    let tab = fixture.claim(1).await;
-    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-    let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Message"),"text":"hello","clear_first":true}), "allow_30m").await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    let state = fixture.state.lock().unwrap();
-    let mut functions = 0;
-    for plan in &state.commands {
-        let Some(commands) = plan["commands"].as_array() else {
-            continue;
-        };
-        for (index, command) in commands.iter().enumerate() {
-            if !command["frame_id"].is_null() {
-                assert!(
-                    command["frame_id"].is_string(),
-                    "routing uses verified CDP frame ids"
-                );
-                assert!(command["loader_id"].is_string());
-                assert!(command["session_id"].is_string());
-            }
-            if command["method"] == "Runtime.callFunctionOn" {
-                functions += 1;
-                let object = &command["params"]["objectId"];
-                assert!(
-                    !object.is_string(),
-                    "a remote object id must not outlive debugger detach"
-                );
-                let source = object["$result"].as_u64().unwrap() as usize;
-                assert!(source < index);
-                assert_eq!(commands[source]["method"], "DOM.resolveNode");
-                assert_eq!(object["path"], json!(["object", "objectId"]));
-            }
-        }
-    }
-    assert!(
-        functions >= 2,
-        "selection and focus checks must actually execute"
-    );
-}
-
-#[tokio::test]
-async fn embedded_frame_fields_are_read_under_the_top_page_grant_and_zoomable() {
-    let fixture = Fixture::new();
-    let tab = fixture.claim(1).await;
-    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
-    assert!(snapshot["omitted_frames"].is_null());
-    assert!(snapshot["state_text"]
-        .as_str()
-        .unwrap()
-        .contains("Child message"));
-    assert!(snapshot["state_text"]
-        .as_str()
-        .unwrap()
-        .contains("child field value"));
-    let child = reference(&snapshot, "Child message");
-    let (zoom, cards) = fixture
-        .call(
-            1,
-            json!({"browser":"user","action":"snapshot","tab":tab,"zoom":child}),
-            "allow_30m",
-        )
-        .await;
-    assert_eq!(zoom["outcome"], "ok", "{zoom}");
-    assert!(cards.is_empty());
-    assert!(zoom["state_text"]
-        .as_str()
-        .unwrap()
-        .contains("Child message"));
-    let owner = reference(&snapshot, "Embedded page");
-    let (owner_zoom, _) = fixture
-        .call(
-            1,
-            json!({"browser":"user","action":"snapshot","tab":tab,"zoom":owner}),
-            "allow_30m",
-        )
-        .await;
-    assert_eq!(owner_zoom["outcome"], "ok", "{owner_zoom}");
-    assert!(owner_zoom["state_text"]
-        .as_str()
-        .unwrap()
-        .contains("Child message"));
-    assert!(!snapshot["state_text"].as_str().unwrap().contains("FOREIGN"));
-    let state = fixture.planes.user_browser.target().state();
-    let retained = state
-        .snapshots
-        .get(snapshot["snapshot_id"].as_str().unwrap())
-        .unwrap();
-    assert!(!retained.refs.is_empty());
-    assert!(retained
-        .refs
-        .values()
-        .any(
-            |reference| reference.frame.parent_id.as_deref() == Some("main")
-                && reference.frame.frame_id == "foreign"
-                && reference.frame.session_id == "child-target"
-        ));
 }
 
 #[tokio::test]
@@ -3939,6 +3907,7 @@ mod worker;
 mod agent_enforcement;
 mod codemode;
 mod dom_full;
+mod frame_privacy;
 mod native_select;
 mod observer_wait;
 mod person_check;
@@ -4080,6 +4049,7 @@ async fn child_classification_failure_names_step_scheme_node_resolution_and_reme
         let tab = fixture.claim(1).await;
         fixture.state.lock().unwrap().child_url_override =
             Some("https://ungranted.example/private?token=private-value".into());
+        frame_privacy::seed_child(&fixture, authorization::OBSERVE);
         let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
         let mut capture = dom(false, false, false, false);
         let nodes = capture["nodes"].as_array_mut().unwrap();
@@ -4131,6 +4101,8 @@ async fn child_classification_failure_names_step_scheme_node_resolution_and_reme
 #[tokio::test]
 async fn cross_origin_child_typing_requires_its_own_origin_card() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
+    frame_privacy::seed_child(&fixture, authorization::OBSERVE);
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let (reply, cards) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Child message"),"text":"hello"}), "deny").await;
@@ -4368,7 +4340,7 @@ async fn an_unverified_root_navigation_mapping_never_hides_the_top_document() {
 async fn a_child_changing_again_after_one_retry_is_omitted_from_the_read() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
-    fixture.state.lock().unwrap().moving_child = true;
+    fixture.state.lock().unwrap().frame_change = frame_privacy::FrameChange::DocumentChanged;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
     assert_eq!(snapshot["truncated"], false);
@@ -4566,7 +4538,7 @@ async fn user_gate_closure_prevents_the_next_plan() {
     assert_eq!(reply["outcome"], "action_deadline_exceeded", "{reply}");
     assert_eq!(
         f.state.lock().unwrap().attaches,
-        1,
+        2, // The revision status check and the first CDP plan precede closure.
         "no attachment may begin after terminal ownership closes dispatch"
     );
     assert_eq!(f.state.lock().unwrap().plan_count, 1);
@@ -4617,6 +4589,7 @@ fn user_plan_mutation_classification_pins_every_admitted_method() {
         ("Emulation.setFocusEmulationEnabled", true),
         ("Extension.wait", true),
         ("Extension.settle", false),
+        (typing::HAS_FOCUS_METHOD, false),
         ("Page.navigate", true),
     ];
     for (method, expected) in methods {
@@ -4640,17 +4613,13 @@ fn user_plan_mutation_classification_pins_every_admitted_method() {
         functions::HAS_FOCUS,
         "function() { return true; }",
     ] {
-        assert_eq!(
+        assert!(
             mutating_plan(
                 &json!({"action":"cdp", "commands":[command("Runtime.callFunctionOn", json!({"functionDeclaration":declaration}))]})
             ),
-            declaration != functions::HAS_FOCUS,
             "{declaration}"
         );
     }
-    assert!(mutating_plan(
-        &json!({"action":"cdp","commands":[command("Runtime.callFunctionOn", json!({"functionDeclaration":format!("{} ", functions::HAS_FOCUS)}))]})
-    ));
     for method in ["DOM.getDocument", "DOM.describeNode", "DOM.getBoxModel"] {
         assert!(!mutating_plan(
             &json!({"action":"cdp", "commands":[command(method, json!({}))]})

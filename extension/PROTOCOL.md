@@ -31,7 +31,9 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
    plan, checks that the named tab is claimed by the route and belongs to the
    recorded Agent group, and attaches a debugger for CDP plans only. It
    does not run any CDP commands or input in this phase.
-2. `attached`: `{type:"attached"}`.
+2. `attached`: `{type:"attached", extension_revision:<positive integer>}` as
+   of revision 20. For a guarded plan, cerebellum cancels and waits for detach
+   instead of sending `dispatch` if the revision is absent or incompatible.
 3. `dispatch`: `{type:"dispatch"}`. Exactly one dispatch is accepted.
 4. `dispatched`: `{type:"dispatched", input_dispatched:false}` immediately
    acknowledges dispatch admission; it is not a promise that subsequent input
@@ -40,10 +42,29 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
    Each terminal acknowledgement has `input_dispatched` and `detached:true`.
 
 `cancel` stops attaching, further commands/input and chunk production; it never
-undoes input. A dispatched mouse press has a release-only cleanup exception:
-while its debugger attachment is still held, refusal or cancellation sends only
-the matching release at the original point and button, never another press or
-the rest of the plan. Prior input remains disclosed even when cleanup succeeds.
+undoes input. A dispatched mouse press or key-down has a release-only cleanup
+exception while its debugger attachment is still held: refusal or cancellation
+sends only the matching mouse release at the original point and button, or the
+matching key-up without text, on the original debugger target. It never sends
+another press or resumes the plan. The matching key-up is owed without a new
+focus check, including on an interrupted path. The terminal reply still reports
+`input_dispatched:true` when cleanup succeeds after input.
+For guarded input, the extension queries the live Agent group before the final
+renderer hit test and dispatch. A mismatch with the installed inventory refreshes
+the session rules and repeats the input checks. A mismatch with recorded handovers
+invalidates blocked-destination details even when the installed rules are current.
+For a verified press, a Chrome event that signals a possible membership change
+invalidates the live group check even if it arrives during the hit test. The
+press gets at most two attempts to check the live group. If the second check is
+invalidated or disagrees with the installed rules, the extension refuses with
+`interaction_epoch_changed` before sending that press. Chrome does not make
+the group check, hit test and command atomic: an unobserved membership change
+can still race dispatch.
+A matching release owed during cleanup refreshes a stale guard before sending.
+If the refresh fails or its live check is invalidated, the extension tries to
+apply the same rules without exempting already-open tabs outside the Agent group
+and popup tree. It sends the release even if Chrome cannot confirm that update
+and does not reuse that scope for more input.
 A late attach is detached, not replayed. If detachment cannot be
 established (including an unresolved attach), the port is closed rather than
 acknowledging a false `detached:true`. `goodbye` has `{type:"goodbye",route}` and
@@ -80,7 +101,7 @@ are omitted, not null.
 
 ### Contract revision
 
-Every `completed` result (including a chunked one) carries
+Every `attached` acknowledgement and `completed` result (including a chunked one) carries
 `extension_revision:<positive integer>` beside the fields below, and every
 `refused` reason JSON carries it beside `reason` and `remedy`. The value is
 `EXTENSION_REVISION` in `revision.mjs`; cerebellum checks it before decoding
@@ -102,7 +123,7 @@ The result tables below omit `extension_revision`.
 | `open_tab` | optional `url` (HTTP(S), default `about:blank`), optional `opener_tab` (claimed handle from this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `claim_tab` | required `tab` (unclaimed handed handle, or already claimed by this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `close` | none | `{connection_epoch}` |
-| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true}` |
+| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean}` |
 
 `tab` is an opaque string, never a Chrome tab id. Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
@@ -149,7 +170,15 @@ commands for the top document do not require a webNavigation association.
 
 An unscoped `Page.getFrameTree` returns a composite tree including OOPIF trees.
 Its `cdp` reply also includes `frame_mappings:[{frame_id, parent_id?, loader_id,
-session_id, url, web_navigation_frame_id?, document_id?, unreadable_reason?}]`.
+session_id, url, web_navigation_frame_id?, document_id?, unreadable_reason?, remote_ip_address?}]`.
+Revision 12 adds `remote_ip_address`, a literal server IP, when an unambiguous
+HTTP(S) document request was observed while the tab belonged to the Agent group.
+The extension binds the address at commit to the Chrome document id, discards
+it on tab withdrawal, and does not persist it. Missing addresses (including
+older extensions, cache hits, and responses without a peer) mean unknown.
+The tree result also reports `frame_coverage_complete` when all live
+webNavigation documents matched the CDP tree, so a screenshot can distinguish
+an entirely verified tree from one that might contain an unverified frame.
 `unreadable_reason` is `ambiguous` or `stale`; such an entry has no verified
 webNavigation identity and does not authorize input. The extension joins
 `webNavigation.getAllFrames` to CDP by the parent chain and exact URL, narrowing
@@ -231,8 +260,8 @@ the Rust bridge. A method absent from that array is mutating by default.
 `Accessibility.enable`, `DOM.enable`, and `Runtime.enable` configure only the
 per-action debugger; frame-owner, outer-HTML, quad and hit-test queries observe
 the page without changing it. They are explicitly read-only so a child capture
-does not mark the call dispatched. Input, focus emulation and selection/caret
-changes remain mutating; only the exact pinned focus-check function is exempt.
+does not mark the call dispatched. `Extension.hasFocus` is also read-only.
+Input, focus emulation and selection/caret changes remain mutating.
 
 Choosing a child session does not create a new action or work allowance. Its
 plans use the same Rust dispatch gate and remaining action deadline as the root
@@ -251,6 +280,8 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Emulation.setFocusEmulationEnabled` (only `{enabled:true}`)
 - `Extension.wait` (local pseudo-command, described below)
 - `Extension.settle` (local read-only pseudo-command; extension contract revision 11)
+- `Extension.frameRects` (local read-only screenshot geometry check)
+- `Extension.hasFocus` (frame-scoped keyboard focus check, contract revision 25)
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope and exactly
@@ -258,6 +289,47 @@ plan; they are not new caller commands and do not extend that deadline.
 world in that frame and resolves the option node there. After checking the input
 epoch, it runs the fixed `CHOOSE_OPTION` function on the isolated node and returns
 the CDP function result. The caller cannot supply a world, object ID or function.
+
+`Extension.hasFocus` requires the same verified frame scope and backend node
+parameter. It checks the input baseline and frame identity before sampling, then
+rechecks them before returning. It resolves the node in an isolated world in
+that frame and returns `{result:{value:<boolean>}}` without sending any input.
+Only a focused document whose active element in the node's root is that exact
+node can confirm focus. The caller cannot supply a world, object ID or function.
+
+The guarded keyboard contract requires `extension_revision:27` on `attached`.
+A guarded `Input.insertText` or key-down includes the intended node as
+`params.focusBackendNodeId` in its verified frame scope. A key-down
+must be followed by its matching key-up in that scope. The extension strips the
+focus parameter before calling Chrome. After the other asynchronous input
+checks, it takes a fresh isolated-world focus sample in the same plan. A false
+sample refuses with `type_focus_not_ready` before sending text or either key
+event, including the End pair used to set a number or email field's caret.
+A preparatory `Extension.hasFocus` sample cannot substitute for this check.
+
+There is no await between evaluating the returned focus sample (with final
+synchronous guard checks) and submitting the insertion or key-down. Focus can
+still change in the last renderer-to-service-worker round trip or while Chrome
+executes the command. That guarantee ends at insertion or key-down: the
+matching key-up does not sample focus again before dispatch and may reach a
+different recipient, including when sent as cleanup on the original debugger
+target.
+
+After the insertion or completed key pair, the extension reads focus again
+before reporting success. Insertion and all other keys still require the
+original node to be focused. Only the matching `press_key` Tab and Shift+Tab
+pairs can also confirm another connected, local element from a fresh isolated
+sample in the same still-authorized frame and document, while that document
+still has focus. Focus on the original node still counts when the page consumes
+Tab. A negative same-node result by itself does not show traversal. Loss of
+focus, an unreadable or ambiguous candidate, a detached node, a document/body
+fallback or a frame owner that could lead into another document cannot confirm
+traversal. An unconfirmed focus readback refuses with `type_focus_not_ready`
+and `input_dispatched:true`; Rust reports `outcome_unknown`: the input was sent
+but may have gone elsewhere. Readback does not establish where either event
+went or detect a focus change that reverses before sampling. Focus inside an
+opaque shadow root may still look unchanged if it is reported on the original
+host; a different opaque host does not confirm traversal.
 
 `Extension.wait` has exactly `params:{ms:<integer>}`, with `ms` from 0 through
 2,000 inclusive. Other values or extra parameters refuse as `invalid_command`
@@ -272,6 +344,70 @@ attached can allow the page to change, so terminal accounting remains mutating.
 `settled` boolean. It sends `Network.enable` only on the claimed tab's debugger
 and observes its load status and requests until quiet or the deadline. It does
 not send input or establish a new interaction baseline.
+
+For input and navigation plans, the adapter sends `navigation_guard` with
+`origins` and `domains` arrays, a `settle:{ms,quiet_ms}` bound,
+`fail_closed_on_cancel:true` and `guard_popups:true` so an older extension
+cannot dispatch a plan with weaker protection, and optionally
+`public_sites:{rules,excluded_suffixes}`. The latter supplies the adapter's
+pinned public suffix rules and excluded DNS suffixes for an AllSites grant.
+The extension enables request-stage CDP `Fetch` for `Document` on that tab
+and its iframe targets before dispatch. Each redirect hop is checked
+independently. On cancellation the guard fails paused requests it has not
+already approved until the debugger detaches, without waiting for settle.
+Revision 17 also installs Chrome session rules for popup and frame document
+requests. They exclude existing tabs outside the Agent group and the handed
+tab's opener-descendant chain, and match initiator hosts
+from the tab's frame inventory, granted hosts and continued document requests.
+The rules allow exact origins, HTTPS domain grants and sites covered by the
+pinned public suffix rules when a public-sites grant applies. Chrome's regex
+size limit forces a conservative bound on DNS label length for public-sites
+rules. Revision 18 removes the DNS root dot from domain match keys, not exact
+grants. The five-second input activation window does not require the debugger
+to stay attached. Membership checks and reuse wait for a pending rule write.
+Reuse requires the same policy and tab and frame inventory, including Agent group
+membership, as the rules Chrome confirmed. Otherwise the plan waits for Chrome
+to confirm removal, or refuses with `navigation_guard_busy` at its deadline.
+The extension refuses if a required web initiator cannot be represented as a
+Chrome rule key. If a group change is observed after inventory, the extension
+refreshes the rules and rechecks input before dispatch.
+A Chrome rule block need not report the blocked URL to the extension. When
+Chrome identifies a new navigation target from the guarded tab or a related
+popup, its blocked-client errors can also inform the current plan. Errors in
+teardown or between plans can go unreported while the rules are still active.
+Chrome does not identify which rule or extension generated such an error. A
+successful guarded reply reports `navigation_settled`; a reported block refuses
+with `navigation_blocked`. The following refusals take precedence over a block
+found during navigation finish or cleanup:
+
+- If a `chrome.tabs.get` status read actually rejects during explicit or guarded
+  settle, the settle failure remains `tab_not_in_agent_group`; the rejected read
+  withdraws custody if it is still recorded, and the refusal does not include
+  a blocked destination or grant status. A new settle error during cleanup does
+  not replace a refusal the plan already reached.
+- If the plan has already refused with `type_focus_not_ready`, whether before
+  dispatch or on unconfirmed readback, navigation cleanup does not replace that
+  refusal. The reply still reflects whether input was dispatched.
+
+A block raised before a settle poll or focus refusal still stops the plan.
+When a block is reported, only if the route holds the tab's claim and the tab
+is still handed over in the Agent group does the refusal include its HTTP(S)
+`origin` (never its path) or use `granted_navigation_blocked` for a covered
+destination Chrome blocked.
+
+`Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
+expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved
+iframe in each hidden branch. The adapter verifies its live frame inventory and
+layout owners. Under revision 18, `rects` contains one entry per named frame:
+four CSS edges `[left,top,right,bottom]` in the top viewport, or the literal
+string `"full_capture"`.
+Only the documents that contain those owners and their ancestors are checked
+for motion. The before/after geometry reads need no animation-frame callbacks.
+Possible motion widens the mask to the containing frame or to the whole
+capture. The two frame maps must agree. Cerebellum paints both sets of
+rectangles on the PNG, unless either sample requests `"full_capture"`, which
+blacks out the entire PNG in bitmap coordinates. The adapter does not hide or alter page elements, and a
+geometry sample is not atomic with the composited image.
 
 User-browser scroll plans enable focus emulation immediately before
 `DOM.scrollIntoViewIfNeeded`, then wait 2,000 ms before reading layout metrics.
@@ -330,8 +466,8 @@ no other parameters. SHA-256 is computed over the exact UTF-8 declaration, witho
 whitespace normalization. The digest must occur in `RUNTIME_FUNCTION_SHA256` in
 `runtime-functions.mjs` and in the JSON list below. A test compares the
 executable and documented lists, hashes the declarations independently, and
-refuses a one-byte change. The extension's internal `CHOOSE_OPTION` function is
-not admitted in caller `Runtime.callFunctionOn` plans. The browser adapter uses the matching declarations in
+refuses a one-byte change. The extension's internal `HAS_FOCUS` and `CHOOSE_OPTION`
+functions are not admitted in caller `Runtime.callFunctionOn` plans. The browser adapter uses the matching declarations in
 `crates/cerebellum/src/user_browser/functions.rs`. All admitted function calls are
 conservatively modifying steps and require a fresh input baseline.
 
@@ -346,8 +482,7 @@ conservatively modifying steps and require a fresh input baseline.
 ```json
 [
   "5642611a1b2f6289d347bf6b0182feca100bb1cd024a91730bf48236a9924689",
-  "ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7",
-  "2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe"
+  "ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7"
 ]
 ```
 <!-- /runtime-function-sha256 -->

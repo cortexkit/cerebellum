@@ -4,6 +4,7 @@ import { Agent } from "./agent.mjs";
 import { NativeBridge } from "./native.mjs";
 import { BrowserEvents } from "./events.mjs";
 import { bounded } from "./errors.mjs";
+import { DocumentPeers } from "./document-peers.mjs";
 
 export function start(chrome) {
   const handoverFailed = async (tabId, error) => {
@@ -17,9 +18,14 @@ export function start(chrome) {
     ]);
   };
   let agent;
-  const tabs = new AgentTabs(chrome, tabId => agent?.withdraw(tabId), tabId => epochs.install(tabId));
+  const tabs = new AgentTabs(chrome, tabId => {
+    peers.withdraw(tabId);
+    agent?.withdraw(tabId);
+  }, tabId => epochs.install(tabId));
+  const peers = new DocumentPeers(chrome, tabs);
+  peers.listen();
   const epochs = new InteractionEpochs(chrome, tabs);
-  agent = new Agent(chrome, tabs, epochs);
+  agent = new Agent(chrome, tabs, epochs, peers);
   const bridge = new NativeBridge(chrome, agent);
   const events = new BrowserEvents(chrome, tabs, epochs, agent, handoverFailed);
   events.listen();
@@ -61,7 +67,7 @@ export function start(chrome) {
     }
     bridge.connect();
   }).catch(() => bridge.connect());
-  return { tabs, epochs, agent, bridge, events };
+  return { tabs, epochs, agent, bridge, events, peers };
 }
 
 if (globalThis.chrome?.runtime?.id) start(globalThis.chrome);

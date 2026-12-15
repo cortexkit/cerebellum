@@ -1,5 +1,108 @@
 use super::*;
 
+pub(super) fn extension_revision(state: &DoubleState) -> Option<u64> {
+    state.extension_revision.unwrap_or(Some(EXTENSION_REVISION))
+}
+
+/// `value` (a reply or refusal object) with the double's revision stamp.
+pub(super) fn stamp_revision(state: &DoubleState, mut value: Value) -> Value {
+    if let Some(revision) = extension_revision(state) {
+        value["extension_revision"] = json!(revision);
+    }
+    value
+}
+
+pub(super) enum BlockedNavigation {
+    ReportOrigin(String),
+    WithholdOrigin(String),
+}
+
+pub(super) fn blocked_by_policy(state: &DoubleState, plan: &Value) -> bool {
+    state
+        .attempted_navigation_after_click
+        .as_ref()
+        .is_some_and(|origin| {
+            let (BlockedNavigation::ReportOrigin(origin)
+            | BlockedNavigation::WithholdOrigin(origin)) = origin;
+            plan["navigation_guard"]["origins"]
+                .as_array()
+                .is_some_and(|sites| {
+                    sites.contains(&json!("https://example.com")) && !sites.contains(&json!(origin))
+                })
+        })
+}
+
+pub(super) fn blocked_reply(state: &DoubleState) -> MessageBody {
+    let mut reason = json!({"reason":"navigation_blocked", "navigation_dispatched":false});
+    if let Some(BlockedNavigation::ReportOrigin(origin)) = &state.attempted_navigation_after_click {
+        reason["origin"] = json!(origin);
+    }
+    MessageBody::Refused {
+        reason: stamp_revision(state, reason).to_string(),
+        input_dispatched: true,
+        detached: true,
+    }
+}
+
+fn assert_unconfirmed_without_page(reply: &Value) {
+    assert_eq!(reply["state_text"], "Sent, but not confirmed. Read the state before you try again; trying again may do it twice.\n", "{reply}");
+    assert!(reply.get("state_report").is_none(), "{reply}");
+    assert!(reply.get("snapshot_id").is_none(), "{reply}");
+}
+
+#[tokio::test]
+async fn user_click_reports_a_private_navigation_block_without_origin_or_retry_grant() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (page, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let site = "https://private.example";
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .attempted_navigation_after_click = Some(BlockedNavigation::WithholdOrigin(site.into()));
+    let (reply, _) = fixture.call(1, json!({
+        "browser":"user", "action":"click", "tab":tab, "snapshot_id":page["snapshot_id"],
+        "ref":reference(&page,"Go"), "intent":"follow the link", "severity":{"tier":2,"credential":false,"financial":false}
+    }), "allow_30m").await;
+    assert_eq!(reply["reason"], "navigation_blocked", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        "Chrome stopped a navigation. Read the tab again before retrying."
+    );
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
+    assert!(reply.get("detail").is_none(), "{reply}");
+    assert!(!reply.to_string().contains(site), "{reply}");
+    assert_unconfirmed_without_page(&reply);
+    crate::browser::validate_user_browser_result("click", &reply).unwrap();
+}
+
+#[tokio::test]
+async fn user_click_reports_a_blocked_navigation_without_claiming_no_effect() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (page, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let site = "https://unapproved.example";
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .attempted_navigation_after_click = Some(BlockedNavigation::ReportOrigin(site.into()));
+    let (reply, _) = fixture.call(1, json!({
+        "browser":"user", "action":"click", "tab":tab, "snapshot_id":page["snapshot_id"],
+        "ref":reference(&page,"Go"), "intent":"follow the link", "severity":{"tier":2,"credential":false,"financial":false}
+    }), "allow_30m").await;
+    assert_eq!(reply["reason"], "navigation_blocked", "{reply}");
+    assert_eq!(reply["detail"]["attempted_origin"], site, "{reply}");
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["remedy"], "Chrome blocked navigation to this site before sending the request. Ask the person to approve the site, then read the tab again before retrying.");
+    assert_unconfirmed_without_page(&reply);
+    crate::browser::validate_user_browser_result("click", &reply).unwrap();
+}
+
 #[tokio::test]
 async fn user_click_masks_numeric_payment_field_changes() {
     let fixture = Fixture::new();

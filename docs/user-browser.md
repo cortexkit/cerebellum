@@ -18,10 +18,56 @@ The first visit to each site asks for permission to use **your own Chrome, signe
 in as you**. Choose allow on this site for 30 minutes, always on this site, or
 don't allow. There is no
 all-sites grant. Grants for the agent's own browser do not authorize the user
-browser, and vice versa. Redirects require the landing site's permission.
-Embedded-frame reads are covered by the top page's permission, including
-cross-origin frames. Clicking or typing in a frame needs that frame's own site
-permission. Ambiguous or stale embedded frames are omitted from reads, with an
+browser, and vice versa. During input or navigation and until the page and its
+network traffic quiet down or the wait times out, the guard blocks page, frame,
+and popup navigations to unapproved sites, including redirects. Popup rules match
+the request initiator's host against the agent-controlled page, its frames and
+the granted hosts (including subdomains), not against a specific opener. The
+rules allow exact granted origins, HTTPS destinations covered by a domain
+grant, and destinations covered by an all-public-sites grant where one exists.
+If the guard still blocks an approved site, the agent can ask you to open the
+page and hand over the tab instead of requesting the same grant. For example,
+Chrome's rule size limit makes the public-sites rules conservatively block DNS
+labels of 32 or more characters, unless a domain or exact origin grant covers
+the destination. Already-open
+tabs are excluded unless they are in the Agent group or were opened by the
+handed tab or one of its popups. For that brief window a new
+tab you open from any of those hosts can be affected too. The popup rules stay
+armed after the debugger detaches, for about five seconds from the agent's
+last input. That covers delayed popups while Chrome still recognizes the input.
+Some blocks are not reported in the action reply: an error during debugger
+teardown can arrive after the reply was decided, and an error between actions
+does not identify which action caused it. Chrome does not identify which rule
+or extension caused a blocked-client error. The session rules still apply.
+The guard does not cover popup requests for which Chrome reports no matching
+initiator. For example, an activated sandboxed frame with an opaque origin can
+escape the host match if its sandbox allows popups. The handed tab's opener, if
+outside the Agent group, may be excluded. There is also a brief setup gap for a
+frame that commits a different host after the frame inventory is read and before
+debugger interception is active. The guard does not cover prerendering, fetch,
+XHR, beacons, or images. On cancellation the guard
+rejects debugger-paused navigations still waiting for its approval before
+detaching. After detach, only loads matched by the remaining popup rules are
+stopped. Reading or acting on the resulting page or frame still requires its
+site's permission. If a public DNS name resolves to a private or loopback
+address, the request can still reach it (including through DNS rebinding).
+The connected-address check for all-public-sites access refuses reads or input
+after the document loads; it cannot protect the request itself.
+
+If Chrome prompts after you update the extension, open **`chrome://extensions`**
+and accept the permission once. Chrome needs it to block unapproved requests
+from popups during an agent's action.
+An embedded frame needs its own site's permission for reading or input. Reads
+name an unapproved embedded site in place of its content. Pictures blank those
+frames, including animated content in an unselected tab. If the element
+containing an embedded frame can move, the picture blacks out the containing
+frame or the entire capture, even for a panned, zoomed view or a cropped region.
+The screenshot may still be refused if Chrome cannot match the frame or verify
+the capture. Geometry samples are not atomic with a screenshot: a
+page that deliberately moves an embedded frame in sync with the capture can
+still show it. Text reads mask some field values as a help, not a promise: a
+picture can still show them.
+Ambiguous or stale embedded frames are omitted from reads, with an
 `[embedded frame not readable: ambiguous|stale]` marker and a partial-snapshot
 flag; the top page and other readable frames remain available. Input into those
 frames still refuses rather than guessing which frame to use. The same marker
@@ -33,6 +79,25 @@ Chrome shows a debugging bar during an action. The debugger detaches between
 actions. If you interact with or activate a controlled tab, an old snapshot can
 no longer authorize input: the agent must read again. A worker reconnect also
 invalidates old snapshots; commands are never replayed.
+
+## Sign-in and confirmation
+
+When a handed tab's page displays a credential prompt, reads and action replies
+can include `needs_person: {kind, site}`. `kind` is `sign_in`, or `confirm` when
+the site shows evidence of an existing sign-in. The agent should tell you and
+bring the tab to you with `{"browser":"user","action":"present","tab":"…"}`. It
+should not fill the form in or navigate away. Chrome is only brought to the front
+for this handoff when the agent calls `present` explicitly.
+
+While you have the tab, the agent can read it but its page actions refuse with
+`human_in_control`. The handoff ends when a read or action sees the prompt is
+gone, after 10 minutes, or when the agent calls
+`{"browser":"user","action":"resume","tab":"…"}`. Both actions take `tab`, not `origin`.
+
+The agent can't see passkey, Touch ID, security-key, or other Chrome or system
+dialogs in reads or screenshots. If a sign-in click appears to change nothing,
+the agent may be told that one of those dialogs is waiting; it should message
+you, bring the tab forward with `present`, and wait.
 
 ## Snapshot completeness
 

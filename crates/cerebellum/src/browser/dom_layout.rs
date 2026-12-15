@@ -20,6 +20,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+pub(crate) use super::dom_values::strip_frame_owners;
 use super::state_text::{landmark_class, size_text, CHROME, CONTENT};
 
 /// Whether a role identifies content or chrome whose markup can be laid out separately.

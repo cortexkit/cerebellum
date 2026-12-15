@@ -21,6 +21,7 @@
 //! action. Socket loss makes the extension detach and stop all work. Neither
 //! endpoint retries commands, including after a new connection epoch.
 
+use crate::user_browser::{EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION};
 use crate::CancelHandle;
 use cerebellum_bridge_protocol::MAX_FRAME_BYTES;
 use serde::{Deserialize, Serialize};
@@ -64,7 +65,10 @@ pub enum MessageBody {
         route: Route,
         command: Value,
     },
-    Attached,
+    Attached {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        extension_revision: Option<u64>,
+    },
     Dispatch,
     Dispatched {
         input_dispatched: bool,
@@ -150,6 +154,9 @@ pub struct ActionOutcome {
     pub terminal: Terminal,
     pub reason: Option<Reason>,
     pub extension_reason: Option<String>,
+    /// Outer `None` means no mismatch; inner `None` means an unversioned Attach acknowledgement.
+    #[serde(skip)]
+    pub(crate) attachment_revision_mismatch: Option<Option<u64>>,
     /// Null means dispatch was sent but the extension's input acknowledgement
     /// was lost. It must not be misreported as no input having occurred.
     pub input_dispatched: Option<bool>,
@@ -721,6 +728,7 @@ impl UserBrowserBridge {
             terminal: Terminal::Refused,
             reason: None,
             extension_reason: None,
+            attachment_revision_mismatch: None,
             input_dispatched: Some(false),
             result: None,
             remedy: None,
@@ -769,6 +777,7 @@ impl UserBrowserBridge {
             })
         });
         let mutating = crate::user_browser::mutating_plan(&command);
+        let guarded = command.get("navigation_guard").is_some();
         let attach = Message {
             id,
             epoch,
@@ -800,7 +809,20 @@ impl UserBrowserBridge {
             )
             .await
             {
-                Ok(MessageBody::Attached) => None,
+                Ok(MessageBody::Attached { extension_revision }) => {
+                    // Legacy extensions may attach successfully but cannot run
+                    // the current guard. Cancel that attachment without dispatch.
+                    if guarded
+                        && !extension_revision.is_some_and(|revision| {
+                            (NAVIGATION_GUARD_MIN_REVISION..=EXTENSION_REVISION).contains(&revision)
+                        })
+                    {
+                        outcome.attachment_revision_mismatch = Some(extension_revision);
+                        Some(Reason::ExtensionRefused)
+                    } else {
+                        None
+                    }
+                }
                 Ok(MessageBody::Refused {
                     reason,
                     input_dispatched: false,
@@ -903,8 +925,11 @@ impl UserBrowserBridge {
             Terminal::Refused
         };
         // Prevent an Attach or Dispatch still queued in the socket writer from
-        // being sent after this action has begun cancellation or timed out.
-        cancel.cancel();
+        // being sent after cancellation or timeout. On a revision refusal the
+        // Attach already arrived and Dispatch was never queued.
+        if outcome.attachment_revision_mismatch.is_none() {
+            cancel.cancel();
+        }
         if !attach_queued {
             outcome.finish(terminal, Some(reason));
             return outcome;
