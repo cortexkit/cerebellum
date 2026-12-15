@@ -1485,6 +1485,7 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
         // permanent choice usable. Supply the recovery evidence so only the
         // offered choice and holder rules can deny these cases.
         intent.first_insert_choices = vec![choice.into()];
+        card.lifecycle.user_browser_detached = true;
         let fixture = recovered(&store, std::slice::from_ref(&card));
         let recovered = fixture.planes.consent.raised(&card.elicitation_id).unwrap();
         assert_eq!(recovered, card);

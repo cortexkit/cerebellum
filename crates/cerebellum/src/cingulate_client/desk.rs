@@ -384,6 +384,10 @@ pub struct CardLifecycle {
     /// even when that call requests a different action or the process restarted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_browser_grant: Option<UserBrowserGrant>,
+    /// Only a pending Your Chrome card whose detach was confirmed may carry
+    /// a grant intent across a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) user_browser_detached: bool,
     /// When the card was raised, by the desk's clock. An answer to it came no
     /// earlier, which bounds a 30-minute choice whose record carries no answer
     /// time. Absent from cards raised by older builds, which ignore it.
@@ -425,6 +429,25 @@ impl UserBrowserGrant {
 impl CardLifecycle {
     fn is_empty(&self) -> bool {
         self == &Self::default()
+    }
+}
+
+impl RaisedCard {
+    fn void_website_intent(&mut self) {
+        self.lifecycle.deferred_use = false;
+        self.lifecycle.user_browser_grant = None;
+        self.lifecycle.user_browser_detached = false;
+    }
+
+    fn discard_unproven_website_recovery(&mut self) {
+        if self.kind == CardKind::UserBrowserSite
+            && !self.applied
+            && !self.lifecycle.user_browser_detached
+        {
+            // Still read the feed for this card, without checking its remote
+            // state first. No grant can be applied without the retained offer.
+            self.lifecycle.user_browser_grant = None;
+        }
     }
 }
 
@@ -788,6 +811,7 @@ impl ConsentDesk {
         // Never reuse a claimed approval after a restart. A dispatch with no
         // final outcome may have run; a claim not yet dispatched did not run.
         for card in lock(&desk.registry).values_mut() {
+            card.discard_unproven_website_recovery();
             if (card.lifecycle.dispatch_started || card.lifecycle.approval_taken)
                 && card.lifecycle.final_report.is_none()
             {
@@ -882,15 +906,14 @@ impl ConsentDesk {
         let website = lock(&self.website);
         let voided = match lock(&self.registry).get_mut(id) {
             Some(card) if card.kind == CardKind::UserBrowserSite && !card.applied => {
-                card.lifecycle.deferred_use = false;
-                card.lifecycle.user_browser_grant = None;
+                card.void_website_intent();
                 true
             }
             _ => false,
         };
         if voided {
-            // A failed save leaves the voided card in memory for this run;
-            // nothing better can be done without the registry file.
+            // A held card's saved image already had no grant intent. A
+            // cancellation must take effect even if this save fails.
             let _ = self.save_with_website(&website);
         }
     }
@@ -906,7 +929,9 @@ impl ConsentDesk {
                     && card.session == *session
                     && card.subject == subject
                     && !(card.kind == CardKind::UserBrowserSite
-                        && (!card.lifecycle.deferred_use || card.lifecycle.ended))
+                        && (!card.lifecycle.deferred_use
+                            || card.lifecycle.ended
+                            || card.lifecycle.user_browser_grant.is_none()))
             })
             .cloned()
     }
@@ -1017,9 +1042,18 @@ impl ConsentDesk {
         let cards = {
             let mut registry = lock(&self.registry);
             prune_finished(&mut registry, website);
-            self.store
-                .as_ref()
-                .map(|_| registry.values().cloned().collect::<Vec<_>>())
+            self.store.as_ref().map(|_| {
+                registry
+                    .values()
+                    .cloned()
+                    .map(|mut card| {
+                        // Older readers ignore the detach flag. Don't give a
+                        // held card any saved authority they could use either.
+                        card.discard_unproven_website_recovery();
+                        card
+                    })
+                    .collect::<Vec<_>>()
+            })
         };
         match (&self.store, cards) {
             (Some(store), Some(cards)) => store.save(&cards),
@@ -1071,6 +1105,7 @@ impl ConsentDesk {
                     // Website settlement saves the receipt before it writes a
                     // grant. The generic marker only closes cards with no grant.
                     card.lifecycle.user_browser_grant = None;
+                    card.lifecycle.user_browser_detached = false;
                 }
                 card.applied = true;
                 if card.lifecycle.final_report.is_none() {
@@ -1614,7 +1649,10 @@ impl DeskSession<'_> {
     async fn park_detach(&mut self, card: &RaisedCard) -> (InCall, Option<Record>) {
         let id = &card.elicitation_id;
         let state = match self.detach_or_withdraw(id).await {
-            Ok(Detach::Detached(_)) => InCall::Pending { ask_id: id.clone() },
+            Ok(Detach::Detached(record)) => {
+                let proof = (card.kind == CardKind::UserBrowserSite).then_some(record);
+                return (InCall::Pending { ask_id: id.clone() }, proof);
+            }
             Ok(Detach::AlreadySettled(record))
                 if !website_kind(card.kind) || record.elicitation_id == *id =>
             {

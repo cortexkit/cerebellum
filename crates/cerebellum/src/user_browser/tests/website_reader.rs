@@ -70,18 +70,24 @@ pub(super) fn recovered(store: &Arc<AgentGrants>, cards: &[RaisedCard]) -> Fixtu
     fixture
 }
 
-fn persisted_at_raise(store: &Arc<AgentGrants>, cards: &[RaisedCard]) -> Vec<RaisedCard> {
-    let before_registration: Vec<_> = cards
+async fn persisted_after_detach(store: &Arc<AgentGrants>, cards: &[RaisedCard]) -> Vec<RaisedCard> {
+    let existing: Vec<_> = cards
         .iter()
-        .cloned()
-        .map(|mut card| {
-            if card.kind == CardKind::UserBrowserSite && !card.applied {
-                card.lifecycle.user_browser_grant = None;
-            }
-            card
+        .filter(|card| {
+            card.kind != CardKind::UserBrowserSite
+                || card.applied
+                || card.lifecycle.user_browser_grant.is_none()
         })
+        .cloned()
         .collect();
-    let raising = recovered(store, &before_registration);
+    let script = ScriptedCingulate::new().accept_execution_reports();
+    let raising = Fixture::with_saved_cards(
+        Some(Arc::new(script.clone())),
+        Some(store.clone()),
+        true,
+        &existing,
+    );
+    raising.separate_head(2);
     let desk = &raising.planes.consent;
     for offered in cards
         .iter()
@@ -90,27 +96,60 @@ fn persisted_at_raise(store: &Arc<AgentGrants>, cards: &[RaisedCard]) -> Vec<Rai
         let Some(intent) = &offered.lifecycle.user_browser_grant else {
             continue;
         };
-        let lock = desk.settlement_lock(&offered.session);
-        let _session = lock.try_lock().unwrap();
-        let observation = desk
-            .begin_website_raise(
-                &offered.session,
-                &offered.subject,
-                &offered.grant_ids,
-                intent,
-                store,
+        let id = &offered.elicitation_id;
+        let channel = if offered.session == this_session() {
+            1
+        } else {
+            2
+        };
+        script
+            .then(
+                wire::CONSENT_REQUEST,
+                Reply::Result(json!({"elicitation_id":id})),
             )
-            .unwrap();
-        let remote_card = desk.raised(&offered.elicitation_id).unwrap();
-        observation.register(&remote_card, store).unwrap();
+            .then(wire::CONSENT_DETACH, Reply::Result(detached(id)));
+        crate::computer_grants::tests::with_live(async {
+            let facts = raising.planes.routes.get(channel, 1).unwrap();
+            let live = crate::browser_consent::live(&facts, &raising.planes, channel, 1).unwrap();
+            assert_eq!(live.session(), &offered.session);
+            let mut session = desk.session(&live).await.unwrap();
+            let lock = desk.settlement_lock(live.session());
+            let _settlement = lock.lock().await;
+            let observation = desk
+                .begin_website_raise(
+                    live.session(),
+                    &offered.subject,
+                    &offered.grant_ids,
+                    intent,
+                    store,
+                )
+                .unwrap();
+            let request = crate::cingulate_client::card::CardRequest {
+                kind: offered.kind,
+                params: json!({}),
+                grant_ids: offered.grant_ids.clone(),
+                decline_id: offered.decline_id.clone(),
+                next_steps: offered.next_steps.clone(),
+            };
+            let request_id = session.raise(request, &offered.subject).await.unwrap();
+            assert_eq!(&request_id, id);
+            let registered = observation
+                .register(&desk.raised(id).unwrap(), store)
+                .unwrap();
+            let Detach::Detached(reply) = session.detach(id).await.unwrap() else {
+                panic!("the scripted card did not detach");
+            };
+            desk.record_website_detach(&registered, &reply).unwrap();
+        })
+        .await;
     }
     FileRegistryStore::new(raising.registry.join("registry.json"))
         .load()
         .unwrap()
 }
 
-fn recovered_after_raise(store: &Arc<AgentGrants>, cards: &[RaisedCard]) -> Fixture {
-    recovered(store, &persisted_at_raise(store, cards))
+async fn recovered_after_detach(store: &Arc<AgentGrants>, cards: &[RaisedCard]) -> Fixture {
+    recovered(store, &persisted_after_detach(store, cards).await)
 }
 
 fn rows(store: &AgentGrants) -> Vec<AgentGrant> {
@@ -133,6 +172,282 @@ async fn drain(fixture: &Fixture, records: Vec<Value>) {
 fn type_message(tab: &str, snapshot: &Value) -> Value {
     json!({"browser":"user","action":"type","tab":tab,"ref":reference(snapshot,"Message"),
         "text":"sample","clear_first":true})
+}
+
+fn upgrade_args() -> Value {
+    json!({"browser":"user","action":"open_grant","origins":[ORIGIN],
+        "hazards":[],"severity_tier":3})
+}
+
+fn detached(id: &str) -> Value {
+    json!({"elicitation_id":id,"state":"pending","detached":true})
+}
+
+async fn earlier_browse_receipt(store: &Arc<AgentGrants>) -> Vec<RaisedCard> {
+    let earlier = saved_card("el_read", ORIGIN, WebsiteAccessOffer::Browse, &[SITE]);
+    let fixture = recovered_after_detach(store, &[earlier]).await;
+    drain(&fixture, vec![answer("el_read", SITE, Some(T))]).await;
+    let [row] = rows(store).try_into().unwrap();
+    assert_eq!(row.max_level, 2);
+    assert_eq!(row.card_ref.as_deref(), Some("el_read"));
+    let saved = FileRegistryStore::new(fixture.registry.join("registry.json"))
+        .load()
+        .unwrap();
+    assert!(saved[0].applied && saved[0].lifecycle.user_browser_grant.is_some());
+    saved
+}
+
+fn fail_registry_saves(fixture: &Fixture) -> FileRegistryStore {
+    let registry = fixture.registry.join("registry.json");
+    let last_save = fixture.registry.join("before-failure.json");
+    // Keep the last good bytes but make every save during cancellation fail
+    // when it tries to rename a file over this directory.
+    std::fs::rename(&registry, &last_save).unwrap();
+    std::fs::create_dir(&registry).unwrap();
+    assert!(FileRegistryStore::new(registry).save(&[]).is_err());
+    FileRegistryStore::new(last_save)
+}
+
+async fn cancel_after_answer_wins_withdrawal(
+    fixture: &Fixture,
+    script: &Arc<ScriptedCingulate>,
+    started: Started,
+    upgrade: &Value,
+) {
+    let (withdrawing, withdrawal_started) = tokio::sync::oneshot::channel();
+    let (settled, withdrawn) = tokio::sync::oneshot::channel();
+    script.then(
+        wire::CONSENT_WITHDRAW,
+        Reply::Controlled {
+            called: withdrawing,
+            reply: withdrawn,
+        },
+    );
+    fixture
+        .planes
+        .cancellations
+        .get((1, 1, started.corr))
+        .unwrap()
+        .cancel();
+    tokio::time::timeout(HANG_GUARD, withdrawal_started)
+        .await
+        .unwrap()
+        .unwrap();
+    // The person's answer beat withdrawal, so it remains in the answers feed.
+    settled.send(upgrade.clone()).unwrap();
+    let cancelled = fixture.finish(started).await;
+    assert_eq!(cancelled["outcome"], "cancelled", "{cancelled}");
+    assert_eq!(cancelled["input_dispatched"], false);
+}
+
+#[tokio::test]
+async fn a_cancelled_site_upgrade_cannot_replay_after_failed_void_writes() {
+    let (store, _) = store_at(T + 2);
+    let earlier = earlier_browse_receipt(&store).await;
+    let prior = rows(&store);
+    let script = ScriptedCingulate::new().accept_execution_reports();
+    let fixture = Fixture::with_saved_cards(
+        Some(Arc::new(script.clone())),
+        Some(store.clone()),
+        true,
+        &earlier,
+    );
+    let upgrade = answer("el_upgrade", SITE, Some(T + 1));
+    script
+        .then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":"el_upgrade"})),
+        )
+        .then(wire::CONSENT_AWAIT, Reply::Hang);
+    let started = fixture.start(1, upgrade_args(), "");
+    until(|| {
+        script
+            .methods()
+            .iter()
+            .any(|method| method == wire::CONSENT_AWAIT)
+    })
+    .await;
+    fixture.planes.consent.save().unwrap();
+    let last_save = fail_registry_saves(&fixture);
+    cancel_after_answer_wins_withdrawal(&fixture, &script, started, &upgrade).await;
+    assert_eq!(rows(&store), prior);
+
+    let last_saved = last_save.load().unwrap();
+    let restarted = recovered(&store, &last_saved);
+    drain(&restarted, vec![answer("el_read", SITE, Some(T)), upgrade]).await;
+    assert_eq!(
+        rows(&store),
+        prior,
+        "the cancelled answer changed the grant"
+    );
+    let tab = restarted.claim(1).await;
+    let (snapshot, _) = restarted.snapshot(1, &tab, "deny").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    let (edit, cards) = restarted
+        .call(1, type_message(&tab, &snapshot), "deny")
+        .await;
+    assert_eq!(edit["reason"], "consent_declined", "{edit}");
+    assert_eq!(
+        cards.len(),
+        1,
+        "the cancelled card must not block a new question"
+    );
+    assert!(restarted.state.lock().unwrap().inputs.is_empty());
+    let held = last_saved
+        .iter()
+        .find(|card| card.elicitation_id == "el_upgrade")
+        .unwrap();
+    assert!(
+        held.lifecycle.user_browser_grant.is_none(),
+        "an older reader must also lack the grant intent"
+    );
+}
+
+#[tokio::test]
+async fn detach_and_rejoin_change_only_the_durable_custody_of_the_site_offer() {
+    for (detach_id, join, fail_handoff, should_upgrade) in [
+        ("el_upgrade", false, false, true),
+        ("el_other", false, false, false),
+        ("el_upgrade", true, false, false),
+        ("el_upgrade", true, true, true),
+    ] {
+        let (store, _) = store_at(T + 2);
+        let earlier = earlier_browse_receipt(&store).await;
+        let script = ScriptedCingulate::new().accept_execution_reports();
+        let fixture = Fixture::with_saved_cards(
+            Some(Arc::new(script.clone())),
+            Some(store.clone()),
+            true,
+            &earlier,
+        );
+        script
+            .then(
+                wire::CONSENT_REQUEST,
+                Reply::Result(json!({"elicitation_id":"el_upgrade"})),
+            )
+            .then(
+                wire::CONSENT_AWAIT,
+                Reply::Result(json!({"elicitation_id":"el_upgrade","state":"pending"})),
+            )
+            .then(wire::CONSENT_DETACH, Reply::Result(detached(detach_id)));
+        let pending = fixture.finish(fixture.start(1, upgrade_args(), "")).await;
+        assert_eq!(pending["outcome"], "consent_pending", "{pending}");
+        let mut registry = FileRegistryStore::new(fixture.registry.join("registry.json"));
+        let saved = registry.load().unwrap();
+        let offered = saved
+            .iter()
+            .find(|card| card.elicitation_id == "el_upgrade")
+            .unwrap();
+        assert_eq!(
+            offered.lifecycle.user_browser_detached,
+            detach_id == "el_upgrade"
+        );
+        assert_eq!(
+            offered.lifecycle.user_browser_grant.is_some(),
+            detach_id == "el_upgrade"
+        );
+
+        let upgrade = answer("el_upgrade", SITE, Some(T + 1));
+        if join {
+            script
+                .then(
+                    wire::CONSENT_ANSWERS,
+                    Reply::Result(json!({"records":[],"cursor":0})),
+                )
+                .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":0})));
+            if fail_handoff {
+                registry = fail_registry_saves(&fixture);
+                let reply = fixture.finish(fixture.start(1, upgrade_args(), "")).await;
+                assert_eq!(reply["reason"], "grant_storage_unavailable", "{reply}");
+                assert_eq!(
+                    script
+                        .methods()
+                        .iter()
+                        .filter(|method| *method == wire::CONSENT_AWAIT)
+                        .count(),
+                    1
+                );
+            } else {
+                script.then(wire::CONSENT_AWAIT, Reply::Hang);
+                let started = fixture.start(1, upgrade_args(), "");
+                until(|| {
+                    script
+                        .methods()
+                        .iter()
+                        .filter(|method| *method == wire::CONSENT_AWAIT)
+                        .count()
+                        == 2
+                })
+                .await;
+                registry = fail_registry_saves(&fixture);
+                cancel_after_answer_wins_withdrawal(&fixture, &script, started, &upgrade).await;
+            }
+        }
+
+        let restarted = recovered(&store, &registry.load().unwrap());
+        let prior = rows(&store);
+        drain(&restarted, vec![answer("el_read", SITE, Some(T)), upgrade]).await;
+        let after = rows(&store);
+        if should_upgrade {
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].card_ref.as_deref(), Some("el_upgrade"));
+            assert_eq!(after[0].max_level, 3);
+            assert_eq!(after[0].granted_at_ms, T + 1);
+            assert_eq!(after[0].expires_at_ms, Some(T + 1 + 30 * MINUTE));
+        } else {
+            assert_eq!(after, prior);
+        }
+        assert!(restarted.state.lock().unwrap().inputs.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn old_pending_site_intent_cannot_block_a_new_question_or_survive_an_unrelated_save() {
+    let (store, _) = store_at(T + 2);
+    let mut cards = earlier_browse_receipt(&store).await;
+    let mut old = saved_card("el_old", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
+    old.subject = format!("{}:demand=[3,[]]", subject::user_browser_site(ORIGIN));
+    let mut unrelated = old.clone();
+    unrelated.kind = CardKind::AppControl;
+    unrelated.elicitation_id = "el_unrelated".into();
+    unrelated.session.scope_ref = "other-head".into();
+    unrelated.lifecycle.user_browser_grant = None;
+    cards.extend([old.clone(), unrelated.clone()]);
+    let restarted = recovered(&store, &cards);
+    let desk = &restarted.planes.consent;
+    assert!(desk.open_card_for(&old.session, &old.subject).is_none());
+
+    desk.save().unwrap();
+    let stored = FileRegistryStore::new(restarted.registry.join("registry.json"))
+        .load()
+        .unwrap();
+    assert!(stored.contains(&unrelated));
+    assert!(
+        stored.contains(&cards[0]),
+        "the consumed receipt must be preserved"
+    );
+    let sanitized = stored
+        .iter()
+        .find(|card| card.elicitation_id == old.elicitation_id)
+        .unwrap();
+    assert!(sanitized.lifecycle.user_browser_grant.is_none());
+    assert!(!sanitized.lifecycle.user_browser_detached);
+
+    let restarted = recovered(&store, &stored);
+    let (reply, new_cards) = restarted.call(1, upgrade_args(), "deny").await;
+    assert_eq!(reply["reason"], "consent_declined", "{reply}");
+    assert_eq!(new_cards.len(), 1, "the old card still has no answer");
+    let prior = rows(&store);
+    drain(
+        &restarted,
+        vec![
+            answer("el_read", SITE, Some(T)),
+            answer("el_old", SITE, Some(T + 1)),
+        ],
+    )
+    .await;
+    assert_eq!(rows(&store), prior);
+    assert!(restarted.state.lock().unwrap().inputs.is_empty());
 }
 
 pub(super) struct PauseFlattenedReply {
@@ -196,7 +511,7 @@ async fn rollback_writer_browse_does_not_authorize_typing_but_mixed_public_edit_
     ] {
         let (store, _) = store_at(T + 1);
         let card = saved_card("el_writer", ORIGIN, level, &[PUBLIC, SITE]);
-        let fixture = recovered_after_raise(&store, &[card]);
+        let fixture = recovered_after_detach(&store, &[card]).await;
         fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
         drain(&fixture, vec![answer("el_writer", choice, Some(T))]).await;
         let granted = rows(&store);
@@ -247,7 +562,7 @@ async fn rollback_rejects_mismatched_offer_id_record_id_and_missing_recovery_sta
             WebsiteAccessOffer::Full,
             &[SITE, PUBLIC],
         );
-        let mut card = persisted_at_raise(&store, &[card]).pop().unwrap();
+        let mut card = persisted_after_detach(&store, &[card]).await.pop().unwrap();
         let mut recorded_id = "el_writer";
         let mut time = Some(T);
         match case {
@@ -291,7 +606,7 @@ async fn rollback_a_recovered_answer_keeps_only_the_time_left_on_the_card() {
     for delay in [29, 31] {
         let (store, clock) = store_at(T + delay * MINUTE);
         let card = saved_card("el_writer", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
-        let fixture = recovered_after_raise(&store, &[card]);
+        let fixture = recovered_after_detach(&store, &[card]).await;
         drain(&fixture, vec![answer("el_writer", SITE, Some(T))]).await;
         let tab = fixture.claim(1).await;
         if delay == 29 {
@@ -334,6 +649,9 @@ async fn restart_cannot_prove_a_legacy_card_was_first_after_a_revocation_with_no
     );
     let legacy_subject = format!("{}:demand=[1,[]]", subject::user_browser_site(ORIGIN));
     pending.subject = legacy_subject.clone();
+    // Even a confirmed detach cannot establish that the site's grant row was
+    // absent when the card was raised.
+    pending.lifecycle.user_browser_detached = true;
     let fixture = recovered(&store, &[pending]);
     drain(&fixture, vec![answer("el_legacy_always", ALWAYS, Some(T))]).await;
     assert!(fixture
@@ -383,7 +701,7 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
             .as_mut()
             .unwrap()
             .first_insert_choices = vec![ALWAYS.into()];
-        let registered = persisted_at_raise(&store, &[offer]);
+        let registered = persisted_after_detach(&store, &[offer]).await;
         let intent = registered[0].lifecycle.user_browser_grant.as_ref().unwrap();
         assert_eq!(intent.first_insert_choices, [SITE]);
         assert!(store.revoke(&prior, store.now_ms()).unwrap());
@@ -471,7 +789,7 @@ async fn newer_receipt_blocks_earlier_always_after_revoke_prune_and_restart() {
             };
             initial.push(unrelated);
         }
-        let before = recovered_after_raise(&store, &initial);
+        let before = recovered_after_detach(&store, &initial).await;
         drain(&before, vec![answer("el_newer", SITE, Some(T + 1))]).await;
         let newest = rows(&store).pop().unwrap();
         assert_eq!(newest.max_level, 2);
@@ -576,7 +894,7 @@ async fn only_a_strictly_later_answer_in_the_same_walk_replaces_a_recovered_row(
             WebsiteAccessOffer::Edit,
             &[SITE],
         );
-        let fixture = recovered_after_raise(&store, &[old, new, unrelated]);
+        let fixture = recovered_after_detach(&store, &[old, new, unrelated]).await;
         let first = answer("el_old", ALWAYS, Some(T));
         let second = answer("el_next", SITE, Some(time));
         let mut next = vec![second.clone(), answer("el_other", SITE, Some(time))];
@@ -619,7 +937,7 @@ async fn pagination_keeps_order_only_until_the_end_of_the_same_answers_walk() {
             Some(Arc::new(script.clone())),
             Some(store.clone()),
             true,
-            &persisted_at_raise(&store, &[old, next]),
+            &persisted_after_detach(&store, &[old, next]).await,
         );
         let old_answer = answer("el_old", ALWAYS, Some(T));
         let next_answer = answer("el_next", SITE, Some(T + 1));
@@ -664,7 +982,7 @@ async fn a_held_edit_revalidates_the_replaced_row_ceiling_and_expiry_before_disp
         let (store, clock) = store_at(T + 2);
         let old = saved_card("el_full", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         let next = saved_card("el_next", PORT_ORIGIN, level, &[SITE]);
-        let fixture = recovered_after_raise(&store, &[old, next]);
+        let fixture = recovered_after_detach(&store, &[old, next]).await;
         let approved_full = answer("el_full", ALWAYS, Some(T));
         drain(&fixture, vec![approved_full.clone()]).await;
         let previous = rows(&store).pop().unwrap();
@@ -724,7 +1042,7 @@ async fn a_request_cannot_attach_a_stale_offer_after_settlement_during_raise() {
     let mut raising_card = saved_card("el_in_flight", ORIGIN, WebsiteAccessOffer::Full, &[SITE]);
     raising_card.session.scope_ref = "other-head".into();
     let intent = raising_card.lifecycle.user_browser_grant.take().unwrap();
-    let fixture = recovered_after_raise(&store, &[newer, raising_card.clone()]);
+    let fixture = recovered_after_detach(&store, &[newer, raising_card.clone()]).await;
     let desk = &fixture.planes.consent;
     let raising = desk
         .begin_website_raise(
@@ -784,7 +1102,7 @@ async fn a_failed_row_write_leaves_a_consumed_receipt_and_replay_cannot_dispatch
             .with_clock(Arc::new(ManualWallClock::at(T + 1))),
     );
     let card = saved_card("el_writer", ORIGIN, WebsiteAccessOffer::Full, &[SITE]);
-    let first = recovered_after_raise(&store, &[card]);
+    let first = recovered_after_detach(&store, &[card]).await;
     let approved = answer("el_writer", SITE, Some(T));
     drain(&first, vec![approved.clone()]).await;
     assert!(storage.tried.load(Ordering::SeqCst));

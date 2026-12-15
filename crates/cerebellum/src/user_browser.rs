@@ -1210,6 +1210,15 @@ impl<'a> SiteCardHold<'a> {
             id: id.to_string(),
         }
     }
+
+    fn is_last(&self) -> bool {
+        self.holders
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.id)
+            == Some(&1)
+    }
 }
 
 impl Drop for SiteCardHold<'_> {
@@ -2406,7 +2415,14 @@ impl Context<'_> {
                         .as_ref()
                         .is_some_and(|retained| retained.same_offer(&intent)) =>
             {
-                existing
+                if codemode {
+                    existing
+                } else {
+                    self.planes
+                        .consent
+                        .reclaim_website_hold(&existing)
+                        .map_err(|_| refusal("grant_storage_unavailable"))?
+                }
             }
             Some(_) => return Err(refusal("unrecognized_answer")),
             None => {
@@ -2434,7 +2450,12 @@ impl Context<'_> {
                         .await
                         .map_err(|ending| consent_unavailable(&ending))?
                     {
-                        Detach::Detached(_) | Detach::AlreadySettled(_) => {}
+                        Detach::Detached(reply) => {
+                            let _ = self.planes.consent.record_website_detach(&expected, &reply);
+                        }
+                        // The live drain can still apply the answer, but a
+                        // settled reply doesn't prove that the card detached.
+                        Detach::AlreadySettled(_) => {}
                         Detach::NotDetached => {
                             return Err(consent_unavailable(&Ending::DeliveryFailed))
                         }
@@ -2457,7 +2478,7 @@ impl Context<'_> {
             pending["input_dispatched"] = json!(false);
             return Err(pending);
         }
-        let _holding = SiteCardHold::enter(&self.planes.user_browser_cards, ask_id);
+        let holding = SiteCardHold::enter(&self.planes.user_browser_cards, ask_id);
         drop(settlement);
         let mut drain = self.planes.drain_signal.subscribe();
         let cancel = &self.cancel;
@@ -2489,6 +2510,18 @@ impl Context<'_> {
             }
             InCall::RouteClosed => return Err(refusal("route_closed")),
             InCall::Pending { ask_id } => {
+                let _settlement = serialization.lock().await;
+                if !session.is_held()
+                    || self.cancel.is_cancelled()
+                    || *self.planes.drain_signal.borrow()
+                {
+                    self.planes.consent.void_grant_intent(&ask_id);
+                } else if let Some(reply) = record.as_ref().filter(|_| holding.is_last()) {
+                    // A joined caller still waiting on this card can cancel it.
+                    // Save detach proof only when the last holder gives it up.
+                    let _ = self.planes.consent.record_website_detach(&expected, reply);
+                }
+                drop(holding);
                 let mut pending = crate::cingulate_client::desk::pending_reply(&ask_id);
                 pending["browser"] = json!("user");
                 pending["input_dispatched"] = json!(false);

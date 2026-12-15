@@ -438,6 +438,56 @@ fn admission<'a>(
 }
 
 impl ConsentDesk {
+    /// Called under the session's settlement lock, before a caller joins a
+    /// card. Save even if the bit is already clear: a previous save that
+    /// returned an error may have written a detach confirmation to disk.
+    pub(crate) fn reclaim_website_hold(&self, expected: &RaisedCard) -> Result<RaisedCard, String> {
+        self.set_website_recovery(expected, false)
+    }
+
+    /// Called under the session's settlement lock, when no caller will still
+    /// hold the card. Only the reply to consent.detach can prove this handoff.
+    pub(crate) fn record_website_detach(
+        &self,
+        expected: &RaisedCard,
+        reply: &Record,
+    ) -> Result<(), String> {
+        if reply.elicitation_id != expected.elicitation_id
+            || reply.state != CardState::Pending
+            || !reply.detached
+        {
+            return Err("the site card was not detached".into());
+        }
+        self.set_website_recovery(expected, true).map(|_| ())
+    }
+
+    fn set_website_recovery(
+        &self,
+        expected: &RaisedCard,
+        detached: bool,
+    ) -> Result<RaisedCard, String> {
+        let website = lock(&self.website);
+        let updated = {
+            let mut registry = lock(&self.registry);
+            let card = registry
+                .get_mut(&expected.elicitation_id)
+                .filter(|card| **card == *expected && applicable(card))
+                .ok_or("the pending site offer changed")?;
+            card.lifecycle.user_browser_detached = detached;
+            card.clone()
+        };
+        if let Err(error) = self.save_with_website(&website) {
+            if let Some(card) = lock(&self.registry)
+                .get_mut(&expected.elicitation_id)
+                .filter(|card| **card == updated)
+            {
+                card.lifecycle.user_browser_detached = expected.lifecycle.user_browser_detached;
+            }
+            return Err(error);
+        }
+        Ok(updated)
+    }
+
     /// Count all the request's possible identities as pending before Cingulate
     /// sees it, even though its remote ID is not yet known.
     pub(crate) fn begin_website_raise(
@@ -625,6 +675,7 @@ impl ConsentDesk {
         consumed.lifecycle.answer_choice = Some(choice.into());
         consumed.lifecycle.settled_at_ms = answered_at;
         consumed.lifecycle.ack_owed = drained;
+        consumed.lifecycle.user_browser_detached = false;
         drop(registry);
         if let Err(error) = self.save_with_website(&website) {
             let mut registry = lock(&self.registry);

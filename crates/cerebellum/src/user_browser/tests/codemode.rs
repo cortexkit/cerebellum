@@ -925,6 +925,12 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
         script.methods(),
         [wire::CONSENT_REQUEST, wire::CONSENT_DETACH]
     );
+    let saved = crate::cingulate_client::desk::RegistryStore::load(&FileRegistryStore::new(
+        fixture.registry.join("registry.json"),
+    ))
+    .unwrap();
+    assert!(saved[0].lifecycle.user_browser_detached);
+    assert!(saved[0].lifecycle.user_browser_grant.is_some());
     for scope in script.scopes() {
         assert_eq!(scope.scope_ref, "card-tests");
     }
@@ -1328,6 +1334,41 @@ async fn a_run_route_goodbye_cancels_its_hanging_plan_and_keeps_the_heads_claims
         started.replies.try_recv().is_err(),
         "a closed route got a reply"
     );
+}
+
+#[tokio::test]
+async fn a_codemode_site_answer_that_beats_detach_does_not_prove_recovery() {
+    let script = ScriptedCingulate::new();
+    let fixture = Fixture::scripted(&script);
+    bind_run(&fixture, true).await;
+    let id = "el_site_settled";
+    script
+        .then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":id})),
+        )
+        .then(
+            wire::CONSENT_DETACH,
+            Reply::Result(json!({"elicitation_id":id,
+            "state":"answered","answered_choice_id":"allow_30m"})),
+        );
+    let open = json!({"browser":"user","action":"open_tab","url":"https://example.com/start"});
+    let held = fixture
+        .finish(start_run(&fixture, open, Some("settled-card")))
+        .await;
+    assert_eq!(held["held"]["detail"]["ask_id"], id, "{held}");
+    let live = fixture.planes.consent.raised(id).unwrap();
+    assert!(
+        live.lifecycle.user_browser_grant.is_some(),
+        "the live drain can still settle it"
+    );
+    let saved = crate::cingulate_client::desk::RegistryStore::load(&FileRegistryStore::new(
+        fixture.registry.join("registry.json"),
+    ))
+    .unwrap();
+    assert_eq!(saved[0].elicitation_id, id);
+    assert!(!saved[0].lifecycle.user_browser_detached);
+    assert!(saved[0].lifecycle.user_browser_grant.is_none());
 }
 
 #[tokio::test]
