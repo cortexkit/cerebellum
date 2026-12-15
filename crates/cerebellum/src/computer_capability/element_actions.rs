@@ -50,6 +50,7 @@ use super::action_effects::{append_lines, ActionEffects};
 use super::audit_thread;
 use super::cursor::{Arrival, BadgeWatch, Landing};
 use super::press_reply_windows::{certify_press_reply_windows, quiet_reply_window_change};
+use crate::action_result_line::Line;
 use crate::computer_grants::{ConsentContext, ConsentRefusal, GrantAdmission};
 use crate::management::ManagementPlane;
 use crate::CancelHandle;
@@ -57,6 +58,34 @@ use cerebellum_core::config::AppUse;
 
 /// How often the state is re-read while waiting for an action's effect.
 const SETTLE_POLL: Duration = Duration::from_millis(50);
+
+pub(super) fn add_effect_result_line(capability: ComputerCapability, reply: &mut Value) {
+    use ComputerCapability::{Keys, PressElement, PressPoint, Type, WriteText};
+    if !matches!(
+        capability,
+        Keys | PressElement | PressPoint | Type | WriteText
+    ) {
+        return;
+    }
+    let line = match (reply["outcome"].as_str(), reply["effect_status"].as_str()) {
+        (_, Some("not_dispatched")) => Line::NotSent,
+        (Some("dispatch_outcome_unknown"), _) => Line::MaybeSent,
+        (Some("completed"), Some("effect_observed")) if matches!(capability, WriteText | Type) => {
+            Line::TextConfirmed
+        }
+        (Some("delivery_unconfirmed"), Some("no_effect_observed")) => Line::NoEffect,
+        (Some("delivery_unconfirmed"), _) => Line::Unconfirmed,
+        (Some("restore_failed"), _)
+            if matches!(capability, Type | Keys)
+                && (reply["detail"]["dispatched"] == true
+                    || reply["posts_returned"].as_u64().unwrap_or_default() > 0) =>
+        {
+            Line::Unconfirmed
+        }
+        _ => return,
+    };
+    line.prepend(reply);
+}
 
 /// The longest an action waits for its effect to show before taking the
 /// diff, from the row's own settle bound. A row that declares none (keys)
@@ -923,6 +952,7 @@ where
     held_refusal: Option<(String, String)>,
     hold_refusals: bool,
     pub(super) effects: ActionEffects,
+    toggle: Option<ToggleReadback>,
     #[cfg(windows)]
     windows_background_restore_admitted: bool,
 }
@@ -950,6 +980,7 @@ where
             held_refusal: None,
             hold_refusals: false,
             effects: ActionEffects::default(),
+            toggle: None,
             #[cfg(windows)]
             windows_background_restore_admitted: false,
         }
@@ -1217,6 +1248,7 @@ pub(crate) fn press_blocking<R, T, S>(
     element_id: &str,
     handle: &ElementHandle,
     imaged_window: Option<ImagedWindow>,
+    fronted_baseline: Option<&dyn Fn() -> Option<bool>>,
 ) -> Value
 where
     R: Redactor + Send + 'static,
@@ -1244,6 +1276,19 @@ where
             return reply;
         }
     };
+    let toggle = (action != "AXShowMenu" && is_toggle(&facts)).then(|| {
+        if let Some(baseline) = fronted_baseline {
+            // Don't add a live query between the fronting bracket's last
+            // person check and dispatch. The watched settle reads it after.
+            ToggleReadback {
+                before: baseline(),
+                remaining: settle_bound(ComputerCapability::WriteText),
+                result: Line::Unconfirmed,
+            }
+        } else {
+            ToggleReadback::before(source, grant, handle)
+        }
+    });
     // Read just before dispatch, after the checks above: an action on an
     // element the application reports disabled does nothing, and saying so is
     // better than a completed reply with no effect. An unreadable state is
@@ -1336,7 +1381,97 @@ where
     if journal.outcome(token, outcome).is_err() {
         return audit_unavailable_reply(true);
     }
+    if outcome == "completed" {
+        journal.toggle = toggle;
+    }
     reply
+}
+
+fn is_toggle(facts: &ElementFacts) -> bool {
+    matches!(
+        facts.role.as_deref(),
+        Some("AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXToggle")
+    ) || matches!(facts.subrole.as_deref(), Some("AXSwitch" | "AXToggle"))
+}
+
+fn settled_toggle_value(read: &SessionRead, element_id: &str) -> Option<bool> {
+    let mut nodes: Vec<_> = read.roots.iter().collect();
+    while let Some(node) = nodes.pop() {
+        if node.element_id.as_deref() == Some(element_id) {
+            return node.description.toggle_value;
+        }
+        nodes.extend(&node.children);
+    }
+    None
+}
+
+struct ToggleReadback {
+    before: Option<bool>,
+    remaining: Duration,
+    result: Line,
+}
+
+impl ToggleReadback {
+    fn before(source: &dyn AppStateSource, grant: &ProcessGrant, handle: &ElementHandle) -> Self {
+        let bound = settle_bound(ComputerCapability::WriteText);
+        let start = Instant::now();
+        let before = source.toggle_value(grant, handle, bound);
+        Self {
+            before,
+            remaining: bound.saturating_sub(start.elapsed()),
+            result: Line::Unconfirmed,
+        }
+    }
+
+    fn confirm(
+        &mut self,
+        source: &dyn AppStateSource,
+        grant: &ProcessGrant,
+        handle: &ElementHandle,
+        bound: Duration,
+        mut stopped: impl FnMut() -> bool,
+    ) {
+        let mut last = None;
+        let changed = poll_readback(Instant::now() + self.remaining.min(bound), |remaining| {
+            if stopped() {
+                last = None;
+                return Some(None);
+            }
+            if remaining.is_zero() {
+                return Some(None);
+            }
+            last = source.toggle_value(grant, handle, remaining);
+            if stopped() {
+                last = None;
+                return Some(None);
+            }
+            match (self.before, last) {
+                (Some(before), Some(after)) if before != after => Some(Some(after)),
+                (None, _) => Some(None),
+                _ => None,
+            }
+        })
+        .flatten();
+        self.result = match changed {
+            Some(true) => Line::ToggleOn,
+            Some(false) => Line::ToggleOff,
+            None if last.is_some() && self.before == last => Line::ToggleUnchanged,
+            None => Line::Unconfirmed,
+        };
+    }
+}
+
+fn poll_readback<T>(deadline: Instant, mut read: impl FnMut(Duration) -> Option<T>) -> Option<T> {
+    loop {
+        if let Some(result) = read(deadline.saturating_duration_since(Instant::now())) {
+            return Some(result);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep(SETTLE_POLL.min(deadline - now));
+    }
 }
 
 /// The byte offset in `text` of a position counted in UTF-16 code units, the
@@ -1500,17 +1635,11 @@ where
     let settle_started = Instant::now();
     let deadline = settle_started + readback_bound;
     let confirmed = written.is_ok()
-        && loop {
+        && poll_readback(deadline, |_| {
             journal.effects.sample(source, grant);
-            if matches!(source.text_value(handle), Ok(Some(after)) if after == expected) {
-                break true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                break false;
-            }
-            std::thread::sleep(SETTLE_POLL.min(deadline - now));
-        };
+            matches!(source.text_value(handle), Ok(Some(after)) if after == expected).then_some(())
+        })
+        .is_some();
     #[cfg(all(test, target_os = "linux"))]
     if let Some(timing) = timing {
         timing.lock().unwrap().settle = written.is_ok().then(|| settle_started.elapsed());
@@ -1941,31 +2070,52 @@ pub(crate) fn add_diff_view(
     reply: &mut Value,
     settled: Option<&SettledView>,
     view: &super::StateView,
-) {
+) -> Line {
     let Some(settled) = settled else {
         reply[STATE_TEXT_FIELD] = json!(DIFF_UNREADABLE);
         reply["unreadable_subtrees"] = json!(1);
-        return;
+        return Line::Unconfirmed;
     };
     let observed = &settled.read;
-    use cerebellum_computer::app_state::render::{render_change_report, render_diff, StateHeader};
-    let rendered = render_change_report(
+    use cerebellum_computer::app_state::render::{
+        render_change_report_with_reserve, render_diff, StateHeader,
+    };
+    let narrowed = view.zoom.is_some() || !view.roles.is_empty() || view.text.is_some();
+    let reserved = if matches!(
+        reply["outcome"].as_str(),
+        Some("completed" | "delivery_unconfirmed" | "dispatch_outcome_unknown" | "restore_failed")
+    ) {
+        Line::MaybeSent.bytes()
+            + if narrowed {
+                CHANGE_UNCONFIRMED.len()
+            } else if settled.empty_diff == EmptyDiff::PressedElementChanged {
+                PRESSED_ELEMENT_CHANGED.len()
+            } else {
+                0
+            }
+    } else {
+        0
+    };
+    let rendered = render_change_report_with_reserve(
         &StateHeader {
             app_name: "Application state",
             focused_element_id: observed.focused_element_id.as_deref(),
         },
         observed,
         &view.request(),
+        reserved,
     );
     reply["state_report"] = json!(rendered.kind);
     if view.zoom.is_some() {
         reply["zoom_found"] = json!(rendered.zoom_found);
     }
     let mut text = rendered.text;
+    let mut changed = rendered.kind == "replacement" || !narrowed && rendered.kind != "diff";
     if rendered.kind == "diff" {
         // "No change seen" is a claim that the read after the action equals
         // the read before it; it stays only where the settle confirmed that.
         let empty = text.starts_with(NO_CHANGE_SEEN);
+        changed = !empty;
         match (settled.empty_diff, empty) {
             (EmptyDiff::Confirmed, _) => {}
             (EmptyDiff::Unconfirmed, true) => {
@@ -1977,7 +2127,7 @@ pub(crate) fn add_diff_view(
             (EmptyDiff::PressedElementChanged, false) => text.push_str(PRESSED_ELEMENT_CHANGED),
             (EmptyDiff::Unconfirmed, false) => {}
         }
-    } else if view.zoom.is_some() || !view.roles.is_empty() || view.text.is_some() {
+    } else if narrowed {
         // A requested slice can hide every changed line. Use the same settled
         // read as the ordinary diff, not another read or just the matches.
         let diff = render_diff(
@@ -1992,6 +2142,7 @@ pub(crate) fn add_diff_view(
                 EmptyDiff::PressedElementChanged => PRESSED_ELEMENT_CHANGED.to_string(),
             }
         } else {
+            changed = true;
             // Count change lines, including those omitted by the diff cap,
             // but not the focused-element footer or the cap disclosure.
             let changed = diff
@@ -2026,6 +2177,13 @@ pub(crate) fn add_diff_view(
         reply["focused_element_id"] = json!(focused);
     }
     reply["unreadable_subtrees"] = json!(observed.unreadable_subtrees);
+    if changed || settled.empty_diff == EmptyDiff::PressedElementChanged {
+        Line::AppChanged
+    } else if settled.empty_diff == EmptyDiff::Confirmed {
+        Line::NoEffect
+    } else {
+        Line::Unconfirmed
+    }
 }
 
 /// Whether an element action's `target` names the application the element
@@ -2207,6 +2365,7 @@ where
         // Whether any step's own settle left its effect unconfirmed: the
         // combined diff below can then not claim that nothing changed either.
         let mut step_empty_diff = EmptyDiff::Confirmed;
+        let mut single_line = None;
         // A batch brings its application forward at most once: the step that
         // needs it fronts, presses the rest of the batch with the application
         // in front, and makes one restore decision after the last of them.
@@ -2262,6 +2421,9 @@ where
             if done.ending.is_some() {
                 batch_ending = done.ending;
             }
+            if parsed.element_ids.len() == 1 {
+                single_line = done.line;
+            }
             for line in done.effects {
                 if !effects.contains(&line) {
                     effects.push(line);
@@ -2298,6 +2460,7 @@ where
             }
             index = steps.len();
         }
+        let mut combined_line = Line::Unconfirmed;
         if acted {
             if unreadable {
                 add_diff_view(&mut reply, None, &parsed.view);
@@ -2316,7 +2479,7 @@ where
                 } else {
                     step_empty_diff
                 };
-                add_diff_view(
+                combined_line = add_diff_view(
                     &mut reply,
                     Some(&SettledView {
                         read: combined,
@@ -2332,9 +2495,19 @@ where
             reply["fronting"] = fronting;
         }
         if let Some(ending) = &batch_ending {
+            if reply["outcome"] == "dispatch_outcome_unknown" && ending.restore_failed() {
+                Line::MaybeSent.prepend(&mut reply);
+            }
+        }
+        let line =
+            (reply["outcome"] == "completed").then_some(single_line.unwrap_or(combined_line));
+        if let Some(ending) = &batch_ending {
             ending.apply(&mut reply);
         }
         append_lines(&mut reply, &effects);
+        if let Some(line) = line {
+            line.prepend(&mut reply);
+        }
         reply
     }
 
@@ -3312,7 +3485,7 @@ where
         );
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
-        let (mut reply, effects) = tokio::task::spawn_blocking(move || {
+        let (mut reply, effects, line) = tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
             let _scope = AccessibilityReadScope::new(grant.pid, reads);
             let mut journal = ElementJournal::new(audit, identity.clone(), capability, &grant);
@@ -3343,12 +3516,19 @@ where
                     &element_id,
                     &handle,
                     imaged_window,
+                    None,
                 )
             });
             if gate.refused_for_end() {
                 reply = cancelled_before_dispatch_reply();
             }
+            let mut line = None;
             let observed = if reply["outcome"] == "completed" {
+                if let Some(toggle) = journal.toggle.as_mut() {
+                    toggle.confirm(source.as_ref(), &grant, &handle, Duration::MAX, || {
+                        work.stopped()
+                    });
+                }
                 let observed = settle_and_observe_view(
                     source.as_ref(),
                     &sessions,
@@ -3367,13 +3547,20 @@ where
                     }),
                     Some(&mut journal.effects),
                 );
-                add_diff_view(&mut reply, observed.as_ref(), &view);
+                let diff_line = add_diff_view(&mut reply, observed.as_ref(), &view);
+                line = Some(
+                    journal
+                        .toggle
+                        .as_ref()
+                        .map_or(diff_line, |toggle| toggle.result),
+                );
                 observed
             } else {
                 None
             };
             if journal.finish().is_err() {
                 reply = audit_unavailable_reply(true);
+                line = None;
             } else if view.zoom.is_none() && view.roles.is_empty() && view.text.is_none() {
                 if let Some(observed) = &observed {
                     certify_press_reply_windows(
@@ -3387,15 +3574,16 @@ where
                     );
                 }
             }
-            (reply, journal.effects.lines)
+            (reply, journal.effects.lines, line)
         })
         .await
-        .unwrap_or_else(|_| (audit_unavailable_reply(true), Vec::new()));
+        .unwrap_or_else(|_| (audit_unavailable_reply(true), Vec::new(), None));
         if let Some(front) = foreground {
             front.fronting.apply(&mut reply);
         }
         PressDone {
             effects,
+            line,
             ..PressDone::alone(reply)
         }
     }
@@ -3410,6 +3598,7 @@ use fronted_press::{FrontedEnding, FrontedPress, PressStep};
 struct PressDone {
     reply: Value,
     effects: Vec<String>,
+    line: Option<Line>,
     /// The replies of the later batch steps the fronted run attempted, in
     /// order; empty for a press that ran alone.
     later: Vec<Value>,
@@ -3423,6 +3612,7 @@ impl PressDone {
         Self {
             reply,
             effects: Vec::new(),
+            line: None,
             later: Vec::new(),
             ending: None,
         }
@@ -3431,10 +3621,17 @@ impl PressDone {
     /// The reply of a press that is the whole action.
     fn into_reply(self) -> Value {
         let mut reply = self.reply;
+        let mut line = self.line;
         if let Some(ending) = &self.ending {
+            if reply["outcome"] == "dispatch_outcome_unknown" && ending.restore_failed() {
+                line = Some(Line::MaybeSent);
+            }
             ending.apply(&mut reply);
         }
         append_lines(&mut reply, &self.effects);
+        if let Some(line) = line {
+            line.prepend(&mut reply);
+        }
         reply
     }
 }
@@ -3592,7 +3789,7 @@ mod tests {
         let mut journal =
             ElementJournal::new(token, identity, ComputerCapability::PressElement, &grant);
         let handle: ElementHandle = Arc::new(FixtureElementToken(1));
-        let reply = press_blocking(source, &mut journal, &grant, "e1", &handle, None);
+        let reply = press_blocking(source, &mut journal, &grant, "e1", &handle, None, None);
         journal.finish().unwrap();
         reply
     }

@@ -32,6 +32,7 @@ pub(super) async fn readback(
     destinations: &BTreeMap<String, InvocationGrant>,
     reply: &mut Value,
 ) {
+    let input_sent = reply["outcome"] == "ok" && reply["input_dispatched"] == true;
     let outline = {
         let state = context.target().state();
         state
@@ -70,13 +71,14 @@ pub(super) async fn readback(
     }
     .await;
     let Ok((landed, grant)) = ready else {
-        action_report::add_to_reply(reply, None, false);
+        action_report::add_to_reply(reply, None, false, input_sent);
         return;
     };
     let settled = observe(context, tab, &landed).await.unwrap_or(false);
     let read = Readback {
         before: outline,
         navigated: before.committed.loader_id != landed.committed.loader_id,
+        input_sent,
     };
     let read_args = json!({"max_bytes":cerebellum_computer::app_state::render::MAX_DIFF_BYTES});
     let page = READBACK
@@ -85,5 +87,5 @@ pub(super) async fn readback(
             capture(context, tab, &read_args, &landed, grant, None),
         )
         .await;
-    action_report::add_to_reply(reply, page.as_ref().ok(), settled);
+    action_report::add_to_reply(reply, page.as_ref().ok(), settled, input_sent);
 }

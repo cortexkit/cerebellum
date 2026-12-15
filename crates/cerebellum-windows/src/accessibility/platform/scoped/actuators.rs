@@ -8,6 +8,31 @@ const IID_SELECTION_ITEM: GUID = GUID::from_u128(0xa8efa66a_0fda_421a_9194_38021
 const IID_EXPAND_COLLAPSE: GUID = GUID::from_u128(0x619be086_1f4e_4ee4_bafa_210128738730);
 
 impl ScopedUia {
+    /// Read the live check state or, for a selection item, its selection state.
+    /// A mixed toggle is neither on nor off.
+    pub fn current_toggle(&self, element: &UiaElementRef) -> Result<Option<bool>, Failure> {
+        if let Some(toggle) = self.pattern(element, UIA_TogglePatternId, Some(&IID_TOGGLE))? {
+            self.prepare()?;
+            // Slot 4 is IUIAutomationTogglePattern::get_CurrentToggleState.
+            return Ok(match self.source.element_i32(&toggle, 4)? {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            });
+        }
+        let Some(item) = self.pattern(
+            element,
+            UIA_SelectionItemPatternId,
+            Some(&IID_SELECTION_ITEM),
+        )?
+        else {
+            return Ok(None);
+        };
+        self.prepare()?;
+        // Slot 6 is IUIAutomationSelectionItemPattern::get_CurrentIsSelected.
+        self.source.element_bool(&item, 6).map(Some)
+    }
+
     pub fn invoke_at<E: From<Failure>>(
         &self,
         window: u32,

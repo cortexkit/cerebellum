@@ -745,7 +745,7 @@ async fn computer_type_reports_pid_structural_and_unconfirmed_delivery() {
             "target_fronted": false,
             "effect_status": "effect_indeterminate",
             "state_report": "diff",
-            "state_text": "No change seen since the last read.\n",
+            "state_text": "Sent, but not confirmed. Read the state before you try again; trying again may do it twice.\nNo change seen since the last read.\n",
             "unreadable_subtrees": 0,
         })
     );
@@ -2568,6 +2568,13 @@ async fn route_summaries_reach_the_journal_not_the_wire_on_success_and_auth_fail
 /// zero count.
 fn assert_not_dispatched(reply: &Value) {
     assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    assert_eq!(
+        reply["state_text"]
+            .as_str()
+            .and_then(|text| text.lines().next()),
+        Some("Not sent: nothing reached the app. You can try again."),
+        "{reply}"
+    );
     assert_eq!(reply["posts_returned"], 0, "{reply}");
 }
 

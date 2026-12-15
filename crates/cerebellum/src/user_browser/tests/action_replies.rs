@@ -41,6 +41,11 @@ async fn user_click_reports_checkbox_changes_and_masks_field_values() {
     assert_eq!(read["input_dispatched"], true, "{read}");
     assert_eq!(read["state_report"], "diff", "{read}");
     let text = read["state_text"].as_str().unwrap();
+    assert_eq!(
+        text.lines().next(),
+        Some("Sent; the page changed (see below)."),
+        "{read}"
+    );
     assert!(
         text.lines().any(|line| line.starts_with('~')
             && line.contains(&format!("{target} checkbox (checked) Newsletter"))),
@@ -55,6 +60,14 @@ async fn user_click_reports_checkbox_changes_and_masks_field_values() {
     click["snapshot_id"] = read["snapshot_id"].clone();
     let (again, _) = fixture.call(1, click, "allow_30m").await;
     assert_eq!(again["input_dispatched"], true, "{again}");
+    assert_eq!(
+        again["state_text"]
+            .as_str()
+            .and_then(|text| text.lines().next()),
+        Some("Sent; no change on the page yet. Read the page before you try again."),
+        "{again}"
+    );
+    println!("{read}\n{again}");
 }
 
 #[tokio::test]
@@ -77,7 +90,7 @@ async fn user_click_reports_a_new_dialog_then_replaces_the_outline_on_navigation
     let text = opened["state_text"].as_str().unwrap();
     assert!(
         text.lines()
-            .next()
+            .nth(1)
             .unwrap()
             .contains("dialog (modal) Confirm changes"),
         "{opened}"
@@ -96,7 +109,7 @@ async fn user_click_reports_a_new_dialog_then_replaces_the_outline_on_navigation
     assert!(landed["state_text"]
         .as_str()
         .unwrap()
-        .starts_with("State replaced:\n"));
+        .starts_with("Sent; the page changed (see below).\nState replaced:\n"));
     assert!(landed["state_text"]
         .as_str()
         .unwrap()

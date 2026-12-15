@@ -1,4 +1,5 @@
 use super::*;
+use crate::action_result_line::Line;
 use crate::browser::keys::Key;
 
 pub(super) const NATIVE_SELECT_METHOD: &str = "Extension.chooseNativeOption";
@@ -18,6 +19,11 @@ pub(super) async fn input(
             // the requested text. Do not discourage a retry as if insertion ran.
             reply["outcome"] = json!("outcome_unknown");
             reply["remedy"] = json!("The requested text was not sent. Focus or caret input may have taken effect. Take a fresh read before deciding whether to retry typing.");
+        } else {
+            reply = dispatched_outcome(reply);
+            if reply["outcome"] == "outcome_unknown" && reply["input_dispatched"] == true {
+                Line::Unconfirmed.prepend(&mut reply);
+            }
         }
         reply
     })

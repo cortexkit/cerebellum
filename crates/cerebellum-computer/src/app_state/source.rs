@@ -58,6 +58,18 @@ pub enum ElementValue {
     Other,
 }
 
+impl ElementValue {
+    /// Interpret a value as on or off only after its role has been established.
+    pub fn as_toggle(&self) -> Option<bool> {
+        match *self {
+            Self::Boolean(value) => Some(value),
+            Self::Number(0.0) => Some(false),
+            Self::Number(1.0) => Some(true),
+            _ => None,
+        }
+    }
+}
+
 /// One element as the platform reader saw it, with its descendants.
 #[derive(Debug, Clone)]
 pub struct RawElement {
@@ -660,6 +672,29 @@ pub trait AppStateSource: Send + Sync {
     /// The element's value when it is text; `Ok(None)` when it has none.
     fn text_value(&self, _element: &ElementHandle) -> Result<Option<String>, ElementActionError> {
         Err(ElementActionError::UnsupportedOnPlatform)
+    }
+
+    /// Read a toggle's live on/off value from the retained element. Mixed or
+    /// missing values are not proof that the control is off.
+    fn toggle_value(
+        &self,
+        target: &ProcessGrant,
+        element: &ElementHandle,
+        timeout: Duration,
+    ) -> Option<bool> {
+        let state = self
+            .read_element_state(
+                target,
+                element,
+                ReadBounds {
+                    max_elements: 1,
+                    max_depth: 0,
+                    timeout,
+                },
+                false,
+            )
+            .ok()?;
+        state.roots.first()?.value.as_toggle()
     }
 
     /// The selection as `(start, length)` in UTF-16 code units; `Ok(None)`

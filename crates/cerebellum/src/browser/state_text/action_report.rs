@@ -1,6 +1,7 @@
 use super::{
     render_with_presentation, AxRecord, Line, NodeFacts, RenderInput, RenderedState, Tree,
 };
+use crate::action_result_line::Line as ResultLine;
 use cerebellum_computer::app_state::render::MAX_DIFF_BYTES;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -46,6 +47,7 @@ impl Outline {
 pub(crate) struct Readback {
     pub(crate) before: Option<Arc<Outline>>,
     pub(crate) navigated: bool,
+    pub(crate) input_sent: bool,
 }
 
 tokio::task_local! {
@@ -66,16 +68,22 @@ pub(crate) fn render(
     );
     let rendered = READBACK
         .try_with(|read| {
+            let cap = MAX_DIFF_BYTES
+                - if read.input_sent {
+                    ResultLine::PageUnchanged.bytes()
+                } else {
+                    0
+                };
             let replacement = read.navigated
                 || read
                     .before
                     .as_ref()
                     .is_some_and(|before| before.loader != loader);
             match (&read.before, replacement) {
-                (Some(before), false) => changes(before, &after),
+                (Some(before), false) => changes(before, &after, cap),
                 _ => {
                     let prefix = if replacement { REPLACEMENT } else { CURRENT };
-                    let cap = MAX_DIFF_BYTES - prefix.len();
+                    let cap = cap - prefix.len();
                     let bounded = RenderInput {
                         max_bytes: cap,
                         ..*input
@@ -95,7 +103,7 @@ fn line_id(line: &Line) -> Option<&str> {
     line.refs.iter().any(|id| id == word).then_some(word)
 }
 
-fn changes(before: &Outline, after: &Outline) -> RenderedState {
+fn changes(before: &Outline, after: &Outline, cap: usize) -> RenderedState {
     let by_id = |outline: &Outline| {
         outline
             .lines
@@ -129,7 +137,7 @@ fn changes(before: &Outline, after: &Outline) -> RenderedState {
         };
         let indent = line.depth * 2;
         let len = 3 + indent + body.len();
-        if text.len() + len + TRUNCATED.len() > MAX_DIFF_BYTES {
+        if text.len() + len + TRUNCATED.len() > cap {
             cut_bytes += len;
             cut_lines += 1;
             return;
@@ -192,16 +200,30 @@ fn consume(occurrences: &mut HashMap<&str, usize>, text: &str) -> bool {
     }
 }
 
-pub(crate) fn add_to_reply(reply: &mut Value, page: Option<&Value>, settled: bool) {
+pub(crate) fn add_to_reply(
+    reply: &mut Value,
+    page: Option<&Value>,
+    settled: bool,
+    input_sent: bool,
+) {
     mark_settlement(reply, settled);
     let Some(page) = page else {
         reply["state_text"] =
             json!("The page could not be read after input. Take a snapshot before acting again.\n");
+        if input_sent {
+            ResultLine::PageUnchanged.prepend(reply);
+        }
         return;
     };
     let Some(text) = page["state_text"].as_str() else {
+        if input_sent {
+            ResultLine::PageUnchanged.prepend(reply);
+        }
         return;
     };
+    let change = text.starts_with(REPLACEMENT)
+        || text.starts_with(['+', '~', '-'])
+        || text.starts_with(TRUNCATED);
     reply["state_report"] = json!(if text.starts_with(REPLACEMENT) {
         "replacement"
     } else if text.starts_with(CURRENT) {
@@ -213,6 +235,14 @@ pub(crate) fn add_to_reply(reply: &mut Value, page: Option<&Value>, settled: boo
     reply["snapshot_id"] = page["snapshot_id"].clone();
     reply["truncated"] = page["truncated"].clone();
     reply["refs_truncated"] = page["refs_truncated"].clone();
+    if input_sent {
+        if change {
+            ResultLine::PageChanged
+        } else {
+            ResultLine::PageUnchanged
+        }
+        .prepend(reply);
+    }
 }
 
 pub(crate) fn mark_settlement(reply: &mut Value, settled: bool) {
