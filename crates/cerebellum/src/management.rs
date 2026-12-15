@@ -537,6 +537,8 @@ pub struct ManagementPlane {
     unreached_profile_root_rebinds: SyncMutex<BTreeMap<String, String>>,
     #[cfg(windows)]
     refused_profile_root_rebinds: SyncMutex<BTreeMap<String, Value>>,
+    #[cfg(all(windows, test))]
+    test_windows_rebind_store: Option<std::path::PathBuf>,
 }
 
 /// What a consent question settled by `ask_id` is reported as on the next
@@ -874,6 +876,8 @@ impl ManagementPlane {
             unreached_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
             #[cfg(windows)]
             refused_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
+            #[cfg(all(windows, test))]
+            test_windows_rebind_store: None,
         }
     }
 
@@ -1908,12 +1912,7 @@ impl ManagementPlane {
         can_raise_card: bool,
     ) -> (Value, Option<Question>) {
         #[cfg(windows)]
-        if let Some(reply) = self
-            .refused_profile_root_rebinds
-            .lock()
-            .unwrap()
-            .remove(conversation_key)
-        {
+        if let Some(reply) = self.take_windows_rebind_refusal(conversation_key) {
             return (reply, None);
         }
         let lifecycle = match self.profile_lifecycle_for_rebind() {

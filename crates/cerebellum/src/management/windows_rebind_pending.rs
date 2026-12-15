@@ -1,12 +1,16 @@
 //! Windows rebind authority kept beside the raised-card registry, not in the card.
 
-use super::{ManagementPlane, PendingProfileRootRebind, PreparedConsent, Question};
+use super::{
+    rebind_refusal_reply, ManagementPlane, PendingProfileRootRebind, PreparedConsent, Question,
+};
+use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{Apply, Ending, RaisedCard};
 use crate::profile::RebindRefusal;
 use crate::windows_launch::data_root::DataRootError;
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
 use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
@@ -14,8 +18,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 const DIRECTORY: &str = "windows-profile-root-rebind-pending";
-pub(crate) const FORMAT: DurableFormat = DurableFormat::new(DIRECTORY, 1);
-const MAX_PREVIEW_BYTES: u64 = 64 * 1024;
+pub(crate) const FORMAT: DurableFormat = DurableFormat::new(DIRECTORY, 2);
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const NO_DEADLINE: u64 = u64::MAX;
 const PREVIEW_FILE: &str = "pending.json";
 const QUARANTINE_FILE: &str = "pending.quarantined";
@@ -23,6 +27,21 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 const READ_RETRIES: usize = 3;
 const READ_RETRY_DELAY: Duration = Duration::from_millis(20);
 static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+mod refusals;
+
+fn is_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn raised_conversation(card: &RaisedCard) -> Option<String> {
+    let (tuple, digest) = card.subject.rsplit_once(':')?;
+    if card.kind != CardKind::ProfileReidentification || !is_digest(digest) {
+        return None;
+    }
+    let (kind, conversation): (String, String) = serde_json::from_str(tuple).ok()?;
+    (kind == "profile_reidentification").then_some(conversation)
+}
 
 pub(super) fn open_refusal(error: DataRootError) -> RebindRefusal {
     match error {
@@ -100,7 +119,7 @@ impl Store {
     fn read(held: &HeldRoot) -> io::Result<Option<SavedPreview>> {
         let name = OsStr::new(PREVIEW_FILE);
         let read = (|| {
-            let bytes = held.read_bounded_file(name, MAX_PREVIEW_BYTES)?;
+            let bytes = held.read_bounded_file(name, MAX_RECORD_BYTES)?;
             let entry: SavedPreview = serde_json::from_slice(&bytes)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             if entry.version != FORMAT.version {
@@ -127,18 +146,20 @@ impl Store {
         if !entry.is_live(now) {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let bytes = serde_json::to_vec(entry)?;
-        if bytes.len() as u64 > MAX_PREVIEW_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         let _slot = STORE_LOCK.lock().unwrap();
         let held = self.open(true)?;
-        let path = self.path();
-        FormatFloor::governing(&path)
+        self.write(&held, OsStr::new(PREVIEW_FILE), entry)
+    }
+
+    fn write(&self, held: &HeldRoot, name: &OsStr, entry: &impl Serialize) -> io::Result<()> {
+        let bytes = serde_json::to_vec(entry)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        FormatFloor::governing(&self.path())
             .raise(FORMAT)
             .map_err(io::Error::other)?;
-        held.stage_private_file(OsStr::new(PREVIEW_FILE), &bytes)?
-            .publish()
+        held.stage_private_file(name, &bytes)?.publish()
     }
 
     fn sweep(&self, now: u64, cards: Option<&[RaisedCard]>) {
@@ -153,9 +174,7 @@ impl Store {
                         && name.ends_with(".tmp")
                     {
                         let _ = held.remove_file_no_follow(&entry.name);
-                    } else if name.strip_suffix(".json").is_some_and(|stem| {
-                        stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    }) {
+                    } else if name.strip_suffix(".json").is_some_and(is_digest) {
                         // Former per-card files are not live once the root has one slot.
                         Self::quarantine(&held, &entry.name);
                     }
@@ -172,6 +191,7 @@ impl Store {
                 let _ = held.remove_file_no_follow(OsStr::new(PREVIEW_FILE));
             }
         }
+        refusals::sweep(&held, now);
     }
 
     fn has_live(&self, card: &RaisedCard, now: u64) -> bool {
@@ -218,7 +238,10 @@ impl Store {
         // Consume the approval before changing the registry so normal process
         // recovery does not have to rely on the registry generation changing.
         held.remove_file_no_follow(name)?;
-        Ok(entry.is_live(now).then_some(entry))
+        if !entry.before_deadline(now) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok((entry.raised_at_ms <= now).then_some(entry))
     }
 
     fn quarantine(held: &HeldRoot, name: &OsStr) {
@@ -227,14 +250,63 @@ impl Store {
 }
 
 impl ManagementPlane {
-    pub(crate) fn uses_saved_windows_rebind(
+    pub(crate) fn uses_saved_windows_rebind(&self, kind: CardKind) -> bool {
+        if kind != CardKind::ProfileReidentification {
+            return false;
+        }
+        #[cfg(test)]
+        if self.test_windows_rebind_store.is_some() {
+            return true;
+        }
+        !self.isolated_storage && self.profile_lifecycle.is_none() && crate::browser_build_admits()
+    }
+
+    fn saved_windows_rebind_store(&self) -> io::Result<Store> {
+        #[cfg(test)]
+        if let Some(path) = &self.test_windows_rebind_store {
+            return Ok(Store(path.clone()));
+        }
+        Store::production()
+    }
+
+    pub(super) fn take_windows_rebind_refusal(&self, conversation: &str) -> Option<Value> {
+        if let Some(reply) = self
+            .refused_profile_root_rebinds
+            .lock()
+            .unwrap()
+            .remove(conversation)
+        {
+            return Some(reply);
+        }
+        if !self.uses_saved_windows_rebind(CardKind::ProfileReidentification) {
+            return None;
+        }
+        self.saved_windows_rebind_store()
+            .and_then(|store| store.take_refusal(conversation, crate::wall_clock_ms()))
+            .unwrap_or_else(|error| Some(rebind_refusal_reply(RebindRefusal::Io(error))))
+    }
+
+    fn refuse_windows_rebind(
         &self,
-        kind: crate::cingulate_client::card::CardKind,
-    ) -> bool {
-        kind == crate::cingulate_client::card::CardKind::ProfileReidentification
-            && !self.isolated_storage
-            && self.profile_lifecycle.is_none()
-            && crate::browser_build_admits()
+        store: Option<&Store>,
+        card: &RaisedCard,
+        reply: Value,
+    ) -> Apply {
+        // The stored preview may be corrupt or missing. Attribute the refusal
+        // using the raised card, not unverified bytes from the preview slot.
+        if let Some(conversation) = raised_conversation(card) {
+            if !store.is_some_and(|store| {
+                store
+                    .save_refusal(&conversation, card, &reply, crate::wall_clock_ms())
+                    .is_ok()
+            }) {
+                self.refused_profile_root_rebinds
+                    .lock()
+                    .unwrap()
+                    .insert(conversation, reply);
+            }
+        }
+        Apply::RefusedAtDispatch
     }
 
     pub(crate) fn save_windows_rebind(
@@ -244,7 +316,7 @@ impl ManagementPlane {
         delivered_deadline_ms: Option<u64>,
     ) -> io::Result<()> {
         save_question(
-            &Store::production()?,
+            &self.saved_windows_rebind_store()?,
             card,
             question,
             delivered_deadline_ms,
@@ -254,21 +326,23 @@ impl ManagementPlane {
 
     pub(crate) fn has_saved_windows_rebind(&self, card: &RaisedCard) -> bool {
         self.uses_saved_windows_rebind(card.kind)
-            && Store::production().is_ok_and(|store| store.has_live(card, crate::wall_clock_ms()))
+            && self
+                .saved_windows_rebind_store()
+                .is_ok_and(|store| store.has_live(card, crate::wall_clock_ms()))
     }
 
     pub(crate) fn discard_saved_windows_rebind(&self, card: &RaisedCard) {
         if self.uses_saved_windows_rebind(card.kind) {
-            if let Ok(store) = Store::production() {
+            if let Ok(store) = self.saved_windows_rebind_store() {
                 let _ = store.take(card, crate::wall_clock_ms());
             }
         }
     }
 
     pub(crate) fn settle_saved_windows_rebind(&self, card: &RaisedCard, ending: &Ending) -> Apply {
-        match Store::production() {
+        match self.saved_windows_rebind_store() {
             Ok(store) => self.settle_windows_rebind_at(&store, card, ending, crate::wall_clock_ms),
-            Err(_) => refused_unusable(ending),
+            Err(error) => self.refuse_unusable(None, card, ending, RebindRefusal::Io(error)),
         }
     }
 
@@ -284,13 +358,18 @@ impl ManagementPlane {
             .lock()
             .unwrap()
             .remove(&card.elicitation_id);
-        let Ok(Some(entry)) = pending else {
-            return refused_unusable(ending);
+        let entry = match pending {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                return self.refuse_unusable(Some(store), card, ending, RebindRefusal::RootUnstable)
+            }
+            Err(error) => {
+                return self.refuse_unusable(Some(store), card, ending, RebindRefusal::Io(error))
+            }
         };
         let expires_at_ms = entry.expires_at_ms;
         let before_deadline = || expires_at_ms == NO_DEADLINE || now() < expires_at_ms;
         let pending = entry.pending;
-        let conversation = pending.conversation_key.clone();
         match self.apply_profile_root_rebind_answer(
             &card.elicitation_id,
             pending,
@@ -299,24 +378,21 @@ impl ManagementPlane {
         ) {
             Ok(true) => Apply::Applied,
             Ok(false) => Apply::NoRecord,
-            Err(reply) => {
-                if before_deadline() {
-                    self.refused_profile_root_rebinds
-                        .lock()
-                        .unwrap()
-                        .insert(conversation, reply);
-                }
-                Apply::RefusedAtDispatch
-            }
+            Err(reply) => self.refuse_windows_rebind(Some(store), card, reply),
         }
     }
-}
-
-fn refused_unusable(ending: &Ending) -> Apply {
-    if matches!(ending, Ending::Granted { .. }) {
-        Apply::RefusedAtDispatch
-    } else {
-        Apply::NoRecord
+    fn refuse_unusable(
+        &self,
+        store: Option<&Store>,
+        card: &RaisedCard,
+        ending: &Ending,
+        refusal: RebindRefusal,
+    ) -> Apply {
+        if matches!(ending, Ending::Granted { choice_id } if choice_id == "allow") {
+            self.refuse_windows_rebind(store, card, rebind_refusal_reply(refusal))
+        } else {
+            Apply::NoRecord
+        }
     }
 }
 
@@ -340,8 +416,7 @@ fn save_question(
         .lifecycle
         .raised_at_ms
         .ok_or(io::ErrorKind::InvalidData)?;
-    // Keep the numeric v1 field. MAX means the request was delivered without
-    // an expiry, not a local timeout hidden from the person.
+    // NO_DEADLINE means the request was delivered without an expiry.
     let expires_at_ms = delivered_deadline_ms.unwrap_or(NO_DEADLINE);
     if card.subject != pending.subject() {
         return Err(io::ErrorKind::InvalidData.into());
@@ -376,6 +451,11 @@ pub(crate) mod fixture {
     use std::{fs, path::Path, sync::Arc};
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use subc_protocol::Principal;
+
+    pub(crate) fn with_store(mut plane: ManagementPlane, directory: &Path) -> ManagementPlane {
+        plane.test_windows_rebind_store = Some(directory.join(DIRECTORY));
+        plane
+    }
 
     fn live() -> LiveCall {
         struct Held;
@@ -557,6 +637,35 @@ pub(crate) mod fixture {
         );
         slot.sweep(deadline, Some(&cards));
         assert!(!slot.path().exists());
+    }
+
+    pub(crate) fn assert_refusal_retention(directory: &Path, now: u64) {
+        use super::refusals::{MAX_REFUSALS, RETENTION_MS};
+
+        let slot = Store(directory.join(DIRECTORY));
+        let cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
+            .load()
+            .unwrap();
+        for index in 0..=MAX_REFUSALS {
+            let reply = json!({"outcome":"refused", "reason":"io", "detail": index});
+            slot.save_refusal(&index.to_string(), &cards[0], &reply, now + index as u64)
+                .unwrap();
+        }
+        let refusal_files = || {
+            fs::read_dir(&slot.0)
+                .unwrap()
+                .filter(|entry| {
+                    entry.as_ref().unwrap().path().extension() == Some(OsStr::new("refusal"))
+                })
+                .count()
+        };
+        assert_eq!(refusal_files(), MAX_REFUSALS);
+        assert!(slot.take_refusal("0", now + 33).unwrap().is_none());
+        let reply = slot.take_refusal("1", now + 33).unwrap().unwrap();
+        assert_eq!(reply["detail"], 1);
+        assert!(slot.take_refusal("1", now + 33).unwrap().is_none());
+        slot.sweep(now + RETENTION_MS + MAX_REFUSALS as u64, None);
+        assert_eq!(refusal_files(), 0);
     }
 
     pub(crate) async fn drain(
