@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{io, sync::Arc};
 
 use tokio::{
     task::spawn_blocking,
@@ -9,6 +9,7 @@ use super::{
     call_code,
     generation::Generation,
     records::{AppliedSnapshot, InstalledPackage},
+    removal::DeferredRemovals,
     Failure, Reconciler, COPY_WORKER_BUSY, COPY_WORKER_BUSY_COUNT, DEADLINE, UNAVAILABLE,
 };
 use crate::ability_catalog::{
@@ -58,6 +59,7 @@ impl Reconciler {
         route: &mut dyn CatalogReadRoute,
         generation: &Generation,
         revision: u64,
+        retained: &DeferredRemovals,
         deadline: Instant,
     ) -> Result<
         (
@@ -66,11 +68,15 @@ impl Reconciler {
         ),
         Failure,
     > {
-        let mut packages = BTreeMap::new();
+        let mut packages = retained.clone();
         let mut holds = Vec::new();
         let id = Some(generation.id.as_str());
         let mut reader = CatalogReader::new(route, deadline);
         for (name, entry) in &generation.abilities {
+            // Grants are keyed by name, so a deferred removal must keep the old incarnation.
+            if packages.contains_key(name) {
+                continue;
+            }
             let copies = Arc::clone(&self.copies);
             let pin = entry.pin.clone();
             let (package, hold) = match self

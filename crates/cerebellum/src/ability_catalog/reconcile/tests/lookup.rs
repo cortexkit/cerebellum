@@ -102,9 +102,9 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
     .await
     .unwrap();
     let current_pins = [pin.clone(), dep_pin];
-    run(&install, &active(2, "current", &current_pins, vec![]), "2")
-        .await
-        .unwrap();
+    let mut current = active(2, "current", &current_pins, vec![]);
+    current.generation["active"]["consumers"] = json!(["cerebellum"]);
+    run(&install, &current, "2").await.unwrap();
 
     let (staged, staged_pin) = packages(STAGED, "1.0.0", "staged", true);
     let mut next_pins = current_pins.to_vec();

@@ -10,6 +10,7 @@ mod lookup;
 mod packed_install;
 mod pin_status;
 mod records;
+mod removal_consumers;
 mod stop_use;
 mod use_reports;
 mod watch_triggers;
@@ -208,6 +209,7 @@ pub(crate) async fn apply_card_version(
     let (bytes, entry) = publish_fixture(calendar_fixture(), ROOT, version, incarnation, true);
     let id = format!("generation-{revision}");
     let mut route = active(revision, &id, &[entry], vec![bytes]);
+    route.generation["active"]["consumers"] = json!(["cerebellum"]);
     if revoked {
         route.generation["active"]["pinned_status"] =
             json!([{"state":"revoked","name":ROOT,"version":version}]);
@@ -800,6 +802,11 @@ async fn locked_only_retains_exact_incarnations_records_pending_error_and_can_re
     assert!(FAILED_COUNT.load(Relaxed) > failures);
     assert_eq!(locked.methods(), [INSTALL]);
     assert_eq!(install.applied.get().revision, 2);
+    assert!(install.applied.get().packages[ROOT].unlocked);
+    tokio::time::pause();
+    tokio::time::advance(LEGACY_REMOVAL_GRACE).await;
+    tokio::time::resume();
+    run(&install, &locked, "2").await.unwrap();
     assert_eq!(
         install.applied.get().packages.keys().collect::<Vec<_>>(),
         &[DEP]

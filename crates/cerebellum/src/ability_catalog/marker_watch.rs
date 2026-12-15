@@ -26,7 +26,7 @@ use tokio::{
 
 use super::{
     reader::CHECK_READ_BUDGET,
-    reconcile::{reporting, Failure},
+    reconcile::{reporting, Failure, LEGACY_REMOVAL_GRACE},
     Consumer,
 };
 #[cfg(not(test))]
@@ -237,9 +237,9 @@ impl Drop for FallbackStatus<'_> {
 
 async fn fallback_reads(consumer: &Consumer) {
     let mut active = consumer.triggers.fallback_active.subscribe();
-    // One delayed read covers a generation published around startup, even if
-    // the watch is healthy by then. After that, only downtime starts a fallback timer.
-    sleep(RETRY_DELAY).await;
+    // Re-read what is active after the legacy removal grace, even with a healthy watch.
+    // After that, only downtime starts a fallback timer.
+    sleep(LEGACY_REMOVAL_GRACE).await;
     let _ = refresh(consumer).await;
     loop {
         if active.wait_for(|active| *active).await.is_err() {

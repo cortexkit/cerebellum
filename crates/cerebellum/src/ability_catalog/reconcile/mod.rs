@@ -3,6 +3,7 @@
 mod commit;
 mod generation;
 mod records;
+mod removal;
 pub(super) mod reporting;
 mod selection;
 mod snapshot;
@@ -46,6 +47,8 @@ use crate::{
 };
 use generation::{ack_matches, Generation, GenerationRead};
 use records::{copy_references, AppliedSnapshot, Effects, Pending, Records};
+pub(in crate::ability_catalog) use removal::LEGACY_REMOVAL_GRACE;
+use removal::{DeferredRemovals, LegacyOmissions, UNACKED_REMOVALS};
 use snapshot::PublishedSnapshot;
 
 const MALFORMED: &str = "ability_install_generation_malformed";
@@ -104,6 +107,10 @@ pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
         "ability_install_reconcile_failed".into(),
         json!(FAILED_COUNT.load(Relaxed)),
     );
+    metrics.insert(
+        "ability_install_removal_unacked".into(),
+        json!(UNACKED_REMOVALS.load(Relaxed)),
+    );
     let last = LAST_FAILURE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -131,6 +138,7 @@ struct State {
     marker: Option<String>,
     last_revision: u64,
     marks_unwritten: bool,
+    legacy_omissions: LegacyOmissions,
 }
 
 struct Blocked {
@@ -150,6 +158,7 @@ pub(crate) struct Reconciler {
     copies: Arc<CopyStore>,
     copy_worker_slot: Arc<Semaphore>,
     copy_retry_at: watch::Sender<Option<Instant>>,
+    removal_grace_until: Instant,
     records: Records,
     reconcile_lock: AsyncMutex<State>,
     commit_lock: Mutex<()>,
@@ -174,6 +183,7 @@ impl Reconciler {
         grants: Arc<AbilityGrants>,
         events: Arc<Publisher>,
     ) -> io::Result<Arc<Self>> {
+        let removal_grace_until = Instant::now() + LEGACY_REMOVAL_GRACE;
         let records = Records::at_data_home(home);
         let (applied, mut pending) = records.load().inspect_err(|_| {
             Failure::new(None, UNAVAILABLE).record();
@@ -202,6 +212,7 @@ impl Reconciler {
             copies,
             copy_worker_slot: Arc::new(Semaphore::new(1)),
             copy_retry_at: watch::Sender::new(None),
+            removal_grace_until,
             records,
             reconcile_lock: AsyncMutex::new(State {
                 pending,
@@ -295,6 +306,7 @@ impl Reconciler {
         deadline: Instant,
     ) -> Result<(), Failure> {
         remaining(deadline).map_err(|error| Failure::new(None, error.code))?;
+        let in_removal_grace = Instant::now() < self.removal_grace_until;
         let reply = timeout_at(
             deadline,
             route.call("catalog.install_generation", json!({})),
@@ -322,8 +334,8 @@ impl Reconciler {
                 .pending
                 .as_ref()
                 .is_some_and(|pending| read.revision < pending.target.revision);
-        // Pin revocation and lock loss both stop use before resolving any ack.
-        // Neither mark edits saved grants or retires the copy.
+        // Pin revocation and loss of a committed lock stop use immediately.
+        // Only the destructive step (deleting grants and retiring the copy) needs generation evidence.
         let mut marked = (*applied).clone();
         read.mark_revoked(&mut marked);
         read.mark_unlocked(&mut marked);
@@ -342,8 +354,18 @@ impl Reconciler {
             return Ok(());
         }
         self.read_report_locks(&read, reset);
+        let mut deferred = state
+            .legacy_omissions
+            .defer(&read, &applied, reset, in_removal_grace);
         if reset {
-            applied = self.reset(state, &read, &applied, deadline).await?;
+            applied = self
+                .reset(state, &read, &applied, &deferred, deadline)
+                .await?;
+            if let Some(active) = &read.active {
+                // A lock mismatch may prevent use, but it does not prevent a same-incarnation update.
+                deferred
+                    .retain(|name, entry| !active.includes_incarnation(name, &entry.incarnation));
+            }
         }
         // An inbound fallback may not carry a marker. Retain the last value delivered by the watch.
         if let Some(marker) = marker {
@@ -354,7 +376,8 @@ impl Reconciler {
         }) {
             state.blocked = None;
         }
-        self.apply_read(state, route, read, applied, deadline).await
+        self.apply_read(state, route, read, applied, &deferred, deadline)
+            .await
     }
 
     async fn reset(
@@ -362,12 +385,13 @@ impl Reconciler {
         state: &mut State,
         read: &GenerationRead,
         applied: &AppliedSnapshot,
+        deferred: &DeferredRemovals,
         deadline: Instant,
     ) -> Result<Arc<AppliedSnapshot>, Failure> {
         self.discard(state)?;
         state.blocked = None;
         let mut next = applied.clone();
-        read.retain_locked(&mut next);
+        read.retain_locked(&mut next, deferred);
         next.revision = read.revision;
         next.generation_id = None;
         self.stage(state, Pending::new(applied, next))?;
@@ -386,20 +410,23 @@ impl Reconciler {
         route: &mut dyn CatalogReadRoute,
         read: GenerationRead,
         mut applied: Arc<AppliedSnapshot>,
+        deferred: &DeferredRemovals,
         deadline: Instant,
     ) -> Result<(), Failure> {
         if state.refused_pending {
             self.discard(state)?;
         }
-        let mut ready = read
-            .ready()
-            .filter(|target| !state.unrequired_acks.contains(&target.id));
+        let mut ready = read.ready().filter(|target| {
+            target.requires_cerebellum() != Some(false)
+                && !state.unrequired_acks.contains(&target.id)
+        });
+        let none = DeferredRemovals::new();
         if let Some(pending) = &state.pending {
             match (&read.active, ready) {
-                (Some(active), _) if active.matches(&pending.target) => {
+                (Some(active), _) if active.matches(&pending.target, deferred) => {
                     applied = self.commit_staged(state, &read, &applied, deadline).await?;
                 }
-                (_, Some(target)) if target.matches(&pending.target) => {
+                (_, Some(target)) if target.matches(&pending.target, &none) => {
                     if self.ack(state, route, &read, target, deadline).await?
                         == AckOutcome::Confirmed
                     {
@@ -417,7 +444,10 @@ impl Reconciler {
             .into_iter()
             .chain(read.active.as_ref().map(|target| (target, false)))
         {
-            if target.matches(&applied) {
+            // Even when the builder omits `consumers`, accepting our ready ack proves
+            // this module was required. Apply removals only after that ack succeeds.
+            let retained = if needs_ack { &none } else { deferred };
+            if target.matches(&applied, retained) {
                 // An ack can leave a generation ready while another consumer prepares it.
                 // Remember a newer registry revision without restaging or repeating effects.
                 if read.revision != applied.revision {
@@ -437,7 +467,7 @@ impl Reconciler {
             }
 
             let (next, _holds) = self
-                .verify_target(route, target, read.revision, deadline)
+                .verify_target(route, target, read.revision, retained, deadline)
                 .await?;
             remaining(deadline).map_err(|error| Failure::new(Some(&target.id), error.code))?;
             self.stage(state, Pending::new(&applied, next))?;
@@ -455,7 +485,7 @@ impl Reconciler {
         // pruning them against the locked set.
         if read.ready().is_none() {
             let mut next = (*applied).clone();
-            read.retain_locked(&mut next);
+            read.retain_locked(&mut next, deferred);
             next.revision = read.revision;
             next.generation_id = None;
             if let Some(error) = &read.pending_error {
