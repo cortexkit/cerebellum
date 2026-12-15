@@ -347,6 +347,7 @@ mod guide;
 mod install_review_vectors;
 #[path = "prefetch_tests.rs"]
 mod prefetch_tests;
+mod present_deps;
 
 pub(super) async fn call(planes: &Planes, method: &str, packages: &[Value]) -> (FrameType, Value) {
     decode(call_frame(planes, consumer_request(method, packages)).await)
