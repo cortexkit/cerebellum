@@ -113,7 +113,7 @@ stage_tmp="$(mktemp -d)"
 source scripts/lib/fail-closed-exit.sh
 trap 'fail_closed_exit rm -rf "$stage_tmp"' EXIT
 FORMAT_VERSIONS="$stage_tmp/format-versions.json"
-./scripts/lib/format-floor-gate.sh "$FORMAT_VERSIONS"
+release_build --check-format-floor "$FORMAT_VERSIONS" "${XDG_DATA_HOME:-}"
 
 # Unfiltered and unpiped: this script's refusals must reach the terminal. The
 # fleet lost a refusal twice by sending it through a filter whose exit code

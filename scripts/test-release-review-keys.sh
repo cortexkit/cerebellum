@@ -19,7 +19,7 @@ while IFS= read -r line; do
   esac
   printf '%s\n' "$line"
 done < "$release_script" > scripts/release-build.sh
-cp "$here/lib/fail-closed-exit.sh" scripts/lib/
+cp "$here/lib/fail-closed-exit.sh" "$here/lib/format-floor-gate.sh" scripts/lib/
 cp "$here/release/check-cargo-config.rs" "$here/release/clean-env.sh" scripts/release/
 cp "$here/../crates/release-cargo-config.rs" crates/
 cat > scripts/check-repo-path-deps.sh <<'EOF'
@@ -160,6 +160,41 @@ output=$(env -i PATH="$release_path" HOME="$scratch/machine-home"$'\nBASH_FUNC_c
   /bin/bash --noprofile --norc scripts/release-build.sh --readers-bound 2>&1) || status=$?
 if [[ $status != 0 || $output != no ]]; then
   printf 'Expected a direct run to accept a function-like line in an allowed value, got status %s:\n%s\n' \
+    "$status" "$output" >&2
+  failures=$((failures + 1))
+fi
+
+# Check the format example's build arguments without compiling the workspace
+# in this scratch repo. The version check still uses the real pinned Cargo.
+mkdir "$scratch/format-cargo"
+{
+  printf '#!/usr/bin/env bash\nreal_cargo=%q\n' "$(PATH="$release_path" command -v cargo)"
+  cat <<'EOF'
+set -euo pipefail
+if [[ $1 == -vV ]]; then exec "$real_cargo" "$@"; fi
+[[ $# == 9 && $1 == build && $2 == --quiet && $3 == --locked && $4 == --target-dir &&
+   $6 == -p && $7 == cerebellum && $8 == --example && $9 == format_versions ]]
+[[ $5 == "${CARGO_HOME%/*}/target" && $CARGO_BUILD_BUILD_DIR == "$5" && ! -e $5 ]]
+[[ -z ${CARGO_TARGET_DIR+x} && -z ${XDG_DATA_HOME+x} && -z ${FORMAT_VERSIONS_BIN+x} ]]
+example="$5/debug/examples/format_versions"
+mkdir -p "${example%/*}"
+cat > "$example" <<'EXAMPLE'
+#!/usr/bin/env bash
+printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$XDG_DATA_HOME"
+EXAMPLE
+chmod +x "$example"
+EOF
+} > "$scratch/format-cargo/cargo"
+chmod +x "$scratch/format-cargo/cargo"
+checks=$((checks + 1))
+status=0
+output=$(PATH="$scratch/format-cargo:$release_path" HOME="$scratch/machine-home" \
+  CARGO_TARGET_DIR="$scratch/old-target" CARGO_BUILD_BUILD_DIR="$scratch/old-build" \
+  XDG_DATA_HOME="$scratch/ambient-data" FORMAT_VERSIONS_BIN=/unused \
+  release_build --check-format-floor "$scratch/receipt.json" "$scratch/format-data" 2>&1) || status=$?
+if [[ $status != 0 || $output != *"fixture=$scratch/format-data/format-floor.json"* ||
+      ! -f $scratch/receipt.json || $(<"$scratch/receipt.json") != '{"fixture": 1}' ]]; then
+  printf 'Expected the release format-floor check to use a private build and the requested data home, got status %s:\n%s\n' \
     "$status" "$output" >&2
   failures=$((failures + 1))
 fi

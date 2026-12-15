@@ -349,8 +349,12 @@ readers_bound=no
 
 preflight_only=false
 output_dir=
+format_receipt=
 if [[ $# == 1 && $1 == --preflight ]]; then
   preflight_only=true
+elif [[ $# == 3 && $1 == --check-format-floor && -n $2 ]]; then
+  format_receipt=$2
+  format_data_home=$3
 elif [[ $# == 2 && $1 == --output-dir ]]; then
   output_dir=$2
   if [[ $output_dir != /* || ! -d $output_dir || -L $output_dir ]] || ! (
@@ -362,7 +366,7 @@ elif [[ $# == 2 && $1 == --output-dir ]]; then
     exit 1
   fi
 else
-  echo 'usage: release-build.sh --output-dir <empty directory> | --preflight | --readers-bound' >&2
+  echo 'usage: release-build.sh --output-dir <empty directory> | --preflight | --readers-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
   exit 1
 fi
 
@@ -517,6 +521,21 @@ if ! $build_host; then
   unset CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY
 fi
 
+suffix=
+if [[ "$target" == *-windows-* ]]; then suffix=.exe; fi
+if [[ -n $format_receipt ]]; then
+  # XDG_DATA_HOME selects the floors to read, not how Cargo builds the reader.
+  if ! cargo build --quiet --locked --target-dir "$cargo_target_dir" -p cerebellum --example format_versions ||
+     ! report=$(XDG_DATA_HOME="$format_data_home" "$cargo_target_dir/debug/examples/format_versions$suffix"); then
+    echo 'REFUSING: could not build or run the format_versions example,' >&2
+    echo 'so what this tree can read, or where its floors are, is unknown.' >&2
+    exit 2
+  fi
+  printf '%s\n' "$report" | scripts/lib/format-floor-gate.sh "$format_receipt"
+  finished=1
+  exit 0
+fi
+
 echo "==> building with the attestations that exist"
 for name in "${ATTESTATIONS[@]}"; do
   value=${!name:-<unbound>}
@@ -549,8 +568,6 @@ if [[ "$target" == *-linux-* ]]; then
   python3 scripts/release/check-glibc.py "${images[@]}"
 
 else
-  suffix=
-  if [[ "$target" == *-windows-* ]]; then suffix=.exe; fi
   # Build separately so each helper gets only its own macOS features.
   for package in "${packages[@]}"; do
     binary="ck-${package/cerebellum-ability-/cerebellum-}"
