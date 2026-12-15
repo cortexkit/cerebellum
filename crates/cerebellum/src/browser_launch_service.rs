@@ -1,5 +1,11 @@
 //! Production browser launch composition from accepted route facts.
 
+mod automatic;
+mod control_launch;
+#[cfg(test)]
+pub(crate) use automatic::Hooks as AutomaticHooks;
+pub(crate) use control_launch::ChosenLaunchService;
+
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -265,9 +271,39 @@ impl ProductionLaunchService {
         persistence: crate::JournalPersistence,
         registry: &crate::launch_recovery::LaunchRecoveryRegistry,
     ) -> Self {
+        Self::open_publishing_with_journal(config, persistence, registry, || {
+            open_launch_journal(persistence)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_publishing_with_test_journal(
+        config: BrowserConfig,
+        persistence: crate::JournalPersistence,
+        registry: &crate::launch_recovery::LaunchRecoveryRegistry,
+        storage: cerebellum_core::journal::InMemoryJournalStorage,
+    ) -> Self {
+        assert!(persistence == crate::JournalPersistence::Isolated);
+        Self::open_publishing_with_journal(config, persistence, registry, || {
+            DurableLaunchJournal::open(
+                launch_journal_config(),
+                crate::PlaneJournalStorage::InMemory(storage),
+            )
+        })
+    }
+
+    fn open_publishing_with_journal(
+        config: BrowserConfig,
+        persistence: crate::JournalPersistence,
+        registry: &crate::launch_recovery::LaunchRecoveryRegistry,
+        open_journal: impl FnOnce() -> Result<
+            ProductionLaunchJournal,
+            cerebellum_core::journal::BindingError,
+        >,
+    ) -> Self {
         let profile_root = ProfileStateRoot::for_persistence(persistence);
         let service = Self::open_with_recovery(config, profile_root, |config, profile_root| {
-            match open_launch_journal(persistence) {
+            match open_journal() {
                 Ok(mut journal) => {
                     let mut process = ProductionOrphanProcessControl {
                         reap_deadline: Duration::from_millis(config.termination_grace_period_ms),
@@ -371,149 +407,6 @@ impl ProductionLaunchService {
         Ok(held.profile_directory)
     }
 
-    pub fn launch(
-        &self,
-        accepted: &AcceptedBindFacts,
-        browser_session_id: &str,
-    ) -> Result<ReadyProductionBrowser, Value> {
-        self.require_recovered_startup()?;
-        let Some(executable) = self.config.executable_path.as_ref() else {
-            return Err(json!({"outcome": "executable_missing"}));
-        };
-        if !executable.is_file() {
-            return Err(json!({
-                "outcome": "executable_missing",
-                "expected_path": executable,
-            }));
-        }
-        let expected = self.config.expected_identity.as_deref().ok_or_else(|| {
-            json!({
-                "outcome": "internal_failure",
-                "stage": "expected_identity",
-            })
-        })?;
-        let (expected_identity, pre_spawn_identity_verification) =
-            verify_configured_executable(executable, expected)?;
-        let HeldLaunchProfile {
-            profile_directory,
-            holder_id,
-            profile_uuid,
-            arguments,
-            rollback,
-        } = self.take_launch_profile(accepted, browser_session_id)?;
-        let route = LaunchRouteIdentity {
-            principal: accepted
-                .principal
-                .as_ref()
-                .map(|principal| format!("{principal:?}"))
-                .unwrap_or_default(),
-            conversation_key: accepted.identity.conversation_key.clone(),
-            agent_project_id: accepted.identity.agent_project_id.clone(),
-            session_kind: accepted.identity.session_kind,
-        };
-        let (environment, crash_reports) = match prepare_launch_environment(&profile_directory) {
-            Ok(prepared) => prepared,
-            Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
-        };
-        let request = AttestedLaunchRequest {
-            launch_attempt_id: browser_session_id.to_string(),
-            holder_id,
-            route,
-            profile: LaunchProfileIdentity {
-                profile_uuid,
-                canonical_profile_path: path_bytes(&profile_directory),
-                disposition: LaunchProfile::Registry(accepted.identity.profile_disposition),
-            },
-            executable: executable.clone(),
-            arguments,
-            environment,
-            verified_executable_identity: expected_identity,
-            pre_spawn_identity_verification,
-        };
-        let (command_parent, command_child) = match pipe_pair("command") {
-            Ok(pair) => pair,
-            Err(outcome) => return Err(cleanup_before_spawn(rollback.clone(), outcome)),
-        };
-        let (response_parent, response_child) = match pipe_pair("response") {
-            Ok(pair) => pair,
-            Err(outcome) => return Err(cleanup_before_spawn(rollback.clone(), outcome)),
-        };
-        #[cfg(target_os = "macos")]
-        let mut launcher =
-            MacOsProcessLauncher::new(command_child.as_raw_fd(), response_child.as_raw_fd());
-        #[cfg(target_os = "linux")]
-        let mut launcher =
-            LinuxProcessLauncher::new(command_child.as_raw_fd(), response_child.as_raw_fd());
-        let pipe = match UnixCdpPipe::new(command_parent, response_parent) {
-            Ok(pipe) => pipe,
-            Err(_) => {
-                return Err(cleanup_before_spawn(
-                    rollback.clone(),
-                    json!({
-                        "outcome": "internal_failure",
-                        "stage": "spawn_preparation",
-                        "pipe": "cdp",
-                    }),
-                ))
-            }
-        };
-        let mut journal_guard = self.journal.lock().map_err(|_| {
-            cleanup_before_spawn(
-                rollback.clone(),
-                crate::browser_session::internal_failure_reply("launch_journal_lock"),
-            )
-        })?;
-        let journal = journal_guard.as_mut().ok_or_else(|| {
-            json!({
-                "outcome": "internal_failure",
-                "stage": "launch_journal",
-            })
-        })?;
-        let mut clock = SystemLaunchClock;
-        let mut readiness_rollback = rollback.clone();
-        let launch_started_at = SystemTime::now();
-        let ready = launch_attested_to_readiness_with(
-            journal,
-            &mut launcher,
-            &request,
-            pipe,
-            NonZeroU64::new(self.config.launch_handshake_deadline_ms)
-                .expect("validated browser duration is positive"),
-            &mut clock,
-            &mut readiness_rollback,
-        )
-        .map_err(map_readiness_error)?;
-        drop(journal_guard);
-
-        Ok(ReadyProductionBrowser {
-            attestation: ready.attestation,
-            process: Some(ready.process),
-            pipe: Some(ready.pipe),
-            transport: Some(ready.transport),
-            decoder: Some(ready.decoder),
-            cleanup: Some(ProductionSessionCleanup {
-                reap_recovery: Some(SessionRecovery {
-                    evidence: Arc::clone(&self.recovery),
-                    durable_project: (accepted.identity.profile_disposition
-                        == ProfileDisposition::Durable)
-                        .then(|| accepted.identity.agent_project_id.clone()),
-                    journal_settled: false,
-                    cleanup_result: None,
-                }),
-                journal: Arc::clone(&self.journal),
-                launch_attempt_id: browser_session_id.to_string(),
-                terminal_outcome: None,
-                persistence: ProfilePersistenceCheck {
-                    disposition: accepted.identity.profile_disposition,
-                    profile_directory,
-                    launch_started_at,
-                },
-                profile: rollback,
-                crash_reports,
-            }),
-        })
-    }
-
     /// Open the registry and take custody of the profile a launch for
     /// `accepted` uses, returning it with the rollback that gives both back.
     ///
@@ -523,6 +416,22 @@ impl ProductionLaunchService {
         &self,
         accepted: &AcceptedBindFacts,
         browser_session_id: &str,
+    ) -> Result<HeldLaunchProfile, Value> {
+        self.take_launch_profile_checked(
+            accepted,
+            browser_session_id,
+            || Ok(()),
+            #[cfg(test)]
+            |_, _, _, _| {},
+        )
+    }
+
+    fn take_launch_profile_checked(
+        &self,
+        accepted: &AcceptedBindFacts,
+        browser_session_id: &str,
+        before_custody: impl FnOnce() -> Result<(), Value>,
+        #[cfg(test)] acquired: impl FnOnce(bool, &Path, &Path, &str),
     ) -> Result<HeldLaunchProfile, Value> {
         // A head not acting for its agent has no durable profile authority.
         if accepted.agent_project_id_attested
@@ -611,6 +520,7 @@ impl ProductionLaunchService {
             .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
                 cortexkit_resource_busy::Holder::flow(flow_id.clone())
             });
+        before_custody()?;
         let prepared = crate::profile_custody::with_lease_holder(holder, || {
             bound.acquire_and_prepare(key, &invocation, &reservation, &context)
         })
@@ -625,6 +535,8 @@ impl ProductionLaunchService {
             .map_err(|outcome| outcome.as_json())?;
         let profile_directory = opened.profile_directory().to_path_buf();
         let holder_id = opened.holder_id().as_str().to_string();
+        #[cfg(test)]
+        acquired(freshly_created, &root, &profile_directory, &holder_id);
         let Some(profile_uuid) = lifecycle_guard
             .current_open(&accepted.identity.conversation_key)
             .profile_uuid
@@ -693,7 +605,7 @@ impl BrowserSessionLauncher for ProductionLaunchService {
         accepted: &AcceptedBindFacts,
         browser_session_id: &str,
     ) -> Result<LaunchedBrowser, Value> {
-        ProductionLaunchService::launch(self, accepted, browser_session_id)
+        self.launch_explicit(accepted, browser_session_id)
             .map(ReadyProductionBrowser::into_parts)
     }
 }
@@ -2860,7 +2772,8 @@ mod executable_identity_launch_tests {
             ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
             |_, _| (None, None, Vec::new()),
         );
-        let refusal = match service.launch(&accepted_facts(Path::new("/tmp")), "session-1") {
+        let refusal = match service.launch_explicit(&accepted_facts(Path::new("/tmp")), "session-1")
+        {
             Err(refusal) => refusal,
             Ok(_) => panic!("launch proceeded without a configured expected identity"),
         };
@@ -2887,7 +2800,8 @@ mod executable_identity_launch_tests {
             ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
             |_, _| (None, None, Vec::new()),
         );
-        let refusal = match service.launch(&accepted_facts(Path::new("/tmp")), "session-1") {
+        let refusal = match service.launch_explicit(&accepted_facts(Path::new("/tmp")), "session-1")
+        {
             Err(refusal) => refusal,
             Ok(_) => panic!("launch proceeded without an executable identity"),
         };

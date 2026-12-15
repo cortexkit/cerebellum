@@ -18,6 +18,25 @@ use crate::{
     JournalPersistence, Planes,
 };
 
+pub(super) fn publish_startup(planes: &mut Planes) {
+    if planes.launch_service.is_none() {
+        // Recovery must finish before the module can serve a fresh launch.
+        let browser = construct(
+            planes.browser_choice.clone(),
+            BrowserTiming::default(),
+            ConstructionSite::StartupPublication,
+            SessionInputs {
+                journal: JournalPersistence::Durable,
+                signed_in: None,
+                recovery: &planes.management.launch_recovery_registry(),
+            },
+            #[cfg(test)]
+            None,
+        );
+        planes.launch_service = browser.attach_launcher(&planes.capture);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BrowserProduct {
     #[default]
@@ -114,6 +133,8 @@ type OpenWindowsForTest = Box<dyn FnOnce(&LaunchRecoveryRegistry) -> Arc<Product
 pub(crate) struct ConstructionHooks {
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) open_windows_launch: Option<OpenWindowsForTest>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) automatic: Option<crate::browser_launch_service::AutomaticHooks>,
 }
 
 pub(crate) struct BrowserConstruction {
@@ -126,6 +147,8 @@ pub(crate) struct BrowserConstruction {
         all(windows, windows_agent_browser_reviewed)
     ))]
     service: Option<Arc<ProductionLaunchService>>,
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    automatic_hooks: Option<crate::browser_launch_service::AutomaticHooks>,
 }
 
 pub(crate) fn construct(
@@ -158,7 +181,14 @@ pub(crate) fn construct(
         all(windows, windows_agent_browser_reviewed)
     )))]
     let _ = (journal, recovery);
-    #[cfg(all(test, not(all(windows, windows_agent_browser_reviewed))))]
+    #[cfg(all(
+        test,
+        not(any(
+            target_os = "macos",
+            target_os = "linux",
+            all(windows, windows_agent_browser_reviewed)
+        ))
+    ))]
     let _ = hooks;
 
     #[cfg(any(
@@ -192,8 +222,23 @@ pub(crate) fn construct(
             if let Some(open) = hooks.and_then(|hooks| hooks.open_windows_launch) {
                 return open(recovery);
             }
+            #[cfg(not(all(test, any(target_os = "macos", target_os = "linux"))))]
             let service =
                 ProductionLaunchService::open_publishing(config.clone(), journal, recovery);
+            #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+            let service = match hooks
+                .as_ref()
+                .and_then(|hooks| hooks.automatic.as_ref())
+                .and_then(|hooks| hooks.journal.clone())
+            {
+                Some(storage) => ProductionLaunchService::open_publishing_with_test_journal(
+                    config.clone(),
+                    journal,
+                    recovery,
+                    storage,
+                ),
+                None => ProductionLaunchService::open_publishing(config.clone(), journal, recovery),
+            };
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let service = match signed_in {
                 Some(domains) => service.with_signed_in_domains(Arc::clone(domains)),
@@ -214,6 +259,8 @@ pub(crate) fn construct(
             all(windows, windows_agent_browser_reviewed)
         ))]
         service,
+        #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+        automatic_hooks: hooks.and_then(|hooks| hooks.automatic),
     }
 }
 
@@ -239,11 +286,17 @@ impl BrowserConstruction {
         &self,
         capture: &login_capture::CaptureModule,
     ) -> Option<Arc<dyn BrowserSessionLauncher>> {
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            all(windows, windows_agent_browser_reviewed)
-        ))]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return self.service.as_ref().map(|service| {
+            capture.set_launcher(service.clone());
+            Arc::new(crate::browser_launch_service::ChosenLaunchService {
+                service: service.clone(),
+                choice: self.choice.clone(),
+                #[cfg(test)]
+                hooks: self.automatic_hooks.clone(),
+            }) as Arc<dyn BrowserSessionLauncher>
+        });
+        #[cfg(all(windows, windows_agent_browser_reviewed))]
         return self.service.as_ref().map(|service| {
             capture.set_launcher(service.clone());
             service.clone() as Arc<dyn BrowserSessionLauncher>
@@ -257,25 +310,6 @@ impl BrowserConstruction {
             let _ = capture;
             None
         }
-    }
-}
-
-pub(super) fn publish_startup(planes: &mut Planes) {
-    if planes.launch_service.is_none() {
-        // Recovery must finish before the module can serve a fresh launch.
-        let browser = construct(
-            planes.browser_choice.clone(),
-            BrowserTiming::default(),
-            ConstructionSite::StartupPublication,
-            SessionInputs {
-                journal: JournalPersistence::Durable,
-                signed_in: None,
-                recovery: &planes.management.launch_recovery_registry(),
-            },
-            #[cfg(test)]
-            None,
-        );
-        planes.launch_service = browser.attach_launcher(&planes.capture);
     }
 }
 

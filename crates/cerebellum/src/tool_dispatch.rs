@@ -2406,25 +2406,23 @@ pub(super) async fn handle_browser_control(
                 let accepted = accepted.clone();
                 let id = browser_session_id.clone();
                 let invocation = crate::grant_enforcement::current_invocation();
-                match tokio::task::spawn_blocking(move || {
-                    // The launcher can start after waiting in the blocking
-                    // pool. Check the invocation at the point it can launch.
-                    if invocation.is_some_and(|guard| guard.check().is_err()) {
-                        return Err(json!({"outcome":"launch_cancelled"}));
-                    }
+                tokio::task::spawn_blocking(move || {
                     let holder = accepted
                         .flow_id
                         .as_ref()
                         .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
                             cortexkit_resource_busy::Holder::flow(flow_id.clone())
                         });
-                    profile_custody::with_lease_holder(holder, || service.launch(&accepted, &id))
+                    profile_custody::with_lease_holder(holder, || {
+                        service.launch_cancellable(&accepted, &id, &|| {
+                            invocation
+                                .as_ref()
+                                .is_some_and(|guard| guard.check().is_err())
+                        })
+                    })
                 })
                 .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(json!({"outcome": "internal_failure"})),
-                }
+                .unwrap_or_else(|_| Err(json!({"outcome": "internal_failure"})))
             } else {
                 Err(no_launch_service_refusal(&planes.browser_choice, config))
             };
@@ -2440,9 +2438,10 @@ pub(super) async fn handle_browser_control(
                     .await
                 }
                 Err(outcome) => {
-                    planes
-                        .sessions
-                        .abandon_launch_slot(&accepted.identity.conversation_key);
+                    planes.sessions.abandon_launch_attempt(
+                        &accepted.identity.conversation_key,
+                        &browser_session_id,
+                    );
                     outcome
                 }
             }
@@ -2492,7 +2491,7 @@ async fn publish_browser_launch(
                 drop(browser);
                 json!({"outcome": "internal_failure"})
             };
-            planes.sessions.abandon_launch_slot(key);
+            planes.sessions.abandon_launch_attempt(key, session_id);
             planes.browser.end_session_context(key, session_id).await;
             return refusal;
         }

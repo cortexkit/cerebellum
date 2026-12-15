@@ -33,7 +33,7 @@ pub(crate) fn browser_launch_prerequisite(
     }
 }
 
-fn not_configured() -> Value {
+pub(crate) fn not_configured() -> Value {
     json!({
         "outcome":"executable_missing",
         "reason":"Configure browser.executable_path and browser.expected_identity in Cerebellum's settings, then restart the module.",

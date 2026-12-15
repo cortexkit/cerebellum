@@ -359,6 +359,18 @@ pub trait BrowserSessionLauncher: Send + Sync {
         accepted: &AcceptedBindFacts,
         browser_session_id: &str,
     ) -> Result<LaunchedBrowser, Value>;
+
+    fn launch_cancellable(
+        &self,
+        accepted: &AcceptedBindFacts,
+        browser_session_id: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<LaunchedBrowser, Value> {
+        if cancelled() {
+            return Err(json!({"outcome": "launch_cancelled"}));
+        }
+        self.launch(accepted, browser_session_id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2695,34 +2707,6 @@ impl BrowserSessions {
             }
         }
         Ok(())
-    }
-
-    /// Give back a launch slot whose launch failed before readiness.
-    pub fn abandon_launch_slot(&self, route_key: &str) {
-        let removed = {
-            let mut registry = recovered(self.registry());
-            let Some(route) = registry.routes.get_mut(route_key) else {
-                return;
-            };
-            let Some(cell) = route.active.as_ref() else {
-                return;
-            };
-            // Marked while the registry lock is still held, so an
-            // establishment that already found this session sees it abandoned
-            // and hands its browser back instead of installing it.
-            {
-                let mut meta = recovered(cell.meta());
-                if meta.lifecycle != Lifecycle::Launching {
-                    return;
-                }
-                meta.lifecycle = Lifecycle::Abandoned;
-            }
-            route.active.take()
-        };
-        if let Some(cell) = removed {
-            cell.notify();
-        }
-        self.registry.1.notify_all();
     }
 
     /// Install a launched browser in the route's launching session.
@@ -8366,6 +8350,7 @@ mod tests {
 pub mod connection_worker;
 mod held_idle;
 mod image_operations;
+mod launch_slots;
 mod shutdown_threads;
 mod sweep;
 pub(crate) use held_idle::IdleHold;
