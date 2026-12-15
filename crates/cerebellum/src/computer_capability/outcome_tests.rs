@@ -91,6 +91,114 @@ const BOUNDED_OUTCOMES: &[&str] = &[
     "blocking_capacity_exhausted",
 ];
 
+const NOT_SENT: &str = "Not sent: nothing reached the app. You can try again.";
+const TEXT_CONFIRMED: &str = "Done: the field now has the text.";
+const NO_EFFECT: &str = "Sent, but no change was seen. Read the state before you try again.";
+const UNCONFIRMED: &str =
+    "Sent, but not confirmed. Read the state before you try again; trying again may do it twice.";
+const MAYBE_SENT: &str = "Maybe sent: the app didn't answer. Read the state before you try again; trying again may do it twice.";
+
+fn assert_only_result_line_changed(
+    capability: ComputerCapability,
+    served: Value,
+    mut expected: Value,
+    line: Option<&str>,
+) {
+    if let Some(line) = line {
+        let body = expected[STATE_TEXT_FIELD].as_str().unwrap_or_default();
+        expected[STATE_TEXT_FIELD] = json!(format!("{line}\n{body}"));
+    }
+    assert_eq!(served, expected, "{}", capability.capability_id());
+}
+
+#[test]
+fn effect_result_lines_fit_each_reply_variant() {
+    use ComputerCapability::{Keys, PressElement, PressPoint, Type, WriteText};
+
+    let check = |capability: ComputerCapability, reply: Value, line: Option<&str>| {
+        let id = capability.capability_id();
+        validate_capability_result(id, &reply)
+            .unwrap_or_else(|error| panic!("invalid {id} fixture {reply}: {error}"));
+        let mut served = reply.clone();
+        element_actions::add_effect_result_line(capability, &mut served);
+        validate_capability_result(id, &served)
+            .unwrap_or_else(|error| panic!("{id} {served} was withheld: {error}"));
+
+        assert_only_result_line_changed(capability, served, reply, line);
+    };
+
+    let terminal_unknown = json!({
+        "outcome":"dispatch_outcome_unknown", "effect_status":"effect_indeterminate",
+        "detail":{"reason":"cancelled","dispatched":true,"step":"dispatch","held_state":"released"},
+        "remedy":"read the state before retrying",
+    });
+    // The same outcome can be carried by a minimal terminal reply or by the
+    // ordinary keystroke envelope. Only the latter declares state_text.
+    for capability in [Keys, Type] {
+        check(capability, terminal_unknown.clone(), None);
+        check(
+            capability,
+            synthetic_wire_envelope(terminal_unknown.clone()),
+            Some(MAYBE_SENT),
+        );
+        check(
+            capability,
+            synthetic_wire_envelope(keystrokes::refused_before_posting(
+                json!({"outcome":"permission_missing"}),
+            )),
+            Some(NOT_SENT),
+        );
+        for dispatched in [false, true] {
+            let mut failed = json!({"outcome":"restore_failed",
+                "detail":{"dispatched":dispatched,"step":"release"}});
+            if dispatched {
+                failed["effect_status"] = json!("effect_indeterminate");
+            }
+            let mut ordinary = synthetic_wire_envelope(failed.clone());
+            ordinary["detail"] = failed["detail"].clone();
+            check(capability, failed, None);
+            check(capability, ordinary, dispatched.then_some(UNCONFIRMED));
+        }
+        check(
+            capability,
+            synthetic_wire_envelope(json!({"outcome":"restore_failed","posts_returned":1})),
+            Some(UNCONFIRMED),
+        );
+    }
+    for capability in [PressElement, PressPoint, WriteText] {
+        check(capability, terminal_unknown.clone(), Some(MAYBE_SENT));
+    }
+    for capability in [Keys, Type, WriteText] {
+        let wrap = |reply| {
+            if capability == WriteText {
+                reply
+            } else {
+                synthetic_wire_envelope(reply)
+            }
+        };
+        for (effect, line) in [
+            ("no_effect_observed", NO_EFFECT),
+            ("effect_indeterminate", UNCONFIRMED),
+        ] {
+            check(
+                capability,
+                wrap(
+                    json!({"outcome":"delivery_unconfirmed","effect_status":effect,
+                        "state_text":"Existing state report.\n"}),
+                ),
+                Some(line),
+            );
+        }
+        if capability != Keys {
+            check(
+                capability,
+                wrap(json!({"outcome":"completed","effect_status":"effect_observed"})),
+                Some(TEXT_CONFIRMED),
+            );
+        }
+    }
+}
+
 fn bounded_call_replies() -> Vec<Value> {
     let mut replies = Vec::new();
     for step in [
@@ -420,7 +528,32 @@ fn check_outcomes(capability: ComputerCapability, additional: &[&str]) {
                     capability.capability_id()
                 )
             });
-        assert_eq!(served, reply);
+        // Keep the entire wire reply unchanged apart from the approved line.
+        // In particular, a text readback adds a line even when a diff already
+        // has text; neither dispatch advice nor the diff may be replaced.
+        let line = match (outcome.as_str(), reply["effect_status"].as_str()) {
+            (_, Some("not_dispatched")) if synthetic => Some(NOT_SENT),
+            ("completed", Some("effect_observed")) if capability == ComputerCapability::Type => {
+                Some(TEXT_CONFIRMED)
+            }
+            ("delivery_unconfirmed", Some("effect_indeterminate")) if synthetic => {
+                Some(UNCONFIRMED)
+            }
+            ("dispatch_outcome_unknown", _)
+                if matches!(
+                    capability,
+                    ComputerCapability::Keys
+                        | ComputerCapability::Type
+                        | ComputerCapability::PressElement
+                        | ComputerCapability::PressPoint
+                        | ComputerCapability::WriteText
+                ) =>
+            {
+                Some(MAYBE_SENT)
+            }
+            _ => None,
+        };
+        assert_only_result_line_changed(capability, served, reply, line);
         observed.insert(outcome);
     }
     assert_eq!(observed, expected.iter().map(|s| (*s).to_owned()).collect());

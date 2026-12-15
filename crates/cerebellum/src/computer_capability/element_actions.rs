@@ -67,6 +67,12 @@ pub(super) fn add_effect_result_line(capability: ComputerCapability, reply: &mut
     ) {
         return;
     }
+    // The ordinary keys/type reply declares state_text and requires a
+    // containment rung. The terminal stop variants have no rung and are
+    // closed to state_text, even when dispatch may have occurred.
+    if matches!(capability, Keys | Type) && reply.get("containment_rung").is_none() {
+        return;
+    }
     let line = match (reply["outcome"].as_str(), reply["effect_status"].as_str()) {
         (_, Some("not_dispatched")) => Line::NotSent,
         (Some("dispatch_outcome_unknown"), _) => Line::MaybeSent,
