@@ -28,8 +28,8 @@ done
 rustc --version
 rustc --edition=2021 scripts/release/check-cargo-config.rs -o "$PWD/config-scanner"
 "$PWD/config-scanner"
-for name in VCINSTALLDIR VSINSTALLDIR VCToolsInstallDir VCToolsVersion VSCMD_VER VSCMD_ARG_TGT_ARCH \
-  VSCMD_ARG_HOST_ARCH VisualStudioVersion DevEnvDir WindowsSdkDir WindowsSdkVersion \
+for name in VCINSTALLDIR VSTEL_MSBuildProjectFullPath VSINSTALLDIR VCToolsInstallDir VCToolsVersion \
+  VSCMD_VER VSCMD_ARG_TGT_ARCH VSCMD_ARG_HOST_ARCH VSCMD_ARG_VCVARS_SPECTRE VisualStudioVersion DevEnvDir WindowsSdkDir WindowsSdkVersion \
   WindowsSDKLibVersion UniversalCRTSdkDir UCRTVersion LIB LIBPATH INCLUDE; do
   if [[ -v $name ]]; then
     printf 'unexpected native toolchain override: %s\n' "$name" >&2
@@ -54,8 +54,9 @@ esac
 (
   export PATH="/usr/bin:$PATH"
   [[ $(type -P link.exe) == /usr/bin/link.exe ]] || { echo 'expected Git Bash coreutils link.exe first' >&2; exit 1; }
-  VCINSTALLDIR=untrusted VSINSTALLDIR=untrusted VCToolsInstallDir=untrusted VCToolsVersion=untrusted \
-    VSCMD_VER=17.0 VSCMD_ARG_TGT_ARCH="$arch" VSCMD_ARG_HOST_ARCH="$arch" VisualStudioVersion=17.0 DevEnvDir=untrusted \
+  VCINSTALLDIR=untrusted VSTEL_MSBuildProjectFullPath=untrusted VSINSTALLDIR=untrusted \
+    VCToolsInstallDir=untrusted VCToolsVersion=untrusted VSCMD_VER=17.0 VSCMD_ARG_TGT_ARCH="$arch" \
+    VSCMD_ARG_HOST_ARCH="$arch" VSCMD_ARG_VCVARS_SPECTRE=spectre VisualStudioVersion=17.0 DevEnvDir=untrusted \
     WindowsSdkDir=untrusted WindowsSdkVersion=untrusted WindowsSDKLibVersion=untrusted \
     UniversalCRTSdkDir=untrusted UCRTVersion=untrusted LIB=untrusted LIBPATH=untrusted INCLUDE=untrusted \
     release_build --preflight
