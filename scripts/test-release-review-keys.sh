@@ -267,6 +267,78 @@ rm -r cached target
 git add -u
 git commit -qm 'Remove Cargo scan fixtures'
 
+for name in DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH; do
+  checks=$((checks + 1))
+  status=0
+  # Source in the running shell so macOS cannot strip DYLD_* while starting Bash.
+  output=$(env -i PATH="$release_path" HOME="$scratch/machine-home" /bin/bash --noprofile --norc -c '
+    export "$1=/unused"
+    source scripts/release-build.sh --readers-bound
+  ' bash "$name" 2>&1) || status=$?
+  if [[ $status != 1 || $output != *"unexpected release environment variable: $name"* ]]; then
+    printf 'Expected the release entry point to refuse inherited %s, got status %s:\n%s\n' \
+      "$name" "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+done
+
+if [[ $OSTYPE == darwin* ]]; then
+  # Use a dependency-free workspace so the actual release invocation can
+  # build and strip both binaries without a network or a seeded Cargo home.
+  mkdir -p src/bin examples native-host/src/bin "$scratch/release-output"
+  cat > Cargo.toml <<'EOF'
+[package]
+name = "cerebellum"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+members = ["native-host"]
+EOF
+  cat > native-host/Cargo.toml <<'EOF'
+[package]
+name = "cerebellum-native-host"
+version = "0.0.0"
+edition = "2021"
+EOF
+  printf 'fn main() { println!("strip fixture"); }\n' > src/bin/ck-cerebellum.rs
+  cp src/bin/ck-cerebellum.rs native-host/src/bin/ck-cerebellum-native-host.rs
+  cp src/bin/ck-cerebellum.rs examples/what_ships.rs
+  PATH="$release_path" CARGO_HOME="$scratch/lock-cargo" cargo generate-lockfile --offline
+  git add Cargo.toml Cargo.lock src examples native-host
+  git commit -qm 'Build the Mach-O strip fixture'
+
+  mac_sysroot=$("$toolchain_rustc" --print sysroot)
+  mac_host=$("$toolchain_rustc" --print host-tuple)
+  llvm_next_to_objcopy="lib/rustlib/$mac_host/lib/libLLVM.dylib"
+  if [[ -e $mac_sysroot/$llvm_next_to_objcopy || -L $mac_sysroot/$llvm_next_to_objcopy ]]; then
+    # Some cached toolchains already put LLVM where rust-objcopy looks by default.
+    # Restore the affected layout in a private copy without modifying the cache.
+    cp -cR "$mac_sysroot" "$scratch/toolchain"
+    chmod -R u+w "$scratch/toolchain"
+    rm "$scratch/toolchain/$llvm_next_to_objcopy"
+    mac_sysroot="$scratch/toolchain"
+  fi
+
+  status=0
+  output=$(PATH="$mac_sysroot/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$scratch/machine-home" \
+    DYLD_FALLBACK_LIBRARY_PATH=/unused DYLD_INSERT_LIBRARIES=/unused \
+    release_build --output-dir "$scratch/release-output" 2>&1) || status=$?
+  if [[ $status != 0 ]]; then
+    printf 'Expected the clean macOS release build to succeed, got status %s:\n%s\n' "$status" "$output" >&2
+    exit 1
+  fi
+  for binary in ck-cerebellum ck-cerebellum-native-host; do
+    debug_entries=$(nm -a "$scratch/release-output/$binary" | awk '$2 == "-" { n++ } END { print n+0 }')
+    if [[ $debug_entries != 0 ]]; then
+      printf 'macOS release strip: %s has %s debug-map entries, expected 0:\n%s\n' \
+        "$binary" "$debug_entries" "$output" >&2
+      exit 1
+    fi
+    echo "macOS release strip: $binary has 0 debug-map entries"
+  done
+fi
+
 # Changing only the capture SHA disqualifies the key from the ancestry
 # exception, which is tied to the exact historical name and value.
 # The pattern and replacement live in variables: Bash 3.2 (macOS) keeps a

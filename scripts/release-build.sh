@@ -439,6 +439,17 @@ if [[ $'\n'$rustc_version$'\n' != *$'\n'"release: $REVIEWED_RUST_VERSION"$'\n'* 
   printf 'error: release builds require rustc %s (%s), got:\n%s\n' "$REVIEWED_RUST_VERSION" "$REVIEWED_RUSTC_COMMIT" "$rustc_version" >&2
   exit 1
 fi
+if [[ $OSTYPE == darwin* ]]; then
+  rust_sysroot=$(rustc --print sysroot)
+  if [[ $rust_sysroot != /* || $rust_sysroot == *:* || ! -d $rust_sysroot/lib ]]; then
+    printf 'error: invalid macOS Rust sysroot for the release library path: %q\n' "$rust_sysroot" >&2
+    exit 1
+  fi
+  # Without the rustup proxy, rust-objcopy needs this path to load libLLVM
+  # and strip debug maps. Use only the sysroot reported by the version- and
+  # commit-checked compiler on trusted PATH and the system fallback directories.
+  export DYLD_FALLBACK_LIBRARY_PATH="$rust_sysroot/lib:/usr/local/lib:/usr/lib"
+fi
 # Compile the same repository walk used by the crate build scripts, without
 # invoking Cargo before the walk has checked the checkout for configuration.
 rustc --edition=2021 scripts/release/check-cargo-config.rs -o "$release_tmp/check-cargo-config"
