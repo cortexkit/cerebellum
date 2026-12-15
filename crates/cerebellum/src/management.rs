@@ -3469,6 +3469,90 @@ mod tests {
             .join(" ")
     }
 
+    async fn answer_browser_grant(
+        plane: &ManagementPlane,
+        question: &Question,
+        choice: BrowserGrantChoice,
+    ) -> u64 {
+        use crate::cingulate_client::card::{consent_request, CardKind};
+        use crate::cingulate_client::desk::ConsentDesk;
+        use crate::cingulate_client::double::{Reply, ScriptedCingulate};
+        use crate::cingulate_client::live_call::{CallHold, LiveCall};
+        use crate::cingulate_client::wire;
+
+        struct Held;
+        impl CallHold for Held {
+            fn held(&self) -> bool {
+                true
+            }
+        }
+
+        let peer = ScriptedCingulate::new();
+        peer.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id": question.ask_id})),
+        );
+        let desk = ConsentDesk::new(Arc::new(peer.clone()));
+        let live = LiveCall::new(
+            Some(&crate::computer_grants::tests::stamp("head")),
+            Arc::new(Held),
+        )
+        .unwrap();
+        let subject = question.subject();
+        let card = consent_request(
+            CardKind::WebsiteAccessInAdvance,
+            &question.body,
+            question.deadline,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut session = desk.session(&live).await.unwrap();
+        let observed = plane
+            .begin_agent_website(
+                &desk,
+                live.session(),
+                question,
+                &subject,
+                &session.delivered_grant_ids(&card),
+            )
+            .unwrap()
+            .unwrap();
+        let id = session.raise(card, &subject).await.unwrap();
+        plane
+            .register_agent_website(question, desk.raised(&id).unwrap(), observed)
+            .unwrap();
+        let choice_id = choice.option_id();
+        let answered_at_ms = plane.agent_grants().now_ms();
+        peer.then(
+            wire::CONSENT_GET,
+            Reply::Result(json!({
+                "elicitation_id": id,
+                "state": "answered",
+                "answered_choice_id": choice_id,
+                "answered_at_ms": answered_at_ms,
+            })),
+        );
+        let record = session.get(&id).await.unwrap();
+        assert_eq!(
+            plane
+                .settle_browser_grant_sync(
+                    &id,
+                    Some(&Ending::Granted {
+                        choice_id: choice_id.into(),
+                    }),
+                    Some(WebsiteAnswer {
+                        desk: &desk,
+                        record: &record,
+                    }),
+                )
+                .unwrap(),
+            BrowserGrantSettlement::Granted(choice)
+        );
+        answered_at_ms
+    }
+
     #[tokio::test]
     async fn browser_grant_question_renders_and_mints_the_exact_disclosed_scope() {
         let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
@@ -3492,7 +3576,6 @@ mod tests {
             .await
             .unwrap();
         let question = question.unwrap();
-        plane.record_prepared_consent(&question, &question.ask_id);
         crate::consent_card::assert_contract(
             &question.body,
             &["allow_30m", "allow_origin_always", "deny"],
@@ -3534,11 +3617,8 @@ mod tests {
         // five minutes an application-control question gets.
         assert_eq!(question.deadline, Duration::from_secs(30 * 60));
 
-        assert!(
-            plane
-                .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "allow_30m"})))
-                .await
-        );
+        let answered_at_ms =
+            answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
         let rows = plane
             .agent_grants()
             .live_rows(None, plane.agent_grants().now_ms())
@@ -3562,6 +3642,7 @@ mod tests {
                 ]
             );
             assert_eq!(row.max_level, MUTATE_DURABLE);
+            assert_eq!(row.granted_at_ms, answered_at_ms);
             assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + 1_800_000));
             for origin in [
                 "https://example.com",
@@ -3581,6 +3662,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn browser_grant_preserves_first_site_order_when_hosts_share_a_domain() {
+        use crate::agent_grants::GrantSubject;
+
+        let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
+            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into())),
+        ));
+        let (_, question) = plane
+            .open_browser_grant_at_tier(
+                "conversation",
+                vec![
+                    "https://docs.zeta.net".into(),
+                    "https://middle.org".into(),
+                    "https://alpha.com".into(),
+                    "https://mail.zeta.net".into(),
+                ],
+                vec![],
+                Some(MUTATE_DURABLE),
+                true,
+                Some("head"),
+            )
+            .await
+            .unwrap();
+        answer_browser_grant(&plane, &question.unwrap(), BrowserGrantChoice::OriginAlways).await;
+        let store = plane.agent_grants();
+        let subjects: Vec<_> = store
+            .live_rows(None, store.now_ms())
+            .unwrap()
+            .into_iter()
+            .map(|row| row.subject)
+            .collect();
+        assert_eq!(
+            subjects,
+            vec![
+                GrantSubject::Domain("zeta.net".into()),
+                GrantSubject::Domain("middle.org".into()),
+                GrantSubject::Domain("alpha.com".into()),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -3623,7 +3745,6 @@ mod tests {
             .await
             .unwrap();
         let question = question.unwrap();
-        plane.record_prepared_consent(&question, &question.ask_id);
         assert_eq!(
             reply["severity_ceiling"],
             json!({"tier": 4, "name": "mutate_durable", "credential": false, "financial": false})
@@ -3640,11 +3761,7 @@ mod tests {
              lasting changes such as posting, saving or sending something. It can't \
              submit sign-in forms, payment forms or forms whose purpose it couldn't check."
         );
-        assert!(
-            plane
-                .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "allow_30m"})))
-                .await
-        );
+        answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
         let rows = plane
             .agent_grants()
             .live_rows(None, plane.agent_grants().now_ms())

@@ -256,13 +256,24 @@ async fn website_and_app_device_checks_keep_their_picks_only_gate() {
     let desk = ConsentDesk::new(Arc::new(peer.clone()));
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
-    for kind in [CardKind::WebsiteAccessInCall, CardKind::AppControl] {
-        peer.then(wire::CONSENT_REQUEST, created());
-        session
+    for (kind, id) in [
+        (CardKind::WebsiteAccessInCall, "el_website"),
+        (CardKind::AppControl, "el_app"),
+    ] {
+        let mut reply = vector_result("cerebellum-ref-reply.json");
+        reply["elicitation_id"] = json!(id);
+        peer.then(wire::CONSENT_REQUEST, Reply::Result(reply));
+        let raised_id = session
             .raise(vector_card(kind).with_device_check(true), "subject")
             .await
             .unwrap();
+        assert_eq!(raised_id, id);
     }
+    assert_eq!(
+        desk.raised("el_website").unwrap().kind,
+        CardKind::WebsiteAccessInCall
+    );
+    assert_eq!(desk.raised("el_app").unwrap().kind, CardKind::AppControl);
     assert_eq!(peer.calls().len(), 2);
     assert!(peer
         .calls()
