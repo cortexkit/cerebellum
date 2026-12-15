@@ -46,8 +46,11 @@ when turning on the ability. Both also include the package `version` and an
 `acts` boolean that is true if any operation can act. `list` reports package
 and grant information without reading personal stores or checking setup.
 `unavailable` appears only on catalog-installed ability rows; built-in rows
-never carry it. `list.unavailable` is recorded on Linux with the host review
-key set (`reach_unenforceable` only occurs on Linux, and `ability_host_unavailable`
+never carry it. The host review key is a compile-time switch that a release
+build sets only after a security review of the code that runs installed
+abilities. Without it, installed (catalog) abilities are refused; built-in
+readers are unaffected. `list.unavailable` is recorded on Linux with the key
+set (`reach_unenforceable` only occurs on Linux, and `ability_host_unavailable`
 would mask the other codes when the key is unset); `list.unavailable-host` is
 recorded with the key unset.
 `get` still returns only `state` in its result.
