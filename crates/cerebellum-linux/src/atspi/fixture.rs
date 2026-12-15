@@ -442,6 +442,7 @@ impl KeyboardEvent {
 pub struct Effects {
     pub posts: AtomicUsize,
     pub polls: AtomicUsize,
+    pub polled: tokio::sync::Notify,
     pub root_name_reads: AtomicUsize,
     pub ready: AtomicBool,
     pub text: Mutex<String>,
@@ -458,6 +459,7 @@ pub struct Effects {
     pub unreadable_toolkit: AtomicBool,
     pub file_chooser: AtomicBool,
     pub keyboard_focus: Mutex<Option<FocusReading>>,
+    next_label_state: Mutex<Option<LabelStateHold>>,
     pub keyboard_pending_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     keyboard_main_loop: tokio::sync::Mutex<()>,
     pub keyboard_entry_in_second_window: AtomicBool,
@@ -478,7 +480,33 @@ pub struct Effects {
     pub collection_stalls: AtomicBool,
 }
 
+struct LabelStateHold {
+    requested: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 impl Effects {
+    /// Signal when the next label state is requested, then wait to reply.
+    pub fn hold_next_label_state(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (requested, request) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let previous = self
+            .next_label_state
+            .lock()
+            .unwrap()
+            .replace(LabelStateHold {
+                requested,
+                release: released,
+            });
+        assert!(previous.is_none(), "label state is already held");
+        (request, release)
+    }
+
     async fn finish_keyboard_pending_work(&self) {
         let pending = self.keyboard_pending_work.lock().unwrap().take();
         if let Some(work) = pending {
@@ -709,6 +737,7 @@ impl Accessible {
         }
         if self.node.path == LABEL {
             self.effects.polls.fetch_add(1, Ordering::SeqCst);
+            self.effects.polled.notify_one();
             if self.effects.ready.load(Ordering::SeqCst) {
                 return "Ready".into();
             }
@@ -923,6 +952,11 @@ impl Accessible {
         if self.node.path == LABEL {
             if let Some(read_started) = self.effects.keyboard_qt_walk.get() {
                 read_started.notified().await;
+            }
+            let hold = self.effects.next_label_state.lock().unwrap().take();
+            if let Some(hold) = hold {
+                let _ = hold.requested.send(());
+                let _ = hold.release.await;
             }
         }
         // A second state request to the entry cannot overtake the toolkit's
