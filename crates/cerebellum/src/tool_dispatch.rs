@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser_choice::launch::{browser_launch_prerequisite, no_launch_service_refusal};
 
 #[cfg(test)]
 mod browser_lifecycle_tests;
@@ -2377,8 +2378,11 @@ pub(super) async fn handle_browser_control(
                 return json!({"outcome": "no_profile", "profile_disposition": "none"});
             }
             let Some(config) = planes.browser_config.as_ref() else {
-                return browser_launch_prerequisite(planes.runtime_browser.as_ref())
-                    .unwrap_or_else(|| json!({"outcome":"internal_failure"}));
+                return browser_launch_prerequisite(
+                    &planes.browser_choice,
+                    planes.runtime_browser.as_ref(),
+                )
+                .unwrap_or_else(|| json!({"outcome":"internal_failure"}));
             };
             let browser_session_id = match planes.sessions.acquire_launch_slot_for_profile(
                 &accepted.identity.conversation_key,
@@ -2395,7 +2399,7 @@ pub(super) async fn handle_browser_control(
                 browser_session::LaunchSlot::Refused(refusal) => return refusal,
             };
             let launch = if let Some(refusal) =
-                browser_launch_prerequisite(planes.runtime_browser.as_ref())
+                browser_launch_prerequisite(&planes.browser_choice, planes.runtime_browser.as_ref())
             {
                 Err(refusal)
             } else if let Some(service) = planes.launch_service.clone() {
@@ -2421,26 +2425,8 @@ pub(super) async fn handle_browser_control(
                     Ok(result) => result,
                     Err(_) => Err(json!({"outcome": "internal_failure"})),
                 }
-            } else if config.executable_path.is_none() {
-                Err(json!({"outcome": "executable_missing"}))
-            } else if let Some(path) = config
-                .executable_path
-                .as_ref()
-                .filter(|path| !path.is_file())
-            {
-                Err(json!({"outcome": "executable_missing", "expected_path": path}))
             } else {
-                // No launcher exists, and the configuration is correct -- the
-                // executable is present and is a file. Every other arm of this
-                // chain names something the operator got wrong; this one is
-                // reached BECAUSE they got it right, so blaming profile storage
-                // sent them to check a disk that was never involved. The build
-                // simply has no launcher wired for this platform.
-                Err(json!({
-                    "outcome": "browser_launch_unsupported",
-                    "reason": "this build has no browser launcher for this platform",
-                    "platform": std::env::consts::OS,
-                }))
+                Err(no_launch_service_refusal(&planes.browser_choice, config))
             };
             match launch {
                 Ok(browser) => {
@@ -2529,29 +2515,6 @@ async fn publish_browser_launch(
         "executable_identity_checkpoints": executable_identity_checkpoints,
         "lease": lease.as_json(clock, std::time::SystemTime::now()),
     })
-}
-
-/// Report the configured executable's state only on the path that starts a
-/// browser process. Attached sessions and the Chrome extension do not use it.
-fn browser_launch_prerequisite(surface: Option<&BrowserSurface>) -> Option<Value> {
-    match surface? {
-        BrowserSurface::NotConfigured => Some(json!({
-            "outcome":"executable_missing",
-            "reason":"Configure browser.executable_path and browser.expected_identity in Cerebellum's settings, then restart the module.",
-        })),
-        BrowserSurface::Refused(error) => Some(json!({
-            "outcome":"identity_unverifiable", "reason_code":error.reason.reason_code(),
-            "reason":"Correct the browser executable and its expected identity in Cerebellum's settings, then restart the module.",
-        })),
-        BrowserSurface::Available(config) => match config.executable_path.as_deref() {
-            Some(path) if path.is_file() => None,
-            Some(path) => Some(json!({
-                "outcome":"executable_missing", "expected_path":path,
-                "reason":"Make the configured browser executable available or correct browser.executable_path in Cerebellum's settings.",
-            })),
-            None => browser_launch_prerequisite(Some(&BrowserSurface::NotConfigured)),
-        },
-    }
 }
 
 pub(super) fn flow_consent_refusal(reason: &str) -> Value {

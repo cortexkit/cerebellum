@@ -1,5 +1,7 @@
 //! Select the agent browser separately from its timing and the runtime surface.
 
+pub(crate) mod launch;
+
 use std::sync::Arc;
 
 use crate::{
@@ -297,8 +299,10 @@ impl PlaneInputs {
 mod tests {
     use super::*;
     use crate::{
-        control_flags, flat_tools, handle_tool_request_for_test_with_planes, manifest, send_hello,
-        settings, Frame, FrameType, HealthConfig, HealthState, ModuleConfig,
+        browser_session::BROWSER_LAUNCH, control_flags, flat_tools,
+        handle_tool_request_for_test_with_planes, manifest, send_hello, settings,
+        tool_dispatch::handle_browser_control, Frame, FrameType, HealthConfig, HealthState,
+        ModuleConfig,
     };
     use serde_json::{json, Value};
     use std::path::Path;
@@ -378,6 +382,21 @@ mod tests {
         )
     }
 
+    fn not_configured_reply() -> Value {
+        json!({
+            "outcome":"executable_missing",
+            "reason":"Configure browser.executable_path and browser.expected_identity in Cerebellum's settings, then restart the module.",
+        })
+    }
+
+    fn unsupported_launch_reply() -> Value {
+        json!({
+            "outcome": "browser_launch_unsupported",
+            "reason": "this build has no browser launcher for this platform",
+            "platform": std::env::consts::OS,
+        })
+    }
+
     async fn assert_served(planes: &Planes, hello: &Value, supported: bool) {
         let has_browser_use = |tools: &Value| {
             tools
@@ -439,13 +458,7 @@ mod tests {
                 json!({"action":"launch"}),
             )
             .await;
-            assert_eq!(
-                reply,
-                json!({
-                    "outcome":"executable_missing",
-                    "reason":"Configure browser.executable_path and browser.expected_identity in Cerebellum's settings, then restart the module.",
-                })
-            );
+            assert_eq!(reply, not_configured_reply());
         }
 
         let automatic_choice = BrowserChoice::Automatic {
@@ -485,6 +498,22 @@ mod tests {
         let automatic_hello = hello(&automatic, BrowserSurface::NotConfigured).await;
         assert_served(&automatic, &automatic_hello, supported).await;
         assert_eq!(automatic_hello, disabled_hello);
+        if !supported {
+            let (_, reply) = request(
+                &automatic,
+                flat_tools::BROWSER_USE,
+                json!({"action":"launch"}),
+            )
+            .await;
+            assert_eq!(reply["code"], "tool_disabled", "{reply}");
+            // The tool request cannot reach the launch handler on this build.
+            // Call the handler directly with the bind installed by the request.
+            let facts = automatic.routes.accepted_bind_for_test(4, 1).unwrap();
+            assert_eq!(
+                handle_browser_control(BROWSER_LAUNCH, &json!({}), &facts, &automatic).await,
+                unsupported_launch_reply(),
+            );
+        }
 
         let mut explicit_config = config.clone();
         explicit_config.executable_path = Some(std::env::current_exe().unwrap());
@@ -513,10 +542,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn automatic_pathless_real_module_passes_launch_prerequisite() {
+        let planes = planes(
+            BrowserChoice::Automatic {
+                product: BrowserProduct::default(),
+            },
+            true,
+        );
+        let Some(BrowserSurface::Available(config)) = planes.runtime_browser.as_ref() else {
+            panic!("real Automatic planes must retain an available surface");
+        };
+        assert_eq!(config.executable_path, None);
+        assert_eq!(
+            launch::browser_launch_prerequisite(
+                &planes.browser_choice,
+                planes.runtime_browser.as_ref(),
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn no_launch_service_fallback_preserves_the_explicit_path_checks() {
+        let planes = planes(
+            BrowserChoice::Automatic {
+                product: BrowserProduct::default(),
+            },
+            true,
+        );
+        let mut config = planes.browser_config.unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let missing = executable.join("missing");
+        for (path, explicit_reply) in [
+            (None, json!({"outcome": "executable_missing"})),
+            (
+                Some(missing.clone()),
+                json!({"outcome": "executable_missing", "expected_path": missing}),
+            ),
+            (Some(executable), unsupported_launch_reply()),
+        ] {
+            config.executable_path = path;
+            let explicit = BrowserChoice::Explicit(BrowserSurface::Available(config.clone()));
+            assert_eq!(
+                launch::no_launch_service_refusal(&planes.browser_choice, &config),
+                unsupported_launch_reply(),
+            );
+            for choice in [BrowserChoice::Disabled, explicit] {
+                assert_eq!(
+                    launch::no_launch_service_refusal(&choice, &config),
+                    explicit_reply,
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn non_real_fixture_without_runtime_surface_keeps_browser_unconfigured() {
         let fixture = planes(BrowserChoice::Disabled, false);
         assert!(fixture.runtime_browser.is_none());
+        assert_eq!(
+            launch::browser_launch_prerequisite(
+                &fixture.browser_choice,
+                fixture.runtime_browser.as_ref(),
+            ),
+            None,
+        );
         let fixture_hello = hello(&fixture, BrowserSurface::NotConfigured).await;
         assert_served(&fixture, &fixture_hello, false).await;
     }
@@ -601,8 +692,11 @@ mod tests {
     }
 
     #[cfg(all(windows, windows_agent_browser_reviewed))]
-    #[test]
-    fn windows_pathless_timing_setting_is_explicit() {
+    #[tokio::test]
+    async fn windows_pathless_timing_setting_is_explicit_and_refused_at_launch() {
+        use crate::browser_launch_service::DISCOVERY_ATTEMPTS;
+
+        let discovery_before = DISCOVERY_ATTEMPTS.get();
         let view = settings_view(json!({"browser":{"launch_handshake_deadline_ms": 12_345}}));
         let surface = settings::StartupSettings::from_view(&view).unwrap().browser;
         let BrowserSurface::Available(config) = &surface else {
@@ -618,5 +712,20 @@ mod tests {
         );
         assert_eq!(planes.runtime_browser, Some(surface));
         assert!(planes.launch_service.is_some());
+        assert_eq!(
+            launch::browser_launch_prerequisite(
+                &planes.browser_choice,
+                planes.runtime_browser.as_ref(),
+            ),
+            Some(not_configured_reply()),
+        );
+        assert_eq!(DISCOVERY_ATTEMPTS.get(), discovery_before);
+        let (_, reply) =
+            request(&planes, flat_tools::BROWSER_USE, json!({"action":"launch"})).await;
+        if crate::browser_build_admits() {
+            assert_eq!(reply, not_configured_reply());
+        } else {
+            assert_eq!(reply["code"], "tool_disabled", "{reply}");
+        }
     }
 }
