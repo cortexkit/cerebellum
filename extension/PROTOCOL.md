@@ -42,10 +42,12 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
    Each terminal acknowledgement has `input_dispatched` and `detached:true`.
 
 `cancel` stops attaching, further commands/input and chunk production; it never
-undoes input. A dispatched mouse press has a release-only cleanup exception:
-while its debugger attachment is still held, refusal or cancellation sends only
-the matching release at the original point and button, never another press or
-the rest of the plan. Prior input remains disclosed even when cleanup succeeds.
+undoes input. A dispatched mouse press or key-down has a release-only cleanup
+exception while its debugger attachment is still held: refusal or cancellation
+sends only the matching mouse release at the original point and button, or the
+matching key-up without text, on the original debugger target. It never sends
+another press or resumes the plan. Prior input remains disclosed even when
+cleanup succeeds.
 For guarded input, the extension queries the live Agent group before the final
 renderer hit test and dispatch. A mismatch with the installed inventory refreshes
 the session rules and repeats the input checks. A mismatch with recorded handovers
