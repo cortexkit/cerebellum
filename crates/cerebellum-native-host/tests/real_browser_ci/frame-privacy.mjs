@@ -84,6 +84,8 @@ function traceWatch(declaration) {
   for (const [source, replacement] of [
     ["function(token, before) {", `function(token, before) {
       const trace = (value, causes, cause) => { if (value) causes.add(cause); return value; };`],
+    ["const watch = { token, until: performance.now()", `const openedAt = performance.now();
+      const watch = { token, openedAt, until: openedAt`],
     ["const mutations = new MutationObserver(() => { watch.changed = true; });", `
       watch.causes = new Set();
       trace(watch.changed, watch.causes, box ? 'motion' : 'invalid geometry');
@@ -91,12 +93,14 @@ function traceWatch(declaration) {
     ["!current || !still() || current.some((value, i) => value !== box[i])", `
       trace(!current, watch.causes, 'invalid geometry')
       || trace(!still() || current.some((value, i) => value !== box[i]), watch.causes, 'motion')`],
+    ["const changed = watch.changed ||", `const closedAt = performance.now();
+      const changed = watch.changed ||`],
     ["watch.hasPendingMutation() || performance.now() >= watch.until || !box || !still()", `
       trace(watch.hasPendingMutation(), watch.causes, 'mutation')
       || trace(performance.now() >= watch.until, watch.causes, 'expiry')
       || trace(!box, watch.causes, 'invalid geometry') || trace(!still(), watch.causes, 'motion')`],
     ["return [box, true];", "return [[box, true], ['watch lost']];"],
-    ["return [box, changed];", "return [[box, changed], [...watch.causes]];"],
+    ["return [box, changed];", "return [[box, changed], [...watch.causes], closedAt - watch.openedAt];"],
     ["return [box, watch.changed];", "return [[box, watch.changed], [...watch.causes]];"],
   ]) {
     assert.ok(declaration.includes(source), `cannot trace the geometry watch: ${source}`);
@@ -146,14 +150,17 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
     }
     const reply = await command(target, method, { ...params, functionDeclaration: traceWatch(params.functionDeclaration) });
     if (Array.isArray(reply.result?.value)) {
-      [reply.result.value, watchCauses] = reply.result.value;
+      const [geometry, causes, watchedMs] = reply.result.value;
+      reply.result.value = geometry;
+      watchCauses = causes;
       const [box] = reply.result.value;
       if (!watchCauses.length && (!Array.isArray(box) || box.length !== 7 || !box.slice(0, 6).every(Number.isFinite)
           || typeof box[6] !== "boolean" || !(box[0] < box[2] && box[1] < box[3]))) {
         watchCauses.push("invalid geometry");
       }
       const phase = params.arguments[1].value ? "before" : "after";
-      t.diagnostic(`geometry ${phase}: ${JSON.stringify(reply.result.value)}; cause: ${watchCauses.join(", ") || "none"}`);
+      const duration = watchedMs === undefined ? "" : `; watch open to close: ${watchedMs.toFixed(1)} ms`;
+      t.diagnostic(`geometry ${phase}: ${JSON.stringify(geometry)}; cause: ${watchCauses.join(", ") || "none"}${duration}`);
     }
     return reply;
   };
@@ -190,7 +197,7 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
     try {
       return (await send("Page.captureScreenshot", { format: "png", fromSurface: true, captureBeyondViewport: false, clip })).data;
     } finally {
-      t.diagnostic(`${label} capture: ${(performance.now() - start).toFixed(0)} ms`);
+      t.diagnostic(`${label} Page.captureScreenshot: ${(performance.now() - start).toFixed(1)} ms`);
     }
   };
   const shot = (label, x, y, size) => capture(label, { x, y, width: size, height: size, scale: 1 });
@@ -202,8 +209,8 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
     return { image, before };
   };
   const hiddenRect = [[20, 20, 70, 70]];
-  const { image: whole } = await bracketCapture("whole", () => shot("whole", 0, 0, 100), hiddenRect);
-  const { image: region } = await bracketCapture("region", () => shot("region", 45, 45, 50), hiddenRect);
+  const { image: whole } = await bracketCapture("hidden whole", () => shot("hidden whole", 0, 0, 100), hiddenRect);
+  const { image: region } = await bracketCapture("hidden region", () => shot("hidden region", 45, 45, 50), hiddenRect);
   assert.equal((await visibility()).result.value, "hidden", "capture must not select the tab");
   await chrome.selectFixture();
   assert.equal((await visibility()).result.value, "visible");
