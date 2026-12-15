@@ -649,7 +649,8 @@ pub async fn granted_management() -> Arc<ManagementPlane> {
 
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementFacts, ElementHandle,
-    FixtureElementToken, HitScope, RawAppState, RawElement, ReadBounds, TextAttribute,
+    ElementReadError, FixtureElementToken, HitScope, RawAppState, RawElement, ReadBounds,
+    TextAttribute,
 };
 
 /// One element's behaviour on the desk.
@@ -745,6 +746,7 @@ pub struct DeskState {
     pub on_frontmost_read: Option<DeskHook>,
     /// Run once, as the next press reaches the desk, after it is recorded.
     pub on_press: Option<DeskHook>,
+    pub press_error: Option<ElementActionError>,
     /// When each press and write reached the desk, on tokio's clock, so a
     /// test on a paused clock can tell exactly when an action was sent.
     pub dispatched_at: Vec<tokio::time::Instant>,
@@ -863,6 +865,7 @@ impl Desk {
             on_application_hidden: None,
             on_window_minimized: None,
             on_press: None,
+            press_error: None,
             on_frontmost_read: None,
             dispatched_at: Vec::new(),
             cursor_visible: false,
@@ -1105,6 +1108,35 @@ impl AppStateSource for Desk {
             .ok_or(ElementActionError::Gone)
     }
 
+    fn read_element_state(
+        &self,
+        _: &ProcessGrant,
+        element: &ElementHandle,
+        _: ReadBounds,
+        _: bool,
+    ) -> Result<RawAppState, ElementReadError> {
+        let token = token_of(element).ok_or(ElementReadError::Unreadable)?;
+        let state = self.state();
+        let root = state
+            .roots
+            .iter()
+            .flat_map(|root| &root.children)
+            .find(|node| {
+                token_of(&node.handle) == Some(token)
+                    && matches!(
+                        node.role.as_deref(),
+                        Some("AXCheckBox" | "AXRadioButton" | "AXSwitch")
+                    )
+            })
+            .ok_or(ElementReadError::Unreadable)?;
+        Ok(RawAppState {
+            roots: vec![root.clone()],
+            focused: None,
+            unreadable_subtrees: 0,
+            limits_hit: Default::default(),
+        })
+    }
+
     fn element_parent(
         &self,
         element: &ElementHandle,
@@ -1149,7 +1181,7 @@ impl AppStateSource for Desk {
         if let Some(DeskHook(hook)) = hook {
             hook();
         }
-        Ok(())
+        self.state().press_error.take().map_or(Ok(()), Err)
     }
 
     fn show_menu(&self, element: &ElementHandle) -> Result<(), ElementActionError> {

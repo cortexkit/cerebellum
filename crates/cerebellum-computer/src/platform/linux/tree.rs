@@ -9,6 +9,7 @@ use cerebellum_linux::desk_trace::note;
 
 const ACTIVE: usize = 1;
 const CHECKED: usize = 4;
+const INDETERMINATE: usize = 32;
 const DEFUNCT: usize = 6;
 const EDITABLE: usize = 7;
 const EXPANDABLE: usize = 9;
@@ -22,6 +23,12 @@ pub(super) const PASSWORD_ROLE: u32 = 40;
 pub(super) fn state(bits: &[u32], index: usize) -> Option<bool> {
     bits.get(index / 32)
         .map(|word| (word & (1 << (index % 32))) != 0)
+}
+
+pub(super) fn toggle_state(bits: &[u32]) -> Option<bool> {
+    (state(bits, INDETERMINATE) != Some(true))
+        .then(|| state(bits, CHECKED))
+        .flatten()
 }
 
 pub(super) fn enabled(bits: &[u32]) -> Option<bool> {

@@ -206,6 +206,7 @@ impl<'a> UiWindow<'a> {
         let patterns = self.uia.patterns(element)?;
         Ok(ElementFacts {
             pid: Some(self.pid),
+            subrole: (node.role == "AXButton" && patterns.toggle).then(|| "AXToggle".to_owned()),
             role: Some(node.role),
             title: Some(node.token.name),
             actions: if PressPattern::first(patterns).is_some() {
@@ -292,6 +293,14 @@ impl<'a> UiWindow<'a> {
             return Err(ReadError::Unsupported);
         }
         Ok(self.uia.current_value(element)?)
+    }
+
+    pub fn toggle_value(&self, element: &UiaElementRef) -> ReadResult<Option<bool>> {
+        self.confirm()?;
+        if !self.safe_path(element)? {
+            return Err(ReadError::Unsupported);
+        }
+        Ok(self.uia.current_toggle(element)?)
     }
 
     pub fn selected_range(&self, element: &UiaElementRef) -> ReadResult<Option<(usize, usize)>> {

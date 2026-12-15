@@ -718,6 +718,19 @@ impl AppStateSource for WindowsAppStateSource {
         Ok(self.with_element(element, read_deadline(), |ui, found| ui.value(found))?)
     }
 
+    fn toggle_value(
+        &self,
+        _: &ProcessGrant,
+        element: &ElementHandle,
+        timeout: Duration,
+    ) -> Option<bool> {
+        self.with_element(element, Instant::now() + timeout, |ui, found| {
+            ui.toggle_value(found)
+        })
+        .ok()
+        .flatten()
+    }
+
     fn selected_range(
         &self,
         element: &ElementHandle,

@@ -14,7 +14,9 @@ use cerebellum::computer_capability::{
 };
 use cerebellum::computer_grants::{ConsentContext, GrantCaller, QuestionCarrier};
 use cerebellum::management::ManagementPlane;
-use cerebellum_computer::app_state::source::{ElementFacts, HitScope, RawElement, TextAttribute};
+use cerebellum_computer::app_state::source::{
+    ElementActionError, ElementFacts, ElementValue, HitScope, RawElement, TextAttribute,
+};
 use cerebellum_computer::capture::{EnumeratedWindow, InMemoryCaptureBackend, WindowFrame};
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use cerebellum_core::clock::FakeClock;
@@ -257,6 +259,90 @@ fn ids(reply: &Value, field: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // press_element
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn action_result_lines_follow_desktop_dispatch_and_readback() {
+    let desk = desk();
+    let plane = plane(&desk);
+    let management = granted_management().await;
+    let tree = read(&plane, &management).await;
+    let send = id_of(&tree, " button Send");
+    for (after, expected) in [
+        (
+            None,
+            "Sent, but no change was seen. Read the state before you try again.",
+        ),
+        (Some(after_send()), "Done: the app changed (see below)."),
+    ] {
+        desk.state().after_action = after;
+        let reply = serve(
+            &plane,
+            &management,
+            "computer.press_element",
+            json!({"element_id": send}),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_action_result_line(&reply, expected);
+    }
+    let reply = write(
+        &plane,
+        &management,
+        &id_of(&tree, "Composer"),
+        "draft",
+        "replace_value",
+    )
+    .await;
+    assert_eq!(reply["effect_status"], "effect_observed", "{reply}");
+    assert_action_result_line(&reply, "Done: the field now has the text.");
+    desk.state().press_error = Some(ElementActionError::Indeterminate);
+    let reply = serve(
+        &plane,
+        &management,
+        "computer.press_element",
+        json!({"element_id": send}),
+    )
+    .await;
+    assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+    assert_action_result_line(&reply, "Maybe sent: the app didn't answer. Read the state before you try again; trying again may do it twice.");
+}
+
+#[tokio::test]
+async fn action_result_lines_report_a_toggles_readback() {
+    for (role, before, after, expected) in [
+        ("AXCheckBox", ElementValue::Number(0.0), ElementValue::Number(1.0), "Done: it is now on."),
+        ("AXSwitch", ElementValue::Boolean(true), ElementValue::Boolean(false), "Done: it is now off."),
+        ("AXRadioButton", ElementValue::Number(1.0), ElementValue::Number(1.0), "Sent, but it didn't change."),
+        ("AXCheckBox", ElementValue::Boolean(false), ElementValue::Absent, "Sent, but not confirmed. Read the state before you try again; trying again may do it twice."),
+    ] {
+        let desk = desk().with_element(14, DeskElement { facts: facts(role, &["AXPress"]), ..DeskElement::default() });
+        let mut toggle = RawElement::fixture(14, role).titled("Toggle fixture");
+        toggle.value = before;
+        desk.state().roots[0].children.push(toggle);
+        let mut after_action = desk.state().roots.clone();
+        after_action[0].children.last_mut().unwrap().value = after;
+        desk.state().after_action = Some(after_action);
+        let plane = plane(&desk);
+        let management = granted_management().await;
+        let tree = read(&plane, &management).await;
+        let reply = serve(&plane, &management, "computer.press_element", json!({"element_id": id_of(&tree, "Toggle fixture")})).await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_eq!(desk.state().presses, [14]);
+        assert_action_result_line(&reply, expected);
+    }
+}
+
+fn assert_action_result_line(reply: &Value, expected: &str) {
+    assert_eq!(
+        reply["state_text"]
+            .as_str()
+            .and_then(|text| text.lines().next()),
+        Some(expected),
+        "{reply}"
+    );
+    // Print the real reply for inspection with --nocapture.
+    println!("{reply}");
+}
 
 #[tokio::test]
 async fn a_press_reports_a_foreground_change_during_settle() {
@@ -763,7 +849,10 @@ async fn a_filtered_press_that_changes_nothing_reports_no_change_seen() {
     assert_eq!(reply["state_report"], "filtered_state", "{reply}");
     let text = reply["state_text"].as_str().unwrap();
     assert!(
-        text.starts_with("No change seen since the last read.\nRequested state:\n"),
+        text.lines()
+            .skip(1)
+            .take(2)
+            .eq(["No change seen since the last read.", "Requested state:"]),
         "the confirmed empty diff must be disclosed even with a role filter: {reply}"
     );
     assert!(text.contains(" button Send"), "{reply}");

@@ -267,6 +267,11 @@ fn assert_click_readback(before: &Value, clicked: &Value) {
     let text = clicked["state_text"]
         .as_str()
         .unwrap_or_else(|| panic!("no readback: {clicked}"));
+    assert_eq!(
+        text.lines().next(),
+        Some("Sent; the page changed (see below)."),
+        "{clicked}"
+    );
     assert!(
         text.lines()
             .any(|line| line == "+ heading Click probe after"),
@@ -1474,6 +1479,28 @@ async fn wire_snapshot_mints_the_ref_that_wire_click_dispatches() {
             .as_str()
             .is_some_and(|content| content.contains("Click probe after")),
         "{after}"
+    );
+    let unchanged = body(
+        &invoke(
+            &planes,
+            33,
+            "browser.click",
+            json!({
+                "ref": first_ref(&after),
+                "snapshot_id": after["snapshot_id"],
+                "intent": "press the same button again",
+                "severity": {"tier": 2, "credential": false, "financial": false}
+            }),
+        )
+        .await,
+    );
+    assert_eq!(unchanged["outcome"], "ok", "{unchanged}");
+    assert_eq!(
+        unchanged["state_text"]
+            .as_str()
+            .and_then(|text| text.lines().next()),
+        Some("Sent; no change on the page yet. Read the page before you try again."),
+        "{unchanged}"
     );
 }
 

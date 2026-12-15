@@ -106,6 +106,10 @@ pub(super) struct FrontedEnding {
 }
 
 impl FrontedEnding {
+    pub(super) fn restore_failed(&self) -> bool {
+        self.restore_failed.is_some()
+    }
+
     pub(super) fn apply(&self, reply: &mut Value) {
         // A press that took effect is returned even when the front outlasted
         // its bound, saying so, rather than refused.
@@ -398,6 +402,11 @@ where
     }
     fn press(&mut self, step: usize) -> bool {
         let pressed = &self.steps[step];
+        let baseline = || {
+            self.sessions
+                .latest(self.conversation_key, self.grant)
+                .and_then(|read| settled_toggle_value(&read, &pressed.element_id))
+        };
         let mut reply = press_blocking(
             self.source,
             &mut self.journals[step],
@@ -405,6 +414,7 @@ where
             &pressed.element_id,
             &pressed.handle,
             self.imaged_window.take(),
+            Some(&baseline),
         );
         if self.gate.refused_for_end() {
             reply = cancelled_before_dispatch_reply();
@@ -432,12 +442,21 @@ where
         let pressed = &steps[step];
         let mut acted = false;
         let mut effects = std::mem::take(&mut self.journals[step].effects);
+        let bound = Duration::from_millis(bound_ms);
+        let start = std::time::Instant::now();
+        if let Some(mut toggle) = self.journals[step].toggle.take() {
+            toggle.confirm(source, grant, &pressed.handle, bound, || {
+                acted = acted || person_acted(self);
+                acted
+            });
+            self.journals[step].toggle = Some(toggle);
+        }
         let observed = settle_and_observe_view(
             source,
             sessions,
             conversation_key,
             grant,
-            Duration::from_millis(bound_ms),
+            bound.saturating_sub(start.elapsed()),
             expand_menus,
             PersonWatch::Watched(&mut || {
                 acted = acted || person_acted(self);
@@ -765,6 +784,7 @@ where
             let attempted = report.stopped_at.map_or(steps.len(), |step| step + 1);
             let default_view = super::super::StateView::default();
             let mut replies = Vec::with_capacity(attempted);
+            let mut line = None;
             for (step, pressed) in press_replies.into_iter().enumerate().take(attempted) {
                 let step_view = if step == 0 { &view } else { &default_view };
                 let stop = report.stop.filter(|_| report.stopped_at == Some(step));
@@ -772,7 +792,19 @@ where
                     None | Some(PressRunStop::PressFailed) => {
                         let mut reply = pressed.unwrap_or_else(|| audit_unavailable_reply(false));
                         if reply["outcome"] == "completed" {
-                            add_diff_view(&mut reply, observed[step].take().as_ref(), step_view);
+                            let diff_line = add_diff_view(
+                                &mut reply,
+                                observed[step].take().as_ref(),
+                                step_view,
+                            );
+                            if step == 0 {
+                                line = Some(
+                                    journals[step]
+                                        .toggle
+                                        .as_ref()
+                                        .map_or(diff_line, |toggle| toggle.result),
+                                );
+                            }
                         }
                         reply
                     }
@@ -813,6 +845,9 @@ where
                 if let Some(last) = replies.last_mut() {
                     *last = audit_unavailable_reply(report.steps_pressed > 0);
                 }
+                if attempted == 1 {
+                    line = None;
+                }
             }
             let mut restore_failed = json!({});
             if let Some(decided) = decided {
@@ -834,6 +869,7 @@ where
                     .unwrap_or_else(|| audit_unavailable_reply(false)),
                 later: replies.collect(),
                 effects,
+                line,
                 ending: Some(FrontedEnding {
                     fronting,
                     bound_exceeded: report.fronting_bound_exceeded,

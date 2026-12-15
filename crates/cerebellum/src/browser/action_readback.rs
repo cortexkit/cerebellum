@@ -53,7 +53,11 @@ impl BrowserPlane {
         let filters = state_text::Filters::default();
         let page = READBACK
             .scope(
-                Readback { before, navigated },
+                Readback {
+                    before,
+                    navigated,
+                    input_sent: true,
+                },
                 self.capture_snapshot(
                     identity,
                     SnapshotKind::Actionable,
@@ -68,7 +72,7 @@ impl BrowserPlane {
             self.terminal_on_error(identity, BrowserCapability::Snapshot, start, error)
                 .await;
         }
-        action_report::add_to_reply(reply, page.as_ref().ok(), settled);
+        action_report::add_to_reply(reply, page.as_ref().ok(), settled, true);
     }
 }
 

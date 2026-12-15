@@ -1031,9 +1031,10 @@ where
     pub(crate) fn finish_reply_with(
         &self,
         capability: ComputerCapability,
-        reply: Value,
+        mut reply: Value,
         enforcement: ResultSchemaEnforcement,
     ) -> Result<Value, CapabilityResultValidationError> {
+        element_actions::add_effect_result_line(capability, &mut reply);
         let reply = cerebellum_computer::audit::FinalFrontingResult::new(reply).into_value();
         match validate_capability_result(capability.capability_id(), &reply) {
             Ok(()) => Ok(reply),

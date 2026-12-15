@@ -105,6 +105,8 @@ pub struct ElementDescription {
     /// What follows `, Value:`: a text input's text, a link's URL, a
     /// slider's position.
     pub value: Option<String>,
+    /// An on/off reading from this observation, distinct from a missing or mixed value.
+    pub toggle_value: Option<bool>,
     /// Whether the element carries the secure-text subrole, so its value is
     /// never shown and the value position says [`VALUE_WITHHELD`].
     pub secure: bool,
@@ -261,6 +263,9 @@ pub fn describe(element: &RawElement) -> ElementDescription {
         label,
         markers,
         value,
+        toggle_value: (toggle && !secure)
+            .then(|| element.value.as_toggle())
+            .flatten(),
         secure,
     }
 }
@@ -1962,6 +1967,17 @@ pub fn render_change_report(
     observed: &SessionRead,
     request: &StateRequest<'_>,
 ) -> RenderedChangeReport {
+    render_change_report_with_reserve(head, observed, request, 0)
+}
+
+/// Render the change report with room for action text supplied by the caller.
+pub fn render_change_report_with_reserve(
+    head: &StateHeader<'_>,
+    observed: &SessionRead,
+    request: &StateRequest<'_>,
+    reserved_bytes: usize,
+) -> RenderedChangeReport {
+    let limit = MAX_DIFF_BYTES.saturating_sub(reserved_bytes);
     // A newly visible menu needs its items even if a prior explicit zoom already
     // numbered them. Show that subtree as state, not as falsely added IDs.
     let opened_menu = if !request.narrows() && request.zoom.is_none() {
@@ -1999,7 +2015,7 @@ pub fn render_change_report(
             } else {
                 request
             },
-            MAX_DIFF_BYTES - 32,
+            limit.saturating_sub(32),
             false,
         );
         RenderedChangeReport {
@@ -2023,10 +2039,11 @@ pub fn render_change_report(
             zoom_found: state.zoom_found,
         }
     } else {
-        let diff = render_diff(
+        let diff = render_diff_bounded(
             &observed.roots,
             &observed.diff,
             observed.focused_element_id.as_deref(),
+            limit,
         );
         RenderedChangeReport {
             text: diff.text,
@@ -2112,6 +2129,15 @@ pub fn render_diff(
     diff: &StateDiff,
     focused_element_id: Option<&str>,
 ) -> RenderedDiff {
+    render_diff_bounded(roots, diff, focused_element_id, MAX_DIFF_BYTES)
+}
+
+fn render_diff_bounded(
+    roots: &[ObservedNode],
+    diff: &StateDiff,
+    focused_element_id: Option<&str>,
+    limit: usize,
+) -> RenderedDiff {
     let changed: HashSet<&str> = diff.changed.iter().map(String::as_str).collect();
     let added: HashSet<&str> = diff.added.iter().map(String::as_str).collect();
     let views: Vec<View<'_>> = roots
@@ -2140,7 +2166,7 @@ pub fn render_diff(
     let reserved = removed.as_ref().map_or(0, |text| text.len() + 1)
         + focused.as_ref().map_or(0, |text| text.len() + 1)
         + 160;
-    let mut body = Emitter::new(MAX_DIFF_BYTES.saturating_sub(reserved));
+    let mut body = Emitter::new(limit.saturating_sub(reserved));
     let mut left_changed = 0;
     let mut left_added = 0;
     for (prefix, depth, view) in &found {

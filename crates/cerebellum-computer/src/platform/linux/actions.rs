@@ -573,7 +573,19 @@ impl Source {
             &'a Object,
         ) -> Pin<Box<dyn Future<Output = Result<T, Error>> + 'a>>,
     ) -> Result<T, ElementActionError> {
-        let deadline = Instant::now() + QUERY_LIMIT;
+        self.get_bounded(element, QUERY_LIMIT, read)
+    }
+
+    fn get_bounded<T>(
+        &self,
+        element: &ElementHandle,
+        timeout: Duration,
+        read: impl for<'a> FnOnce(
+            &'a Open,
+            &'a Object,
+        ) -> Pin<Box<dyn Future<Output = Result<T, Error>> + 'a>>,
+    ) -> Result<T, ElementActionError> {
+        let deadline = Instant::now() + timeout;
         let (token, open) = self
             .resolve_token(element, deadline)
             .map_err(action_error)?;
@@ -688,7 +700,8 @@ impl AppStateSource for Source {
                     },
                     value_settable: editable,
                     selected_text_settable: editable && tree::has(&interfaces, "Text"),
-                    subrole: None,
+                    subrole: (raw.0 == 62 || raw.1 == "toggle button")
+                        .then(|| "AXToggle".to_owned()),
                 })
             })
         })
@@ -753,6 +766,19 @@ impl AppStateSource for Source {
         self.get(element, |open, object| {
             Box::pin(async move { open.live.bus.text(object).await.map(Some) })
         })
+    }
+
+    fn toggle_value(
+        &self,
+        _: &ProcessGrant,
+        element: &ElementHandle,
+        timeout: Duration,
+    ) -> Option<bool> {
+        self.get_bounded(element, timeout.min(QUERY_LIMIT), |open, object| {
+            Box::pin(async move { Ok(tree::toggle_state(&open.live.bus.state(object).await?)) })
+        })
+        .ok()
+        .flatten()
     }
 
     fn selected_range(
