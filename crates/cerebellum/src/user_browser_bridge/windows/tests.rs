@@ -105,9 +105,11 @@ async fn reply(client: &mut NamedPipeClient) -> Frame {
 
 #[test]
 fn unbound_gate_never_builds_endpoint() {
-    let result = bind_with(UserBrowserBridge::new(), None, None, || {
-        panic!("unbound gate must not resolve or create the endpoint")
-    });
+    let result = bind_with(
+        UserBrowserBridge::new(),
+        classify_bridge_gate(None, None),
+        || panic!("unbound gate must not resolve or create the endpoint"),
+    );
     let Err(error) = result else {
         panic!("unbound gate admitted a listener");
     };
