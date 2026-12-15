@@ -16,7 +16,7 @@ use crate::cingulate_client::desk::{
 use crate::cingulate_client::live_call::LiveCall;
 use crate::cingulate_client::wire::Record;
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
-use crate::management::{BrowserGrantSettlement, ManagementPlane, Question};
+use crate::management::{BrowserGrantSettlement, ManagementPlane, Question, WebsiteAnswer};
 use crate::{AcceptedBindFacts, BoundRoute, Planes};
 
 #[derive(Default)]
@@ -165,6 +165,10 @@ pub(crate) async fn raise(
 ) -> Result<(String, Arc<Completion>), Ending> {
     session.check_device_presence(device_check)?;
     let serialization = desk.settlement_lock(live.session());
+    let website = matches!(
+        kind,
+        CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance
+    );
     let _settlement = if crate::codemode::accepts_held() {
         Some(serialization.lock().await)
     } else {
@@ -180,9 +184,32 @@ pub(crate) async fn raise(
         .retain(|id, completion| !*completion.done.borrow() && desk.raised(id).is_some());
     let subject =
         crate::cingulate_client::subject::with_device_check(question.subject(), device_check);
+    let card = consent_request(
+        kind,
+        &question.body,
+        question.deadline,
+        crate::call_context::current_call_key().as_deref(),
+        None,
+        None,
+    )
+    .map_err(|_| Ending::DeliveryFailed)?
+    .with_device_check(device_check);
+    let grant_ids = session.delivered_grant_ids(&card);
     #[cfg(windows)]
     let saved_rebind = management.uses_saved_windows_rebind(kind);
-    if let Some(card) = desk.open_card_for(live.session(), &subject) {
+    let open = if website {
+        desk.unapplied(live.session()).into_iter().find(|card| {
+            !card.lifecycle.ended
+                && !card.lifecycle.answer_lost
+                && card.subject == subject
+                && card.grant_ids == grant_ids
+                && crate::cingulate_client::desk::agent_website_kind(card.kind)
+                && management.same_browser_offer(question, &card.elicitation_id)
+        })
+    } else {
+        desk.open_card_for(live.session(), &subject)
+    };
+    if let Some(card) = open {
         #[cfg(windows)]
         let may_join = !saved_rebind || management.has_saved_windows_rebind(&card);
         #[cfg(not(windows))]
@@ -229,16 +256,8 @@ pub(crate) async fn raise(
         cards: &management.browser_consent,
         subject: subject.clone(),
     };
-    let card = consent_request(
-        kind,
-        &question.body,
-        question.deadline,
-        crate::call_context::current_call_key().as_deref(),
-        None,
-        None,
-    )
-    .map_err(|_| Ending::DeliveryFailed)?
-    .with_device_check(device_check);
+    let observation =
+        management.begin_agent_website(desk, live.session(), question, &subject, &grant_ids)?;
     #[cfg(windows)]
     let delivered_deadline_ms = saved_rebind
         .then(|| session.delivered_rebind_deadline_ms(&card))
@@ -264,12 +283,20 @@ pub(crate) async fn raise(
             return Err(Ending::DeliveryFailed);
         }
     }
-    #[cfg(windows)]
-    if !saved_rebind {
+    if let Some(observation) = observation {
+        let current = desk.raised(&ask_id).ok_or(Ending::DeliveryFailed)?;
+        if let Err(ending) = management.register_agent_website(question, current, observation) {
+            let _ = session.withdraw(&ask_id).await;
+            return Err(ending);
+        }
+    } else {
+        #[cfg(windows)]
+        if !saved_rebind {
+            management.record_prepared_consent(question, &ask_id);
+        }
+        #[cfg(not(windows))]
         management.record_prepared_consent(question, &ask_id);
     }
-    #[cfg(not(windows))]
-    management.record_prepared_consent(question, &ask_id);
     let completion = Completion::new();
     management
         .browser_consent
@@ -286,10 +313,15 @@ fn settle(
     kind: CardKind,
     id: &str,
     ending: &Ending,
+    answer: Option<WebsiteAnswer<'_>>,
 ) -> Result<BrowserGrantSettlement, ApplyFailed> {
     match kind {
         CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance => {
-            management.settle_browser_grant_sync(id, Some(ending))
+            let result = management.settle_browser_grant_sync(id, Some(ending), answer);
+            if result.is_ok() {
+                management.forget_agent_website(id);
+            }
+            result
         }
         CardKind::ProfileReidentification => Ok(
             if management.settle_profile_root_rebind_sync(id, Some(ending)) {
@@ -313,7 +345,7 @@ pub(crate) fn settle_failed(
     ending: &Ending,
 ) {
     management.record_prepared_consent(question, &question.ask_id);
-    let _ = settle(management, kind, &question.ask_id, ending);
+    let _ = settle(management, kind, &question.ask_id, ending, None);
 }
 
 fn elect(
@@ -322,6 +354,7 @@ fn elect(
     id: &str,
     ending: &Ending,
     completion: &Completion,
+    answer: Option<WebsiteAnswer<'_>>,
 ) -> Result<bool, ApplyFailed> {
     {
         let mut applying = completion.applying.lock().unwrap();
@@ -335,7 +368,7 @@ fn elect(
         }
         *applying = true;
     }
-    let result = settle(management, kind, id, ending);
+    let result = settle(management, kind, id, ending, answer);
     if let Ok(result) = &result {
         *completion.result.lock().unwrap() = Some((ending.clone(), result.clone()));
     }
@@ -354,35 +387,60 @@ pub(crate) async fn park(
     let end = tokio::time::Instant::now() + limit;
     let mut done = completion.done.subscribe();
     let result = tokio::select! {
-        result = session.park(id, limit, cancelled) => Some(result),
+        result = session.park_recording(id, limit, cancelled) => Some(result),
         _ = done.wait_for(|done| *done) => None,
     };
     match result {
-        Some(InCall::Settled(ref ending)) => loop {
-            match elect(
+        Some((InCall::Settled(ref ending), record)) => loop {
+            let serialization = session.settlement_lock();
+            let lock = serialization.lock().await;
+            let result = elect(
                 &planes.management,
                 CardKind::WebsiteAccessInCall,
                 id,
                 ending,
                 &completion,
-            ) {
+                record.as_ref().map(|record| WebsiteAnswer {
+                    desk: &planes.consent,
+                    record,
+                }),
+            );
+            match result {
                 Ok(true) => {
-                    let _ = planes.consent.mark_applied(id);
-                    if matches!(
-                        completion.result.lock().unwrap().as_ref(),
+                    if let Some((card, record)) = planes.consent.raised(id).zip(record.as_ref()) {
+                        planes.consent.note_website_answer(&card, record);
+                    }
+                    use crate::cingulate_client::wire::{Execution, ExecutionReason};
+                    let refusal = match completion.result.lock().unwrap().as_ref() {
                         Some((
                             Ending::Granted { .. },
-                            BrowserGrantSettlement::NotRecorded { .. }
-                        ))
-                    ) {
-                        let _ = planes.consent.finish_execution(id, crate::cingulate_client::wire::Execution::ApprovedNotExecuted, Some(crate::cingulate_client::wire::ExecutionReason::GrantStoreUnavailable));
+                            BrowserGrantSettlement::NotRecorded { .. },
+                        )) => Some(ExecutionReason::GrantStoreUnavailable),
+                        Some((Ending::Granted { .. }, settlement))
+                            if !matches!(settlement, BrowserGrantSettlement::Granted(_)) =>
+                        {
+                            Some(ExecutionReason::RefusedAtDispatch)
+                        }
+                        _ => None,
+                    };
+                    if let Some(reason) = refusal {
+                        let _ = planes.consent.finish_execution(
+                            id,
+                            Execution::ApprovedNotExecuted,
+                            Some(reason),
+                        );
                     }
+                    let _ = planes.consent.mark_applied(id);
                     completion.done.send_replace(true);
                     break;
                 }
                 Ok(false) => break,
-                Err(_) if tokio::time::Instant::now() < end => tokio::task::yield_now().await,
+                Err(_) if tokio::time::Instant::now() < end => {
+                    drop(lock);
+                    tokio::task::yield_now().await;
+                }
                 Err(_) => {
+                    drop(lock);
                     let _ = session.detach(id).await;
                     return (
                         InCall::Pending { ask_id: id.into() },
@@ -391,7 +449,7 @@ pub(crate) async fn park(
                 }
             }
         },
-        Some(result) => {
+        Some((result, _)) => {
             if planes.consent.raised(id).is_none() {
                 planes
                     .management
@@ -423,7 +481,10 @@ pub(crate) async fn park(
     )
 }
 
-struct BrowserEffects(Weak<ManagementPlane>);
+struct BrowserEffects(
+    Weak<ManagementPlane>,
+    Weak<crate::cingulate_client::desk::ConsentDesk>,
+);
 impl ConsentEffects for BrowserEffects {
     #[cfg(windows)]
     fn check_remote_pending(&self, card: &RaisedCard) -> bool {
@@ -460,7 +521,7 @@ impl ConsentEffects for BrowserEffects {
     fn apply(
         &self,
         card: &RaisedCard,
-        _: &Record,
+        record: &Record,
         ending: &Ending,
     ) -> Result<AppliedSettlement, ApplyFailed> {
         let Some(management) = self.0.upgrade() else {
@@ -504,27 +565,49 @@ impl ConsentEffects for BrowserEffects {
                 "the browser card is still being recorded".into(),
             ));
         };
+        let desk = self.1.upgrade();
         let elected = elect(
             &management,
             card.kind,
             &card.elicitation_id,
             ending,
             &completion,
+            desk.as_deref().map(|desk| WebsiteAnswer { desk, record }),
         )?;
         if !elected && !*completion.done.borrow() {
             return Err(ApplyFailed(
                 "the elected browser caller has not marked its effect applied".into(),
             ));
         }
+        let failed_website = crate::cingulate_client::desk::agent_website_kind(card.kind)
+            && matches!(
+                record.state,
+                crate::cingulate_client::wire::CardState::Answered
+            )
+            && card
+                .grant_ids
+                .iter()
+                .any(|id| Some(id) == record.answered_choice_id.as_ref())
+            && !matches!(
+                completion.result.lock().unwrap().as_ref(),
+                Some((_, BrowserGrantSettlement::Granted(_)))
+            );
         Ok(AppliedSettlement {
-            effect: Apply::Applied,
+            effect: if failed_website {
+                Apply::NoRecord
+            } else {
+                Apply::Applied
+            },
             completion: elected.then(|| Arc::clone(&completion.done)),
         })
     }
 }
 
 pub(crate) fn register(planes: &Planes) {
-    let adapter = Arc::new(BrowserEffects(Arc::downgrade(&planes.management)));
+    let adapter = Arc::new(BrowserEffects(
+        Arc::downgrade(&planes.management),
+        Arc::downgrade(&planes.consent),
+    ));
     for kind in [
         CardKind::WebsiteAccessInCall,
         CardKind::WebsiteAccessInAdvance,
@@ -542,12 +625,13 @@ pub(crate) fn register_rebind_fixture(
 ) {
     drain.register(
         CardKind::ProfileReidentification,
-        Arc::new(BrowserEffects(Arc::downgrade(management))),
+        Arc::new(BrowserEffects(Arc::downgrade(management), Weak::new())),
     );
 }
 
 #[cfg(test)]
 mod tests {
+    mod website_reader;
     use super::*;
     use crate::agent_grants::{
         AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
@@ -1164,6 +1248,7 @@ mod tests {
                 )
                 .await;
             assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+            fixture.clock.advance_ms(29 * 60_000);
             fixture.service.then(
                 "consent.answers",
                 Reply::Result(json!({"records":[{"elicitation_id":"el_two_sites",
@@ -1197,6 +1282,9 @@ mod tests {
                     ]
                 );
                 assert_eq!(durable.len(), 2);
+                assert!(durable
+                    .iter()
+                    .all(|row| row.granted_at_ms == 100 && row.expires_at_ms == Some(1_800_100)));
             }
         }
     }

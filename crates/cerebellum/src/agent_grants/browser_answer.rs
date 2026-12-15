@@ -81,6 +81,26 @@ impl AgentGrants {
         self.publish_browser_answer(vec![(row, BrowserAnswerAdmission::Insert)], start, now_ms)
     }
 
+    /// An isolated legacy multi-site answer uses one conservative start for
+    /// every row. The original raise time bounds expiry, not answer order.
+    pub(crate) fn insert_legacy_browser_answers(
+        &self,
+        rows: Vec<AgentGrant>,
+        raised_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
+        if rows.iter().any(|row| row.granted_at_ms != raised_at_ms) {
+            return Ok(BrowserAnswerWrite::NotApplied);
+        }
+        self.publish_browser_answer(
+            rows.into_iter()
+                .map(|row| (row, BrowserAnswerAdmission::Insert))
+                .collect(),
+            raised_at_ms,
+            now_ms,
+        )
+    }
+
     fn publish_browser_answer(
         &self,
         candidates: Vec<(AgentGrant, BrowserAnswerAdmission<'_>)>,

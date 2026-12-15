@@ -522,9 +522,11 @@ fn user_browser_each_site_cards_never_offer_all_sites_or_danger() {
 async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_filing() {
     // Both site lifetimes stay origin-scoped on a non-default port, so the
     // second answer replaces the same subject rather than adding a domain.
-    let store = Arc::new(crate::agent_grants::AgentGrants::in_memory(Some(
-        "machine-test".into(),
-    )));
+    let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(100));
+    let store = Arc::new(
+        crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+            .with_clock(clock.clone()),
+    );
     let plane = crate::management::ManagementPlane::new(Arc::new(
         crate::management::PlatformResolver::new(),
     ))
@@ -542,7 +544,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
             "https://example.com:8443"
         };
         let choices: Vec<&str> = std::iter::once(temporary).chain(permanent).collect();
-        let mut id = None;
+        let mut grant_id = None;
         let before = store.live_rows(None, store.now_ms()).unwrap().len();
         for (round, choice) in choices.iter().enumerate() {
             let (_, mut question) = plane
@@ -565,15 +567,55 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                     .iter()
                     .any(|option| option["id"].as_str().unwrap().contains("always")));
             }
-            plane.record_prepared_consent(question, &question.ask_id);
+            let hold = Arc::new(TestHold(AtomicBool::new(true)));
+            let live = LiveCall::new(
+                Some(&stamp("worker-golden", Some(identity.agent_id()))),
+                hold,
+            )
+            .unwrap();
+            let service = ScriptedCingulate::new();
+            service.then(
+                "consent.request",
+                Reply::Result(json!({"elicitation_id":question.ask_id})),
+            );
+            let desk = ConsentDesk::new(Arc::new(service));
+            let mut session = desk.session(&live).await.unwrap();
+            let subject = question.subject();
+            let card = request_for(
+                CardKind::WebsiteAccessInAdvance,
+                &question.body,
+                question.deadline,
+            );
+            let observed = plane
+                .begin_agent_website(
+                    &desk,
+                    live.session(),
+                    question,
+                    &subject,
+                    &session.delivered_grant_ids(&card),
+                )
+                .unwrap()
+                .unwrap();
+            let id = session.raise(card, &subject).await.unwrap();
+            plane
+                .register_agent_website(question, desk.raised(&id).unwrap(), observed)
+                .unwrap();
+            clock.advance_ms(1);
+            let record = Record::parse(json!({"elicitation_id":id,"state":"answered",
+                "answered_choice_id":choice,"answered_at_ms":store.now_ms()}))
+            .unwrap();
             let result = plane
-                .settle_browser_grant_outcome(
-                    &question.ask_id,
+                .settle_browser_grant_sync(
+                    &id,
                     Some(&Ending::Granted {
                         choice_id: (*choice).into(),
                     }),
+                    Some(crate::management::WebsiteAnswer {
+                        desk: &desk,
+                        record: &record,
+                    }),
                 )
-                .await;
+                .unwrap();
             assert!(
                 matches!(
                     result,
@@ -591,10 +633,10 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                             == temporary.contains("all_sites")
                 })
                 .unwrap();
-            if let Some(id) = &id {
+            if let Some(id) = &grant_id {
                 assert_eq!(&row.id, id);
             } else {
-                id = Some(row.id.clone());
+                grant_id = Some(row.id.clone());
             }
             assert_eq!(row.expires_at_ms.is_none(), round == 1);
             if round == 0 {

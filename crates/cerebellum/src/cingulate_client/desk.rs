@@ -33,7 +33,19 @@ use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
 
 mod website;
+pub(crate) use website::agent_answer_precedes;
 use website::{WebsiteState, WebsiteWalk};
+
+pub(crate) fn agent_website_kind(kind: CardKind) -> bool {
+    matches!(
+        kind,
+        CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance
+    )
+}
+
+fn website_kind(kind: CardKind) -> bool {
+    kind == CardKind::UserBrowserSite || agent_website_kind(kind)
+}
 
 /// How a card ended, from the point of view of the code that raised it.
 ///
@@ -1033,9 +1045,11 @@ impl ConsentDesk {
         if let Some(card) = lock(&self.registry)
             .get_mut(&expected.elicitation_id)
             .filter(|card| {
-                card.kind == CardKind::UserBrowserSite
+                website_kind(card.kind)
+                    && card.kind == expected.kind
                     && card.session == expected.session
                     && card.subject == expected.subject
+                    && card.grant_ids == expected.grant_ids
                     && !card.applied
                     && !card.lifecycle.answered
             })
@@ -1336,11 +1350,17 @@ impl DeskSession<'_> {
         Ok(())
     }
 
+    pub(crate) fn delivered_grant_ids(&self, card: &CardRequest) -> Vec<String> {
+        card.clone()
+            .for_features(super::features::negotiated(self.route.features()))
+            .grant_ids
+    }
+
     async fn record(&mut self, method: &str, params: Value) -> Result<Record, CallError> {
         let result = self.route.call(method, params).await?;
         let record = Record::parse(result).ok_or(CallError::Transport { code: None })?;
         if let Some(card) = lock(&self.desk.registry).get_mut(&record.elicitation_id) {
-            if card.kind != CardKind::UserBrowserSite && record.state == CardState::Answered {
+            if !website_kind(card.kind) && record.state == CardState::Answered {
                 card.lifecycle.answered = true;
                 card.lifecycle.answer_choice = record.answered_choice_id.clone();
                 if let Some(settled) = record.raw.get("answered_at_ms").and_then(Value::as_u64) {
@@ -1415,9 +1435,10 @@ impl DeskSession<'_> {
         }
         {
             let mut registry = lock(&self.desk.registry);
-            if registry.get(&elicitation_id).is_some_and(|existing| {
-                card.kind == CardKind::UserBrowserSite || existing.kind == CardKind::UserBrowserSite
-            }) {
+            if registry
+                .get(&elicitation_id)
+                .is_some_and(|existing| website_kind(card.kind) || website_kind(existing.kind))
+            {
                 return Err(Ending::DeliveryFailed);
             }
             if let Some(existing) = registry
@@ -1581,7 +1602,7 @@ impl DeskSession<'_> {
             Ok(record) => record,
             Err(error) => return (InCall::Settled(Ending::of_refusal(&error)), None),
         };
-        if card.kind == CardKind::UserBrowserSite && record.elicitation_id != card.elicitation_id {
+        if website_kind(card.kind) && record.elicitation_id != card.elicitation_id {
             return (InCall::Settled(Ending::DeliveryFailed), None);
         }
         if let Some(ending) = Ending::of_record(&record, &card) {
@@ -1595,7 +1616,7 @@ impl DeskSession<'_> {
         let state = match self.detach_or_withdraw(id).await {
             Ok(Detach::Detached(_)) => InCall::Pending { ask_id: id.clone() },
             Ok(Detach::AlreadySettled(record))
-                if card.kind != CardKind::UserBrowserSite || record.elicitation_id == *id =>
+                if !website_kind(card.kind) || record.elicitation_id == *id =>
             {
                 let ending = Ending::of_record(&record, card).unwrap_or(Ending::NoAnswer);
                 return (InCall::Settled(ending), Some(record));
@@ -1992,7 +2013,7 @@ impl DeskSession<'_> {
                     continue;
                 };
                 let turn_on = card.kind == CardKind::AbilityTurnOn;
-                let website = card.kind == CardKind::UserBrowserSite;
+                let website = website_kind(card.kind);
                 if turn_on && ability.is_none() {
                     // This call cannot settle ability cards, and must not
                     // consume their answers while draining other kinds.
@@ -2000,7 +2021,9 @@ impl DeskSession<'_> {
                     continue;
                 }
                 seen.push(card.elicitation_id.clone());
-                if website && website_walk.duplicate(&card.elicitation_id) {
+                if card.kind == CardKind::UserBrowserSite
+                    && website_walk.duplicate(&card.elicitation_id)
+                {
                     self.desk.void_grant_intent(&card.elicitation_id);
                 }
                 if record.state == CardState::Expired
@@ -2021,7 +2044,14 @@ impl DeskSession<'_> {
                     }
                 }
                 if card.applied {
-                    if let Some(ending) = Ending::of_record(record, &card).filter(|_| !turn_on) {
+                    if let Some(ending) = Ending::of_record(record, &card).filter(|ending| {
+                        !turn_on
+                            && !(agent_website_kind(card.kind)
+                                && matches!(ending, Ending::Granted { .. })
+                                && card.lifecycle.final_report.as_ref().is_some_and(|report| {
+                                    report.execution == Execution::ApprovedNotExecuted
+                                }))
+                    }) {
                         if stored(&card, &ending).is_err() {
                             return Ok(report);
                         }
@@ -2056,8 +2086,15 @@ impl DeskSession<'_> {
                         ability.non_allow(&card).map(|()| (Apply::NoRecord, None))
                     }
                 } else if website {
+                    let application = if agent_website_kind(card.kind)
+                        && website_walk.duplicate(&card.elicitation_id)
+                    {
+                        &Ending::DeliveryFailed
+                    } else {
+                        &ending
+                    };
                     website_walk
-                        .applying(&card.elicitation_id, || apply(&card, record, &ending))
+                        .applying(&card.elicitation_id, || apply(&card, record, application))
                         .map(|applied| (applied, None))
                 } else {
                     applying(answered, || apply(&card, record, &ending))
@@ -2067,6 +2104,17 @@ impl DeskSession<'_> {
                     Ok(result) => result,
                     // Not acknowledged: the next call reads it again.
                     Err(ApplyFailed(_)) => return Ok(report),
+                };
+                let failed_agent_website = agent_website_kind(card.kind)
+                    && applied == Apply::NoRecord
+                    && matches!(ending, Ending::Granted { .. });
+                let execution = if failed_agent_website {
+                    Some(ExecutionReport {
+                        execution: Execution::ApprovedNotExecuted,
+                        reason: Some(ExecutionReason::TargetGone),
+                    })
+                } else {
+                    execution
                 };
                 #[cfg(any(windows, test))]
                 let execution = if applied == Apply::RefusedAtDispatch
@@ -2109,7 +2157,7 @@ impl DeskSession<'_> {
                 if (turn_on || execution.is_some()) && record.state == CardState::Answered {
                     self.retry_reports_for(Some(&card.elicitation_id)).await;
                 }
-                if !turn_on {
+                if !turn_on && !failed_agent_website {
                     let saved = website
                         .then(|| self.desk.raised(&card.elicitation_id))
                         .flatten();

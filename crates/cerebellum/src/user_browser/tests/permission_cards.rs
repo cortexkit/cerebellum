@@ -71,6 +71,44 @@ async fn safety_level_user_chrome_all_sites_records_public_grant_and_keeps_exclu
     }
 }
 
+#[tokio::test]
+async fn a_peer_without_option_groups_keeps_only_the_legacy_site_choices() {
+    for (choice, granted) in [("allow_30m", true), ("allow_all_sites_30m", false)] {
+        let fixture = Fixture::new();
+        fixture
+            .planes
+            .approvals
+            .write()
+            .unwrap()
+            .user_browser_all_sites = true;
+        fixture.site.features.lock().unwrap().option_group = false;
+        let tab = fixture.claim(1).await;
+        fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+        let (reply, cards) = fixture.snapshot(1, &tab, choice).await;
+        assert_eq!(cards.len(), 1);
+        let ids = cards[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["allow_30m", "allow_origin_always", "deny"]);
+        let rows = rows(&fixture);
+        if granted {
+            assert_eq!(reply["outcome"], "ok", "{reply}");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].subject,
+                GrantSubject::Origin("https://example.com".into())
+            );
+            assert_eq!(rows[0].browser_target, Some(BrowserTarget::UserBrowser));
+        } else {
+            assert_eq!(reply["reason"], "unrecognized_answer", "{reply}");
+            assert!(rows.is_empty());
+        }
+    }
+}
+
 #[test]
 fn site_card_uses_plain_capability_and_hazard_words() {
     const REVERSIBLE: &str = "It can open and read pages there and click ordinary buttons and links. It can also make changes there that can be undone afterwards";
