@@ -191,6 +191,15 @@ async fn navigation_waiting_for_consent_cannot_dispatch_after_present() {
         .unwrap()
         .iter()
         .all(|step| step["method"] != "Page.navigate")));
+    let journal = f.planes.browser.journal_export_for_test().await;
+    let actions: Vec<_> = journal
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["detail"]["outcome"] == "dispatch_committed")
+        .map(|entry| entry["detail"]["action"].clone())
+        .collect();
+    assert!(actions.contains(&json!("present")), "{actions:?}");
+    assert!(!actions.contains(&json!("navigate")), "{actions:?}");
 }
 
 #[tokio::test]

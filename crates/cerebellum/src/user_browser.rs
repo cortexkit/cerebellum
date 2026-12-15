@@ -2537,28 +2537,29 @@ impl Context<'_> {
         commands: Vec<Value>,
         policy: Option<&navigation_guard::Policy>,
     ) -> Result<Plan, Value> {
-        // The journal's dispatch event commits the same terminal witness as
-        // input. Read plans must remain observable without claiming mutation.
-        let mutating = mutating_commands(&commands);
-        let event = if mutating {
-            "dispatch_committed"
-        } else {
-            "read_committed"
-        };
-        self.planes
-            .browser
-            .journal_user_browser(
-                &self.facts.identity,
-                self.action,
-                None,
-                event,
-                None,
-                self.key,
-            )
-            .await
-            .map_err(|_| refusal("journal_unavailable"))?;
-        if mutating {
+        let browser = &self.planes.browser;
+        if mutating_commands(&commands) {
+            browser
+                .journal_user_browser_dispatch(&self.facts.identity, self.action, self.key, || {
+                    prompts::guard_dispatch(self, tab)
+                })
+                .await
+                .map_err(|_| refusal("journal_unavailable"))??;
+            // A handoff can begin during the journal write itself. Do not send
+            // a mutating plan after the person takes control.
             prompts::guard_dispatch(self, tab)?;
+        } else {
+            browser
+                .journal_user_browser(
+                    &self.facts.identity,
+                    self.action,
+                    None,
+                    "read_committed",
+                    None,
+                    self.key,
+                )
+                .await
+                .map_err(|_| refusal("journal_unavailable"))?;
         }
         plan(
             self.bridge(),

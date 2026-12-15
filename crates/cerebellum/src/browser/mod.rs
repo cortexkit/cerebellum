@@ -1956,6 +1956,34 @@ impl BrowserPlane {
             )
     }
 
+    /// Check the handoff after waiting for the journal lock, just before
+    /// recording a mutating user-browser dispatch.
+    pub(crate) async fn journal_user_browser_dispatch(
+        &self,
+        identity: &RouteIdentity,
+        action: &str,
+        key: Option<keys::Key>,
+        check_handoff: impl FnOnce() -> Result<(), Value>,
+    ) -> Result<Result<(), Value>, JournalError> {
+        self.with_ability_journal(|store| {
+            if let Err(refusal) = check_handoff() {
+                return Ok(Err(refusal));
+            }
+            if let Some(store) = store {
+                store.commit_user_browser(
+                    journal_identity(identity),
+                    action,
+                    None,
+                    "dispatch_committed",
+                    None,
+                    key,
+                )?;
+            }
+            Ok(Ok(()))
+        })
+        .await
+    }
+
     /// Record one login-import decision without cookie names or values.
     pub async fn journal_login_import(
         &self,
