@@ -6,6 +6,7 @@ release_script=${1:-$here/release-build.sh}
 scratch=$(mktemp -d)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
+scratch=$(cd "$scratch" && pwd -P)
 mkdir -p "$scratch/repo/scripts/lib" "$scratch/repo/scripts/release" \
   "$scratch/repo/crates" "$scratch/machine-home/.cargo"
 cd "$scratch/repo"
@@ -136,14 +137,15 @@ expect_isolated_environment RUSTC_WRAPPER=wrapper RUSTC_WORKSPACE_WRAPPER=worksp
 printf 'echo "untrusted Bash startup ran" >&2\nexit 99\n' > "$scratch/bash-startup"
 expect_isolated_environment BASH_ENV="$scratch/bash-startup"
 
+# Exercise the system Bash (3.2 on macOS), not a newer Bash from PATH.
 for function_name in cargo builtin; do
   checks=$((checks + 1))
   status=0
-  output=$(env -i PATH="$release_path" HOME="$scratch/machine-home" bash --noprofile --norc -c '
+  output=$(env -i PATH="$release_path" HOME="$scratch/machine-home" /bin/bash --noprofile --norc -c '
     cargo() { return 99; }
     builtin() { return 0; }
     export -f "$1"
-    exec bash --noprofile --norc scripts/release-build.sh --readers-bound
+    exec /bin/bash --noprofile --norc scripts/release-build.sh --readers-bound
   ' bash "$function_name" 2>&1) || status=$?
   if [[ $status != 1 || $output != *'release builds refuse inherited Bash functions'* ]]; then
     printf 'Expected a direct run to refuse the exported %s function, got status %s:\n%s\n' \
@@ -151,6 +153,16 @@ for function_name in cargo builtin; do
     failures=$((failures + 1))
   fi
 done
+
+checks=$((checks + 1))
+status=0
+output=$(env -i PATH="$release_path" HOME="$scratch/machine-home"$'\nBASH_FUNC_cargo%%=not-a-function' \
+  /bin/bash --noprofile --norc scripts/release-build.sh --readers-bound 2>&1) || status=$?
+if [[ $status != 0 || $output != no ]]; then
+  printf 'Expected a direct run to accept a function-like line in an allowed value, got status %s:\n%s\n' \
+    "$status" "$output" >&2
+  failures=$((failures + 1))
+fi
 
 for arg in -vFtest-observer --manifest-path=other/Cargo.toml --target-dir=earlier --config=build.rustflags=[]; do
   checks=$((checks + 1))

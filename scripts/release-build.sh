@@ -20,10 +20,10 @@
 set -euo pipefail
 # Call release_build from clean-env.sh to start this Bash with a clean environment.
 # These checks can refuse inherited functions and variables, but cannot undo shell startup.
-# Inspect NUL-delimited names with external tools; an inherited function can
-# shadow a shell builtin, and newlines in values are not new variable names.
-inherited_functions=$(/usr/bin/env -0 | LC_ALL=C /usr/bin/awk '
-  BEGIN { RS = "\0" }
+# An inherited function can shadow a shell builtin, so use external tools.
+# Stock macOS awk cannot split on NUL. Replace original newlines as well so
+# only NUL record separators become line breaks, never newlines in a value.
+inherited_functions=$(/usr/bin/env -0 | LC_ALL=C /usr/bin/tr '\000\n' '\n\001' | LC_ALL=C /usr/bin/awk '
   /^BASH_FUNC_[^=]+=/ { found = 1 }
   END { if (found) print "yes" }
 ')
