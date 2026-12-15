@@ -56,8 +56,9 @@ git add .
 git commit -qm 'Reviewed reader fixture'
 key="fixture@$(git rev-parse HEAD)"
 build_output="$PWD/build-output"
+ambient_build="$scratch/ambient-build"
 reader_build() {
-  CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$key" \
+  CARGO_BUILD_BUILD_DIR="$build_output" CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$key" \
     cargo check --color never --target-dir "$build_output" --lib --offline --locked --verbose "$@"
 }
 reject_stale_reader_build() {
@@ -68,7 +69,11 @@ reject_stale_reader_build() {
     exit 1
   fi
 }
-reader_build
+CARGO_BUILD_BUILD_DIR="$ambient_build" reader_build
+if [[ -e $ambient_build || ! -d $build_output/debug/build ]]; then
+  echo 'The reader build did not keep its build-script artifacts in its fixture target.' >&2
+  exit 1
+fi
 warm=$(reader_build 2>&1)
 if [[ $warm != *'Fresh reader-key-fixture'* ]]; then
   printf 'The reader build did not reuse the cached build script:\n%s\n' "$warm" >&2
@@ -107,8 +112,9 @@ rm rust-toolchain.fixture
 helper_build() {
   local role=$1
   shift
-  cargo check --target-dir "$build_output" --release --offline --locked \
-    -p "cerebellum-ability-$role" --bin "ck-cerebellum-$role" "$@"
+  CARGO_BUILD_BUILD_DIR="$build_output" \
+    cargo check --target-dir "$build_output" --release --offline --locked \
+      -p "cerebellum-ability-$role" --bin "ck-cerebellum-$role" "$@"
 }
 helper_build fda
 helper_build pim
@@ -185,18 +191,21 @@ rm -r .CARGO
 key="fixture@$(git rev-parse HEAD)"
 release_builds_accept_machine_config() {
   local build_output="$build_output/$1"
-  reader_build --release
-  helper_build fda
-  helper_build pim
+  # Let the file supply the ambient build-dir, not the runner's environment.
+  (unset CARGO_BUILD_BUILD_DIR; reader_build --release; helper_build fda; helper_build pim)
+  if [[ -e $ambient_build || ! -d $build_output/release/build ]]; then
+    echo "The $1 config redirected the fixture's build-script artifacts." >&2
+    exit 1
+  fi
   printf 'ok   build scripts with %s config\n' "$1"
 }
 
-printf '[build]\n' > "$scratch/cargo-home/config.toml"
+printf '[build]\nbuild-dir = "%s"\n' "$ambient_build" > "$scratch/cargo-home/config.toml"
 CARGO_HOME="$scratch/cargo-home" release_builds_accept_machine_config CARGO_HOME
 rm "$scratch/cargo-home/config.toml"
 
 mkdir "$scratch/.cargo"
-printf '[build]\n' > "$scratch/.cargo/config.toml"
+printf '[build]\nbuild-dir = "%s"\n' "$ambient_build" > "$scratch/.cargo/config.toml"
 expect_refused 'release-build.sh with ancestor Cargo config' \
   "release builds refuse ancestor Cargo config: $scratch/.cargo/config.toml" release_preflight
 release_builds_accept_machine_config ancestor

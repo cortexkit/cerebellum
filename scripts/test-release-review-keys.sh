@@ -31,6 +31,10 @@ if [[ ${LANG:-} == C ]]; then
   shopt -s dotglob nullglob
   entries=("$CARGO_HOME"/*)
   [[ ${#entries[@]} == 0 ]] || { echo 'Cargo home is not empty'; exit 1; }
+  [[ ${CARGO_BUILD_BUILD_DIR:-} == "${CARGO_HOME%/*}/target" ]] || {
+    echo 'Cargo intermediate artifacts do not have a private build directory'
+    exit 1
+  }
   expected_remaps="--remap-path-prefix=$CARGO_HOME=/cargo-home"$'\x1f'"--remap-path-prefix=${CARGO_HOME%/*}/target=/cargo-target"
   [[ $CARGO_ENCODED_RUSTFLAGS == "$expected_remaps" ]] || { echo 'unexpected compiler remaps'; exit 1; }
   printf 'isolated-cargo-home=%s\n' "$CARGO_HOME"
@@ -121,6 +125,7 @@ expect_isolated_environment() {
 }
 expect_isolated_environment
 expect_isolated_environment CARGO_HOME="$scratch/machine-home/.cargo"
+expect_isolated_environment CARGO_BUILD_BUILD_DIR="$scratch/earlier-build"
 rm "$scratch/machine-home/.cargo/config.toml"
 expect_isolated_environment \
   RUSTC=compiler CARGO_BUILD_RUSTC=other-compiler CARGO_BUILD_RUSTFLAGS=flags \

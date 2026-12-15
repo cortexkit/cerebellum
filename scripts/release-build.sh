@@ -425,6 +425,8 @@ if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]]; then
   remap_home=$(cygpath -aw "$remap_home")
   remap_target=$(cygpath -aw "$remap_target")
 fi
+# Cargo can keep intermediates outside --target-dir; pin both to the same tree.
+export CARGO_BUILD_BUILD_DIR="$remap_target"
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$remap_home=/cargo-home"$'\x1f'"--remap-path-prefix=$remap_target=/cargo-target"
 
 rustc_version=$(rustc -vV)

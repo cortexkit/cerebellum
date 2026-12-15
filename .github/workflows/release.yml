@@ -321,8 +321,9 @@ jobs:
         if: runner.os != 'macOS'
         shell: bash
         run: |
-          cargo build --locked --release --target-dir "$RELEASE_TOOLS_TARGET" \
-            -p cerebellum-bridge-protocol --bin peer-trailer
+          CARGO_BUILD_BUILD_DIR="$RELEASE_TOOLS_TARGET" \
+            cargo build --locked --release --target-dir "$RELEASE_TOOLS_TARGET" \
+              -p cerebellum-bridge-protocol --bin peer-trailer
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           printf 'PEER_TRAILER=%s/release/peer-trailer%s\n' "$RELEASE_TOOLS_TARGET" "$suffix" >> "$GITHUB_ENV"
@@ -526,9 +527,10 @@ jobs:
                 else
                   bash ../scripts/release/check-helper-image.sh "$image" "${binary##*-}"
                 fi
-                cargo run --locked --quiet --target-dir "$RELEASE_TOOLS_TARGET" \
-                  --manifest-path ../Cargo.toml -p cerebellum \
-                  --example ability_helper_hello -- "$image" "$RELEASE_COMMIT"
+                CARGO_BUILD_BUILD_DIR="$RELEASE_TOOLS_TARGET" \
+                  cargo run --locked --quiet --target-dir "$RELEASE_TOOLS_TARGET" \
+                    --manifest-path ../Cargo.toml -p cerebellum \
+                    --example ability_helper_hello -- "$image" "$RELEASE_COMMIT"
               else
                 reported=$("$image" --version)
                 if [[ "$reported" != "$expected" ]]; then

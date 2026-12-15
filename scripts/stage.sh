@@ -295,8 +295,9 @@ for binary in ${HELPERS[@]+"${HELPERS[@]}"}; do
   ./scripts/release/check-helper-image.sh "$STAGE/$binary" "${binary##*-}"
   dev_name="ckdev-${binary#ck-}"
   ln "$STAGE/$binary" "$STAGE/$dev_name"
-  cargo run --locked --quiet --target-dir "$stage_tmp/tools-target" \
-    -p cerebellum --example ability_helper_hello -- "$STAGE/$dev_name" "$HEAD_REV" || {
+  CARGO_BUILD_BUILD_DIR="$stage_tmp/tools-target" \
+    cargo run --locked --quiet --target-dir "$stage_tmp/tools-target" \
+      -p cerebellum --example ability_helper_hello -- "$STAGE/$dev_name" "$HEAD_REV" || {
     rm -rf "$STAGE"
     exit 1
   }
