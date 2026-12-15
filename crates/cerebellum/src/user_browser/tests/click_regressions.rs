@@ -62,11 +62,11 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
 }
 
 #[tokio::test]
-async fn revision_fifteen_refuses_a_guarded_input_plan() {
+async fn revision_sixteen_refuses_a_guarded_input_plan() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-    fixture.state.lock().unwrap().extension_revision = Some(Some(15));
+    fixture.state.lock().unwrap().extension_revision = Some(Some(16));
 
     let (reply, _) = fixture
         .call(
@@ -76,8 +76,12 @@ async fn revision_fifteen_refuses_a_guarded_input_plan() {
         )
         .await;
     assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-    assert_eq!(reply["detail"]["extension_revision"], 15, "{reply}");
-    assert_eq!(reply["detail"]["required_revision"], 16, "{reply}");
+    assert_eq!(reply["detail"]["extension_revision"], 16, "{reply}");
+    assert_eq!(
+        reply["detail"]["required_revision"],
+        revision::NAVIGATION_GUARD_MIN_REVISION,
+        "{reply}"
+    );
     assert_eq!(reply["input_dispatched"], false, "{reply}");
     assert!(
         reply["remedy"].as_str().unwrap().contains("reload"),

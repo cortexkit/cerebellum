@@ -77,7 +77,7 @@ You rarely need to ask ahead: a call usually asks and waits for the exact grant 
 
 A grant for one origin never covers another. A page you land on after a redirect or a click is a new origin: the click reply's `landing_origin_granted` is false when reading there would refuse. Input inside a frame from another site needs that frame's own site grant.
 
-In the person's Chrome, the guard blocks ungranted page, frame and popup navigations, redirects included, during input, navigation and settle. To stop popups it may also block some granted sites, and new tabs the person opens from that site meanwhile. Not covered: prerenders, fetch, XHR, beacons or images. Ask for the named site's grant and read again; input may have taken effect.
+In the person's Chrome, the guard stops page, frame and popup navigations to ungranted sites, redirects included, during input and for about five seconds after the last input. Meanwhile it may also affect new tabs the person opens from the handed or granted hosts. It doesn't cover popups from sandboxed frames, prerenders, fetch, XHR, beacons or images. A public name that resolves to a private address still loads, but later reads and input refuse. If an unapproved site is blocked, ask for its grant and read again; if an approved site is blocked, ask the person to open it and hand over the tab. Input may have taken effect.
 
 ### What the person sees
 
