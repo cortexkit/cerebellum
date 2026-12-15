@@ -169,7 +169,7 @@ struct DoubleState {
     frame_pair: bool,
     stray_navigation: bool,
     stale_root_mapping: bool,
-    moving_child: bool,
+    frame_change: frame_privacy::FrameChange,
     child_loader: u64,
     child_ax_unavailable: bool,
     child_ax_oversized: bool,
@@ -896,14 +896,14 @@ fn execute(
     if native_selection && matches!(state.extension_revision, Some(Some(4..=7))) {
         return Err("unsupported_cdp_method".into());
     }
-    if state.moving_child
+    if state.frame_change.document_changed()
         && commands
             .iter()
             .any(|command| command["method"] == "Page.getFrameTree")
     {
         state.child_loader += 1;
     }
-    let child_loader = if state.moving_child {
+    let child_loader = if state.frame_change.document_changed() {
         format!("foreign-loader-{}", state.child_loader)
     } else {
         "foreign-loader".into()
@@ -1181,7 +1181,7 @@ fn execute(
                 image_frames::screenshot_reply(&mut state.screenshot_images, command)
             }
             "Extension.frameRects" => {
-                frame_privacy::picture_rects(command, state.moving_child, results.len())
+                frame_privacy::picture_rects(command, state.frame_change, results.len())
             }
             "DOM.resolveNode" => {
                 state.type_resolved_backend = command["params"]["backendNodeId"].as_u64().unwrap();
@@ -4365,7 +4365,7 @@ async fn an_unverified_root_navigation_mapping_never_hides_the_top_document() {
 async fn a_child_changing_again_after_one_retry_is_omitted_from_the_read() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
-    fixture.state.lock().unwrap().moving_child = true;
+    fixture.state.lock().unwrap().frame_change = frame_privacy::FrameChange::DocumentChanged;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
     assert_eq!(snapshot["truncated"], false);

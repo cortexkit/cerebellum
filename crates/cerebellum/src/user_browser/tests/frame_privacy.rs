@@ -14,14 +14,28 @@ pub(super) fn seed_child(fixture: &Fixture, level: u8) {
     );
 }
 
-pub(super) fn picture_rects(command: &Value, moving: bool, result_index: usize) -> Value {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum FrameChange {
+    #[default]
+    Stable,
+    OwnerMoved,
+    DocumentChanged,
+}
+
+impl FrameChange {
+    pub(super) fn document_changed(self) -> bool {
+        self == Self::DocumentChanged
+    }
+}
+
+pub(super) fn picture_rects(command: &Value, change: FrameChange, result_index: usize) -> Value {
     let rects: Vec<_> = command["params"]["hidden"]
         .as_array()
         .unwrap()
         .iter()
         .map(|frame| {
             assert_eq!(frame, "foreign");
-            if moving && result_index > 1 {
+            if change == FrameChange::OwnerMoved && result_index > 1 {
                 [0, 0, 100, 100]
             } else {
                 [20, 20, 70, 70]
@@ -79,6 +93,16 @@ fn hidden_frame_paint_covers_both_endpoint_rectangles() {
         screenshot::masking_rects(&before, &after, 1).unwrap(),
         [[0., 0., 3., 3.], [4., 4., 7., 7.]]
     );
+}
+
+#[test]
+fn hidden_frame_paint_refuses_a_document_change_between_geometry_reads() {
+    let before =
+        json!({"rects":[[0, 0, 3, 3]], "mappings":[{"frame_id":"foreign","loader_id":"first"}]});
+    let after =
+        json!({"rects":[[0, 0, 7, 7]], "mappings":[{"frame_id":"foreign","loader_id":"second"}]});
+    let refused = screenshot::masking_rects(&before, &after, 1).unwrap_err();
+    assert_eq!(refused["reason"], "screenshot_not_ready", "{refused}");
 }
 
 #[tokio::test]
@@ -305,7 +329,7 @@ async fn unapproved_frame_pixels_are_blank_in_the_viewport_and_region() {
     assert_eq!(region["outcome"], "ok", "{region}");
     assert_eq!(pixel(&region, 0, 0), [0, 0, 0]);
     assert_eq!(pixel(&region, 30, 30), [255, 0, 0]);
-    fixture.state.lock().unwrap().moving_child = true;
+    fixture.state.lock().unwrap().frame_change = FrameChange::OwnerMoved;
     let (masked, _) = fixture.call(1, whole, "deny").await;
     assert_eq!(masked["outcome"], "ok", "{masked}");
     assert_eq!(pixel(&masked, 40, 35), [0, 0, 0]);
