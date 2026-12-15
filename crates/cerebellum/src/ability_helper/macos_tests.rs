@@ -131,31 +131,12 @@ fn copy_bounded(from: &Path, to: &Path) {
     }
 }
 
-/// An owner-only folder for codesign to work in. macOS has stalled codesign
-/// on files in /tmp, so a folder next to Cargo's test executable comes first.
-/// Where the build output cannot take a new folder, signing happens in the
-/// test image's own owner-only folder in /tmp instead.
-fn signing_dir(image: &TestImage) -> Option<TestImage> {
-    let next_to_test = std::env::current_exe()
-        .unwrap()
-        .with_file_name(image.0.file_name().unwrap());
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&next_to_test)
-        .ok()
-        .map(|()| TestImage(next_to_test))
-}
-
-fn harden_test_image(path: &Path, signing_dir: &Path) {
+fn harden_test_image(path: &Path) {
     const SIGNING_LIMIT: Duration = Duration::from_secs(60);
     let identifier = path.file_name().unwrap();
-    let staged = signing_dir.join(identifier);
-    if staged != path {
-        copy_bounded(path, &staged);
-    }
     // run_bounded discards stderr, so the shell sends codesign's diagnostics
     // to a file that a failure message can quote.
-    let diagnostics = signing_dir.join(format!("{}.codesign-stderr", identifier.display()));
+    let diagnostics = path.with_extension("codesign-stderr");
     let options = ["-c", "exec /usr/bin/codesign \"$@\" 2>\"$0\""];
     let codesign = [
         "--force",
@@ -170,19 +151,16 @@ fn harden_test_image(path: &Path, signing_dir: &Path) {
         .map(OsStr::new)
         .chain([diagnostics.as_os_str()])
         .chain(codesign.into_iter().map(OsStr::new))
-        .chain([identifier, staged.as_os_str()])
+        .chain([identifier, path.as_os_str()])
         .collect::<Vec<_>>();
     run_bounded(Path::new("/bin/sh"), &arguments, SIGNING_LIMIT).unwrap_or_else(|error| {
         panic!(
             "codesign for {} failed (deadline {SIGNING_LIMIT:?}): {error:?}; stderr: {}",
-            staged.display(),
+            path.display(),
             fs::read_to_string(&diagnostics).unwrap_or_default().trim(),
         )
     });
     let _ = fs::remove_file(&diagnostics);
-    if staged != path {
-        copy_bounded(&staged, path);
-    }
 }
 
 fn fixture(child_test: &str) -> Fixture {
@@ -445,14 +423,11 @@ fn fd3_serves_only_a_verified_hardened_peer_and_closes_at_exit() {
     let helper = image.0.join(HARDENED_HELPER);
     copy_bounded(&image.path(), &launcher);
     fs::rename(image.path(), &helper).unwrap();
-    // See signing_dir for where the copies are signed. Both signed copies
-    // still launch from the internal disk in /tmp: macOS assigns privacy
-    // permissions to the child rather than the launcher, so launching it from
-    // an external disk could trigger a prompt.
-    let staging = signing_dir(&image);
-    let signing_path = staging.as_ref().map_or(&image.0, |dir| &dir.0);
-    harden_test_image(&helper, signing_path);
-    harden_test_image(&launcher, signing_path);
+    // Sign and launch the copies in the owner-only /tmp directory. Signing
+    // beside the test executable can stall on the runner's build volume,
+    // and codesign can also hang in the per-user $TMPDIR on macOS.
+    harden_test_image(&helper);
+    harden_test_image(&launcher);
     let arguments = ["--ignored", "--exact", test_name(HARDENED_LAUNCHER)];
     run_bounded(&launcher, &arguments.map(OsStr::new), BOUND * 6).unwrap_or_else(|error| {
         panic!(

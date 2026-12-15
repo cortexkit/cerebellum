@@ -234,7 +234,7 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
         planes.private_content = Arc::new(PrivateContent::open(path.clone()));
         planes
             .private_content
-            .set_write_deadline(std::time::Duration::from_secs(5));
+            .set_write_deadline(crate::test_support::HANG_GUARD);
         let writes = Arc::new(AtomicUsize::new(0));
         *planes.private_content.write_hook.lock().unwrap() = Some(Arc::new({
             let writes = Arc::clone(&writes);
