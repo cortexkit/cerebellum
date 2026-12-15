@@ -676,7 +676,10 @@ async fn first_keyed_present_upgrades_version_2_to_version_3() {
     );
 }
 
-#[tokio::test]
+// This checks the order of writes, not their speed. Tokio keeps the test clock
+// paused while the blocking record workers run, so disk latency cannot turn the
+// v2 admission into a refusal before the handoff attempts to raise the floor.
+#[tokio::test(start_paused = true)]
 async fn handoff_upgrade_raises_version_3_floor_before_writing() {
     let scratch = Scratch::new();
     seed_version_2(&scratch);
