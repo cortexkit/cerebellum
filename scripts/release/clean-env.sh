@@ -53,29 +53,68 @@ release_env_allows() {
   local attestation
   case "$1" in
     PATH | HOME | LANG | LC_* | TMPDIR) return 0 ;;
-    SystemRoot | SYSTEMROOT | WINDIR | windir | USERPROFILE | APPDATA | LOCALAPPDATA | TEMP | TMP)
-      [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]]
-      return ;;
     CEREBELLUM_*)
       for attestation in "${ATTESTATIONS[@]}"; do
         [[ $1 != "$attestation" ]] || return 0
       done ;;
   esac
+  if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]]; then
+    # Match the ASCII Windows names regardless of the caller's locale.
+    local LC_ALL=C
+    # Tool and SDK locations are trusted caller inputs, just like PATH.
+    # Keep search paths and selectors, not compiler or linker options (CL or LINK).
+    case "${1^^}" in
+      SYSTEMROOT | WINDIR | USERPROFILE | APPDATA | LOCALAPPDATA | TEMP | TMP) return 0 ;;
+      # rustc locates Visual Studio's vswhere.exe under Program Files.
+      PROGRAMFILES | 'PROGRAMFILES(X86)') return 0 ;;
+      # The Visual Studio installer reads its installation inventory from ProgramData.
+      PROGRAMDATA) return 0 ;;
+      # MSVC library, metadata and header search paths, respectively.
+      LIB | LIBPATH | INCLUDE) return 0 ;;
+      # The developer prompt selects the VS installation, toolset and target.
+      VCINSTALLDIR | VSINSTALLDIR | VCTOOLSVERSION | VSCMD_ARG_TGT_ARCH) return 0 ;;
+      # The developer prompt can select a Windows SDK root and version.
+      WINDOWSSDKDIR | WINDOWSSDKVERSION) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+release_env_program_files_x86() {
+  local LC_ALL=C assignment name
+  # Bash can pass this Windows name to children without listing it in compgen.
+  while IFS= read -r -d '' assignment; do
+    name=${assignment%%=*}
+    if [[ ${name^^} == 'PROGRAMFILES(X86)' ]]; then
+      printf '%s\n' "$assignment"
+      return 0
+    fi
+  done < <(command env -0)
   return 1
 }
 
 release_build() {
-  local script name
+  local script name program_files_x86
   local release_env=("PATH=$PATH" "HOME=$HOME")
   script="$(dirname "${BASH_SOURCE[0]}")/../release-build.sh"
   while IFS= read -r name; do
     case "$name" in PATH | HOME) continue ;; esac
     if release_env_allows "$name"; then
-      release_env+=("$name=${!name}")
+      # Handle ProgramFiles(x86) below; Bash cannot always expand that name.
+      [[ $name == *'('* ]] || release_env+=("$name=${!name}")
     elif [[ $name == CEREBELLUM_* ]]; then
       printf 'error: %s is set and the compiler reads no such attestation.\n' "$name" >&2
       return 1
     fi
   done < <(compgen -e)
+  if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]]; then
+    if program_files_x86=$(release_env_program_files_x86); then
+      release_env+=("$program_files_x86")
+    # If the caller omitted the variable, Windows folder ID 0x2a locates
+    # Program Files (x86) so rustc can find vswhere.exe.
+    elif program_files_x86=$(command cygpath -w -F 0x2a 2>/dev/null) && [[ -n $program_files_x86 ]]; then
+      release_env+=("ProgramFiles(x86)=$program_files_x86")
+    fi
+  fi
   command env -i "${release_env[@]}" bash --noprofile --norc "$script" "$@"
 }
