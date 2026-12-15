@@ -1,7 +1,12 @@
 # Using your own Chrome
 
-`browser_use` defaults to the agent's own browser. To work in your signed-in
-Chrome, install the CortexKit extension and use `browser: "user"`.
+`browser_use` defaults to the agent's own browser. Use `browser: "user"` to
+work in your signed-in Google Chrome.
+
+You need a Browser and Computer Use build that supports **Your Chrome**, its
+matching extension and a [registered native host](module/cerebellum.md#install-the-chrome-extension).
+On Windows the build must also support the agent's own browser. You do not
+need to start the agent's browser to hand over a tab.
 
 The extension controls only tabs in its coloured **Agent** group and tabs you
 hand over through its UI. An agent opens a background tab with `open_tab`, or
@@ -42,8 +47,8 @@ page and hand over the tab instead of requesting the same grant. For example,
 Chrome's rule size limit makes the public-sites rules conservatively block DNS
 labels of 32 or more characters, unless a domain or exact origin grant covers
 the destination. Already-open tabs are excluded unless they are in the Agent
-group or were opened by the handed tab or one of its popups. For that brief window a new
-tab you open from any of those hosts can be affected too. The popup rules stay
+group or were opened by the handed tab or one of its popups. During that brief
+window, a new tab you open from any of those hosts can be affected too. The popup rules stay
 armed after the debugger detaches, for about five seconds from the agent's
 last input. That covers delayed popups while Chrome still recognizes the input.
 Some blocks are not reported in the action reply: an error during debugger
