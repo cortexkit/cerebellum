@@ -329,7 +329,10 @@ jobs:
           rustc_path=$(rustup which --toolchain 1.100.0 rustc)
           toolchain_bin=$(dirname "$(cygpath -u "$rustc_path")")
           # The clean launcher strips RUSTUP_TOOLCHAIN, so use the pinned binaries directly.
-          PATH="$toolchain_bin:$PATH" bash scripts/test-release-msys-env.sh
+          # The job's test-only path-fixture switch is not a release attestation,
+          # and the release launcher rightly refuses unknown CEREBELLUM_ names.
+          PATH="$toolchain_bin:$PATH" env -u CEREBELLUM_REQUIRE_WINDOWS_PATH_FIXTURES \
+            bash scripts/test-release-msys-env.sh
       # Chrome's first start can exceed the DevTools pipe fixture's 30 s limit.
       - name: Start Chrome once before the timed tests
         shell: pwsh
