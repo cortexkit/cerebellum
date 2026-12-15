@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 const DIRECTORY: &str = "windows-profile-root-rebind-pending";
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new(DIRECTORY, 1);
@@ -18,6 +19,9 @@ const MAX_PREVIEW_BYTES: u64 = 64 * 1024;
 const NO_DEADLINE: u64 = u64::MAX;
 const PREVIEW_FILE: &str = "pending.json";
 const QUARANTINE_FILE: &str = "pending.quarantined";
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const READ_RETRIES: usize = 3;
+const READ_RETRY_DELAY: Duration = Duration::from_millis(20);
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) fn open_refusal(error: DataRootError) -> RebindRefusal {
@@ -178,14 +182,33 @@ impl Store {
     }
 
     fn take(&self, card: &RaisedCard, now: u64) -> io::Result<Option<SavedPreview>> {
+        self.take_with_wait(card, now, || std::thread::sleep(READ_RETRY_DELAY))
+    }
+
+    fn take_with_wait(
+        &self,
+        card: &RaisedCard,
+        now: u64,
+        mut wait: impl FnMut(),
+    ) -> io::Result<Option<SavedPreview>> {
         let _slot = STORE_LOCK.lock().unwrap();
         let held = match self.open(false) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
         let name = OsStr::new(PREVIEW_FILE);
-        let Some(entry) = Self::read(&held)?.filter(|entry| entry.ask_id == card.elicitation_id)
-        else {
+        let mut read = Self::read(&held);
+        // A scanner can briefly deny sharing. Never retry malformed records
+        // or other I/O failures, and bound the time spent holding the slot.
+        for _ in 0..READ_RETRIES {
+            if !matches!(&read, Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+            {
+                break;
+            }
+            wait();
+            read = Self::read(&held);
+        }
+        let Some(entry) = read?.filter(|entry| entry.ask_id == card.elicitation_id) else {
             return Ok(None);
         };
         if !entry.matches(card) {
@@ -482,6 +505,41 @@ pub(crate) mod fixture {
         slot.sweep(0, Some(&[]));
         assert_eq!(fs::read(&preview).unwrap(), b"unrelated");
         assert!(!target.join(DIRECTORY).join(QUARANTINE_FILE).exists());
+    }
+
+    pub(crate) fn assert_transient_read_retry(directory: &Path, now: u64) {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let slot = Store(directory.join(DIRECTORY));
+        let cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
+            .load()
+            .unwrap();
+        let exclusive_reader = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(slot.path())
+                .unwrap()
+        };
+        let mut locked = Some(exclusive_reader());
+        let mut waits = 0;
+        let result = slot.take_with_wait(&cards[0], now, || waits += 1);
+        assert!(
+            matches!(result, Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+        );
+        assert_eq!(waits, 3);
+        assert!(slot.path().exists());
+        waits = 0;
+        let result = slot.take_with_wait(&cards[0], now, || {
+            waits += 1;
+            drop(locked.take());
+        });
+        assert!(
+            matches!(result, Ok(Some(_))),
+            "a sharing violation must not cost the approval"
+        );
+        assert_eq!(waits, 1);
+        assert!(!slot.path().exists());
     }
 
     pub(crate) fn assert_startup_sweep(directory: &Path, deadline: u64) {

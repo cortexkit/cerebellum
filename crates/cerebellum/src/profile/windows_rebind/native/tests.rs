@@ -723,6 +723,14 @@ fn windows_rebind_pending_cleanup_refuses_an_ancestor_link() {
 }
 
 #[tokio::test]
+async fn windows_rebind_retries_a_transient_pending_sharing_violation() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let expires = save_question_for_restart(&fixture).await;
+    pending::assert_transient_read_retry(&fixture.scratch, expires - 1);
+}
+
+#[tokio::test]
 async fn windows_rebind_no_deadline_card_replaces_older_pending_for_the_root() {
     let fixture = Fixture::new();
     fixture.copy_root();
