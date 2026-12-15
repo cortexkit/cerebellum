@@ -1,4 +1,4 @@
-use super::*;
+use super::{id_maps::check_id_maps, *};
 use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::process::{Child, Command};
@@ -62,7 +62,7 @@ fn procfs_reads_nstgid_without_accepting_a_missing_or_ambiguous_field() {
 #[test]
 fn identity_reader_requires_both_initial_namespace_id_maps() {
     let initial = b"         0          0 4294967295\n";
-    assert!(IdentityReader::with_id_maps(initial, initial).is_ok());
+    assert!(check_id_maps(initial, initial).is_ok());
     for other in [
         b"0 1000 1\n".as_slice(),
         b"0 0 4294967294\n",
@@ -71,14 +71,25 @@ fn identity_reader_requires_both_initial_namespace_id_maps() {
         b"",
     ] {
         assert!(matches!(
-            IdentityReader::with_id_maps(other, initial),
+            check_id_maps(other, initial),
             Err(AppIdentityUnproven)
         ));
         assert!(matches!(
-            IdentityReader::with_id_maps(initial, other),
+            check_id_maps(initial, other),
             Err(AppIdentityUnproven)
         ));
     }
+}
+
+#[test]
+fn identity_reader_attempt_has_independent_state() {
+    let shared = IdentityReader::new().unwrap();
+    let _shared_packages = shared.packages.lock().unwrap();
+    let _shared_digests = shared.digests.lock().unwrap();
+
+    let attempt = IdentityReader::new().unwrap();
+    assert!(attempt.packages.try_lock().is_ok());
+    assert!(attempt.digests.try_lock().is_ok());
 }
 
 #[test]
