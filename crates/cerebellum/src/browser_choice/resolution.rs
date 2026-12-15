@@ -1,0 +1,128 @@
+//! Shared worker boundary for Automatic launch and read-only detection.
+
+use super::BrowserProduct;
+use std::thread;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+
+// Leave room for another attempt even when one platform reader is stalled.
+const MAX_ACTIVE_READERS: usize = 2;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ResolutionBudget {
+    deadline: Instant,
+}
+
+impl ResolutionBudget {
+    pub(crate) fn until(deadline: Instant) -> Self {
+        Self { deadline }
+    }
+
+    /// Use the same `now` to compute a bounded helper's absolute deadline.
+    pub(crate) fn remaining_at(self, now: Instant, limit: Duration) -> Option<Duration> {
+        let remaining = self.deadline.checked_duration_since(now)?.min(limit);
+        (!remaining.is_zero()).then_some(remaining)
+    }
+
+    fn expired(self) -> bool {
+        self.remaining_at(Instant::now(), Duration::MAX).is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolutionFailure {
+    /// Every supported source for the selected product confirmed absence.
+    #[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
+    NotInstalled,
+    Unverified,
+    Expired,
+}
+
+pub(crate) struct ResolutionWorkers(Semaphore);
+
+impl ResolutionWorkers {
+    pub(super) const fn new() -> Self {
+        Self(Semaphore::const_new(MAX_ACTIVE_READERS))
+    }
+
+    pub(crate) fn shared() -> &'static Self {
+        static WORKERS: ResolutionWorkers = ResolutionWorkers::new();
+        &WORKERS
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_until_idle(&self) {
+        let _all = self
+            .0
+            .acquire_many(MAX_ACTIVE_READERS as u32)
+            .await
+            .unwrap();
+    }
+
+    /// Start one read of the selected product, without queuing on saturation.
+    /// `resolve` owns its reader state and may return a held executable. The
+    /// reply only delivers that result to the waiting caller; it does not act
+    /// on the result. A caller that stops waiting drops its receiver.
+    pub(crate) fn start<T: Send + 'static>(
+        &'static self,
+        product: BrowserProduct,
+        budget: ResolutionBudget,
+        resolve: impl FnOnce(BrowserProduct, ResolutionBudget) -> Result<T, ResolutionFailure>
+            + Send
+            + 'static,
+        reply: impl FnOnce(Result<T, ResolutionFailure>) + Send + 'static,
+    ) -> Result<(), ResolutionFailure> {
+        if budget.expired() {
+            return Err(ResolutionFailure::Expired);
+        }
+        let permit = self
+            .0
+            .try_acquire()
+            .map_err(|_| ResolutionFailure::Unverified)?;
+        // A detached reader can outlive its caller and the runtime. Keep the
+        // permit until it finishes, including disposal of an undelivered result.
+        thread::Builder::new()
+            .name("browser-resolution".into())
+            .spawn(crate::thread_entry::protect(move || {
+                let _permit = permit;
+                if budget.expired() {
+                    reply(Err(ResolutionFailure::Expired));
+                    return;
+                }
+                let outcome = resolve(product, budget);
+                if budget.expired() {
+                    drop(outcome);
+                    reply(Err(ResolutionFailure::Expired));
+                } else {
+                    reply(outcome);
+                }
+            }))
+            .map(drop)
+            .map_err(|_| ResolutionFailure::Unverified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_limits_never_exceed_the_positive_remainder() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(4);
+        let budget = ResolutionBudget::until(deadline);
+        let limit = Duration::from_secs(2);
+
+        assert_eq!(budget.remaining_at(start, limit), Some(limit));
+        assert_eq!(
+            budget.remaining_at(start + Duration::from_secs(3), limit),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(budget.remaining_at(start, Duration::ZERO), None);
+        assert_eq!(budget.remaining_at(deadline, limit), None);
+        assert_eq!(
+            budget.remaining_at(deadline + Duration::from_nanos(1), limit),
+            None
+        );
+    }
+}

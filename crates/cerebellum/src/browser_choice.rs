@@ -1,6 +1,8 @@
 //! Select the agent browser separately from its timing and the runtime surface.
 
+pub(crate) mod detection;
 pub(crate) mod launch;
+pub(crate) mod resolution;
 
 use std::sync::Arc;
 
