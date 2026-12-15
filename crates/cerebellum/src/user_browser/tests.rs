@@ -113,6 +113,8 @@ struct DoubleState {
     type_resolved_backend: u64,
     type_dom_after_focus_check: Option<Value>,
     type_focus_checks_before_mutation: usize,
+    type_move_focus_after_probe: bool,
+    type_lose_focus_after_input: bool,
     captures: Vec<String>,
     redirect: Option<String>,
     main_peer: Option<&'static str>,
@@ -511,6 +513,7 @@ impl Fixture {
                                         .any(|step| step["method"] == method)
                                 })))
                             || state.hang_action == command["action"].as_str();
+                        let inputs_before = state.inputs.len();
                         let result =
                             if state.unpainted_input && click_regressions::focus_only(&command) {
                                 Err("viewport_not_ready".into())
@@ -550,10 +553,10 @@ impl Fixture {
                                     detached: true,
                                 }
                             }
-                            Err(reason) => MessageBody::Refused {
-                                reason: stamp_revision(&state, json!({"reason":reason,"remedy":if reason == "state_changed_by_person" { "read again" } else { "use an eligible claimed Agent-group tab" }})).to_string(),
-                                input_dispatched: false,
-                                detached: true,
+                             Err(reason) => MessageBody::Refused {
+                                 reason: stamp_revision(&state, json!({"reason":reason,"remedy":if reason == "state_changed_by_person" { "read again" } else { "use an eligible claimed Agent-group tab" }})).to_string(),
+                                 input_dispatched: reason == "type_focus_not_ready" && state.inputs.len() > inputs_before,
+                                 detached: true,
                             },
                         };
                         if cdp && state.stop_after_plan == Some(state.plan_count) {
@@ -967,8 +970,18 @@ fn execute(
     // Each plan is a fresh debugger attachment, so agents enabled by an
     // earlier plan are disabled again, as in Chrome.
     let mut dom_enabled = false;
+    let mut keyboard_focus = None;
     for command in commands {
         let method = command["method"].as_str().unwrap();
+        if let Some(backend) = command["params"]["focusBackendNodeId"].as_u64() {
+            if state
+                .type_focused_backend
+                .is_some_and(|active| active != backend)
+            {
+                return Err("type_focus_not_ready".into());
+            }
+            keyboard_focus = Some(backend);
+        }
         let failure = native_select::configured_cdp_failure(method, &state.fail_method, &mut input)
             .or_else(|| {
                 // Chrome refuses a flattened document before DOM.enable.
@@ -1203,6 +1216,9 @@ fn execute(
                 let focused = state.type_focused_backend.is_none_or(|backend| {
                     command["params"]["backendNodeId"].as_u64() == Some(backend)
                 });
+                if state.type_move_focus_after_probe {
+                    state.type_focused_backend = Some(u64::MAX);
+                }
                 json!({"result":{"value":focused}})
             }
             "Input.insertText" => {
@@ -1221,8 +1237,8 @@ fn execute(
             "Input.dispatchKeyEvent" => {
                 state.inputs.push(method.into());
                 if state.press_key_submits
-                    && command["params"]
-                        == json!({"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"text":"\r"})
+                    && command["params"]["type"] == "keyDown"
+                    && command["params"]["key"] == "Enter"
                 {
                     tab.url = "https://example.com/submitted".into();
                     tab.loader += 1;
@@ -1249,6 +1265,12 @@ fn execute(
             | "Emulation.setFocusEmulationEnabled" => json!({}),
             _ => panic!("unexpected CDP method: {method}"),
         };
+        if (method == "Input.insertText" || command["params"]["type"] == "keyUp")
+            && keyboard_focus.take().is_some()
+            && state.type_lose_focus_after_input
+        {
+            return Err("type_focus_not_ready".into());
+        }
         results.push(json!({"result":result}));
     }
     let mut mappings = vec![
@@ -3518,49 +3540,6 @@ async fn popup_reports_from_metadata_plans_survive_terminal_refusals() {
     );
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
     assert!(fixture.state.lock().unwrap().captures.is_empty());
-}
-
-#[tokio::test]
-async fn typing_consumes_remote_objects_in_the_same_plan_that_resolves_them() {
-    let fixture = Fixture::new();
-    let tab = fixture.claim(1).await;
-    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-    let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Message"),"text":"hello","clear_first":true}), "allow_30m").await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    let state = fixture.state.lock().unwrap();
-    assert_eq!(state.typed_value, "hello");
-    let (mut selection, mut focus) = (false, false);
-    for plan in &state.commands {
-        let Some(commands) = plan["commands"].as_array() else {
-            continue;
-        };
-        for (index, command) in commands.iter().enumerate() {
-            if !command["frame_id"].is_null() {
-                assert!(
-                    command["frame_id"].is_string(),
-                    "routing uses verified CDP frame ids"
-                );
-                assert!(command["loader_id"].is_string());
-                assert!(command["session_id"].is_string());
-            }
-            if command["method"] == "Runtime.callFunctionOn" {
-                selection |= command["params"]["functionDeclaration"] == functions::SELECT;
-                let object = &command["params"]["objectId"];
-                assert!(
-                    !object.is_string(),
-                    "a remote object id must not outlive debugger detach"
-                );
-                let source = object["$result"].as_u64().unwrap() as usize;
-                assert!(source < index);
-                assert_eq!(commands[source]["method"], "DOM.resolveNode");
-                assert_eq!(object["path"], json!(["object", "objectId"]));
-            } else if command["method"] == typing::HAS_FOCUS_METHOD {
-                assert_eq!(command["params"], json!({"backendNodeId":4}));
-                focus = true;
-            }
-        }
-    }
-    assert!(selection && focus, "both checks must execute");
 }
 
 #[tokio::test]

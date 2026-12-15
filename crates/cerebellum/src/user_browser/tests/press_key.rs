@@ -24,14 +24,14 @@ fn form(field: u64, override_action: Option<&str>) -> Value {
 }
 
 #[tokio::test]
-async fn keyboard_input_requires_native_focus_even_if_the_page_reports_focus() {
+async fn keyboard_input_rechecks_native_focus_after_a_passing_probe() {
     for action in ["type", "press_key"] {
         let fixture = Fixture::new();
         let tab = fixture.claim(1).await;
         let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
         let target = reference(&snapshot, "Message");
-        // The fixture's native focus disagrees with its positive Runtime reply.
-        fixture.state.lock().unwrap().type_focused_backend = Some(u64::MAX);
+        // The preparation probe passes, then the fixture moves native focus.
+        fixture.state.lock().unwrap().type_move_focus_after_probe = true;
         let args = if action == "type" {
             json!({"action":"type","browser":"user","tab":tab,"snapshot_id":snapshot["snapshot_id"],"ref":target,"text":"fixture"})
         } else {
@@ -45,15 +45,102 @@ async fn keyboard_input_requires_native_focus_even_if_the_page_reports_focus() {
                 && plan["interaction_epoch"] == snapshot["interaction_epoch"]
                 && plan["commands"].as_array().is_some_and(|commands| {
                     commands.iter().any(|command| {
-                        command["method"] == typing::HAS_FOCUS_METHOD
+                        command["method"]
+                            == if action == "type" {
+                                "Input.insertText"
+                            } else {
+                                "Input.dispatchKeyEvent"
+                            }
                             && command["frame_id"] == "main"
-                            && command["params"] == json!({"backendNodeId":4})
+                            && command["params"]["focusBackendNodeId"] == 4
                     })
                 })
         }));
         assert_eq!(state.inputs, ["DOM.focus"], "{action}: {reply}");
         assert!(state.typed_value.is_empty());
     }
+}
+
+#[tokio::test]
+async fn number_and_email_caret_keys_refuse_before_dispatch_if_focus_is_elsewhere() {
+    for kind in ["number", "email"] {
+        let fixture = type_field_fixture(kind, "");
+        let tab = fixture.claim(1).await;
+        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+        fixture.state.lock().unwrap().type_focused_backend = Some(u64::MAX);
+        let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Message"),"text":"30"}), "allow_30m").await;
+        assert_eq!(reply["reason"], "type_focus_not_ready", "{kind}: {reply}");
+        assert_eq!(fixture.state.lock().unwrap().inputs, ["DOM.focus"]);
+    }
+}
+
+#[tokio::test]
+async fn keyboard_input_without_focus_readback_is_sent_but_not_confirmed() {
+    for action in ["type", "press_key"] {
+        let fixture = Fixture::new();
+        let tab = fixture.claim(1).await;
+        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+        fixture.state.lock().unwrap().type_lose_focus_after_input = true;
+        let target = reference(&snapshot, "Message");
+        let args = if action == "type" {
+            json!({"action":"type","browser":"user","tab":tab,"snapshot_id":snapshot["snapshot_id"],"ref":target,"text":"fixture"})
+        } else {
+            key(&tab, &snapshot, &target, "enter")
+        };
+        let (reply, _) = fixture.call(1, args, "allow_30m").await;
+        assert_eq!(reply["outcome"], "outcome_unknown", "{action}: {reply}");
+        assert_eq!(reply["input_dispatched"], true, "{reply}");
+        assert!(
+            reply["remedy"]
+                .as_str()
+                .unwrap()
+                .starts_with("Sent, but not confirmed. Keyboard input may have gone elsewhere."),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn typing_consumes_remote_objects_in_the_same_plan_that_resolves_them() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Message"),"text":"hello","clear_first":true}), "allow_30m").await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.typed_value, "hello");
+    let (mut selection, mut focus) = (false, false);
+    for plan in &state.commands {
+        let Some(commands) = plan["commands"].as_array() else {
+            continue;
+        };
+        for (index, command) in commands.iter().enumerate() {
+            if !command["frame_id"].is_null() {
+                assert!(
+                    command["frame_id"].is_string(),
+                    "routing uses verified CDP frame ids"
+                );
+                assert!(command["loader_id"].is_string());
+                assert!(command["session_id"].is_string());
+            }
+            if command["method"] == "Runtime.callFunctionOn" {
+                selection |= command["params"]["functionDeclaration"] == functions::SELECT;
+                let object = &command["params"]["objectId"];
+                assert!(
+                    !object.is_string(),
+                    "a remote object id must not outlive debugger detach"
+                );
+                let source = object["$result"].as_u64().unwrap() as usize;
+                assert!(source < index);
+                assert_eq!(commands[source]["method"], "DOM.resolveNode");
+                assert_eq!(object["path"], json!(["object", "objectId"]));
+            } else if command["method"] == "Input.insertText" {
+                assert_eq!(command["params"]["focusBackendNodeId"], 4);
+                focus = true;
+            }
+        }
+    }
+    assert!(selection && focus, "both checks must execute");
 }
 
 #[tokio::test]
@@ -102,7 +189,7 @@ async fn press_key_enter_submits_the_search_form_after_click_equivalent_approval
     assert_eq!(
         key_events,
         [
-            json!({"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"text":"\r"}),
+            json!({"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"text":"\r","focusBackendNodeId":4}),
             json!({"type":"keyUp","key":"Enter","code":"Enter","windowsVirtualKeyCode":13}),
         ]
     );

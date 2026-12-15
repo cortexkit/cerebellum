@@ -45,6 +45,14 @@ function releaseDischarged({ method, params }) {
 }
 
 const heldKey = params => `key:${params.code ?? params.key ?? params.windowsVirtualKeyCode}`;
+
+function matchingKeyRelease(down, up) {
+  return down?.method === "Input.dispatchKeyEvent" && ["keyDown", "rawKeyDown"].includes(down.params?.type)
+    && up?.method === "Input.dispatchKeyEvent" && up.params?.type === "keyUp"
+    && heldKey(down.params) === heldKey(up.params)
+    && ["frame_id", "loader_id", "session_id"].every(key => down[key] === up[key]);
+}
+
 export function debuggerError(error) {
   try {
     const cdp = JSON.parse(error?.message);
@@ -68,11 +76,22 @@ export function validatePlan(plan) {
   if ("url" in plan && typeof plan.url !== "string" || "opener_tab" in plan && typeof plan.opener_tab !== "string") throw new Refusal("invalid_plan");
   if (plan.action === "cdp") {
     if (!Array.isArray(plan.commands) || !plan.commands.length || plan.commands.length > 256) throw new Refusal("invalid_plan");
-    for (const command of plan.commands) {
+    for (const [index, command] of plan.commands.entries()) {
       // Chrome can expose an empty loader before a document commits. Preserve
       // top-level reads; frame resolution still rejects such a scope for input.
       if (!closed(command, ["method", "params", "frame_id", "session_id", "loader_id"]) || ["frame_id", "session_id", "loader_id"].some(key => key in command && (typeof command[key] !== "string" || !command[key] && key !== "loader_id")) || ["frame_id", "session_id", "loader_id"].some(key => key in command) && !["frame_id", "session_id", "loader_id"].every(key => key in command)) throw new Refusal("invalid_plan", "provide the complete verified frame scope");
       classifyCommand(command);
+      const { method, params } = command;
+      const keyEvent = method === "Input.dispatchKeyEvent";
+      const keyUp = keyEvent && params.type === "keyUp";
+      const keyboard = method === "Input.insertText" || keyEvent && !keyUp;
+      if ("focusBackendNodeId" in params || (plan.navigation_guard && keyboard)) {
+        if (!plan.navigation_guard || !keyboard || !command.frame_id || !command.loader_id || !command.session_id
+            || !Number.isSafeInteger(params.focusBackendNodeId) || params.focusBackendNodeId <= 0) throw new Refusal("invalid_command");
+      }
+      if (plan.navigation_guard && keyEvent && !(keyUp
+        ? matchingKeyRelease(plan.commands[index - 1], command)
+        : matchingKeyRelease(command, plan.commands[index + 1]))) throw new Refusal("invalid_command");
     }
     if ("navigation_guard" in plan) validateNavigationPolicy(plan.navigation_guard);
   }
@@ -584,7 +603,7 @@ export class Agent {
       await this.releaseHeld(state);
       try { if (!state.cancelled) await this.finishNavigation(state, state.input || state.navigationDispatched); }
       catch (guardError) {
-        if (!(error instanceof SettleTabReadFailure) && isNavigationBlock(guardError.reason)) error = guardError;
+        if (!(error instanceof SettleTabReadFailure) && error.reason !== "type_focus_not_ready" && isNavigationBlock(guardError.reason)) error = guardError;
       }
       if (error instanceof Refusal) {
         if (state.input) error.detail.input_dispatched = true;
@@ -798,6 +817,9 @@ export class Agent {
         }
         const popups = (kind === "input" || kind === "navigate") && state.navigationGuard?.popups;
         const { clickTarget, ...mouseParams } = command.method === "Input.dispatchMouseEvent" ? command.params : {};
+        const { focusBackendNodeId, ...keyboardParams } = command.params;
+        if (focusBackendNodeId !== undefined) command = { ...command, params: keyboardParams };
+        if (pressed?.focusBackendNodeId !== undefined) command = { ...command, params: pressed.params };
         let groupChecks = 0;
         let retryingHint = false;
         for (;;) {
@@ -816,8 +838,11 @@ export class Agent {
             const { mappings } = await state.frames.read();
             await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
           }
-          // Check again after the hit test, with no asynchronous work left on
-          // the path to dispatch. A hint can veto a sample, but cannot validate it.
+          if (current && focusBackendNodeId !== undefined) {
+            if (!await frameHasFocus(state.frames, scope, planned, focusBackendNodeId)) throw new Refusal("type_focus_not_ready");
+          }
+          // Renderer checks are the last awaits before dispatch. A later hint
+          // can veto the membership sample; any retry also repeats the renderer check.
           if (popups && membershipHint !== this.tabs.membershipHintGeneration) {
             if (groupChecks >= 2) throw new Refusal("interaction_epoch_changed");
             retryingHint = true;
@@ -825,7 +850,7 @@ export class Agent {
           }
           if (!current) {
             this.tabs.custodyChanged();
-            if (retryingHint || (clickTarget && groupChecks >= 2)) throw new Refusal("interaction_epoch_changed");
+            if (retryingHint || ((clickTarget || focusBackendNodeId !== undefined) && groupChecks >= 2)) throw new Refusal("interaction_epoch_changed");
             const remaining = Math.floor(state.replyDeadline - performance.now());
             if (remaining <= 0) throw navigationGuardBusy();
             await bounded(popups.rearm(), "reply", remaining);
@@ -860,12 +885,12 @@ export class Agent {
         // A press or key-down owes its release from before it is sent until
         // Chrome acknowledges that release (see releaseHeld).
         const owed = releaseOwed(command);
-        if (owed) (state.held ??= new Map()).set(owed.key, { target, ...owed.release });
+        if (owed) (state.held ??= new Map()).set(owed.key, { target, ...owed.release, focusBackendNodeId });
         let result;
         if (kind === "wait") {
           result = await this.wait(state, command.params.ms);
         } else if (focusCheck) {
-          result = { result: { value: await frameHasFocus(state.frames, scope, command.params.backendNodeId) } };
+          result = { result: { value: await frameHasFocus(state.frames, scope, planned, command.params.backendNodeId) } };
         } else if (command.method === "Extension.settle") {
           result = await settlePage(this.chrome, target, command.params, () => this.guard(state),
              { observeTab: (tabId, tab) => this.observeGroupTab(tabId, tab) });
@@ -905,6 +930,14 @@ export class Agent {
           }
         }
         if (discharged) state.held?.delete(discharged);
+        const readbackNode = command.method === "Input.insertText" ? focusBackendNodeId : pressed?.focusBackendNodeId;
+        if (readbackNode !== undefined) {
+          let confirmed = false;
+          try {
+            confirmed = await frameHasFocus(state.frames, scope, planned, readbackNode);
+          } catch { /* The original frame or node may no longer be reachable. */ }
+          if (!confirmed) throw new Refusal("type_focus_not_ready");
+        }
         state.navigationGuard?.check(state.navigationDispatched);
         if (scope) await state.frames.resolve(command, rootRead);
         results.push({ result });

@@ -33,6 +33,7 @@
 // Revision 24 also withholds blocked destinations after a settle poll sees
 // a tab outside the Agent group.
 // Revision 25 checks keyboard target focus from the frame's isolated world.
+// Revision 26 binds that check and a focus readback to guarded keyboard input.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 25;
+export const EXTENSION_REVISION = 26;

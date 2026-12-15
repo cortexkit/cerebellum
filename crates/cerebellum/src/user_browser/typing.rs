@@ -185,6 +185,8 @@ pub(super) async fn after_focus(
     {
         return Err(refusal("target_not_interactive"));
     }
+    // This sample qualifies the replacement before changing its selection.
+    // The extension still checks focus again when sending any keyboard input.
     confirm_focus(context, tab, snapshot, frame, identity, policy).await?;
     input_document(context, tab, snapshot, true).await?;
     Ok(Some(ShownRef {

@@ -84,6 +84,81 @@ test("focus from a changed frame or interaction epoch cannot authorize input", a
   }
 });
 
+async function guardedKeyboard(t) {
+  const { f, run, epoch } = await focusFixture();
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  const scope = { frame_id: "root", loader_id: "loader", session_id: "root" };
+  const send = f.chrome.debugger.sendCommand;
+  const seen = [];
+  let active = true;
+  let blurOnInput = false;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    seen.push(method);
+    if (method === "DOM.resolveNode") {
+      assert.equal(params.backendNodeId, 31);
+      return Promise.resolve({ object: { objectId: "isolated-field" } });
+    }
+    if (method === "Runtime.callFunctionOn") return Promise.resolve({ result: { value: active } });
+    if (blurOnInput && method.startsWith("Input.")) active = false;
+    return send(target, method, params);
+  };
+  const insert = { method: "Input.insertText", params: { text: "42", focusBackendNodeId: 31 } };
+  const end = ["keyDown", "keyUp"].map(type => ({ method: "Input.dispatchKeyEvent", params: {
+    type, key: "End", code: "End", windowsVirtualKeyCode: 35, ...(type === "keyDown" ? { focusBackendNodeId: 31 } : {}),
+  } }));
+  const act = commands => f.run({
+    ...f.cdp([focus, ...commands].map(command => ({ ...command, ...scope }))), interaction_epoch: epoch,
+    navigation_guard: { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true, guard_popups: true },
+  });
+  return { f, run, act, insert, end, seen, blurred: () => { active = false; }, blurOnInput: () => { blurOnInput = true; } };
+}
+
+test("guarded insertion refuses if focus moves after an earlier passing probe", async t => {
+  const { f, run, act, insert, blurred } = await guardedKeyboard(t);
+  assert.equal((await run()).results[0].result.result.value, true);
+  // The live tabs.query membership check runs after the earlier focus probe and before dispatch.
+  const query = f.chrome.tabs.query;
+  f.chrome.tabs.query = options => { blurred(); return query(options); };
+  await assert.rejects(act([insert]), { reason: "type_focus_not_ready" });
+  assert.equal(input(f).length, 0);
+});
+
+test("the End caret path sends neither key event if the field is not focused", async t => {
+  const { f, act, end, blurred } = await guardedKeyboard(t);
+  blurred();
+  await assert.rejects(act(end), { reason: "type_focus_not_ready" });
+  assert.equal(input(f).length, 0);
+});
+
+test("guarded insertion reports focus loss after input, without leaking the focus parameter to CDP", async t => {
+  const { f, act, insert, seen, blurOnInput } = await guardedKeyboard(t);
+  blurOnInput();
+  await assert.rejects(act([insert]), error => error.reason === "type_focus_not_ready" && error.detail.input_dispatched === true);
+  assert.deepEqual(input(f).map(call => call[3]), [{ text: "42" }]);
+  const sent = seen.indexOf("Input.insertText");
+  assert.equal(seen[sent - 1], "Runtime.callFunctionOn", "focus is the final CDP read before input");
+  assert.ok(seen.slice(sent + 1).includes("Runtime.callFunctionOn"), "the same attachment reads focus again after sending input");
+});
+
+test("guarded key readback happens after the matching release and leaves no cleanup obligation", async t => {
+  const { f, act, end, seen, blurOnInput } = await guardedKeyboard(t);
+  blurOnInput();
+  await assert.rejects(act(end), error => error.reason === "type_focus_not_ready" && error.detail.input_dispatched === true);
+  const events = input(f).map(call => call[3]);
+  assert.deepEqual(events, ["keyDown", "keyUp"].map(type => ({ type, key: "End", code: "End", windowsVirtualKeyCode: 35 })));
+  assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn");
+  assert.ok(seen.slice(seen.lastIndexOf("Input.dispatchKeyEvent") + 1).includes("Runtime.callFunctionOn"));
+});
+
+test("a guarded keyboard plan cannot omit the focus target or send a standalone key-up", async t => {
+  const { f, act, end } = await guardedKeyboard(t);
+  const start = f.chrome.calls.length;
+  await assert.rejects(act([{ method: "Input.insertText", params: { text: "42" } }]), { reason: "invalid_command" });
+  await assert.rejects(act([end[1]]), { reason: "invalid_command" });
+  assert.equal(f.chrome.calls.slice(start).some(call => call[0] === "attach"), false);
+  assert.equal(input(f).length, 0);
+});
+
 test("focus-only preparation awaits a frame and does not claim input", async () => {
   const f = await setup();
   const epoch = (await f.fresh()).interaction_epoch;

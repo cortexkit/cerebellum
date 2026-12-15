@@ -15,6 +15,7 @@ pub(super) async fn input(
     result.map_err(|mut reply| {
         if action == "type" && !text_attempted && reply["input_dispatched"] == true
             && !navigation_guard::is_blocked(&reply)
+            && !(reply["reason"] == "type_focus_not_ready" && reply["outcome"] == "outcome_unknown")
         {
             // Focus and caret events can affect the page, but they do not send
             // the requested text. Do not discourage a retry as if insertion ran.
@@ -608,7 +609,7 @@ async fn input_inner(
             .await
             .map_err(|reply| prior_input(reply, dispatched))?;
         }
-        let commands = if native_option {
+        let mut commands = if native_option {
             vec![step]
         } else if action == "type" && step["method"] == "Runtime.callFunctionOn" {
             if args["clear_first"] != true
@@ -641,6 +642,8 @@ async fn input_inner(
         } else {
             let keypress = key.is_some() && step["method"] == "Input.dispatchKeyEvent";
             if (action == "type" && step["method"] == "Input.insertText") || keypress {
+                // Focus emulation can run page handlers. Reclassify after this
+                // preparation; only the extension's in-plan check can authorize input.
                 typing::confirm_focus(context, tab, &snapshot, &frame, &identity, &policy())
                     .await
                     .map_err(|reply| prior_input(reply, dispatched))?;
@@ -667,11 +670,18 @@ async fn input_inner(
             }
             commands
         };
+        for step in &mut commands {
+            if step["method"] == "Input.insertText"
+                || step["method"] == "Input.dispatchKeyEvent" && step["params"]["type"] == "keyDown"
+            {
+                step["params"]["focusBackendNodeId"] = json!(identity.backend_node_id);
+            }
+        }
         let is_focus = keyboard
             && commands
                 .iter()
                 .any(|command| command["method"] == "DOM.focus");
-        *text_attempted |= commands
+        let inserts_text = commands
             .iter()
             .any(|command| command["method"] == "Input.insertText");
         let outcome = context
@@ -682,6 +692,8 @@ async fn input_inner(
                 Some(&policy()),
             )
             .await;
+        *text_attempted |= inserts_text
+            && !matches!(&outcome, Err(reply) if reply["reason"] == "type_focus_not_ready" && reply["input_dispatched"] == false);
         match outcome {
             Ok(result) => {
                 if result
@@ -724,7 +736,19 @@ async fn input_inner(
                 popup |= result.popup;
                 download = result.download.or(download);
             }
-            Err(reply) => return Err(prior_input(reply, dispatched)),
+            Err(mut reply) => {
+                if reply["reason"] == "type_focus_not_ready" && reply["input_dispatched"] == true {
+                    // This plan sent keyboard input, but its focus readback
+                    // could not confirm the intended recipient.
+                    reply["outcome"] = json!("outcome_unknown");
+                    reply["remedy"] = json!(if action == "type" && !*text_attempted {
+                        "Sent, but not confirmed. The caret keys may have gone elsewhere. The requested text was not sent. Take a fresh read before retrying."
+                    } else {
+                        "Sent, but not confirmed. Keyboard input may have gone elsewhere. Do not repeat this action; take a fresh read."
+                    });
+                }
+                return Err(prior_input(reply, dispatched));
+            }
         }
     }
     let landed = context.document(tab).await.map_err(|mut reply| {

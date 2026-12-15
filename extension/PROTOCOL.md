@@ -296,6 +296,26 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
+The guarded keyboard contract requires `extension_revision:26` on `attached`.
+A guarded `Input.insertText` or key-down includes the intended node as
+`params.focusBackendNodeId` in its verified frame scope. A key-down
+must be followed by its matching key-up in that scope. The extension strips the
+focus parameter before calling Chrome. After the other asynchronous input
+checks, it takes a fresh isolated-world focus sample in the same plan. A false
+sample refuses with `type_focus_not_ready` before sending text or either key
+event, including the End pair used to set a number or email field's caret.
+A preparatory `Extension.hasFocus` sample cannot substitute for this check.
+
+There is no await between evaluating the returned focus sample (with final
+synchronous guard checks) and `sendCommand`. Chrome does not make focus and
+dispatch atomic: focus can still change inside the last renderer-to-service-worker
+round trip or while Chrome executes the submitted command. After the insertion
+or key pair, the extension reads focus again before reporting success. If it
+cannot confirm the target then (including when its frame has navigated), Rust
+reports `outcome_unknown` with `input_dispatched:true`: the input was sent but
+may have gone elsewhere. This readback cannot detect a focus change that
+reverses before it samples.
+
 `Extension.wait` has exactly `params:{ms:<integer>}`, with `ms` from 0 through
 2,000 inclusive. Other values or extra parameters refuse as `invalid_command`
 before attachment; execution also clamps the timer to at most 2,000 ms. It is
