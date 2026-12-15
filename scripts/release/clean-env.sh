@@ -1,5 +1,7 @@
 # Source from a trusted caller, then call release_build before starting a new
 # Bash. An inner re-exec would be too late to prevent Bash startup hooks.
+# On Windows, run releases only from a trusted native environment. Program Files,
+# ProgramData and the installed SDK roots are trusted inputs, just like PATH and HOME.
 
 # The identifiers the compiler reads. Both the launcher and the build use
 # this list so the environment filter cannot disagree with the review checks.
@@ -61,20 +63,14 @@ release_env_allows() {
   if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]]; then
     # Match the ASCII Windows names regardless of the caller's locale.
     local LC_ALL=C
-    # Tool and SDK locations are trusted caller inputs, just like PATH.
-    # Keep search paths and selectors, not compiler or linker options (CL or LINK).
+    # Keep installation discovery inputs, not developer-prompt markers or
+    # native search paths. The markers make rustc try the first link.exe on PATH.
     case "${1^^}" in
       SYSTEMROOT | WINDIR | USERPROFILE | APPDATA | LOCALAPPDATA | TEMP | TMP) return 0 ;;
       # rustc locates Visual Studio's vswhere.exe under Program Files.
       PROGRAMFILES | 'PROGRAMFILES(X86)') return 0 ;;
       # The Visual Studio installer reads its installation inventory from ProgramData.
       PROGRAMDATA) return 0 ;;
-      # MSVC library, metadata and header search paths, respectively.
-      LIB | LIBPATH | INCLUDE) return 0 ;;
-      # The developer prompt selects the VS installation, toolset and target.
-      VCINSTALLDIR | VSINSTALLDIR | VCTOOLSVERSION | VSCMD_ARG_TGT_ARCH) return 0 ;;
-      # The developer prompt can select a Windows SDK root and version.
-      WINDOWSSDKDIR | WINDOWSSDKVERSION) return 0 ;;
     esac
   fi
   return 1

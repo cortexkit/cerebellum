@@ -170,6 +170,13 @@ needed. Desktop control is advertised only by builds that carry the security
 review stamps that `scripts/release-build.sh` adds at compile time, so a plain
 development build offers the browser tools only.
 
+For a Windows release, run the launcher in `scripts/release/clean-env.sh` only
+from a trusted native environment. Trust `PATH`, `HOME`, Program Files
+(including `ProgramFiles(x86)`), ProgramData and the installed Windows SDK
+roots. The launcher drops Visual Studio developer-prompt markers and native
+library, header and SDK overrides so Rust can discover the installed MSVC
+linker and SDK instead of taking the first `link.exe` on Git Bash's `PATH`.
+
 ## Layout
 
     crates/cerebellum            module binary: wire loop, both tools, browser control
