@@ -165,6 +165,52 @@ test("native refused replies hide a popup destination after a withdrawal seen on
   });
 });
 
+test("native refused replies hide a popup destination after a withdrawal seen only while settling", async t => {
+  const f = await native(t);
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  f.chrome.tabData.set(7, { id: 7, openerTabId: 2, windowId: 3, groupId: -1 });
+  const popup = await f.tabs.join(7, "handed");
+  await f.run({ version: 2, action: "claim_tab", tab: popup.handle });
+  const { interaction_epoch } = await f.fresh();
+  let checkingEligibility = false;
+  const eligible = f.tabs.eligible.bind(f.tabs);
+  f.tabs.eligible = async tabId => {
+    checkingEligibility = true;
+    try { return await eligible(tabId); }
+    finally { checkingEligibility = false; }
+  };
+  let dispatched = false;
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "DOM.focus") dispatched = true;
+    return send(target, method, params);
+  };
+  const get = f.chrome.tabs.get;
+  let settleReads = 0;
+  f.chrome.tabs.get = async tabId => {
+    const tab = await get(tabId);
+    // Only the settle poll sees the acted-on tab outside the group. The
+    // subsequent popup block can still be attributed to a claimed descendant.
+    if (tabId !== 2 || !dispatched || checkingEligibility) return tab;
+    settleReads++;
+    f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 7, url: "https://private.example/path", error: "net::ERR_BLOCKED_BY_CLIENT" });
+    return { ...tab, groupId: -1, status: "complete" };
+  };
+  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: {
+    origins: ["https://example.com", "https://private.example"], domains: [], settle: { ms: 250, quiet_ms: 60 },
+    fail_closed_on_cancel: true, guard_popups: true,
+  } });
+  await waitBody(f.port, "attached", 1);
+  f.send(1, { type: "dispatch" });
+  const refusal = await waitBody(f.port, "refused", 1);
+  assert.equal(settleReads, 1);
+  assert.equal(refusal.input_dispatched, true);
+  assert.deepEqual(JSON.parse(refusal.reason), {
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again before retrying.",
+    navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
+  });
+});
+
 for (const breakInCustody of ["reuse inventory", "group update hint"]) {
   test(`native refused replies hide a popup destination after a ${breakInCustody}`, async t => {
     const f = await native(t);

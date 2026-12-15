@@ -457,6 +457,15 @@ export class Agent {
     if (members.length !== recorded.size || members.some(tab => !recorded.has(tab.id))) this.tabs.custodyChanged();
   }
 
+  observeGroupTab(tab) {
+    // The settle poll can see a withdrawal between eligibility checks. A
+    // single-tab sample says nothing about the other recorded members.
+    const group = this.tabs.group;
+    if (this.tabs.tabs.has(tab.id) && (!group || tab.groupId !== group.id || tab.windowId !== group.windowId)) {
+      this.tabs.custodyChanged();
+    }
+  }
+
   async cancel(state) {
     state.cancelled = true;
     await this.detach(state);
@@ -640,7 +649,7 @@ export class Agent {
             const result = await settlePage(this.chrome, { tabId: state.tabId }, state.plan.navigation_guard.settle, async () => {
               await this.guard(state);
               state.navigationGuard.check(state.navigationDispatched);
-            }, state.navigationNetwork);
+            }, { network: state.navigationNetwork, observeTab: tab => this.observeGroupTab(tab) });
             state.navigationSettled = result.settled;
           }
         } finally {
@@ -830,7 +839,8 @@ export class Agent {
         if (kind === "wait") {
           result = await this.wait(state, command.params.ms);
         } else if (command.method === "Extension.settle") {
-          result = await settlePage(this.chrome, target, command.params, () => this.guard(state));
+          result = await settlePage(this.chrome, target, command.params, () => this.guard(state),
+            { observeTab: tab => this.observeGroupTab(tab) });
         } else if (command.method === "Page.getFrameTree" && !scope) {
           const observed = await state.frames.read();
           result = { frameTree: observed.tree, frame_coverage_complete: observed.coverageComplete };

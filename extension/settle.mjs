@@ -32,7 +32,7 @@ export function watchNetwork(chrome, target, includeDocuments = false) {
   };
 }
 
-export async function settlePage(chrome, target, { ms, quiet_ms }, guard, observed) {
+export async function settlePage(chrome, target, { ms, quiet_ms }, guard, { network: observed, observeTab } = {}) {
   const end = performance.now() + ms;
   const network = observed ?? watchNetwork(chrome, target);
   try {
@@ -42,6 +42,7 @@ export async function settlePage(chrome, target, { ms, quiet_ms }, guard, observ
     while (performance.now() < end) {
       await guard();
       const tab = await chrome.tabs.get(target.tabId);
+      observeTab?.(tab);
       const now = performance.now();
       if (tab.status !== "complete") network.reset();
       const quietSince = tab.status === "complete" ? network.quiet(now) : null;

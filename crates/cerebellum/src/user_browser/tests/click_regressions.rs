@@ -65,7 +65,7 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
 async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
-    for found in [Some(20), Some(22), None] {
+    for found in [Some(20), Some(22), Some(23), None] {
         fixture.state.lock().unwrap().extension_revision = Some(found);
         let reply = invoke(
             &fixture.planes.user_browser,

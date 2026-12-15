@@ -30,6 +30,8 @@
 // Revision 23 withholds blocked destinations when any rule inventory sees a
 // custody break or Chrome reports an update to the Agent group. A membership
 // hint also invalidates the last group check before guarded input can dispatch.
+// Revision 24 also withholds blocked destinations after a settle poll sees
+// a tab outside the Agent group.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 23;
+export const EXTENSION_REVISION = 24;
