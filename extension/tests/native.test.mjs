@@ -165,6 +165,62 @@ test("native refused replies hide a popup destination after a withdrawal seen on
   });
 });
 
+for (const breakInCustody of ["reuse inventory", "group update hint"]) {
+  test(`native refused replies hide a popup destination after a ${breakInCustody}`, async t => {
+    const f = await native(t);
+    t.after(() => f.agent.popupNavigationRules.active?.close());
+    const exposed = { id: 7, openerTabId: 2, windowId: 3, groupId: -1 };
+    f.chrome.tabData.set(7, exposed);
+    const popup = await f.tabs.join(7, "handed");
+    await f.run({ version: 2, action: "claim_tab", tab: popup.handle });
+    const { interaction_epoch } = await f.fresh();
+    const command = { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: {
+      origins: ["https://example.com", "https://private.example"], domains: [], settle: { ms: 250, quiet_ms: 60 },
+      fail_closed_on_cancel: true, guard_popups: true,
+    } };
+    let inventories = 0;
+    const groupId = f.tabs.group.id;
+    if (breakInCustody === "reuse inventory") {
+      await f.invoke(1, command);
+      const previous = f.agent.popupNavigationRules.active;
+      assert.equal(previous.leased, false);
+      const query = f.chrome.tabs.query;
+      f.chrome.tabs.query = async options => {
+        if (Object.keys(options).length === 0 && ++inventories === 1) {
+          // Only the reuse sample sees the withdrawal. The fresh arm and all
+          // other reads see the same tab in the group as in the previous plan.
+          exposed.groupId = -1;
+          const sample = await query(options);
+          exposed.groupId = groupId;
+          setImmediate(() => void previous.close());
+          return sample;
+        }
+        return query(options);
+      };
+    } else {
+      new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+    }
+    const send = f.chrome.debugger.sendCommand;
+    f.chrome.debugger.sendCommand = (target, method, params) => {
+      if (method === "DOM.focus") {
+        if (breakInCustody === "group update hint") f.chrome.tabGroups.onUpdated.emit({ id: groupId });
+        f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 7, url: "https://private.example/path", error: "net::ERR_BLOCKED_BY_CLIENT" });
+      }
+      return send(target, method, params);
+    };
+    f.attach(2, command);
+    await waitBody(f.port, "attached", 2);
+    f.send(2, { type: "dispatch" });
+    const refusal = await waitBody(f.port, "refused", 2);
+    if (breakInCustody === "reuse inventory") assert.equal(inventories, 2, "the reuse probe was followed by a fresh arm");
+    assert.equal(refusal.input_dispatched, true);
+    assert.deepEqual(JSON.parse(refusal.reason), {
+      reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again before retrying.",
+      navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
+    });
+  });
+}
+
 test("native cancellation during attach waits for detachment and dispatches nothing", async t => {
   const f = await native(t);
   const pause = deferred();

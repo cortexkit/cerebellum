@@ -91,7 +91,7 @@ export class Agent {
     this.active = new Set();
     this.connectionEpoch = null;
     this.navigation = new Map();
-    this.popupNavigationRules = new PopupNavigationRules(chrome);
+    this.popupNavigationRules = new PopupNavigationRules(chrome, undefined, members => this.observeGroupMembers(members));
     this.popupFlags = new Set();
     this.pendingAttaches = new Set();
   }
@@ -439,24 +439,22 @@ export class Agent {
     const budget = DEADLINES.cancel / 6;
     if (popups.wholeTreeCovered) return;
     try {
-      const current = await bounded(this.groupRulesAreCurrent(popups), "cancel", budget);
+      const current = await bounded(popups.groupIsCurrent(), "cancel", budget);
       if (current) return;
       this.tabs.custodyChanged();
       await bounded(popups.rearm(), "cancel", budget);
-      if (await bounded(this.groupRulesAreCurrent(popups), "cancel", budget)) return;
+      if (await bounded(popups.groupIsCurrent(), "cancel", budget)) return;
       this.tabs.custodyChanged();
     } catch { /* Without a confirmed inventory, keep the policy but remove the tab exemptions. */ }
     try { await bounded(popups.coverWholeTree(), "cancel", budget); }
     catch { /* Chrome may reject even the fallback; still release the held input. */ }
   }
 
-  groupRulesAreCurrent(popups) {
-    return popups.groupIsCurrent(members => {
-      // The rules can agree with Chrome even though a recorded handover no
-      // longer does. That action must not disclose a blocked destination.
-      const recorded = this.tabs.tabs;
-      if (members.length !== recorded.size || members.some(tab => !recorded.has(tab.id))) this.tabs.custodyChanged();
-    });
+  observeGroupMembers(members) {
+    // The rules can agree with Chrome even when the group differs from our
+    // recorded tabs. Do not disclose a blocked destination in that case.
+    const recorded = this.tabs.tabs;
+    if (members.length !== recorded.size || members.some(tab => !recorded.has(tab.id))) this.tabs.custodyChanged();
   }
 
   async cancel(state) {
@@ -772,7 +770,7 @@ export class Agent {
             if (remaining <= 0) throw navigationGuardBusy();
             // Ask Chrome even when there was no group event, but leave the
             // renderer hit test last so a layout change during the query cannot stale it.
-            if (!await bounded(this.groupRulesAreCurrent(popups), "reply", remaining)) {
+            if (!await bounded(popups.groupIsCurrent(), "reply", remaining)) {
               this.tabs.custodyChanged();
               const remaining = Math.floor(state.replyDeadline - performance.now());
               if (remaining <= 0) throw navigationGuardBusy();

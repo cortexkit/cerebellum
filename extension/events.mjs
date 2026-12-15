@@ -47,6 +47,7 @@ export class BrowserEvents {
     });
     this.chrome.tabGroups.onUpdated.addListener(group => {
       if (group.id !== this.tabs.group?.id) return;
+      this.tabs.custodyChanged();
       void this.tabs.reconcile("tabGroups.onUpdated").catch(error => this.handoverFailed(undefined, error));
     });
     this.chrome.tabGroups.onMoved.addListener(group => {

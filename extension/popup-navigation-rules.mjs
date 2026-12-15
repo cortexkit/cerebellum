@@ -58,10 +58,11 @@ function openedFrom(tab, rootId, byId) {
 }
 
 export class PopupNavigationRules {
-  constructor(chrome, activationMs = USER_ACTIVATION_MS) {
+  constructor(chrome, activationMs = USER_ACTIVATION_MS, observeMembers) {
     this.chrome = chrome;
     this.api = chrome.declarativeNetRequest;
     this.activationMs = activationMs;
+    this.observeMembers = observeMembers;
     // Session rules can outlive a service worker that Chrome stops. Nothing
     // else in this extension uses them; clear them before a guarded plan arms.
     this.ready = Promise.resolve().then(async () => {
@@ -72,12 +73,17 @@ export class PopupNavigationRules {
   }
 
   async inventory(tabId, groupId) {
+    const inGroup = tab => groupId !== undefined && tab.groupId === groupId;
     const [tabs, frames] = await Promise.all([
-      this.chrome.tabs.query({}), this.chrome.webNavigation.getAllFrames({ tabId }),
+      this.chrome.tabs.query({}).then(tabs => {
+        // Even a sample that only rejects reuse can observe a custody break.
+        if (groupId !== undefined) this.observeMembers?.(tabs.filter(inGroup));
+        return tabs;
+      }),
+      this.chrome.webNavigation.getAllFrames({ tabId }),
     ]);
     if (!tabs.some(tab => tab.id === tabId) || !tabs.every(tab => Number.isSafeInteger(tab.id))
         || !frames?.some(frame => frame.frameId === 0 && typeof frame.url === "string")) throw unavailable();
-    const inGroup = tab => groupId !== undefined && tab.groupId === groupId;
     const key = JSON.stringify([
       [...tabs].sort((a, b) => a.id - b.id).map(tab => [tab.id, tab.openerTabId, inGroup(tab)]),
       [...frames].sort((a, b) => a.frameId - b.frameId).map(frame => [frame.frameId, frame.parentFrameId, frame.documentId, frame.url]),
@@ -195,7 +201,7 @@ class Scope {
     });
   }
 
-  async groupIsCurrent(observeMembers) {
+  async groupIsCurrent() {
     for (;;) {
       if (this.closed || this.failed) throw unavailable();
       if (this.writing) { await this.writing; continue; }
@@ -204,7 +210,7 @@ class Scope {
       let members;
       try { members = await this.owner.chrome.tabs.query({ groupId: this.groupId }); }
       catch { throw unavailable(); }
-      observeMembers?.(members);
+      this.owner.observeMembers?.(members);
       if (this.closed || this.failed) throw unavailable();
       if (this.writing || installed !== this.groupMembers) continue;
       // Both a join and a departure can invalidate the installed exemptions.
