@@ -5,6 +5,7 @@ use super::{
 };
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{Apply, Ending, RaisedCard};
+use crate::cingulate_client::live_call::{LiveCall, SessionKey};
 use crate::profile::windows_rebind::is_private_staging_name;
 use crate::profile::RebindRefusal;
 use crate::windows_launch::data_root::DataRootError;
@@ -12,6 +13,7 @@ use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
 use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
@@ -40,6 +42,73 @@ fn raised_conversation(card: &RaisedCard) -> Option<String> {
     }
     let (kind, conversation): (String, String) = serde_json::from_str(tuple).ok()?;
     (kind == "profile_reidentification").then_some(conversation)
+}
+
+#[derive(Default)]
+pub(super) struct Refusals(BTreeMap<RefusalScope, CachedRefusal>);
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct RefusalScope {
+    conversation: String,
+    session: SessionKey,
+    agent_id: String,
+}
+
+struct CachedRefusal {
+    ask_id: String,
+    raised_at_ms: u64,
+    reply: Option<Value>,
+}
+
+impl Refusals {
+    pub(super) fn end_conversation(&mut self, conversation: &str) {
+        self.0.retain(|scope, _| scope.conversation != conversation);
+    }
+
+    fn end_sessions(&mut self, ended: impl Fn(&SessionKey) -> bool) {
+        self.0.retain(|scope, _| !ended(&scope.session));
+    }
+
+    fn record(&mut self, card: &RaisedCard, reply: Value) {
+        // The saved profile preview may be missing or corrupt. Use the local
+        // consent card to identify the session and agent that asked for it.
+        let (Some(conversation), Some(agent_id), Some(raised_at_ms)) = (
+            raised_conversation(card),
+            card.lifecycle.agent_id.clone(),
+            card.lifecycle.raised_at_ms,
+        ) else {
+            return;
+        };
+        let scope = RefusalScope {
+            conversation,
+            session: card.session.clone(),
+            agent_id,
+        };
+        if self.0.get(&scope).is_some_and(|cached| {
+            cached.ask_id == card.elicitation_id || cached.raised_at_ms >= raised_at_ms
+        }) {
+            return;
+        }
+        self.0.insert(
+            scope,
+            CachedRefusal {
+                ask_id: card.elicitation_id.clone(),
+                raised_at_ms,
+                reply: Some(reply),
+            },
+        );
+    }
+
+    fn take(&mut self, conversation: &str, live: &LiveCall) -> Option<Value> {
+        let scope = RefusalScope {
+            conversation: conversation.into(),
+            session: live.session().clone(),
+            agent_id: live.agent_id()?.into(),
+        };
+        // Deliver the reply once, but remember its ask in case Cingulate
+        // redelivers the answer after a failed save of the card's applied state.
+        self.0.get_mut(&scope)?.reply.take()
+    }
 }
 
 pub(super) fn open_refusal(error: DataRootError) -> RebindRefusal {
@@ -265,23 +334,39 @@ impl ManagementPlane {
         Store::production()
     }
 
-    pub(super) fn take_windows_rebind_refusal(&self, conversation: &str) -> Option<Value> {
+    pub(super) fn take_windows_rebind_refusal(
+        &self,
+        conversation: &str,
+        live: &LiveCall,
+    ) -> Option<Value> {
         self.refused_profile_root_rebinds
             .lock()
             .unwrap()
-            .remove(conversation)
+            .take(conversation, live)
     }
 
     fn refuse_windows_rebind(&self, card: &RaisedCard, reply: Value) -> Apply {
-        // The stored preview may be corrupt or missing. Attribute the refusal
-        // using the raised card, not unverified bytes from the preview slot.
-        if let Some(conversation) = raised_conversation(card) {
-            self.refused_profile_root_rebinds
-                .lock()
-                .unwrap()
-                .insert(conversation, reply);
-        }
+        self.refused_profile_root_rebinds
+            .lock()
+            .unwrap()
+            .record(card, reply);
         Apply::RefusedAtDispatch
+    }
+
+    pub(crate) fn has_windows_rebind_refusals(&self, session: &SessionKey) -> bool {
+        self.refused_profile_root_rebinds
+            .lock()
+            .unwrap()
+            .0
+            .keys()
+            .any(|scope| scope.session == *session)
+    }
+
+    pub(crate) fn end_windows_rebind_sessions(&self, ended: impl Fn(&SessionKey) -> bool) {
+        self.refused_profile_root_rebinds
+            .lock()
+            .unwrap()
+            .end_sessions(ended);
     }
 
     pub(crate) fn save_windows_rebind(
@@ -434,23 +519,30 @@ pub(crate) mod fixture {
         assert_ne!(error.kind(), io::ErrorKind::NotFound);
     }
 
-    fn live() -> LiveCall {
+    pub(crate) fn stamp(epoch: u64, agent_id: &str) -> ScopeStamp {
+        ScopeStamp::new(
+            Principal::Reserved {
+                module_id: "prefrontal".into(),
+            },
+            "test-ref",
+            epoch,
+            ScopeKind::Head,
+        )
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent_id.into())))
+    }
+
+    pub(crate) fn live_for(stamp: &ScopeStamp) -> LiveCall {
         struct Held;
         impl CallHold for Held {
             fn held(&self) -> bool {
                 true
             }
         }
-        let stamp = ScopeStamp::new(
-            Principal::Reserved {
-                module_id: "prefrontal".into(),
-            },
-            "test-ref",
-            1,
-            ScopeKind::Head,
-        )
-        .with_attributes(ScopeAttributes::new().with_agent_id(Some("test-project".into())));
-        LiveCall::new(Some(&stamp), Arc::new(Held)).unwrap()
+        LiveCall::new(Some(stamp), Arc::new(Held)).unwrap()
+    }
+
+    pub(crate) fn live() -> LiveCall {
+        live_for(&stamp(1, "test-project"))
     }
 
     pub(crate) fn save(directory: &Path, question: &Question, now: u64) {
@@ -471,7 +563,17 @@ pub(crate) mod fixture {
         now: u64,
         expires: Option<u64>,
     ) {
-        let live = live();
+        save_for(directory, question, ask_id, now, expires, &live());
+    }
+
+    pub(crate) fn save_for(
+        directory: &Path,
+        question: &Question,
+        ask_id: &str,
+        now: u64,
+        expires: Option<u64>,
+        live: &LiveCall,
+    ) {
         let card = RaisedCard {
             elicitation_id: ask_id.into(),
             session: live.session().clone(),
@@ -691,27 +793,6 @@ pub(crate) mod fixture {
         plane: Arc<ManagementPlane>,
         now: u64,
     ) -> (DrainReport, Vec<(String, serde_json::Value)>) {
-        struct SavedEffects(Arc<ManagementPlane>, Store, u64);
-        impl ConsentEffects for SavedEffects {
-            fn has_pending(&self, _: &RaisedCard) -> bool {
-                true
-            }
-            fn apply(
-                &self,
-                card: &RaisedCard,
-                _: &Record,
-                ending: &Ending,
-            ) -> Result<AppliedSettlement, ApplyFailed> {
-                let effect = self
-                    .0
-                    .settle_windows_rebind_at(&self.1, card, ending, || self.2);
-                Ok(AppliedSettlement {
-                    effect,
-                    completion: None,
-                })
-            }
-        }
-
         let registry = Arc::new(FileRegistryStore::new(
             directory.join(CINGULATE_RAISED_FILE),
         ));
@@ -733,12 +814,87 @@ pub(crate) mod fixture {
             {"elicitation_id":"next-answer", "state":"answered", "answered_choice_id":"allow"}
         ]}))).then(wire::CONSENT_ACK, Reply::Result(json!({})));
         let desk = ConsentDesk::with_store(Arc::new(peer.clone()), registry);
+        let drain = drain_at(directory, plane, now);
+        let result = drain.run(&desk, &live()).await.unwrap();
+        (result, peer.calls())
+    }
+
+    fn drain_at(directory: &Path, plane: Arc<ManagementPlane>, now: u64) -> ConsentDrain {
+        struct SavedEffects(Arc<ManagementPlane>, Store, u64);
+        impl ConsentEffects for SavedEffects {
+            fn has_pending(&self, _: &RaisedCard) -> bool {
+                true
+            }
+
+            fn apply(
+                &self,
+                card: &RaisedCard,
+                _: &Record,
+                ending: &Ending,
+            ) -> Result<AppliedSettlement, ApplyFailed> {
+                let effect = self
+                    .0
+                    .settle_windows_rebind_at(&self.1, card, ending, || self.2);
+                Ok(AppliedSettlement {
+                    effect,
+                    completion: None,
+                })
+            }
+        }
+
         let drain = ConsentDrain::default();
         drain.register(
             CardKind::ProfileReidentification,
             Arc::new(SavedEffects(plane, Store(directory.join(DIRECTORY)), now)),
         );
-        let result = drain.run(&desk, &live()).await.unwrap();
-        (result, peer.calls())
+        drain
+    }
+
+    pub(crate) async fn replay_after_failed_mark_save(
+        directory: &Path,
+        plane: Arc<ManagementPlane>,
+        deadline: u64,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailAppliedSaveOnce(FileRegistryStore, AtomicBool);
+        impl RegistryStore for FailAppliedSaveOnce {
+            fn load(&self) -> Result<Vec<RaisedCard>, String> {
+                self.0.load()
+            }
+
+            fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
+                if cards.iter().any(|card| card.applied) && self.1.swap(false, Ordering::SeqCst) {
+                    return Err("injected failure saving the applied mark".into());
+                }
+                self.0.save(cards)
+            }
+        }
+
+        let id = "assigned-by-cingulate";
+        let registry = Arc::new(FailAppliedSaveOnce(
+            FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE)),
+            AtomicBool::new(true),
+        ));
+        let peer = ScriptedCingulate::new().accept_execution_reports();
+        let answer = json!({"cursor": 1, "records": [
+            {"elicitation_id": id, "state": "answered", "answered_choice_id": "allow"}
+        ]});
+        peer.then(wire::CONSENT_ANSWERS, Reply::Result(answer.clone()))
+            .then(wire::CONSENT_ANSWERS, Reply::Result(answer))
+            .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+        let desk = ConsentDesk::with_store(Arc::new(peer.clone()), registry.clone());
+        let drain = drain_at(directory, plane, deadline);
+        let live = live();
+
+        let first = drain.run(&desk, &live).await.unwrap();
+        assert_eq!(first.acked, None);
+        assert!(!registry.1.load(Ordering::SeqCst));
+        assert!(!desk.raised(id).unwrap().applied);
+        assert!(!Store(directory.join(DIRECTORY)).path().exists());
+
+        let replay = drain.run(&desk, &live).await.unwrap();
+        assert_eq!(replay.without_effect, [id]);
+        assert_eq!(replay.acked, Some(1));
     }
 }

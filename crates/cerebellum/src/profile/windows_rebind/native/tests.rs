@@ -686,7 +686,7 @@ async fn windows_rebind_refuses_damaged_pending_cards_without_stranding_the_next
         let (report, calls) = pending::drain(&fixture.scratch, plane.clone(), expires - 1).await;
         assert_rebind_drain_refused(&report, &calls);
         pending::assert_quarantined(&fixture.scratch);
-        let (reply, question) = plane.open_profile_root_rebind("conversation", true).await;
+        let (reply, question) = open_rebind(&plane, "conversation").await;
         assert_eq!(reply["outcome"], "refused");
         assert_eq!(reply["reason"], "io");
         assert!(reply["detail"]
@@ -747,9 +747,18 @@ fn management(fixture: &Fixture) -> ManagementPlane {
     )
 }
 
+async fn open_rebind(
+    plane: &ManagementPlane,
+    conversation: &str,
+) -> (serde_json::Value, Option<crate::management::Question>) {
+    plane
+        .open_profile_root_rebind(conversation, true, Some(&pending::live()))
+        .await
+}
+
 async fn save_question_for_restart(fixture: &Fixture) -> u64 {
     let plane = management(fixture);
-    let (reply, question) = plane.open_profile_root_rebind("conversation", true).await;
+    let (reply, question) = open_rebind(&plane, "conversation").await;
     assert_eq!(reply["outcome"], "consent_pending");
     let question = question.unwrap();
     assert!(question.body["params"]["prompt"]
@@ -808,23 +817,17 @@ async fn windows_rebind_after_restart_does_not_apply_to_a_changed_profile() {
     );
     assert_eq!(fixture.bytes(), before);
     assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
-    let (reply, question) = management(&fixture)
-        .open_profile_root_rebind("conversation", true)
-        .await;
+    let (reply, question) = open_rebind(&management(&fixture), "conversation").await;
     assert_eq!(reply["outcome"], "consent_pending");
     assert!(
         question.is_some(),
         "a fresh process previews the current root"
     );
-    let (reply, question) = restarted
-        .open_profile_root_rebind("conversation", true)
-        .await;
+    let (reply, question) = open_rebind(&restarted, "conversation").await;
     assert_eq!(reply["outcome"], "refused");
     assert_eq!(reply["reason"], "root_unstable");
     assert!(question.is_none());
-    let (reply, question) = restarted
-        .open_profile_root_rebind("conversation", true)
-        .await;
+    let (reply, question) = open_rebind(&restarted, "conversation").await;
     assert_eq!(reply["outcome"], "consent_pending");
     assert!(question.is_some(), "the replacement needs a fresh approval");
 }
@@ -841,9 +844,7 @@ async fn windows_rebind_preflight_ignores_an_unusable_pending_store() {
     let before = fixture.bytes();
     pending::block_store_with_file(&fixture.scratch);
 
-    let (reply, question) = management(&fixture)
-        .open_profile_root_rebind("conversation", true)
-        .await;
+    let (reply, question) = open_rebind(&management(&fixture), "conversation").await;
     assert_eq!(reply["outcome"], "rebind_not_needed");
     assert!(question.is_none());
     assert_eq!(fixture.bytes(), before);
@@ -862,7 +863,27 @@ async fn windows_rebind_does_not_use_a_saved_card_at_its_deadline() {
     );
     assert_eq!(fixture.bytes(), before);
     assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
-    let (reply, question) = plane.open_profile_root_rebind("conversation", true).await;
+    let (reply, question) = open_rebind(&plane, "conversation").await;
+    assert_eq!(reply["outcome"], "refused");
+    assert_eq!(reply["reason"], "io");
+    assert_eq!(
+        reply["detail"],
+        io::Error::from(io::ErrorKind::TimedOut).to_string()
+    );
+    assert!(question.is_none());
+}
+
+#[tokio::test]
+async fn windows_rebind_replay_preserves_the_original_deadline_refusal() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let expires = save_question_for_restart(&fixture).await;
+    let before = fixture.bytes();
+    let plane = Arc::new(management(&fixture));
+    pending::replay_after_failed_mark_save(&fixture.scratch, plane.clone(), expires).await;
+    assert_eq!(fixture.bytes(), before);
+
+    let (reply, question) = open_rebind(&plane, "conversation").await;
     assert_eq!(reply["outcome"], "refused");
     assert_eq!(reply["reason"], "io");
     assert_eq!(
@@ -945,9 +966,7 @@ async fn windows_rebind_no_deadline_card_replaces_older_pending_for_the_root() {
     fixture.copy_root();
     let expires = save_question_for_restart(&fixture).await;
     let plane = management(&fixture);
-    let (_, question) = plane
-        .open_profile_root_rebind("other conversation", true)
-        .await;
+    let (_, question) = open_rebind(&plane, "other conversation").await;
     pending::save_as(
         &fixture.scratch,
         &question.unwrap(),
@@ -962,7 +981,7 @@ async fn windows_rebind_no_deadline_card_replaces_older_pending_for_the_root() {
         Apply::RefusedAtDispatch
     );
     assert_eq!(fixture.bytes(), before);
-    let (reply, question) = plane.open_profile_root_rebind("conversation", true).await;
+    let (reply, question) = open_rebind(&plane, "conversation").await;
     assert_eq!(reply["reason"], "root_unstable");
     assert!(question.is_none());
     assert_eq!(
@@ -994,4 +1013,151 @@ fn windows_rebind_cannot_publish_if_deadline_passes_during_commit() {
         matches!(result, Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::TimedOut)
     );
     assert_eq!(fixture.bytes(), before);
+}
+
+#[tokio::test]
+async fn windows_rebind_late_older_allow_preserves_the_newer_io_refusal() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let plane = management(&fixture);
+    let (_, first) = open_rebind(&plane, "conversation").await;
+    let first = first.unwrap();
+    pending::save_as(&fixture.scratch, &first, "older-card", 1000, None);
+
+    let registry = fixture.open();
+    let path = Path::new(&fixture.records[0].target);
+    fs::rename(fixture.restored.join(path), fixture.scratch.join("parked")).unwrap();
+    drop(registry.root.native.create_profile(path).unwrap());
+    let (_, second) = open_rebind(&plane, "conversation").await;
+    let second = second.unwrap();
+    assert_ne!(first.subject(), second.subject());
+    pending::save_as(&fixture.scratch, &second, "newer-card", 1001, None);
+
+    let log_name = OsStr::new(PROFILE_ROOT_REBINDS_FILE);
+    drop(
+        registry
+            .root
+            .native
+            .append_file_no_follow(log_name)
+            .unwrap(),
+    );
+    let linked_log = fixture.scratch.join("linked-log");
+    fs::hard_link(fixture.restored.join(log_name), &linked_log).unwrap();
+    let before = fixture.bytes();
+    assert_eq!(
+        pending::allow_id(&fixture.scratch, &plane, "newer-card", 1002),
+        Apply::RefusedAtDispatch
+    );
+    assert_eq!(
+        pending::allow_id(&fixture.scratch, &plane, "older-card", 1003),
+        Apply::RefusedAtDispatch
+    );
+    assert_eq!(fs::metadata(linked_log).unwrap().len(), 0);
+    assert_eq!(fixture.bytes(), before);
+
+    let (reply, question) = open_rebind(&plane, "conversation").await;
+    assert_eq!(reply["outcome"], "refused");
+    assert_eq!(reply["reason"], "io");
+    assert_eq!(
+        reply["detail"],
+        io::Error::from(io::ErrorKind::InvalidData).to_string()
+    );
+    assert!(question.is_none());
+}
+
+async fn seed_deadline_refusal(
+    fixture: &Fixture,
+    plane: &ManagementPlane,
+    conversation: &str,
+    live: &crate::cingulate_client::live_call::LiveCall,
+    ask_id: &str,
+) {
+    let (_, question) = plane
+        .open_profile_root_rebind(conversation, true, Some(live))
+        .await;
+    pending::save_for(
+        &fixture.scratch,
+        &question.unwrap(),
+        ask_id,
+        1000,
+        Some(2000),
+        live,
+    );
+    assert_eq!(
+        pending::allow_id(&fixture.scratch, plane, ask_id, 2000),
+        Apply::RefusedAtDispatch
+    );
+}
+
+#[tokio::test]
+async fn windows_rebind_refusal_requires_the_raised_cards_session_and_agent() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let plane = management(&fixture);
+    let live = pending::live();
+    seed_deadline_refusal(&fixture, &plane, "conversation", &live, "card").await;
+
+    let next_epoch = pending::live_for(&pending::stamp(2, "test-project"));
+    let other_agent = pending::live_for(&pending::stamp(1, "other-project"));
+    for caller in [Some(&next_epoch), Some(&other_agent), None] {
+        let (reply, question) = plane
+            .open_profile_root_rebind("conversation", true, caller)
+            .await;
+        assert_eq!(reply["outcome"], "consent_pending");
+        assert!(question.is_some());
+    }
+    let (reply, question) = open_rebind(&plane, "conversation").await;
+    assert_eq!(reply["outcome"], "refused");
+    assert_eq!(reply["reason"], "io");
+    assert!(question.is_none());
+}
+
+#[tokio::test]
+async fn windows_rebind_refusal_is_cleared_on_conversation_teardown() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let plane = management(&fixture);
+    let live = pending::live();
+    seed_deadline_refusal(&fixture, &plane, "conversation", &live, "card").await;
+    seed_deadline_refusal(&fixture, &plane, "other", &live, "other-card").await;
+
+    plane.end_conversation("conversation");
+
+    let (reply, question) = open_rebind(&plane, "conversation").await;
+    assert_eq!(reply["outcome"], "consent_pending");
+    assert!(question.is_some());
+    let (reply, _) = open_rebind(&plane, "other").await;
+    assert_eq!(reply["reason"], "io");
+}
+
+#[tokio::test]
+async fn windows_rebind_refusal_is_cleared_on_scope_end_or_epoch_advance() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let mut planes = crate::Planes::new(Arc::new(crate::HealthState::new()));
+    planes.management = Arc::new(management(&fixture));
+    let old = pending::live();
+    let stamp = pending::stamp(2, "test-project");
+    let current = pending::live_for(&stamp);
+    let plane = &planes.management;
+    seed_deadline_refusal(&fixture, plane, "conversation", &old, "old-card").await;
+    seed_deadline_refusal(&fixture, plane, "conversation", &current, "card").await;
+    seed_deadline_refusal(&fixture, plane, "other", &current, "other-card").await;
+
+    crate::consent_drain::forget_sessions_before(&planes, &stamp);
+    let (reply, question) = open_rebind(plane, "conversation").await;
+    assert_eq!(reply["outcome"], "consent_pending");
+    assert!(question.is_some());
+    let (reply, _) = plane
+        .open_profile_root_rebind("conversation", true, Some(&current))
+        .await;
+    assert_eq!(reply["reason"], "io");
+
+    crate::consent_drain::forget_session(&planes, current.session());
+    assert!(!plane.has_windows_rebind_refusals(current.session()));
+    let (reply, question) = plane
+        .open_profile_root_rebind("other", true, Some(&current))
+        .await;
+    assert_eq!(reply["outcome"], "consent_pending");
+    assert!(question.is_some());
 }

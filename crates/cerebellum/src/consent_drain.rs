@@ -11,7 +11,7 @@ use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{
     AbilityAnswers, Apply, ApplyFailed, ConsentDesk, DrainReport, Ending, RaisedCard, RegistryStore,
 };
-use crate::cingulate_client::live_call::{LiveCall, NotLive};
+use crate::cingulate_client::live_call::{LiveCall, NotLive, SessionKey};
 use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use crate::cingulate_client::wire::Record;
 use crate::{AcceptedBindFacts, BoundRoute, Frame, Planes};
@@ -232,6 +232,25 @@ impl ConsentDrain {
         }
         result
     }
+}
+
+pub(crate) fn forget_session(planes: &Planes, session: &SessionKey) {
+    let _ = planes.consent.forget_session(session);
+    #[cfg(windows)]
+    planes
+        .management
+        .end_windows_rebind_sessions(|owner| owner == session);
+}
+
+pub(crate) fn forget_sessions_before(planes: &Planes, stamp: &subc_protocol::scope::ScopeStamp) {
+    let owner = serde_json::to_string(&stamp.owner).unwrap_or_default();
+    let _ = planes
+        .consent
+        .forget_sessions_before(&owner, &stamp.scope_ref, stamp.scope_epoch);
+    #[cfg(windows)]
+    planes.management.end_windows_rebind_sessions(|session| {
+        session.precedes(&owner, &stamp.scope_ref, stamp.scope_epoch)
+    });
 }
 
 /// Require the same admitted head or worker session as consent-raising calls.

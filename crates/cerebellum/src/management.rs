@@ -536,7 +536,7 @@ pub struct ManagementPlane {
     /// that conversation can say the previous question was shown to nobody.
     unreached_profile_root_rebinds: SyncMutex<BTreeMap<String, String>>,
     #[cfg(windows)]
-    refused_profile_root_rebinds: SyncMutex<BTreeMap<String, Value>>,
+    refused_profile_root_rebinds: SyncMutex<windows_rebind_pending::Refusals>,
     #[cfg(all(windows, test))]
     test_windows_rebind_store: Option<std::path::PathBuf>,
 }
@@ -875,7 +875,7 @@ impl ManagementPlane {
             unreached_browser_grants: SyncMutex::new(BTreeMap::new()),
             unreached_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
             #[cfg(windows)]
-            refused_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
+            refused_profile_root_rebinds: SyncMutex::default(),
             #[cfg(all(windows, test))]
             test_windows_rebind_store: None,
         }
@@ -991,6 +991,11 @@ impl ManagementPlane {
     /// let a later conversation with the same key act on elements it never
     /// read.
     pub fn end_conversation(&self, conversation_key: &str) {
+        #[cfg(windows)]
+        self.refused_profile_root_rebinds
+            .lock()
+            .unwrap()
+            .end_conversation(conversation_key);
         self.computer_grants.end_conversation(conversation_key);
         self.app_state_sessions.end_conversation(conversation_key);
     }
@@ -1910,9 +1915,12 @@ impl ManagementPlane {
         &self,
         conversation_key: &str,
         can_raise_card: bool,
+        #[cfg(windows)] live: Option<&crate::cingulate_client::live_call::LiveCall>,
     ) -> (Value, Option<Question>) {
         #[cfg(windows)]
-        if let Some(reply) = self.take_windows_rebind_refusal(conversation_key) {
+        if let Some(reply) =
+            live.and_then(|live| self.take_windows_rebind_refusal(conversation_key, live))
+        {
             return (reply, None);
         }
         let lifecycle = match self.profile_lifecycle_for_rebind() {
