@@ -257,8 +257,8 @@ the Rust bridge. A method absent from that array is mutating by default.
 `Accessibility.enable`, `DOM.enable`, and `Runtime.enable` configure only the
 per-action debugger; frame-owner, outer-HTML, quad and hit-test queries observe
 the page without changing it. They are explicitly read-only so a child capture
-does not mark the call dispatched. Input, focus emulation and selection/caret
-changes remain mutating; only the exact pinned focus-check function is exempt.
+does not mark the call dispatched. `Extension.hasFocus` is also read-only.
+Input, focus emulation and selection/caret changes remain mutating.
 
 Choosing a child session does not create a new action or work allowance. Its
 plans use the same Rust dispatch gate and remaining action deadline as the root
@@ -278,6 +278,7 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Extension.wait` (local pseudo-command, described below)
 - `Extension.settle` (local read-only pseudo-command; extension contract revision 11)
 - `Extension.frameRects` (local read-only screenshot geometry check)
+- `Extension.hasFocus` (frame-scoped keyboard focus check, contract revision 25)
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope and exactly
@@ -285,6 +286,13 @@ plan; they are not new caller commands and do not extend that deadline.
 world in that frame and resolves the option node there. After checking the input
 epoch, it runs the fixed `CHOOSE_OPTION` function on the isolated node and returns
 the CDP function result. The caller cannot supply a world, object ID or function.
+
+`Extension.hasFocus` requires the same verified frame scope and backend node
+parameter. It checks the input baseline and frame identity before sampling, then
+rechecks them before returning. It resolves the node in an isolated world in
+that frame and returns `{result:{value:<boolean>}}` without sending any input.
+Only a focused document whose active element in the node's root is that exact
+node can confirm focus. The caller cannot supply a world, object ID or function.
 
 `Extension.wait` has exactly `params:{ms:<integer>}`, with `ms` from 0 through
 2,000 inclusive. Other values or extra parameters refuse as `invalid_command`
@@ -408,8 +416,8 @@ no other parameters. SHA-256 is computed over the exact UTF-8 declaration, witho
 whitespace normalization. The digest must occur in `RUNTIME_FUNCTION_SHA256` in
 `runtime-functions.mjs` and in the JSON list below. A test compares the
 executable and documented lists, hashes the declarations independently, and
-refuses a one-byte change. The extension's internal `CHOOSE_OPTION` function is
-not admitted in caller `Runtime.callFunctionOn` plans. The browser adapter uses the matching declarations in
+refuses a one-byte change. The extension's internal `HAS_FOCUS` and `CHOOSE_OPTION`
+functions are not admitted in caller `Runtime.callFunctionOn` plans. The browser adapter uses the matching declarations in
 `crates/cerebellum/src/user_browser/functions.rs`. All admitted function calls are
 conservatively modifying steps and require a fresh input baseline.
 
@@ -424,8 +432,7 @@ conservatively modifying steps and require a fresh input baseline.
 ```json
 [
   "5642611a1b2f6289d347bf6b0182feca100bb1cd024a91730bf48236a9924689",
-  "ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7",
-  "2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe"
+  "ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7"
 ]
 ```
 <!-- /runtime-function-sha256 -->

@@ -1192,17 +1192,18 @@ fn execute(
                     state.typed_selected = false;
                     state.typed_caret = state.typed_value.len();
                 }
-                let focused = state
-                    .type_focused_backend
-                    .is_none_or(|backend| backend == state.type_resolved_backend);
-                if declaration == functions::HAS_FOCUS {
-                    if state.type_focus_checks_before_mutation > 0 {
-                        state.type_focus_checks_before_mutation -= 1;
-                    } else if let Some(dom) = state.type_dom_after_focus_check.take() {
-                        state.dom_override = Some(dom);
-                    }
+                json!({"result":{"value":true}})
+            }
+            typing::HAS_FOCUS_METHOD => {
+                if state.type_focus_checks_before_mutation > 0 {
+                    state.type_focus_checks_before_mutation -= 1;
+                } else if let Some(dom) = state.type_dom_after_focus_check.take() {
+                    state.dom_override = Some(dom);
                 }
-                json!({"result":{"value":declaration != functions::HAS_FOCUS || focused}})
+                let focused = state.type_focused_backend.is_none_or(|backend| {
+                    command["params"]["backendNodeId"].as_u64() == Some(backend)
+                });
+                json!({"result":{"value":focused}})
             }
             "Input.insertText" => {
                 state.inputs.push(method.into());
@@ -3527,7 +3528,8 @@ async fn typing_consumes_remote_objects_in_the_same_plan_that_resolves_them() {
     let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Message"),"text":"hello","clear_first":true}), "allow_30m").await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
     let state = fixture.state.lock().unwrap();
-    let mut functions = 0;
+    assert_eq!(state.typed_value, "hello");
+    let (mut selection, mut focus) = (false, false);
     for plan in &state.commands {
         let Some(commands) = plan["commands"].as_array() else {
             continue;
@@ -3542,7 +3544,7 @@ async fn typing_consumes_remote_objects_in_the_same_plan_that_resolves_them() {
                 assert!(command["session_id"].is_string());
             }
             if command["method"] == "Runtime.callFunctionOn" {
-                functions += 1;
+                selection |= command["params"]["functionDeclaration"] == functions::SELECT;
                 let object = &command["params"]["objectId"];
                 assert!(
                     !object.is_string(),
@@ -3552,13 +3554,13 @@ async fn typing_consumes_remote_objects_in_the_same_plan_that_resolves_them() {
                 assert!(source < index);
                 assert_eq!(commands[source]["method"], "DOM.resolveNode");
                 assert_eq!(object["path"], json!(["object", "objectId"]));
+            } else if command["method"] == typing::HAS_FOCUS_METHOD {
+                assert_eq!(command["params"], json!({"backendNodeId":4}));
+                focus = true;
             }
         }
     }
-    assert!(
-        functions >= 2,
-        "selection and focus checks must actually execute"
-    );
+    assert!(selection && focus, "both checks must execute");
 }
 
 #[tokio::test]
@@ -4608,6 +4610,7 @@ fn user_plan_mutation_classification_pins_every_admitted_method() {
         ("Emulation.setFocusEmulationEnabled", true),
         ("Extension.wait", true),
         ("Extension.settle", false),
+        (typing::HAS_FOCUS_METHOD, false),
         ("Page.navigate", true),
     ];
     for (method, expected) in methods {
@@ -4631,17 +4634,13 @@ fn user_plan_mutation_classification_pins_every_admitted_method() {
         functions::HAS_FOCUS,
         "function() { return true; }",
     ] {
-        assert_eq!(
+        assert!(
             mutating_plan(
                 &json!({"action":"cdp", "commands":[command("Runtime.callFunctionOn", json!({"functionDeclaration":declaration}))]})
             ),
-            declaration != functions::HAS_FOCUS,
             "{declaration}"
         );
     }
-    assert!(mutating_plan(
-        &json!({"action":"cdp","commands":[command("Runtime.callFunctionOn", json!({"functionDeclaration":format!("{} ", functions::HAS_FOCUS)}))]})
-    ));
     for method in ["DOM.getDocument", "DOM.describeNode", "DOM.getBoxModel"] {
         assert!(!mutating_plan(
             &json!({"action":"cdp", "commands":[command(method, json!({}))]})

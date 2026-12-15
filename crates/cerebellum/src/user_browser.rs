@@ -81,8 +81,6 @@ fn mutating_commands(commands: &[Value]) -> bool {
     commands.iter().any(|command| {
         let method = command["method"].as_str().unwrap_or_default();
         !TERMINAL_READ_ONLY_METHODS.iter().any(|read| read == method)
-            && !(method == "Runtime.callFunctionOn"
-                && command["params"]["functionDeclaration"] == functions::HAS_FOCUS)
     })
 }
 

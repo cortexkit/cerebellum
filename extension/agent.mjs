@@ -1,12 +1,12 @@
 import { observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, Refusal } from "./errors.mjs";
-import { classifyCommand, FRAME_RECTS_METHOD, NATIVE_SELECT_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
+import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
 import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { FOCUS_EMULATION, FRAME_INPUT_METHODS, requirePaintedFrame } from "./input-frame.mjs";
+import { FOCUS_EMULATION, FRAME_INPUT_METHODS, frameHasFocus, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
@@ -700,31 +700,37 @@ export class Agent {
     let preSampleAttempted = false;
     let readFailure;
     const hasInput = state.plan.commands.some(command => classifyCommand(command) === "input");
+    // A focus result can authorize later input, but taking the sample is not input.
+    const needsInputBaseline = hasInput || state.plan.commands.some(command => command.method === HAS_FOCUS_METHOD);
     const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
     const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
-    const metadataOnly = state.plan.commands.every(command => classifyCommand(command) === "read") && !hasRead;
+    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command) === "read");
     const baseline = this.baselines.get(state.tabId);
     probeReadDiagnostic("plan_baseline", { tabId: state.tabId, hasInput, hasRead, baselinePresent: !!baseline, baselineEpoch: baseline?.epoch, planEpoch: state.plan.interaction_epoch, commandCount: state.plan.commands.length });
-    if (hasInput && (!baseline || !Number.isSafeInteger(state.plan.interaction_epoch) || baseline.epoch !== state.plan.interaction_epoch)) {
+    if (needsInputBaseline && (!baseline || !Number.isSafeInteger(state.plan.interaction_epoch) || baseline.epoch !== state.plan.interaction_epoch)) {
       const reason = !baseline ? "baseline_missing" : !Number.isSafeInteger(state.plan.interaction_epoch) ? "plan_epoch_missing" : "epoch_mismatch";
       probeReadDiagnostic("input_baseline_refused", { tabId: state.tabId, reason, baselinePresent: !!baseline, baselineEpoch: baseline?.epoch, planEpoch: state.plan.interaction_epoch, continuity: baseline?.continuity });
       if (this.epochs.record(state.tabId).coverageLost) throw observerUnavailable(this.epochs.record(state.tabId).observerProblem);
       throw new Refusal("fresh_read_required");
     }
-    if (hasInput && (!Number.isSafeInteger(state.plan.observer_continuity) || state.plan.observer_continuity !== baseline.continuity || state.plan.observer_continuity !== this.epochs.record(state.tabId).continuity)) {
+    if (needsInputBaseline && (!Number.isSafeInteger(state.plan.observer_continuity) || state.plan.observer_continuity !== baseline.continuity || state.plan.observer_continuity !== this.epochs.record(state.tabId).continuity)) {
       probeReadDiagnostic("input_baseline_refused", { tabId: state.tabId, reason: "observer_unavailable", planContinuity: state.plan.observer_continuity, baselineContinuity: baseline.continuity, continuity: this.epochs.record(state.tabId).continuity });
       throw observerUnavailable(this.epochs.record(state.tabId).observerProblem);
     }
     for (const planned of state.plan.commands) {
       this.settleClickNavigation(state, true);
       let command = { ...planned, params: resolveParams(planned.params, results) };
+      const focusCheck = command.method === HAS_FOCUS_METHOD;
+      if (focusCheck) this.epochs.endAction(state.actionWindow);
       await this.guard(state);
       const kind = classifyCommand(command);
-      const scope = command.frame_id ? await state.frames.resolve(command, kind === "read" && !hasInput) : null;
+      const checkInput = kind === "input" || focusCheck;
+      const rootRead = kind === "read" && !needsInputBaseline;
+      const scope = command.frame_id ? await state.frames.resolve(command, rootRead) : null;
       const target = scope?.target ?? { tabId: state.tabId };
       const frameId = scope?.frame.web_navigation_frame_id ?? 0;
-      if (!hasInput && hasRead && kind === "read" && !preSampleAttempted) {
+      if (!needsInputBaseline && hasRead && kind === "read" && !preSampleAttempted) {
         preSampleAttempted = true;
         try {
           const epoch = await this.epochs.sample(state.tabId, "pre_read", true);
@@ -762,13 +768,13 @@ export class Agent {
           if (scope) await state.frames.resolve(command);
           paintedFrames.add(paintKey);
         }
-        if (kind === "input") {
+        if (checkInput) {
           await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
           if (this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
         }
         await this.guard(state);
-        if (kind === "input" && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
-        if (kind === "input" && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
+        if (checkInput && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+        if (checkInput && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
         if (kind === "navigate") await this.checkNavigationBaseline(state, target);
         if (state.plan.navigation_guard && !state.navigationGuard && (kind === "input" || kind === "navigate")) {
           await this.startNavigation(state);
@@ -850,6 +856,8 @@ export class Agent {
         let result;
         if (kind === "wait") {
           result = await this.wait(state, command.params.ms);
+        } else if (focusCheck) {
+          result = { result: { value: await frameHasFocus(state.frames, scope, command.params.backendNodeId) } };
         } else if (command.method === "Extension.settle") {
           result = await settlePage(this.chrome, target, command.params, () => this.guard(state),
             { observeTab: tab => this.observeGroupTab(tab) });
@@ -890,7 +898,7 @@ export class Agent {
         }
         if (discharged) state.held?.delete(discharged);
         state.navigationGuard?.check(state.navigationDispatched);
-        if (scope) await state.frames.resolve(command, kind === "read" && !hasInput);
+        if (scope) await state.frames.resolve(command, rootRead);
         results.push({ result });
         previousCapture = !scope && command.method === "Page.captureScreenshot" ? command.params : undefined;
       } catch (error) {
@@ -913,7 +921,7 @@ export class Agent {
     try { epoch = await this.epochs.sample(state.tabId, "post_plan", metadataOnly); } catch (error) {
       readFailure = diagnosticReason(error);
       probeReadDiagnostic("sample_failed", { tabId: state.tabId, stage: "post_plan", reason: readFailure });
-      if (hasInput) throw error;
+      if (needsInputBaseline) throw error;
       covered = false;
       observerProblem = error.detail?.observer_problem;
       epoch = this.epochs.record(state.tabId).epoch;
@@ -923,7 +931,7 @@ export class Agent {
     // Resolve the candidate before comparing epochs or exposing any result.
     this.settleClickNavigation(state, true);
     epoch = this.epochs.record(state.tabId).epoch;
-    if (!hasInput && hasRead && !results.some(entry => entry.error)) {
+    if (!needsInputBaseline && hasRead && !results.some(entry => entry.error)) {
       if (covered && readObservation) {
         if (readObservation.continuity !== this.epochs.record(state.tabId).continuity) throw observerUnavailable();
         if (readObservation.epoch !== epoch) throw new Refusal("interaction_epoch_changed");
@@ -934,8 +942,8 @@ export class Agent {
         probeReadDiagnostic("baseline_deleted", { tabId: state.tabId, reason: readFailure, covered, readObserved: !!readObservation, epoch });
       }
     }
-    if (hasInput && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
-    if (hasInput && epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+    if (needsInputBaseline && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
+    if (needsInputBaseline && epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
     await this.guard(state);
     state.navigationGuard?.check(state.navigationDispatched);
     const result = { tab: state.plan.tab, results, interaction_epoch: epoch, observer_available: covered, observer_continuity: this.epochs.record(state.tabId).continuity, connection_epoch: state.epoch };

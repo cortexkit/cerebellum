@@ -24,6 +24,39 @@ fn form(field: u64, override_action: Option<&str>) -> Value {
 }
 
 #[tokio::test]
+async fn keyboard_input_requires_native_focus_even_if_the_page_reports_focus() {
+    for action in ["type", "press_key"] {
+        let fixture = Fixture::new();
+        let tab = fixture.claim(1).await;
+        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+        let target = reference(&snapshot, "Message");
+        // The fixture's native focus disagrees with its positive Runtime reply.
+        fixture.state.lock().unwrap().type_focused_backend = Some(u64::MAX);
+        let args = if action == "type" {
+            json!({"action":"type","browser":"user","tab":tab,"snapshot_id":snapshot["snapshot_id"],"ref":target,"text":"fixture"})
+        } else {
+            key(&tab, &snapshot, &target, "enter")
+        };
+        let (reply, _) = fixture.call(1, args, "allow_30m").await;
+        assert_eq!(reply["reason"], "type_focus_not_ready", "{action}: {reply}");
+        let state = fixture.state.lock().unwrap();
+        assert!(state.commands.iter().any(|plan| {
+            plan["navigation_guard"]["guard_popups"] == true
+                && plan["interaction_epoch"] == snapshot["interaction_epoch"]
+                && plan["commands"].as_array().is_some_and(|commands| {
+                    commands.iter().any(|command| {
+                        command["method"] == typing::HAS_FOCUS_METHOD
+                            && command["frame_id"] == "main"
+                            && command["params"] == json!({"backendNodeId":4})
+                    })
+                })
+        }));
+        assert_eq!(state.inputs, ["DOM.focus"], "{action}: {reply}");
+        assert!(state.typed_value.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn press_key_enter_submits_the_search_form_after_click_equivalent_approval() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;

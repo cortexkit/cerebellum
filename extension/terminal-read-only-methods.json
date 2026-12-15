@@ -17,5 +17,6 @@
   "DOM.getFrameOwner",
   "Runtime.enable",
   "Extension.settle",
-  "Extension.frameRects"
+  "Extension.frameRects",
+  "Extension.hasFocus"
 ]

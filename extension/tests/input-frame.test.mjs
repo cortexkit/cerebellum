@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+import { classifyCommand } from "../commands.mjs";
 import { BrowserEvents } from "../events.mjs";
 import { deferred } from "./fake-chrome.mjs";
 import { press, release, setup, turn } from "./harness.mjs";
@@ -7,6 +9,80 @@ import { press, release, setup, turn } from "./harness.mjs";
 const focus = { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } };
 const key = type => ({ method: "Input.dispatchKeyEvent", params: { type, key: "Escape" } });
 const input = f => f.chrome.calls.filter(call => call[0] === "cdp" && call[2].startsWith("Input."));
+
+const hasFocus = { method: "Extension.hasFocus", frame_id: "root", loader_id: "loader", session_id: "root", params: { backendNodeId: 31 } };
+
+test("the focus check only accepts a backend node id in a committed frame scope", () => {
+  assert.equal(classifyCommand(hasFocus), "read");
+  for (const command of [
+    { ...hasFocus, loader_id: "" },
+    { ...hasFocus, frame_id: undefined },
+    { ...hasFocus, params: { backendNodeId: 0 } },
+    { ...hasFocus, params: { backendNodeId: 31, executionContextId: 9 } },
+    { ...hasFocus, params: { backendNodeId: 31, objectId: "node" } },
+  ]) assert.throws(() => classifyCommand(command), { reason: "invalid_command" });
+});
+
+async function focusFixture() {
+  const f = await setup();
+  const url = "https://example.com/";
+  f.chrome.tabData.get(2).url = url;
+  f.chrome.webNavigation.getAllFrames = async () => [{ frameId: 0, parentFrameId: -1, url }];
+  const epoch = (await f.fresh()).interaction_epoch;
+  const run = (command = hasFocus) => f.run({ ...f.cdp([command]), interaction_epoch: epoch });
+  return { f, run, epoch };
+}
+
+test("the keyboard focus check trusts the isolated result when the page result disagrees", async () => {
+  const { f, run } = await focusFixture();
+  const root = { activeElement: {} };
+  const field = { ownerDocument: { hasFocus: () => true }, getRootNode: () => root };
+  const send = f.chrome.debugger.sendCommand;
+  let worldCreated = false;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Page.createIsolatedWorld") {
+      assert.deepEqual(target, { tabId: 2 });
+      assert.equal(params.frameId, "root");
+      worldCreated = true;
+      return { executionContextId: 42 };
+    }
+    if (method === "DOM.resolveNode") {
+      assert.equal(params.backendNodeId, 31);
+      return { object: { objectId: worldCreated && params.executionContextId === 42 ? "isolated-field" : "page-field" } };
+    }
+    if (method === "Runtime.callFunctionOn") {
+      const readFocus = runInNewContext(`(${params.functionDeclaration})`);
+      return { result: { value: params.objectId === "isolated-field" ? readFocus.call(field) : true } };
+    }
+    return send(target, method, params);
+  };
+  assert.deepEqual((await run()).results, [{ result: { result: { value: false } } }]);
+  root.activeElement = field;
+  assert.deepEqual((await run()).results, [{ result: { result: { value: true } } }]);
+  assert.equal(input(f).length, 0);
+});
+
+test("focus from a changed frame or interaction epoch cannot authorize input", async () => {
+  for (const change of ["frame", "interaction"]) {
+    const { f, run } = await focusFixture();
+    const send = f.chrome.debugger.sendCommand;
+    let sampled = false;
+    f.chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === "DOM.resolveNode") return { object: { objectId: "isolated-field" } };
+      if (method === "Runtime.callFunctionOn") {
+        sampled = true;
+        if (change === "interaction") f.chrome.input(2, { type: "keydown" });
+        return { result: { value: true } };
+      }
+      const reply = await send(target, method, params);
+      if (sampled && change === "frame" && method === "Page.getFrameTree") reply.frameTree.frame.loaderId = "replacement";
+      return reply;
+    };
+    await assert.rejects(run(), { reason: change === "frame" ? "frame_stale" : "interaction_epoch_changed" });
+    assert.equal(sampled, true);
+    assert.equal(input(f).length, 0);
+  }
+});
 
 test("focus-only preparation awaits a frame and does not claim input", async () => {
   const f = await setup();

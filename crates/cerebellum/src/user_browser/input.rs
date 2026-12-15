@@ -574,9 +574,10 @@ async fn input_inner(
                 return Err(prior_input(reply, dispatched));
             }
             let original = snapshot.refs.get(args["ref"].as_str().unwrap()).unwrap();
-            let Some(replacement) = typing::after_focus(context, tab, &snapshot, original)
-                .await
-                .map_err(|reply| prior_input(reply, dispatched))?
+            let Some(replacement) =
+                typing::after_focus(context, tab, &snapshot, original, &policy())
+                    .await
+                    .map_err(|reply| prior_input(reply, dispatched))?
             else {
                 return Err(prior_input(reply, dispatched));
             };
@@ -640,23 +641,9 @@ async fn input_inner(
         } else {
             let keypress = key.is_some() && step["method"] == "Input.dispatchKeyEvent";
             if (action == "type" && step["method"] == "Input.insertText") || keypress {
-                let focused = context
-                    .cdp_frame(
-                        tab,
-                        Some(snapshot.interaction),
-                        &frame,
-                        runtime_plan(&identity, functions::HAS_FOCUS),
-                    )
+                typing::confirm_focus(context, tab, &snapshot, &frame, &identity, &policy())
                     .await
                     .map_err(|reply| prior_input(reply, dispatched))?;
-                if focused
-                    .results
-                    .last()
-                    .and_then(|result| result.pointer("/result/value"))
-                    != Some(&json!(true))
-                {
-                    return Err(prior_input(refusal("type_focus_not_ready"), dispatched));
-                }
                 verify_input(
                     context,
                     tab,
@@ -863,7 +850,7 @@ fn download_url_matches(declared: &str, observed: &str) -> bool {
     request_url(declared).is_some_and(|declared| request_url(observed) == Some(declared))
 }
 
-fn focus_emulation() -> Value {
+pub(super) fn focus_emulation() -> Value {
     command(
         "Emulation.setFocusEmulationEnabled",
         json!({"enabled":true}),

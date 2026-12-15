@@ -70,7 +70,7 @@ test("the exact admitted CDP subset excludes broader driver commands", () => {
 test("caller Runtime declarations match their pins and a one-byte change refuses", async () => {
   const { DECLARATIONS } = await import("./functions-fixture.mjs");
   const protocol = await readFile(new URL("../PROTOCOL.md", import.meta.url), "utf8");
-  const names = ["SELECT", "APPEND_CARET", "HAS_FOCUS"];
+  const names = ["SELECT", "APPEND_CARET"];
   assert.equal(RUNTIME_FUNCTION_SHA256.length, names.length);
   for (const [index, name] of names.entries()) {
     const declaration = DECLARATIONS[name];
@@ -101,6 +101,19 @@ test("the isolated-world selection function matches the browser adapter's docume
   assert.ok(!RUNTIME_FUNCTION_SHA256.includes(digest));
 });
 
+test("the isolated-world focus function matches its documented pin and is not caller-callable", async () => {
+  const { HAS_FOCUS } = await import("../runtime-functions.mjs");
+  const { DECLARATIONS } = await import("./functions-fixture.mjs");
+  const protocol = await readFile(new URL("../PROTOCOL.md", import.meta.url), "utf8");
+  assert.equal(HAS_FOCUS, DECLARATIONS.HAS_FOCUS);
+  assert.equal(HAS_FOCUS, JSON.parse(protocol.match(/const HAS_FOCUS = ("[^"\n]*");/)[1]));
+  const digest = createHash("sha256").update(HAS_FOCUS, "utf8").digest("hex");
+  assert.ok(protocol.includes(`| HAS_FOCUS | \`${digest}\` |`));
+  await assert.rejects(verifyRuntime({ method: "Runtime.callFunctionOn", params: {
+    objectId: "node", functionDeclaration: HAS_FOCUS, returnByValue: true,
+  } }), { reason: "unsupported_cdp_method" });
+});
+
 test("terminal read accounting covers frame queries without admitting target mutations", async () => {
   const readOnly = JSON.parse(await readFile(new URL("../terminal-read-only-methods.json", import.meta.url), "utf8"));
   for (const method of ["Accessibility.enable", "DOM.enable", "Runtime.enable", "DOM.getFrameOwner", "DOM.getOuterHTML", "DOM.getContentQuads", "DOM.getNodeForLocation"]) {
@@ -110,4 +123,5 @@ test("terminal read accounting covers frame queries without admitting target mut
   for (const method of ["Input.dispatchMouseEvent", "Input.insertText", "DOM.focus", "DOM.scrollIntoViewIfNeeded", "Extension.wait", "Extension.chooseNativeOption", "Runtime.callFunctionOn", "Target.setAutoAttach", "Page.createIsolatedWorld", "DOM.newReadMethod"]) {
     assert.ok(!readOnly.includes(method), `${method} must not become unconditionally read-only`);
   }
+  assert.ok(readOnly.includes("Extension.hasFocus"));
 });

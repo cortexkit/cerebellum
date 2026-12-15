@@ -32,6 +32,7 @@
 // hint also invalidates the last group check before guarded input can dispatch.
 // Revision 24 also withholds blocked destinations after a settle poll sees
 // a tab outside the Agent group.
+// Revision 25 checks keyboard target focus from the frame's isolated world.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 24;
+export const EXTENSION_REVISION = 25;
