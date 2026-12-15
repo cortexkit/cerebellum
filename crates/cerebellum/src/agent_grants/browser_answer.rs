@@ -1,6 +1,9 @@
 //! Apply the rows from one browser answer without ordering them by delivery.
 
-use super::{lock, upsert_row, AgentGrant, AgentGrantStoreError, AgentGrants};
+use super::{
+    lock, upsert_row, AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder,
+    GrantSubject,
+};
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 
 /// Evidence for writing one identity. The caller must establish that an
@@ -29,6 +32,28 @@ pub(crate) enum BrowserAnswerWrite {
 }
 
 impl AgentGrants {
+    /// Ordering needs the stored grant row, even if it has expired.
+    pub(crate) fn browser_answer_row(
+        &self,
+        holder: &GrantHolder,
+        subject: &GrantSubject,
+        target: BrowserTarget,
+    ) -> Result<Option<AgentGrant>, AgentGrantStoreError> {
+        let state = lock(&self.state);
+        Ok(state
+            .as_ref()
+            .map_err(Clone::clone)?
+            .grants
+            .iter()
+            .find(|row| {
+                &row.holder == holder
+                    && &row.subject == subject
+                    && row.browser_target == Some(target)
+                    && self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
+            })
+            .cloned())
+    }
+
     /// Write every row in an answer or write none. Each row's terms (including
     /// its expiry, if any) must come from the frozen choice and answer time.
     /// Pass `None` when the service did not supply an actual answer time, not
@@ -39,9 +64,32 @@ impl AgentGrants {
         answered_at_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
-        let Some(answered_at_ms) = answered_at_ms.filter(|at| *at <= now_ms) else {
+        let Some(answered_at_ms) = answered_at_ms else {
             return Ok(BrowserAnswerWrite::NotApplied);
         };
+        self.publish_browser_answer(candidates, answered_at_ms, now_ms)
+    }
+
+    /// Old cards without an answer timestamp can still make an isolated first
+    /// insert. The card's raise time bounds the lifetime, not answer order.
+    pub(crate) fn insert_legacy_browser_answer(
+        &self,
+        row: AgentGrant,
+        now_ms: u64,
+    ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
+        let start = row.granted_at_ms;
+        self.publish_browser_answer(vec![(row, BrowserAnswerAdmission::Insert)], start, now_ms)
+    }
+
+    fn publish_browser_answer(
+        &self,
+        candidates: Vec<(AgentGrant, BrowserAnswerAdmission<'_>)>,
+        answered_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
+        if answered_at_ms > now_ms {
+            return Ok(BrowserAnswerWrite::NotApplied);
+        }
         let Some((first, _)) = candidates.first() else {
             return Ok(BrowserAnswerWrite::NotApplied);
         };

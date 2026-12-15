@@ -715,6 +715,7 @@ impl GrantStore {
         &self,
         request: &AuthorizationRequest<'_>,
         required: Severity,
+        site_required: Severity,
         attempted_origin: &str,
         required_hazards: &BTreeSet<HazardClass>,
         public_document: bool,
@@ -723,7 +724,7 @@ impl GrantStore {
             return self
                 .standing_grant(
                     request,
-                    required,
+                    site_required,
                     attempted_origin,
                     required_hazards,
                     public_document,
@@ -739,12 +740,12 @@ impl GrantStore {
                 })
                 .ok_or_else(|| AuthorizationError::NoGrantForAction {
                     attempted_origin: attempted_origin.into(),
-                    required,
+                    required: site_required,
                 });
         }
         match self.select_covering_grant_for_hazards(
             request.conversation_key,
-            required,
+            site_required,
             attempted_origin,
             required_hazards,
         ) {
@@ -756,7 +757,7 @@ impl GrantStore {
             Err(refusal) => self
                 .standing_grant(
                     request,
-                    required,
+                    site_required,
                     attempted_origin,
                     required_hazards,
                     public_document,
@@ -998,9 +999,17 @@ impl GrantStore {
             return Err(AuthorizationError::SeverityBelowFloor { required: computed });
         }
         let effective = request.requested_severity.maximum(computed);
+        let site_required = site_input_severity(
+            effective,
+            request.action,
+            request.classification,
+            key,
+            false,
+        );
         let grant = self.select_conversation_or_standing(
             &request,
             effective,
+            site_required,
             attempted_origin,
             &required_hazards,
             public_document,
@@ -1009,6 +1018,7 @@ impl GrantStore {
             self.select_conversation_or_standing(
                 &request,
                 effective,
+                site_required,
                 destination,
                 &required_hazards,
                 destination != attempted_origin || public_document,
@@ -1101,6 +1111,61 @@ pub fn authorize(
 ) -> Result<AuthorizationDecision, AuthorizationError> {
     let store = GrantStore::try_new(grants.iter().cloned())?;
     store.authorize(request, attempted_origin)
+}
+
+/// A site grant for ordinary interaction does not authorize changing a form
+/// value. Keep this floor separate from the public-web and execution policies.
+pub(crate) fn site_input_severity(
+    severity: Severity,
+    action: Action,
+    record: Option<&NonTypeClassificationRecord>,
+    key: Option<crate::browser::keys::Key>,
+    selects_value: bool,
+) -> Severity {
+    use crate::browser::keys::Key;
+    let input_type = record.and_then(|record| record.effective_input_type.as_deref());
+    let selects = record.is_some_and(|record| record.native_select);
+    let picks_value = matches!(
+        input_type,
+        Some(
+            "checkbox"
+                | "radio"
+                | "range"
+                | "date"
+                | "time"
+                | "month"
+                | "week"
+                | "datetime-local"
+                | "color"
+                | "file"
+        )
+    );
+    let edits = match key {
+        Some(Key::Backspace | Key::Delete) => true,
+        Some(Key::Enter) => selects || picks_value,
+        Some(Key::Escape) => selects || picks_value || input_type == Some("search"),
+        Some(
+            Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown,
+        ) => selects || picks_value || input_type == Some("number"),
+        Some(Key::Tab | Key::ShiftTab) => false,
+        None => {
+            action == Action::Type
+                || (matches!(action, Action::Click | Action::ClickPoint)
+                    && (selects_value || selects || picks_value || input_type == Some("reset")))
+        }
+    };
+    if edits {
+        severity.maximum(Severity::new(MUTATE_REVERSIBLE, false, false))
+    } else {
+        severity
+    }
 }
 
 /// Compute the exact static floor or the single non-type classification-derived
@@ -1434,6 +1499,68 @@ mod tests {
             Severity::new(COMPOSE, false, false),
             origins.iter().copied(),
         )
+    }
+
+    #[tokio::test]
+    async fn typing_keeps_the_public_exception_but_requires_edit_from_a_site_row() {
+        use crate::agent_grants::{AgentGrant, GrantSubject};
+        use crate::browser_signed_in::SignedInDomains;
+        const ORIGIN: &str = "https://example.com";
+        let holder = GrantHolder::Head {
+            agent_id: "agent".into(),
+        };
+        let rows = Arc::new(AgentGrants::in_memory(Some("device".into())));
+        let mut row = AgentGrant {
+            id: String::new(),
+            holder: holder.clone(),
+            subject: GrantSubject::Origin(ORIGIN.into()),
+            browser_target: Some(BrowserTarget::AgentProfile),
+            machine_uuid: "device".into(),
+            granted_at_ms: rows.now_ms(),
+            expires_at_ms: None,
+            card_ref: Some("first".into()),
+            max_level: COMPOSE,
+            hazards: vec![],
+            team_id: None,
+            designated_requirement: None,
+        };
+        let id = rows.upsert(row.clone(), rows.now_ms()).unwrap();
+        let signed_in = Arc::new(SignedInDomains::default());
+        signed_in
+            .initialize_profile("agent", "default", "profile", true)
+            .unwrap();
+        let grants = GrantStore::default()
+            .with_agent_grants(rows.clone())
+            .with_public_web_baseline(signed_in.clone());
+        let typing = || AuthorizationRequest {
+            conversation_key: "conversation",
+            action: Action::Type,
+            requested_severity: Action::Type.floor(),
+            invocation_id: "invocation",
+            bind_identity: "agent",
+            signed_in_profile: "default",
+            classification: None,
+        };
+        with_standing_caller(Some(StandingCaller { holder }), async {
+            let public = grants.authorize(typing(), ORIGIN).unwrap();
+            assert!(public.is_public_web_baseline());
+            assert_eq!(public.effective_severity.tier, COMPOSE);
+            assert!(grants.commit(&public).is_ok());
+            signed_in.record("agent", "default", ORIGIN).unwrap();
+            assert!(matches!(grants.authorize(typing(), ORIGIN), Err(AuthorizationError::NoGrantForAction { required, .. }) if required.tier == MUTATE_REVERSIBLE));
+            assert!(grants.commit(&public).is_err());
+
+            row.max_level = MUTATE_REVERSIBLE;
+            row.card_ref = Some("edit".into());
+            assert_eq!(rows.upsert(row.clone(), rows.now_ms()).unwrap(), id);
+            let edit = grants.authorize(typing(), ORIGIN).unwrap();
+            assert!(!edit.is_public_web_baseline());
+            assert!(grants.commit(&edit).is_ok());
+            row.max_level = COMPOSE;
+            row.card_ref = Some("browse".into());
+            assert_eq!(rows.upsert(row, rows.now_ms()).unwrap(), id);
+            assert!(grants.commit(&edit).is_err());
+        }).await;
     }
 
     #[test]

@@ -32,6 +32,9 @@ use super::live_call::{LiveCall, NotLive, SessionKey};
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
 
+mod website;
+use website::{WebsiteState, WebsiteWalk};
+
 /// How a card ended, from the point of view of the code that raised it.
 ///
 /// The same endings the reverse elicitation lane reported, kept as separate
@@ -697,6 +700,7 @@ pub struct ConsentDesk {
     reporting: tokio::sync::Mutex<()>,
     saving: Mutex<()>,
     settlements: Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<()>>>>,
+    website: Mutex<WebsiteState>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -704,6 +708,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn index_cards(cards: Vec<RaisedCard>) -> Result<HashMap<String, RaisedCard>, String> {
+    let mut registry = HashMap::<_, RaisedCard>::new();
+    for card in cards {
+        if registry.get(&card.elicitation_id).is_some_and(|existing| {
+            existing.kind == CardKind::UserBrowserSite || card.kind == CardKind::UserBrowserSite
+        }) {
+            return Err("a Your Chrome card ID occurs more than once in the registry".into());
+        }
+        registry.insert(card.elicitation_id.clone(), card);
+    }
+    Ok(registry)
 }
 
 impl ConsentDesk {
@@ -718,6 +735,7 @@ impl ConsentDesk {
             reporting: tokio::sync::Mutex::new(()),
             saving: Mutex::new(()),
             settlements: Mutex::new(HashMap::new()),
+            website: Mutex::new(WebsiteState::default()),
             clock: Arc::new(crate::wall_clock_ms),
         }
     }
@@ -726,14 +744,8 @@ impl ConsentDesk {
     /// stored registry cannot be read, the desk is unusable: every
     /// [`ConsentDesk::session`] returns `CallError::RegistryUnreadable`.
     pub fn with_store(opener: Arc<dyn CingulateOpener>, store: Arc<dyn RegistryStore>) -> Self {
-        let (readable, cards) = match store.load() {
-            Ok(cards) => (
-                true,
-                cards
-                    .into_iter()
-                    .map(|card| (card.elicitation_id.clone(), card))
-                    .collect(),
-            ),
+        let (readable, cards) = match store.load().and_then(index_cards) {
+            Ok(cards) => (true, cards),
             Err(_) => (false, HashMap::new()),
         };
         let desk = Self {
@@ -745,6 +757,7 @@ impl ConsentDesk {
             reporting: tokio::sync::Mutex::new(()),
             saving: Mutex::new(()),
             settlements: Mutex::new(HashMap::new()),
+            website: Mutex::new(WebsiteState::default()),
             clock: Arc::new(crate::wall_clock_ms),
         };
         // Never reuse a claimed approval after a restart. A dispatch with no
@@ -833,18 +846,6 @@ impl ConsentDesk {
             .collect()
     }
 
-    pub(crate) fn retain_user_browser_grant(
-        &self,
-        id: &str,
-        grant: UserBrowserGrant,
-    ) -> Result<(), String> {
-        let mut registry = lock(&self.registry);
-        let card = registry.get_mut(id).ok_or("site card is not recorded")?;
-        card.lifecycle.user_browser_grant = Some(grant);
-        drop(registry);
-        self.save()
-    }
-
     /// End a person's-Chrome site card's ability to grant, whatever the
     /// consent service later says about it: its call stopped holding it
     /// (turn-stop, or the route closed), and the card's answer belongs only to
@@ -853,8 +854,9 @@ impl ConsentDesk {
     /// that was already given, without storing a grant: with no deferred use
     /// and no retained grant, the site adapter has nothing pending to apply.
     pub(crate) fn void_grant_intent(&self, id: &str) {
+        let website = lock(&self.website);
         let voided = match lock(&self.registry).get_mut(id) {
-            Some(card) if card.kind == CardKind::UserBrowserSite => {
+            Some(card) if card.kind == CardKind::UserBrowserSite && !card.applied => {
                 card.lifecycle.deferred_use = false;
                 card.lifecycle.user_browser_grant = None;
                 true
@@ -864,7 +866,7 @@ impl ConsentDesk {
         if voided {
             // A failed save leaves the voided card in memory for this run;
             // nothing better can be done without the registry file.
-            let _ = self.save();
+            let _ = self.save_with_website(&website);
         }
     }
 
@@ -878,7 +880,8 @@ impl ConsentDesk {
                 !card.applied
                     && card.session == *session
                     && card.subject == subject
-                    && !(card.kind == CardKind::UserBrowserSite && !card.lifecycle.deferred_use)
+                    && !(card.kind == CardKind::UserBrowserSite
+                        && (!card.lifecycle.deferred_use || card.lifecycle.ended))
             })
             .cloned()
     }
@@ -975,17 +978,28 @@ impl ConsentDesk {
     }
 
     pub(crate) fn save(&self) -> Result<(), String> {
+        let mut website = lock(&self.website);
+        website.cleanup(&lock(&self.registry));
+        self.save_with_website(&website)
+    }
+
+    fn save_with_website(&self, website: &WebsiteState) -> Result<(), String> {
         let _saving = lock(&self.saving);
-        prune_finished(&mut lock(&self.registry));
         if !self.readable {
             // Never save over a registry this build could not read.
             return Err("the stored registry could not be read; it is not overwritten".into());
         }
-        let Some(store) = &self.store else {
-            return Ok(());
+        let cards = {
+            let mut registry = lock(&self.registry);
+            prune_finished(&mut registry, website);
+            self.store
+                .as_ref()
+                .map(|_| registry.values().cloned().collect::<Vec<_>>())
         };
-        let cards: Vec<RaisedCard> = lock(&self.registry).values().cloned().collect();
-        store.save(&cards)
+        match (&self.store, cards) {
+            (Some(store), Some(cards)) => store.save(&cards),
+            _ => Ok(()),
+        }
     }
 
     /// Record that `elicitation_id`'s settlement has been acted on and its
@@ -999,6 +1013,26 @@ impl ConsentDesk {
         self.mark_applied_with_report(elicitation_id, None)
     }
 
+    pub(crate) fn note_website_answer(&self, expected: &RaisedCard, record: &Record) {
+        if record.state != CardState::Answered || expected.elicitation_id != record.elicitation_id {
+            return;
+        }
+        if let Some(card) = lock(&self.registry)
+            .get_mut(&expected.elicitation_id)
+            .filter(|card| {
+                card.kind == CardKind::UserBrowserSite
+                    && card.session == expected.session
+                    && card.subject == expected.subject
+                    && !card.applied
+                    && !card.lifecycle.answered
+            })
+        {
+            card.lifecycle.answered = true;
+            card.lifecycle.answer_choice = record.answered_choice_id.clone();
+            card.lifecycle.settled_at_ms = record.raw.get("answered_at_ms").and_then(Value::as_u64);
+        }
+    }
+
     fn mark_applied_with_report(
         &self,
         elicitation_id: &str,
@@ -1006,6 +1040,11 @@ impl ConsentDesk {
     ) -> Result<bool, String> {
         let flipped = match lock(&self.registry).get_mut(elicitation_id) {
             Some(card) if !card.applied => {
+                if card.kind == CardKind::UserBrowserSite {
+                    // Website settlement saves the receipt before it writes a
+                    // grant. The generic marker only closes cards with no grant.
+                    card.lifecycle.user_browser_grant = None;
+                }
                 card.applied = true;
                 if card.lifecycle.final_report.is_none() {
                     card.lifecycle.final_report = report;
@@ -1139,10 +1178,10 @@ impl ConsentDesk {
     }
 
     fn end_sessions(&self, ended: impl Fn(&SessionKey) -> bool) {
-        lock(&self.registry).retain(|_, card| {
-            if !ended(&card.session) {
-                return true;
-            }
+        let mut website = lock(&self.website);
+        website.end_sessions(&ended);
+        let mut registry = lock(&self.registry);
+        for card in registry.values_mut().filter(|card| ended(&card.session)) {
             card.lifecycle.ended = true;
             card.lifecycle.approval = None;
             if card.lifecycle.answered && card.lifecycle.final_report.is_none() {
@@ -1159,16 +1198,27 @@ impl ConsentDesk {
                     },
                 });
             }
-            card.lifecycle.answered && !card.lifecycle.reported
+        }
+        let protected = website.protected(&registry);
+        registry.retain(|id, card| {
+            !ended(&card.session)
+                || protected.contains(id)
+                || (card.lifecycle.answered && !card.lifecycle.reported)
         });
+        website.cleanup(&registry);
     }
 
     pub(crate) fn forget(&self, ids: &[String]) {
         {
+            let mut website = lock(&self.website);
             let mut registry = lock(&self.registry);
+            let protected = website.protected(&registry);
             for id in ids {
-                registry.remove(id);
+                if !protected.contains(id) {
+                    registry.remove(id);
+                }
             }
+            website.cleanup(&registry);
         }
         let _ = self.save();
     }
@@ -1193,7 +1243,7 @@ fn finished(card: &RaisedCard) -> bool {
 
 /// Drop all but the newest `FINISHED_CARDS_KEPT` finished cards. Cards raised
 /// by older builds carry no raise time and count as the oldest.
-fn prune_finished(registry: &mut HashMap<String, RaisedCard>) {
+fn prune_finished(registry: &mut HashMap<String, RaisedCard>, website: &WebsiteState) {
     let mut done: Vec<(Option<u64>, String)> = registry
         .values()
         .filter(|card| finished(card))
@@ -1203,8 +1253,11 @@ fn prune_finished(registry: &mut HashMap<String, RaisedCard>) {
         return;
     }
     done.sort();
+    let protected = website.protected(registry);
     for (_, id) in &done[..done.len() - FINISHED_CARDS_KEPT] {
-        registry.remove(id);
+        if !protected.contains(id) {
+            registry.remove(id);
+        }
     }
 }
 
@@ -1274,7 +1327,7 @@ impl DeskSession<'_> {
         let result = self.route.call(method, params).await?;
         let record = Record::parse(result).ok_or(CallError::Transport { code: None })?;
         if let Some(card) = lock(&self.desk.registry).get_mut(&record.elicitation_id) {
-            if record.state == CardState::Answered {
+            if card.kind != CardKind::UserBrowserSite && record.state == CardState::Answered {
                 card.lifecycle.answered = true;
                 card.lifecycle.answer_choice = record.answered_choice_id.clone();
                 if let Some(settled) = record.raw.get("answered_at_ms").and_then(Value::as_u64) {
@@ -1344,8 +1397,16 @@ impl DeskSession<'_> {
             .and_then(Value::as_str)
             .ok_or(Ending::DeliveryFailed)?
             .to_string();
+        if card.kind == CardKind::UserBrowserSite && !self.live.is_held() {
+            return Err(Ending::NoCard(NoCard::CallEnded));
+        }
         {
             let mut registry = lock(&self.desk.registry);
+            if registry.get(&elicitation_id).is_some_and(|existing| {
+                card.kind == CardKind::UserBrowserSite || existing.kind == CardKind::UserBrowserSite
+            }) {
+                return Err(Ending::DeliveryFailed);
+            }
             if let Some(existing) = registry
                 .get(&elicitation_id)
                 .filter(|_| card.kind == CardKind::AbilityTurnOn)
@@ -1496,6 +1557,9 @@ impl DeskSession<'_> {
                 return (InCall::Cancelled, None);
             }
             Woke::RouteClosed => {
+                if card.kind == CardKind::UserBrowserSite {
+                    self.desk.void_grant_intent(elicitation_id);
+                }
                 let _ = self.withdraw(elicitation_id).await;
                 return (InCall::RouteClosed, None);
             }
@@ -1504,6 +1568,9 @@ impl DeskSession<'_> {
             Ok(record) => record,
             Err(error) => return (InCall::Settled(Ending::of_refusal(&error)), None),
         };
+        if card.kind == CardKind::UserBrowserSite && record.elicitation_id != card.elicitation_id {
+            return (InCall::Settled(Ending::DeliveryFailed), None);
+        }
         if let Some(ending) = Ending::of_record(&record, &card) {
             return (InCall::Settled(ending), Some(record));
         }
@@ -1514,10 +1581,13 @@ impl DeskSession<'_> {
         let id = &card.elicitation_id;
         let state = match self.detach_or_withdraw(id).await {
             Ok(Detach::Detached(_)) => InCall::Pending { ask_id: id.clone() },
-            Ok(Detach::AlreadySettled(record)) => {
+            Ok(Detach::AlreadySettled(record))
+                if card.kind != CardKind::UserBrowserSite || record.elicitation_id == *id =>
+            {
                 let ending = Ending::of_record(&record, card).unwrap_or(Ending::NoAnswer);
                 return (InCall::Settled(ending), Some(record));
             }
+            Ok(Detach::AlreadySettled(_)) => InCall::Settled(Ending::DeliveryFailed),
             Ok(Detach::NotDetached) => InCall::Settled(Ending::DeliveryFailed),
             Err(ending) => InCall::Settled(ending),
         };
@@ -1532,9 +1602,18 @@ impl DeskSession<'_> {
         wait: Duration,
         cancelled: impl Future<Output = ()>,
     ) -> InCall {
+        self.hold_recording(elicitation_id, wait, cancelled).await.0
+    }
+
+    pub(crate) async fn hold_recording(
+        &mut self,
+        elicitation_id: &str,
+        wait: Duration,
+        cancelled: impl Future<Output = ()>,
+    ) -> (InCall, Option<Record>) {
         let desk = self.desk;
         let result = self
-            .park(elicitation_id, wait, async {
+            .park_recording(elicitation_id, wait, async {
                 cancelled.await;
                 // Void the card's grant intent before the withdrawal is even
                 // sent, so neither a failed withdrawal nor a crash during it
@@ -1543,7 +1622,7 @@ impl DeskSession<'_> {
                 LetGo::Withdraw
             })
             .await;
-        match result {
+        match result.0 {
             InCall::Settled(Ending::NoAnswer | Ending::Withdrawn) => {
                 self.desk.forget(&[elicitation_id.to_string()]);
             }
@@ -1577,7 +1656,10 @@ impl DeskSession<'_> {
     /// Detach `elicitation_id`, and withdraw it if it could not be detached:
     /// an open card nobody would hear the answer to must not stay on the
     /// person's phone.
-    async fn detach_or_withdraw(&mut self, elicitation_id: &str) -> Result<Detach, Ending> {
+    pub(crate) async fn detach_or_withdraw(
+        &mut self,
+        elicitation_id: &str,
+    ) -> Result<Detach, Ending> {
         let detach = self.detach(elicitation_id).await?;
         if matches!(detach, Detach::NotDetached) {
             let _ = self.withdraw(elicitation_id).await;
@@ -1845,14 +1927,44 @@ impl DeskSession<'_> {
         let mut seen = Vec::new();
         let mut since = 0;
         let mut can_ack = true;
+        let mut website_walk = WebsiteWalk::new();
+        let mut website_records = Vec::new();
+        let mut final_cursor = None;
         let cursor = loop {
-            let page = self
-                .route
-                .call(wire::CONSENT_ANSWERS, wire::answers_params(since))
-                .await
-                .map_err(|error| Ending::of_refusal(&error))?;
-            let page = wire::AnswersPage::parse(&page).ok_or(Ending::DeliveryFailed)?;
-            for record in &page.records {
+            let records = if final_cursor.is_some() {
+                std::mem::take(&mut website_records)
+            } else {
+                let raw = self
+                    .route
+                    .call(wire::CONSENT_ANSWERS, wire::answers_params(since))
+                    .await
+                    .map_err(|error| Ending::of_refusal(&error))?;
+                let page = wire::AnswersPage::parse(&raw).ok_or(Ending::DeliveryFailed)?;
+                if raw["records"]
+                    .as_array()
+                    .is_none_or(|rows| rows.len() != page.records.len())
+                {
+                    website_walk.discontinuity();
+                }
+                match page.continuation {
+                    Some(next) if next > since => since = next,
+                    Some(_) => return Err(Ending::DeliveryFailed),
+                    None => final_cursor = Some(page.cursor),
+                }
+                // Look at the whole walk before relying on order. A duplicate
+                // on a later page invalidates an otherwise plausible prefix.
+                let mut other = Vec::new();
+                for record in page.records {
+                    if website_walk.observe(&record, self.desk, self.live) {
+                        website_records.push(record);
+                    } else {
+                        other.push(record);
+                    }
+                }
+                other
+            };
+            let applying_websites = final_cursor.is_some() && website_records.is_empty();
+            for record in &records {
                 let card = self
                     .desk
                     .raised(&record.elicitation_id)
@@ -1867,6 +1979,7 @@ impl DeskSession<'_> {
                     continue;
                 };
                 let turn_on = card.kind == CardKind::AbilityTurnOn;
+                let website = card.kind == CardKind::UserBrowserSite;
                 if turn_on && ability.is_none() {
                     // This call cannot settle ability cards, and must not
                     // consume their answers while draining other kinds.
@@ -1874,6 +1987,9 @@ impl DeskSession<'_> {
                     continue;
                 }
                 seen.push(card.elicitation_id.clone());
+                if website && website_walk.duplicate(&card.elicitation_id) {
+                    self.desk.void_grant_intent(&card.elicitation_id);
+                }
                 if record.state == CardState::Expired
                     && record.raw.get("settled_at").is_some()
                     && record.raw.get("options").is_none()
@@ -1883,7 +1999,7 @@ impl DeskSession<'_> {
                         current.lifecycle.approval = None;
                     }
                 }
-                if record.state == CardState::Answered {
+                if !website && record.state == CardState::Answered {
                     if let Some(current) = lock(&self.desk.registry).get_mut(&card.elicitation_id) {
                         current.lifecycle.answered = true;
                         current.lifecycle.answer_choice = record.answered_choice_id.clone();
@@ -1926,6 +2042,10 @@ impl DeskSession<'_> {
                     } else {
                         ability.non_allow(&card).map(|()| (Apply::NoRecord, None))
                     }
+                } else if website {
+                    website_walk
+                        .applying(&card.elicitation_id, || apply(&card, record, &ending))
+                        .map(|applied| (applied, None))
                 } else {
                     applying(answered, || apply(&card, record, &ending))
                         .map(|applied| (applied, None))
@@ -1960,6 +2080,9 @@ impl DeskSession<'_> {
                 }
                 // Owed until the feed is acknowledged; the applied mark's save
                 // below stores this too.
+                if website {
+                    self.desk.note_website_answer(&card, record);
+                }
                 if let Some(current) = lock(&self.desk.registry).get_mut(&card.elicitation_id) {
                     current.lifecycle.ack_owed = true;
                 }
@@ -1973,8 +2096,13 @@ impl DeskSession<'_> {
                 if (turn_on || execution.is_some()) && record.state == CardState::Answered {
                     self.retry_reports_for(Some(&card.elicitation_id)).await;
                 }
-                if !turn_on && stored(&card, &ending).is_err() {
-                    return Ok(report);
+                if !turn_on {
+                    let saved = website
+                        .then(|| self.desk.raised(&card.elicitation_id))
+                        .flatten();
+                    if stored(saved.as_ref().unwrap_or(&card), &ending).is_err() {
+                        return Ok(report);
+                    }
                 }
                 if record.state == CardState::Answered && matches!(ending, Ending::Declined { .. })
                 {
@@ -2023,9 +2151,8 @@ impl DeskSession<'_> {
                     }
                 }
             }
-            match page.continuation {
-                Some(next) => since = next,
-                None => break page.cursor,
+            if let Some(cursor) = final_cursor.filter(|_| applying_websites) {
+                break cursor;
             }
         };
         if can_ack

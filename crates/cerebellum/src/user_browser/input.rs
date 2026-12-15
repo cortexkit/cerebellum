@@ -340,6 +340,17 @@ async fn input_inner(
             [classification.activation_destination_origin.clone(), None],
         )
     };
+    let severity = authorization::site_input_severity(
+        severity,
+        if action == "type" {
+            Action::Type
+        } else {
+            authorized_action
+        },
+        Some(&classification),
+        key,
+        native_option,
+    );
     let once = if read_grant.covers(&input_origin, severity, &hazards) {
         read_grant
     } else {

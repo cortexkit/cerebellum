@@ -4,13 +4,6 @@
 //! projection and its change atomically; the presence of that file is the migration
 //! marker, even when it contains no rows. Legacy files are then ignored.
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the browser card paths still use legacy settlement"
-    )
-)]
 pub(crate) mod browser_answer;
 mod enforcement;
 mod legacy;

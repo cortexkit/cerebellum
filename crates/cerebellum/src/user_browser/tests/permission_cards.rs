@@ -356,10 +356,11 @@ async fn user_site_card_requires_a_holder_and_a_recordable_unified_store() {
 async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clock() {
     // A non-default port keeps Always origin-scoped too: this tests a lifetime
     // replacement of the same subject, which must keep its revocable row id.
-    let clock = Arc::new(ManualWallClock::at(1000));
+    let clock = Arc::new(ManualWallClock::at(999));
     let store =
         Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone()));
     let fixture = Fixture::with_agent_grants(None, Some(store));
+    *fixture.site.clock.lock().unwrap() = Some(clock.clone());
     let (reply, cards) = fixture
         .call(
             1,
@@ -1394,66 +1395,32 @@ fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
 
 #[tokio::test]
 async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
-    use crate::management::BrowserGrantChoice;
-    let fixture = Fixture::new();
-    crate::permission_scope::test_support::describe(
-        &fixture.planes,
-        crate::permission_scope::test_support::live_head(),
-    );
-    for worker in [false, true] {
-        let mut facts = fixture.planes.routes.get(1, 1).unwrap();
+    use super::website_reader::{answer, recovered, saved_card, store_at, ORIGIN, T};
+    use crate::website_access::WebsiteAccessOffer;
+    for (worker, choice, offered) in [
+        (false, "allow_all_sites_30m", "allow_30m"),
+        (false, "allow_all_sites_always", "allow_30m"),
+        (true, "allow_all_sites_30m", "allow_30m"),
+        (true, "allow_all_sites_always", "allow_all_sites_always"),
+        (true, "allow_origin_always", "allow_origin_always"),
+    ] {
+        let (store, _) = store_at(T + 1);
+        let mut card = saved_card("el_card", ORIGIN, WebsiteAccessOffer::Edit, &[offered]);
         if worker {
-            let mut stamp = crate::cingulate_client::worker_vectors::worker_stamp();
-            stamp.attributes.agent_id = Some("test-project".into());
-            facts = facts.with_scope(Some(stamp));
+            card.lifecycle.user_browser_grant.as_mut().unwrap().holder = GrantHolder::Worker {
+                agent_id: "test-project".into(),
+                scope_ref: card.session.scope_ref.clone(),
+            };
         }
-        let resolved = crate::permission_scope::resolve_worker(&facts, &fixture.planes.scopes)
-            .await
-            .unwrap();
-        crate::permission_scope::WORKER_HOLDER
-            .scope(resolved, async {
-                let context = Context {
-                    waited_for_revoke_drain: Default::default(),
-                    planes: &fixture.planes,
-                    facts: &facts,
-                    route: Route {
-                        channel: 1,
-                        epoch: 1,
-                    },
-                    inbound: Route {
-                        channel: 1,
-                        epoch: 1,
-                    },
-                    cancel: CancelHandle::pending(),
-                    connection: fixture.epoch,
-                    action: "open_grant",
-                    key: None,
-                };
-                for choice in [
-                    BrowserGrantChoice::AllSitesThirtyMinutes,
-                    BrowserGrantChoice::AllSitesAlways,
-                    BrowserGrantChoice::OriginAlways,
-                ] {
-                    if !worker && choice == BrowserGrantChoice::OriginAlways {
-                        continue;
-                    }
-                    let grant = InvocationGrant {
-                        authorizing_row: None,
-                        origin: "https://example.com".into(),
-                        severity: Severity::new(3, false, false),
-                        hazards: Default::default(),
-                        once: false,
-                    };
-                    assert_eq!(
-                        context
-                            .record_agent_answer(grant, "card", choice)
-                            .err()
-                            .unwrap()["reason"],
-                        "unrecognized_answer"
-                    );
-                }
-            })
-            .await;
+        let fixture = recovered(&store, std::slice::from_ref(&card));
+        let record = Record::parse(answer("el_card", choice, Some(T))).unwrap();
+        let lock = fixture.planes.consent.settlement_lock(&card.session);
+        let _settlement = lock.lock().await;
+        assert!(!fixture
+            .planes
+            .consent
+            .settle_website(&card, &record, &store, false)
+            .unwrap());
+        assert!(rows(&fixture).is_empty());
     }
-    assert!(rows(&fixture).is_empty());
 }
