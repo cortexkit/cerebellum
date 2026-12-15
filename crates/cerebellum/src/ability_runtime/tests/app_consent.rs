@@ -32,7 +32,7 @@ impl AppStateSource for NoFocusedField {
             roots: Vec::new(),
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 

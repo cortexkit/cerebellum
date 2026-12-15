@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use self::{uia::UiWindow, windows::*};
+use self::{
+    uia::{TreeBudget, UiWindow},
+    windows::*,
+};
 use super::identity::{
     frame_proof, frame_target_pid, identity_inventory, running_list, FrameProof, IdentityInventory,
     LiveIdentity, Principal, IDENTITY_BOUND,
@@ -422,13 +425,13 @@ impl WindowsAppStateSource {
                 active.and_then(|(_, info)| info.focus)
             );
             let mut focused = None;
-            let mut count = bounds.max_elements;
+            let mut budget = TreeBudget::new(bounds);
             let mut raw = collect_forest(
                 windows.unreadable,
+                bounds.max_elements,
                 windows.eligible.iter().map(|window| {
                     let scope = UiWindow::new(uia, process, pid, generation, window)?;
-                    let mut root =
-                        scope.tree(scope.root(), bounds.max_depth, &mut count, values)?;
+                    let mut root = scope.tree(scope.root(), &mut budget, values)?;
                     let is_active =
                         active.is_some_and(|(active, _)| active.root.number == window.root.number);
                     root.focused_window = is_active;
@@ -447,11 +450,12 @@ impl WindowsAppStateSource {
                     Ok(root)
                 }),
             )?;
+            raw.limits_hit.merge(budget.limits_hit);
             cerebellum_windows::desk_note!(
                 "uia.tree.forest",
                 "unreadable_subtrees={} read_bound_reached={}",
                 raw.unreadable_subtrees,
-                raw.read_bound_reached
+                raw.limits_hit.any()
             );
             raw.focused = focused;
             Ok(raw)
@@ -482,13 +486,14 @@ impl WindowsAppStateSource {
 
 fn collect_forest(
     unreadable_windows: usize,
+    max_elements: usize,
     trees: impl IntoIterator<Item = ReadResult<RawElement>>,
 ) -> ReadResult<RawAppState> {
     let mut raw = RawAppState {
         roots: Vec::new(),
         focused: None,
         unreadable_subtrees: unreadable_windows,
-        read_bound_reached: false,
+        limits_hit: ReadLimitsHit::default(),
     };
     for tree in trees {
         match tree {
@@ -497,7 +502,11 @@ fn collect_forest(
                 raw.roots.push(root);
             }
             Err(ReadError::Bound) => {
-                raw.read_bound_reached = true;
+                raw.limits_hit.elements = Some(max_elements);
+                break;
+            }
+            Err(ReadError::Deadline) if !raw.roots.is_empty() => {
+                raw.limits_hit.time = true;
                 break;
             }
             Err(
@@ -621,20 +630,33 @@ impl AppStateSource for WindowsAppStateSource {
         if token.key.pid != target.pid || token.key.generation != grant_generation(target)? {
             return Err(ElementReadError::Gone);
         }
-        let root = self.with_element(
+        let result = self.with_element(
             element,
             Instant::now() + bounds.timeout,
             move |scope, found| {
-                let mut remaining = bounds.max_elements;
-                scope.tree(found, bounds.max_depth, &mut remaining, true)
+                let mut budget = TreeBudget::new(bounds);
+                let root = scope.tree(found, &mut budget, true)?;
+                Ok((root, budget.limits_hit))
             },
-        )?;
-        Ok(RawAppState {
-            unreadable_subtrees: unreadable_children(&root),
-            roots: vec![root],
-            focused: None,
-            read_bound_reached: false,
-        })
+        );
+        match result {
+            Ok((root, limits_hit)) => Ok(RawAppState {
+                unreadable_subtrees: unreadable_children(&root),
+                roots: vec![root],
+                focused: None,
+                limits_hit,
+            }),
+            Err(ReadError::Deadline) => Ok(RawAppState {
+                unreadable_subtrees: 1,
+                roots: Vec::new(),
+                focused: None,
+                limits_hit: ReadLimitsHit {
+                    time: true,
+                    ..Default::default()
+                },
+            }),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn element_facts(&self, element: &ElementHandle) -> Result<ElementFacts, ElementActionError> {

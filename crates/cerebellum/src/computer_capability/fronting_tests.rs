@@ -4371,7 +4371,7 @@ async fn person_input_requests_restore_before_a_slow_settle_read() {
 
 /// A slow application on a paused clock: a read needs `needs` to visit the
 /// whole tree and takes no real time. Given less, it returns what it reached
-/// by its bound, the first window only, marked `read_bound_reached` as the
+/// by its bound, the first window only, with the time limit marked as the
 /// platform reader marks a timed-out read.
 mod settle_read_budget {
     use super::element_actions::{settle_and_observe_view, PersonWatch};
@@ -4401,6 +4401,7 @@ mod settle_read_budget {
             selected: false,
             enabled: true,
             focused: false,
+            offscreen: false,
             main_window: false,
             focused_window: false,
             expanded: None,
@@ -4417,7 +4418,7 @@ mod settle_read_budget {
             roots: vec![window(1, "Documents"), window(2, second_title)],
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         }
     }
 
@@ -4436,7 +4437,7 @@ mod settle_read_budget {
             let mut read = self.current.lock().unwrap().clone();
             if bounds.timeout < SLOW_READ {
                 read.roots.truncate(1);
-                read.read_bound_reached = true;
+                read.limits_hit.time = true;
             }
             Ok(read)
         }

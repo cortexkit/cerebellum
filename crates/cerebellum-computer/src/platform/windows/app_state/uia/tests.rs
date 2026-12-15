@@ -322,7 +322,10 @@ fn virtual_focus_trace_distinguishes_native_routes_and_lost_bindings() {
 fn windows_forest_counts_recoverable_subtree_failures_and_keeps_readable_siblings() {
     let (children, unreadable_children) = read_children(
         1,
-        &mut 16,
+        &mut TreeBudget::new(ReadBounds {
+            max_elements: 16,
+            ..ReadBounds::default()
+        }),
         Ok(Some(2)),
         |child| Ok((*child < 4).then_some(child + 1)),
         |child, _, _| match child {
@@ -337,9 +340,10 @@ fn windows_forest_counts_recoverable_subtree_failures_and_keeps_readable_sibling
         ..RawElement::fixture(1, "AXGroup")
     };
     let window = RawElement::fixture(0, "AXWindow").with_children(vec![parent]);
-    let forest = super::super::collect_forest(0, [Ok(window), Err(ReadError::Unreadable)]).unwrap();
+    let forest =
+        super::super::collect_forest(0, 16, [Ok(window), Err(ReadError::Unreadable)]).unwrap();
     assert_eq!(forest.unreadable_subtrees, 2);
-    assert!(!forest.read_bound_reached);
+    assert!(!forest.limits_hit.any());
     assert_eq!(forest.roots.len(), 1);
     let siblings: Vec<_> = forest.roots[0].children[0]
         .children
@@ -347,6 +351,79 @@ fn windows_forest_counts_recoverable_subtree_failures_and_keeps_readable_sibling
         .map(|child| child.handle.identity_hash())
         .collect();
     assert_eq!(siblings, [2, 4]);
+}
+
+#[test]
+fn windows_tree_reports_the_element_and_effective_depth_limits() {
+    let mut budget = TreeBudget::new(ReadBounds {
+        max_elements: 16,
+        max_depth: usize::MAX,
+        ..ReadBounds::default()
+    });
+    budget.remaining = 0;
+    let _ = read_children(
+        0,
+        &mut budget,
+        Ok(Some(())),
+        |_| unreachable!(),
+        |_, _, _| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(
+        budget.limits_hit,
+        ReadLimitsHit {
+            elements: Some(16),
+            depth: Some(MAX_PATH - 1),
+            time: false
+        }
+    );
+}
+
+#[test]
+fn windows_forest_reports_a_deadline_if_readable_windows_were_returned() {
+    use super::super::collect_forest;
+
+    let forest = collect_forest(
+        0,
+        16,
+        [
+            Ok(RawElement::fixture(0, "AXWindow")),
+            Err(ReadError::Deadline),
+        ],
+    )
+    .unwrap();
+    assert_eq!(forest.roots.len(), 1);
+    assert_eq!(
+        forest.limits_hit,
+        ReadLimitsHit {
+            time: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        collect_forest(0, 16, [Err(ReadError::Deadline)]).unwrap_err(),
+        ReadError::Deadline
+    );
+}
+
+#[test]
+fn windows_visibility_uses_only_the_existing_menu_queries() {
+    let mut queries = 0;
+    for (role, reported, expected) in [
+        ("AXMenu", true, (false, true)),
+        ("AXMenuBar", false, (true, false)),
+        ("AXButton", true, (false, false)),
+    ] {
+        assert_eq!(
+            menu_visibility(role, || {
+                queries += 1;
+                Ok(reported)
+            })
+            .unwrap(),
+            expected
+        );
+    }
+    assert_eq!(queries, 2);
 }
 
 #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -359,8 +436,18 @@ fn virtual_focus_trace_distinguishes_unreadable_children_from_the_tree_budget() 
             (1, Ok(Some(2)), ReadError::Gone),
             (0, Ok(Some(2)), ReadError::Gone),
         ] {
-            let (children, lost) =
-                read_children(depth, &mut 16, first, |_| Ok(None), |_, _, _| Err(child)).unwrap();
+            let mut budget = TreeBudget::new(ReadBounds {
+                max_elements: 16,
+                ..ReadBounds::default()
+            });
+            let (children, lost) = read_children(
+                depth,
+                &mut budget,
+                first,
+                |_| Ok(None),
+                |_, _, _| Err(child),
+            )
+            .unwrap();
             assert!(children.is_empty());
             assert_eq!(lost, 1);
         }

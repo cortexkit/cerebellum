@@ -23,12 +23,33 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::snapshot_store::{truncate_ax_field, AxRecord, MAX_NAME_BYTES};
+use crate::snapshot_store::{truncate_ax_field, AxRecord, SnapshotKind, MAX_NAME_BYTES};
 
 /// The reply field that carries the rendered page. The supervising module lifts a
 /// top-level string of this name into a native text part, so the page reaches
 /// the model as text rather than as an escaped JSON string.
 pub const STATE_TEXT_FIELD: &str = "state_text";
+
+pub(crate) const ROOT_ONLY_NOTICE: &str = "Chrome exposed no page content beyond the document root. This may be an empty or still-loading page; read again before assuming controls are absent.";
+
+pub(super) fn root_notice_budget(
+    mode: SnapshotKind,
+    records: &[AxRecord],
+    incomplete: bool,
+    max_bytes: usize,
+) -> (usize, bool) {
+    let bytes = ROOT_ONLY_NOTICE.len() + 1;
+    if matches!(mode, SnapshotKind::Actionable | SnapshotKind::Ax)
+        && !incomplete
+        && max_bytes >= bytes
+        && records.iter().all(|record| record.role == "RootWebArea")
+    {
+        // Reserve a whole notice line before the renderer chooses which refs to print.
+        (max_bytes - bytes, true)
+    } else {
+        (max_bytes, false)
+    }
+}
 
 /// Names longer than this are cut with an ellipsis. Chrome names a container
 /// with the text of everything inside it (an X post's article is named with

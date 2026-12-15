@@ -817,7 +817,7 @@ impl cerebellum_computer::app_state::source::AppStateSource for NeverShowsText {
             roots: Vec::new(),
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 
@@ -945,7 +945,7 @@ impl cerebellum_computer::app_state::source::AppStateSource for FocusDesk {
             roots: Vec::new(),
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 
@@ -1047,7 +1047,7 @@ fn person_check_after_read(
             roots: Vec::new(),
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         },
     );
     let mut seen = SeenMarks::read(&desk, &target);

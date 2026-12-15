@@ -1427,6 +1427,7 @@ mod tests {
                 selected: false,
                 enabled: true,
                 focused: false,
+                offscreen: false,
                 main_window: false,
                 focused_window: false,
                 expanded: None,
@@ -1440,7 +1441,7 @@ mod tests {
                 roots: vec![button(1), button(2)],
                 focused: None,
                 unreadable_subtrees: 0,
-                read_bound_reached: false,
+                limits_hit: Default::default(),
             };
             let grant = ProcessGrant {
                 pid: 42,

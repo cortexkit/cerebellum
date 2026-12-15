@@ -58,7 +58,7 @@ impl PredicatePoller for WindowsAppStatePoller {
             focused: None,
             enabled: None,
             value: None,
-            unreadable_subtrees: raw.unreadable_subtrees as u64 + u64::from(raw.read_bound_reached),
+            unreadable_subtrees: raw.unreadable_subtrees as u64 + u64::from(raw.limits_hit.any()),
         };
         if attribute == AccessibilityReadbackAttribute::Presence
             || observed.unreadable_subtrees != 0

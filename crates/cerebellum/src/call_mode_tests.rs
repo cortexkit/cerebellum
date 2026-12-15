@@ -863,7 +863,7 @@ async fn run_resolves_head_computer_images_and_elements_not_run_bind_handles() {
             roots: vec![RawElement::fixture(1, "AXButton").titled("Save")],
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         },
     );
     let element = read.roots[0].element_id.as_ref().unwrap();

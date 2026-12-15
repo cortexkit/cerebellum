@@ -1655,7 +1655,7 @@ async fn assert_fallback_focus_refuses(failed: bool, cut: bool, unreadable_subtr
         state.roots[0].children.clear();
         state.read_error =
             failed.then_some(cerebellum_computer::app_state::source::AppStateReadError::Unreadable);
-        state.read_bound_reached = cut;
+        state.limits_hit.time = cut;
         state.unreadable_subtrees = unreadable_subtrees;
     }
     let plane = plane_on(&shared, &desk, true);

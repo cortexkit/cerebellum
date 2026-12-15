@@ -1,6 +1,47 @@
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
+use super::{BrowserError, CommittedDocument, ContextState};
+use crate::snapshot_store::RefRecord;
+
+/// A zoom must prove that the previously printed ref still names the same
+/// browser node in the same document. Unissued refs require a fresh snapshot;
+/// removed nodes return no target, never a fallback to capture position.
+pub(super) fn zoom_target(
+    context: &ContextState,
+    requested: &str,
+    refs: &[RefRecord],
+    document: Option<&CommittedDocument>,
+) -> Result<Option<String>, BrowserError> {
+    let Some(shown) = context.refs.shown(requested) else {
+        return Err(BrowserError::StaleSnapshot {
+            reason_code: "ref_not_shown",
+        });
+    };
+    if shown.epoch != context.epoch.value()
+        || matches!((&shown.document, document), (Some(old), Some(live)) if old.loader_id != live.loader_id)
+    {
+        return Err(BrowserError::StaleSnapshot {
+            reason_code: "document_or_target_changed",
+        });
+    }
+    if shown.record.backend_identity.is_none() {
+        // Capture positions and role/name pairs can belong to replacement nodes.
+        // Without a browser identity, an older snapshot cannot prove this ref.
+        return Err(BrowserError::StaleSnapshot {
+            reason_code: "ref_from_older_snapshot",
+        });
+    }
+    Ok(refs
+        .iter()
+        .find(|fresh| {
+            context
+                .refs
+                .resolves(requested, fresh, context.epoch.value(), document)
+        })
+        .map(|fresh| fresh.captured.reference.clone()))
+}
+
 /// Resolve non-element refs through the captured DOM, without asking Chrome to
 /// run an element-only selector on a text node. Skip wrappers that add no text
 /// so a field key includes its sibling value rather than just the key's span.

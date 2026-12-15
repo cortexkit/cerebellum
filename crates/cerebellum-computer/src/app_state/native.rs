@@ -4,14 +4,14 @@ use std::any::Any;
 use std::sync::Arc;
 
 use cerebellum_macos::{
-    read_app_state, AxAppStateBounds, AxAppStateError, AxElementActionError, AxHitScope,
-    AxRetainedElement, AxStateElement, AxStateValue, AxTextAttribute,
+    read_app_state, AxAppState, AxAppStateBounds, AxAppStateError, AxElementActionError,
+    AxHitScope, AxRetainedElement, AxStateElement, AxStateValue, AxTextAttribute,
 };
 
 use super::source::{
     AppStateReadError, AppStateSource, CursorWindowWatch, ElementActionError, ElementFacts,
     ElementHandle, ElementReadError, ElementToken, ElementValue, HitScope, RawAppState, RawElement,
-    ReadBounds, RunningApp, TextAttribute, WindowMark,
+    ReadBounds, ReadLimitsHit, RunningApp, TextAttribute, WindowMark,
 };
 use crate::platform::native::{verify_grant, GrantVerification};
 use crate::platform::ProcessGrant;
@@ -90,6 +90,7 @@ fn convert(element: AxStateElement) -> RawElement {
         selected: element.selected,
         enabled: element.enabled,
         focused: element.focused,
+        offscreen: element.offscreen,
         main_window: element.main,
         focused_window: element.focused_window,
         expanded: element.expanded,
@@ -98,6 +99,19 @@ fn convert(element: AxStateElement) -> RawElement {
         url: element.url,
         children: element.children.into_iter().map(convert).collect(),
         unreadable_children: element.unreadable_children,
+    }
+}
+
+fn convert_state(state: AxAppState) -> RawAppState {
+    RawAppState {
+        roots: state.roots.into_iter().map(convert).collect(),
+        focused: state.focused.map(handle),
+        unreadable_subtrees: state.unreadable_subtrees,
+        limits_hit: ReadLimitsHit {
+            elements: state.limits_hit.elements,
+            depth: state.limits_hit.depth,
+            time: state.limits_hit.time,
+        },
     }
 }
 
@@ -134,12 +148,7 @@ impl MacAppStateSource {
             AxAppStateError::ProcessGone => AppStateReadError::TargetGone,
             AxAppStateError::Unreadable { .. } => AppStateReadError::Unreadable,
         })?;
-        Ok(RawAppState {
-            roots: state.roots.into_iter().map(convert).collect(),
-            focused: state.focused.map(handle),
-            unreadable_subtrees: state.unreadable_subtrees,
-            read_bound_reached: state.bound_reached,
-        })
+        Ok(convert_state(state))
     }
 }
 
@@ -281,12 +290,7 @@ impl AppStateSource for MacAppStateSource {
                 }
             },
         )?;
-        Ok(RawAppState {
-            roots: state.roots.into_iter().map(convert).collect(),
-            focused: state.focused.map(handle),
-            unreadable_subtrees: state.unreadable_subtrees,
-            read_bound_reached: state.bound_reached,
-        })
+        Ok(convert_state(state))
     }
 
     fn element_facts(&self, element: &ElementHandle) -> Result<ElementFacts, ElementActionError> {

@@ -2,7 +2,9 @@ use super::{
     actions::PressPattern, contains, current, same_binding, BoundWindow, Element, ElementKey,
     Fingerprint, ReadError, ReadResult,
 };
-use crate::app_state::source::{ElementFacts, ElementHandle, ElementValue, RawElement};
+use crate::app_state::source::{
+    ElementFacts, ElementHandle, ElementValue, RawElement, ReadBounds, ReadLimitsHit,
+};
 use cerebellum_windows::{
     desk_note, desk_step, root_window_number, window_owner, RetainedProcessHandle, ScopedUia,
     UiaElementRef,
@@ -10,6 +12,34 @@ use cerebellum_windows::{
 use std::sync::Arc;
 
 const MAX_PATH: usize = 64;
+
+pub(super) struct TreeBudget {
+    max_elements: usize,
+    max_depth: usize,
+    remaining: usize,
+    pub(super) limits_hit: ReadLimitsHit,
+}
+
+impl TreeBudget {
+    pub(super) fn new(bounds: ReadBounds) -> Self {
+        Self {
+            max_elements: bounds.max_elements,
+            max_depth: bounds.max_depth.min(MAX_PATH - 1),
+            remaining: bounds.max_elements,
+            limits_hit: ReadLimitsHit::default(),
+        }
+    }
+
+    fn stops_child(&mut self, depth: usize) -> bool {
+        if depth == 0 {
+            self.limits_hit.depth = Some(self.max_depth);
+        }
+        if self.remaining == 0 {
+            self.limits_hit.elements = Some(self.max_elements);
+        }
+        depth == 0 || self.remaining == 0
+    }
+}
 const MENU_BAR: i32 = 50010;
 const MENU_ITEM: i32 = 50011;
 
@@ -385,29 +415,28 @@ impl<'a> UiWindow<'a> {
     pub fn tree(
         &self,
         root: &UiaElementRef,
-        depth: usize,
-        count: &mut usize,
+        budget: &mut TreeBudget,
         values: bool,
     ) -> ReadResult<RawElement> {
-        self.tree_inner(root, depth.min(MAX_PATH - 1), count, values)
+        self.tree_inner(root, budget.max_depth, budget, values)
     }
 
     fn tree_inner(
         &self,
         element: &UiaElementRef,
         depth: usize,
-        count: &mut usize,
+        budget: &mut TreeBudget,
         values: bool,
     ) -> ReadResult<RawElement> {
-        *count = count.checked_sub(1).ok_or(ReadError::Bound)?;
+        budget.remaining = budget.remaining.checked_sub(1).ok_or(ReadError::Bound)?;
         let node = self.node(element)?;
         let enabled = self.enabled(element)?;
         let (children, unreadable_children) = read_children(
             depth,
-            count,
+            budget,
             self.uia.child(element).map_err(ReadError::from),
             |child| Ok(self.uia.sibling(child)?),
-            |child, depth, count| self.tree_inner(child, depth, count, values),
+            |child, depth, budget| self.tree_inner(child, depth, budget, values),
         )?;
         let candidate_value = values
             && matches!(
@@ -427,8 +456,8 @@ impl<'a> UiWindow<'a> {
                 .uia
                 .patterns(element)
                 .is_ok_and(|p| p.value_read_only == Some(false));
-        let menu_visible =
-            matches!(node.role.as_str(), "AXMenu" | "AXMenuBar") && !self.uia.offscreen(element)?;
+        let (menu_visible, offscreen) =
+            menu_visibility(&node.role, || Ok(self.uia.offscreen(element)?))?;
         let title = (!node.token.name.is_empty()).then(|| node.token.name.clone());
         let role = Some(node.role.clone());
         Ok(RawElement {
@@ -446,6 +475,7 @@ impl<'a> UiWindow<'a> {
             value_description: None,
             selected: false,
             focused: false,
+            offscreen,
             main_window: false,
             focused_window: false,
             expanded: None,
@@ -694,6 +724,20 @@ fn virtual_focus<S: FocusScope>(scope: &S, candidate: &S::Ref, hwnd: u32) -> Rea
     Ok(node)
 }
 
+fn menu_visibility(
+    role: &str,
+    offscreen: impl FnOnce() -> ReadResult<bool>,
+) -> ReadResult<(bool, bool)> {
+    // The scoped reading already checks visibility for menus, not for other
+    // elements. Don't add a UI Automation call for every element in the tree.
+    if matches!(role, "AXMenu" | "AXMenuBar") {
+        let offscreen = offscreen()?;
+        Ok((!offscreen, offscreen))
+    } else {
+        Ok((false, false))
+    }
+}
+
 fn recoverable(error: ReadError) -> ReadResult<()> {
     match error {
         ReadError::Replaced | ReadError::Deadline | ReadError::Permission => Err(error),
@@ -703,10 +747,10 @@ fn recoverable(error: ReadError) -> ReadResult<()> {
 
 fn read_children<T>(
     depth: usize,
-    count: &mut usize,
+    budget: &mut TreeBudget,
     first: ReadResult<Option<T>>,
     mut sibling: impl FnMut(&T) -> ReadResult<Option<T>>,
-    mut read: impl FnMut(&T, usize, &mut usize) -> ReadResult<RawElement>,
+    mut read: impl FnMut(&T, usize, &mut TreeBudget) -> ReadResult<RawElement>,
 ) -> ReadResult<(Vec<RawElement>, usize)> {
     let mut children = Vec::new();
     let mut unreadable = 0;
@@ -725,15 +769,16 @@ fn read_children<T>(
                 break;
             }
         };
-        if depth == 0 || *count == 0 {
+        if budget.stops_child(depth) {
             desk_note!(
                 "uia.tree.unreadable",
-                "phase=budget depth={depth} remaining_elements={count}"
+                "phase=budget depth={depth} remaining_elements={}",
+                budget.remaining
             );
             unreadable += 1;
             break;
         }
-        match read(&child, depth - 1, count) {
+        match read(&child, depth - 1, budget) {
             Ok(child) => children.push(child),
             Err(error) => {
                 recoverable(error)?;

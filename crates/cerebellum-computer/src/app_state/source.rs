@@ -76,6 +76,8 @@ pub struct RawElement {
     /// marked disabled on a guess.
     pub enabled: bool,
     pub focused: bool,
+    /// True only when the platform reports that the element is off screen.
+    pub offscreen: bool,
     /// Whether this window is the application's main window: the window
     /// reports `AXMain`, or the application names it as its `AXMainWindow`.
     /// `false` when neither could be read, so no window is called main on a
@@ -110,10 +112,36 @@ pub struct RawAppState {
     pub focused: Option<ElementHandle>,
     /// Subtrees the read reached but could not open.
     pub unreadable_subtrees: usize,
-    /// Whether the read stopped at its element, depth or time bound before
-    /// visiting everything. Like an unreadable subtree, it means an element
+    /// What stopped the reader from visiting everything. Like an unreadable
+    /// subtree, a reached bound means an element
     /// missing from this read may still exist.
-    pub read_bound_reached: bool,
+    pub limits_hit: ReadLimitsHit,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadLimitsHit {
+    pub elements: Option<usize>,
+    pub depth: Option<usize>,
+    pub time: bool,
+}
+
+#[derive(Default)]
+pub struct UnpopulatedContent {
+    pub shells: usize,
+    /// Already covered by the empty-shell notice, not separate read failures.
+    pub unreadable_covered: usize,
+}
+
+impl ReadLimitsHit {
+    pub fn any(self) -> bool {
+        self.elements.is_some() || self.depth.is_some() || self.time
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.elements = self.elements.or(other.elements);
+        self.depth = self.depth.or(other.depth);
+        self.time |= other.time;
+    }
 }
 
 impl RawAppState {
@@ -124,13 +152,10 @@ impl RawAppState {
     /// could not open yet. Mark the gap before filtering, so a no-match
     /// result does not certify that a control is missing.
     ///
-    /// Returns how many such shells are still present, whether this call
-    /// marked them or the reader had already flagged them as unreadable:
-    /// either way the page's content is still missing from the read. Only
-    /// newly marked ones raise the unreadable count, so a shell the reader
-    /// already counted is not counted twice.
-    pub fn mark_unpopulated_content(&mut self) -> usize {
-        fn mark(node: &mut RawElement, fresh: &mut usize) -> usize {
+    /// Reports all shells, including those the reader had already flagged.
+    /// Only newly marked shells raise the unreadable count.
+    pub fn mark_unpopulated_content(&mut self) -> UnpopulatedContent {
+        fn mark(node: &mut RawElement, content: &mut UnpopulatedContent, fresh: &mut usize) {
             let shell = (node.role.as_deref() == Some("AXWebArea") && node.children.is_empty())
                 || is_empty_shell_window(node);
             if shell {
@@ -138,21 +163,21 @@ impl RawAppState {
                     node.unreadable_children = 1;
                     *fresh += 1;
                 }
-                return 1;
+                content.shells += 1;
+                content.unreadable_covered += node.unreadable_children;
+                return;
             }
-            node.children
-                .iter_mut()
-                .map(|child| mark(child, fresh))
-                .sum()
+            for child in &mut node.children {
+                mark(child, content, fresh);
+            }
         }
         let mut fresh = 0;
-        let shells: usize = self
-            .roots
-            .iter_mut()
-            .map(|root| mark(root, &mut fresh))
-            .sum();
+        let mut content = UnpopulatedContent::default();
+        for root in &mut self.roots {
+            mark(root, &mut content, &mut fresh);
+        }
         self.unreadable_subtrees += fresh;
-        shells
+        content
     }
 
     /// Read each top-level window that is an empty shell (see
@@ -218,7 +243,7 @@ impl RawAppState {
             }
             self.roots[index] = reread.roots.remove(0);
             self.unreadable_subtrees += reread.unreadable_subtrees;
-            self.read_bound_reached |= reread.read_bound_reached;
+            self.limits_hit.merge(reread.limits_hit);
         }
         reread_count
     }
@@ -227,7 +252,7 @@ impl RawAppState {
     /// deliberately unrequested, not unreadable; the session preserves known
     /// descendant identities beneath those menus instead of removing them.
     pub fn is_complete(&self) -> bool {
-        self.unreadable_subtrees == 0 && !self.read_bound_reached
+        self.unreadable_subtrees == 0 && !self.limits_hit.any()
     }
 }
 
@@ -1142,6 +1167,7 @@ impl RawElement {
             selected: false,
             enabled: true,
             focused: false,
+            offscreen: false,
             main_window: false,
             focused_window: false,
             expanded: None,

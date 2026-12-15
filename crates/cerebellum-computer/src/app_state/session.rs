@@ -679,7 +679,7 @@ impl AppStateSessions {
         // A scoped read has not inspected the elements outside its target. Keep
         // their IDs live while the ordinary numbering walk observes this subtree.
         let mut partial = read.clone();
-        partial.read_bound_reached = true;
+        partial.limits_hit.time = true;
         let mut observed =
             self.observe_with_context(conversation_key, target, &partial, Some(&context));
         let target_node = observed
@@ -1214,6 +1214,7 @@ impl Walk<'_> {
         ObservedNode {
             element_id: number.map(|number| session_element_id(self.tag, number)),
             description,
+            offscreen: element.offscreen,
             hazard,
             menu_open: element.menu_visible
                 || element.selected

@@ -607,7 +607,11 @@ mod desk {
             },
         )
         .map_err(|e| format!("snapshot {app}: {e:?}"))?;
-        if raw.bound_reached || raw.unreadable_subtrees != 0 {
+        if raw.limits_hit.time
+            || raw.limits_hit.elements.is_some()
+            || raw.limits_hit.depth.is_some()
+            || raw.unreadable_subtrees != 0
+        {
             return Err(format!(
                 "UNMEASURABLE: incomplete independent AX snapshot of {app}"
             ));

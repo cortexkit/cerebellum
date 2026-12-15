@@ -259,7 +259,7 @@ async fn every_element_must_belong_to_the_named_picked_process() {
                     roots: vec![RawElement::fixture(token, "AXButton")],
                     focused: None,
                     unreadable_subtrees: 0,
-                    read_bound_reached: false,
+                    limits_hit: Default::default(),
                 },
             )
             .roots[0]

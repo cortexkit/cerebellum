@@ -432,7 +432,7 @@ async fn turn_stop_cancel_running_keys_releases_both_presses() {
                 roots: Vec::new(),
                 focused: None,
                 unreadable_subtrees: 0,
-                read_bound_reached: false,
+                limits_hit: Default::default(),
             })
         }
         fn focused_element(

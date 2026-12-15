@@ -513,7 +513,7 @@ fn flagged_focus(
             return Err(FocusRefusal::Secure);
         }
     }
-    if flagged.is_empty() && (read.read_bound_reached || read.unreadable_subtrees > 0) {
+    if flagged.is_empty() && !read.is_complete() {
         return Err(FocusRefusal::Unreadable);
     }
     Ok(match flagged.len() {

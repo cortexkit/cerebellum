@@ -478,6 +478,8 @@ pub struct ObservedNode {
     pub hazard: bool,
     pub menu_open: bool,
     pub menu_child_count: usize,
+    /// Visibility is a read hint, not an element identity or action change.
+    pub offscreen: bool,
     pub children: Vec<ObservedNode>,
 }
 
@@ -515,6 +517,7 @@ pub struct Truncation {
 struct View<'a> {
     node: &'a ObservedNode,
     id: &'a str,
+    offscreen: bool,
     children: Vec<View<'a>>,
     /// The bytes this subtree takes printed in full at depth zero, with long
     /// runs of repeated siblings summarised: the cost the outline weighs
@@ -537,7 +540,12 @@ impl View<'_> {
 
     /// The view's line, with a cell's folded text as its label.
     fn line(&self) -> (String, bool) {
-        line_with_label(self.id, &self.node.description, self.label())
+        line_with_label(
+            self.id,
+            &self.node.description,
+            self.label(),
+            self.offscreen,
+        )
     }
 }
 
@@ -708,6 +716,7 @@ fn build<'a>(
     keep_root: bool,
     expand_menus: bool,
     fold_cells: bool,
+    show_offscreen: bool,
 ) -> Vec<View<'a>> {
     let Some(id) = node.element_id.as_deref() else {
         return Vec::new();
@@ -725,7 +734,16 @@ fn build<'a>(
         .children
         .iter()
         .filter(|_| expand_menus || !is_closed_menu(node))
-        .flat_map(|child| build(child, passed_label, false, expand_menus, fold_cells))
+        .flat_map(|child| {
+            build(
+                child,
+                passed_label,
+                false,
+                expand_menus,
+                fold_cells,
+                show_offscreen,
+            )
+        })
         .collect();
     children.sort_by_key(|view| region_priority(view.node));
     if children.len() == 1
@@ -754,7 +772,8 @@ fn build<'a>(
         }
     }
     let own_label = folded.as_deref().unwrap_or(&node.description.label);
-    let (own, _) = line_with_label(id, &node.description, own_label);
+    let offscreen = show_offscreen && node.offscreen;
+    let (own, _) = line_with_label(id, &node.description, own_label, offscreen);
     let mut bytes = own.len() + 1;
     let mut lines = 1;
     for run in runs(&children) {
@@ -772,6 +791,7 @@ fn build<'a>(
     vec![View {
         node,
         id,
+        offscreen,
         children,
         bytes,
         lines,
@@ -843,15 +863,28 @@ fn repeat_summary(members: &[View<'_>], parent_id: &str) -> String {
 /// One element's line, without indentation. Says whether a label or value
 /// was cut.
 fn line(id: &str, description: &ElementDescription) -> (String, bool) {
-    line_with_label(id, description, &description.label)
+    line_with_label(id, description, &description.label, false)
 }
 
 /// [`line`] with `label` in place of the element's own label, for a cell
 /// whose line carries the text folded into it.
-fn line_with_label(id: &str, description: &ElementDescription, label: &str) -> (String, bool) {
+fn line_with_label(
+    id: &str,
+    description: &ElementDescription,
+    label: &str,
+    offscreen: bool,
+) -> (String, bool) {
     let mut text = format!("{id} {}", description.role_words);
-    if !description.markers.is_empty() {
-        text.push_str(&format!(" ({})", description.markers.join(", ")));
+    if offscreen || !description.markers.is_empty() {
+        text.push_str(" (");
+        text.push_str(&description.markers.join(", "));
+        if offscreen {
+            if !description.markers.is_empty() {
+                text.push_str(", ");
+            }
+            text.push_str("offscreen");
+        }
+        text.push(')');
     }
     let (label, mut truncated) = clipped(label, MAX_LABEL_CHARS);
     if !label.is_empty() {
@@ -908,7 +941,13 @@ impl<'a> OutlineFocus<'a> {
             .iter()
             .find_map(|root| descend(root, wanted, &mut path))?;
         let id = *path.last()?;
-        let row = line(id, &target.description).0;
+        let row = line_with_label(
+            id,
+            &target.description,
+            &target.description.label,
+            target.offscreen,
+        )
+        .0;
         let reserve = row.len() + 1 + 2 * path.len();
         Some(Self {
             id,
@@ -1549,11 +1588,11 @@ pub fn single_filter_match<'a>(
         Some(Zoom::Element(id)) => find_node(roots, id),
     };
     let mut scope: Vec<View<'_>> = match (request.zoom, target) {
-        (Some(_), Some(target)) => build(target, "", true, true, false),
+        (Some(_), Some(target)) => build(target, "", true, true, false, false),
         (Some(_), None) => Vec::new(),
         (None, _) => roots
             .iter()
-            .flat_map(|root| build(root, "", true, false, false))
+            .flat_map(|root| build(root, "", true, false, false, false))
             .collect(),
     };
     scope.sort_by_key(|view| region_priority(view.node));
@@ -1699,15 +1738,15 @@ pub fn render_state_bounded(
     request: &StateRequest<'_>,
     limit: usize,
 ) -> RenderedState {
-    render_state_with_outline_focus(head, roots, request, limit, true)
+    render_state_inner(head, roots, request, limit, true)
 }
 
-fn render_state_with_outline_focus(
+fn render_state_inner(
     head: &StateHeader<'_>,
     roots: &[ObservedNode],
     request: &StateRequest<'_>,
     limit: usize,
-    preserve_focus: bool,
+    read_reply: bool,
 ) -> RenderedState {
     // Reserve the disclosure before spending the budget on content.
     let mut out = Emitter::new(limit.saturating_sub(160));
@@ -1720,11 +1759,11 @@ fn render_state_with_outline_focus(
     };
     let zoom_found = request.zoom.is_none() || target.is_some();
     let scope: Vec<View<'_>> = match (request.zoom, target) {
-        (Some(_), Some(target)) => build(target, "", true, true, !request.narrows()),
+        (Some(_), Some(target)) => build(target, "", true, true, !request.narrows(), read_reply),
         (Some(_), None) => Vec::new(),
         (None, _) => roots
             .iter()
-            .flat_map(|root| build(root, "", true, false, !request.narrows()))
+            .flat_map(|root| build(root, "", true, false, !request.narrows(), read_reply))
             .collect(),
     };
     let mut scope = scope;
@@ -1787,7 +1826,7 @@ fn render_state_with_outline_focus(
             print_full(view, 0, expand, &mut out);
         }
     } else {
-        if let Some(focused) = head.focused_element_id.filter(|_| preserve_focus) {
+        if let Some(focused) = head.focused_element_id.filter(|_| read_reply) {
             out.reserve_focus(roots, focused);
         }
         // The first window is named by the header, so its own line would say
@@ -1952,7 +1991,7 @@ pub fn render_change_report(
     };
     if observed.replacement || request.narrows() || request.zoom.is_some() || opened_menu.is_some()
     {
-        let state = render_state_with_outline_focus(
+        let state = render_state_inner(
             head,
             &observed.roots,
             if opened_menu.is_some() && !observed.replacement {
@@ -2077,7 +2116,7 @@ pub fn render_diff(
     let added: HashSet<&str> = diff.added.iter().map(String::as_str).collect();
     let views: Vec<View<'_>> = roots
         .iter()
-        .flat_map(|root| build(root, "", true, false, false))
+        .flat_map(|root| build(root, "", true, false, false, false))
         .collect();
     let mut views = views;
     views.sort_by_key(|view| region_priority(view.node));

@@ -83,7 +83,7 @@ fn tree(moment: Moment) -> RawAppState {
             .with_children(children)],
         focused: None,
         unreadable_subtrees: if moment.complete { 0 } else { 87 },
-        read_bound_reached: false,
+        limits_hit: Default::default(),
     }
 }
 
@@ -148,7 +148,7 @@ impl AppStateSource for ScriptedApp {
             roots: vec![element],
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 }
@@ -446,7 +446,7 @@ fn a_filtered_capped_diff_counts_omitted_changes_but_not_the_focus_footer() {
             )],
         focused: None,
         unreadable_subtrees: 0,
-        read_bound_reached: false,
+        limits_hit: Default::default(),
     };
     sessions.observe(CONVERSATION, &grant(), &large_tree("Before"));
     let mut read = sessions.observe(CONVERSATION, &grant(), &large_tree("After"));

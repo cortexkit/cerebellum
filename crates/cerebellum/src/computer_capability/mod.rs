@@ -19,7 +19,7 @@ use cerebellum_computer::app_state::image::{
     release_through_custody, ImageFronting, ImageUnavailable, ReleasedImage,
 };
 use cerebellum_computer::app_state::render::{
-    render_state, single_filter_match, StateHeader, StateRequest, Zoom,
+    single_filter_match, StateHeader, StateRequest, Zoom,
 };
 // The browser plane's reply field, shared so that both planes' state reaches a
 // host under one key.

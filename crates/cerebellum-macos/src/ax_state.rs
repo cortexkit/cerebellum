@@ -137,6 +137,7 @@ pub struct AxStateElement {
     pub selected: bool,
     pub enabled: bool,
     pub focused: bool,
+    pub offscreen: bool,
     /// Whether this window reports `AXMain`, or the application names it as
     /// its `AXMainWindow`. Read only for top-level windows; `false` when
     /// neither could be read.
@@ -160,8 +161,14 @@ pub struct AxAppState {
     pub roots: Vec<AxStateElement>,
     pub focused: Option<AxRetainedElement>,
     pub unreadable_subtrees: usize,
-    /// Whether the read stopped at a bound before visiting everything.
-    pub bound_reached: bool,
+    pub limits_hit: AxStateLimitsHit,
+}
+
+#[derive(Debug, Default)]
+pub struct AxStateLimitsHit {
+    pub elements: Option<usize>,
+    pub depth: Option<usize>,
+    pub time: bool,
 }
 
 /// Why an application could not be read at all.
@@ -274,7 +281,7 @@ struct Reader {
     max_depth: usize,
     visited: usize,
     unreadable: usize,
-    bound_reached: bool,
+    limits_hit: AxStateLimitsHit,
 }
 
 enum ElementRead {
@@ -282,7 +289,26 @@ enum ElementRead {
     Unreadable,
 }
 
+fn element_visibility(visible: Option<bool>, selected_menu: bool) -> (bool, bool) {
+    // Unknown AXVisible isn't evidence of an offscreen element. Preserve the
+    // selected-menu rule for deciding whether to read its children.
+    (
+        visible == Some(false),
+        visible.unwrap_or(false) || selected_menu,
+    )
+}
+
 impl Reader {
+    fn out_of_visits(&mut self) -> bool {
+        let elements = self.visited >= self.max_elements;
+        let time = self.remaining_seconds().is_none();
+        if elements {
+            self.limits_hit.elements = Some(self.max_elements);
+        }
+        self.limits_hit.time |= time;
+        elements || time
+    }
+
     /// Record an element as read; false when it already was.
     fn first_visit(&mut self, element: &AxRetainedElement) -> bool {
         let seen = self
@@ -315,7 +341,7 @@ impl Reader {
         selected_menu: bool,
     ) -> ElementRead {
         let Some(seconds) = self.remaining_seconds() else {
-            self.bound_reached = true;
+            self.limits_hit.time = true;
             return ElementRead::Unreadable;
         };
         // SAFETY: the element is retained; the timeout applies to messages
@@ -338,6 +364,7 @@ impl Reader {
             )
         };
         if code != AX_ERROR_SUCCESS {
+            self.limits_hit.time |= self.remaining_seconds().is_none();
             return ElementRead::Unreadable;
         }
         // SAFETY: a successful Copy returns one owned reference.
@@ -395,6 +422,7 @@ impl Reader {
             code == AX_ERROR_SUCCESS && settable != 0
         };
 
+        let (offscreen, menu_visible) = element_visibility(bool_at(11), selected_menu);
         let mut read = AxStateElement {
             role: string_at(0),
             subrole: string_at(1),
@@ -406,10 +434,11 @@ impl Reader {
             selected: bool_at(6).unwrap_or(false),
             enabled: bool_at(7).unwrap_or(true),
             focused: bool_at(8).unwrap_or(false),
+            offscreen,
             main: false,
             focused_window: false,
             expanded: bool_at(9),
-            menu_visible: bool_at(11).unwrap_or(false) || selected_menu,
+            menu_visible,
             closed_menu_children: 0,
             url: value_at(10).and_then(|value| url_string(&value)),
             children: Vec::new(),
@@ -418,11 +447,14 @@ impl Reader {
         };
 
         if !set_timeout_until(&read.element, self.deadline) {
-            self.bound_reached = true;
+            self.limits_hit.time = true;
             return ElementRead::Read(Box::new(read));
         }
         let name = CFString::from_static_str("AXChildren");
-        let count = attribute_value_count(&read.element, &name).unwrap_or(0);
+        let count = attribute_value_count(&read.element, &name).unwrap_or_else(|_| {
+            self.limits_hit.time |= self.remaining_seconds().is_none();
+            0
+        });
         // Read only the count for a closed menu, unless the caller requested
         // expanded menus. A selected menu title also makes its items visible.
         if read.role.as_deref() == Some("AXMenu") && !read.menu_visible && !self.expand_menus {
@@ -432,8 +464,13 @@ impl Reader {
         if count == 0 {
             return ElementRead::Read(Box::new(read));
         }
-        if depth >= self.max_depth || !set_timeout_until(&read.element, self.deadline) {
-            self.bound_reached = true;
+        if depth >= self.max_depth {
+            self.limits_hit.depth = Some(self.max_depth);
+            self.limits_hit.time |= self.remaining_seconds().is_none();
+            return ElementRead::Read(Box::new(read));
+        }
+        if !set_timeout_until(&read.element, self.deadline) {
+            self.limits_hit.time = true;
             return ElementRead::Read(Box::new(read));
         }
         // Charge slots as well as visited nodes: repeated child references
@@ -442,14 +479,18 @@ impl Reader {
             .min(self.child_slots_left)
             .min(self.max_elements.saturating_sub(self.visited));
         self.child_slots_left -= requested;
-        self.bound_reached |= requested < count;
+        if requested < count {
+            self.limits_hit.elements = Some(self.max_elements);
+        }
         let children = collect_element_list(requested, |limit| {
             copy_attribute_prefix(&read.element, &name, limit)
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            self.limits_hit.time |= self.remaining_seconds().is_none();
+            Vec::new()
+        });
         for child in children {
-            if self.visited >= self.max_elements || self.remaining_seconds().is_none() {
-                self.bound_reached = true;
+            if self.out_of_visits() {
                 break;
             }
             if !self.first_visit(&child) {
@@ -618,18 +659,20 @@ fn read_root_list(
     name: &'static str,
     max_elements: usize,
     deadline: Instant,
-    bound_reached: &mut bool,
+    limits_hit: &mut AxStateLimitsHit,
 ) -> Result<Vec<AxRetainedElement>, i32> {
     if !set_timeout_until(application, deadline) {
-        *bound_reached = true;
+        limits_hit.time = true;
         return Ok(Vec::new());
     }
     let name = CFString::from_static_str(name);
     let count = attribute_value_count(application, &name)?;
     let limit = count.min(max_elements);
-    *bound_reached |= limit < count;
+    if limit < count {
+        limits_hit.elements = Some(max_elements);
+    }
     if !set_timeout_until(application, deadline) {
-        *bound_reached = true;
+        limits_hit.time = true;
         return Ok(Vec::new());
     }
     collect_element_list(limit, |limit| {
@@ -686,13 +729,13 @@ pub fn read_app_state_with_menus(
     // The whole read, not just each message, ends by the calling worker's
     // remaining work budget.
     let deadline = Instant::now() + crate::ax_budget::messaging_timeout(bounds.timeout);
-    let mut bound_reached = false;
+    let mut limits_hit = AxStateLimitsHit::default();
     let mut tops = match read_root_list(
         &application,
         "AXChildren",
         bounds.max_elements,
         deadline,
-        &mut bound_reached,
+        &mut limits_hit,
     ) {
         Ok(children) => children,
         Err(AX_ERROR_API_DISABLED) => return Err(AxAppStateError::NotPermitted),
@@ -711,7 +754,7 @@ pub fn read_app_state_with_menus(
             "AXWindows",
             bounds.max_elements,
             deadline,
-            &mut bound_reached,
+            &mut limits_hit,
         )
         .unwrap_or_default(),
     );
@@ -737,13 +780,12 @@ pub fn read_app_state_with_menus(
         max_depth: bounds.max_depth,
         visited: 0,
         unreadable: 0,
-        bound_reached,
+        limits_hit,
     };
     reader.first_visit(&application);
     let mut roots = Vec::new();
     for top in tops {
-        if reader.visited >= reader.max_elements || reader.remaining_seconds().is_none() {
-            reader.bound_reached = true;
+        if reader.out_of_visits() {
             break;
         }
         if !reader.first_visit(&top) {
@@ -760,7 +802,7 @@ pub fn read_app_state_with_menus(
         roots,
         focused,
         unreadable_subtrees: reader.unreadable,
-        bound_reached: reader.bound_reached,
+        limits_hit: reader.limits_hit,
     })
 }
 
@@ -815,11 +857,10 @@ pub fn read_element_state(
         max_depth: bounds.max_depth,
         visited: 0,
         unreadable: 0,
-        bound_reached: false,
+        limits_hit: AxStateLimitsHit::default(),
     };
     reader.first_visit(element);
-    let mut roots = if reader.visited >= reader.max_elements {
-        reader.bound_reached = true;
+    let mut roots = if reader.out_of_visits() {
         Vec::new()
     } else {
         reader.visited += 1;
@@ -844,13 +885,21 @@ pub fn read_element_state(
         roots,
         focused: None,
         unreadable_subtrees: reader.unreadable,
-        bound_reached: reader.bound_reached,
+        limits_hit: reader.limits_hit,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_negative_ax_visible_reading_marks_an_element_offscreen() {
+        assert_eq!(element_visibility(Some(false), false), (true, false));
+        assert_eq!(element_visibility(Some(true), false), (false, true));
+        assert_eq!(element_visibility(None, false), (false, false));
+        assert_eq!(element_visibility(None, true), (false, true));
+    }
 
     #[test]
     fn an_accessibility_array_requests_at_most_the_remaining_budget() {

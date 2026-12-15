@@ -752,7 +752,7 @@ pub struct DeskState {
     pub roots: Vec<RawElement>,
     pub app_reads: usize,
     pub read_error: Option<AppStateReadError>,
-    pub read_bound_reached: bool,
+    pub limits_hit: cerebellum_computer::app_state::source::ReadLimitsHit,
     pub unreadable_subtrees: usize,
     /// Swapped in for `roots` by the first press, menu opening or write, so
     /// the diff that follows has something to report.
@@ -869,7 +869,7 @@ impl Desk {
             roots,
             app_reads: 0,
             read_error: None,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
             unreadable_subtrees: 0,
             after_action: None,
             focus_after_action: None,
@@ -1071,7 +1071,7 @@ impl AppStateSource for Desk {
             roots: state.roots.clone(),
             focused: state.focused_in_tree.map(fixture_handle),
             unreadable_subtrees: state.unreadable_subtrees,
-            read_bound_reached: state.read_bound_reached,
+            limits_hit: state.limits_hit,
         })
     }
 

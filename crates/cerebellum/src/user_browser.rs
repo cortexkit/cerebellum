@@ -3917,7 +3917,7 @@ async fn capture_attempt(
     } else if args["mode"] != "dom_full"
         && records.iter().all(|record| record.role == "RootWebArea")
     {
-        reply["remedy"] = json!("Chrome exposed no page content beyond the document root. This may be an empty or still-loading page; read again before assuming controls are absent.");
+        reply["remedy"] = json!(state_text::ROOT_ONLY_NOTICE);
     }
     if popup {
         reply["popup_activated_briefly"] = json!(true);

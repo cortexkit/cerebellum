@@ -663,7 +663,7 @@ pub(super) async fn read(
             roots: Vec::new(),
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         },
     };
     if zoomed {
@@ -676,7 +676,7 @@ pub(super) async fn read(
                 if let Some(window) = read.node(root, child, 0).await? {
                     read.state.roots.push(window);
                 }
-                if read.state.read_bound_reached {
+                if read.state.limits_hit.any() {
                     return Ok(read.state);
                 }
             }
@@ -702,8 +702,13 @@ impl Reader<'_> {
         depth: usize,
     ) -> NodeFuture<'a> {
         Box::pin(async move {
-            if depth > self.bounds.max_depth || self.visited.len() >= self.bounds.max_elements {
-                self.state.read_bound_reached = true;
+            if depth > self.bounds.max_depth {
+                self.state.limits_hit.depth = Some(self.bounds.max_depth);
+            }
+            if self.visited.len() >= self.bounds.max_elements {
+                self.state.limits_hit.elements = Some(self.bounds.max_elements);
+            }
+            if self.state.limits_hit.any() {
                 return Ok(None);
             }
             let Some(object) = object
@@ -760,7 +765,7 @@ impl Reader<'_> {
                         if let Some(child) = self.node(root, child, depth + 1).await? {
                             children.push(child);
                         }
-                        if self.state.read_bound_reached {
+                        if self.state.limits_hit.any() {
                             break;
                         }
                     }
@@ -779,6 +784,7 @@ impl Reader<'_> {
                 selected: state(&bits, SELECTED) == Some(true),
                 enabled: enabled(&bits).unwrap_or(true),
                 focused,
+                offscreen: false,
                 main_window: window && active,
                 focused_window: window && active,
                 expanded: (state(&bits, EXPANDABLE) == Some(true))
