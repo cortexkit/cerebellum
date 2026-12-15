@@ -795,6 +795,7 @@ export class Agent {
     if (hasInput && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
     if (hasInput && epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
     await this.guard(state);
+    state.navigationGuard?.check(state.navigationDispatched);
     const result = { tab: state.plan.tab, results, interaction_epoch: epoch, observer_available: covered, observer_continuity: this.epochs.record(state.tabId).continuity, connection_epoch: state.epoch };
     if (observerProblem) result.observer_problem = observerProblem;
     if (state.navigationSettled !== undefined) result.navigation_settled = state.navigationSettled;

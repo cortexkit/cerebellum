@@ -73,7 +73,7 @@ class Scope {
     this.tabId = tabId;
     this.key = key;
     this.groupId = groupId;
-    this.earlierPopups = new Set();
+    this.popupTabs = new Set();
     this.leased = true;
     this.changed = Promise.withResolvers();
     this.until = 0;
@@ -103,10 +103,10 @@ class Scope {
       if (!tabs.some(tab => tab.id === this.tabId) || !tabs.every(tab => Number.isSafeInteger(tab.id))
           || !frames?.some(frame => frame.frameId === 0 && typeof frame.url === "string")) throw unavailable();
       const byId = new Map(tabs.map(tab => [tab.id, tab]));
-      this.earlierPopups = new Set(tabs.filter(tab => openedFrom(tab, this.tabId, byId)).map(tab => tab.id));
+      for (const tab of tabs) if (openedFrom(tab, this.tabId, byId)) this.popupTabs.add(tab.id);
       // The handed document can still hold a WindowProxy for its earlier
       // popups. Exempt only pre-existing tabs outside that tree and the Agent group.
-      this.excludedTabIds = tabs.filter(tab => tab.id !== this.tabId && !this.earlierPopups.has(tab.id)
+      this.excludedTabIds = tabs.filter(tab => tab.id !== this.tabId && !this.popupTabs.has(tab.id)
         && (this.groupId === undefined || tab.groupId !== this.groupId)).map(tab => tab.id);
       for (const frame of frames) {
         const host = webHost(frame.url);

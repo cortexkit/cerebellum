@@ -152,6 +152,34 @@ test("a client-blocked popup is reported to the plan that opened it", async () =
   assert.equal(navigation.onCreatedNavigationTarget.listeners.size, 0);
 });
 
+test("reused rules still attribute an earlier popup block detected during the final read", async t => {
+  const f = await setupExtension();
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  f.chrome.tabData.get(2).status = "complete";
+  const send = f.chrome.debugger.sendCommand;
+  const navigation = f.chrome.webNavigation;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+      navigation.onCreatedNavigationTarget.emit({ sourceTabId: 2, tabId: 7 });
+    }
+    return send(target, method, params);
+  };
+  const first = (await f.fresh()).interaction_epoch;
+  await f.run({ ...f.input(first), navigation_guard: policy });
+  assert.ok(f.agent.popupNavigationRules.active, "the second click will reuse the first scope");
+  f.chrome.debugger.sendCommand = send;
+  const second = (await f.fresh()).interaction_epoch;
+  const sample = f.epochs.sample.bind(f.epochs);
+  f.epochs.sample = (tabId, stage, ...rest) => {
+    if (stage === "post_plan") {
+      navigation.onErrorOccurred.emit({ tabId: 7, error: "net::ERR_BLOCKED_BY_CLIENT", url: "https://denied.example/path" });
+    }
+    return sample(tabId, stage, ...rest);
+  };
+  await assert.rejects(f.run({ ...f.input(second), navigation_guard: policy }), error => error.reason === "navigation_blocked"
+    && error.detail.origin === "https://denied.example" && error.detail.input_dispatched === true);
+});
+
 test("worker startup removes abandoned session rules", async () => {
   const { chrome } = await setup();
   const dnr = chrome.declarativeNetRequest;

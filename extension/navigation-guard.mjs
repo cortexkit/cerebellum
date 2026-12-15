@@ -89,10 +89,11 @@ export class NavigationGuard {
       }).finally(() => this.pending.delete(task));
       this.pending.add(task);
     };
-    const opened = new Set();
-    const related = id => id === tabId || popups.earlierPopups.has(id) || opened.has(id);
+    const related = id => id === tabId || popups.popupTabs.has(id);
     this.navigationTarget = ({ sourceTabId, tabId: newTabId }) => {
-      if (related(sourceTabId)) opened.add(newTabId);
+      // The next input may reuse the armed rules and need to attribute a
+      // navigation in the same popup, without a new target-created event.
+      if (related(sourceTabId)) popups.popupTabs.add(newTabId);
     };
     this.navigationError = ({ tabId: failedTabId, url, error }) => {
       if (!related(failedTabId) || error !== "net::ERR_BLOCKED_BY_CLIENT") return;
