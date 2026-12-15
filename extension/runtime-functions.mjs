@@ -7,4 +7,31 @@ export const RUNTIME_FUNCTION_SHA256 = Object.freeze([
 
 // The extension supplies these functions itself, only on isolated-world nodes.
 export const HAS_FOCUS = "function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }";
+export const CONFIRM_TAB_FOCUS = `function() {
+  if (document.hasFocus() !== true || this.ownerDocument !== document || this.isConnected !== true) return false;
+  // The original node can reveal its own shadow roots, including closed ones.
+  const originalRoots = new Map();
+  for (let root = this.getRootNode(); root instanceof ShadowRoot; root = root.host.getRootNode()) {
+    originalRoots.set(root.host, root);
+  }
+  let active = document.activeElement;
+  while (active instanceof Element && active.ownerDocument === document && active.isConnected === true) {
+    if (active === document.body || active === document.documentElement
+        || ["frame", "iframe", "fencedframe", "object", "embed", "portal"].includes(active.localName)) return false;
+    const root = active.shadowRoot ?? originalRoots.get(active);
+    const deeper = root?.activeElement;
+    if (deeper) {
+      active = deeper;
+      continue;
+    }
+    if (active === this) return true;
+    // At a different opaque author shadow host, activeElement may represent
+    // a focused descendant (even a frame owner), not focus on the host itself.
+    if (!root && active.namespaceURI === "http://www.w3.org/1999/xhtml"
+        && (active.localName.includes("-") || ["article", "aside", "blockquote", "div", "footer", "h1", "h2", "h3",
+          "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"].includes(active.localName))) return false;
+    return active.matches(":focus");
+  }
+  return false;
+}`;
 export const CHOOSE_OPTION = "function() { if (!(this instanceof HTMLOptionElement)) { throw new Error('target is not an option'); } const select = this.closest('select'); if (!select) { throw new Error('option has no select'); } const group = this.closest('optgroup'); if (this.disabled || select.disabled || (group && group.disabled)) { throw new Error('option, optgroup or select is disabled'); } const requested = select.multiple ? !this.selected : true; this.selected = requested; select.dispatchEvent(new Event('input', {bubbles:true})); select.dispatchEvent(new Event('change', {bubbles:true})); if (!select.isConnected || !Array.prototype.includes.call(select.options, this) || this.selected !== requested) { return {selectionConfirmed:false}; } return {selectionConfirmed:true, value:select.value, selectedIndex:select.selectedIndex}; }";

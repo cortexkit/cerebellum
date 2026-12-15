@@ -150,6 +150,174 @@ test("guarded key readback happens after the matching release and leaves no clea
   assert.ok(seen.slice(seen.lastIndexOf("Input.dispatchKeyEvent") + 1).includes("Runtime.callFunctionOn"));
 });
 
+function tabPair(shift = false) {
+  return ["keyDown", "keyUp"].map(type => ({ method: "Input.dispatchKeyEvent", params: {
+    type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, ...(shift ? { modifiers: 8 } : {}),
+    ...(type === "keyDown" ? { focusBackendNodeId: 31 } : {}),
+  } }));
+}
+
+async function tabReadback(t, afterRelease) {
+  const { f, act, insert, end, seen } = await guardedKeyboard(t);
+  const samples = [];
+  const document = { hasFocus: () => true };
+  class ShadowRoot {
+    constructor(host, activeElement) { Object.assign(this, { host, activeElement }); }
+  }
+  class Element {
+    constructor(localName) {
+      this.localName = localName;
+      this.namespaceURI = "http://www.w3.org/1999/xhtml";
+      this.ownerDocument = document;
+      this.isConnected = true;
+      this.shadowRoot = null;
+    }
+    getRootNode() { return this.root ?? this.ownerDocument; }
+    matches(selector) {
+      assert.equal(selector, ":focus");
+      return this === this.getRootNode().activeElement;
+    }
+    get value() { throw new Error("Focus readback must not read field contents"); }
+  }
+  const field = new Element("input");
+  const next = new Element("button");
+  document.activeElement = field;
+  document.body = new Element("body");
+  document.documentElement = new Element("html");
+  const observe = { document, field, next, Element, ShadowRoot };
+  const send = f.chrome.debugger.sendCommand;
+  let released = false;
+  let loaderChanged = false;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.callFunctionOn") {
+      assert.deepEqual(target, { tabId: 2 });
+      assert.equal(params.objectId, "isolated-field");
+      assert.equal(params.returnByValue, true);
+      assert.equal(params.arguments, undefined);
+      seen.push(method);
+      samples.push(released ? "after release" : "before input");
+      if (released && observe.reply) return observe.reply;
+      try {
+        const read = runInNewContext(`(${params.functionDeclaration})`, { document, Element, ShadowRoot });
+        return { result: { value: read.call(field) } };
+      } catch {
+        return { exceptionDetails: { text: "Uncaught" } };
+      }
+    }
+    const reply = await send(target, method, params);
+    if (method === "Page.getFrameTree" && loaderChanged) reply.frameTree.frame.loaderId = "replacement";
+    if (method === "Input.insertText" || method === "Input.dispatchKeyEvent" && params.type === "keyUp") {
+      released = true;
+      afterRelease?.(observe, () => { loaderChanged = true; });
+    }
+    return reply;
+  };
+  return { f, act, insert, end, seen, samples, ...observe };
+}
+
+for (const shift of [false, true]) {
+  const name = shift ? "Shift+Tab" : "Tab";
+  test(`guarded ${name} confirms a new local focus after the pair`, async t => {
+    const { f, act, seen, samples } = await tabReadback(t, ({ document, next }) => { document.activeElement = next; });
+    await act(tabPair(shift));
+    assert.deepEqual(input(f).map(call => call[3]), tabPair(shift).map(({ params: { focusBackendNodeId, ...params } }) => params));
+    assert.deepEqual(samples, ["before input", "after release"]);
+    assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn");
+  });
+
+  test(`guarded ${name} accepts the same focused element if the page consumes the key`, async t => {
+    const { f, act, samples } = await tabReadback(t);
+    await act(tabPair(shift));
+    assert.deepEqual(samples, ["before input", "after release"]);
+    assert.equal(input(f).length, 2);
+  });
+
+  test(`guarded ${name} sends neither event if the initial focus check fails`, async t => {
+    const { f, act, document, next, samples } = await tabReadback(t);
+    document.activeElement = next;
+    await assert.rejects(act(tabPair(shift)), error => error.reason === "type_focus_not_ready" && error.detail?.input_dispatched !== true);
+    assert.deepEqual(samples, ["before input"]);
+    assert.equal(input(f).length, 0);
+  });
+}
+
+function shadowFocus({ document, Element, ShadowRoot }, active, open) {
+  const host = new Element("focus-host");
+  active.root = new ShadowRoot(host, active);
+  if (open) host.shadowRoot = active.root;
+  document.activeElement = host;
+}
+
+test("guarded Tab confirms local focus inside an exposed shadow root", async t => {
+  const { f, act } = await tabReadback(t, observation => shadowFocus(observation, observation.next, true));
+  await act(tabPair());
+  assert.equal(input(f).length, 2);
+});
+
+test("guarded Tab confirms unchanged focus inside the original node's closed shadow root", async t => {
+  const observation = await tabReadback(t);
+  shadowFocus(observation, observation.field, false);
+  await observation.act(tabPair());
+  assert.equal(input(observation.f).length, 2);
+});
+
+test("guarded Tab preserves unchanged focus on an original div", async t => {
+  const { f, act, field } = await tabReadback(t);
+  field.localName = "div";
+  await act(tabPair());
+  assert.equal(input(f).length, 2);
+});
+
+const sentButUnconfirmed = error => error.reason === "type_focus_not_ready" && error.detail?.input_dispatched === true;
+
+for (const [name, change] of [
+  ["lost tab focus", ({ document }) => { document.hasFocus = () => false; }],
+  ["a frame owner", ({ document, next }) => { next.localName = "iframe"; document.activeElement = next; }],
+  ["a frame owner inside an exposed shadow root", observation => {
+    observation.next.localName = "iframe";
+    shadowFocus(observation, observation.next, true);
+  }],
+  ["a frame owner inside the original element's exposed shadow root", ({ field, next, ShadowRoot }) => {
+    field.localName = "div";
+    next.localName = "iframe";
+    next.root = field.shadowRoot = new ShadowRoot(field, next);
+  }],
+  ["an opaque focus host", observation => shadowFocus(observation, observation.next, false)],
+  ["an object owned by another document", ({ document, next }) => { next.ownerDocument = {}; document.activeElement = next; }],
+  ["the body fallback", ({ document }) => { document.activeElement = document.body; }],
+  ["the document element fallback", ({ document }) => { document.activeElement = document.documentElement; }],
+  ["a detached element", ({ document, next }) => { next.isConnected = false; document.activeElement = next; }],
+  ["a detached original node", ({ document, field, next }) => { field.isConnected = false; document.activeElement = next; }],
+  ["an absent active element", ({ document }) => { document.activeElement = null; }],
+  ["a non-element active object", ({ document }) => { document.activeElement = { ownerDocument: document, isConnected: true }; }],
+  ["an unreadable reply", observation => { observation.reply = { result: { value: "true" } }; }],
+  ["a renderer exception", observation => { observation.reply = { result: { value: true }, exceptionDetails: { text: "Uncaught" } }; }],
+  ["a replaced loader", ({ document, next }, replaceLoader) => { document.activeElement = next; replaceLoader(); }],
+]) {
+  test(`guarded Tab stays unconfirmed with ${name}`, async t => {
+    const { f, act } = await tabReadback(t, change);
+    await assert.rejects(act(tabPair()), sentButUnconfirmed);
+    assert.deepEqual(input(f).map(call => call[3].type), ["keyDown", "keyUp"]);
+  });
+}
+
+test("focus movement does not confirm other keys, insertion or a noncanonical Tab pair", async t => {
+  const actWithMove = async select => {
+    const { f, act, insert, end } = await tabReadback(t, ({ document, next }) => { document.activeElement = next; });
+    const commands = select({ insert, end });
+    await assert.rejects(act(commands), sentButUnconfirmed);
+    assert.equal(input(f).length, commands.length);
+  };
+  await actWithMove(({ insert }) => [insert]);
+  await actWithMove(({ end }) => end);
+  await actWithMove(() => tabPair().map(command => ({ ...command, params: { ...command.params, modifiers: 2 } })));
+  await actWithMove(() => {
+    const pair = tabPair();
+    pair[1].params.modifiers = 8;
+    return pair;
+  });
+});
+
 test("a guarded keyboard plan cannot omit the focus target or send a standalone key-up", async t => {
   const { f, act, end } = await guardedKeyboard(t);
   const start = f.chrome.calls.length;

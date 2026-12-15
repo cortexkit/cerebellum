@@ -6,7 +6,7 @@ import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { FOCUS_EMULATION, FRAME_INPUT_METHODS, frameHasFocus, requirePaintedFrame } from "./input-frame.mjs";
+import { FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
@@ -51,6 +51,18 @@ function matchingKeyRelease(down, up) {
     && up?.method === "Input.dispatchKeyEvent" && up.params?.type === "keyUp"
     && heldKey(down.params) === heldKey(up.params)
     && ["frame_id", "loader_id", "session_id"].every(key => down[key] === up[key]);
+}
+
+function isFocusTraversalPair(down, up) {
+  if (!matchingKeyRelease(down, up) || down.params.type !== "keyDown") return false;
+  // Only the two press_key Tab encodings qualify, not other Tab chords.
+  const modifiers = down.params.modifiers;
+  if (modifiers !== undefined && modifiers !== 8) return false;
+  const fields = ["type", "key", "code", "windowsVirtualKeyCode", ...(modifiers === 8 ? ["modifiers"] : [])];
+  const isTab = params => params.key === "Tab" && params.code === "Tab"
+    && params.windowsVirtualKeyCode === 9 && params.modifiers === modifiers;
+  return closed(down.params, [...fields, "focusBackendNodeId"]) && closed(up.params, fields)
+    && isTab(down.params) && isTab(up.params);
 }
 
 export function debuggerError(error) {
@@ -745,7 +757,7 @@ export class Agent {
       probeReadDiagnostic("input_baseline_refused", { tabId: state.tabId, reason: "observer_unavailable", planContinuity: state.plan.observer_continuity, baselineContinuity: baseline.continuity, continuity: this.epochs.record(state.tabId).continuity });
       throw observerUnavailable(this.epochs.record(state.tabId).observerProblem);
     }
-    for (const planned of state.plan.commands) {
+    for (const [index, planned] of state.plan.commands.entries()) {
       this.settleClickNavigation(state, true);
       let command = { ...planned, params: resolveParams(planned.params, results) };
       const focusCheck = command.method === HAS_FOCUS_METHOD;
@@ -934,7 +946,8 @@ export class Agent {
         if (readbackNode !== undefined) {
           let confirmed = false;
           try {
-            confirmed = await frameHasFocus(state.frames, scope, planned, readbackNode);
+            const readFocus = isFocusTraversalPair(state.plan.commands[index - 1], planned) ? frameConfirmsTabFocus : frameHasFocus;
+            confirmed = await readFocus(state.frames, scope, planned, readbackNode);
           } catch { /* The original frame or node may no longer be reachable. */ }
           if (!confirmed) throw new Refusal("type_focus_not_ready");
         }
