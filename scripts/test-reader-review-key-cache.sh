@@ -58,7 +58,7 @@ key="fixture@$(git rev-parse HEAD)"
 build_output="$PWD/build-output"
 reader_build() {
   CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$key" \
-    cargo check --target-dir "$build_output" --lib --offline --locked --verbose "$@"
+    cargo check --color never --target-dir "$build_output" --lib --offline --locked --verbose "$@"
 }
 reject_stale_reader_build() {
   local description=$1 output
