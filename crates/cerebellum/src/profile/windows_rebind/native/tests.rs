@@ -1017,21 +1017,29 @@ fn windows_rebind_cannot_publish_if_deadline_passes_during_commit() {
 
 #[tokio::test]
 async fn windows_rebind_late_older_allow_preserves_the_newer_io_refusal() {
+    assert_newer_io_refusal(1001, false).await;
+}
+
+fn replace_first_profile(fixture: &Fixture, registry: &ProfileRegistry) {
+    let path = Path::new(&fixture.records[0].target);
+    fs::rename(fixture.restored.join(path), fixture.scratch.join("parked")).unwrap();
+    drop(registry.root.native.create_profile(path).unwrap());
+}
+
+async fn assert_newer_io_refusal(second_raised_at_ms: u64, older_settles_first: bool) {
     let fixture = Fixture::new();
     fixture.copy_root();
     let plane = management(&fixture);
     let (_, first) = open_rebind(&plane, "conversation").await;
     let first = first.unwrap();
-    pending::save_as(&fixture.scratch, &first, "older-card", 1000, None);
+    let older = pending::raise_at(&fixture.scratch, &first, "older-card", 1000).await;
 
     let registry = fixture.open();
-    let path = Path::new(&fixture.records[0].target);
-    fs::rename(fixture.restored.join(path), fixture.scratch.join("parked")).unwrap();
-    drop(registry.root.native.create_profile(path).unwrap());
+    replace_first_profile(&fixture, &registry);
     let (_, second) = open_rebind(&plane, "conversation").await;
     let second = second.unwrap();
     assert_ne!(first.subject(), second.subject());
-    pending::save_as(&fixture.scratch, &second, "newer-card", 1001, None);
+    let newer = pending::raise_at(&fixture.scratch, &second, "newer-card", second_raised_at_ms).await;
 
     let log_name = OsStr::new(PROFILE_ROOT_REBINDS_FILE);
     drop(
@@ -1044,14 +1052,17 @@ async fn windows_rebind_late_older_allow_preserves_the_newer_io_refusal() {
     let linked_log = fixture.scratch.join("linked-log");
     fs::hard_link(fixture.restored.join(log_name), &linked_log).unwrap();
     let before = fixture.bytes();
-    assert_eq!(
-        pending::allow_id(&fixture.scratch, &plane, "newer-card", 1002),
-        Apply::RefusedAtDispatch
-    );
-    assert_eq!(
-        pending::allow_id(&fixture.scratch, &plane, "older-card", 1003),
-        Apply::RefusedAtDispatch
-    );
+    let order = if older_settles_first {
+        [&older, &newer]
+    } else {
+        [&newer, &older]
+    };
+    for (card, now) in order.into_iter().zip([1002, 1003]) {
+        assert_eq!(
+            pending::allow_raised(&fixture.scratch, &plane, card, now),
+            Apply::RefusedAtDispatch
+        );
+    }
     assert_eq!(fs::metadata(linked_log).unwrap().len(), 0);
     assert_eq!(fixture.bytes(), before);
 

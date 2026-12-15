@@ -490,7 +490,7 @@ fn save_question(
 pub(crate) mod fixture {
     use super::*;
     use crate::cingulate_client::{
-        card::CardKind,
+        card::{consent_request, CardKind},
         desk::{
             ApplyFailed, CardLifecycle, ConsentDesk, DrainReport, FileRegistryStore, RegistryStore,
             CINGULATE_RAISED_FILE,
@@ -621,13 +621,52 @@ pub(crate) mod fixture {
         let cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
             .load()
             .unwrap();
-        let store = Store(directory.join(DIRECTORY));
         let card = cards
             .iter()
             .find(|card| card.elicitation_id == ask_id)
             .unwrap();
+        allow_raised(directory, plane, card, now)
+    }
+
+    pub(crate) async fn raise_at(
+        directory: &Path,
+        question: &Question,
+        ask_id: &str,
+        now: u64,
+    ) -> RaisedCard {
+        let peer = ScriptedCingulate::new();
+        peer.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id": ask_id})),
+        );
+        let desk = ConsentDesk::new(Arc::new(peer)).with_clock(Arc::new(move || now));
+        let live = live();
+        let mut session = desk.session(&live).await.unwrap();
+        let request = consent_request(
+            CardKind::ProfileReidentification,
+            &question.body,
+            question.deadline,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let raised_id = session.raise(request, &question.subject()).await.unwrap();
+        assert_eq!(raised_id, ask_id);
+        let card = desk.raised(ask_id).unwrap();
+        assert_eq!(card.lifecycle.raised_at_ms, Some(now));
+        save_question(&Store(directory.join(DIRECTORY)), &card, question, None, now).unwrap();
+        card
+    }
+
+    pub(crate) fn allow_raised(
+        directory: &Path,
+        plane: &ManagementPlane,
+        card: &RaisedCard,
+        now: u64,
+    ) -> Apply {
         plane.settle_windows_rebind_at(
-            &store,
+            &Store(directory.join(DIRECTORY)),
             card,
             &Ending::Granted {
                 choice_id: "allow".into(),
