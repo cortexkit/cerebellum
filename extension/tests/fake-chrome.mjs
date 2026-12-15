@@ -112,7 +112,7 @@ export function fakeChrome() {
       async remove() { throw new Error("tab closing forbidden"); },
     },
     tabGroups: {
-      onRemoved: new Event(), onUpdated: new Event(), onMoved: new Event(),
+      onCreated: new Event(), onRemoved: new Event(), onUpdated: new Event(), onMoved: new Event(),
       async get(id) { if (!groups.has(id)) throw new Error("missing group"); return { ...groups.get(id) }; },
       async update(id, value) { Object.assign(groups.get(id), value); calls.push(["groupUpdate", id, value]); return { ...groups.get(id) }; },
     },
@@ -130,7 +130,7 @@ export function fakeChrome() {
       observations.set(key, observer.send("sample"));
       return [];
     } },
-    webNavigation: { onCreatedNavigationTarget: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), async getAllFrames({ tabId }) { return [{ tabId, frameId: 0, url: tabData.get(tabId)?.url ?? "https://example.com/", documentId: tabData.get(tabId)?.documentId ?? `document-${tabId}` }]; } },
+    webNavigation: { onCreatedNavigationTarget: new Event(), onTabReplaced: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), async getAllFrames({ tabId }) { return [{ tabId, frameId: 0, url: tabData.get(tabId)?.url ?? "https://example.com/", documentId: tabData.get(tabId)?.documentId ?? `document-${tabId}` }]; } },
     webRequest: { onBeforeRequest: new Event(), onResponseStarted: new Event(), onCompleted: new Event(), onErrorOccurred: new Event() },
     debugger: {
       onEvent: new Event(), onDetach: new Event(),

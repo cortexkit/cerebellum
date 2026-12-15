@@ -77,7 +77,7 @@ export class PopupNavigationRules {
     const [tabs, frames] = await Promise.all([
       this.chrome.tabs.query({}).then(tabs => {
         // Even a sample that only rejects reuse can observe a custody break.
-        if (groupId !== undefined) this.observeMembers?.(tabs.filter(inGroup));
+        if (groupId !== undefined) this.observeMembers?.(tabs.filter(inGroup), groupId);
         return tabs;
       }),
       this.chrome.webNavigation.getAllFrames({ tabId }),
@@ -210,7 +210,7 @@ class Scope {
       let members;
       try { members = await this.owner.chrome.tabs.query({ groupId: this.groupId }); }
       catch { throw unavailable(); }
-      this.owner.observeMembers?.(members);
+      this.owner.observeMembers?.(members, this.groupId);
       if (this.closed || this.failed) throw unavailable();
       if (this.writing || installed !== this.groupMembers) continue;
       // Both a join and a departure can invalidate the installed exemptions.

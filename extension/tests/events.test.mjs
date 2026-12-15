@@ -364,6 +364,44 @@ test("move and group-property hints reconcile only the recorded group without re
   assert.ok(f.chrome.calls.filter(call => call[0] === "query").every(call => call[1].groupId === 7));
 });
 
+for (const [source, emit] of [
+  ["tabs.onRemoved", (chrome, old) => chrome.tabs.onRemoved.emit(old, { windowId: 3, isWindowClosing: false })],
+  ["tabs.onReplaced", (chrome, old) => chrome.tabs.onReplaced.emit(4, old)],
+  ["webNavigation.onTabReplaced", (chrome, old) => chrome.webNavigation.onTabReplaced.emit({ tabId: 4, replacedTabId: old })],
+]) {
+  test(`${source} invalidates custody for an unrecorded live group member`, async () => {
+    const f = await setup();
+    listen(f);
+    f.chrome.tabData.set(3, { id: 3, windowId: 3, groupId: f.tabs.group.id });
+    f.chrome.tabData.set(4, { id: 4, windowId: 3, groupId: -1 });
+    await f.agent.popupNavigationRules.inventory(2, f.tabs.group.id);
+    assert.equal(f.tabs.tabs.has(3), false);
+    f.chrome.tabData.delete(3);
+
+    const { membershipHintGeneration, custodyGeneration } = f.tabs;
+    emit(f.chrome, 1);
+    assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration, "unrelated tabs do not invalidate");
+    emit(f.chrome, 3);
+    assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 1);
+    assert.equal(f.tabs.custodyGeneration, custodyGeneration + 1);
+    await turn();
+    assert.deepEqual([...f.tabs.tabs.keys()], [2], "a hint does not hand over a tab");
+  });
+}
+
+test("tabGroups.onCreated in the Agent window invalidates custody without adopting the group", async () => {
+  const f = await setup();
+  listen(f);
+  const { group, membershipHintGeneration, custodyGeneration } = f.tabs;
+  f.chrome.tabGroups.onCreated.emit({ id: 8, windowId: 5 });
+  assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration, "an unrelated window does not invalidate");
+  f.chrome.tabGroups.onCreated.emit({ id: 9, windowId: group.windowId });
+  assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 1);
+  assert.equal(f.tabs.custodyGeneration, custodyGeneration + 1);
+  assert.equal(f.tabs.group, group);
+  assert.deepEqual([...f.tabs.tabs.keys()], [2]);
+});
+
 test("status reconciliation cannot adopt a tab while our own join is pending", async () => {
   const f = await setup();
   f.chrome.tabData.set(3, { id: 3, windowId: 3, groupId: -1, active: false });

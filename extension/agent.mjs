@@ -91,7 +91,7 @@ export class Agent {
     this.active = new Set();
     this.connectionEpoch = null;
     this.navigation = new Map();
-    this.popupNavigationRules = new PopupNavigationRules(chrome, undefined, members => this.observeGroupMembers(members));
+    this.popupNavigationRules = new PopupNavigationRules(chrome, undefined, (members, groupId) => this.observeGroupMembers(members, groupId));
     this.popupFlags = new Set();
     this.pendingAttaches = new Set();
   }
@@ -453,11 +453,20 @@ export class Agent {
     catch { /* Chrome may reject even the fallback; still release the held input. */ }
   }
 
-  observeGroupMembers(members) {
+  observeGroupMembers(members, groupId) {
     // The rules can agree with Chrome even when the group differs from our
     // recorded tabs. Do not disclose a blocked destination in that case.
     const recorded = this.tabs.tabs;
     if (members.length !== recorded.size || members.some(tab => !recorded.has(tab.id))) this.tabs.custodyChanged();
+    const group = this.tabs.group;
+    if (group?.id === groupId) this.groupInventory = { group, ids: new Set(members.map(tab => tab.id)) };
+  }
+
+  isGroupHintTab(tabId) {
+    // Inventories can see group members before the extension records them.
+    // Use those IDs only to invalidate custody, never to authorize input.
+    const inventory = this.groupInventory;
+    return this.tabs.tabs.has(tabId) || (!!inventory && inventory.group === this.tabs.group && inventory.ids.has(tabId));
   }
 
   observeGroupTab(tab) {

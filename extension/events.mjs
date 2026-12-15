@@ -53,15 +53,19 @@ export class BrowserEvents {
     this.chrome.tabGroups.onMoved.addListener(group => {
       if (group.id === this.tabs.group?.id) this.tabs.membershipHint();
     });
+    this.chrome.tabGroups.onCreated.addListener(group => {
+      const current = this.tabs.group;
+      if (current && (group.id === current.id || group.windowId === current.windowId)) this.tabs.membershipHint();
+    });
     this.chrome.tabs.onRemoved.addListener(tabId => {
-      if (this.tabs.tabs.has(tabId)) this.tabs.membershipHint();
+      if (this.agent.isGroupHintTab(tabId)) this.tabs.membershipHint();
       this.tabs.withdraw(tabId);
       for (const [windowId, active] of this.activeTabs) if (active === tabId) this.activeTabs.delete(windowId);
     });
     this.chrome.tabs.onReplaced.addListener((_addedTabId, removedTabId) => {
       // Prerender activation can replace a tab without an onRemoved event.
       // Revoke the old identity and its plan before adopting eligible members.
-      if (this.tabs.tabs.has(removedTabId)) this.tabs.membershipHint();
+      if (this.agent.isGroupHintTab(removedTabId)) this.tabs.membershipHint();
       this.tabs.withdraw(removedTabId);
       for (const [windowId, active] of this.activeTabs) if (active === removedTabId) this.activeTabs.delete(windowId);
       void this.tabs.reconcile("tabs.onReplaced").catch(error => this.handoverFailed(removedTabId, error));
@@ -106,6 +110,9 @@ export class BrowserEvents {
       if (!owner) return;
       this.notePopup(info.tabId, info.sourceTabId, owner);
       void this.handleCreated(info.tabId);
+    });
+    this.chrome.webNavigation.onTabReplaced.addListener(({ replacedTabId, tabId }) => {
+      if (this.agent.isGroupHintTab(replacedTabId) || this.agent.isGroupHintTab(tabId)) this.tabs.membershipHint();
     });
     this.chrome.webNavigation.onBeforeNavigate.addListener(info => {
       if (!this.tabs.tabs.has(info.tabId)) return;
