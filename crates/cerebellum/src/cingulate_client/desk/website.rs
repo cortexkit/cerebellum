@@ -13,6 +13,7 @@ use crate::permission_cards::website_subject::{
 use std::collections::{HashMap, HashSet};
 
 mod feed;
+pub(crate) use feed::agent_answer_precedes;
 pub(super) use feed::WebsiteWalk;
 
 #[derive(Clone, PartialEq, Eq, Hash)]

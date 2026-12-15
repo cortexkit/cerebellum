@@ -2244,7 +2244,8 @@ pub(super) async fn serve_browser_with_consent(
                         settled,
                         management::BrowserGrantSettlement::NotRecorded { .. }
                             | management::BrowserGrantSettlement::UnknownAsk
-                    ) {
+                    ) || matches!(ending, Ending::Granted { .. })
+                    {
                         "unavailable"
                     } else {
                         in_call_grant_decision(ending)

@@ -513,6 +513,7 @@ pub struct ManagementPlane {
     standing_browser_grants: Arc<StandingBrowserGrants>,
     signed_in_domains: Arc<crate::browser_signed_in::SignedInDomains>,
     pending_browser_grants: SyncMutex<BTreeMap<String, PendingBrowserGrant>>,
+    agent_website_order: SyncMutex<agent_enforcement::WebsiteOrder>,
     profile_lifecycle: Option<Arc<ProfileLifecycle>>,
     isolated_storage: bool,
     pending_profile_root_rebinds: SyncMutex<BTreeMap<String, PendingProfileRootRebind>>,
@@ -597,6 +598,7 @@ pub(crate) struct PendingBrowserGrant {
     /// The granting options the card offered, which are the only answers
     /// that grant anything.
     choices: Vec<BrowserGrantChoice>,
+    frozen_subject: Option<String>,
     /// The attested agent standing rows are recorded for, present only when
     /// the card offered a standing option.
     standing_agent: Option<String>,
@@ -867,6 +869,7 @@ impl ManagementPlane {
             standing_browser_grants,
             signed_in_domains,
             pending_browser_grants: SyncMutex::new(BTreeMap::new()),
+            agent_website_order: SyncMutex::default(),
             profile_lifecycle: None,
             isolated_storage: false,
             pending_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
@@ -1009,6 +1012,9 @@ impl ManagementPlane {
             .unwrap()
             .remove(ask_id)
             .is_some();
+        if browser {
+            self.forget_agent_website(ask_id);
+        }
         computer || browser
     }
 
@@ -1480,6 +1486,7 @@ impl ManagementPlane {
             disclosed_hazards,
             severity,
             choices: choices.clone(),
+            frozen_subject: None,
             standing_agent: standing_agent.map(str::to_string),
         };
         let question = Question {
@@ -1543,20 +1550,21 @@ impl ManagementPlane {
         ask_id: &str,
         ending: Option<&Ending>,
     ) -> BrowserGrantSettlement {
-        self.settle_browser_grant_sync(ask_id, ending).unwrap_or(
-            BrowserGrantSettlement::NotRecorded {
+        self.settle_browser_grant_sync(ask_id, ending, None)
+            .unwrap_or(BrowserGrantSettlement::NotRecorded {
                 reason: "grant_store_busy",
-            },
-        )
+            })
     }
 
     pub(crate) fn settle_browser_grant_sync(
         &self,
         ask_id: &str,
         ending: Option<&Ending>,
+        answer: Option<agent_enforcement::WebsiteAnswer<'_>>,
     ) -> Result<BrowserGrantSettlement, ApplyFailed> {
-        let mut grants = if ending.and_then(ending_choice)
-            == Some(BrowserGrantChoice::SiteThirtyMinutes.option_id())
+        let mut grants = if self.unified_grants.is_none()
+            && ending.and_then(ending_choice)
+                == Some(BrowserGrantChoice::SiteThirtyMinutes.option_id())
         {
             Some(
                 self.browser_grants
@@ -1595,7 +1603,9 @@ impl ManagementPlane {
         };
 
         if self.unified_grants.is_some() {
-            return Ok(self.record_agent_browser_answer(&pending, ask_id, choice));
+            return Ok(answer.map_or(BrowserGrantSettlement::NotGranted, |answer| {
+                self.record_agent_browser_answer(&pending, ask_id, choice, answer)
+            }));
         }
 
         if choice == BrowserGrantChoice::SiteThirtyMinutes {
@@ -1671,7 +1681,8 @@ impl ManagementPlane {
                 self.pending_browser_grants
                     .lock()
                     .unwrap()
-                    .insert(id.into(), pending.clone());
+                    .entry(id.into())
+                    .or_insert_with(|| pending.clone());
             }
             PreparedConsent::Rebind(pending) => {
                 self.pending_profile_root_rebinds
@@ -1701,9 +1712,7 @@ impl ManagementPlane {
                 .lock()
                 .unwrap()
                 .get(ask_id)
-                .map(|p| {
-                    subject::website_access_in_call(&p.conversation_key, &p.authorized_origins)
-                }),
+                .map(PendingBrowserGrant::subject),
             CardKind::ProfileReidentification => self
                 .pending_profile_root_rebinds
                 .lock()
@@ -1742,7 +1751,8 @@ impl ManagementPlane {
         use crate::cingulate_client::card::CardKind;
         match kind {
             CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance => {
-                rekey(&self.pending_browser_grants, old, new)
+                rekey(&self.pending_browser_grants, old, new);
+                self.agent_website_order.lock().unwrap().forget(old);
             }
             CardKind::ProfileReidentification => {
                 rekey(&self.pending_profile_root_rebinds, old, new)
@@ -1819,6 +1829,10 @@ impl ManagementPlane {
             .lock()
             .unwrap()
             .retain(|_, pending| pending.conversation_key != conversation_key);
+        self.agent_website_order
+            .lock()
+            .unwrap()
+            .forget_conversation(conversation_key);
         self.unreached_browser_grants
             .lock()
             .unwrap()
@@ -2831,10 +2845,7 @@ impl Question {
     pub(crate) fn subject(&self) -> String {
         use crate::cingulate_client::subject;
         match &self.prepared {
-            PreparedConsent::Browser(pending) => subject::website_access_in_call(
-                &pending.conversation_key,
-                &pending.authorized_origins,
-            ),
+            PreparedConsent::Browser(pending) => pending.subject(),
             PreparedConsent::Rebind(pending) => pending.subject(),
             PreparedConsent::Clear(pending) => subject::stuck_profile_clearance(
                 &pending.preview.agent_project_id,
@@ -3769,6 +3780,7 @@ mod tests {
 }
 
 mod agent_enforcement;
+pub(crate) use agent_enforcement::WebsiteAnswer;
 pub(crate) mod retained_browser_ops;
 #[cfg(test)]
 mod retained_browser_ops_tests;

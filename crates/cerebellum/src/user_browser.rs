@@ -2360,6 +2360,7 @@ impl Context<'_> {
         session
             .check_device_presence(approvals.device_check)
             .map_err(|ending| consent_unavailable(&ending))?;
+        let grant_ids = session.delivered_grant_ids(&card);
         let mut subject = format!(
             "{}:demand={}",
             subject::user_browser_site(origin),
@@ -2397,7 +2398,7 @@ impl Context<'_> {
         let expected = match self.planes.consent.open_card_for(live.session(), &subject) {
             Some(existing)
                 if existing.kind == card.kind
-                    && existing.grant_ids == card.grant_ids
+                    && existing.grant_ids == grant_ids
                     && existing.decline_id == card.decline_id
                     && existing
                         .lifecycle
@@ -2413,7 +2414,7 @@ impl Context<'_> {
                 let raising = self
                     .planes
                     .consent
-                    .begin_website_raise(live.session(), &subject, &card.grant_ids, &intent, store)
+                    .begin_website_raise(live.session(), &subject, &grant_ids, &intent, store)
                     .map_err(|_| refusal("grant_storage_unavailable"))?;
                 let ask_id = session
                     .raise(card, &subject)

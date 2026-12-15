@@ -307,6 +307,9 @@ pub struct NonTypeClassificationRecord {
     /// Native select tag from the DOM capture, used only for key safety.
     #[serde(skip)]
     pub(crate) native_select: bool,
+    /// An option ref can change its select's value without a key event.
+    #[serde(skip)]
+    pub(crate) native_option: bool,
     /// Ephemeral backend id used to resolve the exact destination in the DOM capture.
     #[serde(skip)]
     pub(crate) activation_backend_node_id: u64,
@@ -345,6 +348,7 @@ impl PartialEq for NonTypeClassificationRecord {
             && self.required_tier == other.required_tier
             && self.credential == other.credential
             && self.financial == other.financial
+            && self.native_option == other.native_option
     }
 }
 
@@ -370,6 +374,11 @@ pub struct AssociatedFormControl {
 }
 
 impl NonTypeClassificationRecord {
+    pub(crate) fn with_native_input_tag(mut self, tag: &str) -> Self {
+        self.native_option = tag == "option";
+        self.with_native_select(tag == "select")
+    }
+
     pub(crate) fn with_native_select(mut self, native_select: bool) -> Self {
         self.native_select = native_select;
         self
@@ -839,6 +848,7 @@ pub fn classify_non_type(
         login_field: None,
         implicit_submit: None,
         native_select: false,
+        native_option: false,
         activation_backend_node_id: activation_target.identity.backend_node_id,
     };
     record.validate().map_err(|error| match error {

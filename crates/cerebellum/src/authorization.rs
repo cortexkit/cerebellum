@@ -1158,7 +1158,11 @@ pub(crate) fn site_input_severity(
         None => {
             action == Action::Type
                 || (matches!(action, Action::Click | Action::ClickPoint)
-                    && (selects_value || selects || picks_value || input_type == Some("reset")))
+                    && (selects_value
+                        || selects
+                        || record.is_some_and(|record| record.native_option)
+                        || picks_value
+                        || input_type == Some("reset")))
         }
     };
     if edits {
@@ -1499,6 +1503,62 @@ mod tests {
             Severity::new(COMPOSE, false, false),
             origins.iter().copied(),
         )
+    }
+
+    #[tokio::test]
+    async fn native_option_cannot_use_temporary_browse_on_a_private_document() {
+        use crate::agent_grants::{AgentGrant, GrantSubject};
+        const ORIGIN: &str = "https://example.com";
+        let holder = GrantHolder::Head {
+            agent_id: "agent".into(),
+        };
+        let rows = Arc::new(AgentGrants::in_memory(Some("device".into())));
+        let mut row = AgentGrant {
+            id: String::new(),
+            holder: holder.clone(),
+            subject: GrantSubject::Origin(ORIGIN.into()),
+            browser_target: Some(BrowserTarget::AgentProfile),
+            machine_uuid: "device".into(),
+            granted_at_ms: rows.now_ms(),
+            expires_at_ms: Some(rows.now_ms() + 1_800_000),
+            card_ref: Some("first".into()),
+            max_level: COMPOSE,
+            hazards: vec![],
+            team_id: None,
+            designated_requirement: None,
+        };
+        rows.upsert(row.clone(), rows.now_ms()).unwrap();
+        let grants = GrantStore::default().with_agent_grants(rows.clone());
+        let classification = classify_click(&NonTypeClassificationInput::new(
+            1,
+            ElementClassificationInput::new(
+                NodeIdentityInput::new("target", "frame", 1),
+                TargetKind::Other,
+            ),
+            ORIGIN,
+        ))
+        .unwrap();
+        let option = classification.clone().with_native_input_tag("option");
+        let interaction = |record| {
+            AuthorizationRequest::click(
+                "conversation",
+                Action::Click.floor(),
+                "input",
+                "agent",
+                record,
+            )
+        };
+        with_standing_caller(Some(StandingCaller { holder }), async {
+            let button = grants.authorize_document(interaction(&classification), ORIGIN, false).unwrap();
+            assert!(grants.commit(&button).is_ok());
+            assert!(matches!(grants.authorize_document(interaction(&option), ORIGIN, false),
+                Err(AuthorizationError::NoGrantForAction { required, .. }) if required.tier == MUTATE_REVERSIBLE));
+            row.max_level = MUTATE_REVERSIBLE;
+            row.card_ref = Some("edit".into());
+            rows.upsert(row, rows.now_ms()).unwrap();
+            let selected = grants.authorize_document(interaction(&option), ORIGIN, false).unwrap();
+            assert!(grants.commit(&selected).is_ok());
+        }).await;
     }
 
     #[tokio::test]
