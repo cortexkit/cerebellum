@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 const DIRECTORY: &str = "windows-profile-root-rebind-pending";
-pub(crate) const FORMAT: DurableFormat = DurableFormat::new(DIRECTORY, 2);
+pub(crate) const FORMAT: DurableFormat = DurableFormat::new(DIRECTORY, 1);
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const NO_DEADLINE: u64 = u64::MAX;
 const PREVIEW_FILE: &str = "pending.json";
@@ -27,8 +27,6 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 const READ_RETRIES: usize = 3;
 const READ_RETRY_DELAY: Duration = Duration::from_millis(20);
 static STORE_LOCK: Mutex<()> = Mutex::new(());
-
-mod refusals;
 
 fn is_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -148,10 +146,6 @@ impl Store {
         }
         let _slot = STORE_LOCK.lock().unwrap();
         let held = self.open(true)?;
-        self.write(&held, OsStr::new(PREVIEW_FILE), entry)
-    }
-
-    fn write(&self, held: &HeldRoot, name: &OsStr, entry: &impl Serialize) -> io::Result<()> {
         let bytes = serde_json::to_vec(entry)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
@@ -159,7 +153,8 @@ impl Store {
         FormatFloor::governing(&self.path())
             .raise(FORMAT)
             .map_err(io::Error::other)?;
-        held.stage_private_file(name, &bytes)?.publish()
+        let staged = held.stage_private_file(OsStr::new(PREVIEW_FILE), &bytes)?;
+        staged.publish()
     }
 
     fn sweep(&self, now: u64, cards: Option<&[RaisedCard]>) {
@@ -191,7 +186,6 @@ impl Store {
                 let _ = held.remove_file_no_follow(OsStr::new(PREVIEW_FILE));
             }
         }
-        refusals::sweep(&held, now);
     }
 
     fn has_live(&self, card: &RaisedCard, now: u64) -> bool {
@@ -270,41 +264,20 @@ impl ManagementPlane {
     }
 
     pub(super) fn take_windows_rebind_refusal(&self, conversation: &str) -> Option<Value> {
-        if let Some(reply) = self
-            .refused_profile_root_rebinds
+        self.refused_profile_root_rebinds
             .lock()
             .unwrap()
             .remove(conversation)
-        {
-            return Some(reply);
-        }
-        if !self.uses_saved_windows_rebind(CardKind::ProfileReidentification) {
-            return None;
-        }
-        self.saved_windows_rebind_store()
-            .and_then(|store| store.take_refusal(conversation, crate::wall_clock_ms()))
-            .unwrap_or_else(|error| Some(rebind_refusal_reply(RebindRefusal::Io(error))))
     }
 
-    fn refuse_windows_rebind(
-        &self,
-        store: Option<&Store>,
-        card: &RaisedCard,
-        reply: Value,
-    ) -> Apply {
+    fn refuse_windows_rebind(&self, card: &RaisedCard, reply: Value) -> Apply {
         // The stored preview may be corrupt or missing. Attribute the refusal
         // using the raised card, not unverified bytes from the preview slot.
         if let Some(conversation) = raised_conversation(card) {
-            if !store.is_some_and(|store| {
-                store
-                    .save_refusal(&conversation, card, &reply, crate::wall_clock_ms())
-                    .is_ok()
-            }) {
-                self.refused_profile_root_rebinds
-                    .lock()
-                    .unwrap()
-                    .insert(conversation, reply);
-            }
+            self.refused_profile_root_rebinds
+                .lock()
+                .unwrap()
+                .insert(conversation, reply);
         }
         Apply::RefusedAtDispatch
     }
@@ -342,7 +315,7 @@ impl ManagementPlane {
     pub(crate) fn settle_saved_windows_rebind(&self, card: &RaisedCard, ending: &Ending) -> Apply {
         match self.saved_windows_rebind_store() {
             Ok(store) => self.settle_windows_rebind_at(&store, card, ending, crate::wall_clock_ms),
-            Err(error) => self.refuse_unusable(None, card, ending, RebindRefusal::Io(error)),
+            Err(error) => self.refuse_unusable(card, ending, RebindRefusal::Io(error)),
         }
     }
 
@@ -360,12 +333,8 @@ impl ManagementPlane {
             .remove(&card.elicitation_id);
         let entry = match pending {
             Ok(Some(entry)) => entry,
-            Ok(None) => {
-                return self.refuse_unusable(Some(store), card, ending, RebindRefusal::RootUnstable)
-            }
-            Err(error) => {
-                return self.refuse_unusable(Some(store), card, ending, RebindRefusal::Io(error))
-            }
+            Ok(None) => return self.refuse_unusable(card, ending, RebindRefusal::RootUnstable),
+            Err(error) => return self.refuse_unusable(card, ending, RebindRefusal::Io(error)),
         };
         let expires_at_ms = entry.expires_at_ms;
         let before_deadline = || expires_at_ms == NO_DEADLINE || now() < expires_at_ms;
@@ -378,18 +347,12 @@ impl ManagementPlane {
         ) {
             Ok(true) => Apply::Applied,
             Ok(false) => Apply::NoRecord,
-            Err(reply) => self.refuse_windows_rebind(Some(store), card, reply),
+            Err(reply) => self.refuse_windows_rebind(card, reply),
         }
     }
-    fn refuse_unusable(
-        &self,
-        store: Option<&Store>,
-        card: &RaisedCard,
-        ending: &Ending,
-        refusal: RebindRefusal,
-    ) -> Apply {
+    fn refuse_unusable(&self, card: &RaisedCard, ending: &Ending, refusal: RebindRefusal) -> Apply {
         if matches!(ending, Ending::Granted { choice_id } if choice_id == "allow") {
-            self.refuse_windows_rebind(store, card, rebind_refusal_reply(refusal))
+            self.refuse_windows_rebind(card, rebind_refusal_reply(refusal))
         } else {
             Apply::NoRecord
         }
@@ -458,6 +421,15 @@ pub(crate) mod fixture {
     pub(crate) fn with_store(mut plane: ManagementPlane, directory: &Path) -> ManagementPlane {
         plane.test_windows_rebind_store = Some(directory.join(DIRECTORY));
         plane
+    }
+
+    pub(crate) fn block_store_with_file(directory: &Path) {
+        let store = Store(directory.join(DIRECTORY));
+        fs::write(&store.0, b"not a directory").unwrap();
+        let error = store
+            .open(false)
+            .expect_err("the pending store must not open");
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
     }
 
     fn live() -> LiveCall {
@@ -697,41 +669,12 @@ pub(crate) mod fixture {
         assert_eq!(desk.raised("assigned-by-cingulate").is_some(), keep_card);
     }
 
-    pub(crate) fn assert_refusal_retention(directory: &Path, now: u64) {
-        use super::refusals::{MAX_REFUSALS, RETENTION_MS};
-
-        let slot = Store(directory.join(DIRECTORY));
-        let cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
-            .load()
-            .unwrap();
-        for index in 0..=MAX_REFUSALS {
-            let reply = json!({"outcome":"refused", "reason":"io", "detail": index});
-            slot.save_refusal(&index.to_string(), &cards[0], &reply, now + index as u64)
-                .unwrap();
-        }
-        let refusal_files = || {
-            fs::read_dir(&slot.0)
-                .unwrap()
-                .filter(|entry| {
-                    entry.as_ref().unwrap().path().extension() == Some(OsStr::new("refusal"))
-                })
-                .count()
-        };
-        assert_eq!(refusal_files(), MAX_REFUSALS);
-        assert!(slot.take_refusal("0", now + 33).unwrap().is_none());
-        let reply = slot.take_refusal("1", now + 33).unwrap().unwrap();
-        assert_eq!(reply["detail"], 1);
-        assert!(slot.take_refusal("1", now + 33).unwrap().is_none());
-        slot.sweep(now + RETENTION_MS + MAX_REFUSALS as u64, None);
-        assert_eq!(refusal_files(), 0);
-    }
-
     pub(crate) async fn drain(
         directory: &Path,
-        plane: ManagementPlane,
+        plane: Arc<ManagementPlane>,
         now: u64,
     ) -> (DrainReport, Vec<(String, serde_json::Value)>) {
-        struct SavedEffects(ManagementPlane, Store, u64);
+        struct SavedEffects(Arc<ManagementPlane>, Store, u64);
         impl ConsentEffects for SavedEffects {
             fn has_pending(&self, _: &RaisedCard) -> bool {
                 true

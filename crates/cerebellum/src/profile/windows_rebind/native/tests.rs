@@ -659,13 +659,11 @@ async fn windows_rebind_refuses_damaged_pending_cards_without_stranding_the_next
         let expires = save_question_for_restart(&fixture).await;
         pending::edit_saved(&fixture.scratch, edit);
         let before = fixture.bytes();
-        let (report, calls) =
-            pending::drain(&fixture.scratch, management(&fixture), expires - 1).await;
+        let plane = Arc::new(management(&fixture));
+        let (report, calls) = pending::drain(&fixture.scratch, plane.clone(), expires - 1).await;
         assert_rebind_drain_refused(&report, &calls);
         pending::assert_quarantined(&fixture.scratch);
-        let (reply, question) = management(&fixture)
-            .open_profile_root_rebind("conversation", true)
-            .await;
+        let (reply, question) = plane.open_profile_root_rebind("conversation", true).await;
         assert_eq!(reply["outcome"], "refused");
         assert_eq!(reply["reason"], "io");
         assert!(reply["detail"]
@@ -704,7 +702,12 @@ async fn windows_rebind_drain_reports_refusal_after_approval_and_profile_drift()
     drop(registry);
 
     let before = fixture.bytes();
-    let (report, calls) = pending::drain(&fixture.scratch, management(&fixture), expires - 1).await;
+    let (report, calls) = pending::drain(
+        &fixture.scratch,
+        Arc::new(management(&fixture)),
+        expires - 1,
+    )
+    .await;
     assert_rebind_drain_refused(&report, &calls);
     assert_eq!(fixture.bytes(), before);
     assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
@@ -782,8 +785,14 @@ async fn windows_rebind_after_restart_does_not_apply_to_a_changed_profile() {
     );
     assert_eq!(fixture.bytes(), before);
     assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
-    drop(restarted);
-    let restarted = management(&fixture);
+    let (reply, question) = management(&fixture)
+        .open_profile_root_rebind("conversation", true)
+        .await;
+    assert_eq!(reply["outcome"], "consent_pending");
+    assert!(
+        question.is_some(),
+        "a fresh process previews the current root"
+    );
     let (reply, question) = restarted
         .open_profile_root_rebind("conversation", true)
         .await;
@@ -798,20 +807,39 @@ async fn windows_rebind_after_restart_does_not_apply_to_a_changed_profile() {
 }
 
 #[tokio::test]
+async fn windows_rebind_preflight_ignores_an_unusable_pending_store() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    registry
+        .rebind_windows_from_preview(&provenance(), &preview, || true)
+        .unwrap();
+    let before = fixture.bytes();
+    pending::block_store_with_file(&fixture.scratch);
+
+    let (reply, question) = management(&fixture)
+        .open_profile_root_rebind("conversation", true)
+        .await;
+    assert_eq!(reply["outcome"], "rebind_not_needed");
+    assert!(question.is_none());
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[tokio::test]
 async fn windows_rebind_does_not_use_a_saved_card_at_its_deadline() {
     let fixture = Fixture::new();
     fixture.copy_root();
     let expires = save_question_for_restart(&fixture).await;
     let before = fixture.bytes();
+    let plane = management(&fixture);
     assert_eq!(
-        pending::allow(&fixture.scratch, &management(&fixture), expires),
+        pending::allow(&fixture.scratch, &plane, expires),
         Apply::RefusedAtDispatch
     );
     assert_eq!(fixture.bytes(), before);
     assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
-    let (reply, question) = management(&fixture)
-        .open_profile_root_rebind("conversation", true)
-        .await;
+    let (reply, question) = plane.open_profile_root_rebind("conversation", true).await;
     assert_eq!(reply["outcome"], "refused");
     assert_eq!(reply["reason"], "io");
     assert_eq!(
@@ -819,14 +847,6 @@ async fn windows_rebind_does_not_use_a_saved_card_at_its_deadline() {
         io::Error::from(io::ErrorKind::TimedOut).to_string()
     );
     assert!(question.is_none());
-}
-
-#[tokio::test]
-async fn windows_rebind_saved_refusals_are_bounded_and_swept() {
-    let fixture = Fixture::new();
-    fixture.copy_root();
-    save_question_for_restart(&fixture).await;
-    pending::assert_refusal_retention(&fixture.scratch, 9000);
 }
 
 #[tokio::test]
@@ -919,9 +939,7 @@ async fn windows_rebind_no_deadline_card_replaces_older_pending_for_the_root() {
         Apply::RefusedAtDispatch
     );
     assert_eq!(fixture.bytes(), before);
-    let (reply, question) = management(&fixture)
-        .open_profile_root_rebind("conversation", true)
-        .await;
+    let (reply, question) = plane.open_profile_root_rebind("conversation", true).await;
     assert_eq!(reply["reason"], "root_unstable");
     assert!(question.is_none());
     assert_eq!(
