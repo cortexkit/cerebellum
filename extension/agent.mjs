@@ -763,30 +763,44 @@ export class Agent {
         }
         const popups = (kind === "input" || kind === "navigate") && state.navigationGuard?.popups;
         const { clickTarget, ...mouseParams } = command.method === "Input.dispatchMouseEvent" ? command.params : {};
+        let groupChecks = 0;
+        let retryingHint = false;
         for (;;) {
           state.navigationGuard?.check(state.navigationDispatched);
+          const membershipHint = this.tabs.membershipHintGeneration;
+          let current = true;
           if (popups) {
             const remaining = Math.floor(state.replyDeadline - performance.now());
             if (remaining <= 0) throw navigationGuardBusy();
             // Ask Chrome even when there was no group event, but leave the
             // renderer hit test last so a layout change during the query cannot stale it.
-            if (!await bounded(popups.groupIsCurrent(), "reply", remaining)) {
-              this.tabs.custodyChanged();
-              const remaining = Math.floor(state.replyDeadline - performance.now());
-              if (remaining <= 0) throw navigationGuardBusy();
-              await bounded(popups.rearm(), "reply", remaining);
-              if (scope) await state.frames.resolve(planned);
-              if (kind === "navigate") await this.checkNavigationBaseline(state, target);
-              else {
-                await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
-                await this.guard(state);
-              }
-              continue;
-            }
+            groupChecks++;
+            current = await bounded(popups.groupIsCurrent(), "reply", remaining);
           }
-          if (clickTarget) {
+          if (current && clickTarget) {
             const { mappings } = await state.frames.read();
             await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
+          }
+          // Check again after the hit test, with no asynchronous work left on
+          // the path to dispatch. A hint can veto a sample, but cannot validate it.
+          if (popups && membershipHint !== this.tabs.membershipHintGeneration) {
+            if (groupChecks >= 2) throw new Refusal("interaction_epoch_changed");
+            retryingHint = true;
+            continue;
+          }
+          if (!current) {
+            this.tabs.custodyChanged();
+            if (retryingHint || (clickTarget && groupChecks >= 2)) throw new Refusal("interaction_epoch_changed");
+            const remaining = Math.floor(state.replyDeadline - performance.now());
+            if (remaining <= 0) throw navigationGuardBusy();
+            await bounded(popups.rearm(), "reply", remaining);
+            if (scope) await state.frames.resolve(planned);
+            if (kind === "navigate") await this.checkNavigationBaseline(state, target);
+            else {
+              await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
+              await this.guard(state);
+            }
+            continue;
           }
           if (popups || clickTarget) {
             this.alive(state);

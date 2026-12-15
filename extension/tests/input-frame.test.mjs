@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BrowserEvents } from "../events.mjs";
 import { deferred } from "./fake-chrome.mjs";
 import { press, release, setup, turn } from "./harness.mjs";
 
@@ -154,6 +155,49 @@ test("a guarded press refuses if the hit changes during the live group query", a
   } }), error => error.reason === "element_intercepted" && error.detail.input_dispatched !== true);
   assert.equal(input(f).length, 0);
 });
+
+for (const membershipChange of ["joined tab", "repeated hint", "single hint"]) {
+  test(`a guarded press rechecks the group after a ${membershipChange} during the frame read`, async t => {
+    const { f, run } = await checkedPress();
+    t.after(() => f.agent.popupNavigationRules.active?.close());
+    new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+    const group = f.tabs.group;
+    const joining = { id: 3, windowId: group.windowId, groupId: -1 };
+    f.chrome.tabData.set(3, joining);
+    const query = f.chrome.tabs.query;
+    let queries = 0;
+    let hints = 0;
+    let queriesAtPress;
+    f.chrome.tabs.query = options => {
+      if (options.groupId === group.id && options.windowId === undefined) queries++;
+      return query(options);
+    };
+    const send = f.chrome.debugger.sendCommand;
+    f.chrome.debugger.sendCommand = (target, method, params) => {
+      if (method === "Page.getFrameTree" && queries === hints + 1
+          && hints < (membershipChange === "repeated hint" ? 2 : 1)) {
+        hints++;
+        if (membershipChange === "joined tab") joining.groupId = group.id;
+        f.chrome.tabs.onMoved.emit(3, { windowId: group.windowId });
+      }
+      if (method === press.method && params.type === "mousePressed") queriesAtPress = queries;
+      return send(target, method, params);
+    };
+    const pending = run({ navigation_guard: {
+      origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 },
+      fail_closed_on_cancel: true, guard_popups: true,
+    } });
+    if (membershipChange === "single hint") {
+      await pending;
+      assert.equal(queriesAtPress, 2, "the group was queried again before the press");
+    } else {
+      await assert.rejects(pending, error => error.reason === "interaction_epoch_changed" && error.detail.input_dispatched !== true);
+      assert.equal(queries, 2, "a press may repeat the live query only once after a hint");
+      assert.equal(input(f).length, 0, "no press or owed release");
+    }
+    assert.equal(hints, membershipChange === "repeated hint" ? 2 : 1);
+  });
+}
 
 test("a row fallback refuses a direct registered listener on an intermediate ancestor", async () => {
   const { f, run } = await checkedPress({ row: true, listener: true });

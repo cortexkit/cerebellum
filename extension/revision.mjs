@@ -28,7 +28,8 @@
 // membership query, and invalidates custody detail when live membership differs.
 // Revision 22 retries a screenshot once when only its geometry watch expires.
 // Revision 23 withholds blocked destinations when any rule inventory sees a
-// custody break or Chrome reports an update to the Agent group.
+// custody break or Chrome reports an update to the Agent group. A membership
+// hint also invalidates the last group check before guarded input can dispatch.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 23;

@@ -16,6 +16,7 @@ export class AgentTabs {
     this.onWithdraw = onWithdraw;
     this.onAdopt = onAdopt;
     this.custodyGeneration = 0;
+    this.membershipHintGeneration = 0;
     this.tabs = new Map();
     this.extensionCreated = new Set();
     this.creations = new Set();
@@ -33,6 +34,13 @@ export class AgentTabs {
   }
 
   custodyChanged() { this.custodyGeneration++; }
+
+  membershipHint() {
+    // A Chrome event can overtake a group check. Do not count the check's
+    // own comparison with recorded tabs as a newly delivered event.
+    this.membershipHintGeneration++;
+    this.custodyChanged();
+  }
 
   remember(tabId, kind) {
     const record = { handle: crypto.randomUUID(), kind };
