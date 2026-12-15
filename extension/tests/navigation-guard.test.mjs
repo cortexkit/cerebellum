@@ -160,9 +160,11 @@ test("guarded input re-arms when Chrome misses the group event for a newly group
   assert.deepEqual(exclusionsAtPress, [1]);
 });
 
-for (const [failure, outcome] of [
+for (const [failure, outcome, hints = 0] of [
   [null, "current guard rules"], ["inventory", "no exclusions after rearm fails"],
   ["write", "no exclusions after Chrome rejects the rearm"], ["fallback", "the last rules when Chrome rejects both writes"],
+  [null, "refreshed rules after a hint overtakes the cleanup query", 1],
+  [null, "no exclusions after a hint also overtakes the cleanup retry", 2],
 ]) {
   test(`cancelled press releases with ${outcome}`, async t => {
     const f = await setupExtension();
@@ -172,12 +174,22 @@ for (const [failure, outcome] of [
     f.chrome.tabData.set(3, joining);
     const pressed = deferred();
     const pendingPress = deferred();
+    if (hints) new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+    let cleaningUp = false;
+    let cleanupQueries = 0;
     const query = f.chrome.tabs.query;
     f.chrome.tabs.query = async options => {
       if (failure === "inventory" && joining.groupId === f.tabs.group.id && !Object.keys(options).length) {
         throw new Error("cannot read the full inventory");
       }
-      return query(options);
+      const sample = await query(options);
+      if (hints && cleaningUp && options.groupId === f.tabs.group.id && ++cleanupQueries <= hints) {
+        // Chrome returns the old membership even though the hint has already
+        // arrived. The retry can also be invalidated without a visible change.
+        joining.groupId = f.tabs.group.id;
+        f.chrome.tabGroups.onMoved.emit(f.tabs.group);
+      }
+      return sample;
     };
     const dnr = f.chrome.declarativeNetRequest;
     const update = dnr.updateSessionRules;
@@ -203,14 +215,16 @@ for (const [failure, outcome] of [
     const state = await f.agent.prepare(route, { ...f.input((await f.fresh()).interaction_epoch), navigation_guard: policy }, 50);
     const execution = assert.rejects(f.agent.execute(state), { reason: "cancelled" });
     await pressed.promise;
-    joining.groupId = f.tabs.group.id;
+    cleaningUp = true;
+    if (!hints) joining.groupId = f.tabs.group.id;
     try { await f.agent.cancel(state); } finally { pendingPress.resolve({}); }
     await execution;
     assert.equal(releaseRules.length, 1, "the owed release is sent exactly once");
-    const excluded = failure === "fallback" ? [1, 3] : failure === null ? [1] : undefined;
+    const excluded = failure === "fallback" ? [1, 3] : failure === null && hints < 2 ? [1] : undefined;
     assert.deepEqual(releaseRules[0].map(rule => [rule.action.type, rule.condition.excludedTabIds]), [
       ["block", excluded], ["allow", excluded],
     ]);
+    if (hints) assert.equal(cleanupQueries, 2);
     if (failure === "fallback") {
       const formerScope = rules.active;
       // Restore the original inventory so the inventory check alone would

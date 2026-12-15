@@ -439,11 +439,14 @@ export class Agent {
     const budget = DEADLINES.cancel / 6;
     if (popups.wholeTreeCovered) return;
     try {
+      const hint = this.tabs.membershipHintGeneration;
       const current = await bounded(popups.groupIsCurrent(), "cancel", budget);
-      if (current) return;
+      if (current && hint === this.tabs.membershipHintGeneration) return;
       this.tabs.custodyChanged();
       await bounded(popups.rearm(), "cancel", budget);
-      if (await bounded(popups.groupIsCurrent(), "cancel", budget)) return;
+      const retryHint = this.tabs.membershipHintGeneration;
+      const refreshed = await bounded(popups.groupIsCurrent(), "cancel", budget);
+      if (refreshed && retryHint === this.tabs.membershipHintGeneration) return;
       this.tabs.custodyChanged();
     } catch { /* Without a confirmed inventory, keep the policy but remove the tab exemptions. */ }
     try { await bounded(popups.coverWholeTree(), "cancel", budget); }
