@@ -986,16 +986,13 @@ impl ManagementPlane {
     }
 
     /// Forget everything the computer plane holds for a conversation whose
-    /// last route unbound: its grants, its remembered refusals, its open
-    /// questions, and its element ids. An id outliving its conversation would
+    /// last route unbound: its grants, open questions, and element ids.
+    /// An id outliving its conversation would
     /// let a later conversation with the same key act on elements it never
     /// read.
+    /// Windows rebind refusals are cleared at scope end, not by conversation
+    /// label, since multiple live scopes can share a label.
     pub fn end_conversation(&self, conversation_key: &str) {
-        #[cfg(windows)]
-        self.refused_profile_root_rebinds
-            .lock()
-            .unwrap()
-            .end_conversation(conversation_key);
         self.computer_grants.end_conversation(conversation_key);
         self.app_state_sessions.end_conversation(conversation_key);
     }

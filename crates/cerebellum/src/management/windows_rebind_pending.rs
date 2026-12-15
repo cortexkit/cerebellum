@@ -56,23 +56,19 @@ struct RefusalScope {
 
 struct CachedRefusal {
     ask_id: String,
-    raised_at_ms: u64,
+    raise_sequence: Option<u64>,
     reply: Option<Value>,
 }
 
 impl Refusals {
-    pub(super) fn end_conversation(&mut self, conversation: &str) {
-        self.0.retain(|scope, _| scope.conversation != conversation);
-    }
-
     fn end_sessions(&mut self, ended: impl Fn(&SessionKey) -> bool) {
         self.0.retain(|scope, _| !ended(&scope.session));
     }
 
-    fn record(&mut self, card: &RaisedCard, reply: Value) {
+    fn record(&mut self, card: &RaisedCard, reply: Option<Value>) {
         // The saved profile preview may be missing or corrupt. Use the local
         // consent card to identify the session and agent that asked for it.
-        let (Some(conversation), Some(agent_id), Some(raised_at_ms)) = (
+        let (Some(conversation), Some(agent_id), Some(_)) = (
             raised_conversation(card),
             card.lifecycle.agent_id.clone(),
             card.lifecycle.raised_at_ms,
@@ -84,8 +80,10 @@ impl Refusals {
             session: card.session.clone(),
             agent_id,
         };
+        let raise_sequence = card.lifecycle.rebind_raise_sequence;
+        // Two recovered cards have no known order, so keep the first settlement.
         if self.0.get(&scope).is_some_and(|cached| {
-            cached.ask_id == card.elicitation_id || cached.raised_at_ms >= raised_at_ms
+            cached.ask_id == card.elicitation_id || cached.raise_sequence >= raise_sequence
         }) {
             return;
         }
@@ -93,8 +91,8 @@ impl Refusals {
             scope,
             CachedRefusal {
                 ask_id: card.elicitation_id.clone(),
-                raised_at_ms,
-                reply: Some(reply),
+                raise_sequence,
+                reply,
             },
         );
     }
@@ -349,7 +347,7 @@ impl ManagementPlane {
         self.refused_profile_root_rebinds
             .lock()
             .unwrap()
-            .record(card, reply);
+            .record(card, Some(reply));
         Apply::RefusedAtDispatch
     }
 
@@ -432,7 +430,15 @@ impl ManagementPlane {
             Some(ending),
             before_deadline,
         ) {
-            Ok(true) => Apply::Applied,
+            Ok(true) => {
+                // Clear any older reply but keep the ordering marker so late
+                // answers cannot reintroduce a refusal after a successful rebind.
+                self.refused_profile_root_rebinds
+                    .lock()
+                    .unwrap()
+                    .record(card, None);
+                Apply::Applied
+            }
             Ok(false) => Apply::NoRecord,
             Err(reply) => self.refuse_windows_rebind(card, reply),
         }
@@ -655,7 +661,14 @@ pub(crate) mod fixture {
         assert_eq!(raised_id, ask_id);
         let card = desk.raised(ask_id).unwrap();
         assert_eq!(card.lifecycle.raised_at_ms, Some(now));
-        save_question(&Store(directory.join(DIRECTORY)), &card, question, None, now).unwrap();
+        save_question(
+            &Store(directory.join(DIRECTORY)),
+            &card,
+            question,
+            None,
+            now,
+        )
+        .unwrap();
         card
     }
 

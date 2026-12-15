@@ -374,6 +374,11 @@ pub struct CardLifecycle {
     /// time. Absent from cards raised by older builds, which ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raised_at_ms: Option<u64>,
+    /// Registration order for Windows rebind asks raised in this process.
+    /// Cards restored from disk have no sequence and rank below new asks.
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub(crate) rebind_raise_sequence: Option<u64>,
     /// The answers feed applied this card's answer but has not acknowledged
     /// it yet, so the session's next call reads the feed again to do so.
     /// Absent unless owed; older builds ignore it.
@@ -500,6 +505,8 @@ pub struct FileRegistryStore {
 }
 
 static TEMPORARY_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[cfg(windows)]
+static REBIND_RAISE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl FileRegistryStore {
     /// A registry file at `path`, raising the format floor that governs
@@ -1368,6 +1375,12 @@ impl DeskSession<'_> {
                         deferred_use: card.kind.single_use()
                             || card.kind == CardKind::UserBrowserSite,
                         raised_at_ms: Some((self.desk.clock)()),
+                        #[cfg(windows)]
+                        rebind_raise_sequence: (card.kind == CardKind::ProfileReidentification)
+                            .then(|| {
+                                REBIND_RAISE_SEQUENCE
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            }),
                         ..Default::default()
                     },
                 },
