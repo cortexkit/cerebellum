@@ -795,7 +795,7 @@ fn wait_args(app: &str, timeout_ms: u32) -> Value {
 async fn poll_started(effects: &Effects, baseline: usize) {
     tokio::time::timeout(crate::test_support::HANG_GUARD, async {
         while effects.polls.load(Ordering::SeqCst) <= baseline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            effects.polled.notified().await;
         }
     })
     .await
@@ -853,8 +853,80 @@ async fn linux_same_process_daemon_pid_without_full_credentials_refuses_the_app(
     assert_eq!(reply["reason"], "accessibility_tree_unavailable", "{reply}");
 }
 
-#[tokio::test]
+fn keep_fixture_clock_paused() -> std::sync::mpsc::Sender<()> {
+    let (done, finished) = std::sync::mpsc::channel();
+    // A blocking task prevents Tokio from auto-advancing past an outstanding
+    // D-Bus reply. Stop preventing it at the real hang guard even if the test
+    // gets stuck, so the wire helper's timeout can report the failure.
+    tokio::task::spawn_blocking(move || {
+        let _ = finished.recv_timeout(crate::test_support::HANG_GUARD);
+    });
+    done
+}
+
+async fn await_current_focus_request(
+    effects: &Arc<Effects>,
+    timing: &std::sync::Mutex<WriteTimingForTest>,
+    write: Pin<&mut impl Future<Output = Value>>,
+) -> oneshot::Sender<()> {
+    let (arm, held) = oneshot::channel();
+    let effects = Arc::clone(effects);
+    timing.lock().unwrap().before_current_focus = Some(Box::new(move || {
+        let _ = arm.send(effects.hold_next_label_state());
+    }));
+    tokio::select! {
+        release = async {
+            let (requested, release) = held.await.expect("current focus checkpoint was dropped");
+            requested.await.expect("the fixture dropped the current focus read");
+            release
+        } => release,
+        reply = write => panic!("the write never read current focus: {reply}"),
+    }
+}
+
+async fn normal_clock_refuses_held_focus() {
+    let _clock = keep_fixture_clock_paused();
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Semantic Editor").await;
+    let other = bus.app("Unrelated Editor").await;
+    other.effects.window_inactive.store(true, Ordering::SeqCst);
+    let timing = Arc::default();
+    let planes = rig_with_write_timing(
+        SessionKind::Wayland,
+        bus.selected.clone(),
+        Arc::clone(&timing),
+    );
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Semantic Editor"}),
+        || {},
+    )
+    .await;
+    let entry = element(&read, "Message");
+    let write = wire(
+        &planes,
+        "write_text",
+        json!({"element_id":entry,"text":"must not post","write_mode":"replace_value"}),
+    );
+    tokio::pin!(write);
+    let release = await_current_focus_request(&editor.effects, &timing, write.as_mut()).await;
+    // The earlier state read recorded focus, and the write already checked
+    // the addressed element's ancestry. Catch up to the standard clock used
+    // to set the AT-SPI deadline, then let that timer expire on current focus.
+    let now = Instant::from_std(std::time::Instant::now());
+    tokio::time::advance(now.saturating_duration_since(Instant::now())).await;
+    tokio::time::resume();
+    let refused = write.await;
+    assert_eq!(refused["outcome"], "secure_field_refused", "{refused}");
+    assert_eq!(refused["reason"], "focus_unreadable", "{refused}");
+    assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 0);
+    let _ = release.send(());
+}
+
+#[tokio::test(start_paused = true)]
 async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
+    let _clock = keep_fixture_clock_paused();
     for kind in [SessionKind::X11, SessionKind::Wayland] {
         let bus = TestAtspiBus::start().await;
         let editor = bus.app("Semantic Editor").await;
@@ -896,13 +968,36 @@ async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
         let read = wire(&planes, "read_state", json!({"target":"Semantic Editor"})).await;
         let entry = element(&read, "Message");
         let button = element(&read, "Apply");
-        let written = wire(
+        let write = wire(
             &planes,
             "write_text",
             json!({"element_id": entry, "text":"Hello 🦀", "write_mode":"replace_value"}),
-        )
-        .await;
-        let WriteTimingForTest { setter_ack, settle } = *timing.lock().unwrap();
+        );
+        let written = if kind == SessionKind::Wayland {
+            tokio::pin!(write);
+            let release =
+                await_current_focus_request(&editor.effects, &timing, write.as_mut()).await;
+            // Keep this reply held until an independent call with a live
+            // clock hits the production focus deadline. The paused clock
+            // lets the original write finish when its peer finally replies.
+            tokio::task::spawn_blocking(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(true)
+                    .build()
+                    .unwrap()
+                    .block_on(normal_clock_refuses_held_focus());
+            })
+            .await
+            .unwrap();
+            release.send(()).expect("the held focus reply was dropped");
+            write.await
+        } else {
+            write.await
+        };
+        let WriteTimingForTest {
+            setter_ack, settle, ..
+        } = *timing.lock().unwrap();
         assert_eq!(
             written["effect_status"], "effect_observed",
             "{kind:?} write: {} fixture posts; setter acknowledgement {setter_ack:?}; settle loop {settle:?}; reply {written}",

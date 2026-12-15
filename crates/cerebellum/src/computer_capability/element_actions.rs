@@ -738,6 +738,7 @@ fn addressed_floor<
 }
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn check_linux_semantic_state<
     R: Redactor + Send + 'static,
     T: SeverityTaxonomy + Send + 'static,
@@ -750,6 +751,7 @@ fn check_linux_semantic_state<
     grant: &ProcessGrant,
     handle: &ElementHandle,
     writing: bool,
+    #[cfg(test)] timing: Option<&std::sync::Mutex<super::linux::WriteTimingForTest>>,
 ) -> Option<Value> {
     use cerebellum_computer::platform::linux::Source;
     use sha2::{Digest, Sha256};
@@ -757,6 +759,12 @@ fn check_linux_semantic_state<
     Source::token_grant(handle)?;
     if let Some(reply) = addressed_floor(source, journal, handle, writing) {
         return Some(reply);
+    }
+    #[cfg(test)]
+    if let Some(before_focus) =
+        timing.and_then(|timing| timing.lock().unwrap().before_current_focus.take())
+    {
+        before_focus();
     }
     let now = SeenMarks::read(source, grant);
     let seen = sessions.last_seen(conversation, grant);
@@ -2734,6 +2742,8 @@ where
                 &grant,
                 &handle,
                 true,
+                #[cfg(all(test, target_os = "linux"))]
+                timing.as_deref(),
             );
             let written = refusal.unwrap_or_else(|| {
                 write_blocking(
@@ -3322,6 +3332,8 @@ where
                 &grant,
                 &handle,
                 false,
+                #[cfg(all(test, target_os = "linux"))]
+                None,
             );
             let mut reply = refusal.unwrap_or_else(|| {
                 press_blocking(
