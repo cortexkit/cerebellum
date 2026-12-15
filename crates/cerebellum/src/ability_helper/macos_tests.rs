@@ -351,10 +351,15 @@ fn gate() -> TerminalArbiter {
 }
 
 async fn hello(process: &mut dyn Process) {
-    let reply: Reply = timeout(BOUND, read_frame(process.channel(), REPLY_MAX))
-        .await
-        .unwrap()
-        .unwrap();
+    // macOS may take time to start a copy of the test binary after release.
+    // This guard bounds fixture startup, not the helper's protocol deadlines.
+    let reply: Reply = timeout(
+        crate::test_support::HANG_GUARD,
+        read_frame(process.channel(), REPLY_MAX),
+    )
+    .await
+    .expect("helper fixture did not send Hello after release")
+    .unwrap();
     assert!(matches!(reply, Reply::Hello { build_commit } if build_commit == CHILD_COMMIT));
 }
 
@@ -428,10 +433,21 @@ fn fd3_serves_only_a_verified_hardened_peer_and_closes_at_exit() {
     // and codesign can also hang in the per-user $TMPDIR on macOS.
     harden_test_image(&helper);
     harden_test_image(&launcher);
-    let arguments = ["--ignored", "--exact", test_name(HARDENED_LAUNCHER)];
-    run_bounded(&launcher, &arguments.map(OsStr::new), BOUND * 6).unwrap_or_else(|error| {
+    // Preserve the nested libtest's panic if the launcher exits unsuccessfully.
+    let diagnostics = image.0.join("launcher-output");
+    let arguments = [
+        OsStr::new("-c"),
+        OsStr::new("exec \"$@\" >\"$0\" 2>&1"),
+        diagnostics.as_os_str(),
+        launcher.as_os_str(),
+        OsStr::new("--ignored"),
+        OsStr::new("--exact"),
+        OsStr::new(test_name(HARDENED_LAUNCHER)),
+    ];
+    run_bounded(Path::new("/bin/sh"), &arguments, BOUND * 6).unwrap_or_else(|error| {
         panic!(
-            "hardened launcher fixture: {error:?}; {}",
+            "hardened launcher fixture: {error:?}; launcher output: {}; peer check: {}",
+            fs::read_to_string(&diagnostics).unwrap_or_default(),
             fs::read_to_string(image.0.join("peer-check-error")).unwrap_or_default(),
         )
     });
