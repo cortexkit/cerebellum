@@ -1,6 +1,10 @@
-import { bounded } from "./errors.mjs";
+import { bounded, Refusal } from "./errors.mjs";
 
 const NON_BLOCKING = new Set(["WebSocket", "EventSource"]);
+
+export class SettleTabReadFailure extends Refusal {
+  constructor() { super("tab_not_in_agent_group", "hand the tab over using the extension"); }
+}
 
 export function watchNetwork(chrome, target, includeDocuments = false) {
   const active = new Map();
@@ -41,8 +45,13 @@ export async function settlePage(chrome, target, { ms, quiet_ms }, guard, { netw
     if (!observed) await network.ready(Math.max(1, end - performance.now()));
     while (performance.now() < end) {
       await guard();
-      const tab = await chrome.tabs.get(target.tabId);
-      observeTab?.(tab);
+      let tab;
+      try { tab = await chrome.tabs.get(target.tabId); }
+      catch {
+        observeTab?.(target.tabId);
+        throw new SettleTabReadFailure();
+      }
+      observeTab?.(target.tabId, tab);
       const now = performance.now();
       if (tab.status !== "complete") network.reset();
       const quietSince = tab.status === "complete" ? network.quiet(now) : null;

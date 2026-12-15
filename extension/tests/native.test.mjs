@@ -165,7 +165,7 @@ test("native refused replies hide a popup destination after a withdrawal seen on
   });
 });
 
-test("native refused replies hide a popup destination after a withdrawal seen only while settling", async t => {
+for (const rejected of [false, true]) test(`native settle gives no popup details after ${rejected ? "a rejected tab lookup" : "an observed withdrawal"}`, async t => {
   const f = await native(t);
   t.after(() => f.agent.popupNavigationRules.active?.close());
   f.chrome.tabData.set(7, { id: 7, openerTabId: 2, windowId: 3, groupId: -1 });
@@ -186,6 +186,7 @@ test("native refused replies hide a popup destination after a withdrawal seen on
     return send(target, method, params);
   };
   const get = f.chrome.tabs.get;
+  const custodyBefore = f.tabs.custodyGeneration;
   let settleReads = 0;
   f.chrome.tabs.get = async tabId => {
     const tab = await get(tabId);
@@ -194,6 +195,7 @@ test("native refused replies hide a popup destination after a withdrawal seen on
     if (tabId !== 2 || !dispatched || checkingEligibility) return tab;
     settleReads++;
     f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 7, url: "https://private.example/path", error: "net::ERR_BLOCKED_BY_CLIENT" });
+    if (rejected) throw new Error("No tab with id: 2");
     return { ...tab, groupId: -1, status: "complete" };
   };
   f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: {
@@ -205,6 +207,14 @@ test("native refused replies hide a popup destination after a withdrawal seen on
   const refusal = await waitBody(f.port, "refused", 1);
   assert.equal(settleReads, 1);
   assert.equal(refusal.input_dispatched, true);
+  if (rejected) {
+    assert.deepEqual(JSON.parse(refusal.reason), {
+      reason: "tab_not_in_agent_group", remedy: "hand the tab over using the extension",
+      input_dispatched: true, extension_revision: EXTENSION_REVISION,
+    });
+    assert.ok(f.tabs.custodyGeneration > custodyBefore, "the rejected poll invalidated custody");
+    return;
+  }
   assert.deepEqual(JSON.parse(refusal.reason), {
     reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again before retrying.",
     navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,

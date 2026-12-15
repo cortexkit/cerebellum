@@ -8,7 +8,7 @@ import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frame
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
 import { FOCUS_EMULATION, FRAME_INPUT_METHODS, frameHasFocus, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
-import { settlePage, watchNetwork } from "./settle.mjs";
+import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
 
@@ -469,11 +469,11 @@ export class Agent {
     return this.tabs.tabs.has(tabId) || (!!inventory && inventory.group === this.tabs.group && inventory.ids.has(tabId));
   }
 
-  observeGroupTab(tab) {
+  observeGroupTab(tabId, tab) {
     // The settle poll can see a withdrawal between eligibility checks. A
     // single-tab sample says nothing about the other recorded members.
     const group = this.tabs.group;
-    if (this.tabs.tabs.has(tab.id) && (!group || tab.groupId !== group.id || tab.windowId !== group.windowId)) {
+    if (this.tabs.tabs.has(tabId) && (!tab || !group || tab.groupId !== group.id || tab.windowId !== group.windowId)) {
       this.tabs.custodyChanged();
     }
   }
@@ -583,7 +583,9 @@ export class Agent {
       this.settleClickNavigation(state, false);
       await this.releaseHeld(state);
       try { if (!state.cancelled) await this.finishNavigation(state, state.input || state.navigationDispatched); }
-      catch (guardError) { if (isNavigationBlock(guardError.reason)) error = guardError; }
+      catch (guardError) {
+        if (!(error instanceof SettleTabReadFailure) && isNavigationBlock(guardError.reason)) error = guardError;
+      }
       if (error instanceof Refusal) {
         if (state.input) error.detail.input_dispatched = true;
         if (state.downloadObservation) error.detail.download_observation = state.downloadObservation;
@@ -654,6 +656,7 @@ export class Agent {
     if (!state.navigationGuard) return;
     if (!state.navigationFinish) {
       state.navigationFinish = (async () => {
+        let tabReadFailed = false;
         try {
           if (settle && !state.cancelled && state.navigationNetwork) {
             // Count the person's input while waiting for the page to settle.
@@ -661,13 +664,18 @@ export class Agent {
             const result = await settlePage(this.chrome, { tabId: state.tabId }, state.plan.navigation_guard.settle, async () => {
               await this.guard(state);
               state.navigationGuard.check(state.navigationDispatched);
-            }, { network: state.navigationNetwork, observeTab: tab => this.observeGroupTab(tab) });
+            }, { network: state.navigationNetwork, observeTab: (tabId, tab) => this.observeGroupTab(tabId, tab) });
             state.navigationSettled = result.settled;
           }
+        } catch (error) {
+          tabReadFailed = error instanceof SettleTabReadFailure;
+          throw error;
         } finally {
           state.navigationNetwork?.close();
           if (!state.cancelled) await state.navigationGuard.finish();
-          state.navigationGuard.check(state.navigationDispatched);
+          // A failed read of the acted-on tab takes precedence over a recorded
+          // block, even if the blocked tab is still claimed by this route.
+          if (!tabReadFailed) state.navigationGuard.check(state.navigationDispatched);
         }
       })();
     }
@@ -860,7 +868,7 @@ export class Agent {
           result = { result: { value: await frameHasFocus(state.frames, scope, command.params.backendNodeId) } };
         } else if (command.method === "Extension.settle") {
           result = await settlePage(this.chrome, target, command.params, () => this.guard(state),
-            { observeTab: tab => this.observeGroupTab(tab) });
+             { observeTab: (tabId, tab) => this.observeGroupTab(tabId, tab) });
         } else if (command.method === "Page.getFrameTree" && !scope) {
           const observed = await state.frames.read();
           result = { frameTree: observed.tree, frame_coverage_complete: observed.coverageComplete };
