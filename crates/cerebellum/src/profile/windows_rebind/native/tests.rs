@@ -295,11 +295,25 @@ fn windows_rebind_does_not_change_the_registry_if_provenance_sync_fails() {
 
 #[test]
 fn windows_rebind_rechecks_profile_dacl_after_provenance_sync() {
+    assert_late_directory_dacl_refusal(|fixture| fixture.restored.join(&fixture.records[0].target));
+}
+
+#[test]
+fn windows_rebind_rechecks_root_dacl_after_provenance_sync() {
+    assert_late_directory_dacl_refusal(|fixture| fixture.restored.clone());
+}
+
+#[test]
+fn windows_rebind_rechecks_profiles_parent_dacl_after_provenance_sync() {
+    assert_late_directory_dacl_refusal(|fixture| fixture.restored.join("profiles"));
+}
+
+fn assert_late_directory_dacl_refusal(path: impl FnOnce(&Fixture) -> PathBuf) {
     let fixture = Fixture::new();
     fixture.copy_root();
     let registry = fixture.open();
     let preview = registry.preview_rebind().unwrap();
-    let profile = fixture.restored.join(&fixture.records[0].target);
+    let path = path(&fixture);
     let before = fixture.bytes();
     let result = registry.commit_windows_rebind(
         &provenance(),
@@ -307,8 +321,8 @@ fn windows_rebind_rechecks_profile_dacl_after_provenance_sync() {
         |file| {
             file.sync_all()
                 .expect("fixture provenance sync must succeed");
-            windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&profile)
-                .expect("the fixture must change the profile DACL after the first check");
+            windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&path)
+                .expect("the fixture must change the directory DACL after the first check");
             Ok(())
         },
         || true,
