@@ -52,9 +52,8 @@ async fn signed_listener_round_trips_with_real_extension() {
     // A successful status request with this epoch proves the extension consumed
     // host_accepted; it ignores attach and dispatch frames until then.
     println!("host_accepted epoch={epoch}; extension status round trip completed");
-    if let Ok(url) = std::env::var("CK_BRIDGE_CI_NAVIGATION_URL") {
-        navigation_guard::blocks_unapproved_document_requests(&bridge, &url, &coord).await;
-    }
+    // The guard fixture leaves rules armed after its delayed popup click. Run
+    // the unguarded downloads first: both servers use the same initiator host.
     #[cfg(target_os = "linux")]
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_DOWNLOAD_URL") {
         let mut failed = Vec::new();
@@ -75,6 +74,9 @@ async fn signed_listener_round_trips_with_real_extension() {
             "download fixture cases failed: {failed:?}"
         );
         exercise_present(&bridge, &coord, &format!("{url}present")).await;
+    }
+    if let Ok(url) = std::env::var("CK_BRIDGE_CI_NAVIGATION_URL") {
+        navigation_guard::blocks_unapproved_document_requests(&bridge, &url, &coord).await;
     }
 }
 

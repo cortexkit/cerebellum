@@ -256,7 +256,7 @@ def download_site(root):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
-            elif self.path in ("/attachment/background", "/attachment/active"):
+            elif self.path in ("/attachment/background", "/attachment/active", "/attachment/guard-overlap"):
                 body = b"disposable fixture attachment\n"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -637,6 +637,7 @@ class DownloadInputTrace:
         self.errors = []
         self.details = {}
         self.presented = False
+        self.guard_overlap_blocked = False
 
     def observe_windows(self, case, phase):
         windows = x11_input_windows(self.pid)
@@ -689,6 +690,37 @@ class DownloadInputTrace:
                 self.arm(case)
             if case not in self.completed and (self.root / f"trace-{case}-ended").is_file():
                 self.collect(case)
+
+    def poll_guard_overlap(self):
+        if self.guard_overlap_blocked or not (self.root / "opened-popup-delayed").is_file():
+            return
+        # A previous Agent tab shares the popup opener's hostname, but its
+        # attachment is on a different port that the popup plan did not grant.
+        # Start a document request from that tab while the popup rules remain armed.
+        page = self.url + "active"
+        attachment = self.url + "attachment/guard-overlap"
+        error = evaluate(self.call, self.worker, """(async (page, attachment) => {
+            const tab = (await chrome.tabs.query({})).find(tab => tab.url === page);
+            if (!tab) throw new Error("the active download fixture tab is missing");
+            const observed = new Promise(resolve => {
+                const finish = value => {
+                    clearTimeout(timer);
+                    chrome.webNavigation.onErrorOccurred.removeListener(onError);
+                    resolve(value);
+                };
+                const onError = info => {
+                    if (info.tabId === tab.id && info.frameId === 0 && info.url === attachment) finish(info.error);
+                };
+                const timer = setTimeout(() => finish(null), 2000);
+                chrome.webNavigation.onErrorOccurred.addListener(onError);
+            });
+            await chrome.scripting.executeScript({target:{tabId:tab.id}, world:"MAIN",
+                func:url => { location.assign(url); }, args:[attachment]});
+            return observed;
+        })""" + f"({json.dumps(page)}, {json.dumps(attachment)})")
+        assert error == "net::ERR_BLOCKED_BY_CLIENT", ("cross-tab attachment navigation", error)
+        assert not (self.root / "attachment-response-guard-overlap").exists()
+        self.guard_overlap_blocked = True
 
     def poll_present(self):
         ready = self.root / "present-ready"
@@ -825,6 +857,7 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             if trace:
                 trace.poll()
                 trace.poll_present()
+                trace.poll_guard_overlap()
             return listener.poll() is not None
 
         try:
@@ -835,6 +868,7 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
                 # The listener may leave its last marker between poll() and exit.
                 trace.poll()
                 trace.poll_present()
+                trace.poll_guard_overlap()
                 own_style_control(trace.call, trace.url, exited)
             assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
             assert call is not None, "the navigation fixture needs the launcher's CDP pipe"
@@ -858,6 +892,7 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             wait_for("outside-plan navigation to the same origin", (root / "person-control").exists, exited, 5)
             if trace:
                 assert trace.completed == {"background", "active"} and not trace.errors and trace.presented, (trace.completed, trace.errors, trace.presented)
+                assert trace.guard_overlap_blocked, "the cross-tab attachment was not tested during the popup guard"
                 trace.dump()
             document_peer_control(call, peer_url)
         except Exception:
