@@ -7,6 +7,8 @@ pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod resolution;
+#[cfg(all(windows, windows_agent_browser_reviewed))]
+pub(crate) mod windows;
 
 use std::sync::Arc;
 

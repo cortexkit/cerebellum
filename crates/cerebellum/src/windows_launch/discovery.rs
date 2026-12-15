@@ -66,6 +66,8 @@ pub struct VerifiedSignature {
 #[derive(Debug)]
 pub struct DiscoveryRoots {
     roots: [(RootKind, Option<PathBuf>); 3],
+    #[cfg(test)]
+    signature_reading: Option<fn(&HeldExecutable) -> SignatureStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,7 +207,22 @@ impl DiscoveryRoots {
                 (RootKind::ProgramFilesX86, program_files_x86),
                 (RootKind::LocalAppData, local_app_data),
             ],
+            #[cfg(test)]
+            signature_reading: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_signature_reading(
+        mut self,
+        read: fn(&HeldExecutable) -> SignatureStatus,
+    ) -> Self {
+        self.signature_reading = Some(read);
+        self
+    }
+
+    pub(crate) fn all_roots_known(&self) -> bool {
+        self.roots.iter().all(|(_, path)| path.is_some())
     }
 
     /// Read the roots from the shell's known-folder table, not from environment
@@ -236,7 +253,13 @@ impl DiscoveryRoots {
             .unwrap_or(CHROME_PUBLISHER);
         let (candidate, skipped) =
             self.select(config.executable_path.as_deref(), native, |held| {
-                let signature = check_signature(held.read_signature_status(), publisher)?;
+                #[cfg(test)]
+                let reading = self
+                    .signature_reading
+                    .map_or_else(|| held.read_signature_status(), |read| read(&held));
+                #[cfg(not(test))]
+                let reading = held.read_signature_status();
+                let signature = check_signature(reading, publisher)?;
                 let image_id =
                     file_identity(held.image()).map_err(|_| IdentityCheck::PathUnstable)?;
                 let image_sha256 = image_sha256(held.image()).map_err(|_| IdentityCheck::Digest)?;

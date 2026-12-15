@@ -71,8 +71,40 @@ pub(crate) async fn detect_macos(choice: DetectionChoice, config: &BrowserConfig
     .await
 }
 
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
+pub(crate) async fn detect_windows(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
+    #[cfg(windows_agent_browser_reviewed)]
+    {
+        detect(
+            choice,
+            config,
+            |product, _| {
+                let roots = crate::windows_launch::discovery::DiscoveryRoots::from_known_folders();
+                super::windows::resolve(&roots, product)
+            },
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+    #[cfg(not(windows_agent_browser_reviewed))]
+    {
+        let _ = config;
+        match choice {
+            DetectionChoice::Disabled => Detection::Off,
+            DetectionChoice::Automatic { .. } => Detection::Unsupported,
+        }
+    }
+}
+
 #[cfg_attr(
-    not(any(test, target_os = "linux", target_os = "macos")),
+    not(any(
+        test,
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, windows_agent_browser_reviewed)
+    )),
     expect(dead_code, reason = "settings cutover")
 )]
 pub(crate) async fn detect<T: Send + 'static>(

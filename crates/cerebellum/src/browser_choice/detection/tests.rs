@@ -27,6 +27,21 @@ fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
     pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_disabled_is_off_and_unadmitted_automatic_is_unsupported() {
+    let config = BrowserTiming::default().into_pathless_config();
+    assert_eq!(
+        poll_once(detect_windows(DetectionChoice::Disabled, &config)),
+        Poll::Ready(Detection::Off)
+    );
+    #[cfg(not(windows_agent_browser_reviewed))]
+    assert_eq!(
+        poll_once(detect_windows(automatic(), &config)),
+        Poll::Ready(Detection::Unsupported)
+    );
+}
+
 #[tokio::test]
 async fn disabled_precedes_build_support_and_unsupported_never_probes() {
     static WORKERS: ResolutionWorkers = ResolutionWorkers::new();
