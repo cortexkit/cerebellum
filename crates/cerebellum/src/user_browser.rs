@@ -1408,7 +1408,7 @@ async fn invoke(
                         reply["remedy"] = observer::unavailable(Some(problem))["remedy"].clone();
                     }
                 }
-                if reply["reason"] == "navigation_blocked" {
+                if navigation_guard::is_blocked(&reply) {
                     navigation_guard::blocked_reply(&mut reply, &detail)?;
                 }
             }

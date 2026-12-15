@@ -9,7 +9,7 @@ import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
 import { FOCUS_EMULATION, FRAME_INPUT_METHODS, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, watchNetwork } from "./settle.mjs";
-import { NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
+import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
 
 const routeKey = route => `${route.channel}:${route.epoch}`;
@@ -521,7 +521,7 @@ export class Agent {
       this.settleClickNavigation(state, false);
       await this.releaseHeld(state);
       try { if (!state.cancelled) await this.finishNavigation(state, state.input || state.navigationDispatched); }
-      catch (guardError) { if (guardError.reason === "navigation_blocked") error = guardError; }
+      catch (guardError) { if (isNavigationBlock(guardError.reason)) error = guardError; }
       if (error instanceof Refusal) {
         if (state.input) error.detail.input_dispatched = true;
         if (state.downloadObservation) error.detail.download_observation = state.downloadObservation;

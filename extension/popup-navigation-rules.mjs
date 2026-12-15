@@ -1,4 +1,5 @@
 import { Refusal } from "./errors.mjs";
+import { domainAllow, EXACT_GRANT_PRIORITY, publicSiteRules } from "./dnr-grants.mjs";
 
 const unavailable = () => new Refusal("cdp_error", "reload the CortexKit extension in chrome://extensions and read again");
 export const navigationGuardBusy = () => new Refusal("navigation_guard_busy",
@@ -66,9 +67,11 @@ class Scope {
     this.changed = Promise.withResolvers();
     this.until = 0;
     this.origins = exactOrigins(policy.origins);
+    this.domains = [...new Set(policy.domains)];
+    this.publicSites = policy.public_sites;
     // A granted popup can immediately initiate a new navigation without a
     // debugger attached to its tab. Guard its host before the opener can run.
-    this.hosts = new Set(this.origins.map(webHost));
+    this.hosts = new Set([...this.origins.map(webHost), ...this.domains]);
     this.ids = [];
     this.pending = owner.ready;
   }
@@ -95,9 +98,24 @@ class Scope {
         const host = webHost(frame.url);
         if (host) this.hosts.add(host);
       }
-      const count = this.origins.length + 1;
+      const { templates, initiators } = this.publicSites ? publicSiteRules(this.publicSites) : { templates: [], initiators: [] };
+      for (const host of initiators) this.hosts.add(host);
+      if (this.domains.length) templates.push(domainAllow(this.domains));
+      this.allowsAndExceptions = [...templates, ...this.origins.map(origin => ({
+        priority: EXACT_GRANT_PRIORITY, action: { type: "allow" },
+        condition: { urlFilter: `|${origin}/`, isUrlFilterCaseSensitive: true },
+      }))];
+      const count = this.allowsAndExceptions.length + 1;
       const limit = api.MAX_NUMBER_OF_SESSION_RULES;
       if (!Number.isSafeInteger(limit) || existing.length + count > limit) throw unavailable();
+      const filters = [...new Set(templates.map(rule => rule.condition.regexFilter).filter(Boolean))];
+      if (filters.length) {
+        const regexCount = [...existing, ...templates].filter(rule => rule.condition.regexFilter).length;
+        const regexLimit = api.MAX_NUMBER_OF_REGEX_RULES;
+        if (!Number.isSafeInteger(regexLimit) || regexCount > regexLimit) throw unavailable();
+        const support = await Promise.all(filters.map(regex => api.isRegexSupported({ regex, isCaseSensitive: true })));
+        if (support.some(result => result.isSupported !== true)) throw unavailable();
+      }
       const used = new Set(existing.map(rule => rule.id));
       for (let id = 1; this.ids.length < count; id++) if (!used.has(id)) this.ids.push(id);
       await this.update();
@@ -118,12 +136,9 @@ class Scope {
       initiatorDomains: [...this.hosts].sort(), resourceTypes: ["main_frame", "sub_frame"],
       ...(this.excludedTabIds.length ? { excludedTabIds: this.excludedTabIds } : {}),
     };
-    // Allow only explicit HTTP(S) origins. The start anchor plus slash after
-    // authority excludes other schemes, subdomains and non-granted ports.
-    // Domain and public-suffix grants do not become broader DNR allow rules.
     const addRules = [{ id: this.ids[0], priority: 1, action: { type: "block" }, condition },
-      ...this.origins.map((origin, i) => ({ id: this.ids[i + 1], priority: 2, action: { type: "allow" },
-        condition: { ...condition, urlFilter: `|${origin}/`, isUrlFilterCaseSensitive: true } }))];
+      ...this.allowsAndExceptions.map((rule, i) => ({ ...rule, id: this.ids[i + 1],
+        condition: { ...condition, ...rule.condition } }))];
     await this.owner.api.updateSessionRules({ removeRuleIds: this.ids, addRules });
   }
 

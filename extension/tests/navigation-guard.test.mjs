@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { publicSiteRules } from "../dnr-grants.mjs";
 import { navigationMatcher, webOrigin } from "../navigation-guard.mjs";
 import { BrowserEvents } from "../events.mjs";
 import { PopupNavigationRules } from "../popup-navigation-rules.mjs";
@@ -91,14 +92,13 @@ test("pre-request popup rules are installed before input and cover settle", asyn
     return get(id);
   };
   await f.run({ ...f.input(epoch), navigation_guard: {
-    ...policy, origins: [...policy.origins, "http://127.0.0.1:8080", "https://*.example.net"], domains: ["granted.example"],
-    public_sites: { rules: "com\n", excluded_suffixes: [] },
+    ...policy, origins: [...policy.origins, "http://127.0.0.1:8080", "https://*.example.net"],
   } });
   const condition = { initiatorDomains: ["127.0.0.1", "example.com"], resourceTypes: ["main_frame", "sub_frame"], excludedTabIds: [1, 3] };
   assert.deepEqual(rulesDuringInput, [
     { id: 1, priority: 1, action: { type: "block" }, condition },
-    { id: 2, priority: 2, action: { type: "allow" }, condition: { ...condition, urlFilter: "|https://example.com/", isUrlFilterCaseSensitive: true } },
-    { id: 3, priority: 2, action: { type: "allow" }, condition: { ...condition, urlFilter: "|http://127.0.0.1:8080/", isUrlFilterCaseSensitive: true } },
+    { id: 2, priority: 6, action: { type: "allow" }, condition: { ...condition, urlFilter: "|https://example.com/", isUrlFilterCaseSensitive: true } },
+    { id: 3, priority: 6, action: { type: "allow" }, condition: { ...condition, urlFilter: "|http://127.0.0.1:8080/", isUrlFilterCaseSensitive: true } },
   ]);
   assert.deepEqual(rulesDuringSettle, rulesDuringInput);
   assert.deepEqual(await dnr.getSessionRules(), []);
@@ -147,14 +147,14 @@ test("a granted document host joins the popup scope before its request continues
   f.chrome.debugger.sendCommand = async (target, method, params) => {
     if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
       f.chrome.debugger.onEvent.emit(target, "Fetch.requestPaused", {
-        requestId: "new-document", request: { url: "https://granted.example/" }, resourceType: "Document",
+        requestId: "new-document", request: { url: "https://sub.granted.example/" }, resourceType: "Document",
       });
     }
     if (method === "Fetch.continueRequest" && params.requestId === "new-document") continuedWith = await f.chrome.declarativeNetRequest.getSessionRules();
     return send(target, method, params);
   };
   await f.run({ ...f.input(epoch), navigation_guard: { ...policy, domains: ["granted.example"] } });
-  assert.deepEqual(continuedWith.find(rule => rule.action.type === "block").condition.initiatorDomains, ["example.com", "granted.example"]);
+  assert.deepEqual(continuedWith.find(rule => rule.action.type === "block").condition.initiatorDomains, ["example.com", "granted.example", "sub.granted.example"]);
   assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), []);
 });
 
@@ -165,14 +165,14 @@ test("if Chrome declines a scope update the paused document is failed and existi
   const dnr = f.chrome.declarativeNetRequest;
   const update = dnr.updateSessionRules;
   dnr.updateSessionRules = async change => {
-    if (change.addRules?.[0].condition.initiatorDomains.includes("granted.example")) throw new Error("rule update rejected");
+    if (change.addRules?.[0].condition.initiatorDomains.includes("sub.granted.example")) throw new Error("rule update rejected");
     return update(change);
   };
   const send = f.chrome.debugger.sendCommand;
   f.chrome.debugger.sendCommand = (target, method, params) => {
     if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
       f.chrome.debugger.onEvent.emit(target, "Fetch.requestPaused", {
-        requestId: "uncovered-initiator", request: { url: "https://granted.example/" }, resourceType: "Document",
+        requestId: "uncovered-initiator", request: { url: "https://sub.granted.example/" }, resourceType: "Document",
       });
     }
     return send(target, method, params);
@@ -195,6 +195,80 @@ test("the grant matcher uses exact origins, HTTPS domain boundaries and listed p
   for (const url of ["https://badapproved.example", "http://sub.approved.example", "https://approved.example:8080", "https://approved.example.evil", "http://localhost", "http://x.local", "http://x.corp", "http://0x7f000001", "http://192.168.1.1", "http://[::1]", "http://2130706433", "http://printer", "https://co.uk", "https://github.io", "https://a.ck", "https://example.com:8080"]) {
     assert.equal(allows(url), false, url);
   }
+});
+
+test("a predicted link can redirect to a domain-granted HTTPS host", async () => {
+  const { chrome } = await setup();
+  const scope = await new PopupNavigationRules(chrome).reserve(2, {
+    ...policy, origins: [...policy.origins, "https://login.example.net"], domains: ["example.net"],
+  });
+  try {
+    await scope.arm();
+    const rules = await chrome.declarativeNetRequest.getSessionRules();
+    const destination = new URL("https://accounts.example.net/welcome");
+    assert.ok(rules.some(({ action, condition }) => action.type === "allow"
+      && condition.requestDomains?.some(domain => destination.hostname.endsWith(`.${domain}`))
+      && new RegExp(condition.regexFilter).test(destination.href)), "DNR must allow the granted redirect");
+    const filter = new RegExp(rules.find(rule => rule.condition.requestDomains?.includes("example.net")).condition.regexFilter);
+    for (const url of ["http://accounts.example.net/", "https://accounts.example.net:9443/", "https://accounts.example.net./"]) {
+      assert.equal(filter.test(url), false, url);
+    }
+  } finally { await scope.close(); }
+});
+
+test("the grouped public-site rules agree with Fetch on exact, wildcard and exception suffixes", () => {
+  const rules = "com\nuk\nco.uk\nio\ngithub.io\nck\n*.ck\n!www.ck\njp\n*.kawasaki.jp\n!city.kawasaki.jp\ncompute.example.com\nxn--p1ai\n";
+  const sites = { rules, excluded_suffixes: ["local", "localhost", "corp", "excluded.com"] };
+  const covered = navigationMatcher({ origins: [], domains: [], public_sites: sites });
+  const { templates } = publicSiteRules(sites);
+  assert.ok(templates.length < 1000, "even if every rule were a regex, it must fit Chrome's quota");
+  const compiled = templates.map(({ priority, action, condition }) => ({
+    priority, allow: action.type === "allow", pattern: condition.regexFilter && new RegExp(condition.regexFilter),
+    domains: condition.requestDomains && new Set(condition.requestDomains),
+  })).sort((a, b) => b.priority - a.priority);
+  const compare = value => {
+    const url = new URL(value);
+    const labels = url.hostname.replace(/\.$/, "").split(".");
+    const suffixes = labels.map((_, i) => labels.slice(i).join("."));
+    const match = compiled.find(({ pattern, domains }) => (!pattern || pattern.test(url.href))
+      && (!domains || suffixes.some(suffix => domains.has(suffix))));
+    assert.equal(match?.allow ?? false, covered(url), url.href);
+  };
+  for (const row of rules.split(/\r?\n/).filter(line => line && !line.startsWith("//"))) {
+    const bare = row.replace(/^!|^\*\./, "");
+    for (const host of [bare, `a.${bare}`, `b.a.${bare}`]) compare(`https://${host}/`);
+  }
+  for (const authority of ["example.com.", "example.com:901", "not.excluded.com", "nas.corp", "k.invalid",
+    "127.0.0.1", "127.1", "0x7f000001", "[::1]", "a.-dash.com", "dash-.com", "empty..com", "_bad.com", `${"a".repeat(64)}.com`]) {
+    compare(`http://${authority}/`);
+  }
+});
+
+test("an unsupported public-site regex refuses before rule installation or input", async () => {
+  const f = await setup();
+  const epoch = (await f.fresh()).interaction_epoch;
+  f.chrome.declarativeNetRequest.isRegexSupported = async () => ({ isSupported: false });
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: {
+    ...policy, public_sites: { rules: "com\n", excluded_suffixes: [] },
+  } }), { reason: "cdp_error" });
+  assert.ok(!f.chrome.calls.some(call => call[2] === "Input.dispatchMouseEvent"));
+  assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), []);
+});
+
+test("a client-blocked granted navigation does not ask for another grant", async () => {
+  const f = await setup();
+  f.chrome.tabData.get(2).status = "complete";
+  const epoch = (await f.fresh()).interaction_epoch;
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+      f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 2, url: "https://login.example.net/private", error: "net::ERR_BLOCKED_BY_CLIENT" });
+    }
+    return send(target, method, params);
+  };
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: { ...policy, domains: ["example.net"] } }),
+    error => error.reason === "granted_navigation_blocked" && error.detail.origin === "https://login.example.net"
+      && error.detail.remedy.includes("hand the tab over") && error.detail.input_dispatched === true);
 });
 
 for (const child of [false, true]) {

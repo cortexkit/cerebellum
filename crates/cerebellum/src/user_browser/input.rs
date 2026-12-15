@@ -14,7 +14,7 @@ pub(super) async fn input(
     let result = input_inner(context, tab, action, args, current, &mut text_attempted).await;
     result.map_err(|mut reply| {
         if action == "type" && !text_attempted && reply["input_dispatched"] == true
-            && reply["reason"] != "navigation_blocked"
+            && !navigation_guard::is_blocked(&reply)
         {
             // Focus and caret events can affect the page, but they do not send
             // the requested text. Do not discourage a retry as if insertion ran.

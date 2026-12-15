@@ -292,13 +292,18 @@ The extension enables request-stage CDP `Fetch` for `Document` on that tab
 and its iframe targets before dispatch. Each redirect hop is checked
 independently. On cancellation the guard fails paused requests it has not
 already approved until the debugger detaches, without waiting for settle.
-Revision 16 also installs Chrome session rules for popup and frame document
-requests during the plan. They exclude the other tabs already open, match
-initiator hosts from the tab's frame inventory and continued document requests,
-and allow only explicit granted origins. A Chrome rule block need not report
-the blocked URL to the extension. The reply reports `navigation_settled`; a
-confirmed debugger block instead refuses with `navigation_blocked` and the
-target's HTTP(S) `origin`, never its URL path.
+Revision 17 also installs Chrome session rules for popup and frame document
+requests. They exclude the other tabs already open and match initiator hosts
+from the tab's frame inventory, granted hosts and continued document requests.
+The rules allow exact origins, HTTPS domain grants and sites covered by the
+pinned public suffix rules when a public-sites grant applies. Their five-second
+input activation window does not require the debugger to stay attached. An
+identical plan can reuse the rules; a different one waits for Chrome to confirm
+removal, or refuses with `navigation_guard_busy` at its deadline.
+A Chrome rule block need not report the blocked URL to the extension. The reply
+reports `navigation_settled`; a detected block instead refuses with
+`navigation_blocked` or, for a covered destination blocked by Chrome,
+`granted_navigation_blocked`, and the target's HTTP(S) `origin`, never its path.
 
 `Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved

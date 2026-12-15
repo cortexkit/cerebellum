@@ -22,10 +22,11 @@ browser, and vice versa. During input or navigation and until the page and its
 network traffic quiet down or the wait times out, the guard blocks page, frame,
 and popup navigations to unapproved sites, including redirects. Popup rules match
 the request initiator's host against the agent-controlled page, its frames and
-the hosts of exact granted origins (including their subdomains), not against a
-specific opener. They only allow
-exact granted origins: destinations covered only by a domain or public-site
-grant can still be blocked. Other tabs
+the granted hosts (including subdomains), not against a specific opener. The
+rules allow exact granted origins, HTTPS destinations covered by a domain
+grant, and destinations covered by an all-public-sites grant where one exists.
+If the guard still blocks an approved site, the agent can ask you to open the
+page and hand over the tab instead of requesting the same grant. Other tabs
 already open when the guard starts are excluded. For that brief window a new
 tab you open from any of those hosts can be affected too. The popup rules stay
 armed after the debugger detaches, for about five seconds from the agent's
@@ -34,8 +35,11 @@ The guard does not cover popup requests for which Chrome reports no matching
 initiator, prerendering, fetch, XHR, beacons, or images. On cancellation the guard
 rejects debugger-paused navigations still waiting for its approval before
 detaching. After detach, only loads matched by the remaining popup rules are
-stopped. Reading or acting
-on the resulting page or frame still requires its site's permission.
+stopped. Reading or acting on the resulting page or frame still requires its
+site's permission. If a public DNS name resolves to a private or loopback
+address, the request can still reach it (including through DNS rebinding).
+The connected-address check for all-public-sites access refuses reads or input
+after the document loads; it cannot protect the request itself.
 
 If Chrome prompts after you update the extension, open **`chrome://extensions`**
 and accept the permission once. Chrome needs it to block unapproved requests

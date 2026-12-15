@@ -4,6 +4,8 @@ const fields = (value, names) => value && typeof value === "object" && !Array.is
   && Object.keys(value).every(key => names.includes(key));
 const strings = value => Array.isArray(value) && value.every(item => typeof item === "string" && item.length <= 512);
 const suffixOf = (host, suffix) => host === suffix || host.endsWith(`.${suffix}`);
+export const isNavigationBlock = reason => ["navigation_blocked", "granted_navigation_blocked"].includes(reason);
+const GRANTED_BLOCK_REMEDY = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then read the tab again.";
 
 export function validateNavigationPolicy(policy) {
   const pub = policy?.public_sites;
@@ -93,7 +95,9 @@ export class NavigationGuard {
       // the denied origin so an unobservable Chrome error page does not hide
       // the block. Chrome's error does not identify which rule blocked it.
       const destination = webOrigin(url);
-      if (destination && !this.covered(destination)) this.blocked ??= destination.origin;
+      if (!destination) return;
+      if (this.covered(destination)) this.grantedBlocked ??= destination.origin;
+      else this.blocked ??= destination.origin;
     };
     chrome.debugger.onEvent.addListener(this.listener);
     chrome.webNavigation.onErrorOccurred.addListener(this.navigationError);
@@ -121,6 +125,7 @@ export class NavigationGuard {
 
   check(navigationDispatched = false) {
     if (this.blocked) throw new Refusal("navigation_blocked", "read again", { origin: this.blocked, navigation_dispatched: navigationDispatched });
+    if (this.grantedBlocked) throw new Refusal("granted_navigation_blocked", GRANTED_BLOCK_REMEDY, { origin: this.grantedBlocked, navigation_dispatched: navigationDispatched });
     if (this.failed) throw new Refusal("cdp_error");
   }
 

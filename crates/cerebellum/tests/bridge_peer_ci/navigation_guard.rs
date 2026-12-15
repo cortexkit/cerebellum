@@ -55,10 +55,17 @@ pub(super) async fn blocks_unapproved_document_requests(
     // then a guarded Page.navigate. The adapter test checks that routing;
     // this fixture checks the same sequence against a real redirect response.
     let new_tab = open(bridge).await;
+    // Load the pinned public-site rules in real Chrome as well. A loopback
+    // destination is not covered even when all public sites are approved.
+    let mut public_guard = guard.clone();
+    public_guard["public_sites"] = json!({
+        "rules": include_str!("../../resources/public_suffix_list.dat"),
+        "excluded_suffixes": ["localhost", "local", "corp"],
+    });
     let hop = invoke(
         bridge,
         json!({
-            "version":2,"action":"cdp","tab":new_tab,"navigation_guard":guard,
+            "version":2,"action":"cdp","tab":new_tab,"navigation_guard":public_guard,
             "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/new-tab-redirect")}}]
         }),
     )

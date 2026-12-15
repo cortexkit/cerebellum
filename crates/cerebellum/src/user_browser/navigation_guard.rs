@@ -3,6 +3,7 @@ use crate::agent_grants::{BrowserTarget, GrantDemand, GrantSubject};
 use crate::browser_standing_grants::{StandingSubject, NON_PUBLIC_DNS_SUFFIXES};
 
 const BLOCKED_REMEDY: &str = "Chrome blocked navigation to this site before sending the request. Ask the person to approve the site, then read the tab again before retrying.";
+const GRANTED_BLOCK_REMEDY: &str = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then read the tab again.";
 
 #[derive(serde::Serialize)]
 pub(super) struct Policy {
@@ -123,19 +124,32 @@ impl Context<'_> {
 }
 
 pub(super) fn blocked_reply(reply: &mut Value, detail: &Value) -> Result<(), Value> {
+    let reason = reply["reason"].as_str().unwrap_or("navigation_blocked");
     let origin = detail["origin"]
         .as_str()
         .filter(|site| site.len() <= 512)
         .and_then(crate::classification::canonical_grant_origin)
-        .ok_or_else(|| protocol_field_error("navigation_blocked", "origin"))?;
+        .ok_or_else(|| protocol_field_error(reason, "origin"))?;
+    let remedy = if reason == "granted_navigation_blocked" {
+        GRANTED_BLOCK_REMEDY
+    } else {
+        BLOCKED_REMEDY
+    };
     reply["detail"] = json!({"attempted_origin":origin});
-    reply["remedy"] = json!(BLOCKED_REMEDY);
+    reply["remedy"] = json!(remedy);
     mark_effect(reply, detail["navigation_dispatched"] == true);
     Ok(())
 }
 
+pub(super) fn is_blocked(reply: &Value) -> bool {
+    matches!(
+        reply["reason"].as_str(),
+        Some("navigation_blocked" | "granted_navigation_blocked")
+    )
+}
+
 pub(super) fn mark_effect(reply: &mut Value, navigation_dispatched: bool) {
-    if reply["reason"] == "navigation_blocked" {
+    if is_blocked(reply) {
         reply["effect_status"] = json!(
             if navigation_dispatched || reply["input_dispatched"] == true {
                 "effect_indeterminate"

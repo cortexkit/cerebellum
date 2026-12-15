@@ -56,6 +56,8 @@ export function fakeChrome() {
     clearSession() { for (const key of Object.keys(store)) delete store[key]; },
     permissions: { async contains(options) { calls.push(["hostPermission", options]); return true; } },
     declarativeNetRequest: {
+      MAX_NUMBER_OF_REGEX_RULES: 1000,
+      async isRegexSupported({ regex }) { new RegExp(regex); return { isSupported: true }; },
       MAX_NUMBER_OF_SESSION_RULES: 5000,
       async getSessionRules() { return structuredClone([...sessionRules.values()]); },
       async updateSessionRules({ removeRuleIds = [], addRules = [] }) {
