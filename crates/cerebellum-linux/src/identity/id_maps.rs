@@ -1,9 +1,11 @@
 use super::{fs, AppIdentityUnproven, Refusal};
 
-pub(super) fn check_initial_id_maps() -> Result<(), Refusal> {
+pub(super) fn with_initial_id_maps<T>(
+    read: impl FnOnce(&[u8], &[u8]) -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
     let uid_map = fs::read("/proc/self/uid_map").map_err(|_| AppIdentityUnproven)?;
     let gid_map = fs::read("/proc/self/gid_map").map_err(|_| AppIdentityUnproven)?;
-    check_id_maps(&uid_map, &gid_map)
+    read(&uid_map, &gid_map)
 }
 
 pub(super) fn check_id_maps(uid_map: &[u8], gid_map: &[u8]) -> Result<(), Refusal> {

@@ -149,6 +149,10 @@ impl<'a> DpkgStatus<'a> {
     }
 
     fn package_status(&self, package: &str) -> Result<DpkgPackageStatus, Refusal> {
+        // An empty status file could be truncated. It cannot establish absence.
+        if self.0.is_empty() {
+            return Err(AppIdentityUnproven);
+        }
         let mut installed = false;
         for (&(name, _), status) in &self.0 {
             let absent = dpkg_reports_absent(status)?;
@@ -208,7 +212,6 @@ mod tests {
 
     #[test]
     fn absence_needs_no_negative_package_row() {
-        assert_eq!(chromium_status(""), Ok(DpkgPackageStatus::NotInstalled));
         assert_eq!(
             chromium_status(
                 "Package: chromium-browser\nArchitecture: amd64\nStatus: install ok installed\n"
@@ -221,6 +224,17 @@ mod tests {
             ),
             Ok(DpkgPackageStatus::NotInstalled)
         );
+    }
+
+    #[test]
+    fn zero_entry_inventory_is_indeterminate() {
+        for inventory in ["", "\n\n", "\n\n\n\n"] {
+            assert_eq!(
+                chromium_status(inventory),
+                Err(AppIdentityUnproven),
+                "{inventory:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use super::{id_maps::check_id_maps, *};
+use super::*;
 use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::process::{Child, Command};
@@ -62,7 +62,7 @@ fn procfs_reads_nstgid_without_accepting_a_missing_or_ambiguous_field() {
 #[test]
 fn identity_reader_requires_both_initial_namespace_id_maps() {
     let initial = b"         0          0 4294967295\n";
-    assert!(check_id_maps(initial, initial).is_ok());
+    assert!(IdentityReader::with_id_maps(initial, initial).is_ok());
     for other in [
         b"0 1000 1\n".as_slice(),
         b"0 0 4294967294\n",
@@ -71,11 +71,11 @@ fn identity_reader_requires_both_initial_namespace_id_maps() {
         b"",
     ] {
         assert!(matches!(
-            check_id_maps(other, initial),
+            IdentityReader::with_id_maps(other, initial),
             Err(AppIdentityUnproven)
         ));
         assert!(matches!(
-            check_id_maps(initial, other),
+            IdentityReader::with_id_maps(initial, other),
             Err(AppIdentityUnproven)
         ));
     }

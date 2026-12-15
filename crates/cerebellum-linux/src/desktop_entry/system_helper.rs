@@ -34,7 +34,7 @@ pub fn read_system_helper_until(
 /// Read a package's status without opening its executable or consulting rpm.
 /// A readable inventory can establish absence even when it has no row for the package.
 pub fn read_dpkg_package_status(package: &str) -> Result<DpkgPackageStatus, Refusal> {
-    check_initial_id_maps()?;
+    with_initial_id_maps(check_id_maps)?;
     let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
     packages::read_dpkg_package_status_at(&root, package)
 }

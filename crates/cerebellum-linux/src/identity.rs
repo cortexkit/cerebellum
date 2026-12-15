@@ -27,7 +27,7 @@ mod packages;
 #[cfg(test)]
 mod tests;
 
-use id_maps::check_initial_id_maps;
+use id_maps::{check_id_maps, with_initial_id_maps};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -114,7 +114,11 @@ impl IdentityReader {
     /// Create independent digest and package caches. An attempt can use its
     /// own reader when it cannot wait for an outstanding shared read.
     pub fn new() -> Result<Self, Refusal> {
-        check_initial_id_maps()?;
+        with_initial_id_maps(Self::with_id_maps)
+    }
+
+    fn with_id_maps(uid_map: &[u8], gid_map: &[u8]) -> Result<Self, Refusal> {
+        check_id_maps(uid_map, gid_map)?;
         Ok(Self {
             digests: Mutex::default(),
             packages: Mutex::default(),

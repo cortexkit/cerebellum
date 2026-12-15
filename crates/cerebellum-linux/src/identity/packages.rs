@@ -4,6 +4,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 mod dpkg_status;
+#[cfg(test)]
+mod lookup_tests;
 pub(super) use dpkg_status::read_dpkg_package_status_at;
 pub use dpkg_status::DpkgPackageStatus;
 use dpkg_status::{DpkgInventory, DpkgStatus};
@@ -414,6 +416,8 @@ fn verify_rpm_install(
 }
 
 fn rpm_database(root: &File) -> Result<Option<PathBuf>, Refusal> {
+    #[cfg(test)]
+    lookup_tests::RPM_DATABASE_PROBES.set(lookup_tests::RPM_DATABASE_PROBES.get() + 1);
     let mut selected = None;
     for path in RPM_DBS.map(PathBuf::from) {
         let Some(directory) = optional_owned(root, &path)? else {
