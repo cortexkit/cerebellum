@@ -1,4 +1,5 @@
 import { bounded, DEADLINES, Refusal } from "./errors.mjs";
+import { NavigationBlock } from "./navigation-guard.mjs";
 import { EXTENSION_REVISION } from "./revision.mjs";
 
 export const NATIVE_HOST = "com.cortexkit.cerebellum";
@@ -150,6 +151,7 @@ export class NativeBridge {
     if (entry.state) entry.state.cancelled = true;
     try {
       await this.cleanup(entry);
+      if (error instanceof NavigationBlock) error = await error.report();
       // Every refusal carries the contract revision, so cerebellum can tell a
       // refusal from a mismatched extension apart from an ordinary one.
       this.post(entry, { type: "refused", reason: JSON.stringify({ reason: error.reason ?? "extension_error", ...(error.detail ?? { remedy: "read again" }), extension_revision: EXTENSION_REVISION }), input_dispatched: entry.state?.input ?? false, detached: error.detached !== false });

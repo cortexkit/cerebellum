@@ -304,14 +304,19 @@ grants. The five-second input activation window does not require the debugger
 to stay attached. Reuse requires the same policy and tab and frame inventory,
 including Agent group membership. Otherwise the plan waits for Chrome to
 confirm removal, or refuses with `navigation_guard_busy` at its deadline.
+The extension refuses if a required web initiator cannot be represented as a
+Chrome rule key. If a group change is observed after inventory, the extension
+refreshes the rules and rechecks input before dispatch.
 A Chrome rule block need not report the blocked URL to the extension. When
 Chrome identifies a new navigation target from the guarded tab or a related
 popup, its blocked-client errors can also inform the current plan. Errors in
 teardown or between plans can go unreported while the rules are still active.
 Chrome does not identify which rule or extension generated such an error. The reply
 reports `navigation_settled`; a detected block instead refuses with
-`navigation_blocked` or, for a covered destination blocked by Chrome,
-`granted_navigation_blocked`, and the target's HTTP(S) `origin`, never its path.
+`navigation_blocked`. Only if the route holds the tab's claim and the tab is
+still handed over in the Agent group does the refusal include its HTTP(S)
+`origin` (never its path) or use `granted_navigation_blocked` for a covered
+destination Chrome blocked.
 
 `Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved

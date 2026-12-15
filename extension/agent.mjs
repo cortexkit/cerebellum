@@ -533,6 +533,20 @@ export class Agent {
     }
   }
 
+  captureNavigationCustody(state, tabId) {
+    const record = this.tabs.tabs.get(tabId);
+    const group = this.tabs.group;
+    const stillHeld = () => this.connectionEpoch === state.epoch && this.tabs.group === group
+      && this.tabs.tabs.get(tabId) === record && this.claims.get(tabId) === state.route;
+    if (!record || !group || !stillHeld()) return null;
+    return async () => {
+      if (!stillHeld()) return false;
+      try { await bounded(this.tabs.eligible(tabId), "cancel"); }
+      catch { return false; }
+      return stillHeld();
+    };
+  }
+
   async startNavigation(state) {
     const policy = state.plan.navigation_guard;
     if (!policy || state.navigationGuard) return;
@@ -554,7 +568,8 @@ export class Agent {
         } finally { delete state.cancelWait; }
       }, this.tabs.group?.id);
       try { this.alive(state); } catch (error) { await popups.release(); throw error; }
-      state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, popups);
+      state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, popups,
+        tabId => this.captureNavigationCustody(state, tabId));
       state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await popups.arm();
       await state.frames.guardNavigations(state.navigationGuard);
@@ -589,6 +604,20 @@ export class Agent {
       })();
     }
     return state.navigationFinish;
+  }
+
+  async checkNavigationBaseline(state, target) {
+    if (Number.isSafeInteger(state.plan.interaction_epoch)) {
+      await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
+    } else {
+      // Only an openerless agent-created blank tab may navigate without observation:
+      // HTTP host permissions alone do not guarantee script access there.
+      const tree = await bounded(this.chrome.debugger.sendCommand(target, "Page.getFrameTree", {}), "reply");
+      await this.guard(state);
+      if (this.blankNavigations.get(state.tabId) !== state.route || this.tabs.tabs.get(state.tabId)?.kind !== "opened" || tree.frameTree?.frame?.url !== "about:blank") throw observerUnavailable();
+    }
+    await this.guard(state);
+    if (Number.isSafeInteger(state.plan.interaction_epoch) && state.plan.observer_continuity !== this.epochs.record(state.tabId).continuity) throw observerUnavailable();
   }
 
   async runCommands(state) {
@@ -671,18 +700,7 @@ export class Agent {
         await this.guard(state);
         if (kind === "input" && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
         if (kind === "input" && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
-        if (kind === "navigate") {
-          if (Number.isSafeInteger(state.plan.interaction_epoch)) await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
-          else {
-            // Only an openerless agent-created blank tab may navigate without observation:
-            // HTTP host permissions alone do not guarantee script access there.
-            const tree = await bounded(this.chrome.debugger.sendCommand(target, "Page.getFrameTree", {}), "reply");
-            await this.guard(state);
-            if (this.blankNavigations.get(state.tabId) !== state.route || this.tabs.tabs.get(state.tabId)?.kind !== "opened" || tree.frameTree?.frame?.url !== "about:blank") throw observerUnavailable();
-          }
-          await this.guard(state);
-          if (Number.isSafeInteger(state.plan.interaction_epoch) && state.plan.observer_continuity !== this.epochs.record(state.tabId).continuity) throw observerUnavailable();
-        }
+        if (kind === "navigate") await this.checkNavigationBaseline(state, target);
         if (state.plan.navigation_guard && !state.navigationGuard && (kind === "input" || kind === "navigate")) {
           await this.startNavigation(state);
           if (scope) await state.frames.resolve(command);
@@ -695,18 +713,39 @@ export class Agent {
             await this.guard(state);
           }
         }
+        const popups = (kind === "input" || kind === "navigate") && state.navigationGuard?.popups;
+        const { clickTarget, ...mouseParams } = command.method === "Input.dispatchMouseEvent" ? command.params : {};
+        do {
+          if (popups && !popups.isCurrent()) {
+            const remaining = Math.floor(state.replyDeadline - performance.now());
+            if (remaining <= 0) throw navigationGuardBusy();
+            await bounded(popups.rearm(), "reply", remaining);
+            if (scope) await state.frames.resolve(planned);
+            if (kind === "navigate") await this.checkNavigationBaseline(state, target);
+            else {
+              await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
+              await this.guard(state);
+            }
+          }
+          state.navigationGuard?.check(state.navigationDispatched);
+          if (clickTarget) {
+            const { mappings } = await state.frames.read();
+            await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
+          }
+          if (popups || clickTarget) {
+            this.alive(state);
+            if (this.claims.get(state.tabId) !== state.route) throw new Refusal(clickTarget ? "interaction_epoch_changed" : "tab_not_claimed");
+            if (Number.isSafeInteger(state.plan.interaction_epoch)) {
+              const record = this.epochs.record(state.tabId);
+              if (record.epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+              if (record.continuity !== state.plan.observer_continuity) throw observerUnavailable();
+            }
+          }
+          // Check without a round trip after the renderer comparison. If we
+          // need to refresh Chrome's rules, run the hit test again afterward.
+        } while (popups && !popups.isCurrent());
         state.navigationGuard?.check(state.navigationDispatched);
-        if (command.method === "Input.dispatchMouseEvent" && command.params.clickTarget) {
-          const { clickTarget, ...params } = command.params;
-          const { mappings } = await state.frames.read();
-          await new FrameGeometry(state.frames, mappings).hit({ x: params.x, y: params.y }, scope.frame, clickTarget);
-          // Do not add a round trip after the renderer comparison. The renderer
-          // can still change between the check and Chrome receiving the press.
-          this.alive(state);
-          if (this.claims.get(state.tabId) !== state.route || this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
-          if (this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
-          command = { ...command, params };
-        }
+        if (clickTarget) command = { ...command, params: mouseParams };
         if (checkPaint) state.actionWindow = this.epochs.beginAction(state.tabId);
         if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;
         if (kind === "navigate") {

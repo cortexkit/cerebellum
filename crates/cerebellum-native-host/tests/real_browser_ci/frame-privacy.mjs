@@ -7,10 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { Frames } from "../../../../extension/frames.mjs";
 import { screenshotFrameRects } from "../../../../extension/screenshot-frames.mjs";
 
-async function serve(t, host, markup) {
+async function serve(t, host, markup, hostname = host) {
   const server = createServer((_, response) => {
     response.setHeader("Content-Type", "text/html; charset=utf-8");
     response.end(markup);
@@ -18,19 +19,19 @@ async function serve(t, host, markup) {
   server.listen(0, host);
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return `http://${host}:${server.address().port}/`;
+  return `http://${hostname}:${server.address().port}/`;
 }
 
 // Adapt real Chrome DevTools Protocol sessions to the extension's debugger API.
 // The webNavigation fixture inventory is separate from Chrome's iframe targets.
-function debuggerPipe(browser, navigation) {
+function debuggerPipe(browser, input, output, navigation) {
   const pending = new Map();
   const events = new EventEmitter();
   let serial = 0;
   let rootSession;
   let rootTarget;
   let buffer = "";
-  browser.stdio[4].setEncoding("utf8").on("data", chunk => {
+  output.setEncoding("utf8").on("data", chunk => {
     buffer += chunk;
     let end;
     while ((end = buffer.indexOf("\0")) >= 0) {
@@ -50,7 +51,7 @@ function debuggerPipe(browser, navigation) {
     const id = ++serial;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
-      browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0", error => {
+      input.write(JSON.stringify({ id, method, params, sessionId }) + "\0", error => {
         if (error) { pending.delete(id); reject(error); }
       });
     });
@@ -78,30 +79,39 @@ function debuggerPipe(browser, navigation) {
   };
 }
 
-test("Chrome masks an animated hidden iframe in an unselected tab and widens moving owner masks", { timeout: 25_000 }, async t => {
-  const chromePath = process.env.CK_FRAME_MASK_CFT;
-  if (!chromePath) {
+test("Chrome masks hidden frames in an unselected tab and handles a panned touch viewport", { timeout: 60_000 }, async t => {
+  const windows = process.platform === "win32";
+  const chromePath = windows ? process.env.CK_IMAGE_TEST_WINDOWS_CHROME : process.env.CK_FRAME_MASK_CFT;
+  if (windows || !chromePath) {
     assert.equal(process.env.GITHUB_ACTIONS, "true");
     assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
   }
+  if (windows) assert.ok(chromePath, "the Windows fixture requires installed Chrome Stable");
   const fixture = process.env.CK_FRAME_MASK_FIXTURE;
   assert.ok(fixture);
-  const childUrl = await serve(t, "127.0.0.2", `<!doctype html><body style="background:lime">
+  const childUrl = await serve(t, windows ? "127.0.0.1" : "127.0.0.2", `<!doctype html><body style="background:lime">
     <span style="display:block;width:2px;height:2px;background:black;animation: pulse 0.4s infinite alternate"></span>
-    <style>@keyframes pulse { from {opacity:0} to {opacity:1} }</style></body>`);
+    <style>@keyframes pulse { from {opacity:0} to {opacity:1} }</style></body>`, windows ? "localhost" : "127.0.0.2");
   const rootUrl = await serve(t, "127.0.0.1", `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><body style="background:red"><iframe src="${childUrl}" style="position:absolute;left:20px;top:20px;width:50px;height:50px;border:0"></iframe></body>`);
   const profile = await mkdtemp(join(tmpdir(), "ck-frame-privacy-"));
-  const browser = spawn(chromePath ?? "/opt/google/chrome/chrome", ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
+  const args = ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
     "--disable-background-networking", "--no-proxy-server", "--site-per-process", "--remote-debugging-pipe",
-    `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+    `--user-data-dir=${profile}`, "about:blank"];
+  const launcher = fileURLToPath(new URL("./extension-session.py", import.meta.url));
+  const browser = windows
+    ? spawn("python", [launcher, "--relay-debugger-pipe", chromePath, ...args], { stdio: ["pipe", "pipe", "inherit"] })
+    : spawn(chromePath ?? "/opt/google/chrome/chrome", args, { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   t.after(async () => {
     if (browser.exitCode === null && browser.signalCode === null && browser.pid) {
-      browser.kill();
-      await once(browser, "exit");
+      const exited = once(browser, "exit");
+      if (windows) browser.stdin.end(); // EOF lets the Python launcher stop Chrome's process tree.
+      else browser.kill();
+      await exited;
     }
-    await rm(profile, { force: true, recursive: true });
+    await rm(profile, { force: true, recursive: true, maxRetries: 15, retryDelay: 100 });
   });
-  const chrome = debuggerPipe(browser, [{ frameId: 0, parentFrameId: -1, url: rootUrl }, { frameId: 1, parentFrameId: 0, url: childUrl }]);
+  const chrome = debuggerPipe(browser, browser.stdio[windows ? 0 : 3], browser.stdio[windows ? 1 : 4],
+    [{ frameId: 0, parentFrameId: -1, url: rootUrl }, { frameId: 1, parentFrameId: 0, url: childUrl }]);
   await chrome.attach();
   const state = { tabId: 1 };
   const frames = new Frames(chrome, state, async () => {});

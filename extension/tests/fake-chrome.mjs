@@ -68,6 +68,7 @@ export function fakeChrome() {
     },
     tabs: {
       onUpdated: new Event(), onMoved: new Event(), onRemoved: new Event(), onReplaced: new Event(), onActivated: new Event(), onCreated: new Event(),
+      onAttached: new Event(), onDetached: new Event(),
       async get(id) { calls.push(["get", id]); if (!tabData.has(id)) throw new Error("closed"); return { ...tabData.get(id) }; },
       async query(query) {
         if (query.active === true && query.lastFocusedWindow === true) return [...tabData.values()].filter(tab => tab.active).map(({ id, windowId }) => ({ id, windowId }));
@@ -111,7 +112,7 @@ export function fakeChrome() {
       async remove() { throw new Error("tab closing forbidden"); },
     },
     tabGroups: {
-      onRemoved: new Event(), onUpdated: new Event(),
+      onRemoved: new Event(), onUpdated: new Event(), onMoved: new Event(),
       async get(id) { if (!groups.has(id)) throw new Error("missing group"); return { ...groups.get(id) }; },
       async update(id, value) { Object.assign(groups.get(id), value); calls.push(["groupUpdate", id, value]); return { ...groups.get(id) }; },
     },

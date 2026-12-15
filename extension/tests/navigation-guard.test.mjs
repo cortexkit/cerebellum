@@ -68,6 +68,33 @@ test("a tab joining the Agent group invalidates an otherwise identical rule scop
   assert.notEqual(first, second);
 });
 
+test("Agent-group membership changing after a reused inventory is re-armed before input", async t => {
+  const f = await setupExtension();
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+  const joining = { id: 3, windowId: 3, groupId: -1 };
+  f.chrome.tabData.set(3, joining);
+  f.chrome.tabData.get(2).status = "complete";
+  await f.run({ ...f.input((await f.fresh()).interaction_epoch), navigation_guard: policy });
+  const dnr = f.chrome.declarativeNetRequest;
+  assert.ok((await dnr.getSessionRules())[0].condition.excludedTabIds.includes(3));
+  const send = f.chrome.debugger.sendCommand;
+  let exclusionsAtPress;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Fetch.enable") {
+      joining.groupId = f.tabs.group.id;
+      // Chrome may send a position event without changeInfo.groupId.
+      f.chrome.tabs.onMoved.emit(3, { windowId: 3, fromIndex: 0, toIndex: 2 });
+    }
+    if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+      exclusionsAtPress = (await dnr.getSessionRules())[0].condition.excludedTabIds;
+    }
+    return send(target, method, params);
+  };
+  await f.run({ ...f.input((await f.fresh()).interaction_epoch), navigation_guard: policy });
+  assert.deepEqual(exclusionsAtPress, [1]);
+});
+
 test("a changed frame inventory invalidates an otherwise identical rule scope", async t => {
   const { chrome } = await setup();
   const rules = new PopupNavigationRules(chrome, 10_000);
@@ -174,6 +201,17 @@ test("Chrome domain keys omit the DNS root dot without changing exact grants", a
   assert.equal(navigationMatcher({ origins: [origin], domains: [] })(new URL("https://intranet.example/")), false);
 });
 
+test("unrepresentable web frame initiators refuse before dispatch", async () => {
+  for (const host of [".", "valid.example..", "invalid_label.example", `${"a".repeat(64)}.example`]) {
+    const f = await setup();
+    const epoch = (await f.fresh()).interaction_epoch;
+    f.chrome.webNavigation.getAllFrames = async () => [{ frameId: 0, url: `https://${host}/` }];
+    await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: policy }), { reason: "cdp_error" }, host);
+    assert.ok(!f.chrome.calls.some(call => call[2] === "Input.dispatchMouseEvent"), host);
+    assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), [], host);
+  }
+});
+
 test("an earlier popup, its descendants and Agent-group tabs are not exempt", async () => {
   const { chrome, tabs } = await setup();
   chrome.tabData.set(3, { id: 3, openerTabId: 2 });
@@ -188,7 +226,7 @@ test("an earlier popup, its descendants and Agent-group tabs are not exempt", as
   } finally { await scope.close(); }
 });
 
-test("a client-blocked popup is reported to the plan that opened it", async () => {
+test("a client-blocked popup that is not yet handed over reports only a stop", async () => {
   const f = await setup();
   f.chrome.tabData.get(2).status = "complete";
   const epoch = (await f.fresh()).interaction_epoch;
@@ -204,14 +242,45 @@ test("a client-blocked popup is reported to the plan that opened it", async () =
     return send(target, method, params);
   };
   await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: policy }), error => error.reason === "navigation_blocked"
-    && error.detail.origin === "https://denied.example" && error.detail.input_dispatched === true);
+    && !Object.hasOwn(error.detail, "origin") && error.detail.input_dispatched === true);
   assert.equal(navigation.onCreatedNavigationTarget.listeners.size, 0);
+});
+
+test("a taken-back popup remains guarded but its blocked navigation is private", async () => {
+  const f = await setup();
+  f.chrome.tabData.set(7, { id: 7, openerTabId: 2, windowId: 3, groupId: -1 });
+  const popup = await f.tabs.join(7, "handed");
+  await f.run({ version: 2, action: "claim_tab", tab: popup.handle });
+  assert.equal(await f.tabs.toggle(7), false);
+  const epoch = (await f.fresh()).interaction_epoch;
+  const send = f.chrome.debugger.sendCommand;
+  const origin = "https://private.example";
+  let blockRule;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+      [blockRule] = await f.chrome.declarativeNetRequest.getSessionRules();
+      f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 7, error: "net::ERR_BLOCKED_BY_CLIENT", url: `${origin}/private-path` });
+    }
+    return send(target, method, params);
+  };
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: { ...policy, origins: [...policy.origins, origin] } }), error => {
+    assert.equal(error.reason, "navigation_blocked");
+    assert.equal(error.detail.input_dispatched, true);
+    assert.equal(Object.hasOwn(error.detail, "origin"), false);
+    assert.ok(!JSON.stringify(error.detail).includes("private"));
+    return true;
+  });
+  assert.equal(blockRule.action.type, "block");
+  assert.ok(!blockRule.condition.excludedTabIds?.includes(7));
 });
 
 test("reused rules still attribute an earlier popup block detected during the final read", async t => {
   const f = await setupExtension();
   t.after(() => f.agent.popupNavigationRules.active?.close());
   f.chrome.tabData.get(2).status = "complete";
+  f.chrome.tabData.set(7, { id: 7, openerTabId: 2, windowId: 3, groupId: -1 });
+  const popup = await f.tabs.join(7, "handed");
+  await f.run({ version: 2, action: "claim_tab", tab: popup.handle });
   const send = f.chrome.debugger.sendCommand;
   const navigation = f.chrome.webNavigation;
   f.chrome.debugger.sendCommand = (target, method, params) => {

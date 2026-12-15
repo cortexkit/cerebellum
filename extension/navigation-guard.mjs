@@ -6,6 +6,26 @@ const strings = value => Array.isArray(value) && value.every(item => typeof item
 const suffixOf = (host, suffix) => host === suffix || host.endsWith(`.${suffix}`);
 export const isNavigationBlock = reason => ["navigation_blocked", "granted_navigation_blocked"].includes(reason);
 const GRANTED_BLOCK_REMEDY = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then read the tab again.";
+const PRIVATE_BLOCK_REMEDY = "Chrome stopped a navigation. Read the tab again before retrying.";
+
+export class NavigationBlock extends Refusal {
+  #block;
+
+  constructor(block, navigationDispatched) {
+    super("navigation_blocked", PRIVATE_BLOCK_REMEDY, { navigation_dispatched: navigationDispatched });
+    this.#block = block;
+  }
+
+  async report() {
+    // A block can outlast the handover. Check custody again after debugger
+    // cleanup, before any destination or grant status leaves the extension.
+    const block = this.#block;
+    if (!block || !await block.inCustody()) return this;
+    const { remedy: _privateRemedy, ...detail } = this.detail;
+    return new Refusal(block.granted ? "granted_navigation_blocked" : "navigation_blocked",
+      block.granted ? GRANTED_BLOCK_REMEDY : "read again", { ...detail, origin: block.origin });
+  }
+}
 
 export function validateNavigationPolicy(policy) {
   const pub = policy?.public_sites;
@@ -57,7 +77,7 @@ export function navigationMatcher({ origins, domains, public_sites: sites }) {
 }
 
 export class NavigationGuard {
-  constructor(chrome, tabId, policy, popups) {
+  constructor(chrome, tabId, policy, popups, captureCustody) {
     this.chrome = chrome;
     this.tabId = tabId;
     this.covered = navigationMatcher(policy);
@@ -67,6 +87,7 @@ export class NavigationGuard {
     this.listener = (source, method, params) => {
       if (source.tabId !== tabId || method !== "Fetch.requestPaused" || !this.sessions.has(source.sessionId)) return;
       const url = webOrigin(params.request?.url);
+      const inCustody = captureCustody(tabId);
       // Fetch sees each redirect hop as a new request. As with the first
       // request, a denied hop is never continued, even on a CDP error.
       const task = (async () => {
@@ -82,7 +103,7 @@ export class NavigationGuard {
         await this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
           requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
         });
-        if (!allow && !scopeFailed && url) this.blocked ??= url.origin;
+        if (!allow && !scopeFailed && url) this.noteBlock(url, inCustody, false);
         if (!allow && !url) this.failed = true;
       })().catch(() => {
         if (this.sessions.has(source.sessionId) && !this.stopping) this.failed = true;
@@ -101,13 +122,19 @@ export class NavigationGuard {
       // the denied origin so an unobservable Chrome error page does not hide
       // the block. Chrome's error does not identify which rule blocked it.
       const destination = webOrigin(url);
-      if (!destination) return;
-      if (this.covered(destination)) this.grantedBlocked ??= destination.origin;
-      else this.blocked ??= destination.origin;
+      if (destination) this.noteBlock(destination, captureCustody(failedTabId), this.covered(destination));
     };
     chrome.debugger.onEvent.addListener(this.listener);
     chrome.webNavigation.onCreatedNavigationTarget.addListener(this.navigationTarget);
     chrome.webNavigation.onErrorOccurred.addListener(this.navigationError);
+  }
+
+  noteBlock(destination, inCustody, granted) {
+    this.stopped = true;
+    if (!inCustody) return;
+    const block = { origin: destination.origin, inCustody, granted };
+    if (granted) this.grantedBlocked ??= block;
+    else this.blocked ??= block;
   }
 
   send(target, method, params = {}) {
@@ -131,8 +158,7 @@ export class NavigationGuard {
   forget(sessionId) { this.sessions.delete(sessionId); }
 
   check(navigationDispatched = false) {
-    if (this.blocked) throw new Refusal("navigation_blocked", "read again", { origin: this.blocked, navigation_dispatched: navigationDispatched });
-    if (this.grantedBlocked) throw new Refusal("granted_navigation_blocked", GRANTED_BLOCK_REMEDY, { origin: this.grantedBlocked, navigation_dispatched: navigationDispatched });
+    if (this.stopped) throw new NavigationBlock(this.blocked ?? this.grantedBlocked, navigationDispatched);
     if (this.failed) throw new Refusal("cdp_error");
   }
 

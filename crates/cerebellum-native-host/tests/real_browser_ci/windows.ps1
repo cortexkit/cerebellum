@@ -1,4 +1,4 @@
-param([switch] $ReleaseTests, [switch] $StartupDiagnostics)
+param([switch] $ReleaseTests, [switch] $StartupDiagnostics, [switch] $FramePrivacy)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or !$IsWindows) {
     throw 'Run the browser image suite on a disposable GitHub-hosted runner.'
@@ -20,6 +20,26 @@ if ($StartupDiagnostics) {
     cargo test --locked --release -p cerebellum-native-host --features bridge-test-identities `
         --test real_browser_ci windows::chrome_startup_diagnostics -- --ignored --exact --nocapture
     if ($LASTEXITCODE -ne 0) { throw "Windows Chrome startup diagnostic test failed to run (exit $LASTEXITCODE)." }
+    return
+}
+
+if ($FramePrivacy) {
+    Set-FixtureChrome
+    $frameScratch = Join-Path $env:RUNNER_TEMP "ck-frame-privacy-$([Guid]::NewGuid())"
+    $null = New-Item -ItemType Directory -Path $frameScratch
+    try {
+        $env:CK_FRAME_MASK_FIXTURE = Join-Path $frameScratch 'frames.json'
+        node --test (Join-Path $PSScriptRoot 'frame-privacy.mjs')
+        if ($LASTEXITCODE -ne 0) { throw "Windows Chrome frame privacy fixture failed (exit $LASTEXITCODE)." }
+        cargo test --locked --release -p cerebellum --lib `
+            user_browser::tests::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region -- --exact
+        if ($LASTEXITCODE -ne 0) { throw "Windows Chrome frame mask verification failed (exit $LASTEXITCODE)." }
+        cargo test --locked --release -p cerebellum --lib `
+            user_browser::tests::frame_privacy::whole_capture_blackout_covers_a_panned_scaled_viewport_and_region -- --exact
+        if ($LASTEXITCODE -ne 0) { throw "Windows Chrome panned mask verification failed (exit $LASTEXITCODE)." }
+    } finally {
+        Remove-Item -LiteralPath $frameScratch -Recurse -Force
+    }
     return
 }
 

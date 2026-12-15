@@ -145,7 +145,7 @@ def posix_browser(args, env, stderr, child_ends):
 
 
 @contextlib.contextmanager
-def windows_browser(args, env, stderr, child_ends):
+def windows_browser(args, env, stderr, child_ends, stdout=None):
     import msvcrt
 
     handles = [msvcrt.get_osfhandle(fd) for fd in child_ends]
@@ -154,7 +154,7 @@ def windows_browser(args, env, stderr, child_ends):
     try:
         for handle in handles:
             os.set_handle_inheritable(handle, True)
-        child = subprocess.Popen(args, env=env, stderr=stderr, startupinfo=startup, close_fds=True)
+        child = subprocess.Popen(args, env=env, stdout=stdout, stderr=stderr, startupinfo=startup, close_fds=True)
     finally:
         for handle in handles:
             os.set_handle_inheritable(handle, False)
@@ -993,12 +993,49 @@ fixture.bridge.refuse = (entry, error) => {
                     child.kill()
 
 
+def relay_windows_debugger_pipe(args):
+    import msvcrt
+
+    # Node can use Chrome's fd 3/4 convention on Unix. On Windows, translate
+    # the fixture's stdio to the two explicitly inherited Chrome pipe handles.
+    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+    exited = threading.Event()
+
+    def forward(source, destination):
+        try:
+            while chunk := os.read(source, 65536):
+                destination.write(chunk)
+                destination.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            exited.set()
+
+    chrome_reads, send = os.pipe()
+    receive, chrome_writes = os.pipe()
+    with contextlib.ExitStack() as stack, contextlib.ExitStack() as inherited:
+        for fd in (chrome_reads, chrome_writes):
+            inherited.callback(os.close, fd)
+        response = stack.enter_context(os.fdopen(receive, "rb", buffering=0))
+        command = stack.enter_context(os.fdopen(send, "wb"))
+        with windows_browser(args, os.environ, sys.stderr, [chrome_reads, chrome_writes], stdout=sys.stderr) as (_, stopped):
+            inherited.close()
+            for source, destination in [(sys.stdin.fileno(), command), (response.fileno(), sys.stdout.buffer)]:
+                threading.Thread(target=forward, args=(source, destination), daemon=True).start()
+            while not exited.wait(0.1) and not stopped():
+                pass
+
+
 def main(args):
     if len(args) == 2 and args[0] == "--scan-release":
         scan_release(Path(args[1]))
         return
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("run this fixture only on a disposable GitHub-hosted runner")
+    if WINDOWS and args and args[0] == "--relay-debugger-pipe":
+        relay_windows_debugger_pipe(args[1:])
+        return
     method, *paths = args
     browser, signer, host, listener, extension = map(Path, paths)
     assert method in ("cdp", "load-extension")

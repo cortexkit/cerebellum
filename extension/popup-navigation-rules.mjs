@@ -9,25 +9,41 @@ export const navigationGuardBusy = () => new Refusal("navigation_guard_busy",
 const USER_ACTIVATION_MS = 5000;
 const RULE_REMOVAL_RETRY_MS = 250;
 
-function webHost(value) {
+function dnrHost(host) {
+  const key = host.replace(/\.$/, "");
+  // URL supplies canonical IP literals, but accepts non-DNS domain names.
+  // An empty or invalid key cannot protect a document's requests.
+  if (/^\[[a-f0-9:]+\]$/.test(key) && new URL(`http://${key}`).hostname === key) return key;
+  if (key.length > 253 || key.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+    throw unavailable();
+  }
+  return key;
+}
+
+function webOrigin(value) {
   try {
     const origin = new URL(value).origin;
-    if (/^https?:\/\//.test(origin)) return new URL(origin).hostname;
+    if (/^https?:\/\//.test(origin)) return origin;
   } catch { /* A non-web frame has no HTTP(S) host to add. */ }
   return null;
+}
+
+function webHost(value) {
+  const origin = webOrigin(value);
+  return origin && dnrHost(new URL(origin).hostname);
 }
 
 function exactOrigins(origins) {
   // URL parsing alone does not reject every Chrome URL-filter operator. An origin
   // containing one cannot be interpolated as an exact match.
-  return [...new Set(origins)].filter(origin => !/[|*^]/.test(origin) && webHost(origin) && new URL(origin).origin === origin);
+  return [...new Set(origins)].filter(origin => !/[|*^]/.test(origin) && webOrigin(origin) === origin);
 }
 
 function dnrCondition(condition) {
   // Chrome's domain matcher can strip the DNS root dot from observed hosts,
   // but not from the rule keys. Keep the exact URL filter and grants unchanged.
   for (const key of ["initiatorDomains", "requestDomains", "excludedInitiatorDomains", "excludedRequestDomains"]) {
-    if (condition[key]) condition[key] = [...new Set(condition[key].map(host => host.replace(/\.$/, "")))];
+    if (condition[key]) condition[key] = [...new Set(condition[key].map(dnrHost))];
   }
   return condition;
 }
@@ -46,6 +62,7 @@ export class PopupNavigationRules {
     this.chrome = chrome;
     this.api = chrome.declarativeNetRequest;
     this.activationMs = activationMs;
+    this.membershipEpoch = 0;
     // Session rules can outlive a service worker that Chrome stops. Nothing
     // else in this extension uses them; clear them before a guarded plan arms.
     this.ready = Promise.resolve().then(async () => {
@@ -55,7 +72,10 @@ export class PopupNavigationRules {
     this.ready.catch(() => {});
   }
 
+  membershipChanged() { this.membershipEpoch++; }
+
   async inventory(tabId, groupId) {
+    const membershipEpoch = this.membershipEpoch;
     const [tabs, frames] = await Promise.all([
       this.chrome.tabs.query({}), this.chrome.webNavigation.getAllFrames({ tabId }),
     ]);
@@ -66,7 +86,7 @@ export class PopupNavigationRules {
       [...tabs].sort((a, b) => a.id - b.id).map(tab => [tab.id, tab.openerTabId, inGroup(tab)]),
       [...frames].sort((a, b) => a.frameId - b.frameId).map(frame => [frame.frameId, frame.parentFrameId, frame.documentId, frame.url]),
     ]);
-    return { tabs, frames, key, inGroup };
+    return { tabs, frames, key, inGroup, membershipEpoch };
   }
 
   async reserve(tabId, policy, wait = async () => { throw navigationGuardBusy(); }, groupId) {
@@ -110,7 +130,7 @@ class Scope {
     this.publicSites = policy.public_sites;
     // A granted popup can immediately initiate a new navigation without a
     // debugger attached to its tab. Guard its host before the opener can run.
-    this.hosts = new Set([...this.origins.map(webHost), ...this.domains]);
+    this.hosts = new Set([...this.origins.map(webHost), ...this.domains.map(dnrHost)]);
     this.ids = [];
     this.pending = owner.ready;
   }
@@ -122,25 +142,30 @@ class Scope {
     return this.pending;
   }
 
+  useInventory({ tabs, frames, key, inGroup }) {
+    this.inventoryKey = key;
+    const byId = new Map(tabs.map(tab => [tab.id, tab]));
+    for (const tab of tabs) if (openedFrom(tab, this.tabId, byId)) this.popupTabs.add(tab.id);
+    // The opener can still hold a WindowProxy for its earlier popups. Exempt
+    // only pre-existing tabs outside that tree and the Agent group.
+    this.excludedTabIds = tabs.filter(tab => tab.id !== this.tabId && !this.popupTabs.has(tab.id)
+      && !inGroup(tab)).map(tab => tab.id);
+    for (const frame of frames) {
+      const host = webHost(frame.url);
+      if (host) this.hosts.add(host);
+    }
+  }
+
   arm() {
+    if (this.arming && !this.isCurrent()) return this.rearm();
     return this.arming ??= this.enqueue(async () => {
       const { api } = this.owner;
-      const [{ tabs, frames, key, inGroup }, existing] = await Promise.all([
+      const [inventory, existing] = await Promise.all([
         this.owner.inventory(this.tabId, this.groupId), api.getSessionRules(),
       ]);
-      this.inventoryKey = key;
-      const byId = new Map(tabs.map(tab => [tab.id, tab]));
-      for (const tab of tabs) if (openedFrom(tab, this.tabId, byId)) this.popupTabs.add(tab.id);
-      // The handed document can still hold a WindowProxy for its earlier
-      // popups. Exempt only pre-existing tabs outside that tree and the Agent group.
-      this.excludedTabIds = tabs.filter(tab => tab.id !== this.tabId && !this.popupTabs.has(tab.id)
-        && !inGroup(tab)).map(tab => tab.id);
-      for (const frame of frames) {
-        const host = webHost(frame.url);
-        if (host) this.hosts.add(host);
-      }
+      this.useInventory(inventory);
       const { templates, initiators } = this.publicSites ? publicSiteRules(this.publicSites) : { templates: [], initiators: [] };
-      for (const host of initiators) this.hosts.add(host);
+      for (const host of initiators) this.hosts.add(dnrHost(host));
       if (this.domains.length) templates.push(domainAllow(this.domains));
       this.allowsAndExceptions = [...templates, ...this.origins.map(origin => ({
         priority: EXACT_GRANT_PRIORITY, action: { type: "allow" },
@@ -160,13 +185,28 @@ class Scope {
       const used = new Set(existing.map(rule => rule.id));
       for (let id = 1; this.ids.length < count; id++) if (!used.has(id)) this.ids.push(id);
       await this.update();
+      this.membershipEpoch = inventory.membershipEpoch;
+    });
+  }
+
+  isCurrent() { return this.membershipEpoch === this.owner.membershipEpoch; }
+
+  rearm() {
+    // Replace the rules atomically, so earlier input retains its popup guard
+    // while Chrome resamples membership for the next command.
+    return this.enqueue(async () => {
+      const inventory = await this.owner.inventory(this.tabId, this.groupId);
+      this.useInventory(inventory);
+      await this.update();
+      this.membershipEpoch = inventory.membershipEpoch;
     });
   }
 
   include(host) {
     return this.enqueue(async () => {
-      if (this.hosts.has(host)) return;
-      this.hosts.add(host);
+      const key = dnrHost(host);
+      if (this.hosts.has(key)) return;
+      this.hosts.add(key);
       await this.update();
     });
   }

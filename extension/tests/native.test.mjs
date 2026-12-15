@@ -60,6 +60,41 @@ test("native plan-level method refusals use the refusal path before attach", asy
   assert.equal(f.chrome.calls.some(call => call[0] === "attach"), false);
 });
 
+test("native refused replies hide a popup destination if it leaves custody during detach", async t => {
+  const f = await native(t);
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  const exposed = { id: 7, openerTabId: 2, windowId: 3, groupId: -1 };
+  f.chrome.tabData.set(7, exposed);
+  const popup = await f.tabs.join(7, "handed");
+  await f.run({ version: 2, action: "claim_tab", tab: popup.handle });
+  const { interaction_epoch } = await f.fresh();
+  const privateUrl = "https://private.example/path";
+  const send = f.chrome.debugger.sendCommand;
+  const detach = f.chrome.debugger.detach;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "DOM.focus") {
+      f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 7, url: privateUrl, error: "net::ERR_BLOCKED_BY_CLIENT" });
+    }
+    return send(target, method, params);
+  };
+  f.chrome.debugger.detach = target => {
+    exposed.groupId = -1; // Chrome need not deliver a membership event before the reply.
+    return detach(target);
+  };
+  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: {
+    origins: ["https://example.com", new URL(privateUrl).origin], domains: [], settle: { ms: 250, quiet_ms: 60 },
+    fail_closed_on_cancel: true, guard_popups: true,
+  } });
+  await waitBody(f.port, "attached", 1);
+  f.send(1, { type: "dispatch" });
+  const refusal = await waitBody(f.port, "refused", 1);
+  assert.equal(refusal.input_dispatched, true);
+  assert.deepEqual(JSON.parse(refusal.reason), {
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again before retrying.",
+    navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
+  });
+});
+
 test("native cancellation during attach waits for detachment and dispatches nothing", async t => {
   const f = await native(t);
   const pause = deferred();

@@ -1,6 +1,7 @@
 import { AgentTabs } from "../tabs.mjs";
 import { InteractionEpochs } from "../epochs.mjs";
 import { Agent } from "../agent.mjs";
+import { NavigationBlock } from "../navigation-guard.mjs";
 import { fakeChrome } from "./fake-chrome.mjs";
 
 export const route = { channel: 2, epoch: 1 };
@@ -22,7 +23,11 @@ export async function setup() {
   await agent.finish(claim);
   const run = async (plan, owner = route) => {
     const state = await agent.prepare(owner, plan, agent.connectionEpoch);
-    try { return await agent.execute(state); } finally { await agent.finish(state); }
+    try {
+      try { return await agent.execute(state); } finally { await agent.finish(state); }
+    } catch (error) {
+      throw error instanceof NavigationBlock ? await error.report() : error;
+    }
   };
   const cdp = commands => ({ version: 2, action: "cdp", tab: record.handle, commands, ...(agent.baselines.has(2) ? { observer_continuity: agent.baselines.get(2).continuity } : {}) });
   const fresh = () => run(cdp([read]));

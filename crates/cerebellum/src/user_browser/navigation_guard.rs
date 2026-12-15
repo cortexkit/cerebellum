@@ -3,6 +3,8 @@ use crate::agent_grants::{BrowserTarget, GrantDemand, GrantSubject};
 use crate::browser_standing_grants::{StandingSubject, NON_PUBLIC_DNS_SUFFIXES};
 
 const BLOCKED_REMEDY: &str = "Chrome blocked navigation to this site before sending the request. Ask the person to approve the site, then read the tab again before retrying.";
+const PRIVATE_BLOCK_REMEDY: &str =
+    "Chrome stopped a navigation. Read the tab again before retrying.";
 const GRANTED_BLOCK_REMEDY: &str = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then read the tab again.";
 
 #[derive(serde::Serialize)]
@@ -125,6 +127,11 @@ impl Context<'_> {
 
 pub(super) fn blocked_reply(reply: &mut Value, detail: &Value) -> Result<(), Value> {
     let reason = reply["reason"].as_str().unwrap_or("navigation_blocked");
+    if reason == "navigation_blocked" && detail.get("origin").is_none() {
+        reply["remedy"] = json!(PRIVATE_BLOCK_REMEDY);
+        mark_effect(reply, detail["navigation_dispatched"] == true);
+        return Ok(());
+    }
     let origin = detail["origin"]
         .as_str()
         .filter(|site| site.len() <= 512)

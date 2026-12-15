@@ -20,6 +20,7 @@
 // Revision 16 guards popup document requests with Chrome session rules.
 // Revision 17 extends the popup guard and masks hidden frames in background tabs.
 // Revision 18 normalizes popup rule host keys and masks entire captures when needed.
+// Revision 19 keeps non-custody navigation blocks private and rechecks rule coverage before dispatch.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 18;
+export const EXTENSION_REVISION = 19;

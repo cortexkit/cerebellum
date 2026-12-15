@@ -98,7 +98,7 @@ struct DoubleTab {
 #[derive(Default)]
 struct DoubleState {
     settled: bool,
-    attempted_navigation_after_click: Option<String>,
+    attempted_navigation_after_click: Option<action_replies::BlockedNavigation>,
     click_landing: Option<String>,
     screenshot_metrics: Option<Value>,
     tabs: BTreeMap<String, DoubleTab>,
