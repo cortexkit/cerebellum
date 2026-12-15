@@ -616,8 +616,8 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "9b21b439f4697f89dfd6df2549295a3b079fb9e7f47a87a8ceae6cab172ed025",
-                "9103703319a0a57f36629f31a939b62b695eb3663676e4e93aaf0a25fff2ddc2",
+                "52553041975fa0a1a5d1c05fde670b903464af8669da787aff9276551033e350",
+                "b4cbaccc52a7367754918b1d93f438a32692afaca9fbd94bd92e5c0b55ffa506",
                 "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
             ],
         ),
