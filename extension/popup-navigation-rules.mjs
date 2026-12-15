@@ -62,7 +62,6 @@ export class PopupNavigationRules {
     this.chrome = chrome;
     this.api = chrome.declarativeNetRequest;
     this.activationMs = activationMs;
-    this.membershipEpoch = 0;
     // Session rules can outlive a service worker that Chrome stops. Nothing
     // else in this extension uses them; clear them before a guarded plan arms.
     this.ready = Promise.resolve().then(async () => {
@@ -72,10 +71,7 @@ export class PopupNavigationRules {
     this.ready.catch(() => {});
   }
 
-  membershipChanged() { this.membershipEpoch++; }
-
   async inventory(tabId, groupId) {
-    const membershipEpoch = this.membershipEpoch;
     const [tabs, frames] = await Promise.all([
       this.chrome.tabs.query({}), this.chrome.webNavigation.getAllFrames({ tabId }),
     ]);
@@ -86,7 +82,7 @@ export class PopupNavigationRules {
       [...tabs].sort((a, b) => a.id - b.id).map(tab => [tab.id, tab.openerTabId, inGroup(tab)]),
       [...frames].sort((a, b) => a.frameId - b.frameId).map(frame => [frame.frameId, frame.parentFrameId, frame.documentId, frame.url]),
     ]);
-    return { tabs, frames, key, inGroup, membershipEpoch };
+    return { tabs, frames, key, inGroup };
   }
 
   async reserve(tabId, policy, wait = async () => { throw navigationGuardBusy(); }, groupId) {
@@ -144,6 +140,7 @@ class Scope {
 
   useInventory({ tabs, frames, key, inGroup }) {
     this.inventoryKey = key;
+    this.groupMembers = new Set(tabs.filter(inGroup).map(tab => tab.id));
     const byId = new Map(tabs.map(tab => [tab.id, tab]));
     for (const tab of tabs) if (openedFrom(tab, this.tabId, byId)) this.popupTabs.add(tab.id);
     // The opener can still hold a WindowProxy for its earlier popups. Exempt
@@ -157,7 +154,6 @@ class Scope {
   }
 
   arm() {
-    if (this.arming && !this.isCurrent()) return this.rearm();
     return this.arming ??= this.enqueue(async () => {
       const { api } = this.owner;
       const [inventory, existing] = await Promise.all([
@@ -185,20 +181,43 @@ class Scope {
       const used = new Set(existing.map(rule => rule.id));
       for (let id = 1; this.ids.length < count; id++) if (!used.has(id)) this.ids.push(id);
       await this.update();
-      this.membershipEpoch = inventory.membershipEpoch;
     });
   }
 
-  isCurrent() { return this.membershipEpoch === this.owner.membershipEpoch; }
+  async groupIsCurrent() {
+    if (this.closed || this.failed) throw unavailable();
+    if (this.groupId === undefined) return true;
+    let members;
+    try { members = await this.owner.chrome.tabs.query({ groupId: this.groupId }); }
+    catch { throw unavailable(); }
+    if (this.closed || this.failed) throw unavailable();
+    // Either a new member to protect or a departure to spare can invalidate
+    // the tab exemptions in the installed rules.
+    return members.length === this.groupMembers.size && members.every(tab => this.groupMembers.has(tab.id));
+  }
 
-  rearm() {
+  async rearm() {
+    let inventory;
+    try { inventory = await this.owner.inventory(this.tabId, this.groupId); }
+    catch { throw unavailable(); }
     // Replace the rules atomically, so earlier input retains its popup guard
     // while Chrome resamples membership for the next command.
     return this.enqueue(async () => {
-      const inventory = await this.owner.inventory(this.tabId, this.groupId);
+      if (this.failed) throw unavailable();
       this.useInventory(inventory);
       await this.update();
-      this.membershipEpoch = inventory.membershipEpoch;
+    });
+  }
+
+  coverWholeTree() {
+    // Cleanup must not reuse this scope or trust its inventory. Reapply the
+    // known policy without tab exemptions even if a previous update failed.
+    this.failed = true;
+    this.pending = this.pending.catch(() => {});
+    return this.enqueue(async () => {
+      this.excludedTabIds = [];
+      await this.update();
+      this.wholeTreeCovered = true;
     });
   }
 

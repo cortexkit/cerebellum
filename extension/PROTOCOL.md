@@ -31,7 +31,9 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
    plan, checks that the named tab is claimed by the route and belongs to the
    recorded Agent group, and attaches a debugger for CDP plans only. It
    does not run any CDP commands or input in this phase.
-2. `attached`: `{type:"attached"}`.
+2. `attached`: `{type:"attached", extension_revision:<positive integer>}` as
+   of revision 20. For a guarded plan, cerebellum cancels and waits for detach
+   instead of sending `dispatch` if the revision is absent or incompatible.
 3. `dispatch`: `{type:"dispatch"}`. Exactly one dispatch is accepted.
 4. `dispatched`: `{type:"dispatched", input_dispatched:false}` immediately
    acknowledges dispatch admission; it is not a promise that subsequent input
@@ -44,6 +46,14 @@ undoes input. A dispatched mouse press has a release-only cleanup exception:
 while its debugger attachment is still held, refusal or cancellation sends only
 the matching release at the original point and button, never another press or
 the rest of the plan. Prior input remains disclosed even when cleanup succeeds.
+For guarded input, the extension queries the live Agent group immediately before
+dispatch. A mismatch refreshes the session rules and repeats the input checks.
+Chrome does not make the membership query and the command atomic: the last query
+is one Chrome call, and a change concurrent with it can still race dispatch.
+A matching release owed during cleanup refreshes a stale guard before sending.
+If the refresh fails, the extension tries to arm the same rules without tab
+exemptions. It sends the release even if Chrome cannot confirm that update and
+does not reuse that scope for more input.
 A late attach is detached, not replayed. If detachment cannot be
 established (including an unresolved attach), the port is closed rather than
 acknowledging a false `detached:true`. `goodbye` has `{type:"goodbye",route}` and
@@ -80,7 +90,7 @@ are omitted, not null.
 
 ### Contract revision
 
-Every `completed` result (including a chunked one) carries
+Every `attached` acknowledgement and `completed` result (including a chunked one) carries
 `extension_revision:<positive integer>` beside the fields below, and every
 `refused` reason JSON carries it beside `reason` and `remedy`. The value is
 `EXTENSION_REVISION` in `revision.mjs`; cerebellum checks it before decoding

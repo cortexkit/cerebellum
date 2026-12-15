@@ -6,19 +6,19 @@ use super::{invoke, refusal, Context};
 
 /// The revision of the cerebellum-to-extension contract this build speaks.
 /// The extension stamps its own revision (`EXTENSION_REVISION` in
-/// `extension/revision.mjs`) on every completed reply and every refusal, and
+/// `extension/revision.mjs`) on each Attach acknowledgement and terminal result, and
 /// both numbers must change together whenever a plan, reply or refusal shape
 /// changes, or when an extension fix must reach the person's Chrome. The
 /// manifest `version` is not used for this: the person's Chrome can keep
 /// running an old unpacked copy that reports the same `version`, and replies
 /// from such a copy must refuse with a reload remedy instead of failing to
 /// decode.
-pub(crate) const EXTENSION_REVISION: u64 = 19;
+pub(crate) const EXTENSION_REVISION: u64 = 20;
 
 pub(super) const SETTLE_MIN_REVISION: u64 = 11;
 pub(super) const PAINT_INPUT_MIN_REVISION: u64 = 11;
 pub(super) const VERIFIED_CLICK_MIN_REVISION: u64 = 13;
-pub(super) const NAVIGATION_GUARD_MIN_REVISION: u64 = 19;
+pub(crate) const NAVIGATION_GUARD_MIN_REVISION: u64 = 20;
 pub(super) const FRAME_RECTS_MIN_REVISION: u64 = 18;
 pub(super) const PRESENT_MIN_REVISION: u64 = 14;
 pub(super) const DOCUMENT_PEERS_MIN_REVISION: u64 = 14;

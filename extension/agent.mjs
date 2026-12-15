@@ -99,7 +99,7 @@ export class Agent {
   connect(epoch) {
     this.connectionEpoch = epoch;
     for (const state of this.active) state.cancelWait?.();
-    this.claims.clear();
+    this.clearClaims();
     this.blankNavigations.clear();
     probeReadDiagnostic("baseline_cleared", { reason: "connected", baselineCount: this.baselines.size });
     this.baselines.clear();
@@ -115,15 +115,30 @@ export class Agent {
     // as unclaimed and an agent re-claims. Only the person gives tabs back
     // (drag-out, close, toolbar toggle), or a tab whose recorded group no
     // longer resolves is withdrawn on its next membership check.
-    this.claims.clear();
+    this.clearClaims();
     this.blankNavigations.clear();
     probeReadDiagnostic("baseline_cleared", { reason: "disconnected", baselineCount: this.baselines.size });
     this.baselines.clear();
   }
 
+  claim(tabId, owner) {
+    if (this.claims.get(tabId) === owner) return;
+    this.claims.set(tabId, owner);
+    this.tabs.custodyChanged();
+  }
+
+  dropClaim(tabId) {
+    if (this.claims.delete(tabId)) this.tabs.custodyChanged();
+  }
+
+  clearClaims() {
+    if (this.claims.size) this.tabs.custodyChanged();
+    this.claims.clear();
+  }
+
   withdraw(tabId) {
     this.blankNavigations.delete(tabId);
-    this.claims.delete(tabId);
+    this.dropClaim(tabId);
     probeReadDiagnostic("baseline_cleared", { tabId, reason: "withdrawn", baselinePresent: this.baselines.has(tabId) });
     this.baselines.delete(tabId);
     this.epochs.forget(tabId);
@@ -142,7 +157,7 @@ export class Agent {
     await Promise.all(active.map(state => this.detach(state)));
     for (const [tabId, owner] of this.claims) {
       if (owner !== key) continue;
-      this.claims.delete(tabId);
+      this.dropClaim(tabId);
       this.blankNavigations.delete(tabId);
       probeReadDiagnostic("baseline_cleared", { tabId, reason: "released", baselinePresent: this.baselines.has(tabId) });
       this.baselines.delete(tabId);
@@ -172,7 +187,7 @@ export class Agent {
     // the explicit close action's release() behaviour.
     for (const [tabId, owner] of [...this.claims]) {
       if (owner !== key) continue;
-      this.claims.delete(tabId);
+      this.dropClaim(tabId);
       this.blankNavigations.delete(tabId);
       probeReadDiagnostic("baseline_cleared", { tabId, reason: "released", baselinePresent: this.baselines.has(tabId) });
       this.baselines.delete(tabId);
@@ -403,18 +418,36 @@ export class Agent {
     state.releasing = (async () => {
       let unconfirmed = !state.attached;
       if (state.attached) {
+        const popups = state.navigationGuard?.popups;
         for (const [key, { target, method, params }] of [...state.held]) {
-          state.navigationGuard?.popups.noteInput();
+          if (popups) await this.guardCleanupRelease(popups);
+          popups?.noteInput();
           try {
             await bounded(this.chrome.debugger.sendCommand(target, method, params), "reply");
             state.held.delete(key);
           } catch { unconfirmed = true; }
-          finally { state.navigationGuard?.popups.noteInput(); }
+          finally { popups?.noteInput(); }
         }
       }
       if (unconfirmed) throw new Refusal("input_release_unconfirmed", "read again", { input_dispatched: true });
     })();
     return state.releasing;
+  }
+
+  async guardCleanupRelease(popups) {
+    // Leave time in the cancellation deadline for the actual release and detach.
+    const budget = DEADLINES.cancel / 6;
+    if (popups.wholeTreeCovered) return;
+    try {
+      const current = await bounded(popups.groupIsCurrent(), "cancel", budget);
+      if (current) return;
+      this.tabs.custodyChanged();
+      await bounded(popups.rearm(), "cancel", budget);
+      if (await bounded(popups.groupIsCurrent(), "cancel", budget)) return;
+      this.tabs.custodyChanged();
+    } catch { /* Without a confirmed inventory, keep the policy but remove the tab exemptions. */ }
+    try { await bounded(popups.coverWholeTree(), "cancel", budget); }
+    catch { /* Chrome may reject even the fallback; still release the held input. */ }
   }
 
   async cancel(state) {
@@ -448,6 +481,7 @@ export class Agent {
 
   async execute(state) {
     state.replyDeadline = performance.now() + DEADLINES.reply;
+    state.custodyGeneration = this.tabs.custodyGeneration;
     const p = state.plan;
     await this.guard(state);
     if (p.action === "present") {
@@ -493,7 +527,7 @@ export class Agent {
       const tab = await this.tabs.open(p);
       state.tabId = tab.tabId;
       this.alive(state);
-      this.claims.set(tab.tabId, state.route);
+      this.claim(tab.tabId, state.route);
       if (!p.opener_tab && (!p.url || p.url === "about:blank")) this.blankNavigations.set(tab.tabId, state.route);
       await this.guard(state);
       await this.epochs.install(tab.tabId);
@@ -505,7 +539,7 @@ export class Agent {
       if (owner && owner !== state.route) throw new Refusal("tab_claimed_by_other_route");
       if (!owner && tab.kind !== "handed") throw new Refusal("tab_not_handed", "hand the tab over using the extension");
       this.alive(state);
-      this.claims.set(tab.tabId, state.route);
+      this.claim(tab.tabId, state.route);
       state.tabId = tab.tabId;
       await this.guard(state);
       await this.epochs.install(tab.tabId);
@@ -536,14 +570,20 @@ export class Agent {
   captureNavigationCustody(state, tabId) {
     const record = this.tabs.tabs.get(tabId);
     const group = this.tabs.group;
-    const stillHeld = () => this.connectionEpoch === state.epoch && this.tabs.group === group
+    // A tab can leave and return with the same route holding it again. A new
+    // handover does not restore permission to describe an earlier action.
+    const stillHeld = () => this.tabs.custodyGeneration === state.custodyGeneration
+      && this.connectionEpoch === state.epoch && this.tabs.group === group
       && this.tabs.tabs.get(tabId) === record && this.claims.get(tabId) === state.route;
     if (!record || !group || !stillHeld()) return null;
-    return async () => {
-      if (!stillHeld()) return false;
-      try { await bounded(this.tabs.eligible(tabId), "cancel"); }
-      catch { return false; }
-      return stillHeld();
+    return {
+      current: stillHeld,
+      verify: async () => {
+        if (!stillHeld()) return false;
+        try { await bounded(this.tabs.eligible(tabId), "cancel"); }
+        catch { return false; }
+        return stillHeld();
+      },
     };
   }
 
@@ -715,22 +755,30 @@ export class Agent {
         }
         const popups = (kind === "input" || kind === "navigate") && state.navigationGuard?.popups;
         const { clickTarget, ...mouseParams } = command.method === "Input.dispatchMouseEvent" ? command.params : {};
-        do {
-          if (popups && !popups.isCurrent()) {
-            const remaining = Math.floor(state.replyDeadline - performance.now());
-            if (remaining <= 0) throw navigationGuardBusy();
-            await bounded(popups.rearm(), "reply", remaining);
-            if (scope) await state.frames.resolve(planned);
-            if (kind === "navigate") await this.checkNavigationBaseline(state, target);
-            else {
-              await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
-              await this.guard(state);
-            }
-          }
+        for (;;) {
           state.navigationGuard?.check(state.navigationDispatched);
           if (clickTarget) {
             const { mappings } = await state.frames.read();
             await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
+          }
+          if (popups) {
+            const remaining = Math.floor(state.replyDeadline - performance.now());
+            if (remaining <= 0) throw navigationGuardBusy();
+            // A group event can be missing. Ask Chrome immediately before
+            // dispatch, and redo the renderer checks after any rule change.
+            if (!await bounded(popups.groupIsCurrent(), "reply", remaining)) {
+              this.tabs.custodyChanged();
+              const remaining = Math.floor(state.replyDeadline - performance.now());
+              if (remaining <= 0) throw navigationGuardBusy();
+              await bounded(popups.rearm(), "reply", remaining);
+              if (scope) await state.frames.resolve(planned);
+              if (kind === "navigate") await this.checkNavigationBaseline(state, target);
+              else {
+                await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
+                await this.guard(state);
+              }
+              continue;
+            }
           }
           if (popups || clickTarget) {
             this.alive(state);
@@ -741,9 +789,8 @@ export class Agent {
               if (record.continuity !== state.plan.observer_continuity) throw observerUnavailable();
             }
           }
-          // Check without a round trip after the renderer comparison. If we
-          // need to refresh Chrome's rules, run the hit test again afterward.
-        } while (popups && !popups.isCurrent());
+          break;
+        }
         state.navigationGuard?.check(state.navigationDispatched);
         if (clickTarget) command = { ...command, params: mouseParams };
         if (checkPaint) state.actionWindow = this.epochs.beginAction(state.tabId);

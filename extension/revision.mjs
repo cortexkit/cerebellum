@@ -21,6 +21,9 @@
 // Revision 17 extends the popup guard and masks hidden frames in background tabs.
 // Revision 18 normalizes popup rule host keys and masks entire captures when needed.
 // Revision 19 keeps non-custody navigation blocks private and rechecks rule coverage before dispatch.
+// Revision 20 identifies the guard before dispatch, verifies live group membership
+// before input, guards cleanup releases, and withholds the blocked destination
+// and its grant status after custody changes.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 19;
+export const EXTENSION_REVISION = 20;

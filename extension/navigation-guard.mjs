@@ -10,17 +10,25 @@ const PRIVATE_BLOCK_REMEDY = "Chrome stopped a navigation. Read the tab again be
 
 export class NavigationBlock extends Refusal {
   #block;
+  #verified = false;
 
   constructor(block, navigationDispatched) {
     super("navigation_blocked", PRIVATE_BLOCK_REMEDY, { navigation_dispatched: navigationDispatched });
     this.#block = block;
   }
 
-  async report() {
-    // A block can outlast the handover. Check custody again after debugger
-    // cleanup, before any destination or grant status leaves the extension.
+  async verifyCustody() {
+    this.#verified = !!this.#block && await this.#block.custody.verify();
+  }
+
+  report() {
+    // Check the generation again after the live check, without yielding
+    // between this decision and sending the reply.
     const block = this.#block;
-    if (!block || !await block.inCustody()) return this;
+    if (!this.#verified || !block.custody.current()) {
+      const { navigation_dispatched, input_dispatched } = this.detail;
+      return new Refusal("navigation_blocked", PRIVATE_BLOCK_REMEDY, { navigation_dispatched, input_dispatched });
+    }
     const { remedy: _privateRemedy, ...detail } = this.detail;
     return new Refusal(block.granted ? "granted_navigation_blocked" : "navigation_blocked",
       block.granted ? GRANTED_BLOCK_REMEDY : "read again", { ...detail, origin: block.origin });
@@ -87,7 +95,7 @@ export class NavigationGuard {
     this.listener = (source, method, params) => {
       if (source.tabId !== tabId || method !== "Fetch.requestPaused" || !this.sessions.has(source.sessionId)) return;
       const url = webOrigin(params.request?.url);
-      const inCustody = captureCustody(tabId);
+      const custody = captureCustody(tabId);
       // Fetch sees each redirect hop as a new request. As with the first
       // request, a denied hop is never continued, even on a CDP error.
       const task = (async () => {
@@ -103,7 +111,7 @@ export class NavigationGuard {
         await this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
           requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
         });
-        if (!allow && !scopeFailed && url) this.noteBlock(url, inCustody, false);
+        if (!allow && !scopeFailed && url) this.noteBlock(url, custody, false);
         if (!allow && !url) this.failed = true;
       })().catch(() => {
         if (this.sessions.has(source.sessionId) && !this.stopping) this.failed = true;
@@ -129,10 +137,10 @@ export class NavigationGuard {
     chrome.webNavigation.onErrorOccurred.addListener(this.navigationError);
   }
 
-  noteBlock(destination, inCustody, granted) {
+  noteBlock(destination, custody, granted) {
     this.stopped = true;
-    if (!inCustody) return;
-    const block = { origin: destination.origin, inCustody, granted };
+    if (!custody) return;
+    const block = { origin: destination.origin, custody, granted };
     if (granted) this.grantedBlocked ??= block;
     else this.blocked ??= block;
   }

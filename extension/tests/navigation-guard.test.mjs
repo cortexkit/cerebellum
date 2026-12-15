@@ -95,6 +95,87 @@ test("Agent-group membership changing after a reused inventory is re-armed befor
   assert.deepEqual(exclusionsAtPress, [1]);
 });
 
+test("guarded input re-arms when Chrome misses the group event for a newly grouped tab", async () => {
+  const f = await setup();
+  const joining = { id: 3, windowId: 3, groupId: -1 };
+  f.chrome.tabData.set(3, joining);
+  f.chrome.tabData.get(2).status = "complete";
+  const send = f.chrome.debugger.sendCommand;
+  let exclusionsAtPress;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Fetch.enable") joining.groupId = f.tabs.group.id;
+    if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+      exclusionsAtPress = (await f.chrome.declarativeNetRequest.getSessionRules())[0].condition.excludedTabIds;
+    }
+    return send(target, method, params);
+  };
+  await f.run({ ...f.input((await f.fresh()).interaction_epoch), navigation_guard: policy });
+  assert.deepEqual(exclusionsAtPress, [1]);
+});
+
+for (const [failure, outcome] of [
+  [null, "current guard rules"], ["inventory", "no exclusions after rearm fails"],
+  ["write", "no exclusions after Chrome rejects the rearm"], ["fallback", "the last rules when Chrome rejects both writes"],
+]) {
+  test(`cancelled press releases with ${outcome}`, async t => {
+    const f = await setupExtension();
+    const rules = f.agent.popupNavigationRules;
+    t.after(() => rules.active?.close());
+    const joining = { id: 3, windowId: 3, groupId: -1 };
+    f.chrome.tabData.set(3, joining);
+    const pressed = deferred();
+    const pendingPress = deferred();
+    const query = f.chrome.tabs.query;
+    f.chrome.tabs.query = async options => {
+      if (failure === "inventory" && joining.groupId === f.tabs.group.id && !Object.keys(options).length) {
+        throw new Error("cannot read the full inventory");
+      }
+      return query(options);
+    };
+    const dnr = f.chrome.declarativeNetRequest;
+    const update = dnr.updateSessionRules;
+    dnr.updateSessionRules = async change => {
+      if (joining.groupId === f.tabs.group.id && change.addRules
+          && (failure === "fallback" || (failure === "write" && change.addRules[0].condition.excludedTabIds))) {
+        throw new Error("Chrome rejected the replacement rules");
+      }
+      return update(change);
+    };
+    const send = f.chrome.debugger.sendCommand;
+    const releaseRules = [];
+    f.chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+        pressed.resolve();
+        return pendingPress.promise;
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        releaseRules.push(await f.chrome.declarativeNetRequest.getSessionRules());
+      }
+      return send(target, method, params);
+    };
+    const state = await f.agent.prepare(route, { ...f.input((await f.fresh()).interaction_epoch), navigation_guard: policy }, 50);
+    const execution = assert.rejects(f.agent.execute(state), { reason: "cancelled" });
+    await pressed.promise;
+    joining.groupId = f.tabs.group.id;
+    try { await f.agent.cancel(state); } finally { pendingPress.resolve({}); }
+    await execution;
+    assert.equal(releaseRules.length, 1, "the owed release is sent exactly once");
+    const excluded = failure === "fallback" ? [1, 3] : failure === null ? [1] : undefined;
+    assert.deepEqual(releaseRules[0].map(rule => [rule.action.type, rule.condition.excludedTabIds]), [
+      ["block", excluded], ["allow", excluded],
+    ]);
+    if (failure === "fallback") {
+      const formerScope = rules.active;
+      // Restore the original inventory so the inventory check alone would
+      // let a subsequent plan reuse the damaged lease.
+      joining.groupId = -1;
+      const fresh = await rules.reserve(2, policy, () => formerScope.close(), f.tabs.group.id);
+      assert.notEqual(fresh, formerScope);
+      await fresh.arm();
+    }
+  });
+}
+
 test("a changed frame inventory invalidates an otherwise identical rule scope", async t => {
   const { chrome } = await setup();
   const rules = new PopupNavigationRules(chrome, 10_000);

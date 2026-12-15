@@ -258,15 +258,7 @@ fn same_url_push_state(tab: &DoubleTab) -> Value {
     ]})
 }
 
-/// `value` (a reply or refusal object) with the double's revision stamp.
-fn stamp_revision(state: &DoubleState, mut value: Value) -> Value {
-    match state.extension_revision {
-        None => value["extension_revision"] = json!(EXTENSION_REVISION),
-        Some(Some(revision)) => value["extension_revision"] = json!(revision),
-        Some(None) => {}
-    }
-    value
-}
+use action_replies::{extension_revision, stamp_revision};
 
 /// Cingulate as the site-card tests need it: every card is answered at once
 /// with the choice the current call was given, and the cards it was sent are
@@ -495,7 +487,11 @@ impl Fixture {
                         bridge.receive_for_policy_test(Message {
                             id: message.id,
                             epoch,
-                            body: MessageBody::Attached,
+                            body: MessageBody::Attached {
+                                extension_revision: extension_revision(
+                                    &worker_state.lock().unwrap(),
+                                ),
+                            },
                         });
                     }
                     MessageBody::Dispatch => {

@@ -1344,6 +1344,11 @@ async fn invoke(
     let outcome = bridge
         .invoke_on_connection(route, command, cancel.clone(), connection)
         .await;
+    if let Some(found) = outcome.attachment_revision_mismatch {
+        let mut reply = extension_revision_mismatch(found, Some(false), required_revision);
+        reply["outcome"] = serde_json::to_value(outcome.terminal).expect("terminal serializes");
+        return Err(reply);
+    }
     if outcome.terminal == Terminal::Completed {
         let mut result = outcome
             .result
@@ -4685,10 +4690,10 @@ mod agent_enforcement;
 mod document_peers;
 use document_peers::PeerScope;
 pub(crate) mod functions;
-pub(crate) use revision::EXTENSION_REVISION;
 use revision::{
     extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,
 };
+pub(crate) use revision::{EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION};
 mod revision;
 mod route_work;
 mod session_claims;

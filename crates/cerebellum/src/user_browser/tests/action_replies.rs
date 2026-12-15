@@ -1,5 +1,17 @@
 use super::*;
 
+pub(super) fn extension_revision(state: &DoubleState) -> Option<u64> {
+    state.extension_revision.unwrap_or(Some(EXTENSION_REVISION))
+}
+
+/// `value` (a reply or refusal object) with the double's revision stamp.
+pub(super) fn stamp_revision(state: &DoubleState, mut value: Value) -> Value {
+    if let Some(revision) = extension_revision(state) {
+        value["extension_revision"] = json!(revision);
+    }
+    value
+}
+
 pub(super) enum BlockedNavigation {
     ReportOrigin(String),
     WithholdOrigin(String),

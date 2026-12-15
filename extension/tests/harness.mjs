@@ -26,7 +26,9 @@ export async function setup() {
     try {
       try { return await agent.execute(state); } finally { await agent.finish(state); }
     } catch (error) {
-      throw error instanceof NavigationBlock ? await error.report() : error;
+      if (!(error instanceof NavigationBlock)) throw error;
+      await error.verifyCustody();
+      throw error.report();
     }
   };
   const cdp = commands => ({ version: 2, action: "cdp", tab: record.handle, commands, ...(agent.baselines.has(2) ? { observer_continuity: agent.baselines.get(2).continuity } : {}) });

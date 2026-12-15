@@ -62,6 +62,49 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
 }
 
 #[tokio::test]
+async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    for found in [Some(19), None] {
+        fixture.state.lock().unwrap().extension_revision = Some(found);
+        let reply = invoke(
+            &fixture.planes.user_browser,
+            Route { channel: 1, epoch: 1 },
+            &CancelHandle::pending(),
+            "cdp",
+            json!({
+                "tab": tab,
+                "navigation_guard": {"origins":["https://example.com"],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true},
+                "commands": [{"method":"Page.navigate","params":{"url":"https://example.com/other"}}]
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            sent(&fixture, "cdp").is_empty(),
+            "the guarded plan reached Dispatch"
+        );
+        assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+        assert_eq!(
+            reply["detail"]["extension_revision"],
+            json!(found),
+            "{reply}"
+        );
+        assert_eq!(
+            reply["detail"]["required_revision"],
+            revision::NAVIGATION_GUARD_MIN_REVISION,
+            "{reply}"
+        );
+        assert_eq!(reply["input_dispatched"], false, "{reply}");
+        assert!(
+            reply["remedy"].as_str().unwrap().contains("reload"),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn revision_eighteen_refuses_a_guarded_input_plan() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
@@ -93,9 +136,10 @@ async fn revision_eighteen_refuses_a_guarded_input_plan() {
         state
             .commands
             .iter()
-            .any(|plan| plan["navigation_guard"]["guard_popups"] == true),
-        "the refusal must come from the guarded plan, not an earlier read"
+            .all(|plan| plan.get("navigation_guard").is_none()),
+        "no guarded plan may reach Dispatch"
     );
+    assert_eq!(state.cancels, 1, "the refused attachment must be cancelled");
 }
 
 #[tokio::test]

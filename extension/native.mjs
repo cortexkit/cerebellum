@@ -120,7 +120,7 @@ export class NativeBridge {
         entry.state = state;
         if (entry.cancelled || this.epoch !== entry.epoch) { await this.cancel(entry); return; }
         entry.phase = "attached";
-        this.post(entry, { type: "attached" });
+        this.post(entry, { type: "attached", extension_revision: EXTENSION_REVISION });
         entry.timer = setTimeout(() => { void this.refuse(entry, new Refusal("dispatch_deadline")); }, DEADLINES.dispatch);
       }).catch(error => { void this.refuse(entry, error); });
       return;
@@ -151,7 +151,10 @@ export class NativeBridge {
     if (entry.state) entry.state.cancelled = true;
     try {
       await this.cleanup(entry);
-      if (error instanceof NavigationBlock) error = await error.report();
+      if (error instanceof NavigationBlock) {
+        await error.verifyCustody();
+        error = error.report();
+      }
       // Every refusal carries the contract revision, so cerebellum can tell a
       // refusal from a mismatched extension apart from an ordinary one.
       this.post(entry, { type: "refused", reason: JSON.stringify({ reason: error.reason ?? "extension_error", ...(error.detail ?? { remedy: "read again" }), extension_revision: EXTENSION_REVISION }), input_dispatched: entry.state?.input ?? false, detached: error.detached !== false });
