@@ -1643,13 +1643,10 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
         health: Arc::new(HealthState::default()),
         routes: Arc::new(RouteBindings::new()),
         browser: Arc::new(BrowserPlane::new()),
-        browser_config: None,
         synthetic_browser_dispatch: false,
-        runtime_browser: None,
         sessions: browser_session::BrowserSessions::default(),
         user_browser: user_browser_bridge::UserBrowserBridge::new(),
         lease_clock: Arc::new(cerebellum_core::clock::SystemClock::new()),
-        launch_service: None,
         management: test_management_plane(),
         consent: Arc::new(cingulate_client::desk::ConsentDesk::new(Arc::new(
             consent_drain::UnconfiguredCingulate,
@@ -1675,6 +1672,11 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
         call_record_workers: Arc::new(CallRecordWorkers::default()),
         egress_deadlines: Arc::new(ConnectionDeadlines::default()),
         scopes: Arc::new(scope_watch::ScopeRevocation::default()),
+        ..Planes::with_browser_config_journaling(
+            Arc::new(HealthState::default()),
+            None,
+            JournalPersistence::Isolated,
+        )
     };
     for ty in [FrameType::Response, FrameType::Error] {
         let answer = Frame::build(
@@ -3643,13 +3645,10 @@ async fn an_unsupported_surface_is_refused_by_name() {
         health: Arc::new(HealthState::default()),
         routes: Arc::new(RouteBindings::new()),
         browser: Arc::new(BrowserPlane::new()),
-        browser_config: None,
         synthetic_browser_dispatch: false,
-        runtime_browser: None,
         sessions: browser_session::BrowserSessions::default(),
         user_browser: user_browser_bridge::UserBrowserBridge::new(),
         lease_clock: Arc::new(cerebellum_core::clock::SystemClock::new()),
-        launch_service: None,
         management: test_management_plane(),
         consent: Arc::new(cingulate_client::desk::ConsentDesk::new(Arc::new(
             consent_drain::UnconfiguredCingulate,
@@ -3677,6 +3676,11 @@ async fn an_unsupported_surface_is_refused_by_name() {
         call_record_workers: Arc::new(CallRecordWorkers::default()),
         egress_deadlines: Arc::new(ConnectionDeadlines::default()),
         scopes: Arc::new(scope_watch::ScopeRevocation::default()),
+        ..Planes::with_browser_config_journaling(
+            Arc::new(HealthState::default()),
+            None,
+            JournalPersistence::Isolated,
+        )
     };
     planes.routes.insert(
         6,
@@ -3749,13 +3753,10 @@ pub(super) fn management_bound_planes_with_admission_facts(
         health: Arc::new(HealthState::default()),
         routes: Arc::new(RouteBindings::new()),
         browser: Arc::new(BrowserPlane::new()),
-        browser_config: None,
         synthetic_browser_dispatch: true,
-        runtime_browser: None,
         sessions: browser_session::BrowserSessions::default(),
         user_browser: user_browser_bridge::UserBrowserBridge::new(),
         lease_clock: Arc::new(cerebellum_core::clock::SystemClock::new()),
-        launch_service: None,
         management: test_management_plane(),
         consent: Arc::new(cingulate_client::desk::ConsentDesk::new(Arc::new(
             consent_drain::UnconfiguredCingulate,
@@ -3783,6 +3784,11 @@ pub(super) fn management_bound_planes_with_admission_facts(
         call_record_workers: Arc::new(CallRecordWorkers::default()),
         egress_deadlines: Arc::new(ConnectionDeadlines::default()),
         scopes: Arc::new(scope_watch::ScopeRevocation::default()),
+        ..Planes::with_browser_config_journaling(
+            Arc::new(HealthState::default()),
+            None,
+            JournalPersistence::Isolated,
+        )
     };
     planes.routes.insert(
         channel,

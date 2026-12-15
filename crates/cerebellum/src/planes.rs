@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser_choice::{BrowserChoice, PlaneInputs, SessionInputs};
 
 impl Planes {
     pub(crate) fn approval_settings(&self) -> settings::ApprovalSettings {
@@ -172,53 +173,25 @@ impl Planes {
     ) -> Self {
         Self::with_browser_state_impl(
             health,
-            browser_config,
             journal,
             standing,
             signed_in,
-            #[cfg(all(windows, windows_agent_browser_reviewed))]
-            |config, persistence, registry| {
-                Arc::new(
-                    browser_launch_service::ProductionLaunchService::open_publishing(
-                        config,
-                        persistence,
-                        registry,
-                    ),
-                )
-            },
+            PlaneInputs::new(
+                browser_config.map_or(BrowserChoice::Disabled, |config| {
+                    BrowserSurface::Available(config).into()
+                }),
+                false,
+            ),
         )
     }
 
-    fn with_browser_state_impl(
+    pub(crate) fn with_browser_state_impl(
         health: Arc<HealthState>,
-        browser_config: Option<BrowserConfig>,
         journal: JournalPersistence,
         standing: Option<Arc<browser_standing_grants::StandingBrowserGrants>>,
         signed_in: Option<Arc<browser_signed_in::SignedInDomains>>,
-        #[cfg(all(windows, windows_agent_browser_reviewed))] open_windows_launch: impl FnOnce(
-            BrowserConfig,
-            JournalPersistence,
-            &launch_recovery::LaunchRecoveryRegistry,
-        )
-            -> Arc<
-            browser_launch_service::ProductionLaunchService,
-        >,
+        browser: PlaneInputs,
     ) -> Self {
-        // The launch service picks its process launcher per platform and has
-        // done since the Linux barrier landed. This wiring stayed macOS-only,
-        // which left a merged Linux launcher unreachable and the refusal
-        // blaming profile storage several layers away from the cause.
-        //
-        // Platforms without a launcher still get None: ProductionLaunchService
-        // resolves one at construction, so this cannot advertise a launch it
-        // cannot perform.
-        let capture_deadline = browser_config
-            .as_ref()
-            .map_or(30_000, |config| config.navigation_settle_deadline_ms);
-        #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
-        let capture = Arc::new(login_capture::CaptureModule::new(
-            login_capture::CaptureEnv::production(capture_deadline),
-        ));
         // Built before the launch service, which publishes what its startup
         // recovery kept into this plane's registry.
         // Both modes use the unified grant path. Isolation changes storage,
@@ -274,54 +247,14 @@ impl Planes {
             Some(grants) => management.with_agent_grants(grants),
             None => management,
         });
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>> =
-            browser_config
-                .clone()
-                .filter(|config| {
-                    config
-                        .executable_path
-                        .as_ref()
-                        .is_some_and(|path| path.is_file())
-                })
-                .map(|config| {
-                    // One service for route sessions and captures, so both
-                    // write the one launch journal whose startup recovery
-                    // reaps an orphan of either kind.
-                    let service = Arc::new(
-                        browser_launch_service::ProductionLaunchService::open_publishing(
-                            config,
-                            journal,
-                            &management.launch_recovery_registry(),
-                        )
-                        .with_signed_in_domains(Arc::clone(&signed_in)),
-                    );
-                    capture.set_launcher(service.clone());
-                    service as Arc<dyn browser_session::BrowserSessionLauncher>
-                });
-        #[cfg(all(windows, windows_agent_browser_reviewed))]
-        let (launch_service, capture) = {
-            let service = browser_config.clone().map(|config| {
-                open_windows_launch(config, journal, &management.launch_recovery_registry())
-            });
-            let capture = Arc::new(login_capture::CaptureModule::new(
-                browser_launch_service::capture::capture_env(
-                    capture_deadline,
-                    service.as_ref().and_then(|service| service.capture_root()),
-                ),
-            ));
-            let launch_service = service.map(|service| {
-                capture.set_launcher(service.clone());
-                service as Arc<dyn browser_session::BrowserSessionLauncher>
-            });
-            (launch_service, capture)
-        };
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            all(windows, windows_agent_browser_reviewed)
-        )))]
-        let launch_service = None;
+        let construction = browser.build(SessionInputs {
+            journal,
+            signed_in: Some(&signed_in),
+            recovery: &management.launch_recovery_registry(),
+        });
+        let capture = construction.capture();
+        let launch_service = construction.attach_launcher(&capture);
+        let browser_config = construction.config;
         let sessions = browser_session::BrowserSessions::default()
             .with_signed_in_domains(Arc::clone(&signed_in))
             .with_health(Arc::clone(&health));
@@ -432,8 +365,9 @@ impl Planes {
             signed_in,
             routes,
             browser,
+            browser_choice: construction.choice,
             browser_config,
-            runtime_browser: None,
+            runtime_browser: construction.runtime_browser,
             sessions,
             user_browser: user_browser_bridge::UserBrowserBridge::with_user_grants(user_grants),
             lease_clock,
@@ -604,6 +538,7 @@ impl Clone for Planes {
             drain_notice: self.drain_notice.clone(),
             routes: Arc::clone(&self.routes),
             browser: Arc::clone(&self.browser),
+            browser_choice: self.browser_choice.clone(),
             browser_config: self.browser_config.clone(),
             #[cfg(test)]
             synthetic_browser_dispatch: self.synthetic_browser_dispatch,
@@ -670,13 +605,21 @@ impl Planes {
         );
         let planes = Self::with_browser_state_impl(
             health,
-            Some(config),
             JournalPersistence::Isolated,
             None,
             None,
-            |_, _, registry| {
-                service.publish_recovery(registry);
-                Arc::clone(&service)
+            PlaneInputs {
+                choice: BrowserSurface::Available(config).into(),
+                real_module: false,
+                hooks: Some(crate::browser_choice::ConstructionHooks {
+                    open_windows_launch: Some(Box::new({
+                        let service = Arc::clone(&service);
+                        move |registry| {
+                            service.publish_recovery(registry);
+                            service
+                        }
+                    })),
+                }),
             },
         );
         Ok((planes, service))

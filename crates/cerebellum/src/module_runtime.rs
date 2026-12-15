@@ -167,7 +167,6 @@ pub(super) async fn run(
                     deadlines.install_display(Arc::clone(&prepared.planes.routes.display));
                     prepared.planes.egress_deadlines = deadlines;
                     if real_module {
-                        prepared.planes.runtime_browser = Some(config.browser.clone());
                         apply_live(&prepared.planes, live);
                         #[cfg(target_os = "linux")]
                         if let Some(applied) = applied_browser {

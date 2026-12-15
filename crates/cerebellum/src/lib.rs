@@ -39,6 +39,7 @@ pub mod agent_grants;
 pub mod authorization;
 mod blocking_permits;
 pub mod browser;
+mod browser_choice;
 pub mod browser_config;
 mod browser_consent;
 pub mod browser_crash_reports;
@@ -2229,26 +2230,27 @@ impl ModuleConfig {
 fn prepare_module(
     config: &ModuleConfig,
     prepare: impl FnOnce(&mut Planes),
-    enable_user_bridge: bool,
+    real_module: bool,
 ) -> module_runtime::Prepared {
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let _ = enable_user_bridge;
     let mut health_config = config.health;
     health_config.in_flight_age_stale_ms = budgets::IN_FLIGHT_AGE_STALE_MS;
     let health_state = Arc::new(HealthState::with_config(health_config));
-    let browser_config = match &config.browser {
-        BrowserSurface::Available(browser) => Some(browser.clone()),
-        BrowserSurface::NotConfigured | BrowserSurface::Refused(_) => None,
-    };
-    let registry = consent_drain::production_registry(enable_user_bridge);
-    let mut planes = Planes::with_browser_config(Arc::clone(&health_state), browser_config.clone())
-        .with_cingulate(
-            Arc::new(cingulate_client::route::DaemonCingulate::supervised(
-                config.connection_file_path.clone(),
-                config.module_id.clone(),
-            )),
-            registry,
-        );
+    let registry = consent_drain::production_registry(real_module);
+    let mut planes = Planes::with_browser_state_impl(
+        health_state,
+        JournalPersistence::Durable,
+        None,
+        None,
+        browser_choice::PlaneInputs::new(config.browser.clone().into(), real_module),
+    )
+    .with_cingulate(
+        Arc::new(cingulate_client::route::DaemonCingulate::supervised(
+            config.connection_file_path.clone(),
+            config.module_id.clone(),
+        )),
+        registry,
+    );
+    let browser_config = planes.browser_config.clone();
     planes
         .routes
         .display
@@ -2261,7 +2263,7 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
-    if enable_user_bridge {
+    if real_module {
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
             config, &planes,
         )));
@@ -2295,7 +2297,7 @@ fn prepare_module(
     // bind the extension listener leaves the Chrome extension disconnected;
     // the daemon-owned browser and browser_use advertisement are unaffected.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let user_browser_listener = if enable_user_bridge {
+    let user_browser_listener = if real_module {
         user_browser_bridge::BridgeListener::bind(planes.user_browser.clone()).ok()
     } else {
         None
@@ -2310,33 +2312,7 @@ fn prepare_module(
         ));
         cursor.enable(config.agent_cursor);
     }
-    // Recovery publishes the service before module_loop takes the transport, so
-    // an attested orphan from a previous process cannot race a fresh spawn. That
-    // ordering matters on every platform that can launch, not only the first one
-    // that could.
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "linux",
-        all(windows, windows_agent_browser_reviewed)
-    ))]
-    if planes.launch_service.is_none() {
-        if let Some(browser) = browser_config.clone() {
-            // Startup recovery belongs before `module_loop`: once that loop owns
-            // the transport it can serve launch requests, so publishing the
-            // production service any later would let a fresh spawn race an
-            // attested orphan from the previous module process.
-            let service = Arc::new(
-                browser_launch_service::ProductionLaunchService::open_publishing(
-                    browser,
-                    JournalPersistence::Durable,
-                    &planes.management.launch_recovery_registry(),
-                ),
-            );
-            planes.capture.set_launcher(service.clone());
-            planes.launch_service =
-                Some(service as Arc<dyn browser_session::BrowserSessionLauncher>);
-        }
-    }
+    browser_choice::publish_startup(&mut planes);
     // After launch recovery has terminated any capture browser a previous
     // module process left running, remove the profiles it left.
     #[cfg(not(windows))]
@@ -3211,6 +3187,7 @@ pub struct Planes {
     drain_notice: Arc<std::sync::OnceLock<(subc_protocol::RouteCloseReason, u64)>>,
     pub routes: Arc<RouteBindings>,
     pub browser: Arc<BrowserPlane>,
+    pub(crate) browser_choice: browser_choice::BrowserChoice,
     pub browser_config: Option<BrowserConfig>,
     #[cfg(test)]
     synthetic_browser_dispatch: bool,
