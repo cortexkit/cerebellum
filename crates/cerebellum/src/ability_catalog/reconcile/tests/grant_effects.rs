@@ -258,7 +258,7 @@ async fn replay_after_interruption(point: commit::ReplayStop) {
     let target = read.ready().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let (verified, holds) = install
-        .verify_target(&mut route, target, 2, deadline)
+        .verify_target(&mut route, target, 2, &DeferredRemovals::new(), deadline)
         .await
         .unwrap();
     let mut pending = Pending::new(&install.applied.get(), verified);
