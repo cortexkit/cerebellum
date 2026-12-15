@@ -185,6 +185,48 @@ fn descriptor_hashes_the_original_file_and_never_rehashes_an_unchanged_key() {
 }
 
 #[test]
+fn in_place_rewrite_with_restored_mtime_invalidates_the_digest_cache() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("fixture");
+    fs::write(&path, b"abc").unwrap();
+    let reader = IdentityReader::new().unwrap();
+    let mut file = File::options().read(true).write(true).open(path).unwrap();
+    let original = file.metadata().unwrap();
+    let original_key = image_key(&original);
+    let checksum = |file: &mut File, image| {
+        reader.digest_with_readings(
+            file,
+            image,
+            Algorithm::Md5,
+            Some(CacheMountId::Unique(20)),
+            Some(7),
+        )
+    };
+    let package_checksum = "900150983cd24fb0d6963f7d28e17f72";
+    assert_eq!(checksum(&mut file, original_key).unwrap(), package_checksum);
+    assert_eq!(checksum(&mut file, original_key).unwrap(), package_checksum);
+    assert_eq!(reader.digests.lock().unwrap().hashes, 1);
+
+    // Let the filesystem clock tick before changing bytes without replacing the inode.
+    std::thread::sleep(Duration::from_millis(25));
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(b"def").unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(original.modified().unwrap()))
+        .unwrap();
+    let updated = image_key(&file.metadata().unwrap());
+    assert_ne!(updated.ctime, original_key.ctime);
+    assert_eq!(
+        ImageKey {
+            ctime: original_key.ctime,
+            ..updated
+        },
+        original_key
+    );
+    assert_ne!(checksum(&mut file, updated).unwrap(), package_checksum);
+    assert_eq!(reader.digests.lock().unwrap().hashes, 2);
+}
+
+#[test]
 fn digest_cache_does_not_alias_a_different_mount_or_inode_generation() {
     let scratch = Scratch::new();
     let path = scratch.0.join("fixture");

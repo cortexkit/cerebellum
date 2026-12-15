@@ -41,7 +41,27 @@ pub(crate) struct DetectionHooks {
     pub(crate) workers: &'static ResolutionWorkers,
 }
 
+#[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
+pub(crate) async fn detect_linux(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
+    detect(
+        choice,
+        config,
+        |product, budget| {
+            let reader = cerebellum_linux::identity::IdentityReader::new()
+                .map_err(|_| ResolutionFailure::Unverified)?;
+            super::linux::resolve(&reader, product, budget)
+        },
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg_attr(
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "settings cutover")
+)]
 pub(crate) async fn detect<T: Send + 'static>(
     choice: DetectionChoice,
     config: &BrowserConfig,

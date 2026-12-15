@@ -32,7 +32,10 @@ impl ResolutionBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolutionFailure {
     /// Every supported source for the selected product confirmed absence.
-    #[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
+    #[cfg_attr(
+        not(any(test, target_os = "linux")),
+        expect(dead_code, reason = "settings cutover")
+    )]
     NotInstalled,
     Unverified,
     Expired,

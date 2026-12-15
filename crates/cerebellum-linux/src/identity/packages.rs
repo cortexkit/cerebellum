@@ -6,9 +6,12 @@ use std::time::{Duration, Instant};
 mod dpkg_status;
 #[cfg(test)]
 mod lookup_tests;
+mod rpm_reader;
 pub(super) use dpkg_status::read_dpkg_package_status_at;
 pub use dpkg_status::DpkgPackageStatus;
 use dpkg_status::{DpkgInventory, DpkgStatus};
+pub use rpm_reader::RpmChromeStableStatus;
+use rpm_reader::RpmQuery;
 
 const PKG_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const RPM_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
@@ -158,24 +161,11 @@ impl Database {
             }
             return Ok(None);
         };
-        let rpm_paths = self::candidates(Path::new(RPM));
-        let rpm_from_dpkg = self.dpkg_record(host, &rpm_paths)?;
-        if let Some(record) = &rpm_from_dpkg {
-            verify_rpm_install(host, record, &digest)?;
-        }
         let caller_deadline = match lookup {
             PackageLookup::Launch { deadline, .. } => deadline,
             PackageLookup::Process => None,
         };
-        let deadline = rpm_deadline(Instant::now(), caller_deadline);
-        if rpm_from_dpkg.is_none() {
-            // On an RPM system, trust the protected rpm path enough to run
-            // it. Use its inventory only after checking the binary's own
-            // installed checksum against that inventory.
-            let record = rpm_records_for_paths(host, &db, &rpm_paths, deadline)?
-                .ok_or(AppIdentityUnproven)?;
-            verify_rpm_install(host, &record, &digest)?;
-        }
+        let deadline = self.verify_rpm_reader(host, &db, &digest, caller_deadline)?;
         let Some(matched) = rpm_records_for_paths(host, &db, &candidates, deadline)? else {
             return Ok(None);
         };
@@ -539,13 +529,12 @@ impl fmt::Display for RpmQueryFailure {
             }
             Self::DatabaseDirectoryReplaced(path) => write!(
                 f,
-                "rpm exited 0 with empty stderr, but database directory {} changed device/inode",
+                "rpm completed, but database directory {} changed device/inode",
                 path.display()
             ),
-            Self::SnapshotChanged(change) => write!(
-                f,
-                "rpm exited 0 with empty stderr, but database snapshot changed: {change}"
-            ),
+            Self::SnapshotChanged(change) => {
+                write!(f, "rpm completed, but database snapshot changed: {change}")
+            }
             Self::Exited { status, stderr } | Self::Stderr { status, stderr } => write!(
                 f,
                 "rpm {status}; stderr: {:?}",
@@ -691,8 +680,8 @@ fn rpm_records_for_paths(
         {
             continue;
         }
-        if let Some(output) =
-            query_rpm(root, db, path, deadline).map_err(|_| AppIdentityUnproven)?
+        if let Some(output) = query_rpm(root, db, RpmQuery::FileOwner(path), deadline)
+            .map_err(|_| AppIdentityUnproven)?
         {
             let record = rpm_record(&output, paths)
                 .map_err(RpmOutputFailure::refusal)?
@@ -718,7 +707,7 @@ fn check_rpm_time(deadline: Instant) -> Result<(), RpmQueryFailure> {
 fn query_rpm(
     root: &File,
     db: &Path,
-    path: &Path,
+    query: RpmQuery<'_>,
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>, RpmQueryFailure> {
     check_rpm_time(deadline)?;
@@ -735,8 +724,7 @@ fn query_rpm(
             mode: metadata.mode(),
         });
     }
-    // No user macro, plugin, or HOME configuration. -qf confines the digest
-    // query to packages owning this path instead of dumping the system DB.
+    // No user macro, plugin, or HOME configuration.
     let rc = Path::new("/usr/lib/rpm/rpmrc");
     let macros = Path::new("/usr/lib/rpm/macros");
     for config in [rc, macros] {
@@ -767,7 +755,8 @@ fn query_rpm(
         return Err(RpmQueryFailure::NoDatabaseFile(db.to_owned()));
     }
     check_rpm_time(deadline)?;
-    let mut child = Command::new(RPM)
+    let mut command = Command::new(RPM);
+    command
         .env_clear()
         .env("LC_ALL", "C")
         .args(["--rcfile"])
@@ -775,19 +764,15 @@ fn query_rpm(
         .args(["--macros"])
         .arg(macros)
         .args(["--noplugins", "--dbpath"])
-        .arg(db)
-        .args([
-            "--qf",
-            "%{NAME}\\t%{FILEDIGESTALGO}\\n[%{FILENAMES:shescape}\\t%{FILEDIGESTS}\\n]",
-        ])
-        .arg("-qf")
-        .arg(path)
+        .arg(db);
+    query.arguments(&mut command);
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(rpm_io("spawn rpm", rpm))?;
-    let output = match collect_rpm(&mut child, path, deadline) {
+    let output = match collect_rpm(&mut child, query, deadline) {
         Ok(output) => output,
         Err(failure) => {
             let _ = child.kill();
@@ -823,7 +808,7 @@ fn query_rpm(
 
 fn collect_rpm(
     child: &mut Child,
-    path: &Path,
+    query: RpmQuery<'_>,
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>, RpmQueryFailure> {
     let rpm = Path::new(RPM);
@@ -891,10 +876,7 @@ fn collect_rpm(
                 .map_err(rpm_io("wait for rpm exit status", rpm))?
             {
                 if !status.success() {
-                    if status.code() == Some(1)
-                        && diagnostics.is_empty()
-                        && rpm_reports_unowned(&output, path)
-                    {
+                    if query.confirms_absence(status.code(), &output, &diagnostics) {
                         return Ok(None);
                     }
                     return Err(RpmQueryFailure::Exited {
@@ -1064,7 +1046,7 @@ mod tests {
         let scratch = Scratch::new();
         let root = open_path(&scratch.0).unwrap();
         assert!(matches!(
-            query_rpm(&root, Path::new("/no-db"), Path::new("/no-image"), Instant::now()),
+            query_rpm(&root, Path::new("/no-db"), RpmQuery::FileOwner(Path::new("/no-image")), Instant::now()),
             Err(RpmQueryFailure::Deadline { stderr }) if stderr.is_empty()
         ));
     }
@@ -1350,7 +1332,13 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            match collect_rpm(&mut child, path, Instant::now() + RPM_QUERY_LIMIT).unwrap_err() {
+            match collect_rpm(
+                &mut child,
+                RpmQuery::FileOwner(path),
+                Instant::now() + RPM_QUERY_LIMIT,
+            )
+            .unwrap_err()
+            {
                 RpmQueryFailure::Exited { status, stderr } if code != 0 => {
                     assert_eq!(status.code(), Some(code));
                     assert_eq!(stderr, b"db error");
@@ -1477,7 +1465,7 @@ mod tests {
         let root = open_path(Path::new("/")).unwrap();
         let path = Path::new("/mnt/ck-fixture/proof");
         let system_db = Path::new("/mnt/rpmdb");
-        let output = query_rpm(&root, system_db, path, Instant::now() + RPM_QUERY_LIMIT).unwrap_or_else(|cause| {
+        let output = query_rpm(&root, system_db, RpmQuery::FileOwner(path), Instant::now() + RPM_QUERY_LIMIT).unwrap_or_else(|cause| {
             let files: Vec<_> = fs::read_dir(&db).unwrap().filter_map(Result::ok).map(|entry| entry.file_name()).collect();
             panic!("querying the private RPM fixture database mounted at /mnt (uid {}): {cause}; database entries after query: {files:?}", crate::bridge::read_effective_uid());
         }).expect("rpm -qf must find the registered file");
@@ -1496,7 +1484,7 @@ mod tests {
         assert!(query_rpm(
             &root,
             system_db,
-            Path::new("/mnt/ck-fixture/unowned"),
+            RpmQuery::FileOwner(Path::new("/mnt/ck-fixture/unowned")),
             Instant::now() + RPM_QUERY_LIMIT
         )
         .unwrap()
@@ -1505,10 +1493,18 @@ mod tests {
             query_rpm(
                 &root,
                 system_db,
-                Path::new("/mnt/ck-fixture/missing"),
+                RpmQuery::FileOwner(Path::new("/mnt/ck-fixture/missing")),
                 Instant::now() + RPM_QUERY_LIMIT
             ),
             Err(RpmQueryFailure::Exited { .. })
         ));
+        assert!(query_rpm(
+            &root,
+            system_db,
+            RpmQuery::ChromeStableStatus,
+            Instant::now() + RPM_QUERY_LIMIT,
+        )
+        .expect("rpm must confirm the stable package is absent from the private inventory")
+        .is_none());
     }
 }

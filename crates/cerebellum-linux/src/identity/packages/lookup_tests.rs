@@ -28,3 +28,14 @@ fn dpkg_only_lookup_never_probes_an_rpm_database() {
     assert!(read(PackageSource::DpkgOrRpm).unwrap().is_none());
     assert_eq!(RPM_DATABASE_PROBES.get(), before + 1);
 }
+
+#[test]
+fn rpm_status_query_keeps_missing_database_distinct_from_package_absence() {
+    let root = open_path(Path::new("/proc")).unwrap();
+    let status = Database::default().rpm_chrome_stable_status(
+        &root,
+        |_, _, _| panic!("a missing inventory cannot supply a checksum"),
+        Instant::now() + RPM_QUERY_LIMIT,
+    );
+    assert_eq!(status, Ok(RpmChromeStableStatus::NoDatabase));
+}

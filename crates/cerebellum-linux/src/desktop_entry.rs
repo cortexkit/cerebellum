@@ -701,8 +701,9 @@ fn entry_subject(
 
 pub use super::packages::PackageReading;
 pub use system_helper::{
-    read_dpkg_package_status, read_system_helper, read_system_helper_until, DpkgPackageStatus,
-    PackageSource, SystemHelperReading,
+    read_dpkg_package_status, read_rpm_chrome_stable_status_until, read_system_helper,
+    read_system_helper_until, DpkgPackageStatus, PackageSource, RpmChromeStableStatus,
+    SystemHelperReading,
 };
 
 /// A requested path and the handles needed to read it within the discovery root.
