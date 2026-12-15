@@ -23,7 +23,68 @@ pub(super) use windows::{observe_running, open};
 
 use super::identity::{Principal, IDENTITY_BOUND};
 use crate::app_state::source::{AppStateReadError, BundleSignature, InstalledApp};
+use cerebellum_windows::{identity::ordinal_eq_ignore_case, system_windows_directory};
+use std::path::{Component, Path, Prefix};
 use std::time::Instant;
+
+// Agents have their own shell tools; these hosts can run arbitrary content passed
+// as arguments. Check the held image's final path, not the name of its shortcut.
+pub(super) fn script_host(image: &Path) -> bool {
+    let Some(name) = image.file_name() else {
+        return false;
+    };
+    // PowerShell 7 can be installed anywhere, including as a portable copy.
+    if name.eq_ignore_ascii_case("pwsh.exe") {
+        return true;
+    }
+    let system_hosts = [
+        "cmd.exe",
+        "powershell.exe",
+        "powershell_ise.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "msiexec.exe",
+    ];
+    if !system_hosts
+        .iter()
+        .any(|host| name.eq_ignore_ascii_case(host))
+    {
+        return false;
+    }
+    let Ok(windows) = system_windows_directory() else {
+        // Without the system directory we cannot rule out a system script host.
+        return true;
+    };
+    under_system_directory(image, &windows)
+}
+
+fn under_system_directory(image: &Path, windows: &Path) -> bool {
+    let mut image = image.components();
+    let mut windows = windows.components();
+    let (Some(Component::Prefix(image_prefix)), Some(Component::Prefix(windows_prefix))) =
+        (image.next(), windows.next())
+    else {
+        return false;
+    };
+    // The held file reports a verbatim DOS path, while the Windows directory
+    // locator reports an ordinary DOS path. Compare their drives and components.
+    let dos_drive = |prefix| match prefix {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive.to_ascii_uppercase()),
+        _ => None,
+    };
+    let drive = dos_drive(image_prefix.kind());
+    drive.is_some()
+        && drive == dos_drive(windows_prefix.kind())
+        && windows.all(|expected| {
+            image.next().is_some_and(|actual| {
+                ordinal_eq_ignore_case(expected.as_os_str(), actual.as_os_str())
+            })
+        })
+        && matches!(image.next(), Some(Component::Normal(dir))
+            if dir.eq_ignore_ascii_case("System32") || dir.eq_ignore_ascii_case("SysWOW64"))
+}
 
 impl LaunchInventory {
     pub(super) fn signature(

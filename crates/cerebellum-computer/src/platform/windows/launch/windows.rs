@@ -6,6 +6,7 @@ use super::super::{
 };
 use super::inventory::{Fresh, LaunchInventory};
 use super::reap::ReapQueue;
+use super::script_host;
 use crate::app_state::source::{
     InstalledApp, OpenAppBounds, OpenAppError, OpenedApp, WindowsLaunchGate, WindowsResumeFailure,
 };
@@ -326,6 +327,7 @@ pub(in crate::platform::windows) fn observe_running(
     if !live.matches_grant(grant)
         || live.principal != principal
         || app_blocked(&live)
+        || script_host(&live.image_path)
         || !may_target(&owner)
     {
         return Err(OpenAppError::RunningChanged);

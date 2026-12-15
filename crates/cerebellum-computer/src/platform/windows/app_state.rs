@@ -19,7 +19,7 @@ use super::identity::{
     frame_proof, frame_target_pid, identity_inventory, running_list, FrameProof, IdentityInventory,
     LiveIdentity, Principal, IDENTITY_BOUND,
 };
-use super::launch::LaunchInventory;
+use super::launch::{script_host, LaunchInventory};
 
 mod actions;
 mod uia;
@@ -59,7 +59,7 @@ fn instances_for_principal(
         .filter(|app| &app.identity.principal == principal)
     {
         // Do not mistake a blocked instance for an absent one or make its sibling unique.
-        if blocked(&app.identity) {
+        if blocked(&app.identity) || script_host(&app.identity.image_path) {
             return Err(AppStateReadError::Unreadable);
         }
         instances.push(RunningAppInstance {
@@ -801,7 +801,9 @@ impl AppStateSource for WindowsAppStateSource {
             .map_err(|_| AppStateReadError::Unreadable)?;
         Ok(inventory
             .into_iter()
-            .filter(|(_, identity, _)| !(self.app_blocked)(identity))
+            .filter(|(_, identity, _)| {
+                !(self.app_blocked)(identity) && !script_host(&identity.image_path)
+            })
             .map(|(pid, identity, frontmost)| RunningApp {
                 name: identity.display_name,
                 bundle_identity: identity.principal.to_string(),
