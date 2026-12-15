@@ -116,8 +116,10 @@ test("Chrome masks an animated hidden iframe in an unselected tab and widens mov
   }
   assert.ok(mapping, "Chrome never exposed the committed iframe");
   const child = mapping.mappings.find(frame => frame.parent_id);
-  assert.notEqual(child.session_id, "root", "the fixture must capture an out-of-process iframe");
-  const running = await chrome.debugger.sendCommand({ ...state, sessionId: child.session_id }, "Runtime.evaluate", {
+  // The frame mapping keys child sessions by target ID, not CDP session ID.
+  const target = frames.sessions.get(child.session_id);
+  assert.ok(target?.sessionId, "the fixture must capture an out-of-process iframe");
+  const running = await frames.send(target, "Runtime.evaluate", {
     expression: "document.getAnimations().some(animation => animation.playState === 'running')", returnByValue: true,
   });
   assert.equal(running.result.value, true, "the hidden frame must animate");
