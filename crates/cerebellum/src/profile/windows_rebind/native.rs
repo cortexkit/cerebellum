@@ -335,6 +335,45 @@ impl ProfileRegistry {
             .report)
     }
 
+    pub(crate) fn sweep_windows_rebind_staging(&self) -> Result<(), RebindRefusal> {
+        let private = PrivateDirectories::read()?;
+        let root = self.windows_rebind_root(&private)?;
+        let directory = windows_fs::HeldRoot::open_for_entry_access(root.path(), false)
+            .map_err(native_refusal)?;
+        let prefix = format!(".{REGISTRY_FILE}.ck-");
+        let entries = directory.entry_readings().map_err(RebindRefusal::Io)?;
+        let mut staging = entries
+            .into_iter()
+            .filter(|entry| {
+                !entry.is_directory()
+                    && !entry.is_reparse_point()
+                    && entry
+                        .name
+                        .to_str()
+                        .and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(".tmp"))
+                        .is_some_and(|suffix| {
+                            (suffix.len() == 32
+                                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                                || suffix.split_once('-').is_some_and(|(pid, sequence)| {
+                                    [pid, sequence].iter().all(|part| {
+                                        !part.is_empty()
+                                            && part.bytes().all(|byte| byte.is_ascii_digit())
+                                    })
+                                })
+                        })
+            })
+            .peekable();
+        if staging.peek().is_none() {
+            return Ok(());
+        }
+        // A live rebind holds the same slot from before staging through publish.
+        let _slot = self.acquire_rebind_slot_lock()?;
+        for entry in staging {
+            let _ = directory.remove_file_no_follow(&entry.name);
+        }
+        Ok(())
+    }
+
     pub(in crate::profile) fn commit_windows_rebind(
         &self,
         provenance: &RebindProvenance,

@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use windows_sys::Wdk::Storage::FileSystem::{
     FileRenameInformation, NtSetInformationFile, FILE_OPEN_IF, FILE_RENAME_INFORMATION,
 };
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
 
 const ENTRY_ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -161,17 +164,27 @@ impl HeldRoot {
         bytes: &[u8],
     ) -> io::Result<StagedFile<'a>> {
         let directory = self.file();
-        let file = open_relative(
-            directory,
-            &temporary_name(name),
-            FILE_GENERIC_WRITE | DELETE | READ_CONTROL,
-            0,
-            FILE_CREATE,
-            FILE_NON_DIRECTORY_FILE,
-            Some(&private_file_descriptor()?),
-        )?;
+        let descriptor = private_file_descriptor()?;
+        let create = || {
+            open_relative(
+                directory,
+                &private_temporary_name(name)?,
+                FILE_GENERIC_WRITE | DELETE | READ_CONTROL,
+                0,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE,
+                Some(&descriptor),
+            )
+        };
+        let mut result = create();
+        for _ in 0..3 {
+            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists) {
+                break;
+            }
+            result = create();
+        }
         let mut staged = StagedFile {
-            file,
+            file: result?,
             directory,
             name,
             published: false,
@@ -281,6 +294,28 @@ fn temporary_name(name: &OsStr) -> OsString {
         NEXT.fetch_add(1, AtomicOrdering::Relaxed)
     ));
     temporary
+}
+
+fn private_temporary_name(name: &OsStr) -> io::Result<OsString> {
+    let mut nonce = [0; 16];
+    // The system RNG needs no provider handle and writes 16 bytes to the buffer.
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            nonce.as_mut_ptr(),
+            16,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "temporary file name RNG: {status:#x}"
+        )));
+    }
+    let mut temporary = OsString::from(".");
+    temporary.push(name);
+    temporary.push(format!(".ck-{:032x}.tmp", u128::from_ne_bytes(nonce)));
+    Ok(temporary)
 }
 
 fn rename_into(file: &File, directory: &File, name: &OsStr) -> io::Result<()> {

@@ -242,6 +242,16 @@ bound profile::windows_rebind::native::tests::windows_rebind_drain_reports_refus
 bound profile::windows_rebind::native::tests::windows_rebind_startup_sweep_removes_expired_preview_and_orphan_temp
 bound profile::windows_rebind::native::tests::windows_rebind_no_deadline_card_replaces_older_pending_for_the_root
 bound profile::windows_rebind::native::tests::windows_rebind_cannot_publish_if_deadline_passes_during_commit
+bound profile::windows_rebind::native::tests::windows_rebind_rechecks_root_dacl_after_provenance_sync
+bound profile::windows_rebind::native::tests::windows_rebind_rechecks_profiles_parent_dacl_after_provenance_sync
+bound profile::windows_rebind::native::tests::windows_rebind_rechecks_staged_registry_dacl_before_publish
+bound profile::windows_rebind::native::tests::windows_rebind_pending_cleanup_refuses_an_ancestor_link
+bound profile::windows_rebind::native::tests::windows_rebind_retries_a_transient_pending_sharing_violation
+bound profile::windows_rebind::native::tests::windows_rebind_saved_refusals_are_bounded_and_swept
+bound profile::windows_rebind::native::tests::windows_rebind_startup_sweep_discards_orphaned_preview_before_deadline
+bound profile::windows_rebind::native::tests::windows_rebind_admitted_drain_cleans_only_remote_terminal_previews
+bound profile::windows_rebind::native::tests::windows_rebind_startup_sweeps_only_registry_staging_names
+bound profile::windows_rebind::native::tests::windows_rebind_stages_registry_with_a_random_suffix
 bound profile_custody::holder_lock::windows_tests::windows_holder_publication_reconciles_both_ambiguous_renames
 bound profile_custody::holder_lock::windows_tests::windows_custody_pre_intent_stale_break_requires_readable_journal_and_records_basis
 bound browser_profile_custody::windows_rollback_keeps_the_holder_when_disposal_fails

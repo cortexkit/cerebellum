@@ -529,6 +529,69 @@ fn windows_rebind_never_reuses_existing_registry_staging_file() {
 }
 
 #[test]
+fn windows_rebind_startup_sweeps_only_registry_staging_names() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let before = fixture.bytes();
+    let legacy = fixture
+        .restored
+        .join(format!(".{REGISTRY_FILE}.ck-42-0.tmp"));
+    let random = fixture
+        .restored
+        .join(format!(".{REGISTRY_FILE}.ck-{}.tmp", "f".repeat(32)));
+    let unrelated = fixture
+        .restored
+        .join(format!(".{REGISTRY_FILE}.ck-unrelated.tmp"));
+    for path in [&legacy, &random, &unrelated] {
+        fs::write(path, b"unfinished").unwrap();
+    }
+
+    fixture.open().sweep_windows_rebind_staging().unwrap();
+    assert!(!legacy.exists());
+    assert!(!random.exists());
+    assert_eq!(fs::read(unrelated).unwrap(), b"unfinished");
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn windows_rebind_stages_registry_with_a_random_suffix() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let synced = std::cell::Cell::new(false);
+    registry
+        .commit_windows_rebind(
+            &provenance(),
+            &preview,
+            |file| {
+                file.sync_all()?;
+                synced.set(true);
+                Ok(())
+            },
+            || {
+                if synced.get() {
+                    let suffix = fs::read_dir(&fixture.restored)
+                        .unwrap()
+                        .find_map(|entry| {
+                            let name = entry.unwrap().file_name();
+                            name.to_str()?
+                                .strip_prefix(&format!(".{REGISTRY_FILE}.ck-"))?
+                                .strip_suffix(".tmp")
+                                .map(str::to_owned)
+                        })
+                        .expect("registry staging file should exist");
+                    assert_eq!(suffix.len(), 32);
+                    assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                }
+                true
+            },
+        )
+        .unwrap();
+    fixture.assert_opens(&registry);
+}
+
+#[test]
 fn windows_rebind_uses_the_ordinary_registry_semantic_checks() {
     let fixture = Fixture::new();
     fixture.copy_root();

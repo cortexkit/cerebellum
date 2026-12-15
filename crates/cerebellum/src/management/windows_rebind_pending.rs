@@ -400,6 +400,9 @@ pub(crate) fn sweep_at_startup(cards: Option<&[RaisedCard]>) {
     if let Ok(store) = Store::production() {
         store.sweep(crate::wall_clock_ms(), cards);
     }
+    if let Ok(Some(lifecycle)) = crate::windows_launch::data_root::open_for_rebind() {
+        let _ = lifecycle.registry().sweep_windows_rebind_staging();
+    }
 }
 
 fn save_question(
