@@ -701,12 +701,11 @@ fn windows_stream_image_hash_timeout_leaves_the_cache_unverified_and_retryable()
     assert!(matches!(slot, State::PendingIdle));
 }
 
-#[cfg(test)]
-mod wait_tests {
+#[cfg(any(test, feature = "test-support"))]
+mod inventory_fixture {
     use super::*;
-    use crate::platform::windows::identity::{read_image_hash_for_test, ImageFixture};
 
-    fn fixture() -> (LaunchInventory, mpsc::Receiver<()>, Candidate) {
+    pub(super) fn fixture() -> (LaunchInventory, mpsc::Receiver<()>, Candidate) {
         let exe = std::env::current_exe().unwrap();
         let file = File::open(&exe).unwrap();
         let stamp = ImageStamp::read(&file).unwrap();
@@ -732,8 +731,104 @@ mod wait_tests {
         )
     }
 
+    pub(super) fn verified(
+        inventory: &LaunchInventory,
+        entry: &Candidate,
+        name: &str,
+    ) -> Principal {
+        let principal = Principal::Signed {
+            root: [7; 32],
+            cn: "Fixture signer".into(),
+            organization: "Fixture organization".into(),
+            program: name.into(),
+        };
+        inventory.cache.lock().unwrap().slots.insert(
+            entry.image.clone(),
+            State::Read(ImageFacts {
+                principal: principal.clone(),
+                original: None,
+                session_writable: false,
+            }),
+        );
+        principal
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub fn installed_for_open_app_test(target: &str) -> (InstalledApps, String) {
+    let (inventory, _wake, mut entry) = inventory_fixture::fixture();
+    let path = system_windows_directory()
+        .unwrap()
+        .join(r"System32\cmd.exe");
+    let file = lock_image_file(&path).unwrap();
+    entry.title = "Command Prompt".into();
+    entry.target = path;
+    entry.image = ImageKey {
+        stamp: ImageStamp::read(file.read_only_handle()).unwrap(),
+        path: file.final_path().unwrap(),
+    };
+    let principal = inventory_fixture::verified(&inventory, &entry, "cmd.exe");
+    let end = Instant::now() + VERIFY_TIME;
+    (
+        inventory.list_candidates(end, end, vec![entry], true, true, Some(target)),
+        principal.to_string(),
+    )
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::{
+        inventory_fixture::{fixture, verified},
+        *,
+    };
+    use crate::platform::windows::identity::{read_image_hash_for_test, ImageFixture};
+
     fn list(inventory: &LaunchInventory, entry: Candidate, end: Instant) -> InstalledApps {
         inventory.list_candidates(end, end, vec![entry], true, true, None)
+    }
+
+    #[test]
+    fn windows_launch_list_omits_script_hosts_but_keeps_terminal() {
+        let windows = system_windows_directory().unwrap();
+        let (inventory, _wake, template) = fixture();
+        let system_hosts = [
+            r"system32\CMD.EXE",
+            r"System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"SysWOW64\WindowsPowerShell\v1.0\powershell_ise.exe",
+            r"SysWOW64\wscript.exe",
+            r"System32\cscript.exe",
+            r"SysWOW64\mshta.exe",
+            r"System32\rundll32.exe",
+            r"System32\msiexec.exe",
+        ];
+        let paths = system_hosts
+            .into_iter()
+            .map(|suffix| PathBuf::from(format!(r"\\?\{}", windows.join(suffix).display())))
+            .chain([
+                PathBuf::from(r"C:\Portable PowerShell\PWSH.exe"),
+                PathBuf::from(r"C:\Apps\wt.exe"),
+                PathBuf::from(r"C:\Apps\System32\cmd.exe"),
+            ]);
+        let entries = paths
+            .enumerate()
+            .map(|(index, path)| {
+                let mut entry = template.clone();
+                entry.title = format!("App {index}");
+                entry.target = path.clone();
+                entry.image.path = path;
+                verified(
+                    &inventory,
+                    &entry,
+                    &entry.image.path.file_name().unwrap().to_string_lossy(),
+                );
+                entry
+            })
+            .collect();
+        let end = Instant::now() + VERIFY_TIME;
+        let listed = inventory.list_candidates(end, end, entries, true, false, None);
+        assert!(listed.complete);
+        let names: Vec<_> = listed.apps.iter().map(|app| app.name.as_str()).collect();
+        assert_eq!(names, ["App 9", "App 10"]);
     }
 
     fn candidate(template: Candidate, image: &ImageFixture) -> Candidate {
@@ -1394,6 +1489,51 @@ fn shortcut_paths(end: Instant) -> (Vec<(PathBuf, bool)>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_launch_rechecks_held_target_of_renamed_script_host_shortcut() {
+        let scratch =
+            std::env::temp_dir().join(format!("cereb-script-link-{}", std::process::id()));
+        std::fs::create_dir(&scratch).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(scratch);
+        let path = scratch.0.join("Developer Tools.lnk");
+        let system = system_windows_directory().unwrap().join("System32");
+        // PowerShell writes the test shortcut; the shortcut itself is never run.
+        let mut command =
+            std::process::Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; $sh = New-Object -ComObject WScript.Shell; $link = $sh.CreateShortcut($env:CEREB_TEST_LINK); $link.TargetPath = $env:CEREB_TEST_IMAGE; $link.Save()"])
+            .env("CEREB_TEST_LINK", &path)
+            .env("CEREB_TEST_IMAGE", system.join("cmd.exe"));
+        assert!(cerebellum_windows::spawn::spawn_command(&mut command)
+            .and_then(|mut child| child.wait())
+            .unwrap()
+            .success());
+        let candidate = shortcut(&mut ShortcutCache::default(), path, false)
+            .unwrap()
+            .expect("a classic no-arguments shortcut");
+        assert_eq!(candidate.title, "Developer Tools");
+        let result = inspect_with(&candidate, Instant::now() + VERIFY_TIME, |_, _| {
+            Ok((
+                Principal::Unsigned {
+                    sha256: [0; 32],
+                    image_name: "fixture.exe".into(),
+                },
+                None,
+                false,
+            ))
+        });
+        assert!(
+            matches!(result, Err(IdentityError::Shell)),
+            "matched the held image before checking its signer"
+        );
+    }
 
     #[test]
     fn shortcut_scan_resumes_at_the_next_path_after_deadline() {

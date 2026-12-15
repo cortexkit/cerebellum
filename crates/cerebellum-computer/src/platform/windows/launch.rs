@@ -6,6 +6,10 @@ mod inventory;
 mod reap;
 mod windows;
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use inventory::installed_for_open_app_test;
+
 #[cfg(all(feature = "desk-probe", not(debug_assertions)))]
 compile_error!("desk-probe is forbidden in Windows release builds");
 #[cfg(all(feature = "desk-probe", debug_assertions))]

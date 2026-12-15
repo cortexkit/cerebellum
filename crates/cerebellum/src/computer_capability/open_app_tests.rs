@@ -779,6 +779,27 @@ async fn open_app_partial_inventory_launches_a_unique_signer_approved_match() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn windows_open_app_refuses_unlisted_script_host_before_consent() {
+    use cerebellum_computer::platform::windows::launch::installed_for_open_app_test;
+
+    let (planes, desk, _) = rig();
+    let (_, identity) = installed_for_open_app_test("Command Prompt");
+    for target in ["Command Prompt", "cmd.exe", &identity] {
+        let (inventory, _) = installed_for_open_app_test(target);
+        desk.state().installed = inventory;
+        let (reply, questions) = wire(&planes, "open_app", json!({"target":target})).await;
+        assert_eq!(
+            reply["outcome"], "no_installed_app_named",
+            "{target}: {reply}"
+        );
+        assert_eq!(reply["installed_list"], "complete");
+        assert_eq!(questions, 0);
+        assert!(desk.state().opens.is_empty());
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn windows_open_app_refuses_one_visible_match_in_a_partial_installed_inventory() {
     let (planes, desk, _) = rig();
     desk.state().installed.complete = false;
