@@ -20,7 +20,14 @@
 set -euo pipefail
 # Call release_build from clean-env.sh to start this Bash with a clean environment.
 # These checks can refuse inherited functions and variables, but cannot undo shell startup.
-if [[ -n $(builtin declare -F) ]]; then
+# Inspect NUL-delimited names with external tools; an inherited function can
+# shadow a shell builtin, and newlines in values are not new variable names.
+inherited_functions=$(/usr/bin/env -0 | LC_ALL=C /usr/bin/awk '
+  BEGIN { RS = "\0" }
+  /^BASH_FUNC_[^=]+=/ { found = 1 }
+  END { if (found) print "yes" }
+')
+if [[ -n $inherited_functions ]]; then
   printf 'error: release builds refuse inherited Bash functions; use the clean release launcher.\n' >&2
   exit 1
 fi
