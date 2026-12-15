@@ -28,6 +28,7 @@ function debuggerPipe(browser, navigation) {
   const events = new EventEmitter();
   let serial = 0;
   let rootSession;
+  let rootTarget;
   let buffer = "";
   browser.stdio[4].setEncoding("utf8").on("data", chunk => {
     buffer += chunk;
@@ -61,8 +62,14 @@ function debuggerPipe(browser, navigation) {
   return {
     async attach() {
       const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+      rootTarget = targetId;
       ({ sessionId: rootSession } = await send("Target.attachToTarget", { targetId, flatten: true }));
     },
+    async selectAnotherTab() {
+      const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+      await send("Target.activateTarget", { targetId });
+    },
+    selectFixture: () => send("Target.activateTarget", { targetId: rootTarget }),
     debugger: {
       sendCommand: (target, method, params) => send(method, params, target.sessionId ?? rootSession),
       onEvent: { addListener: fn => events.on("cdp", fn), removeListener: fn => events.off("cdp", fn) },
@@ -71,12 +78,14 @@ function debuggerPipe(browser, navigation) {
   };
 }
 
-test("Chrome masks cross-origin iframe border boxes and refuses animation or oscillation", { timeout: 25_000 }, async t => {
+test("Chrome masks an animated hidden iframe in an unselected tab and widens moving owner masks", { timeout: 25_000 }, async t => {
   assert.equal(process.env.GITHUB_ACTIONS, "true");
   assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
   const fixture = process.env.CK_FRAME_MASK_FIXTURE;
   assert.ok(fixture);
-  const childUrl = await serve(t, "127.0.0.2", '<!doctype html><body style="background:lime"></body>');
+  const childUrl = await serve(t, "127.0.0.2", `<!doctype html><body style="background:lime">
+    <span style="display:block;width:2px;height:2px;background:black;animation: pulse 0.4s infinite alternate"></span>
+    <style>@keyframes pulse { from {opacity:0} to {opacity:1} }</style></body>`);
   const rootUrl = await serve(t, "127.0.0.1", `<!doctype html><body style="background:red"><iframe src="${childUrl}" style="position:absolute;left:20px;top:20px;width:50px;height:50px;border:0"></iframe></body>`);
   const profile = await mkdtemp(join(tmpdir(), "ck-frame-privacy-"));
   const browser = spawn("/opt/google/chrome/chrome", ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
@@ -108,6 +117,13 @@ test("Chrome masks cross-origin iframe border boxes and refuses animation or osc
   assert.ok(mapping, "Chrome never exposed the committed iframe");
   const child = mapping.mappings.find(frame => frame.parent_id);
   assert.notEqual(child.session_id, "root", "the fixture must capture an out-of-process iframe");
+  const running = await chrome.debugger.sendCommand({ ...state, sessionId: child.session_id }, "Runtime.evaluate", {
+    expression: "document.getAnimations().some(animation => animation.playState === 'running')", returnByValue: true,
+  });
+  assert.equal(running.result.value, true, "the hidden frame must animate");
+  await chrome.selectAnotherTab();
+  const visibility = () => send("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true });
+  assert.equal((await visibility()).result.value, "hidden", "the screenshot tab must be unselected");
   const expected = { frames: mapping.mappings.map(frame => [frame.frame_id, frame.loader_id]), hidden: [child.frame_id] };
   const before = await screenshotFrameRects(frames, expected);
   assert.deepEqual(before.rects, [[20, 20, 70, 70]]);
@@ -115,12 +131,19 @@ test("Chrome masks cross-origin iframe border boxes and refuses animation or osc
   const whole = (await shot(0, 0, 100)).data;
   const region = (await shot(45, 45, 50)).data;
   assert.deepEqual(await screenshotFrameRects(frames, expected), before);
+  assert.equal((await visibility()).result.value, "hidden", "capture must not select the tab");
+  await chrome.selectFixture();
   await send("Runtime.evaluate", { expression: "document.querySelector('iframe').style.transform='translateX(15px)'" });
   assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, [[35, 20, 85, 70]]);
   await screenshotFrameRects(frames, expected);
 
   await send("Runtime.evaluate", { expression: "{ const animation = document.querySelector('iframe').animate([{opacity:1},{opacity:0}], 30000); animation.pause(); globalThis.fixtureAnimation = animation; }" });
-  await assert.rejects(screenshotFrameRects(frames, expected), { reason: "screenshot_not_ready" });
+  const viewportRect = async () => {
+    const { cssVisualViewport } = await send("Page.getLayoutMetrics", {});
+    return [0, 0, cssVisualViewport.clientWidth, cssVisualViewport.clientHeight];
+  };
+  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, [await viewportRect()]);
+  await screenshotFrameRects(frames, expected);
   await send("Runtime.evaluate", { expression: `{
     globalThis.fixtureAnimation.cancel();
     const sheet = new CSSStyleSheet();
@@ -135,10 +158,11 @@ test("Chrome masks cross-origin iframe border boxes and refuses animation or osc
     }
     requestAnimationFrame(move);
   }` });
-  await assert.rejects(async () => {
-    await screenshotFrameRects(frames, expected);
-    await shot(0, 0, 150);
-    await screenshotFrameRects(frames, expected);
-  }, { reason: "screenshot_not_ready" });
+  await screenshotFrameRects(frames, expected);
+  // Give the selected test tab enough frames for the oscillation to occur.
+  // The screenshot adapter itself never waits for animation-frame callbacks.
+  await send("Runtime.evaluate", { expression: "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))", awaitPromise: true });
+  await shot(0, 0, 150);
+  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, [await viewportRect()]);
   await writeFile(fixture, JSON.stringify({ whole, region }));
 });

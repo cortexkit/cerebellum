@@ -197,9 +197,7 @@ pub(super) fn masking_rects(
     after: &Value,
     count: usize,
 ) -> Result<Vec<[f64; 4]>, Value> {
-    if before["mappings"] != after["mappings"]
-        || before["layout_revision"] != after["layout_revision"]
-    {
+    if before["mappings"] != after["mappings"] {
         return Err(geometry_unavailable());
     }
     let read = |reply: &Value| {
@@ -211,8 +209,8 @@ pub(super) fn masking_rects(
         Ok(rects)
     };
     let mut rectangles = read(before)?;
-    // Both samples may cover different pixels. Paint their union; neither
-    // endpoint is a compositor observation of the capture itself.
+    // Both samples may cover different pixels. Paint their union, including
+    // any wider mask chosen by Chrome when the owner could move.
     rectangles.extend(read(after)?);
     Ok(rectangles)
 }

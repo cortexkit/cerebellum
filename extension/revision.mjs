@@ -18,7 +18,7 @@
 // Revision 15 keeps checking paused document requests during cancel cleanup.
 // Revision 15 samples hidden iframe bounds across screenshot capture.
 // Revision 16 guards popup document requests with Chrome session rules.
-// Revision 17 extends the popup guard to additional granted hosts.
+// Revision 17 extends the popup guard and masks hidden frames in background tabs.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 17;

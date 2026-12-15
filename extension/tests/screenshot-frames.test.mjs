@@ -10,7 +10,7 @@ const mappings = [
 ];
 const expected = { frames: mappings.map(frame => [frame.frame_id, frame.loader_id]), hidden: ["child"] };
 
-function fixture({ complete = true, unknownOwner = false, unverifiable = false, rotated = false, animated = false } = {}) {
+function fixture({ complete = true, unknownOwner = false, unverifiable = false, rotated = false, animatedOwner, animatedChild = false } = {}) {
   return {
     state: { tabId: 7 },
     sessions: new Map([["oop", { tabId: 7, sessionId: "oop" }]]),
@@ -18,19 +18,24 @@ function fixture({ complete = true, unknownOwner = false, unverifiable = false, 
     guard: async () => {},
     async send(target, method, params) {
       switch (method) {
-        case "Animation.enable": return {};
-        case "Runtime.evaluate": return { result: { value: !animated } };
         case "DOM.enable": return {};
         case "DOM.getFrameOwner": return { backendNodeId: params.frameId === "parent" ? 81 : 82 };
         case "DOM.getFlattenedDocument": return { nodes: [
           { localName: "iframe", backendNodeId: target.sessionId ? 82 : 81 },
           ...(unknownOwner ? [{ localName: "fencedframe", backendNodeId: 83 }] : []),
         ] };
-        case "DOM.getBoxModel": return { model: { border: [0, 0, 50, rotated ? 5 : 0, 50, 50, 0, 50] } };
-        case "Page.createIsolatedWorld": return { executionContextId: 44 };
+        case "Page.getLayoutMetrics": return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+        case "Page.createIsolatedWorld": {
+          if (animatedChild) assert.notEqual(params.frameId, "child", "animation inside the hidden document is irrelevant");
+          return { executionContextId: 44 };
+        }
         case "DOM.resolveNode": return { object: { objectId: String(params.backendNodeId) } };
-        case "Runtime.callFunctionOn": return { result: { value: unverifiable ? null : params.objectId === "81"
-          ? [10, 20, 200, 300, 12, 23, rotated] : [1, 2, 45, 50, 1, 2, false] } };
+        case "Runtime.callFunctionOn": {
+          assert.notEqual(params.awaitPromise, true, "background masks must not await animation callbacks");
+          if (unverifiable) return { exceptionDetails: {} };
+          const rect = params.objectId === "81" ? [10, 20, 200, 300, 12, 23, rotated] : [1, 2, 45, 50, 1, 2, false];
+          return { result: { value: [rect, animatedOwner === params.objectId] } };
+        }
         default: assert.fail(method);
       }
     },
@@ -42,6 +47,11 @@ test("frame rectangles translate nested layout coordinates across debugger sessi
   assert.deepEqual(rects, [[13, 25, 57, 73]]);
 });
 
+test("animation inside the hidden document does not prevent masking its owner", async () => {
+  const { rects } = await screenshotFrameRects(fixture({ animatedChild: true }), expected);
+  assert.deepEqual(rects, [[13, 25, 57, 73]]);
+});
+
 test("screenshot geometry refuses incomplete, changed, or unverifiable frames", async () => {
   for (const options of [{ complete: false }, { unknownOwner: true }, { unverifiable: true }]) {
     await assert.rejects(screenshotFrameRects(fixture(options), expected), { reason: "screenshot_not_ready" });
@@ -49,8 +59,12 @@ test("screenshot geometry refuses incomplete, changed, or unverifiable frames", 
   await assert.rejects(screenshotFrameRects(fixture(), { ...expected, frames: [["root", "r"]] }), { reason: "screenshot_not_ready" });
 });
 
-test("masked geometry checks for paused activity and masks the full transformed outer owner", async () => {
-  await assert.rejects(screenshotFrameRects(fixture({ animated: true }), expected), { reason: "screenshot_not_ready" });
+test("moving owners use the enclosing frame or viewport instead of refusing", async () => {
+  assert.deepEqual((await screenshotFrameRects(fixture({ animatedOwner: "81" }), expected)).rects, [[0, 0, 800, 600]]);
+  assert.deepEqual((await screenshotFrameRects(fixture({ animatedOwner: "82" }), expected)).rects, [[10, 20, 200, 300]]);
+});
+
+test("a transformed containing iframe is painted in full", async () => {
   const { rects } = await screenshotFrameRects(fixture({ rotated: true }), expected);
   assert.deepEqual(rects, [[10, 20, 200, 300]]);
 });

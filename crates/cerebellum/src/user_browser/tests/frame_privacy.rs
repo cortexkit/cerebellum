@@ -15,25 +15,28 @@ pub(super) fn seed_child(fixture: &Fixture, level: u8) {
 }
 
 pub(super) fn picture_rects(command: &Value, moving: bool, result_index: usize) -> Value {
-    let left = if moving && result_index > 1 { 21 } else { 20 };
     let rects: Vec<_> = command["params"]["hidden"]
         .as_array()
         .unwrap()
         .iter()
         .map(|frame| {
             assert_eq!(frame, "foreign");
-            [left, 20, 70, 70]
+            if moving && result_index > 1 {
+                [0, 0, 100, 100]
+            } else {
+                [20, 20, 70, 70]
+            }
         })
         .collect();
-    json!({"rects": rects, "layout_revision": u64::from(moving && result_index > 1)})
+    json!({"rects": rects})
 }
 
 #[tokio::test]
-async fn revision_fourteen_refuses_before_reading_hidden_frame_rectangles() {
+async fn old_revision_refuses_before_reading_hidden_frame_rectangles() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
     let tab = fixture.claim(1).await;
-    fixture.state.lock().unwrap().extension_revision = Some(Some(14));
+    fixture.state.lock().unwrap().extension_revision = Some(Some(16));
 
     let (reply, _) = fixture
         .call(
@@ -43,8 +46,8 @@ async fn revision_fourteen_refuses_before_reading_hidden_frame_rectangles() {
         )
         .await;
     assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-    assert_eq!(reply["detail"]["extension_revision"], 14, "{reply}");
-    assert_eq!(reply["detail"]["required_revision"], 15, "{reply}");
+    assert_eq!(reply["detail"]["extension_revision"], 16, "{reply}");
+    assert_eq!(reply["detail"]["required_revision"], 17, "{reply}");
     assert_eq!(reply["input_dispatched"], false, "{reply}");
     assert!(
         reply["remedy"].as_str().unwrap().contains("reload"),
@@ -70,8 +73,8 @@ async fn revision_fourteen_refuses_before_reading_hidden_frame_rectangles() {
 
 #[test]
 fn hidden_frame_paint_covers_both_endpoint_rectangles() {
-    let before = json!({"rects":[[0, 0, 3, 3]], "layout_revision":1});
-    let after = json!({"rects":[[4, 4, 7, 7]], "layout_revision":1});
+    let before = json!({"rects":[[0, 0, 3, 3]]});
+    let after = json!({"rects":[[4, 4, 7, 7]]});
     assert_eq!(
         screenshot::masking_rects(&before, &after, 1).unwrap(),
         [[0., 0., 3., 3.], [4., 4., 7., 7.]]
@@ -303,8 +306,8 @@ async fn unapproved_frame_pixels_are_blank_in_the_viewport_and_region() {
     assert_eq!(pixel(&region, 0, 0), [0, 0, 0]);
     assert_eq!(pixel(&region, 30, 30), [255, 0, 0]);
     fixture.state.lock().unwrap().moving_child = true;
-    let (refused, _) = fixture.call(1, whole, "deny").await;
-    assert_eq!(refused["reason"], "screenshot_not_ready", "{refused}");
-    assert!(refused.get("image").is_none());
-    assert!(refused.get("snapshot_id").is_none());
+    let (masked, _) = fixture.call(1, whole, "deny").await;
+    assert_eq!(masked["outcome"], "ok", "{masked}");
+    assert_eq!(pixel(&masked, 40, 35), [0, 0, 0]);
+    assert_eq!(pixel(&masked, 10, 10), [0, 0, 0]);
 }

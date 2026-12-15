@@ -312,11 +312,12 @@ reports `navigation_settled`; a detected block instead refuses with
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved
 iframe in each hidden branch. The adapter verifies its live frame inventory and
 layout owners, then returns top-viewport CSS rectangles for the named frames.
-For a masked screenshot the adapter checks for animation and samples frame
-geometry across the capture. The two frame maps and observed DOM mutation
-counters must agree. Cerebellum paints both sets of border boxes on the PNG.
-The adapter does not hide or alter page elements, and a geometry sample is not
-atomic with the composited image.
+Only the documents that contain those owners and their ancestors are checked
+for motion. The before/after geometry reads need no animation-frame callbacks.
+Possible motion widens the mask to the containing frame or to the whole
+viewport. The two frame maps must agree; Cerebellum paints both sets of
+rectangles on the PNG. The adapter does not hide or alter page elements, and a
+geometry sample is not atomic with the composited image.
 
 User-browser scroll plans enable focus emulation immediately before
 `DOM.scrollIntoViewIfNeeded`, then wait 2,000 ms before reading layout metrics.

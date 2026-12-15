@@ -52,10 +52,13 @@ and accept the permission once. Chrome needs it to block unapproved requests
 from popups during an agent's action.
 An embedded frame needs its own site's permission for reading or input. Reads
 name an unapproved embedded site in place of its content. Pictures blank those
-frames or refuse if Chrome cannot verify their bounds. Geometry samples are not
-atomic with a screenshot: a page that deliberately moves an embedded frame in
-sync with the capture can still show it. Text reads mask some field values as a
-help, not a promise: a picture can still show them.
+frames, including animated content in an unselected tab. If the element
+containing an embedded frame can move, the picture blacks out the containing
+frame or viewport instead. It may still refuse if Chrome cannot match the frame
+or evaluate the capture. Geometry samples are not atomic with a screenshot: a
+page that deliberately moves an embedded frame in sync with the capture can
+still show it. Text reads mask some field values as a help, not a promise: a
+picture can still show them.
 Ambiguous or stale embedded frames are omitted from reads, with an
 `[embedded frame not readable: ambiguous|stale]` marker and a partial-snapshot
 flag; the top page and other readable frames remain available. Input into those
