@@ -191,6 +191,7 @@ fn report_child_access(access: &[ChildAccess]) {
     }
 }
 
+#[cfg(test)]
 fn check_job_children(
     process: &DevToolsProcess,
 ) -> Result<Vec<(ChildTarget, RetainedProcessHandle)>, String> {
