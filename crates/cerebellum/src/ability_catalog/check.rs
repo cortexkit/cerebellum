@@ -10,7 +10,23 @@ use super::{
 
 #[derive(Deserialize)]
 struct Request {
-    packages: Vec<Pin>,
+    packages: Vec<CheckPin>,
+}
+
+#[derive(Deserialize)]
+struct CheckPin {
+    #[serde(flatten)]
+    pin: Pin,
+    #[serde(default)]
+    status: PackageStatus,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PackageStatus {
+    #[default]
+    Added,
+    Present,
 }
 
 pub(super) async fn check(
@@ -20,7 +36,7 @@ pub(super) async fn check(
 ) -> Result<Value, ErrorBody> {
     let invalid = || ErrorBody::new("invalid_params", "check requires ability package pins");
     let Request { packages } = serde_json::from_value(params).map_err(|_| invalid())?;
-    if packages.is_empty() || packages.iter().any(|pin| !pin.valid()) {
+    if packages.is_empty() || packages.iter().any(|entry| !entry.pin.valid()) {
         return Err(invalid());
     }
 
@@ -28,11 +44,15 @@ pub(super) async fn check(
     let mut reader = CatalogReader::new(route.as_mut(), deadline);
     let mut refusals = Vec::new();
     let mut review = Review::default();
-    for pin in &packages {
+    for CheckPin { pin, status } in &packages {
+        // Verify present dependencies too, but only added abilities belong in the review.
         let package = read_loadable_package(&mut reader, pin, deadline).await;
         remaining(deadline)?;
         match package {
-            Ok(package) => review.add(&package.package, pin.root, &pin.dependency_of),
+            Ok(package) if matches!(status, PackageStatus::Added) => {
+                review.add(&package.package, pin.root, &pin.dependency_of);
+            }
+            Ok(_) => {}
             Err(error) => refusals.push(error.into_row(pin).map_err(read_rpc_error)?),
         }
     }
