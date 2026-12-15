@@ -130,7 +130,7 @@ pub(crate) mod website_subject {
     /// Append the immutable offer to a base website subject, before the device
     /// suffix. The base is the JSON key for the conversation and sites (or for
     /// one Your Chrome site), without legacy demand or breadth suffixes.
-    #[cfg_attr(not(test), expect(dead_code, reason = "only the reader is wired"))]
+    #[cfg(test)]
     pub(crate) fn encode(
         base: &str,
         grant_ids: Vec<String>,

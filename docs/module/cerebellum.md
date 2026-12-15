@@ -247,10 +247,6 @@ An action starts posting when the dispatch worker begins its input sequence, aft
 
 **Device check for approvals.** When `true`, approving website access, app access, or mouse and keyboard control requires verifying it's you on your device. If the approval service cannot require that check, the card is not sent. Default `false`. Saved sign-in approvals still require a check. Applies to the next call.
 
-### `/approvals/website_access`
-
-**Website access per approval.** With `by_level` (the default), a new site approval offers Browse, Edit or Full as needed. With `full_site`, it offers Full on named sites, including saving, sending, posting and submitting sign-in, payment and unchecked forms. Applies to new offers in the agent browser and your Chrome tabs. Changing the setting doesn't grant access or change existing approvals.
-
 ### `/browser/executable_path`
 
 **Browser program.** The full path to the browser program the agent's own browser uses. Default empty. On macOS and Linux, leaving it empty turns the agent's own browser off, and a path also needs `/browser/expected_identity`. On Windows, leave it empty to search the standard Chrome install locations. Applies after a module restart. Setting a path turns the agent's own browser on, so it widens what agents can do.

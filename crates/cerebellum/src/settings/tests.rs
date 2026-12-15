@@ -58,7 +58,7 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             json!(["all_sites", "each_site"]),
             json!("each_site"),
             json!({
-                "open": {"value": "all_sites", "line": "Eligible public sites up to Edit; Full site access only on named sites"},
+                "open": {"value": "all_sites", "line": "One approval covers every website"},
                 "balanced": {"value": "each_site", "line": "Each new website asks you"},
                 "careful": {"value": "each_site", "line": "Each new website asks you"},
                 "locked": {"value": "each_site", "line": "Each new website asks you"},
@@ -70,7 +70,7 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             json!(["all_sites", "each_site"]),
             json!("each_site"),
             json!({
-                "open": {"value": "all_sites", "line": "Your Chrome: eligible public sites up to Edit; Full only on named sites"},
+                "open": {"value": "all_sites", "line": "One approval covers every website in tabs you hand over"},
                 "balanced": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
                 "careful": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
                 "locked": {"value": "each_site", "line": "Each new website in your Chrome asks you"},
@@ -103,18 +103,6 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
         ),
         (
             "approvals",
-            "website_access",
-            json!(["full_site", "by_level"]),
-            json!("by_level"),
-            json!({
-                "open": {"value": "full_site", "line": "One approval gives Full site access on named sites"},
-                "balanced": {"value": "full_site", "line": "One approval gives Full site access on named sites"},
-                "careful": {"value": "by_level", "line": "Approve Browse, Edit or Full site access as needed"},
-                "locked": {"value": "by_level", "line": "Approve Browse, Edit or Full site access as needed"},
-            }),
-        ),
-        (
-            "approvals",
             "device_check",
             json!([false, true]),
             json!(false),
@@ -133,9 +121,6 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
         assert_eq!(leaf["x-ck-apply"], "live");
         assert_eq!(leaf["default"], default);
         assert_eq!(leaf["x-ck-safety"], presets, "{group}.{name}");
-        if default.is_string() {
-            assert_eq!(leaf["enum"], order);
-        }
 
         for value in order.as_array().unwrap() {
             let text = json!({group: {name: value}}).to_string();
@@ -153,7 +138,7 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             "browser": {"website_approval":"all_sites"},
             "user_browser": {"website_approval":"all_sites"},
             "computer_use": {"app_approval":"signed_apps"},
-            "approvals": {"device_check":true,"website_access":"full_site"}
+            "approvals": {"device_check":true}
         }),
     )];
     let tuple = schema
@@ -177,204 +162,8 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             #[cfg(takeover_timed_approval_reviewed)]
             takeover_timed: false,
             device_check: true,
-            website_access: WebsiteAccessMode::FullSite,
         }
     );
-}
-
-#[test]
-fn upgraded_balanced_defaults_to_by_level_until_balanced_is_reapplied() {
-    let mut recorded = json!({
-        "browser": {"website_approval":"each_site"},
-        "user_browser": {"website_approval":"each_site"},
-        "computer_use": {"app_approval":"each_app"},
-        "approvals": {"device_check":false},
-    });
-    #[cfg(takeover_timed_approval_reviewed)]
-    {
-        recorded["computer_use"]["takeover_approval"] = json!("timed");
-    }
-    let resolve = |recorded: &Value| {
-        let tuple = SCHEMA
-            .1
-            .review_tuple(
-                &[LayerValue::new(Layer::User, recorded.clone())],
-                &ValidationContext::default(),
-            )
-            .unwrap();
-        ConfigView::new(
-            1,
-            tuple.effective,
-            tuple.sources,
-            vec![],
-            ConfigStatus::Active,
-        )
-    };
-
-    let upgraded = resolve(&recorded);
-    assert_eq!(
-        upgraded.effective.pointer(WEBSITE_ACCESS),
-        Some(&json!("by_level"))
-    );
-    assert_eq!(upgraded.sources.get(WEBSITE_ACCESS), Some(&Layer::Default));
-    let live = config_apply(&upgraded).unwrap();
-    assert_eq!(live.approvals.website_access, WebsiteAccessMode::ByLevel);
-    println!(
-        "upgraded Balanced: effective={}, source={:?}, live={:?}",
-        upgraded.effective.pointer(WEBSITE_ACCESS).unwrap(),
-        upgraded.sources[WEBSITE_ACCESS],
-        live.approvals.website_access
-    );
-
-    let leaf = &SCHEMA.1.normalized()["properties"]["approvals"]["properties"]["website_access"];
-    recorded["approvals"]["website_access"] = leaf["x-ck-safety"]["balanced"]["value"].clone();
-    let review = review_text(&recorded.to_string(), Some(upgraded));
-    assert!(review.refusals.is_empty(), "{:?}", review.refusals);
-    assert_eq!(review.fields.len(), 1);
-    assert_eq!(review.fields[0].path, WEBSITE_ACCESS);
-    assert_eq!(review.fields[0].apply, ApplyKind::Live);
-    assert_eq!(review.fields[0].old_source, Layer::Default);
-    assert_eq!(review.fields[0].new_source, Layer::User);
-
-    let reapplied = resolve(&recorded);
-    assert_eq!(
-        reapplied.effective.pointer(WEBSITE_ACCESS),
-        Some(&json!("full_site"))
-    );
-    assert_eq!(reapplied.sources.get(WEBSITE_ACCESS), Some(&Layer::User));
-    let live = config_apply(&reapplied).unwrap();
-    assert_eq!(live.approvals.website_access, WebsiteAccessMode::FullSite);
-    println!(
-        "reapplied Balanced: effective={}, source={:?}, live={:?}",
-        reapplied.effective.pointer(WEBSITE_ACCESS).unwrap(),
-        reapplied.sources[WEBSITE_ACCESS],
-        live.approvals.website_access
-    );
-}
-
-#[test]
-fn missing_website_access_in_a_delivered_view_defaults_to_by_level() {
-    let mut view = defaults(ConfigStatus::Active);
-    view.effective["approvals"]
-        .as_object_mut()
-        .unwrap()
-        .remove("website_access");
-    view.sources.remove(WEBSITE_ACCESS);
-    assert_eq!(
-        config_apply(&view).unwrap().approvals.website_access,
-        WebsiteAccessMode::ByLevel
-    );
-}
-
-#[test]
-fn unrecognized_website_access_is_refused_at_review_and_at_delivery() {
-    for unsupported in [
-        json!("all_sites"),
-        json!("full-site"),
-        json!(true),
-        Value::Null,
-    ] {
-        let mut view = defaults(ConfigStatus::Active);
-        view.effective["approvals"]["website_access"] = json!("full_site");
-        view.sources.insert(WEBSITE_ACCESS.into(), Layer::User);
-        let text = json!({"approvals":{"website_access":unsupported}}).to_string();
-        let reply = review_text(&text, Some(view.clone()));
-        assert!(reply.fields.is_empty(), "{text}");
-        assert_eq!(reply.refusals.len(), 1, "{text}");
-        assert_eq!(reply.refusals[0].code, "value_invalid", "{text}");
-        assert_eq!(reply.refusals[0].paths, [WEBSITE_ACCESS], "{text}");
-
-        view.effective["approvals"]["website_access"] = unsupported;
-        assert_eq!(
-            config_apply(&view).unwrap_err(),
-            format!("settings delivery has an invalid value for {WEBSITE_ACCESS}")
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn live_website_access_rejects_an_unknown_value_without_replacing_live_settings() {
-    use std::time::Duration;
-    use subc_client_rs::config::ConfigGetReply;
-    use subc_protocol::{Frame, FrameType, PROTOCOL_VERSION};
-    use tokio::sync::{mpsc, watch};
-
-    let frame = |ty, corr, value: Value| {
-        Frame::build_with_version(
-            PROTOCOL_VERSION,
-            ty,
-            crate::control_flags(),
-            0,
-            0,
-            corr,
-            serde_json::to_vec(&value).unwrap(),
-        )
-        .unwrap()
-    };
-    let (writer, mut sent) = mpsc::channel::<Frame>(8);
-    let session = Session::new(PROTOCOL_VERSION);
-    let (installed, mut updates) = watch::channel(LiveSettings::default());
-    let driver = session.live(&writer, None, move |settings| {
-        installed.send_replace(settings);
-    });
-    let daemon = async {
-        for (generation, value, mode) in [
-            (1, "full_site", Some(WebsiteAccessMode::FullSite)),
-            (2, "unsupported", None),
-            (3, "by_level", Some(WebsiteAccessMode::ByLevel)),
-        ] {
-            let before = *updates.borrow();
-            let changed = json!({
-                "op": "config.changed", "generation": generation, "fields": [WEBSITE_ACCESS],
-            });
-            assert!(session.take(&frame(FrameType::Push, 0, changed)));
-            let get = sent.recv().await.unwrap();
-            let body: Value = serde_json::from_slice(&get.body).unwrap();
-            assert_eq!(body["op"], "config.get");
-            let mut view = ConfigView::new(
-                generation,
-                json!({"approvals":{"website_access":value}}),
-                [(WEBSITE_ACCESS.into(), Layer::User)].into(),
-                vec![],
-                ConfigStatus::Pending,
-            );
-            view.attempt = Some(generation);
-            let reply = serde_json::to_value(ConfigGetReply::new(None, Some(view))).unwrap();
-            assert!(session.take(&frame(FrameType::Response, get.header.corr, reply)));
-
-            let report = sent.recv().await.unwrap();
-            let body: Value = serde_json::from_slice(&report.body).unwrap();
-            assert_eq!(body["op"], "config.applied");
-            assert_eq!(body["generation"], generation);
-            assert_eq!(body["attempt"], generation);
-            if let Some(mode) = mode {
-                assert_eq!(body["result"], "ack");
-                assert!(updates.has_changed().unwrap());
-                assert_eq!(updates.borrow_and_update().approvals.website_access, mode);
-            } else {
-                assert_eq!(body["result"], "nack");
-                assert_eq!(
-                    body["reasons"],
-                    json!([format!(
-                        "settings delivery has an invalid value for {WEBSITE_ACCESS}"
-                    )])
-                );
-                assert_eq!(before.approvals.website_access, WebsiteAccessMode::FullSite);
-                assert!(!updates.has_changed().unwrap());
-                assert_eq!(*updates.borrow(), before);
-            }
-            assert!(session.take(&frame(
-                FrameType::Response,
-                report.header.corr,
-                json!({"op":"config.applied"}),
-            )));
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! { () = daemon => {}, () = driver => panic!("live settings watcher exited") }
-    })
-    .await
-    .expect("each delivered view must receive an apply report");
 }
 
 #[test]
@@ -448,7 +237,7 @@ fn existing_macos_jsonc_reviews_without_conversion() {
     assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
     assert_eq!(
         reply.fields.len(),
-        16 + usize::from(cfg!(takeover_timed_approval_reviewed))
+        15 + usize::from(cfg!(takeover_timed_approval_reviewed))
     );
     let expected = browser_config::parse_browser_config(legacy)
         .unwrap()
@@ -528,7 +317,7 @@ fn review_reports_every_changed_field_and_source() {
     let new_install = review_text("{}", None);
     assert_eq!(
         new_install.fields.len(),
-        16 + usize::from(cfg!(takeover_timed_approval_reviewed))
+        15 + usize::from(cfg!(takeover_timed_approval_reviewed))
     );
     assert!(new_install
         .fields
@@ -791,7 +580,6 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
             "simple".to_owned(),
         ),
         ("/approvals/device_check".to_owned(), "simple".to_owned()),
-        ("/approvals/website_access".to_owned(), "simple".to_owned()),
         ("/browser/executable_path".to_owned(), "advanced".to_owned()),
         (
             "/browser/launch_handshake_deadline_ms".to_owned(),

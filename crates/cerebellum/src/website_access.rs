@@ -1,11 +1,14 @@
 //! Terms for a new website approval, shared by both browser targets.
 
-use crate::authorization::{
-    HazardClass, Severity, COMPOSE, MAX_GRANTABLE_TIER, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE,
-};
+use crate::authorization::{HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE};
+#[cfg(test)]
+use crate::authorization::{MAX_GRANTABLE_TIER, OBSERVE};
 use crate::management::BrowserGrantChoice;
 use std::collections::BTreeSet;
 
+// Older builds treat Browse as Edit. Keep new offers test-only until every
+// build we can roll back to enforces the narrower permission.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum WebsiteAccessMode {
     #[default]
@@ -14,18 +17,13 @@ pub(crate) enum WebsiteAccessMode {
 }
 
 /// A grantable demand reduced to its minimum site offer, before the mode widens it.
+#[cfg(test)]
 pub(crate) struct WebsiteAccessDemand {
     minimum: WebsiteAccessOffer,
 }
 
+#[cfg(test)]
 impl WebsiteAccessDemand {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the website card writers do not yet use this policy"
-        )
-    )]
     pub(crate) fn new(severity: Severity, hazards: &BTreeSet<HazardClass>) -> Option<Self> {
         if !(OBSERVE..=MAX_GRANTABLE_TIER).contains(&severity.tier)
             || !hazards
@@ -48,13 +46,6 @@ impl WebsiteAccessDemand {
         Some(Self { minimum })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the website card writers do not yet use this policy"
-        )
-    )]
     pub(crate) fn offer(&self, mode: WebsiteAccessMode) -> WebsiteAccessOffer {
         match mode {
             WebsiteAccessMode::ByLevel => self.minimum,
@@ -65,13 +56,6 @@ impl WebsiteAccessDemand {
     /// Whether public-site terms could cover this demand. The caller still checks
     /// that the remaining sites are public, the agent can hold the grant, and the
     /// current settings permit offering it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the website card writers do not yet use this policy"
-        )
-    )]
     pub(crate) fn allows_all_public(&self) -> bool {
         self.minimum != WebsiteAccessOffer::Full
     }
