@@ -94,9 +94,13 @@ export class PopupNavigationRules {
     while (this.active) {
       const current = this.active;
       if (current.key === key && !current.leased && !current.closed && !current.failed) {
+        if (current.writing) {
+          await wait(current.writing.catch(() => {}));
+          continue;
+        }
         const inventory = await this.inventory(tabId, groupId);
-        // The scope might expire, fail or be leased while Chrome reads the inventory.
-        if (this.active !== current || current.leased || current.closed || current.failed) continue;
+        // Chrome may start a rule update while the reuse inventory is being read.
+        if (this.active !== current || current.leased || current.closed || current.failed || current.writing) continue;
         if (current.inventoryKey === inventory.key) {
           current.leased = true;
           clearTimeout(current.expiry);
@@ -132,34 +136,41 @@ class Scope {
   }
 
   enqueue(work) {
-    this.pending = this.pending.then(async () => {
+    const write = this.pending.then(async () => {
       if (!this.closed) await work();
-    }).catch(() => { this.failed = true; throw unavailable(); });
-    return this.pending;
+    }).catch(() => { this.failed = true; throw unavailable(); }).finally(() => {
+      if (this.writing === write) this.writing = null;
+    });
+    return this.pending = this.writing = write;
   }
 
-  useInventory({ tabs, frames, key, inGroup }) {
-    this.inventoryKey = key;
-    this.groupMembers = new Set(tabs.filter(inGroup).map(tab => tab.id));
+  async installInventory({ tabs, frames, key, inGroup }) {
+    const groupMembers = new Set(tabs.filter(inGroup).map(tab => tab.id));
     const byId = new Map(tabs.map(tab => [tab.id, tab]));
     for (const tab of tabs) if (openedFrom(tab, this.tabId, byId)) this.popupTabs.add(tab.id);
     // The opener can still hold a WindowProxy for its earlier popups. Exempt
     // only pre-existing tabs outside that tree and the Agent group.
-    this.excludedTabIds = tabs.filter(tab => tab.id !== this.tabId && !this.popupTabs.has(tab.id)
+    const excludedTabIds = tabs.filter(tab => tab.id !== this.tabId && !this.popupTabs.has(tab.id)
       && !inGroup(tab)).map(tab => tab.id);
     for (const frame of frames) {
       const host = webHost(frame.url);
       if (host) this.hosts.add(host);
     }
+    await this.update(excludedTabIds);
+    // Lease reuse and membership checks must describe rules Chrome confirmed.
+    this.inventoryKey = key;
+    this.groupMembers = groupMembers;
+    this.excludedTabIds = excludedTabIds;
   }
 
   arm() {
-    return this.arming ??= this.enqueue(async () => {
+    if (this.closed || this.failed) return Promise.reject(unavailable());
+    if (this.arming) return this.pending;
+    return this.arming = this.enqueue(async () => {
       const { api } = this.owner;
       const [inventory, existing] = await Promise.all([
         this.owner.inventory(this.tabId, this.groupId), api.getSessionRules(),
       ]);
-      this.useInventory(inventory);
       const { templates, initiators } = this.publicSites ? publicSiteRules(this.publicSites) : { templates: [], initiators: [] };
       for (const host of initiators) this.hosts.add(dnrHost(host));
       if (this.domains.length) templates.push(domainAllow(this.domains));
@@ -180,32 +191,33 @@ class Scope {
       }
       const used = new Set(existing.map(rule => rule.id));
       for (let id = 1; this.ids.length < count; id++) if (!used.has(id)) this.ids.push(id);
-      await this.update();
+      await this.installInventory(inventory);
     });
   }
 
-  async groupIsCurrent() {
-    if (this.closed || this.failed) throw unavailable();
-    if (this.groupId === undefined) return true;
-    let members;
-    try { members = await this.owner.chrome.tabs.query({ groupId: this.groupId }); }
-    catch { throw unavailable(); }
-    if (this.closed || this.failed) throw unavailable();
-    // Either a new member to protect or a departure to spare can invalidate
-    // the tab exemptions in the installed rules.
-    return members.length === this.groupMembers.size && members.every(tab => this.groupMembers.has(tab.id));
+  async groupIsCurrent(observeMembers) {
+    for (;;) {
+      if (this.closed || this.failed) throw unavailable();
+      if (this.writing) { await this.writing; continue; }
+      if (this.groupId === undefined) return true;
+      const installed = this.groupMembers;
+      let members;
+      try { members = await this.owner.chrome.tabs.query({ groupId: this.groupId }); }
+      catch { throw unavailable(); }
+      observeMembers?.(members);
+      if (this.closed || this.failed) throw unavailable();
+      if (this.writing || installed !== this.groupMembers) continue;
+      // Both a join and a departure can invalidate the installed exemptions.
+      return members.length === installed.size && members.every(tab => installed.has(tab.id));
+    }
   }
 
-  async rearm() {
-    let inventory;
-    try { inventory = await this.owner.inventory(this.tabId, this.groupId); }
-    catch { throw unavailable(); }
+  rearm() {
     // Replace the rules atomically, so earlier input retains its popup guard
     // while Chrome resamples membership for the next command.
     return this.enqueue(async () => {
       if (this.failed) throw unavailable();
-      this.useInventory(inventory);
-      await this.update();
+      await this.installInventory(await this.owner.inventory(this.tabId, this.groupId));
     });
   }
 
@@ -215,8 +227,8 @@ class Scope {
     this.failed = true;
     this.pending = this.pending.catch(() => {});
     return this.enqueue(async () => {
+      await this.update([]);
       this.excludedTabIds = [];
-      await this.update();
       this.wholeTreeCovered = true;
     });
   }
@@ -230,11 +242,11 @@ class Scope {
     });
   }
 
-  async update() {
+  async update(excludedTabIds = this.excludedTabIds) {
     if (this.closed || !this.hosts.size) return;
     const condition = {
       initiatorDomains: [...this.hosts].sort(), resourceTypes: ["main_frame", "sub_frame"],
-      ...(this.excludedTabIds.length ? { excludedTabIds: this.excludedTabIds } : {}),
+      ...(excludedTabIds.length ? { excludedTabIds } : {}),
     };
     const addRules = [{ id: this.ids[0], priority: 1, action: { type: "block" }, condition: dnrCondition({ ...condition }) },
       ...this.allowsAndExceptions.map((rule, i) => ({ ...rule, id: this.ids[i + 1],

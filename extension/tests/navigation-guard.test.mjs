@@ -68,6 +68,53 @@ test("a tab joining the Agent group invalidates an otherwise identical rule scop
   assert.notEqual(first, second);
 });
 
+test("an unconfirmed replacement cannot validate membership or release a scope for reuse", { timeout: 2000 }, async t => {
+  const { chrome, tabs } = await setup();
+  const rules = new PopupNavigationRules(chrome, 10_000);
+  chrome.tabData.set(3, { id: 3 });
+  const first = await rules.reserve(2, policy, undefined, tabs.group.id);
+  t.after(() => rules.active?.close());
+  await first.arm();
+  const inventoryKey = first.inventoryKey;
+  const dnr = chrome.declarativeNetRequest;
+  const update = dnr.updateSessionRules;
+  const started = deferred();
+  const commit = deferred();
+  dnr.updateSessionRules = async change => {
+    if (change.addRules) {
+      started.resolve();
+      await commit.promise;
+    }
+    return update(change);
+  };
+  chrome.tabData.get(3).groupId = tabs.group.id;
+  const rearm = first.rearm();
+  await started.promise;
+  first.noteInput();
+  first.release();
+  const early = [];
+  const membership = first.groupIsCurrent().then(value => { early.push("membership"); return value; });
+  const arm = first.arm().then(() => { early.push("arm"); });
+  const reuse = rules.reserve(2, policy, changed => changed, tabs.group.id)
+    .then(value => { early.push("reuse"); return value; });
+  try {
+    await turn();
+    assert.deepEqual(early, [], "no caller can trust rules that Chrome has not confirmed");
+    assert.equal(first.inventoryKey, inventoryKey);
+    assert.equal(first.groupMembers.has(3), false);
+    assert.deepEqual(first.excludedTabIds, [1, 3]);
+    assert.deepEqual((await dnr.getSessionRules())[0].condition.excludedTabIds, [1, 3]);
+  } finally { commit.resolve(); }
+  await rearm;
+  assert.equal(await membership, true);
+  await arm;
+  assert.equal(await reuse, first);
+  assert.notEqual(first.inventoryKey, inventoryKey);
+  assert.equal(first.groupMembers.has(3), true);
+  assert.deepEqual(first.excludedTabIds, [1]);
+  assert.deepEqual((await dnr.getSessionRules())[0].condition.excludedTabIds, [1]);
+});
+
 test("Agent-group membership changing after a reused inventory is re-armed before input", async t => {
   const f = await setupExtension();
   t.after(() => f.agent.popupNavigationRules.active?.close());

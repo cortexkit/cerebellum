@@ -439,15 +439,24 @@ export class Agent {
     const budget = DEADLINES.cancel / 6;
     if (popups.wholeTreeCovered) return;
     try {
-      const current = await bounded(popups.groupIsCurrent(), "cancel", budget);
+      const current = await bounded(this.groupRulesAreCurrent(popups), "cancel", budget);
       if (current) return;
       this.tabs.custodyChanged();
       await bounded(popups.rearm(), "cancel", budget);
-      if (await bounded(popups.groupIsCurrent(), "cancel", budget)) return;
+      if (await bounded(this.groupRulesAreCurrent(popups), "cancel", budget)) return;
       this.tabs.custodyChanged();
     } catch { /* Without a confirmed inventory, keep the policy but remove the tab exemptions. */ }
     try { await bounded(popups.coverWholeTree(), "cancel", budget); }
     catch { /* Chrome may reject even the fallback; still release the held input. */ }
+  }
+
+  groupRulesAreCurrent(popups) {
+    return popups.groupIsCurrent(members => {
+      // The rules can agree with Chrome even though a recorded handover no
+      // longer does. That action must not disclose a blocked destination.
+      const recorded = this.tabs.tabs;
+      if (members.length !== recorded.size || members.some(tab => !recorded.has(tab.id))) this.tabs.custodyChanged();
+    });
   }
 
   async cancel(state) {
@@ -757,16 +766,12 @@ export class Agent {
         const { clickTarget, ...mouseParams } = command.method === "Input.dispatchMouseEvent" ? command.params : {};
         for (;;) {
           state.navigationGuard?.check(state.navigationDispatched);
-          if (clickTarget) {
-            const { mappings } = await state.frames.read();
-            await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
-          }
           if (popups) {
             const remaining = Math.floor(state.replyDeadline - performance.now());
             if (remaining <= 0) throw navigationGuardBusy();
-            // A group event can be missing. Ask Chrome immediately before
-            // dispatch, and redo the renderer checks after any rule change.
-            if (!await bounded(popups.groupIsCurrent(), "reply", remaining)) {
+            // Ask Chrome even when there was no group event, but leave the
+            // renderer hit test last so a layout change during the query cannot stale it.
+            if (!await bounded(this.groupRulesAreCurrent(popups), "reply", remaining)) {
               this.tabs.custodyChanged();
               const remaining = Math.floor(state.replyDeadline - performance.now());
               if (remaining <= 0) throw navigationGuardBusy();
@@ -779,6 +784,10 @@ export class Agent {
               }
               continue;
             }
+          }
+          if (clickTarget) {
+            const { mappings } = await state.frames.read();
+            await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
           }
           if (popups || clickTarget) {
             this.alive(state);

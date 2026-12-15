@@ -46,10 +46,12 @@ undoes input. A dispatched mouse press has a release-only cleanup exception:
 while its debugger attachment is still held, refusal or cancellation sends only
 the matching release at the original point and button, never another press or
 the rest of the plan. Prior input remains disclosed even when cleanup succeeds.
-For guarded input, the extension queries the live Agent group immediately before
-dispatch. A mismatch refreshes the session rules and repeats the input checks.
-Chrome does not make the membership query and the command atomic: the last query
-is one Chrome call, and a change concurrent with it can still race dispatch.
+For guarded input, the extension queries the live Agent group before the final
+renderer hit test and dispatch. A mismatch with the installed inventory refreshes
+the session rules and repeats the input checks. A mismatch with recorded handovers
+invalidates blocked-destination details even when the installed rules are current.
+Chrome does not make the membership query and the command atomic: a membership
+change during the final checks or dispatch can still race the command.
 A matching release owed during cleanup refreshes a stale guard before sending.
 If the refresh fails, the extension tries to arm the same rules without tab
 exemptions. It sends the release even if Chrome cannot confirm that update and
@@ -311,9 +313,10 @@ pinned public suffix rules when a public-sites grant applies. Chrome's regex
 size limit forces a conservative bound on DNS label length for public-sites
 rules. Revision 18 removes the DNS root dot from domain match keys, not exact
 grants. The five-second input activation window does not require the debugger
-to stay attached. Reuse requires the same policy and tab and frame inventory,
-including Agent group membership. Otherwise the plan waits for Chrome to
-confirm removal, or refuses with `navigation_guard_busy` at its deadline.
+to stay attached. Membership checks and reuse wait for a pending rule write.
+Reuse requires the same policy and tab and frame inventory, including Agent group
+membership, as the rules Chrome confirmed. Otherwise the plan waits for Chrome
+to confirm removal, or refuses with `navigation_guard_busy` at its deadline.
 The extension refuses if a required web initiator cannot be represented as a
 Chrome rule key. If a group change is observed after inventory, the extension
 refreshes the rules and rechecks input before dispatch.

@@ -24,6 +24,8 @@
 // Revision 20 identifies the guard before dispatch, verifies live group membership
 // before input, guards cleanup releases, and withholds the blocked destination
 // and its grant status after custody changes.
+// Revision 21 waits for confirmed popup rules, checks the press hit after the
+// membership query, and invalidates custody detail when live membership differs.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 20;
+export const EXTENSION_REVISION = 21;

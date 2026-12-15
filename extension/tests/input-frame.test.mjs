@@ -103,7 +103,7 @@ test("a paint observation from a replaced loader cannot authorize input", async 
   assert.equal(input(f).length, 0);
 });
 
-async function checkedPress({ exact = true, listener = false, row = false } = {}) {
+async function checkedPress({ exact = () => true, listener = false, row = false } = {}) {
   const f = await setup();
   f.chrome.tabData.get(2).url = "https://example.com/";
   const navigation = f.chrome.webNavigation.getAllFrames;
@@ -124,15 +124,34 @@ async function checkedPress({ exact = true, listener = false, row = false } = {}
     if (method === "DOM.resolveNode") return Promise.resolve({ object: { objectId: `node-${params.backendNodeId}` } });
     if (method === "DOM.describeNode") return Promise.resolve({ node: { backendNodeId: 7, localName: "span" } });
     if (method === "DOMDebugger.getEventListeners") return Promise.resolve({ listeners: listener && params.objectId === "node-8" ? [{ type: "click" }] : [] });
-    if (method === "Runtime.callFunctionOn") return Promise.resolve({ result: { value: exact } });
+    if (method === "Runtime.callFunctionOn") return Promise.resolve({ result: { value: exact() } });
     return send(target, method, params);
   };
-  return { f, seen, run: () => f.run({ ...f.cdp(commands), interaction_epoch: epoch }) };
+  return { f, seen, run: extra => f.run({ ...f.cdp(commands), interaction_epoch: epoch, ...extra }) };
 }
 
 test("a replacement hit at the press point refuses with no mouse event or owed release", async () => {
-  const { f, run } = await checkedPress({ exact: false });
+  const { f, run } = await checkedPress({ exact: () => false });
   await assert.rejects(run(), error => error.reason === "element_intercepted" && error.detail.input_dispatched !== true);
+  assert.equal(input(f).length, 0);
+});
+
+test("a guarded press refuses if the hit changes during the live group query", async t => {
+  let replacement = false;
+  const { f, run } = await checkedPress({ exact: () => !replacement });
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  const query = f.chrome.tabs.query;
+  f.chrome.tabs.query = async options => {
+    if (options.groupId === f.tabs.group.id) {
+      await turn();
+      replacement = true;
+    }
+    return query(options);
+  };
+  await assert.rejects(run({ navigation_guard: {
+    origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 },
+    fail_closed_on_cancel: true, guard_popups: true,
+  } }), error => error.reason === "element_intercepted" && error.detail.input_dispatched !== true);
   assert.equal(input(f).length, 0);
 });
 
