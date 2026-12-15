@@ -15,7 +15,7 @@ use cerebellum::computer_grants::{ConsentContext, GrantCaller, QuestionCarrier};
 use cerebellum::management::ManagementPlane;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementFacts, ElementHandle,
-    ElementReadError, ElementValue, RawAppState, RawElement, ReadBounds,
+    ElementReadError, ElementValue, RawAppState, RawElement, ReadBounds, ReadLimitsHit,
 };
 use cerebellum_computer::capture::{EnumeratedWindow, InMemoryCaptureBackend, WindowFrame};
 use cerebellum_computer::platform::{PermissionLiveness, ProcessGrant};
@@ -36,7 +36,7 @@ impl FixtureSource {
             roots,
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         }))))
     }
 
@@ -45,7 +45,7 @@ impl FixtureSource {
             roots,
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         });
     }
 }
@@ -94,7 +94,7 @@ impl AppStateSource for FixtureSource {
                 roots: vec![root.clone()],
                 focused: None,
                 unreadable_subtrees: unreadable_count(root),
-                read_bound_reached: false,
+                limits_hit: Default::default(),
             }),
             None if !raw.is_complete() => Err(ElementReadError::Unreadable),
             None => Err(ElementReadError::Gone),
@@ -134,7 +134,7 @@ impl BudgetedFixtureSource {
                 roots: vec![root],
                 focused: None,
                 unreadable_subtrees: 0,
-                read_bound_reached: false,
+                limits_hit: Default::default(),
             },
             root_reads: AtomicUsize::new(0),
             subtree_reads: AtomicUsize::new(0),
@@ -156,7 +156,7 @@ impl AppStateSource for BudgetedFixtureSource {
         window.children.pop();
         window.unreadable_children = 1;
         truncated.unreadable_subtrees = 1;
-        truncated.read_bound_reached = true;
+        truncated.limits_hit.elements = Some(ReadBounds::default().max_elements);
         Ok(truncated)
     }
 
@@ -174,7 +174,7 @@ impl AppStateSource for BudgetedFixtureSource {
             roots: vec![root.clone()],
             focused: None,
             unreadable_subtrees: unreadable_count(root),
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 
@@ -718,6 +718,109 @@ async fn a_zoom_target_in_an_unreadable_part_is_not_called_stale() {
         "{unreadable}"
     );
     assert_eq!(unreadable["unreadable_subtrees"], 1);
+}
+
+#[tokio::test]
+async fn partial_reads_name_every_limit_and_unreadable_part_in_the_header() {
+    let management = granted_management().await;
+    let source = FixtureSource::new(vec![chat_window()]);
+    let plane = plane(source.clone());
+    let cases = [
+        (
+            Some(4000),
+            None,
+            false,
+            3,
+            "stopped at the 4,000-element limit; 3 parts couldn't be read",
+        ),
+        (None, Some(48), false, 0, "stopped at depth 48"),
+        (
+            None,
+            None,
+            true,
+            1,
+            "ran out of time; 1 part couldn't be read",
+        ),
+        (
+            Some(250),
+            Some(16),
+            true,
+            0,
+            "stopped at the 250-element limit; stopped at depth 16; ran out of time",
+        ),
+        (None, None, false, 2, "2 parts couldn't be read"),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (elements, depth, time, unreadable, reasons) in cases {
+        {
+            let mut state = source.0.lock().unwrap();
+            let raw = state.as_mut().unwrap();
+            raw.limits_hit = ReadLimitsHit {
+                elements,
+                depth,
+                time,
+            };
+            raw.unreadable_subtrees = unreadable;
+        }
+        let reply = serve(
+            &plane,
+            &management,
+            "conversation-1",
+            no_relay(),
+            json!({"target": TARGET_BUNDLE_ID}),
+            InMemoryCaptureBackend::default(),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_eq!(reply["unreadable_subtrees"], unreadable);
+        actual.push(
+            reply["state_text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_owned(),
+        );
+        expected.push(format!("Partial read: {reasons}. Something not shown may still exist; zoom into a container or filter to read it."));
+    }
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn platform_offscreen_readings_appear_in_element_states() {
+    let management = granted_management().await;
+    let mut mac = RawElement::fixture(2, "AXButton").titled("Below the fold");
+    mac.offscreen = true;
+    let mut windows = RawElement::fixture(3, "AXMenu").titled("More options");
+    windows.offscreen = true;
+    let visible = RawElement::fixture(4, "AXButton").titled("On screen");
+    let source = FixtureSource::new(vec![RawElement::fixture(1, "AXWindow")
+        .titled("Options")
+        .with_children(vec![mac, windows, visible])]);
+    let reply = serve(
+        &plane(source),
+        &management,
+        "conversation-1",
+        no_relay(),
+        json!({"target": TARGET_BUNDLE_ID}),
+        InMemoryCaptureBackend::default(),
+    )
+    .await;
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(
+        line_with(text, "Below the fold").contains("button (offscreen) Below the fold"),
+        "{text}"
+    );
+    assert!(
+        line_with(text, "More options").contains("menu (offscreen) More options"),
+        "{text}"
+    );
+    assert!(
+        !line_with(text, "On screen").contains("offscreen"),
+        "{text}"
+    );
 }
 
 /// Two conversations reading the same application hold disjoint ids, and a
@@ -1633,7 +1736,7 @@ impl AppStateSource for ShellSource {
                 .chain(self.others.iter().cloned())
                 .collect(),
             focused: None,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 
@@ -1652,7 +1755,7 @@ impl AppStateSource for ShellSource {
             unreadable_subtrees: unreadable_count(&self.reread),
             roots: vec![self.reread.clone()],
             focused: None,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 
@@ -1714,6 +1817,7 @@ async fn a_window_still_a_shell_when_read_again_is_disclosed_as_incomplete() {
     let reply = read_shell(&source).await;
     let tree = reply["state_text"].as_str().unwrap();
     assert!(tree.contains(INCOMPLETE_NOTE), "{tree}");
+    assert!(!tree.contains("Partial read:"), "{tree}");
     assert_eq!(reply["unreadable_subtrees"], 1);
     assert_eq!(source.app_reads.load(Ordering::SeqCst), 1);
     assert_eq!(source.window_reads.load(Ordering::SeqCst), 1);
@@ -1784,8 +1888,8 @@ async fn a_shell_already_flagged_unreadable_is_still_disclosed() {
 const NO_MATCH_NOTE: &str = "no matches; the page content isn't readable yet";
 
 /// A filtered read that matches nothing on a page whose content is unreadable
-/// says so instead of printing an empty list; on a readable page the bare
-/// header stands, certifying the absence.
+/// says so instead of printing an empty list. On a readable page the bare
+/// header shows that nothing matched this read.
 #[tokio::test]
 async fn a_filtered_read_with_no_matches_on_an_unreadable_page_says_so() {
     let arguments = || json!({"target": TARGET_BUNDLE_ID, "role_filter": ["AXTextField"]});
@@ -1827,7 +1931,7 @@ impl AppStateSource for ZoomShellSource {
             roots: vec![populated_window()],
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 
@@ -1850,7 +1954,7 @@ impl AppStateSource for ZoomShellSource {
             roots: vec![window],
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 

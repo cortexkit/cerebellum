@@ -31,7 +31,7 @@ fn state(roots: Vec<RawElement>) -> RawAppState {
         roots,
         focused: None,
         unreadable_subtrees: 0,
-        read_bound_reached: false,
+        limits_hit: Default::default(),
     }
 }
 
@@ -1644,7 +1644,7 @@ fn a_window_printing_only_its_buttons_is_an_empty_shell_whatever_it_holds_unprin
             "{name}"
         );
         assert!(is_empty_shell_window(&raw.roots[0]), "{name}");
-        assert_eq!(raw.mark_unpopulated_content(), 1, "{name}");
+        assert_eq!(raw.mark_unpopulated_content().shells, 1, "{name}");
         assert_eq!(raw.unreadable_subtrees, 1, "{name}");
     }
 }

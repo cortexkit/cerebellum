@@ -290,7 +290,7 @@ mod computer {
                 roots: vec![window],
                 focused: None,
                 unreadable_subtrees: 0,
-                read_bound_reached: false,
+                limits_hit: Default::default(),
             })
         }
 

@@ -60,7 +60,7 @@ fn observe(roots: Vec<RawElement>) -> SessionRead {
             roots,
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         },
     )
 }
@@ -458,7 +458,7 @@ fn diff_between(
         roots,
         focused: None,
         unreadable_subtrees: 0,
-        read_bound_reached: false,
+        limits_hit: Default::default(),
     };
     sessions.observe(CONVERSATION, &grant(), &raw(before));
     let mut after = raw(after);

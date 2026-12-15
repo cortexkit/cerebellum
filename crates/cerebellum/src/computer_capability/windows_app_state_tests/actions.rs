@@ -130,7 +130,7 @@ impl AppStateSource for ActionFixture {
             roots: vec![RawElement::fixture(1, "AXWindow").with_children(vec![self.edit()])],
             focused: None,
             unreadable_subtrees: 0,
-            read_bound_reached: false,
+            limits_hit: Default::default(),
         })
     }
 

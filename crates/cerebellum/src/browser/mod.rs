@@ -26,6 +26,7 @@ mod snapshot_capture;
 pub mod state_text;
 mod url_privacy;
 pub(crate) mod zoom;
+use zoom::zoom_target;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -1497,44 +1498,6 @@ impl ContextState {
             self.snapshot_nonce
         ))
     }
-}
-
-/// A zoom must prove that the previously printed ref still names the same
-/// browser node in the same document. Unissued refs require a fresh snapshot;
-/// removed nodes return no target, never a fallback to capture position.
-fn zoom_target(
-    context: &ContextState,
-    requested: &str,
-    refs: &[crate::snapshot_store::RefRecord],
-    document: Option<&CommittedDocument>,
-) -> Result<Option<String>, BrowserError> {
-    let Some(shown) = context.refs.shown(requested) else {
-        return Err(BrowserError::StaleSnapshot {
-            reason_code: "ref_not_shown",
-        });
-    };
-    if shown.epoch != context.epoch.value()
-        || matches!((&shown.document, document), (Some(old), Some(live)) if old.loader_id != live.loader_id)
-    {
-        return Err(BrowserError::StaleSnapshot {
-            reason_code: "document_or_target_changed",
-        });
-    }
-    if shown.record.backend_identity.is_none() {
-        // Capture positions and role/name pairs can belong to replacement nodes.
-        // Without a browser identity, an older snapshot cannot prove this ref.
-        return Err(BrowserError::StaleSnapshot {
-            reason_code: "ref_from_older_snapshot",
-        });
-    }
-    Ok(refs
-        .iter()
-        .find(|fresh| {
-            context
-                .refs
-                .resolves(requested, fresh, context.epoch.value(), document)
-        })
-        .map(|fresh| fresh.captured.reference.clone()))
 }
 
 #[derive(Debug, Default)]
@@ -3293,7 +3256,13 @@ impl BrowserPlane {
                 content_incomplete || refs_truncated,
             ));
         }
-        let (content, encoded_truncated, schema, prior_cut) = match mode {
+        let (text_budget, root_notice) = state_text::root_notice_budget(
+            mode,
+            &records,
+            content_incomplete || refs_truncated,
+            max_bytes,
+        );
+        let (mut content, encoded_truncated, schema, prior_cut) = match mode {
             SnapshotKind::Actionable => {
                 let (rendered, outline) = state_text::action_report::render(
                     &state_text::RenderInput {
@@ -3306,7 +3275,7 @@ impl BrowserPlane {
                             requested,
                             target: target.as_deref(),
                         }),
-                        max_bytes,
+                        max_bytes: text_budget,
                     },
                     source_document
                         .as_ref()
@@ -3328,7 +3297,7 @@ impl BrowserPlane {
                 )
             }
             SnapshotKind::Ax => {
-                let rendered = snapshot_store::render_ax_text(&records, &facts, max_bytes)
+                let rendered = snapshot_store::render_ax_text(&records, &facts, text_budget)
                     .map_err(map_snapshot_error)?;
                 // A ref stays usable only if the caller was shown it.
                 // Dropping any captured ref this way, a folded text
@@ -3379,6 +3348,9 @@ impl BrowserPlane {
                 })
             }
         };
+        if root_notice {
+            content.insert_str(0, &format!("{}\n", state_text::ROOT_ONLY_NOTICE));
+        }
         let truncated = encoded_truncated || content_incomplete || refs_truncated;
         let mut snapshot = TextSnapshot {
             snapshot_id: id.clone(),
@@ -6340,6 +6312,38 @@ mod tests {
             })
             .collect();
         (records, refs)
+    }
+
+    #[tokio::test]
+    async fn root_only_snapshot_says_content_may_still_be_loading() {
+        let route = identity();
+        let plane = BrowserPlane::new();
+        plane.open_context(route.clone()).await.unwrap();
+        let (records, refs) = ax_fixture();
+        let notice = "Chrome exposed no page content beyond the document root. This may be an empty or still-loading page; read again before assuming controls are absent.";
+        for mode in [SnapshotKind::Actionable, SnapshotKind::Ax] {
+            let reply = plane
+                .retain_text_snapshot(
+                    &route,
+                    mode,
+                    &records[..1],
+                    None,
+                    refs[..1].to_vec(),
+                    4096,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                reply["state_text"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == notice),
+                "{reply}"
+            );
+            assert_eq!(reply["truncated"], false, "{reply}");
+        }
     }
 
     /// An `ax` snapshot's page text reaches the model as plain lines, never

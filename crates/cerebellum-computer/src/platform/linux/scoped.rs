@@ -88,7 +88,7 @@ impl Source {
             child_count: u32::try_from(state.roots.len()).unwrap_or(u32::MAX),
             handshake_attempted: false,
             degenerate_reason: state.roots.is_empty().then(|| UNREADABLE.to_owned()),
-            unreadable_subtrees: (state.unreadable_subtrees + usize::from(state.read_bound_reached))
+            unreadable_subtrees: (state.unreadable_subtrees + usize::from(state.limits_hit.any()))
                 as u64,
         })
     }

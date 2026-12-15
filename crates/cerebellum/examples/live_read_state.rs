@@ -136,7 +136,7 @@ mod macos_probe {
             rendered.tree.len(),
             elapsed.as_millis(),
             raw.unreadable_subtrees,
-            raw.read_bound_reached
+            raw.limits_hit.any()
         );
         println!("truncation: {:?}", rendered.truncation);
         println!(

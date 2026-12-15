@@ -1777,7 +1777,7 @@ pub(crate) fn settle_and_observe_view(
             // Only the shortened watched bound is treated as truncation.
             // Unreadable subtrees are not caused by that bound and are
             // adopted as before.
-            Ok(read) if watched && read.read_bound_reached => return None,
+            Ok(read) if watched && read.limits_hit.any() => return None,
             Ok(read) => {
                 let at_deadline = Instant::now() >= deadline;
                 let differs = sessions.differs_from_baseline(conversation_key, grant, &read);

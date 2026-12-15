@@ -1,9 +1,44 @@
 use super::*;
+use cerebellum_computer::app_state::render::{render_state_bounded, MAX_STATE_TEXT_BYTES};
+use cerebellum_computer::app_state::source::ReadLimitsHit;
 
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
 use cerebellum_linux::desk_trace as read_state_desk_trace;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 use cerebellum_windows::desk_trace as read_state_desk_trace;
+
+fn partial_read_note(limits: ReadLimitsHit, unreadable: usize) -> String {
+    fn count(number: usize) -> String {
+        if number >= 1000 {
+            format!("{},{:03}", count(number / 1000), number % 1000)
+        } else {
+            number.to_string()
+        }
+    }
+
+    let mut reasons = Vec::new();
+    if let Some(elements) = limits.elements {
+        reasons.push(format!("stopped at the {}-element limit", count(elements)));
+    }
+    if let Some(depth) = limits.depth {
+        reasons.push(format!("stopped at depth {}", count(depth)));
+    }
+    if limits.time {
+        reasons.push("ran out of time".into());
+    }
+    if unreadable != 0 {
+        let part = if unreadable == 1 { "part" } else { "parts" };
+        reasons.push(format!("{} {part} couldn't be read", count(unreadable)));
+    }
+    if reasons.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Partial read: {}. Something not shown may still exist; zoom into a container or filter to read it.\n",
+            reasons.join("; ")
+        )
+    }
+}
 
 fn spawn_read_state_worker<T: Send + 'static>(
     read: impl FnOnce() -> T + Send + 'static,
@@ -465,7 +500,7 @@ where
                 roots: Vec::new(),
                 focused: None,
                 unreadable_subtrees: 1,
-                read_bound_reached: true,
+                limits_hit: Default::default(),
             },
         };
         if let Some((_, element)) = &zoom_element {
@@ -551,7 +586,12 @@ where
             )
             .wait_for_placement()
             .await;
-        let mut rendered = render_state(
+        let partial = partial_read_note(
+            raw.limits_hit,
+            raw.unreadable_subtrees
+                .saturating_sub(unpopulated.unreadable_covered),
+        );
+        let mut rendered = render_state_bounded(
             &StateHeader {
                 app_name: &app_name,
                 focused_element_id: observed.focused_element_id.as_deref(),
@@ -562,7 +602,12 @@ where
                 roles: &parsed.role_filter,
                 text: parsed.text_filter.as_deref(),
             },
+            MAX_STATE_TEXT_BYTES - partial.len(),
         );
+        if !partial.is_empty() {
+            let header_end = rendered.text.find('\n').map_or(0, |end| end + 1);
+            rendered.text.insert_str(header_end, &partial);
+        }
         // An application that is not the active one has no key window and no
         // main window, so controls that act on a window find no target and
         // read as disabled. Said once, and only when this reply shows a
@@ -576,17 +621,14 @@ where
                 rendered.text.push_str(&sentence);
             }
         }
-        if unpopulated > 0 {
+        if unpopulated.shells > 0 {
             rendered.text.push_str("Accessibility content incomplete: a window or web area exposes only an empty shell; it may still be loading. Read again.\n");
         }
-        // A filtered read that matched nothing on an incomplete read says
-        // so: matching content may sit behind the part that could not be
-        // read, so the empty result must not certify that nothing matches.
-        // Appended after the render, like the note above, so no filter can
-        // remove either line.
+        // The partial-read header already explains other gaps. Only suggest
+        // that the page may still be loading when the read found a shell.
         if !rendered.filter_matched
             && (!parsed.role_filter.is_empty() || parsed.text_filter.is_some())
-            && !observed.complete
+            && unpopulated.shells > 0
         {
             rendered
                 .text
