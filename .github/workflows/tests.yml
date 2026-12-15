@@ -444,7 +444,9 @@ jobs:
     container:
       image: ${{ matrix.container }}
       options: ${{ matrix.container_options }}
-    timeout-minutes: 40
+    # On a cold Windows runner, the frame privacy tests and signed process
+    # checks each need a separate optimized build of cerebellum.
+    timeout-minutes: ${{ matrix.runner == 'windows-latest' && 60 || 40 }}
     strategy:
       fail-fast: false
       matrix:
@@ -540,6 +542,13 @@ jobs:
         if: ${{ runner.os == 'Linux' && !cancelled() }}
         shell: bash
         run: bash crates/cerebellum-native-host/tests/real_browser_ci/release-linux.sh
+      - name: Keep Windows build output outside the release source tree
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        # release-cargo-config.rs watches the checkout for new .cargo/config files.
+        # An in-tree target/ forces Cargo to rebuild cerebellum's library tests
+        # between the frame privacy and signed process checks.
+        run: '"CARGO_TARGET_DIR=$env:RUNNER_TEMP\browser-build" >> $env:GITHUB_ENV'
       - name: Windows signer isolation and revocation predicates
         if: ${{ runner.os == 'Windows' }}
         shell: pwsh

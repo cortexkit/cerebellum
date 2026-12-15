@@ -25,11 +25,29 @@ pub(in crate::ability_catalog) struct Driver {
     pub refuse: Arc<AtomicBool>,
 }
 
-pub(in crate::ability_catalog) struct Delivery(mpsc::UnboundedSender<Option<Marker>>);
+pub(in crate::ability_catalog) struct Delivery(mpsc::UnboundedSender<Result<BucketItem, BusError>>);
 
 impl Delivery {
     pub fn put(&self, key: &str, value: &str) {
-        assert!(self.0.send(Marker::new(key, value.as_bytes())).is_ok());
+        self.send(Ok(BucketItem::Put {
+            key: key.into(),
+            revision: 1,
+            value: value.as_bytes().to_vec().into(),
+        }));
+    }
+
+    pub fn missing(&self) {
+        self.send(Ok(BucketItem::Missing));
+    }
+
+    pub fn reset(&self) {
+        self.send(Err(BusError::BucketReset {
+            bucket: "entorhinal.changes".into(),
+        }));
+    }
+
+    fn send(&self, item: Result<BucketItem, BusError>) {
+        assert!(self.0.send(item).is_ok());
     }
 
     pub async fn closed(&self) {
@@ -104,17 +122,17 @@ impl Bus for FakeBus {
     }
 }
 
-struct FakeMarkers(mpsc::UnboundedReceiver<Option<Marker>>);
+struct FakeMarkers(mpsc::UnboundedReceiver<Result<BucketItem, BusError>>);
 
 impl Markers for FakeMarkers {
-    fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, WatchRefusal>> {
+    fn next_event(&mut self) -> BoxFuture<'_, Result<WatchEvent, WatchRefusal>> {
         Box::pin(async {
-            self.0.recv().await.ok_or_else(|| {
-                WatchRefusal::new(
-                    "bucket_watch.next",
-                    BusError::Transport("watch closed".into()),
-                )
-            })
+            watch_event(
+                self.0
+                    .recv()
+                    .await
+                    .unwrap_or_else(|| Err(BusError::Transport("watch closed".into()))),
+            )
         })
     }
 }

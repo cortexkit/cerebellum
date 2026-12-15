@@ -46,8 +46,9 @@ undoes input. A dispatched mouse press or key-down has a release-only cleanup
 exception while its debugger attachment is still held: refusal or cancellation
 sends only the matching mouse release at the original point and button, or the
 matching key-up without text, on the original debugger target. It never sends
-another press or resumes the plan. Prior input remains disclosed even when
-cleanup succeeds.
+another press or resumes the plan. The matching key-up is owed without a new
+focus check, including on an interrupted path. The terminal reply still reports
+`input_dispatched:true` when cleanup succeeds after input.
 For guarded input, the extension queries the live Agent group before the final
 renderer hit test and dispatch. A mismatch with the installed inventory refreshes
 the session rules and repeats the input checks. A mismatch with recorded handovers
@@ -296,7 +297,7 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
-The guarded keyboard contract requires `extension_revision:26` on `attached`.
+The guarded keyboard contract requires `extension_revision:27` on `attached`.
 A guarded `Input.insertText` or key-down includes the intended node as
 `params.focusBackendNodeId` in its verified frame scope. A key-down
 must be followed by its matching key-up in that scope. The extension strips the
@@ -307,14 +308,28 @@ event, including the End pair used to set a number or email field's caret.
 A preparatory `Extension.hasFocus` sample cannot substitute for this check.
 
 There is no await between evaluating the returned focus sample (with final
-synchronous guard checks) and `sendCommand`. Chrome does not make focus and
-dispatch atomic: focus can still change inside the last renderer-to-service-worker
-round trip or while Chrome executes the submitted command. After the insertion
-or key pair, the extension reads focus again before reporting success. If it
-cannot confirm the target then (including when its frame has navigated), Rust
-reports `outcome_unknown` with `input_dispatched:true`: the input was sent but
-may have gone elsewhere. This readback cannot detect a focus change that
-reverses before it samples.
+synchronous guard checks) and submitting the insertion or key-down. Focus can
+still change in the last renderer-to-service-worker round trip or while Chrome
+executes the command. That guarantee ends at insertion or key-down: the
+matching key-up does not sample focus again before dispatch and may reach a
+different recipient, including when sent as cleanup on the original debugger
+target.
+
+After the insertion or completed key pair, the extension reads focus again
+before reporting success. Insertion and all other keys still require the
+original node to be focused. Only the matching `press_key` Tab and Shift+Tab
+pairs can also confirm another connected, local element from a fresh isolated
+sample in the same still-authorized frame and document, while that document
+still has focus. Focus on the original node still counts when the page consumes
+Tab. A negative same-node result by itself does not show traversal. Loss of
+focus, an unreadable or ambiguous candidate, a detached node, a document/body
+fallback or a frame owner that could lead into another document cannot confirm
+traversal. An unconfirmed focus readback refuses with `type_focus_not_ready`
+and `input_dispatched:true`; Rust reports `outcome_unknown`: the input was sent
+but may have gone elsewhere. Readback does not establish where either event
+went or detect a focus change that reverses before sampling. Focus inside an
+opaque shadow root may still look unchanged if it is reported on the original
+host; a different opaque host does not confirm traversal.
 
 `Extension.wait` has exactly `params:{ms:<integer>}`, with `ms` from 0 through
 2,000 inclusive. Other values or extra parameters refuse as `invalid_command`
@@ -360,10 +375,23 @@ A Chrome rule block need not report the blocked URL to the extension. When
 Chrome identifies a new navigation target from the guarded tab or a related
 popup, its blocked-client errors can also inform the current plan. Errors in
 teardown or between plans can go unreported while the rules are still active.
-Chrome does not identify which rule or extension generated such an error. The reply
-reports `navigation_settled`; a detected block instead refuses with
-`navigation_blocked`. Only if the route holds the tab's claim and the tab is
-still handed over in the Agent group does the refusal include its HTTP(S)
+Chrome does not identify which rule or extension generated such an error. A
+successful guarded reply reports `navigation_settled`; a reported block refuses
+with `navigation_blocked`. The following refusals take precedence over a block
+found during navigation finish or cleanup:
+
+- If a `chrome.tabs.get` status read actually rejects during explicit or guarded
+  settle, the settle failure remains `tab_not_in_agent_group`; the rejected read
+  withdraws custody if it is still recorded, and the refusal does not include
+  a blocked destination or grant status. A new settle error during cleanup does
+  not replace a refusal the plan already reached.
+- If the plan has already refused with `type_focus_not_ready`, whether before
+  dispatch or on unconfirmed readback, navigation cleanup does not replace that
+  refusal. The reply still reflects whether input was dispatched.
+
+A block raised before a settle poll or focus refusal still stops the plan.
+When a block is reported, only if the route holds the tab's claim and the tab
+is still handed over in the Agent group does the refusal include its HTTP(S)
 `origin` (never its path) or use `granted_navigation_blocked` for a covered
 destination Chrome blocked.
 

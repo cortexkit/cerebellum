@@ -31,12 +31,17 @@ if ($FramePrivacy) {
         $env:CK_FRAME_MASK_FIXTURE = Join-Path $frameScratch 'frames.json'
         node --test (Join-Path $PSScriptRoot 'frame-privacy.mjs')
         if ($LASTEXITCODE -ne 0) { throw "Windows Chrome frame privacy fixture failed (exit $LASTEXITCODE)." }
-        cargo test --locked --release -p cerebellum --lib `
-            user_browser::tests::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region -- --exact
-        if ($LASTEXITCODE -ne 0) { throw "Windows Chrome frame mask verification failed (exit $LASTEXITCODE)." }
-        cargo test --locked --release -p cerebellum --lib `
-            user_browser::tests::frame_privacy::whole_capture_blackout_covers_a_panned_scaled_viewport_and_region -- --exact
-        if ($LASTEXITCODE -ne 0) { throw "Windows Chrome panned mask verification failed (exit $LASTEXITCODE)." }
+        $cases = @(
+            'user_browser::tests::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region'
+            'user_browser::tests::frame_privacy::whole_capture_blackout_covers_a_panned_scaled_viewport_and_region'
+        )
+        # Build once. A renamed or ignored test must not turn a filter into a green no-op.
+        cargo test --locked --release -p cerebellum --lib -- --exact --color never --test-threads=1 @cases |
+            Tee-Object -Variable results
+        if ($LASTEXITCODE -ne 0) { throw "Windows Chrome mask verification failed (exit $LASTEXITCODE)." }
+        foreach ($case in $cases) {
+            if ($results -cnotcontains "test $case ... ok") { throw "Missing successful mask check: $case" }
+        }
     } finally {
         Remove-Item -LiteralPath $frameScratch -Recurse -Force
     }

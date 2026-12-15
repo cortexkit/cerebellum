@@ -1,4 +1,4 @@
-# Browser use: how to work well
+# Browser Use: how to work well
 
 ## The loop: read, act, check
 
