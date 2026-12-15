@@ -165,7 +165,9 @@ impl OwnedBrowserProcess for Browser {
         self.0.inputs.fetch_add(1, Ordering::SeqCst);
         input(BrowserInputEvent::KeyPress);
         input(BrowserInputEvent::KeyRelease);
-        let navigation = if target.key.event(true)["text"] == "\r" {
+        let submits = target.expected.activation_invokes_form_submit
+            || matches!(target.expected.implicit_submit, Some(Ok(_)));
+        let navigation = if target.key == crate::browser::keys::Key::Enter && submits {
             self.0.submits.fetch_add(1, Ordering::SeqCst);
             *self.0.url.lock().unwrap() = "https://example.com/submitted".into();
             let mut tracker = browser::Tracker::default();

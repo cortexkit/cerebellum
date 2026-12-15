@@ -331,7 +331,8 @@ impl BrowserPlane {
 
         let authorization = {
             let grants = self.grants.lock().await;
-            let request = match classification.as_ref() {
+            let profile_name = crate::browser_signed_in::SignedInDomains::profile_name(identity);
+            let mut request = match classification.as_ref() {
                 Ok(classification) => AuthorizationRequest::click(
                     &identity.conversation_key,
                     requested_severity,
@@ -346,6 +347,7 @@ impl BrowserPlane {
                     &identity.agent_project_id,
                 ),
             };
+            request.signed_in_profile = &profile_name;
             let origin = origin_from_url(&source_origin);
             let network = frame_document
                 .as_ref()

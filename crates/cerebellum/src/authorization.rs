@@ -467,6 +467,7 @@ pub struct AuthorizationDecision {
     classification_fingerprint: Option<NonTypeClassificationFingerprint>,
     action: Action,
     baseline: bool,
+    site_input_edit: bool,
     signed_in_profile: String,
 }
 
@@ -685,11 +686,12 @@ impl GrantStore {
         attempted_origin: &str,
         required_hazards: &BTreeSet<HazardClass>,
         public_document: bool,
+        site_input_edit: bool,
     ) -> Option<ActionGrant> {
         if let Some(signed_in) = &self.signed_in {
             if public_document
                 && public_web_baseline_covers(attempted_origin, required, required_hazards)
-                && (request.action != Action::Type
+                && (!site_input_edit
                     || !signed_in.is_signed_in(
                         request.bind_identity,
                         request.signed_in_profile,
@@ -715,11 +717,22 @@ impl GrantStore {
         &self,
         request: &AuthorizationRequest<'_>,
         required: Severity,
-        site_required: Severity,
+        site_floor: Severity,
         attempted_origin: &str,
         required_hazards: &BTreeSet<HazardClass>,
         public_document: bool,
     ) -> Result<ActionGrant, AuthorizationError> {
+        let site_required = required.maximum(site_floor);
+        let baseline = || {
+            self.baseline_grant(
+                request,
+                required,
+                attempted_origin,
+                required_hazards,
+                public_document,
+                site_floor.tier == MUTATE_REVERSIBLE,
+            )
+        };
         if self.agent_grants.is_some() {
             return self
                 .standing_grant(
@@ -729,15 +742,7 @@ impl GrantStore {
                     required_hazards,
                     public_document,
                 )
-                .or_else(|| {
-                    self.baseline_grant(
-                        request,
-                        required,
-                        attempted_origin,
-                        required_hazards,
-                        public_document,
-                    )
-                })
+                .or_else(baseline)
                 .ok_or_else(|| AuthorizationError::NoGrantForAction {
                     attempted_origin: attempted_origin.into(),
                     required: site_required,
@@ -762,15 +767,7 @@ impl GrantStore {
                     required_hazards,
                     public_document,
                 )
-                .or_else(|| {
-                    self.baseline_grant(
-                        request,
-                        required,
-                        attempted_origin,
-                        required_hazards,
-                        public_document,
-                    )
-                })
+                .or_else(baseline)
                 .ok_or(refusal),
         }
     }
@@ -999,17 +996,11 @@ impl GrantStore {
             return Err(AuthorizationError::SeverityBelowFloor { required: computed });
         }
         let effective = request.requested_severity.maximum(computed);
-        let site_required = site_input_severity(
-            effective,
-            request.action,
-            request.classification,
-            key,
-            false,
-        );
+        let site_floor = site_input_floor(request.action, request.classification, key, false);
         let grant = self.select_conversation_or_standing(
             &request,
             effective,
-            site_required,
+            site_floor,
             attempted_origin,
             &required_hazards,
             public_document,
@@ -1018,7 +1009,7 @@ impl GrantStore {
             self.select_conversation_or_standing(
                 &request,
                 effective,
-                site_required,
+                site_floor,
                 destination,
                 &required_hazards,
                 destination != attempted_origin || public_document,
@@ -1027,6 +1018,7 @@ impl GrantStore {
         let baseline = self.signed_in.is_some() && grant.id == PUBLIC_WEB_BASELINE;
         let mut decision = make_decision(&grant, request, effective, fingerprint)?;
         decision.baseline = baseline;
+        decision.site_input_edit = site_floor.tier == MUTATE_REVERSIBLE;
         Ok(decision)
     }
 
@@ -1039,7 +1031,7 @@ impl GrantStore {
         self.ensure_valid()
             .map_err(|_| AuthorizationCommitError::InvalidGrantState)?;
         if decision.baseline {
-            if decision.action == Action::Type
+            if decision.site_input_edit
                 && self.signed_in.as_ref().is_none_or(|signed_in| {
                     signed_in.is_signed_in(
                         &decision.bind_identity,
@@ -1115,8 +1107,7 @@ pub fn authorize(
 
 /// A site grant for ordinary interaction does not authorize changing a form
 /// value. Keep this floor separate from the public-web and execution policies.
-pub(crate) fn site_input_severity(
-    severity: Severity,
+pub(crate) fn site_input_floor(
     action: Action,
     record: Option<&NonTypeClassificationRecord>,
     key: Option<crate::browser::keys::Key>,
@@ -1125,6 +1116,8 @@ pub(crate) fn site_input_severity(
     use crate::browser::keys::Key;
     let input_type = record.and_then(|record| record.effective_input_type.as_deref());
     let selects = record.is_some_and(|record| record.native_select);
+    let resets = record.is_some_and(|record| record.native_reset);
+    let multiline = record.is_some_and(|record| record.native_multiline);
     let picks_value = matches!(
         input_type,
         Some(
@@ -1142,7 +1135,7 @@ pub(crate) fn site_input_severity(
     );
     let edits = match key {
         Some(Key::Backspace | Key::Delete) => true,
-        Some(Key::Enter) => selects || picks_value,
+        Some(Key::Enter) => selects || picks_value || resets || multiline,
         Some(Key::Escape) => selects || picks_value || input_type == Some("search"),
         Some(
             Key::Up
@@ -1162,13 +1155,13 @@ pub(crate) fn site_input_severity(
                         || selects
                         || record.is_some_and(|record| record.native_option)
                         || picks_value
-                        || input_type == Some("reset")))
+                        || resets))
         }
     };
     if edits {
-        severity.maximum(Severity::new(MUTATE_REVERSIBLE, false, false))
+        Severity::new(MUTATE_REVERSIBLE, false, false)
     } else {
-        severity
+        Severity::new(OBSERVE, false, false)
     }
 }
 
@@ -1283,6 +1276,7 @@ fn make_decision(
         classification_fingerprint: fingerprint,
         action: request.action,
         baseline: false,
+        site_input_edit: false,
         signed_in_profile: request.signed_in_profile.to_string(),
     })
 }
@@ -1628,6 +1622,78 @@ mod tests {
             assert_eq!(rows.upsert(row, rows.now_ms()).unwrap(), id);
             assert!(grants.commit(&edit).is_err());
         }).await;
+    }
+
+    fn public_edit_baseline_after_sign_in(commit: bool) {
+        use crate::browser::keys::Key;
+        use crate::browser_signed_in::SignedInDomains;
+        const ORIGIN: &str = "https://example.com";
+        for (action, key) in [
+            (Action::Click, None),
+            (Action::ClickPoint, None),
+            (Action::Click, Some(Key::Backspace)),
+        ] {
+            let signed_in = Arc::new(SignedInDomains::default());
+            signed_in
+                .initialize_profile("agent", "default", "profile", true)
+                .unwrap();
+            let grants = GrantStore::default().with_public_web_baseline(signed_in.clone());
+            let target = ElementClassificationInput::new(
+                NodeIdentityInput::new("target", "frame", 1),
+                TargetKind::Input,
+            )
+            .input_type("checkbox");
+            let classification =
+                classify_click(&NonTypeClassificationInput::new(1, target, ORIGIN)).unwrap();
+            let authorize = |key| {
+                grants.authorize_document_input(
+                    AuthorizationRequest {
+                        conversation_key: "conversation",
+                        action,
+                        requested_severity: action.floor(),
+                        invocation_id: "input",
+                        bind_identity: "agent",
+                        signed_in_profile: "default",
+                        classification: Some(&classification),
+                    },
+                    ORIGIN,
+                    true,
+                    key,
+                )
+            };
+            let edit = authorize(key).unwrap();
+            assert!(edit.is_public_web_baseline());
+            assert!(grants.commit(&edit).is_ok());
+            let tab = authorize(Some(Key::Tab)).unwrap();
+
+            signed_in.record("agent", "default", ORIGIN).unwrap();
+            if commit {
+                assert!(
+                    matches!(
+                        grants.commit(&edit),
+                        Err(AuthorizationCommitError::GrantRevoked)
+                    ),
+                    "{action:?} {key:?} still committed the unsigned edit"
+                );
+            } else {
+                assert!(
+                    authorize(key).is_err(),
+                    "{action:?} {key:?} used the public baseline after sign-in"
+                );
+            }
+            assert!(grants.commit(&tab).is_ok());
+            assert!(authorize(Some(Key::Tab)).unwrap().is_public_web_baseline());
+        }
+    }
+
+    #[test]
+    fn signed_in_public_edit_baseline_requires_explicit_edit() {
+        public_edit_baseline_after_sign_in(false);
+    }
+
+    #[test]
+    fn signed_in_public_edit_baseline_is_rechecked_at_commit() {
+        public_edit_baseline_after_sign_in(true);
     }
 
     #[test]
