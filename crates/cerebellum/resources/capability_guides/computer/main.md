@@ -1,4 +1,4 @@
-# Computer use: how to work well
+# Computer Use: how to work well
 
 ## The loop: find the app, read, act, check
 
