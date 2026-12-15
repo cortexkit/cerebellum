@@ -310,6 +310,12 @@ pub struct NonTypeClassificationRecord {
     /// An option ref can change its select's value without a key event.
     #[serde(skip)]
     pub(crate) native_option: bool,
+    /// Native reset buttons have a null input type in the closed record.
+    #[serde(skip)]
+    pub(crate) native_reset: bool,
+    /// Enter can insert a line break in a textarea or editable region.
+    #[serde(skip)]
+    pub(crate) native_multiline: bool,
     /// Ephemeral backend id used to resolve the exact destination in the DOM capture.
     #[serde(skip)]
     pub(crate) activation_backend_node_id: u64,
@@ -349,6 +355,8 @@ impl PartialEq for NonTypeClassificationRecord {
             && self.credential == other.credential
             && self.financial == other.financial
             && self.native_option == other.native_option
+            && self.native_reset == other.native_reset
+            && self.native_multiline == other.native_multiline
     }
 }
 
@@ -849,6 +857,11 @@ pub fn classify_non_type(
         implicit_submit: None,
         native_select: false,
         native_option: false,
+        native_reset: matches!(
+            activation_target.target_kind,
+            TargetKind::Button | TargetKind::Input
+        ) && activation_target.effective_input_type.as_deref() == Some("reset"),
+        native_multiline: false,
         activation_backend_node_id: activation_target.identity.backend_node_id,
     };
     record.validate().map_err(|error| match error {
@@ -886,7 +899,10 @@ pub fn verify_classification_equality(
             field: "document_epoch_changed",
         });
     }
-    if initial.try_fingerprint()? != candidate.try_fingerprint()? {
+    if initial.try_fingerprint()? != candidate.try_fingerprint()?
+        || initial.native_reset != candidate.native_reset
+        || initial.native_multiline != candidate.native_multiline
+    {
         return Err(ClassificationError::IdentityStringMalformed {
             field: "resolved_node_changed",
         });

@@ -239,6 +239,61 @@ pub(super) fn classify_refs(
     }
 }
 
+impl DomClassificationContext<'_> {
+    pub(super) fn with_native_input_effects(
+        &self,
+        record: NonTypeClassificationRecord,
+        hit: &RawDomNode,
+    ) -> Result<NonTypeClassificationRecord, ClassificationUnavailable> {
+        let target = self.by_backend_id[&record.activation_backend_node_id];
+        let mut record = record.with_native_input_tag(&hit.local_name);
+        record.native_multiline = self.native_multiline(target)?;
+        Ok(record)
+    }
+
+    fn native_multiline(&self, target: usize) -> Result<bool, ClassificationUnavailable> {
+        let node = &self.nodes[target];
+        match node.local_name.as_str() {
+            "textarea" => {
+                return Ok(!node.attributes.contains_key("readonly")
+                    && !node.attributes.contains_key("disabled"))
+            }
+            "input" | "button" | "select" | "option" | "area" | "summary" => return Ok(false),
+            _ => {}
+        }
+        // Editing is inherited through DOM parents, not through an assigned slot
+        // or across a shadow root. Invalid values inherit rather than opt in.
+        let mut seen = HashSet::new();
+        let mut current = Some(target);
+        while let Some(index) = current {
+            let node = &self.nodes[index];
+            if !seen.insert(index) {
+                return Err(ClassificationUnavailable::ComposedParentCycle {
+                    node_id: node.node_id,
+                });
+            }
+            if node.local_name == "#document-fragment" {
+                break;
+            }
+            if let Some(value) = node.attributes.get("contenteditable") {
+                if value.eq_ignore_ascii_case("false") {
+                    return Ok(false);
+                }
+                if value.is_empty()
+                    || value.eq_ignore_ascii_case("true")
+                    || value.eq_ignore_ascii_case("plaintext-only")
+                {
+                    return Ok(true);
+                }
+            }
+            current = node
+                .parent_id
+                .and_then(|id| self.by_node_id.get(&id).copied());
+        }
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 pub(super) fn test_refs(nodes: &[RawDomNode], target: &str, frame: &str) -> Vec<RefRecord> {
     nodes
@@ -434,7 +489,111 @@ impl PreparedDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authorization::{self, Action, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
+    use crate::browser::keys::Key;
     use serde_json::json;
+
+    fn classify(dom: &Value, backend: u64) -> NonTypeClassificationRecord {
+        super::super::classify_flattened_document(
+            dom.as_object().unwrap(),
+            &BackendNodeIdentity::new("target", "frame", backend).unwrap(),
+            1,
+            "https://example.com",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn native_reset_uses_the_activation_target_but_not_the_frozen_record() {
+        let mut dom = json!({"nodes":[
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"},
+            {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":"form","attributes":[]},
+            {"nodeId":3,"backendNodeId":3,"parentId":2,"nodeType":1,"localName":"button","attributes":["id","reset","type","ReSeT"]},
+            {"nodeId":4,"backendNodeId":4,"parentId":3,"nodeType":1,"localName":"span","attributes":[]},
+            {"nodeId":5,"backendNodeId":5,"parentId":2,"nodeType":1,"localName":"label","attributes":["for","reset"]},
+            {"nodeId":6,"backendNodeId":6,"parentId":5,"nodeType":3,"localName":"#text"},
+            {"nodeId":7,"backendNodeId":7,"parentId":2,"nodeType":1,"localName":"a","attributes":["href","/next"]}
+        ]});
+        let reset = classify(&dom, 3);
+        assert_eq!(reset.effective_input_type, None);
+        for backend in [3, 4, 5, 6] {
+            let record = classify(&dom, backend);
+            assert_eq!(
+                record.activation_target_identity,
+                reset.activation_target_identity
+            );
+            for (action, key) in [
+                (Action::Click, None),
+                (Action::ClickPoint, None),
+                (Action::Click, Some(Key::Enter)),
+            ] {
+                assert_eq!(
+                    authorization::site_input_floor(action, Some(&record), key, false).tier,
+                    MUTATE_REVERSIBLE
+                );
+            }
+            assert_eq!(
+                authorization::site_input_floor(
+                    Action::Click,
+                    Some(&record),
+                    Some(Key::Tab),
+                    false
+                )
+                .tier,
+                OBSERVE
+            );
+        }
+        dom["nodes"][2]["attributes"][3] = json!("button");
+        let ordinary = classify(&dom, 3);
+        for (record, tier) in [
+            (&ordinary, authorization::COMPOSE),
+            (&classify(&dom, 7), OBSERVE),
+        ] {
+            assert_eq!(
+                authorization::site_input_floor(Action::Click, Some(record), None, false).tier,
+                OBSERVE
+            );
+            assert_eq!(Key::Enter.policy(record).unwrap().severity.tier, tier);
+        }
+        assert_eq!(
+            reset.canonical_bytes().unwrap(),
+            ordinary.canonical_bytes().unwrap()
+        );
+        assert_eq!(reset.fingerprint(), ordinary.fingerprint());
+        assert_ne!(reset, ordinary);
+        assert!(classification::verify_classification_equality(&ordinary, &reset).is_err());
+
+        dom["nodes"][2]["attributes"][3] = json!("submit");
+        let submit = classify(&dom, 3);
+        assert_eq!(submit.required_tier, MUTATE_DURABLE);
+        assert_eq!(
+            Key::Enter.policy(&submit).unwrap().severity.tier,
+            MUTATE_DURABLE
+        );
+    }
+
+    #[test]
+    fn native_multiline_inherits_editability_and_rechecks_it_without_changing_canonical_bytes() {
+        let mut dom = json!({"nodes":[
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"},
+            {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":"div","attributes":["contenteditable","TRUE"]},
+            {"nodeId":3,"backendNodeId":3,"parentId":2,"nodeType":1,"localName":"div","attributes":["contenteditable","inherit"]},
+            {"nodeId":4,"backendNodeId":4,"parentId":3,"nodeType":1,"localName":"div","attributes":[]},
+            {"nodeId":5,"backendNodeId":5,"parentId":1,"nodeType":1,"localName":"textarea","attributes":["readonly",""]}
+        ]});
+        assert!(classify(&dom, 2).native_multiline);
+        let inherited = classify(&dom, 4);
+        assert!(inherited.native_multiline);
+        assert!(!classify(&dom, 5).native_multiline);
+        dom["nodes"][2]["attributes"][1] = json!("false");
+        let blocked = classify(&dom, 4);
+        assert!(!blocked.native_multiline);
+        assert_eq!(
+            inherited.canonical_bytes().unwrap(),
+            blocked.canonical_bytes().unwrap()
+        );
+        assert!(!Key::Enter.matches_classification(&blocked, &inherited));
+    }
 
     fn settings_nodes(links: usize) -> Vec<RawDomNode> {
         let mut raw = vec![

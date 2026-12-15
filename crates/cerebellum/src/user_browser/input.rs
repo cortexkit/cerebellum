@@ -340,8 +340,7 @@ async fn input_inner(
             [classification.activation_destination_origin.clone(), None],
         )
     };
-    let severity = authorization::site_input_severity(
-        severity,
+    let severity = severity.maximum(authorization::site_input_floor(
         if action == "type" {
             Action::Type
         } else {
@@ -350,7 +349,7 @@ async fn input_inner(
         Some(&classification),
         key,
         native_option,
-    );
+    ));
     let once = if read_grant.covers(&input_origin, severity, &hazards) {
         read_grant
     } else {

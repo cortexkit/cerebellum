@@ -20,6 +20,16 @@ async fn read_input_at(
     field_attributes: &[&str],
     override_action: Option<&str>,
 ) -> Value {
+    read_control_at(planes, origin, "input", field_attributes, override_action).await
+}
+
+async fn read_control_at(
+    planes: &Planes,
+    origin: &str,
+    tag: &str,
+    field_attributes: &[&str],
+    override_action: Option<&str>,
+) -> Value {
     let identity = &planes.routes.get(8, 3).unwrap().identity;
     let field = BackendNodeIdentity::new("target", "frame", 42).unwrap();
     let mut button = json!(["type", "submit"]);
@@ -29,7 +39,7 @@ async fn read_input_at(
     let dom = json!({"nodes":[
         {"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document","localName":"","nodeValue":""},
         {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"nodeName":"FORM","localName":"form","attributes":["action","/submit","method","post"]},
-        {"nodeId":42,"backendNodeId":42,"parentId":2,"nodeType":1,"nodeName":"INPUT","localName":"input","attributes":field_attributes},
+        {"nodeId":42,"backendNodeId":42,"parentId":2,"nodeType":1,"nodeName":tag.to_ascii_uppercase(),"localName":tag,"attributes":field_attributes},
         {"nodeId":43,"backendNodeId":43,"parentId":2,"nodeType":1,"nodeName":"BUTTON","localName":"button","attributes":button}
     ]});
     let classification = crate::browser::navigation::classify_flattened_document(
@@ -94,6 +104,64 @@ fn key(read: &Value, reference: &str, key: &str, call: &str) -> Value {
 
 fn model_body(reply: &Value) -> &Value {
     reply.get("structuredContent").unwrap_or(reply)
+}
+
+#[tokio::test]
+async fn agent_native_multiline_enter_needs_edit() {
+    use crate::agent_grants::{AgentGrant, BrowserTarget, GrantSubject};
+    use crate::authorization::{COMPOSE, MUTATE_REVERSIBLE};
+
+    // The browser does not allow unapproved public input on a non-default port.
+    // This isolates the permissions granted by the Browse and Edit site choices.
+    const ORIGIN: &str = "https://example.com:8443";
+    for level in [COMPOSE, MUTATE_REVERSIBLE] {
+        let (planes, consent, page, _) = fixture().await;
+        *page.url.lock().unwrap() = ORIGIN.into();
+        let route = planes.routes.get(8, 3).unwrap();
+        let holder = crate::permission_scope::authorizing_holder(&route).unwrap();
+        let store = planes.management.agent_grants();
+        let now = store.now_ms();
+        store
+            .upsert(
+                AgentGrant {
+                    id: String::new(),
+                    holder,
+                    subject: GrantSubject::Origin(ORIGIN.into()),
+                    browser_target: Some(BrowserTarget::AgentProfile),
+                    machine_uuid: store.machine_uuid().unwrap().into(),
+                    granted_at_ms: now,
+                    expires_at_ms: Some(now + 1_800_000),
+                    card_ref: Some("previous-answer".into()),
+                    max_level: level,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                now,
+            )
+            .unwrap();
+        let read = read_control_at(&planes, ORIGIN, "textarea", &[], None).await;
+        let reply =
+            decode(exchange(&planes, 9, 3, key(&read, "e1", "enter", "textarea-enter")).await);
+        if level == COMPOSE {
+            assert_eq!(
+                page.inputs.load(Ordering::SeqCst),
+                0,
+                "Browse dispatched Enter: {reply}"
+            );
+            assert_held(&reply, "consent");
+            consent.feed(json!([answered("browser-card", "deny")]));
+            let refused = late_key(&planes, 9, "textarea-enter").await;
+            assert_eq!(
+                refused["entries"][0]["detail"]["consent"], "denied",
+                "{refused}"
+            );
+            assert_eq!(page.inputs.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(model_body(&reply)["outcome"], "ok", "{reply}");
+            assert_eq!(page.inputs.load(Ordering::SeqCst), 1);
+        }
+    }
 }
 
 #[tokio::test]
