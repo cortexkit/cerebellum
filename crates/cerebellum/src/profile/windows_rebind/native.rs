@@ -403,6 +403,14 @@ impl ProfileRegistry {
         if !before_deadline() {
             return Err(RebindRefusal::Io(io::ErrorKind::TimedOut.into()));
         }
+        // A security-only open can change the file's permissions even while
+        // the staged file denies sharing of read, write and delete access.
+        private.check(
+            Path::new(REGISTRY_FILE),
+            staged.owner_sid(),
+            || staged.owner_and_dacl(),
+            &windows_fs::private_file_security().map_err(RebindRefusal::Io)?,
+        )?;
         staged.publish().map_err(RebindRefusal::Io)?;
         drop((profile_holds, profiles_parent));
         Ok(report)

@@ -56,6 +56,14 @@ pub struct StagedFile<'a> {
 }
 
 impl StagedFile<'_> {
+    pub fn owner_sid(&self) -> io::Result<String> {
+        owner_sid(&self.file)
+    }
+
+    pub fn owner_and_dacl(&self) -> io::Result<String> {
+        owner_and_dacl(&self.file)
+    }
+
     pub fn publish(mut self) -> io::Result<()> {
         rename_into(&self.file, self.directory, self.name)?;
         self.published = true;
@@ -101,7 +109,7 @@ impl HeldRoot {
         let file = open_relative(
             directory,
             &temporary_name(name),
-            FILE_GENERIC_WRITE | DELETE,
+            FILE_GENERIC_WRITE | DELETE | READ_CONTROL,
             0,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE,

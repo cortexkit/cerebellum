@@ -334,6 +334,46 @@ fn assert_late_directory_dacl_refusal(path: impl FnOnce(&Fixture) -> PathBuf) {
 }
 
 #[test]
+fn windows_rebind_rechecks_staged_registry_dacl_before_publish() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let before = fixture.bytes();
+    let synced = std::cell::Cell::new(false);
+    let result = registry.commit_windows_rebind(
+        &provenance(),
+        &preview,
+        |file| {
+            file.sync_all()?;
+            synced.set(true);
+            Ok(())
+        },
+        || {
+            if synced.get() {
+                let staging = fs::read_dir(&fixture.restored)
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(&format!(".{REGISTRY_FILE}.ck-"))
+                    })
+                    .expect("the staged registry must exist before publish");
+                windows_fs::rebind_test_fixture::set_fixture_dacl_user_only(&staging.path())
+                    .expect("the staged file must allow a security-only open");
+            }
+            true
+        },
+    );
+    assert!(
+        matches!(result, Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
 fn windows_rebind_names_the_foreign_owned_root_without_rewriting_security() {
     let fixture = Fixture::new();
     fixture.copy_root();
