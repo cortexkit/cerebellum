@@ -6,10 +6,6 @@ use crate::authorization::{
 use crate::management::BrowserGrantChoice;
 use std::collections::BTreeSet;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the live setting does not yet select a mode")
-)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum WebsiteAccessMode {
     #[default]
