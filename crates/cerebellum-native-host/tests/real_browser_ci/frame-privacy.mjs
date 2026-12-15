@@ -79,16 +79,19 @@ function debuggerPipe(browser, navigation) {
 }
 
 test("Chrome masks an animated hidden iframe in an unselected tab and widens moving owner masks", { timeout: 25_000 }, async t => {
-  assert.equal(process.env.GITHUB_ACTIONS, "true");
-  assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
+  const chromePath = process.env.CK_FRAME_MASK_CFT;
+  if (!chromePath) {
+    assert.equal(process.env.GITHUB_ACTIONS, "true");
+    assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
+  }
   const fixture = process.env.CK_FRAME_MASK_FIXTURE;
   assert.ok(fixture);
   const childUrl = await serve(t, "127.0.0.2", `<!doctype html><body style="background:lime">
     <span style="display:block;width:2px;height:2px;background:black;animation: pulse 0.4s infinite alternate"></span>
     <style>@keyframes pulse { from {opacity:0} to {opacity:1} }</style></body>`);
-  const rootUrl = await serve(t, "127.0.0.1", `<!doctype html><body style="background:red"><iframe src="${childUrl}" style="position:absolute;left:20px;top:20px;width:50px;height:50px;border:0"></iframe></body>`);
+  const rootUrl = await serve(t, "127.0.0.1", `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><body style="background:red"><iframe src="${childUrl}" style="position:absolute;left:20px;top:20px;width:50px;height:50px;border:0"></iframe></body>`);
   const profile = await mkdtemp(join(tmpdir(), "ck-frame-privacy-"));
-  const browser = spawn("/opt/google/chrome/chrome", ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
+  const browser = spawn(chromePath ?? "/opt/google/chrome/chrome", ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
     "--disable-background-networking", "--no-proxy-server", "--site-per-process", "--remote-debugging-pipe",
     `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   t.after(async () => {
@@ -135,16 +138,44 @@ test("Chrome masks an animated hidden iframe in an unselected tab and widens mov
   assert.deepEqual(await screenshotFrameRects(frames, expected), before);
   assert.equal((await visibility()).result.value, "hidden", "capture must not select the tab");
   await chrome.selectFixture();
+  await send("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: true });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await send("Runtime.evaluate", { expression: "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))", awaitPromise: true });
+  const touch = (type, distance) => send("Input.dispatchTouchEvent", {
+    type, touchPoints: type === "touchEnd" ? [] : [{ x: 270 - distance, y: 240, id: 0 }, { x: 270 + distance, y: 240, id: 1 }],
+  });
+  await touch("touchStart", 40);
+  for (const distance of [50, 60, 75, 90, 110]) {
+    await touch("touchMove", distance);
+    await sleep(30);
+  }
+  await touch("touchEnd");
+  let pannedViewport;
+  for (let tries = 0; tries < 20; tries++) {
+    ({ cssVisualViewport: pannedViewport } = await send("Page.getLayoutMetrics", {}));
+    if (pannedViewport.offsetX > 1 && pannedViewport.offsetY > 1) break;
+    await sleep(50);
+  }
+  assert.ok(pannedViewport.scale > 1, JSON.stringify(pannedViewport));
+  assert.ok(pannedViewport.offsetX > 1 && pannedViewport.offsetY > 1, JSON.stringify(pannedViewport));
+  const pannedBefore = await screenshotFrameRects(frames, expected);
+  const panned = (await send("Page.captureScreenshot", {
+    format: "png", fromSurface: true, captureBeyondViewport: false,
+    clip: { x: pannedViewport.pageX, y: pannedViewport.pageY,
+      width: pannedViewport.clientWidth, height: pannedViewport.clientHeight, scale: 1 },
+  })).data;
+  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, ["full_capture"],
+    "a panned, scaled Chrome viewport must not return a zero-based CSS rectangle");
+  assert.deepEqual(pannedBefore.rects, ["full_capture"]);
+  await send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  await send("Emulation.clearDeviceMetricsOverride", {});
   await send("Runtime.evaluate", { expression: "document.querySelector('iframe').style.transform='translateX(15px)'" });
   assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, [[35, 20, 85, 70]]);
   await screenshotFrameRects(frames, expected);
 
   await send("Runtime.evaluate", { expression: "{ const animation = document.querySelector('iframe').animate([{opacity:1},{opacity:0}], 30000); animation.pause(); globalThis.fixtureAnimation = animation; }" });
-  const viewportRect = async () => {
-    const { cssVisualViewport } = await send("Page.getLayoutMetrics", {});
-    return [0, 0, cssVisualViewport.clientWidth, cssVisualViewport.clientHeight];
-  };
-  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, [await viewportRect()]);
+  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, ["full_capture"]);
   await screenshotFrameRects(frames, expected);
   await send("Runtime.evaluate", { expression: `{
     globalThis.fixtureAnimation.cancel();
@@ -165,6 +196,6 @@ test("Chrome masks an animated hidden iframe in an unselected tab and widens mov
   // The screenshot adapter itself never waits for animation-frame callbacks.
   await send("Runtime.evaluate", { expression: "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))", awaitPromise: true });
   await shot(0, 0, 150);
-  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, [await viewportRect()]);
-  await writeFile(fixture, JSON.stringify({ whole, region }));
+  assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, ["full_capture"]);
+  await writeFile(fixture, JSON.stringify({ whole, region, panned, pannedViewport, pannedRects: pannedBefore.rects }));
 });

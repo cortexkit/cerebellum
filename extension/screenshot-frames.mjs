@@ -3,6 +3,7 @@ import { Refusal } from "./errors.mjs";
 
 const GEOMETRY_REMEDY = "Chrome could not verify the bounds of hidden embedded content. Read a text snapshot instead.";
 const unavailable = () => new Refusal("screenshot_not_ready", GEOMETRY_REMEDY);
+const FULL_CAPTURE = "full_capture";
 const ownerNames = new Set(["iframe", "frame", "fencedframe", "portal", "object", "embed"]);
 
 // The isolated world supplies browser getters instead of page wrappers. The
@@ -101,21 +102,11 @@ export async function screenshotFrameRects(frames, expected) {
     }
 
     const boxes = new Map();
-    let wholeViewport;
-    async function viewportBox(root) {
-      if (!wholeViewport) {
-        const { cssVisualViewport: viewport } = await geometry.send(root, "Page.getLayoutMetrics", {});
-        const width = viewport?.clientWidth, height = viewport?.clientHeight;
-        if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) throw unavailable();
-        wholeViewport = [0, 0, width, height, 0, 0, true];
-      }
-      return wholeViewport;
-    }
     async function box(frame) {
       if (!boxes.has(frame.frame_id)) {
         const parent = byId.get(frame.parent_id);
         const parentBox = parent.parent_id ? await box(parent) : [0, 0, 0, 0, 0, 0, false];
-        if (parentBox[6]) return parentBox;
+        if (parentBox === FULL_CAPTURE || parentBox[6]) return parentBox;
         const backendNodeId = ownerIds.get(frame.frame_id);
         const world = await geometry.world(parent);
         const object = await geometry.object(parent, world, backendNodeId);
@@ -130,15 +121,19 @@ export async function screenshotFrameRects(frames, expected) {
           && typeof rect[6] === "boolean" && rect[0] < rect[2] && rect[1] < rect[3];
         // A moving owner can leave both samples. Its contents cannot escape
         // the containing document's frame; if that is the top document, use
-        // the entire viewport. A transformed ancestor also covers its subtree.
+        // the entire captured image, even if panned or cropped. A transformed
+        // ancestor covers its subtree.
         boxes.set(frame.frame_id, moving || !valid
-          ? parent.parent_id ? [...parentBox.slice(0, 6), true] : await viewportBox(parent)
+          ? parent.parent_id ? [...parentBox.slice(0, 6), true] : FULL_CAPTURE
           : [...rect.slice(0, 6).map((edge, index) => edge + parentBox[4 + index % 2]), rect[6]]);
       }
       return boxes.get(frame.frame_id);
     }
     const rects = [];
-    for (const id of hidden) rects.push((await box(byId.get(id))).slice(0, 4));
+    for (const id of hidden) {
+      const bounds = await box(byId.get(id));
+      rects.push(bounds === FULL_CAPTURE ? FULL_CAPTURE : bounds.slice(0, 4));
+    }
     return { rects, mappings };
   } catch (error) {
     frames.screenshotWatch = undefined;

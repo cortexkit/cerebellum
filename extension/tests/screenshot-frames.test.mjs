@@ -24,7 +24,6 @@ function fixture({ complete = true, unknownOwner = false, unverifiable = false, 
           { localName: "iframe", backendNodeId: target.sessionId ? 82 : 81 },
           ...(unknownOwner ? [{ localName: "fencedframe", backendNodeId: 83 }] : []),
         ] };
-        case "Page.getLayoutMetrics": return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
         case "Page.createIsolatedWorld": {
           if (animatedChild) assert.notEqual(params.frameId, "child", "animation inside the hidden document is irrelevant");
           return { executionContextId: 44 };
@@ -59,8 +58,8 @@ test("screenshot geometry refuses incomplete, changed, or unverifiable frames", 
   await assert.rejects(screenshotFrameRects(fixture(), { ...expected, frames: [["root", "r"]] }), { reason: "screenshot_not_ready" });
 });
 
-test("moving owners use the enclosing frame or viewport instead of refusing", async () => {
-  assert.deepEqual((await screenshotFrameRects(fixture({ animatedOwner: "81" }), expected)).rects, [[0, 0, 800, 600]]);
+test("moving owners use the enclosing frame or entire capture instead of refusing", async () => {
+  assert.deepEqual((await screenshotFrameRects(fixture({ animatedOwner: "81" }), expected)).rects, ["full_capture"]);
   assert.deepEqual((await screenshotFrameRects(fixture({ animatedOwner: "82" }), expected)).rects, [[10, 20, 200, 300]]);
 });
 

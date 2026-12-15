@@ -35,6 +35,10 @@ handed tab or one of its popups. For that brief window a new
 tab you open from any of those hosts can be affected too. The popup rules stay
 armed after the debugger detaches, for about five seconds from the agent's
 last input. That covers delayed popups while Chrome still recognizes the input.
+Some blocks are not reported in the action reply: an error during debugger
+teardown can arrive after the reply was decided, and an error between actions
+does not identify which action caused it. Chrome does not identify which rule
+or extension caused a blocked-client error. The session rules still apply.
 The guard does not cover popup requests for which Chrome reports no matching
 initiator. For example, an activated sandboxed frame with an opaque origin can
 escape the host match if its sandbox allows popups. The handed tab's opener, if
@@ -57,8 +61,9 @@ An embedded frame needs its own site's permission for reading or input. Reads
 name an unapproved embedded site in place of its content. Pictures blank those
 frames, including animated content in an unselected tab. If the element
 containing an embedded frame can move, the picture blacks out the containing
-frame or viewport instead. It may still refuse if Chrome cannot match the frame
-or evaluate the capture. Geometry samples are not atomic with a screenshot: a
+frame or the entire capture, even for a panned, zoomed view or a cropped region.
+The screenshot may still be refused if Chrome cannot match the frame or verify
+the capture. Geometry samples are not atomic with a screenshot: a
 page that deliberately moves an embedded frame in sync with the capture can
 still show it. Text reads mask some field values as a help, not a promise: a
 picture can still show them.

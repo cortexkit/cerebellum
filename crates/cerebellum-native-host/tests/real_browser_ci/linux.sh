@@ -72,4 +72,6 @@ if [[ $ID == ubuntu ]]; then
   node --test "$(dirname "$0")/frame-privacy.mjs"
   cargo test --locked -p cerebellum --lib \
     user_browser::tests::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region -- --exact
+  cargo test --locked -p cerebellum --lib \
+    user_browser::tests::frame_privacy::whole_capture_blackout_covers_a_panned_scaled_viewport_and_region -- --exact
 fi

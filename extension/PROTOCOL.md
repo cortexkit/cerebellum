@@ -299,13 +299,16 @@ from the tab's frame inventory, granted hosts and continued document requests.
 The rules allow exact origins, HTTPS domain grants and sites covered by the
 pinned public suffix rules when a public-sites grant applies. Chrome's regex
 size limit forces a conservative bound on DNS label length for public-sites
-rules. Their five-second
-input activation window does not require the debugger to stay attached. An
-identical plan can reuse the rules; a different one waits for Chrome to confirm
-removal, or refuses with `navigation_guard_busy` at its deadline.
+rules. Revision 18 removes the DNS root dot from domain match keys, not exact
+grants. The five-second input activation window does not require the debugger
+to stay attached. Reuse requires the same policy and tab and frame inventory,
+including Agent group membership. Otherwise the plan waits for Chrome to
+confirm removal, or refuses with `navigation_guard_busy` at its deadline.
 A Chrome rule block need not report the blocked URL to the extension. When
 Chrome identifies a new navigation target from the guarded tab or a related
-popup, its blocked-client errors can also inform the current plan. The reply
+popup, its blocked-client errors can also inform the current plan. Errors in
+teardown or between plans can go unreported while the rules are still active.
+Chrome does not identify which rule or extension generated such an error. The reply
 reports `navigation_settled`; a detected block instead refuses with
 `navigation_blocked` or, for a covered destination blocked by Chrome,
 `granted_navigation_blocked`, and the target's HTTP(S) `origin`, never its path.
@@ -313,12 +316,15 @@ reports `navigation_settled`; a detected block instead refuses with
 `Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved
 iframe in each hidden branch. The adapter verifies its live frame inventory and
-layout owners, then returns top-viewport CSS rectangles for the named frames.
+layout owners. Under revision 18, `rects` contains one entry per named frame:
+four CSS edges `[left,top,right,bottom]` in the top viewport, or the literal
+string `"full_capture"`.
 Only the documents that contain those owners and their ancestors are checked
 for motion. The before/after geometry reads need no animation-frame callbacks.
 Possible motion widens the mask to the containing frame or to the whole
-viewport. The two frame maps must agree; Cerebellum paints both sets of
-rectangles on the PNG. The adapter does not hide or alter page elements, and a
+capture. The two frame maps must agree. Cerebellum paints both sets of
+rectangles on the PNG, unless either sample requests `"full_capture"`, which
+blacks out the entire PNG in bitmap coordinates. The adapter does not hide or alter page elements, and a
 geometry sample is not atomic with the composited image.
 
 User-browser scroll plans enable focus emulation immediately before

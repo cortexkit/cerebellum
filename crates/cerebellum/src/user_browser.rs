@@ -1315,23 +1315,25 @@ async fn invoke(
 ) -> Result<(Value, Option<bool>), Value> {
     command["version"] = json!(2);
     command["action"] = json!(action);
+    let has_command = |method: &str| {
+        command["commands"]
+            .as_array()
+            .is_some_and(|commands| commands.iter().any(|command| command["method"] == method))
+    };
     // An outdated refusal names the revision this operation needs.
     let (minimum_revision, required_revision) = if command.get("navigation_guard").is_some() {
         (
             revision::NAVIGATION_GUARD_MIN_REVISION,
             revision::NAVIGATION_GUARD_MIN_REVISION,
         )
-    } else if command["commands"].as_array().is_some_and(|commands| {
-        commands
-            .iter()
-            .any(|command| command["method"] == settle::METHOD)
-    }) {
+    } else if has_command(screenshot::FRAME_RECTS) {
+        (
+            revision::FRAME_RECTS_MIN_REVISION,
+            revision::FRAME_RECTS_MIN_REVISION,
+        )
+    } else if has_command(settle::METHOD) {
         (revision::SETTLE_MIN_REVISION, revision::SETTLE_MIN_REVISION)
-    } else if command["commands"].as_array().is_some_and(|commands| {
-        commands
-            .iter()
-            .any(|command| command["method"] == input::NATIVE_SELECT_METHOD)
-    }) {
+    } else if has_command(input::NATIVE_SELECT_METHOD) {
         (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
     } else {
         (MINIMUM_EXTENSION_REVISION, EXTENSION_REVISION)

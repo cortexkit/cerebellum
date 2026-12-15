@@ -23,6 +23,15 @@ function exactOrigins(origins) {
   return [...new Set(origins)].filter(origin => !/[|*^]/.test(origin) && webHost(origin) && new URL(origin).origin === origin);
 }
 
+function dnrCondition(condition) {
+  // Chrome's domain matcher can strip the DNS root dot from observed hosts,
+  // but not from the rule keys. Keep the exact URL filter and grants unchanged.
+  for (const key of ["initiatorDomains", "requestDomains", "excludedInitiatorDomains", "excludedRequestDomains"]) {
+    if (condition[key]) condition[key] = [...new Set(condition[key].map(host => host.replace(/\.$/, "")))];
+  }
+  return condition;
+}
+
 function openedFrom(tab, rootId, byId) {
   const visited = new Set();
   for (let opener = tab.openerTabId; byId.has(opener) && !visited.has(opener); opener = byId.get(opener).openerTabId) {
@@ -46,6 +55,20 @@ export class PopupNavigationRules {
     this.ready.catch(() => {});
   }
 
+  async inventory(tabId, groupId) {
+    const [tabs, frames] = await Promise.all([
+      this.chrome.tabs.query({}), this.chrome.webNavigation.getAllFrames({ tabId }),
+    ]);
+    if (!tabs.some(tab => tab.id === tabId) || !tabs.every(tab => Number.isSafeInteger(tab.id))
+        || !frames?.some(frame => frame.frameId === 0 && typeof frame.url === "string")) throw unavailable();
+    const inGroup = tab => groupId !== undefined && tab.groupId === groupId;
+    const key = JSON.stringify([
+      [...tabs].sort((a, b) => a.id - b.id).map(tab => [tab.id, tab.openerTabId, inGroup(tab)]),
+      [...frames].sort((a, b) => a.frameId - b.frameId).map(frame => [frame.frameId, frame.parentFrameId, frame.documentId, frame.url]),
+    ]);
+    return { tabs, frames, key, inGroup };
+  }
+
   async reserve(tabId, policy, wait = async () => { throw navigationGuardBusy(); }, groupId) {
     // Settle timing doesn't change the restriction applied to requests. Sort
     // the grants so an equivalent plan does not wait behind its own rules.
@@ -55,9 +78,14 @@ export class PopupNavigationRules {
     while (this.active) {
       const current = this.active;
       if (current.key === key && !current.leased && !current.closed && !current.failed) {
-        current.leased = true;
-        clearTimeout(current.expiry);
-        return current;
+        const inventory = await this.inventory(tabId, groupId);
+        // The scope might expire, fail or be leased while Chrome reads the inventory.
+        if (this.active !== current || current.leased || current.closed || current.failed) continue;
+        if (current.inventoryKey === inventory.key) {
+          current.leased = true;
+          clearTimeout(current.expiry);
+          return current;
+        }
       }
       await wait(current.changed.promise);
     }
@@ -96,18 +124,17 @@ class Scope {
 
   arm() {
     return this.arming ??= this.enqueue(async () => {
-      const { chrome, api } = this.owner;
-      const [tabs, frames, existing] = await Promise.all([
-        chrome.tabs.query({}), chrome.webNavigation.getAllFrames({ tabId: this.tabId }), api.getSessionRules(),
+      const { api } = this.owner;
+      const [{ tabs, frames, key, inGroup }, existing] = await Promise.all([
+        this.owner.inventory(this.tabId, this.groupId), api.getSessionRules(),
       ]);
-      if (!tabs.some(tab => tab.id === this.tabId) || !tabs.every(tab => Number.isSafeInteger(tab.id))
-          || !frames?.some(frame => frame.frameId === 0 && typeof frame.url === "string")) throw unavailable();
+      this.inventoryKey = key;
       const byId = new Map(tabs.map(tab => [tab.id, tab]));
       for (const tab of tabs) if (openedFrom(tab, this.tabId, byId)) this.popupTabs.add(tab.id);
       // The handed document can still hold a WindowProxy for its earlier
       // popups. Exempt only pre-existing tabs outside that tree and the Agent group.
       this.excludedTabIds = tabs.filter(tab => tab.id !== this.tabId && !this.popupTabs.has(tab.id)
-        && (this.groupId === undefined || tab.groupId !== this.groupId)).map(tab => tab.id);
+        && !inGroup(tab)).map(tab => tab.id);
       for (const frame of frames) {
         const host = webHost(frame.url);
         if (host) this.hosts.add(host);
@@ -150,9 +177,9 @@ class Scope {
       initiatorDomains: [...this.hosts].sort(), resourceTypes: ["main_frame", "sub_frame"],
       ...(this.excludedTabIds.length ? { excludedTabIds: this.excludedTabIds } : {}),
     };
-    const addRules = [{ id: this.ids[0], priority: 1, action: { type: "block" }, condition },
+    const addRules = [{ id: this.ids[0], priority: 1, action: { type: "block" }, condition: dnrCondition({ ...condition }) },
       ...this.allowsAndExceptions.map((rule, i) => ({ ...rule, id: this.ids[i + 1],
-        condition: { ...condition, ...rule.condition } }))];
+        condition: dnrCondition({ ...condition, ...rule.condition }) }))];
     await this.owner.api.updateSessionRules({ removeRuleIds: this.ids, addRules });
   }
 

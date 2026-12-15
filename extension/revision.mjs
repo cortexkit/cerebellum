@@ -19,6 +19,7 @@
 // Revision 15 samples hidden iframe bounds across screenshot capture.
 // Revision 16 guards popup document requests with Chrome session rules.
 // Revision 17 extends the popup guard and masks hidden frames in background tabs.
+// Revision 18 normalizes popup rule host keys and masks entire captures when needed.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 17;
+export const EXTENSION_REVISION = 18;

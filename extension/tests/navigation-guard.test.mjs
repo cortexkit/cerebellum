@@ -51,6 +51,43 @@ test("the same policy reuses its scope; a different one waits for Chrome to remo
   assert.deepEqual(await chrome.declarativeNetRequest.getSessionRules(), []);
 });
 
+test("a tab joining the Agent group invalidates an otherwise identical rule scope", async t => {
+  const { chrome, tabs } = await setup();
+  const rules = new PopupNavigationRules(chrome, 10_000);
+  t.after(() => rules.active?.close());
+  chrome.tabData.set(3, { id: 3 });
+  const first = await rules.reserve(2, policy, undefined, tabs.group.id);
+  await first.arm();
+  assert.ok((await chrome.declarativeNetRequest.getSessionRules())[0].condition.excludedTabIds.includes(3));
+  first.noteInput();
+  first.release();
+  chrome.tabData.get(3).groupId = tabs.group.id;
+  const second = await rules.reserve(2, policy, async () => first.close(), tabs.group.id);
+  await second.arm();
+  assert.ok(!(await chrome.declarativeNetRequest.getSessionRules())[0].condition.excludedTabIds?.includes(3));
+  assert.notEqual(first, second);
+});
+
+test("a changed frame inventory invalidates an otherwise identical rule scope", async t => {
+  const { chrome } = await setup();
+  const rules = new PopupNavigationRules(chrome, 10_000);
+  t.after(() => rules.active?.close());
+  let childUrl = "https://before.example/frame";
+  chrome.webNavigation.getAllFrames = async () => [
+    { frameId: 0, url: "https://example.com/" }, { frameId: 9, parentFrameId: 0, url: childUrl },
+  ];
+  const first = await rules.reserve(2, policy);
+  await first.arm();
+  first.noteInput();
+  first.release();
+  childUrl = "https://after.example/frame";
+  const second = await rules.reserve(2, policy, async () => first.close());
+  await second.arm();
+  assert.deepEqual((await chrome.declarativeNetRequest.getSessionRules())[0].condition.initiatorDomains,
+    ["after.example", "example.com"]);
+  assert.notEqual(first, second);
+});
+
 test("rule removal retries without releasing the previous scope too early", async () => {
   const { chrome } = await setup();
   const rules = new PopupNavigationRules(chrome);
@@ -116,6 +153,25 @@ test("arm reads initiator hosts from both the page and its current frames", asyn
     const rules = await chrome.declarativeNetRequest.getSessionRules();
     assert.deepEqual(rules[0].condition.initiatorDomains, ["example.com", "iframe.example"]);
   } finally { await scope.close(); }
+});
+
+test("Chrome domain keys omit the DNS root dot without changing exact grants", async t => {
+  const { chrome } = await setup();
+  const origin = "https://intranet.example.";
+  chrome.webNavigation.getAllFrames = async () => [{ frameId: 0, url: `${origin}/root` }];
+  const scope = await new PopupNavigationRules(chrome).reserve(2, {
+    ...policy, origins: [origin], domains: ["trusted.example."],
+    public_sites: { rules: "test", excluded_suffixes: ["local.test."] },
+  });
+  t.after(() => scope.close());
+  await scope.arm();
+  await scope.include("intranet.example");
+  const rules = await chrome.declarativeNetRequest.getSessionRules();
+  for (const rule of rules) assert.deepEqual(rule.condition.initiatorDomains, ["intranet.example", "test", "trusted.example"]);
+  assert.ok(rules.some(rule => rule.condition.urlFilter === `|${origin}/`));
+  assert.ok(rules.some(rule => rule.action.type === "allow" && rule.condition.requestDomains?.includes("trusted.example")));
+  assert.ok(rules.some(rule => rule.action.type === "block" && rule.condition.requestDomains?.includes("local.test")));
+  assert.equal(navigationMatcher({ origins: [origin], domains: [] })(new URL("https://intranet.example/")), false);
 });
 
 test("an earlier popup, its descendants and Agent-group tabs are not exempt", async () => {

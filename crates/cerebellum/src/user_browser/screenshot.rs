@@ -122,7 +122,7 @@ pub(super) async fn capture(
         for read in [&capture.results[0], &capture.results[4]] {
             check_screenshot_viewport(viewport, &read["cssVisualViewport"])?;
         }
-        let rects = masking_rects(&capture.results[1], &capture.results[3], roots.len())?;
+        let mask = screenshot_mask(&capture.results[1], &capture.results[3], roots.len())?;
         // Chrome normally returns PNG data without a CSS rectangle; the bitmap
         // alone cannot prove its offset. If a rectangle is supplied it must
         // describe the requested clip, independent of the PNG's resolution.
@@ -142,11 +142,10 @@ pub(super) async fn capture(
         let (w, h) = (decoded.width_px(), decoded.height_px());
         let fits = fits_model(w, h);
         if fits {
-            let bitmap = if rects.is_empty() {
+            let bitmap = if matches!(&mask, Mask::Rectangles(rects) if rects.is_empty()) {
                 bitmap.to_owned()
             } else {
-                let painted =
-                    paint_png(&decoded, frame, &rects).ok_or_else(geometry_unavailable)?;
+                let painted = paint_png(&decoded, frame, &mask).ok_or_else(geometry_unavailable)?;
                 base64::engine::general_purpose::STANDARD.encode(painted)
             };
             if bitmap.len() <= max_bytes {
@@ -192,33 +191,52 @@ pub(super) async fn capture(
     Ok(reply)
 }
 
-pub(super) fn masking_rects(
-    before: &Value,
-    after: &Value,
-    count: usize,
-) -> Result<Vec<[f64; 4]>, Value> {
-    if before["mappings"] != after["mappings"] {
+#[derive(Debug, PartialEq)]
+pub(super) enum Mask {
+    Rectangles(Vec<[f64; 4]>),
+    FullCapture,
+}
+
+pub(super) fn screenshot_mask(before: &Value, after: &Value, count: usize) -> Result<Mask, Value> {
+    if !before["mappings"].is_array() || before["mappings"] != after["mappings"] {
         return Err(geometry_unavailable());
     }
-    let read = |reply: &Value| {
-        let rects: Vec<[f64; 4]> =
-            serde_json::from_value(reply["rects"].clone()).map_err(|_| geometry_unavailable())?;
-        if rects.len() != count {
-            return Err(geometry_unavailable());
+    let mut full_capture = false;
+    let mut rectangles = Vec::new();
+    // Both samples may cover different pixels. Validate both even if one
+    // already asks to black out the entire image.
+    for reply in [before, after] {
+        let entries = reply["rects"]
+            .as_array()
+            .filter(|entries| entries.len() == count)
+            .ok_or_else(geometry_unavailable)?;
+        for entry in entries {
+            if entry.as_str() == Some("full_capture") {
+                full_capture = true;
+            } else {
+                let [left, top, right, bottom]: [f64; 4] =
+                    serde_json::from_value(entry.clone()).map_err(|_| geometry_unavailable())?;
+                if ![left, top, right, bottom].into_iter().all(f64::is_finite)
+                    || left >= right
+                    || top >= bottom
+                {
+                    return Err(geometry_unavailable());
+                }
+                rectangles.push([left, top, right, bottom]);
+            }
         }
-        Ok(rects)
-    };
-    let mut rectangles = read(before)?;
-    // Both samples may cover different pixels. Paint their union, including
-    // any wider mask chosen by Chrome when the owner could move.
-    rectangles.extend(read(after)?);
-    Ok(rectangles)
+    }
+    Ok(if full_capture {
+        Mask::FullCapture
+    } else {
+        Mask::Rectangles(rectangles)
+    })
 }
 
 fn paint_png(
     png: &crate::coordinate::ValidatedPng,
     frame: crate::coordinate::TransformInputs,
-    rects: &[[f64; 4]],
+    mask: &Mask,
 ) -> Option<Vec<u8>> {
     let mut decoder = png::Decoder::new(png.as_bytes());
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -235,13 +253,19 @@ fn paint_png(
         png::ColorType::Rgba => &[0, 0, 0, 255],
         png::ColorType::Indexed => return None,
     };
-    for &[left, top, right, bottom] in rects {
-        if ![left, top, right, bottom].into_iter().all(f64::is_finite)
-            || left >= right
-            || top >= bottom
-        {
-            return None;
+    let pixels = &mut pixels[..info.buffer_size()];
+    let rects = match mask {
+        Mask::Rectangles(rects) => rects.as_slice(),
+        Mask::FullCapture => {
+            // A whole-capture mask is already in bitmap space, regardless of
+            // the CSS clip's origin, page scale or requested subregion.
+            for pixel in pixels.chunks_exact_mut(color.len()) {
+                pixel.copy_from_slice(color);
+            }
+            &[]
         }
+    };
+    for &[left, top, right, bottom] in rects {
         let x = |p| (p - frame.x_input_css) * f64::from(info.width) / frame.width_input_css;
         let y = |p| (p - frame.y_input_css) * f64::from(info.height) / frame.height_input_css;
         // Round outward and include the shared edge pixel where Chrome's clip
@@ -268,9 +292,7 @@ fn paint_png(
     encoder.set_color(info.color_type);
     encoder.set_depth(info.bit_depth);
     let mut writer = encoder.write_header().ok()?;
-    writer
-        .write_image_data(&pixels[..info.buffer_size()])
-        .ok()?;
+    writer.write_image_data(pixels).ok()?;
     writer.finish().ok()?;
     Some(output)
 }

@@ -100,7 +100,7 @@ struct DoubleState {
     settled: bool,
     attempted_navigation_after_click: Option<String>,
     click_landing: Option<String>,
-    screenshot_viewport: Option<(u32, u32)>,
+    screenshot_metrics: Option<Value>,
     tabs: BTreeMap<String, DoubleTab>,
     commands: Vec<Value>,
     inputs: Vec<String>,
@@ -1164,10 +1164,8 @@ fn execute(
                 json!({"backendNodeId":click_regressions::hit_backend(state.label_hit_fixture, state.hit_backend, command),"frameId":if state.foreign_hit || command["frame_id"] == "foreign" { "foreign" } else { "main" }})
             }
             "Page.getLayoutMetrics" => {
-                if let Some((width, height)) = state.screenshot_viewport {
-                    json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":width,"clientHeight":height,"scale":1},
-                        "cssLayoutViewport":{"clientWidth":width,"clientHeight":height},
-                        "layoutViewport":{"clientWidth":width * 2,"clientHeight":height * 2}})
+                if let Some(metrics) = &state.screenshot_metrics {
+                    metrics.clone()
                 } else if state.clipped_click {
                     json!({"layoutViewport":{"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800},"visualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":1800,"clientWidth":1200,"clientHeight":800,"scale":1},"cssLayoutViewport":{"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400},"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":900,"clientWidth":600,"clientHeight":400,"scale":1}})
                 } else {

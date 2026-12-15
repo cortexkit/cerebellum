@@ -36,13 +36,13 @@ pub(super) fn picture_rects(command: &Value, change: FrameChange, result_index: 
         .map(|frame| {
             assert_eq!(frame, "foreign");
             if change == FrameChange::OwnerMoved && result_index > 1 {
-                [0, 0, 100, 100]
+                json!("full_capture")
             } else {
-                [20, 20, 70, 70]
+                json!([20, 20, 70, 70])
             }
         })
         .collect();
-    json!({"rects": rects})
+    json!({"rects": rects, "mappings":[{"frame_id":"foreign","loader_id":"child"}]})
 }
 
 #[tokio::test]
@@ -50,7 +50,7 @@ async fn old_revision_refuses_before_reading_hidden_frame_rectangles() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
     let tab = fixture.claim(1).await;
-    fixture.state.lock().unwrap().extension_revision = Some(Some(16));
+    fixture.state.lock().unwrap().extension_revision = Some(Some(17));
 
     let (reply, _) = fixture
         .call(
@@ -60,8 +60,8 @@ async fn old_revision_refuses_before_reading_hidden_frame_rectangles() {
         )
         .await;
     assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-    assert_eq!(reply["detail"]["extension_revision"], 16, "{reply}");
-    assert_eq!(reply["detail"]["required_revision"], 17, "{reply}");
+    assert_eq!(reply["detail"]["extension_revision"], 17, "{reply}");
+    assert_eq!(reply["detail"]["required_revision"], 18, "{reply}");
     assert_eq!(reply["input_dispatched"], false, "{reply}");
     assert!(
         reply["remedy"].as_str().unwrap().contains("reload"),
@@ -85,13 +85,48 @@ async fn old_revision_refuses_before_reading_hidden_frame_rectangles() {
     }));
 }
 
+#[tokio::test]
+async fn frame_rects_terminal_reply_needs_the_new_revision() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    fixture.state.lock().unwrap().frame_change = FrameChange::OwnerMoved;
+    let plan = json!({"tab":tab,"commands":[
+        {"method":"Page.getLayoutMetrics","params":{}},
+        {"method":"Page.getLayoutMetrics","params":{}},
+        {"method":"Extension.frameRects","params":{"frames":[],"hidden":["foreign"]}}
+    ]});
+    let cancel = CancelHandle::pending();
+    let execute = || {
+        invoke(
+            &fixture.planes.user_browser,
+            Route {
+                channel: 1,
+                epoch: 1,
+            },
+            &cancel,
+            "cdp",
+            plan.clone(),
+            Some(fixture.epoch),
+        )
+    };
+    let (reply, _) = execute().await.unwrap();
+    assert_eq!(
+        reply["results"][2]["result"]["rects"],
+        json!(["full_capture"])
+    );
+    fixture.state.lock().unwrap().extension_revision = Some(Some(17));
+    let refused = execute().await.unwrap_err();
+    assert_eq!(refused["reason"], "extension_outdated", "{refused}");
+    assert_eq!(refused["detail"]["required_revision"], 18, "{refused}");
+}
+
 #[test]
 fn hidden_frame_paint_covers_both_endpoint_rectangles() {
-    let before = json!({"rects":[[0, 0, 3, 3]]});
-    let after = json!({"rects":[[4, 4, 7, 7]]});
+    let before = json!({"rects":[[0, 0, 3, 3]], "mappings":[]});
+    let after = json!({"rects":[[4, 4, 7, 7]], "mappings":[]});
     assert_eq!(
-        screenshot::masking_rects(&before, &after, 1).unwrap(),
-        [[0., 0., 3., 3.], [4., 4., 7., 7.]]
+        screenshot::screenshot_mask(&before, &after, 1).unwrap(),
+        screenshot::Mask::Rectangles(vec![[0., 0., 3., 3.], [4., 4., 7., 7.]])
     );
 }
 
@@ -101,8 +136,32 @@ fn hidden_frame_paint_refuses_a_document_change_between_geometry_reads() {
         json!({"rects":[[0, 0, 3, 3]], "mappings":[{"frame_id":"foreign","loader_id":"first"}]});
     let after =
         json!({"rects":[[0, 0, 7, 7]], "mappings":[{"frame_id":"foreign","loader_id":"second"}]});
-    let refused = screenshot::masking_rects(&before, &after, 1).unwrap_err();
+    let refused = screenshot::screenshot_mask(&before, &after, 1).unwrap_err();
     assert_eq!(refused["reason"], "screenshot_not_ready", "{refused}");
+}
+
+#[test]
+fn full_capture_marker_does_not_skip_validation_of_either_sample() {
+    let full = json!({"rects":["full_capture"], "mappings":[]});
+    let rect = json!({"rects":[[0, 0, 3, 3]], "mappings":[]});
+    for (before, after) in [(&full, &rect), (&rect, &full)] {
+        assert_eq!(
+            screenshot::screenshot_mask(before, after, 1).unwrap(),
+            screenshot::Mask::FullCapture
+        );
+    }
+    for invalid in [
+        json!({"rects":["full_capture"]}),
+        json!({"rects":["full_capture"], "mappings":[{"frame_id":"changed"}]}),
+        json!({"rects":[], "mappings":[]}),
+        json!({"rects":[null], "mappings":[]}),
+        json!({"rects":[{"full_capture":true}], "mappings":[]}),
+        json!({"rects":[[0,0,3]], "mappings":[]}),
+        json!({"rects":[[0,0,0,3]], "mappings":[]}),
+    ] {
+        let refused = screenshot::screenshot_mask(&full, &invalid, 1).unwrap_err();
+        assert_eq!(refused["reason"], "screenshot_not_ready", "{invalid}");
+    }
 }
 
 #[tokio::test]
@@ -302,7 +361,7 @@ async fn unapproved_frame_pixels_are_blank_in_the_viewport_and_region() {
     {
         let mut state = fixture.state.lock().unwrap();
         state.child_url_override = Some(CHILD_URL.into());
-        state.screenshot_viewport = Some((100, 100));
+        state.screenshot_metrics = Some(image_frames::screenshot_metrics(100, 100));
         state.screenshot_images = [whole_png, region_png, red_png(100)].into();
     }
     let tab = fixture.claim(1).await;
@@ -334,4 +393,54 @@ async fn unapproved_frame_pixels_are_blank_in_the_viewport_and_region() {
     assert_eq!(masked["outcome"], "ok", "{masked}");
     assert_eq!(pixel(&masked, 40, 35), [0, 0, 0]);
     assert_eq!(pixel(&masked, 10, 10), [0, 0, 0]);
+}
+
+#[tokio::test]
+async fn whole_capture_blackout_covers_a_panned_scaled_viewport_and_region() {
+    let fixture = Fixture::new();
+    let inputs = std::env::var_os("CK_FRAME_MASK_FIXTURE")
+        .map(|path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap());
+    let mut metrics = image_frames::screenshot_metrics(100, 100);
+    metrics["cssVisualViewport"] = inputs.as_ref().map_or_else(
+        || json!({"offsetX":25,"offsetY":30,"pageX":25,"pageY":30,"clientWidth":100,"clientHeight":100,"scale":2}),
+        |v| v["pannedViewport"].clone(),
+    );
+    let whole_png = inputs.as_ref().map_or_else(
+        || red_png(100),
+        |v| {
+            assert_eq!(v["pannedRects"], json!(["full_capture"]));
+            let png = v["panned"].as_str().unwrap();
+            assert_ne!(pixel(&json!({"image":{"data_b64":png}}), 20, 20), [0, 0, 0]);
+            png.to_owned()
+        },
+    );
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.child_url_override = Some(CHILD_URL.into());
+        state.screenshot_metrics = Some(metrics);
+        state.frame_change = FrameChange::OwnerMoved;
+        state.screenshot_images = [whole_png, red_png(20)].into();
+    }
+    let tab = fixture.claim(1).await;
+    let (whole, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"screenshot","tab":tab}),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(whole["outcome"], "ok", "{whole}");
+    let (w, h) = (
+        whole["image_width_px"].as_u64().unwrap(),
+        whole["image_height_px"].as_u64().unwrap(),
+    );
+    let (region, _) = fixture.call(1, json!({"browser":"user","action":"screenshot","tab":tab,"snapshot_id":whole["snapshot_id"],"region":{"x":w-20,"y":h-20,"width":20,"height":20}}), "deny").await;
+    for image in [whole, region] {
+        assert_eq!(image["outcome"], "ok", "{image}");
+        let w = image["image_width_px"].as_u64().unwrap() as usize;
+        let h = image["image_height_px"].as_u64().unwrap() as usize;
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            assert_eq!(pixel(&image, x, y), [0, 0, 0], "pixel at {x},{y}");
+        }
+    }
 }
