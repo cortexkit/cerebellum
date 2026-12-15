@@ -62,6 +62,87 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
 }
 
 #[tokio::test]
+async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    for found in [Some(20), Some(22), Some(23), Some(24), Some(25), None] {
+        fixture.state.lock().unwrap().extension_revision = Some(found);
+        let reply = invoke(
+            &fixture.planes.user_browser,
+            Route { channel: 1, epoch: 1 },
+            &CancelHandle::pending(),
+            "cdp",
+            json!({
+                "tab": tab,
+                "navigation_guard": {"origins":["https://example.com"],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true},
+                "commands": [{"method":"Page.navigate","params":{"url":"https://example.com/other"}}]
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            sent(&fixture, "cdp").is_empty(),
+            "the guarded plan reached Dispatch"
+        );
+        assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+        assert_eq!(
+            reply["detail"]["extension_revision"],
+            json!(found),
+            "{reply}"
+        );
+        assert_eq!(
+            reply["detail"]["required_revision"],
+            revision::NAVIGATION_GUARD_MIN_REVISION,
+            "{reply}"
+        );
+        assert_eq!(reply["input_dispatched"], false, "{reply}");
+        assert!(
+            reply["remedy"].as_str().unwrap().contains("reload"),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn revision_eighteen_refuses_a_guarded_input_plan() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    fixture.state.lock().unwrap().extension_revision = Some(Some(18));
+
+    let (reply, _) = fixture
+        .call(
+            1,
+            click(&tab, &snapshot, &reference(&snapshot, "Go")),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+    assert_eq!(reply["detail"]["extension_revision"], 18, "{reply}");
+    assert_eq!(
+        reply["detail"]["required_revision"],
+        revision::NAVIGATION_GUARD_MIN_REVISION,
+        "{reply}"
+    );
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(
+        reply["remedy"].as_str().unwrap().contains("reload"),
+        "{reply}"
+    );
+    let state = fixture.state.lock().unwrap();
+    assert!(state.inputs.is_empty());
+    assert!(
+        state
+            .commands
+            .iter()
+            .all(|plan| plan.get("navigation_guard").is_none()),
+        "no guarded plan may reach Dispatch"
+    );
+    assert_eq!(state.cancels, 1, "the refused attachment must be cancelled");
+}
+
+#[tokio::test]
 async fn the_same_live_click_hit_can_gain_a_credential_or_payment_hazard() {
     for (field, attributes) in [
         ("credential", json!(["type", "password"])),
@@ -206,6 +287,7 @@ pub(super) fn attach_download_reply(
 #[tokio::test]
 async fn click_only_attributes_a_download_to_the_clicked_site_under_the_grant() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().dom_override = Some(super::prompts::no_prompt_dom());
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let request = click(&tab, &snapshot, &reference(&snapshot, "Go"));
@@ -225,7 +307,7 @@ async fn click_only_attributes_a_download_to_the_clicked_site_under_the_grant() 
 async fn cross_origin_download_requires_the_exact_authorized_link_destination() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
-    let mut capture = dom(false, false, false, false);
+    let mut capture = super::prompts::no_prompt_dom();
     capture["nodes"][2] = json!({"nodeId":3,"parentId":2,"backendNodeId":3,"nodeType":1,"nodeName":"A","localName":"a","attributes":["href","https://ungranted.example/attachment?report=one#link"]});
     fixture.state.lock().unwrap().dom_override = Some(capture);
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
@@ -299,6 +381,7 @@ async fn passive_row_descendant_does_not_intercept_but_other_controls_do() {
 #[tokio::test]
 async fn point_in_child_checks_top_screenshot_viewport_and_reports_actual_resize() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
     let tab = fixture.claim(1).await;
     let (image, _) = fixture
         .call(

@@ -1,5 +1,5 @@
-//! Fixed DOM functions pinned by the extension protocol. Native option
-//! selection runs in an isolated world, not in caller Runtime plans.
+//! Fixed DOM functions pinned by the extension protocol. The extension runs
+//! native focus and option selection internally, not in caller Runtime plans.
 //! Never interpolate page or typed text into a declaration; CDP parameters
 //! carry object identities and text separately. Whitespace is part of each digest.
 

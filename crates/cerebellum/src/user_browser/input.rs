@@ -14,7 +14,10 @@ pub(super) async fn input(
     let mut text_attempted = false;
     let result = input_inner(context, tab, action, args, current, &mut text_attempted).await;
     result.map_err(|mut reply| {
-        if action == "type" && !text_attempted && reply["input_dispatched"] == true {
+        if action == "type" && !text_attempted && reply["input_dispatched"] == true
+            && !navigation_guard::is_blocked(&reply)
+            && !(reply["reason"] == "type_focus_not_ready" && reply["outcome"] == "outcome_unknown")
+        {
             // Focus and caret events can affect the page, but they do not send
             // the requested text. Do not discourage a retry as if insertion ran.
             reply["outcome"] = json!("outcome_unknown");
@@ -48,7 +51,7 @@ async fn input_inner(
         return Err(read_again(false));
     }
     let (mut identity, frame, position) = if action == "click_point" {
-        require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
+        revision::require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
         let image = snapshot
             .image
             .as_ref()
@@ -141,12 +144,15 @@ async fn input_inner(
     if let Some(reason) = current.unreadable_frames.get(&frame.frame_id) {
         return Err(reason.refusal());
     }
-    if !current.frames.iter().any(|live| live.same_document(&frame)) {
-        return Err(refusal("frame_changed"));
-    }
+    let live_frame = current
+        .frames
+        .iter()
+        .find(|live| live.same_document(&frame))
+        .ok_or_else(|| refusal("frame_changed"))?;
     // An ungranted frame cannot even be classified for input. A top-level
     // screenshot grant does not authorize acting inside a cross-site frame.
     let input_origin = origin(&frame.origin)?;
+    let peer = context.peer_scope(&input_origin, live_frame.network);
     let requested = if keyboard {
         Severity::new(2, false, false)
     } else {
@@ -156,18 +162,32 @@ async fn input_inner(
         // Classification reads the frame; it does not perform the declared
         // action. Ask for that action only after its hazards are known, so a
         // form submit gets one correctly disclosed higher-risk approval.
-        .authorize(
+        .authorize_with_peer(
             &input_origin,
             Severity::new(authorization::OBSERVE, false, false),
             BTreeSet::new(),
+            peer,
         )
         .await?;
+    let mut classification_commands = flattened_document();
+    if action == "click_point" {
+        classification_commands.splice(
+            0..0,
+            [
+                command("Accessibility.enable", json!({})),
+                command(
+                    "Accessibility.getFullAXTree",
+                    json!({"frameId":frame.frame_id}),
+                ),
+            ],
+        );
+    }
     let observed = context
         .cdp_frame(
             tab,
             Some(snapshot.interaction),
             &frame,
-            flattened_document(),
+            classification_commands,
         )
         .await?;
     let (dom_object, mut classification) = classify_frame_capture(
@@ -177,6 +197,19 @@ async fn input_inner(
         snapshot.interaction,
         "input.classify_flattened_document",
     )?;
+    let sign_in_control = match action {
+        "click" => snapshot
+            .refs
+            .get(args["ref"].as_str().unwrap())
+            .and_then(|shown| shown.role_name.as_ref())
+            .is_some_and(prompts::sign_in_control),
+        "click_point" => observed.results[1]["nodes"]
+            .as_array()
+            .and_then(|nodes| typing::role_name(nodes, classification.activation_backend_node_id))
+            .as_ref()
+            .is_some_and(prompts::sign_in_control),
+        _ => false,
+    };
     let click_destination = (!keyboard)
         .then(|| {
             crate::browser::navigation::click_destination(dom_object, &classification, &frame.url)
@@ -213,10 +246,17 @@ async fn input_inner(
         }
     }
     if key.is_some_and(|key| key.field_refusal(&classification).is_some()) {
-        return Err(type_field_refusal(&classification).expect("sensitive field refusal"));
+        let mut reply = type_field_refusal(&classification).expect("sensitive field refusal");
+        if let Some(person) = prompts::probe(context, tab, current, Some(&read_grant)).await {
+            prompts::add(&mut reply, person);
+        }
+        return Err(reply);
     }
     if action == "type" {
-        if let Some(reply) = type_field_refusal(&classification) {
+        if let Some(mut reply) = type_field_refusal(&classification) {
+            if let Some(person) = prompts::probe(context, tab, current, Some(&read_grant)).await {
+                prompts::add(&mut reply, person);
+            }
             return Err(reply);
         }
         let target = crate::browser::navigation::type_target_from_capture(
@@ -238,6 +278,19 @@ async fn input_inner(
         {
             return Err(refusal("target_not_interactive"));
         }
+    }
+    if action == "click_point" && sign_in_control {
+        // A screenshot has no outline for the existing after-click diff.
+        // Take an authorized baseline so the hint requires an actual comparison.
+        let _ = Box::pin(capture(
+            context,
+            tab,
+            &json!({}),
+            current,
+            (&read_grant).into(),
+            None,
+        ))
+        .await;
     }
     let authorized_action = if action == "click_point" {
         Action::ClickPoint
@@ -291,7 +344,7 @@ async fn input_inner(
         read_grant
     } else {
         context
-            .authorize(&input_origin, severity, hazards.clone())
+            .authorize_with_peer(&input_origin, severity, hazards.clone(), peer)
             .await?
     };
     let mut destination_grants = BTreeMap::new();
@@ -303,6 +356,13 @@ async fn input_inner(
             destination_grants.insert(destination.clone(), grant);
         }
     }
+    let policy = || {
+        context.navigation_policy(
+            severity,
+            &hazards,
+            std::iter::once(&once).chain(destination_grants.values()),
+        )
+    };
     // Resolve explicit new-tab links as a background open instead of letting
     // Chrome activate the page's new target, even briefly.
     if !keyboard {
@@ -329,27 +389,58 @@ async fn input_inner(
                 InputCheck::PreDispatch,
             )
             .await?;
+            prompts::guard_dispatch(context, tab)?;
             let (raw, _) = invoke(
                 context.bridge(),
                 context.route,
                 &context.cancel,
                 "open_tab",
-                json!({"url":url,"opener_tab":tab}),
+                json!({}),
                 Some(context.connection),
             )
             .await?;
             let opened: Claimed = decode("tab_reply", raw)?;
-            if opened.connection_epoch != context.connection {
+            if opened.connection_epoch != context.connection
+                || context.bridge().connected_epoch() != Some(context.connection)
+            {
                 return Err(read_again(false));
             }
-            context
-                .target()
-                .state()
-                .claims
-                .insert(opened.tab.clone(), context.route);
-            return Ok(
-                json!({"browser":"user","outcome":"ok","tab":opened.tab,"connection_epoch":context.connection,"interaction_epoch":opened.interaction_epoch,"input_dispatched":false}),
-            );
+            {
+                let mut state = context.target().state();
+                if state.ended_routes.contains(&context.route)
+                    || state.connection != Some(context.connection)
+                {
+                    return Err(refusal("route_closed"));
+                }
+                state.claims.insert(opened.tab.clone(), context.route);
+                // Chrome's _blank links are openerless by default. Opening a
+                // blank without an opener also lets the guarded first load run
+                // when Chrome cannot yet install a document observer.
+                state.unobserved_blank.insert(opened.tab.clone());
+            }
+            let grant = destination_grants.get(&destination).unwrap_or(&once);
+            let navigated = async {
+                let blank = context.document(&opened.tab).await?;
+                navigate_with_policy(
+                    context,
+                    &opened.tab,
+                    &json!({"url":url}),
+                    &blank,
+                    grant,
+                    policy(),
+                )
+                .await
+            }
+            .await
+            .map_err(|mut reply| {
+                reply["tab"] = json!(opened.tab);
+                reply
+            })?;
+            let mut reply = json!({"browser":"user","outcome":"ok","tab":opened.tab,"connection_epoch":context.connection,"interaction_epoch":navigated["interaction_epoch"],"input_dispatched":false});
+            if let Some(person) = prompts::probe(context, tab, current, Some(&once)).await {
+                prompts::add(&mut reply, person);
+            }
+            return Ok(reply);
         }
     }
     let physical_input = !keyboard && !native_option
@@ -361,20 +452,20 @@ async fn input_inner(
                 Some("number" | "email")
             ));
     if keyboard {
-        require_revision(context, revision::PAINT_INPUT_MIN_REVISION).await?;
+        revision::require_revision(context, revision::PAINT_INPUT_MIN_REVISION).await?;
     } else if action == "click" && physical_input {
-        require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
+        revision::require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
     }
     if physical_input {
         input_document(context, tab, &snapshot, false).await?;
         // The extension waits for this document's first paint on a focus-only
         // plan. Measure and verify the target after the wait, not before it.
         context
-            .cdp_frame(
+            .cdp_with_navigation_policy(
                 tab,
                 Some(snapshot.interaction),
-                &frame,
-                vec![focus_emulation()],
+                scope_commands(&frame, vec![focus_emulation()]),
+                Some(&policy()),
             )
             .await?;
     }
@@ -391,7 +482,8 @@ async fn input_inner(
         let label = checkable
             .then(|| crate::browser::navigation::checkable_label_from_capture(dom_object, backend))
             .flatten();
-        let measure = |backend| ref_click_position(context, tab, &snapshot, &frame, backend);
+        let measure =
+            |backend| ref_click_position(context, tab, &snapshot, &frame, backend, policy());
         if let Some(label) = label {
             // Measure the label, but keep the input's identity and authorization.
             // The final hit must still classify to that same control.
@@ -450,10 +542,11 @@ async fn input_inner(
     let mut download = None;
     let mut after_focus = false;
     let mut selected = None;
+    let mut settled = false;
     let mut steps = steps.into_iter();
     while let Some(mut step) = steps.next() {
         let just_focused = std::mem::take(&mut after_focus);
-        if !context.granted(&input_origin, severity, &hazards, Some(&once))
+        if !context.granted_with_peer(&input_origin, severity, &hazards, Some(&once), peer)
             || destinations.iter().flatten().any(|destination| {
                 !context.granted(
                     destination,
@@ -488,9 +581,10 @@ async fn input_inner(
                 return Err(prior_input(reply, dispatched));
             }
             let original = snapshot.refs.get(args["ref"].as_str().unwrap()).unwrap();
-            let Some(replacement) = typing::after_focus(context, tab, &snapshot, original)
-                .await
-                .map_err(|reply| prior_input(reply, dispatched))?
+            let Some(replacement) =
+                typing::after_focus(context, tab, &snapshot, original, &policy())
+                    .await
+                    .map_err(|reply| prior_input(reply, dispatched))?
             else {
                 return Err(prior_input(reply, dispatched));
             };
@@ -521,7 +615,7 @@ async fn input_inner(
             .await
             .map_err(|reply| prior_input(reply, dispatched))?;
         }
-        let commands = if native_option {
+        let mut commands = if native_option {
             vec![step]
         } else if action == "type" && step["method"] == "Runtime.callFunctionOn" {
             if args["clear_first"] != true
@@ -554,23 +648,11 @@ async fn input_inner(
         } else {
             let keypress = key.is_some() && step["method"] == "Input.dispatchKeyEvent";
             if (action == "type" && step["method"] == "Input.insertText") || keypress {
-                let focused = context
-                    .cdp_frame(
-                        tab,
-                        Some(snapshot.interaction),
-                        &frame,
-                        runtime_plan(&identity, functions::HAS_FOCUS),
-                    )
+                // Focus emulation can run page handlers. Reclassify after this
+                // preparation; only the extension's in-plan check can authorize input.
+                typing::confirm_focus(context, tab, &snapshot, &frame, &identity, &policy())
                     .await
                     .map_err(|reply| prior_input(reply, dispatched))?;
-                if focused
-                    .results
-                    .last()
-                    .and_then(|result| result.pointer("/result/value"))
-                    != Some(&json!(true))
-                {
-                    return Err(prior_input(refusal("type_focus_not_ready"), dispatched));
-                }
                 verify_input(
                     context,
                     tab,
@@ -594,16 +676,30 @@ async fn input_inner(
             }
             commands
         };
+        for step in &mut commands {
+            if step["method"] == "Input.insertText"
+                || step["method"] == "Input.dispatchKeyEvent" && step["params"]["type"] == "keyDown"
+            {
+                step["params"]["focusBackendNodeId"] = json!(identity.backend_node_id);
+            }
+        }
         let is_focus = keyboard
             && commands
                 .iter()
                 .any(|command| command["method"] == "DOM.focus");
-        *text_attempted |= commands
+        let inserts_text = commands
             .iter()
             .any(|command| command["method"] == "Input.insertText");
         let outcome = context
-            .cdp_frame(tab, Some(snapshot.interaction), &frame, commands)
+            .cdp_with_navigation_policy(
+                tab,
+                Some(snapshot.interaction),
+                scope_commands(&frame, commands),
+                Some(&policy()),
+            )
             .await;
+        *text_attempted |= inserts_text
+            && !matches!(&outcome, Err(reply) if reply["reason"] == "type_focus_not_ready" && reply["input_dispatched"] == false);
         match outcome {
             Ok(result) => {
                 if result
@@ -641,15 +737,23 @@ async fn input_inner(
                     }
                 }
                 dispatched = true;
+                settled = result.navigation_settled;
                 after_focus = is_focus;
                 popup |= result.popup;
                 download = result.download.or(download);
             }
             Err(mut reply) => {
-                if dispatched {
-                    reply["input_dispatched"] = json!(true);
+                if reply["reason"] == "type_focus_not_ready" && reply["input_dispatched"] == true {
+                    // This plan sent keyboard input, but its focus readback
+                    // could not confirm the intended recipient.
+                    reply["outcome"] = json!("outcome_unknown");
+                    reply["remedy"] = json!(if action == "type" && !*text_attempted {
+                        "Sent, but not confirmed. The caret keys may have gone elsewhere. The requested text was not sent. Take a fresh read before retrying."
+                    } else {
+                        "Sent, but not confirmed. Keyboard input may have gone elsewhere. Do not repeat this action; take a fresh read."
+                    });
                 }
-                return Err(reply);
+                return Err(prior_input(reply, dispatched));
             }
         }
     }
@@ -668,40 +772,48 @@ async fn input_inner(
                 current,
                 &once,
                 &destination_grants,
+                settled,
                 &mut reply,
             ))
             .await;
         }
         return Err(reply);
     }
-    let landing_origin = landed
-        .frames
-        .iter()
-        .find(|live| live.frame_id == frame.frame_id)
-        .map(|live| live.origin.clone())
-        .unwrap_or_else(|| "null".into());
-    let landing_allowed = |origin: &str| {
-        context.granted(
+    let landing_allowed = |origin: &str, peer| {
+        context.granted_with_peer(
             origin,
             Severity::new(1, false, false),
             &BTreeSet::new(),
             Some(&once),
-        ) || context.granted(
+            peer,
+        ) || context.granted_with_peer(
             origin,
             Severity::new(1, false, false),
             &BTreeSet::new(),
             destination_grants.get(origin),
+            peer,
         )
     };
     // Acting inside a child does not revisit the unchanged top page. A real
     // top-page navigation, or a child redirect, still needs its landing grant.
-    if !landing_allowed(&landing_origin)
-        || (landed.committed != current.committed
-            && !landing_allowed(&origin(&landed.committed.url)?))
-    {
-        let mut reply = refusal("landing_site_not_authorized");
-        reply["input_dispatched"] = json!(dispatched);
-        return Err(reply);
+    let frame = landed
+        .frames
+        .iter()
+        .find(|live| live.frame_id == frame.frame_id);
+    let site = frame.map_or("null", |live| live.origin.as_str());
+    let peer = context.peer_scope(
+        site,
+        frame.map_or_else(Default::default, |live| live.network),
+    );
+    if !landing_allowed(site, peer) {
+        return Err(prior_input(peer.refusal(), dispatched));
+    }
+    if landed.committed != current.committed {
+        let site = origin(&landed.committed.url)?;
+        let peer = context.peer_scope(&site, landed.root_network());
+        if !landing_allowed(&site, peer) {
+            return Err(prior_input(peer.refusal(), dispatched));
+        }
     }
     let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"input_dispatched":dispatched,"connection_epoch":context.connection,"interaction_epoch":landed.interaction});
     if key.is_some() {
@@ -720,6 +832,7 @@ async fn input_inner(
     if popup {
         reply["popup_activated_briefly"] = json!(true);
     }
+    let downloaded = download.is_some();
     if let Some(download) = download {
         let attributed = origin(&download.url).is_ok_and(|download_origin| {
             let exact = click_destination
@@ -740,36 +853,23 @@ async fn input_inner(
         });
     }
     if dispatched {
-        Box::pin(settle::readback(
+        let unchanged = Box::pin(settle::readback(
             context,
             tab,
             current,
             &once,
             &destination_grants,
+            settled,
             &mut reply,
         ))
         .await;
+        if sign_in_control && unchanged && !popup && !downloaded && !POPUP_SEEN.with(Cell::get) {
+            if let Some(text) = reply["state_text"].as_str() {
+                reply["state_text"] = json!(format!("{text}{}\n", prompts::CLICK_HINT));
+            }
+        }
     }
     Ok(reply)
-}
-
-async fn require_revision(context: &Context<'_>, required: u64) -> Result<(), Value> {
-    // The following plans are bound to this same bridge connection. A reload
-    // between this read and input cannot substitute an older extension.
-    let (status, _) = invoke(
-        context.bridge(),
-        context.route,
-        &context.cancel,
-        "status",
-        json!({}),
-        Some(context.connection),
-    )
-    .await?;
-    let found = status["extension_revision"].as_u64();
-    if !found.is_some_and(|revision| revision >= required) {
-        return Err(extension_revision_mismatch(found, Some(false), required));
-    }
-    Ok(())
 }
 
 fn download_url_matches(declared: &str, observed: &str) -> bool {
@@ -780,7 +880,7 @@ fn download_url_matches(declared: &str, observed: &str) -> bool {
     request_url(declared).is_some_and(|declared| request_url(observed) == Some(declared))
 }
 
-fn focus_emulation() -> Value {
+pub(super) fn focus_emulation() -> Value {
     command(
         "Emulation.setFocusEmulationEnabled",
         json!({"enabled":true}),
@@ -793,23 +893,27 @@ async fn ref_click_position(
     snapshot: &Snapshot,
     frame: &FrameDocument,
     backend: u64,
+    policy: navigation_guard::Policy,
 ) -> Result<(f64, f64), Value> {
     // Measure after scrolling, through the same debugger session that will
     // send the input; the snapshot's old geometry does not describe the point
     // where Chrome will send it.
     let quad = context
-        .cdp_frame(
+        .cdp_with_navigation_policy(
             tab,
             Some(snapshot.interaction),
-            frame,
-            vec![
-                command(
-                    "DOM.scrollIntoViewIfNeeded",
-                    json!({"backendNodeId":backend}),
-                ),
-                command("Page.getLayoutMetrics", json!({})),
-                command("DOM.getContentQuads", json!({"backendNodeId":backend})),
-            ],
+            scope_commands(
+                frame,
+                vec![
+                    command(
+                        "DOM.scrollIntoViewIfNeeded",
+                        json!({"backendNodeId":backend}),
+                    ),
+                    command("Page.getLayoutMetrics", json!({})),
+                    command("DOM.getContentQuads", json!({"backendNodeId":backend})),
+                ],
+            ),
+            Some(&policy),
         )
         .await?;
     quad_center(&quad.results[2], &quad.results[1]["cssVisualViewport"])

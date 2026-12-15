@@ -552,6 +552,10 @@ jobs:
         if: ${{ runner.os == 'Windows' && !cancelled() }}
         with:
           python-version: '3.12'
+      - name: Windows Chrome frame privacy and panned touch viewport
+        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        shell: pwsh
+        run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -FramePrivacy
       - name: Windows signed release process boundaries
         if: ${{ runner.os == 'Windows' && !cancelled() }}
         shell: pwsh

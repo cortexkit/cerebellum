@@ -1,4 +1,20 @@
 import { bounded, Refusal } from "./errors.mjs";
+import { HAS_FOCUS } from "./runtime-functions.mjs";
+
+export async function frameHasFocus(frames, { frame, target }, command, backendNodeId) {
+  // Resolve the node in the isolated world so the focus check reads Chrome's
+  // DOM state, not JavaScript wrappers supplied by the page.
+  await frames.send(target, "Runtime.enable");
+  const { executionContextId } = await frames.send(target, "Page.createIsolatedWorld", { frameId: frame.frame_id, worldName: "cerebellum-input-focus" });
+  if (!Number.isSafeInteger(executionContextId) || executionContextId <= 0) return false;
+  const { object } = await frames.send(target, "DOM.resolveNode", { backendNodeId, executionContextId });
+  if (typeof object?.objectId !== "string" || !object.objectId) return false;
+  // Creating the world and resolving the node took several Chrome calls.
+  // Confirm the frame is still the expected document before the final sample.
+  await frames.resolve(command);
+  const reply = await frames.send(target, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: HAS_FOCUS, returnByValue: true });
+  return !reply.exceptionDetails && reply.result?.value === true;
+}
 
 export const FOCUS_EMULATION = "Emulation.setFocusEmulationEnabled";
 export const FRAME_INPUT_METHODS = new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent"]);

@@ -205,9 +205,11 @@ async fn worker_provider_operations_bypass_unsynced_head() {
     )
     .await;
     assert_eq!(browser.header.ty, FrameType::Response);
-    assert_eq!(body(&browser)["outcome"], "consent_unavailable");
-    assert_eq!(body(&browser)["reason"], "worker_head_unavailable");
-    assert_eq!(body(&browser)["detail"]["retryable"], true);
+    let reply = body(&browser);
+    let result = &reply["structuredContent"];
+    assert_eq!(result["outcome"], "consent_unavailable", "{reply}");
+    assert_eq!(result["reason"], "worker_head_unavailable", "{reply}");
+    assert_eq!(result["detail"]["retryable"], true, "{reply}");
     assert_eq!(descriptions.load(Ordering::SeqCst), 1);
 
     let description = exchange(&planes, 9, json!({"name":"role.describe", "arguments":{}})).await;
@@ -585,10 +587,12 @@ fn user_browser_budgets_are_target_specific_and_exhaustive() {
         ("claim_tab", 82_000, 1, 0),
         ("status", 76_000, 1, 0),
         ("close", 76_000, 1, 0),
+        ("present", 82_000, 1, 0),
+        ("resume", 6_000, 0, 0),
         ("snapshot", 128_000, 5, 1),
-        ("screenshot", 112_000, 4, 1),
+        ("screenshot", 122_000, 5, 1),
         ("navigate", 158_000, 5, 1),
-        ("scroll", 108_000, 3, 1),
+        ("scroll", 118_000, 4, 1),
         ("click", 192_000, 9, 3),
         ("click_point", 208_000, 10, 3),
         ("type", 270_000, 15, 1),
@@ -615,13 +619,7 @@ fn user_browser_budgets_are_target_specific_and_exhaustive() {
             "{action}"
         );
     }
-    for action in [
-        "launch",
-        "present",
-        "resume",
-        "import_login",
-        "capture_login",
-    ] {
+    for action in ["launch", "import_login", "capture_login"] {
         assert_eq!(
             budgets::user_browser(action),
             Some(&budgets::USER_UNSUPPORTED)

@@ -7,6 +7,7 @@ export class BrowserEvents {
     this.handoverFailed = handoverFailed;
     this.activeTabs = new Map();
     this.focusedWindow = null;
+    this.removedGroupId = null;
     this.popupSources = new Map();
     this.popupTasks = new Map();
   }
@@ -22,7 +23,10 @@ export class BrowserEvents {
     this.chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
       const groupId = Number.isInteger(tab?.groupId) ? tab.groupId : change.groupId;
       if (!Number.isInteger(groupId)) return;
-      if (groupId !== this.tabs.group?.id) {
+      const inGroup = groupId === this.tabs.group?.id;
+      const knownMember = this.agent.isGroupHintTab(tabId);
+      if (inGroup !== knownMember || ("groupId" in change && (inGroup || knownMember))) this.tabs.membershipHint();
+      if (!inGroup) {
         if (this.tabs.tabs.has(tabId)) this.tabs.adoptionDecision(tabId, "tabs.onUpdated", "withdrawn_from_group");
         this.tabs.withdraw(tabId);
       } else if (!this.tabs.tabs.has(tabId) || this.tabs.adopting.has(tabId)) {
@@ -30,27 +34,52 @@ export class BrowserEvents {
         void this.tabs.adoptMember(tabId, source).catch(error => this.handoverFailed(tabId, error));
       }
     });
-    // Position and group-property events are hints, not membership authority.
-    // Re-read only our recorded group; status also reconciles if no hint arrives.
-    this.chrome.tabs.onMoved.addListener(tabId => {
+    // Events can signal a custody break even if the tab returns before we
+    // reconcile. They never authorize membership or delivery of input.
+    this.chrome.tabs.onMoved.addListener((tabId, { windowId } = {}) => {
+      if (windowId === undefined || windowId === this.tabs.group?.windowId) this.tabs.membershipHint();
       void this.tabs.reconcile("tabs.onMoved").catch(error => this.handoverFailed(tabId, error));
     });
+    this.chrome.tabs.onAttached.addListener((_tabId, { newWindowId }) => {
+      if (newWindowId === this.tabs.group?.windowId) this.tabs.membershipHint();
+    });
+    this.chrome.tabs.onDetached.addListener((_tabId, { oldWindowId }) => {
+      if (oldWindowId === this.tabs.group?.windowId) this.tabs.membershipHint();
+    });
     this.chrome.tabGroups.onUpdated.addListener(group => {
-      if (group.id === this.tabs.group?.id) void this.tabs.reconcile("tabGroups.onUpdated").catch(error => this.handoverFailed(undefined, error));
+      if (group.id !== this.tabs.group?.id) return;
+      this.tabs.membershipHint();
+      void this.tabs.reconcile("tabGroups.onUpdated").catch(error => this.handoverFailed(undefined, error));
+    });
+    this.chrome.tabGroups.onMoved.addListener(group => {
+      if (group.id === this.tabs.group?.id) this.tabs.membershipHint();
+    });
+    this.chrome.tabGroups.onCreated.addListener(group => {
+      const current = this.tabs.group;
+      // Chrome reports moves across windows as removal and creation. A
+      // matching creation invalidates the last membership check but does not
+      // give the extension custody of the group again.
+      const recreated = group.id === this.removedGroupId;
+      if (recreated) this.removedGroupId = null;
+      if (recreated || current && (group.id === current.id || group.windowId === current.windowId)) this.tabs.membershipHint();
     });
     this.chrome.tabs.onRemoved.addListener(tabId => {
+      if (this.agent.isGroupHintTab(tabId)) this.tabs.membershipHint();
       this.tabs.withdraw(tabId);
       for (const [windowId, active] of this.activeTabs) if (active === tabId) this.activeTabs.delete(windowId);
     });
-    this.chrome.tabs.onReplaced.addListener((_addedTabId, removedTabId) => {
+    this.chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
       // Prerender activation can replace a tab without an onRemoved event.
       // Revoke the old identity and its plan before adopting eligible members.
+      if (this.agent.isGroupHintTab(removedTabId) || this.agent.isGroupHintTab(addedTabId)) this.tabs.membershipHint();
       this.tabs.withdraw(removedTabId);
       for (const [windowId, active] of this.activeTabs) if (active === removedTabId) this.activeTabs.delete(windowId);
       void this.tabs.reconcile("tabs.onReplaced").catch(error => this.handoverFailed(removedTabId, error));
     });
     this.chrome.tabGroups.onRemoved.addListener(group => {
       if (group.id !== this.tabs.group?.id) return;
+      this.tabs.membershipHint();
+      this.removedGroupId = group.id;
       for (const tabId of [...this.tabs.tabs.keys()]) this.tabs.withdraw(tabId);
       this.tabs.group = null;
       void this.tabs.save();
@@ -74,7 +103,14 @@ export class BrowserEvents {
         this.focusedWindow = windowId;
       }
     });
+    this.chrome.windows.onRemoved.addListener(windowId => {
+      if (windowId === this.tabs.group?.windowId) this.tabs.membershipHint();
+    });
     this.chrome.tabs.onCreated.addListener(tab => {
+      const group = this.tabs.group;
+      // The creation event may precede Chrome assigning the group ID.
+      const unassigned = !Number.isInteger(tab.groupId) || tab.groupId === -1;
+      if (group && (tab.groupId === group.id || (unassigned && tab.windowId === group.windowId))) this.tabs.membershipHint();
       if (!this.tabs.tabs.has(tab.openerTabId)) return;
       const owner = this.popupOwner(tab.id, tab.openerTabId);
       if (!owner) return;
@@ -87,6 +123,9 @@ export class BrowserEvents {
       if (!owner) return;
       this.notePopup(info.tabId, info.sourceTabId, owner);
       void this.handleCreated(info.tabId);
+    });
+    this.chrome.webNavigation.onTabReplaced.addListener(({ replacedTabId, tabId }) => {
+      if (this.agent.isGroupHintTab(replacedTabId) || this.agent.isGroupHintTab(tabId)) this.tabs.membershipHint();
     });
     this.chrome.webNavigation.onBeforeNavigate.addListener(info => {
       if (!this.tabs.tabs.has(info.tabId)) return;
@@ -121,8 +160,15 @@ export class BrowserEvents {
       for (const state of this.agent.active) {
         if (state.tabId !== source.tabId) continue;
         state.attached = false;
+        if (!state.detaching) {
+          state.cancelled = true;
+          state.cancelWait?.();
+          state.navigationGuard?.cancel();
+        }
+        state.frames?.close();
+        void state.navigationGuard?.close().catch(() => {});
+        state.navigationNetwork?.close();
         this.epochs.endAction(state.actionWindow);
-        if (!state.detaching) state.cancelled = true;
       }
     });
     console.info("Agent group listeners registered: tabs.onUpdated, tabs.onMoved, tabGroups.onUpdated; status reconciliation enabled");
@@ -197,10 +243,10 @@ export class BrowserEvents {
       this.tabs.adoptionDecision(tabId, "popup", "opener_claim_changed");
       return;
     }
-    this.agent.claims.set(tabId, popup.owner);
+    this.agent.claim(tabId, popup.owner);
     await this.epochs.install(tabId);
     if (!ownerStillHoldsOpener()) {
-      if (this.agent.claims.get(tabId) === popup.owner) this.agent.claims.delete(tabId);
+      if (this.agent.claims.get(tabId) === popup.owner) this.agent.dropClaim(tabId);
       this.tabs.adoptionDecision(tabId, "popup", "opener_claim_changed");
       return;
     }

@@ -183,3 +183,102 @@ async fn the_retired_content_v1_name_gets_the_legacy_body() {
         assert_eq!(reply.body.as_slice(), *main_bytes, "{tool}");
     }
 }
+
+#[tokio::test]
+async fn malformed_negotiated_reply_uses_known_good_counted_fallback() {
+    let planes = bound_planes(Some(vec![
+        cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into(),
+    ]))
+    .await;
+    let health_count = || {
+        let mut metrics = serde_json::Map::new();
+        tool_result::add_health_metrics(&mut metrics);
+        metrics["toolResultEncodingFallbacks"].as_u64().unwrap()
+    };
+    let before = health_count();
+    let request = Frame::build_with_version(
+        PROTOCOL_VERSION,
+        FrameType::Request,
+        control_flags(),
+        9,
+        3,
+        7,
+        serde_json::to_vec(&json!({"name":"browser_use","arguments":{"action":"status"}})).unwrap(),
+    )
+    .unwrap();
+    let malformed = Frame::build_with_version(
+        PROTOCOL_VERSION,
+        FrameType::Response,
+        control_flags(),
+        9,
+        3,
+        7,
+        br#"{"content":"#.to_vec(),
+    )
+    .unwrap();
+    let fallback = tool_result::finish_arbitrated_response(&planes, &request, malformed);
+    let result: cortexkit_role_tool_provider::result::ToolResult =
+        serde_json::from_slice(&fallback.body).unwrap();
+    cortexkit_role_tool_provider::result::validate(&result).unwrap();
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["outcome"],
+        "outcome_unknown"
+    );
+    let after = health_count();
+    assert!(after > before, "the fallback was not counted");
+    let report = control::health_report(&planes.health, &planes.routes, Some(&planes));
+    let ModuleControlResponse::HealthCheck {
+        metrics: Some(metrics),
+        ..
+    } = report
+    else {
+        panic!("health report")
+    };
+    assert!(metrics["toolResultEncodingFallbacks"].as_u64().unwrap() >= after);
+}
+
+#[tokio::test]
+async fn invalid_v1_shaped_negotiated_reply_uses_fallback() {
+    use cortexkit_role_tool_provider::result::{validate, ToolResult};
+
+    let planes = bound_planes(Some(vec![
+        cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into(),
+    ]))
+    .await;
+    let request = Frame::build_with_version(
+        PROTOCOL_VERSION,
+        FrameType::Request,
+        control_flags(),
+        9,
+        3,
+        7,
+        serde_json::to_vec(&json!({"name":"browser_use","arguments":{"action":"screenshot"}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut invalid = response(
+        &planes,
+        flat_tools::BROWSER_USE,
+        serde_json::from_slice(CASES[1].1).unwrap(),
+    )
+    .await;
+    let mut body: Value = serde_json::from_slice(&invalid.body).unwrap();
+    let image = body["content"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|part| part["type"] == "image")
+        .unwrap();
+    image["data"] = json!("AB=="); // Nonzero base64 padding bits.
+    let decoded: ToolResult = serde_json::from_value(body.clone()).unwrap();
+    assert!(validate(&decoded).is_err());
+    invalid.body = serde_json::to_vec(&body).unwrap();
+
+    let fallback = tool_result::finish_arbitrated_response(&planes, &request, invalid);
+    let result: ToolResult = serde_json::from_slice(&fallback.body).unwrap();
+    validate(&result).unwrap();
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["outcome"],
+        "outcome_unknown"
+    );
+}

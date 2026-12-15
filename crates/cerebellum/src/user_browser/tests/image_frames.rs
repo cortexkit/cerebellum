@@ -6,13 +6,19 @@ const SCALED: &str = "iVBORw0KGgoAAAANSUhEUgAABdwAAALuAQAAAACcW+nhAAAAoElEQVR42u
 const REGION: &str =
     "iVBORw0KGgoAAAANSUhEUgAAACgAAAAoAQAAAACkhYXAAAAADElEQVR42mNgGFkAAADwAAE4aVpRAAAAAElFTkSuQmCC";
 
+pub(super) fn screenshot_metrics(width: u32, height: u32) -> Value {
+    json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":width,"clientHeight":height,"scale":1},
+        "cssLayoutViewport":{"clientWidth":width,"clientHeight":height},
+        "layoutViewport":{"clientWidth":width * 2,"clientHeight":height * 2}})
+}
+
 #[tokio::test]
 async fn oversized_user_frame_and_a_region_both_hit_the_same_css_point() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     {
         let mut state = fixture.state.lock().unwrap();
-        state.screenshot_viewport = Some((1000, 500));
+        state.screenshot_metrics = Some(screenshot_metrics(1000, 500));
         // Even when Chrome returns a full native bitmap despite the requested
         // clip, no image above the delivered limits leaves the tool.
         state.screenshot_images = [NATIVE.into(), SCALED.into(), REGION.into()].into();
