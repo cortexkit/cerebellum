@@ -755,6 +755,51 @@ fn windows_rebind_pending_cleanup_refuses_an_ancestor_link() {
 }
 
 #[tokio::test]
+async fn windows_rebind_startup_sweep_discards_orphaned_preview_before_deadline() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let expires = save_question_for_restart(&fixture).await;
+    pending::assert_orphan_sweep(&fixture.scratch, expires);
+}
+
+#[tokio::test]
+async fn windows_rebind_admitted_drain_cleans_only_remote_terminal_previews() {
+    use crate::cingulate_client::Reply;
+    use serde_json::json;
+
+    let record = |id, state| {
+        Reply::Result(json!({
+            "elicitation_id": id, "state": state, "answered_choice_id": "allow"
+        }))
+    };
+    let id = "assigned-by-cingulate";
+    for (reply, keep_preview, keep_card) in [
+        (record(id, "pending"), true, true),
+        (record(id, "answered"), true, true),
+        (record("other-card", "withdrawn"), true, true),
+        (Reply::Transport, true, true),
+        (record(id, "expired"), false, true),
+        (record(id, "withdrawn"), false, false),
+        (Reply::Refused("elicitation_not_found"), false, false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.copy_root();
+        save_question_for_restart(&fixture).await;
+        let before = fixture.bytes();
+        pending::assert_remote_cleanup(
+            &fixture.scratch,
+            management(&fixture),
+            reply,
+            keep_preview,
+            keep_card,
+        )
+        .await;
+        assert_eq!(fixture.bytes(), before);
+        assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
+    }
+}
+
+#[tokio::test]
 async fn windows_rebind_retries_a_transient_pending_sharing_violation() {
     let fixture = Fixture::new();
     fixture.copy_root();

@@ -639,6 +639,61 @@ pub(crate) mod fixture {
         assert!(!slot.path().exists());
     }
 
+    pub(crate) fn assert_orphan_sweep(directory: &Path, deadline: u64) {
+        let slot = Store(directory.join(DIRECTORY));
+        let mut cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
+            .load()
+            .unwrap();
+        slot.sweep(deadline - 1, Some(&cards));
+        assert!(
+            slot.path().exists(),
+            "a live matching card protects its preview"
+        );
+        cards[0].applied = true;
+        slot.sweep(deadline - 1, Some(&cards));
+        assert!(
+            !slot.path().exists(),
+            "an applied card no longer protects its preview"
+        );
+    }
+
+    pub(crate) async fn assert_remote_cleanup(
+        directory: &Path,
+        plane: ManagementPlane,
+        reply: Reply,
+        keep_preview: bool,
+        keep_card: bool,
+    ) {
+        let registry = Arc::new(FileRegistryStore::new(
+            directory.join(CINGULATE_RAISED_FILE),
+        ));
+        let peer = ScriptedCingulate::new();
+        peer.report_features(Some(crate::cingulate_client::features::CingulateFeatures {
+            no_expiry: true,
+            ..Default::default()
+        }));
+        peer.then(wire::CONSENT_GET, reply)
+            .then(
+                wire::CONSENT_ANSWERS,
+                Reply::Result(json!({"cursor": 1, "records": []})),
+            )
+            .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+        let desk = ConsentDesk::with_store(Arc::new(peer.clone()), registry);
+        let drain = ConsentDrain::default();
+        let plane = Arc::new(plane);
+        crate::browser_consent::register_rebind_fixture(&drain, &plane);
+        assert_eq!(drain.run(&desk, &live()).await.unwrap().acked, Some(1));
+        assert_eq!(
+            peer.methods(),
+            [wire::CONSENT_GET, wire::CONSENT_ANSWERS, wire::CONSENT_ACK]
+        );
+        assert_eq!(
+            Store(directory.join(DIRECTORY)).path().exists(),
+            keep_preview
+        );
+        assert_eq!(desk.raised("assigned-by-cingulate").is_some(), keep_card);
+    }
+
     pub(crate) fn assert_refusal_retention(directory: &Path, now: u64) {
         use super::refusals::{MAX_REFUSALS, RETENTION_MS};
 

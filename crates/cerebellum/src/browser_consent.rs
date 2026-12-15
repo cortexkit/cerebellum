@@ -535,6 +535,17 @@ pub(crate) fn register(planes: &Planes) {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn register_rebind_fixture(
+    drain: &crate::consent_drain::ConsentDrain,
+    management: &Arc<ManagementPlane>,
+) {
+    drain.register(
+        CardKind::ProfileReidentification,
+        Arc::new(BrowserEffects(Arc::downgrade(management))),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
