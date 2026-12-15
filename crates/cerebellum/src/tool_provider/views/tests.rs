@@ -1,6 +1,6 @@
 use super::*;
 
-mod draft7;
+mod rendering;
 
 // `views.rs` imports the type only where it serves a stored definition; the
 // tests also build one when they regenerate a new pin's check document.
@@ -164,7 +164,7 @@ fn filtered_browser_wait_publication_keeps_historical_pins() {
 }
 
 #[test]
-fn browser_key_view_keeps_the_previous_pin_and_uses_its_own_revision() {
+fn browser_key_view_keeps_the_previous_pin_and_only_key_aware_rows_use_the_key() {
     assert_eq!(
         manifest::sha256_hex(BROWSER_KEYS_PUBLISHED.as_bytes()),
         "d831d2472cb2fda35969506a676d51827f460700dd06e8f5b24d2a36090ca480"
@@ -177,11 +177,9 @@ fn browser_key_view_keeps_the_previous_pin_and_uses_its_own_revision() {
     let served = published();
     for old in existing.keys() {
         let view = &served[old];
-        assert_eq!(view.template_revision, TEMPLATE_REVISION);
         assert_eq!(view.template["row"]["source"], BROWSER_ROW);
     }
     let view = &served[&pin];
-    assert_eq!(view.template_revision, BROWSER_KEYS_TEMPLATE_REVISION);
     assert!(view.template["row"]["source"]
         .as_str()
         .unwrap()
@@ -191,19 +189,31 @@ fn browser_key_view_keeps_the_previous_pin_and_uses_its_own_revision() {
 
 #[test]
 fn retained_views_use_the_new_catalog_at_the_next_revision() {
-    let served = published();
-    for (table, next_revision) in [
-        (PUBLISHED, 8),
-        (POINTER_FRONTING_PUBLISHED, 8),
-        (POINTER_MOVE_SCROLL_PUBLISHED, 8),
-        (BROWSER_FILTERED_WAIT_PUBLISHED, 8),
-        (BROWSER_KEYS_PUBLISHED, 9),
-        (BROWSER_REGIONS_PUBLISHED, 9),
+    let pins = published().into_keys().collect::<Vec<_>>();
+    let request = ViewsRequest::new(pins);
+    let args = json!({"pins": request.pins});
+    let reply: ViewsReply =
+        serde_json::from_value(answer(args.as_object().unwrap()).unwrap()).unwrap();
+    reply.validate_for(&request).unwrap();
+    for table in [
+        PUBLISHED,
+        POINTER_FRONTING_PUBLISHED,
+        POINTER_MOVE_SCROLL_PUBLISHED,
+        BROWSER_FILTERED_WAIT_PUBLISHED,
+        BROWSER_KEYS_PUBLISHED,
+        BROWSER_REGIONS_PUBLISHED,
     ] {
         let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
-        for pin in kept.keys() {
-            let view = &served[pin];
-            assert_eq!(view.template_revision, next_revision, "{pin}");
+        for (pin, entry) in kept {
+            let ViewEntry::Manifest(view) = &reply.views[&pin] else {
+                panic!("retained pin has no view: {pin}");
+            };
+            assert!(view.check_pin(&pin).unwrap(), "{pin}");
+            assert_eq!(view.template_revision, 10, "{pin}");
+            let served = serde_json::to_value(view).unwrap();
+            for field in ["record_schema", "reads", "tool"] {
+                assert_eq!(served[field], entry[field], "{pin} {field}");
+            }
             for profile in ["row", "page"] {
                 assert_eq!(
                     view.template[profile]["catalog"]["digest"], TOOL_CATALOG_DIGEST,
@@ -307,7 +317,7 @@ fn views_embed_exact_template_bytes_and_checked_inputs() {
             }
             _ => unreachable!(),
         };
-        let (templates, revision) = tool_templates(&tool.name, &tool.input_schema);
+        let templates = tool_templates(&tool.name, &tool.input_schema);
         let row = templates["row"]["source"].as_str().unwrap();
         let page = templates["page"]["source"].as_str().unwrap();
         let view = &served[&pin(&tool)];
@@ -319,7 +329,7 @@ fn views_embed_exact_template_bytes_and_checked_inputs() {
             view.template["page"]["source"].as_str().unwrap().as_bytes(),
             page.as_bytes()
         );
-        assert_eq!(view.template_revision, revision);
+        assert_eq!(view.template_revision, TEMPLATE_REVISION);
         let check: Value = serde_json::from_str(check).unwrap();
         assert_eq!(check["input_schema"], tool.input_schema);
         // The published view carries the shipped definition behind its pin,
@@ -363,22 +373,31 @@ fn catalog_tools_without_published_views_resolve_to_unknown() {
 }
 
 #[test]
-fn tool_pages_do_not_show_raw_replies() {
-    for page in [BROWSER_PAGE, COMPUTER_PAGE] {
-        assert!(!page.contains("view.output"));
-    }
-}
-
-#[test]
 fn row_badges_fit_short_slots_at_phone_width() {
     // occipital-check uses eight units per character. Occipital's catalog gives a
     // short Slot twelve digit widths and a badge six units of padding per side.
     let phone_width = 320;
     let slot_width = 12 * 8;
     assert!(slot_width <= phone_width);
-    for row in [BROWSER_ROW, COMPUTER_ROW] {
+    for (row, expected_labels) in [
+        (
+            BROWSER_ROW,
+            &[
+                "Asked you",
+                "Done",
+                "Partial",
+                "Refused",
+                "Sign in",
+                "Unknown",
+            ][..],
+        ),
+        (
+            COMPUTER_ROW,
+            &["Asked you", "Done", "Partial", "Refused", "Unknown"][..],
+        ),
+    ] {
         let badge_source = row
-            .split_once("<Slot width=\"short\">\n{outcome")
+            .split_once("<Slot width=\"short\" needs={outcome}>\n{outcome")
             .expect("outcome uses a short Slot")
             .1
             .split_once("</Slot>")
@@ -400,10 +419,7 @@ fn row_badges_fit_short_slots_at_phone_width() {
             );
         }
         labels.sort_unstable();
-        assert_eq!(
-            labels,
-            ["Asked you", "Done", "Refused", "Signed out", "Unknown"]
-        );
+        assert_eq!(labels, expected_labels);
     }
 }
 
@@ -480,9 +496,9 @@ fn export_checker_inputs() {
         } else {
             "computer"
         };
-        let (templates, revision) = tool_templates(&tool.name, &tool.input_schema);
+        let templates = tool_templates(&tool.name, &tool.input_schema);
         let view = ViewManifest::new(tool_display::schema(), vec![], templates)
-            .with_template_revision(revision)
+            .with_template_revision(TEMPLATE_REVISION)
             .with_tool(ViewTool::new(
                 &tool.name,
                 cortexkit_role_tool_provider::catalog::structural_schema(&tool.input_schema),

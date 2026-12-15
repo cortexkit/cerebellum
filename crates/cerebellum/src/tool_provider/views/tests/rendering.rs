@@ -5,43 +5,6 @@ use occipital_lang::{
 };
 use occipital_registry::view::{check_view, input, row_heights, tool_catalog_digest, view};
 
-const BROWSER_ROW: &str = include_str!("../../../../resources/tool-views/draft7/browser-row.ui");
-const BROWSER_PAGE: &str = include_str!("../../../../resources/tool-views/draft7/browser-page.ui");
-const COMPUTER_ROW: &str = include_str!("../../../../resources/tool-views/draft7/computer-row.ui");
-const COMPUTER_PAGE: &str =
-    include_str!("../../../../resources/tool-views/draft7/computer-page.ui");
-const CATALOG_DIGEST: &str =
-    "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1";
-
-// Build candidates from the kept manifests so the catalog transition replaces
-// only templates. The provider keeps serving the previous catalog until the
-// readers and apps move to the new one.
-fn candidate(mut kept: ViewManifest) -> ViewManifest {
-    let tool = kept.tool.as_ref().unwrap();
-    let (row, page) = match tool.name.as_str() {
-        flat_tools::BROWSER_USE => (BROWSER_ROW, BROWSER_PAGE),
-        flat_tools::COMPUTER_USE => (COMPUTER_ROW, COMPUTER_PAGE),
-        tool => panic!("no draft view for {tool}"),
-    };
-    // Older browser inputs have no key property, so they cannot reference it.
-    let row = if tool.name == flat_tools::BROWSER_USE
-        && tool.input_schema["properties"].get("key").is_some()
-    {
-        std::borrow::Cow::Owned(row.replacen(
-            "input.action == \"press_key\" ? \"Press key\" : ",
-            "input.action == \"press_key\" ? \"Press key: \" + (input.key ?? \"\") : ",
-            1,
-        ))
-    } else {
-        std::borrow::Cow::Borrowed(row)
-    };
-    for (profile, source) in [("row", row.as_ref()), ("page", page)] {
-        kept.template[profile]["source"] = json!(source);
-        kept.template[profile]["catalog"]["digest"] = json!(CATALOG_DIGEST);
-    }
-    kept.with_template_revision(10)
-}
-
 fn browser_samples() -> Vec<Value> {
     let input = json!({"action":"navigate","url":"https://demo:private-password@requested.example.test:8443/private-path?q=private-query#private-fragment"});
     let record = |outcome: &str, reason: Option<&str>| {
@@ -65,6 +28,8 @@ fn browser_samples() -> Vec<Value> {
                "completion":{"outcome":"error","reason":"consent_declined"}}),
         json!({"input":input,"record":record("held",Some("login_handoff")),
                "completion":{"outcome":"success","site":"https://signed-in.example.test"}}),
+        json!({"input":input,"completion":{"outcome":"error","reason":"consent_declined"},
+               "output":"private-page-text"}),
         json!({"input":{"action":"type","text":"private-typed-text"},
                "record":{"plane":"browser","action":"type","outcome":"success","durationMs":55,"queuedMs":0}}),
     ]
@@ -94,6 +59,8 @@ fn computer_samples() -> Vec<Value> {
         json!({"input":input,"record":record("partial",Some("outcome_unknown"))}),
         json!({"input":input,"record":record("held",Some("consent")),
                "completion":{"outcome":"error","reason":"consent_expired"}}),
+        json!({"input":input,"completion":{"outcome":"error","reason":"consent_expired"},
+               "output":"private-screen-text"}),
         json!({"input":{"action":"write_text","text":"private-typed-text","element_id":"element-1"},
                "record":{"plane":"computer","action":"write_text","outcome":"success","durationMs":55,"queuedMs":0}}),
     ]
@@ -103,15 +70,15 @@ fn samples(tool: &str) -> (&'static str, Vec<Value>) {
     match tool {
         flat_tools::BROWSER_USE => ("browser", browser_samples()),
         flat_tools::COMPUTER_USE => ("computer", computer_samples()),
-        _ => panic!("no draft view samples for {tool}"),
+        _ => panic!("no view samples for {tool}"),
     }
 }
 
-fn render(candidate: &ViewManifest, profile: Profile, sample: &Value) -> Vec<Value> {
+fn render(manifest: &ViewManifest, profile: Profile, sample: &Value) -> Vec<Value> {
     let is_page = profile == Profile::ToolPage;
     let slot = if is_page { "page" } else { "row" };
-    let template = &candidate.template[slot];
-    let tool = candidate.tool.as_ref().unwrap();
+    let template = &manifest.template[slot];
+    let tool = manifest.tool.as_ref().unwrap();
     let mut snapshot = json!({
         "call": {
             "phase": "answered", "startedAtMs": null, "finishedAtMs": null,
@@ -137,7 +104,7 @@ fn render(candidate: &ViewManifest, profile: Profile, sample: &Value) -> Vec<Val
         },
         view: HostProjection {
             value: snapshot,
-            schema: view(&candidate.record_schema, profile),
+            schema: view(&manifest.record_schema, profile),
         },
         truncated: false,
         truncated_fields: vec![],
@@ -197,54 +164,36 @@ fn component(node: &TreeNode) -> Value {
 }
 
 #[test]
-fn candidates_replace_only_templates_on_every_kept_pin() {
-    let kept = published();
-    let request = json!({"pins": kept.keys().collect::<Vec<_>>()});
-    let served = answer(request.as_object().unwrap()).unwrap();
-    for (pin, old) in kept {
-        let next = candidate(old.clone());
-        assert!(next.check_pin(&pin).unwrap(), "{pin}");
-        assert!(next.template_revision > old.template_revision, "{pin}");
-        assert_eq!(next.record_schema, old.record_schema, "{pin}");
-        assert_eq!(next.reads, old.reads, "{pin}");
-        assert_eq!(next.tool, old.tool, "{pin}");
-        assert_eq!(served["views"][&pin], serde_json::to_value(&old).unwrap());
-        for profile in ["row", "page"] {
-            assert_ne!(
-                next.template[profile]["source"],
-                old.template[profile]["source"]
-            );
-            assert_ne!(
-                next.template[profile]["catalog"],
-                old.template[profile]["catalog"]
-            );
-        }
-    }
-}
-
-#[test]
-fn candidates_pass_the_registry_and_render_without_private_data() {
-    assert_eq!(tool_catalog_digest(), CATALOG_DIGEST);
-    for (pin, kept) in published() {
-        let next = candidate(kept);
-        let tool = next.tool.as_ref().unwrap();
+fn served_views_pass_the_registry_and_render_without_private_data() {
+    assert_eq!(tool_catalog_digest(), TOOL_CATALOG_DIGEST);
+    for (pin, manifest) in published() {
+        let tool = manifest.tool.as_ref().unwrap();
         let schema = &tool.input_schema;
-        let reports = check_view(&next.template, &next.record_schema, schema).unwrap();
+        let reports = check_view(&manifest.template, &manifest.record_schema, schema).unwrap();
         assert_eq!(reports.len(), 2, "{pin}");
         for report in reports {
             assert!(report.passed(), "{pin}: {report:?}");
         }
 
+        if tool.name == flat_tools::BROWSER_USE && schema["properties"].get("key").is_some() {
+            let sample = json!({"input":{"action":"press_key","key":"enter"}});
+            let row = render(&manifest, Profile::ToolRow, &sample);
+            assert_eq!(
+                row[0]["children"][0]["props"]["title"], "Press key: enter",
+                "{pin}"
+            );
+        }
+
         let (_, samples) = samples(&tool.name);
         let empty = json!({"input": samples[0]["input"]});
-        let page = render(&next, Profile::ToolPage, &empty);
+        let page = render(&manifest, Profile::ToolPage, &empty);
         assert_eq!(page.len(), 1, "{pin}: {page:?}");
         assert_eq!(page[0]["name"], "CardHeader", "{pin}");
 
         for sample in samples {
             let heights = row_heights(
-                &next.template["row"],
-                &next.record_schema,
+                &manifest.template["row"],
+                &manifest.record_schema,
                 schema,
                 &sample["input"],
                 sample.get("record"),
@@ -258,8 +207,8 @@ fn candidates_pass_the_registry_and_render_without_private_data() {
                     height.width
                 );
             }
-            let row = render(&next, Profile::ToolRow, &sample);
-            let page = render(&next, Profile::ToolPage, &sample);
+            let row = render(&manifest, Profile::ToolRow, &sample);
+            let page = render(&manifest, Profile::ToolPage, &sample);
             assert_eq!(row.len(), 1, "{pin}: {row:?}");
             assert_eq!(row[0]["name"], "Slot", "{pin}");
             let header = &row[0]["children"][0];
@@ -267,7 +216,7 @@ fn candidates_pass_the_registry_and_render_without_private_data() {
             assert_eq!(page[0]["name"], "CardHeader", "{pin}");
             let rendered = json!([row, page]).to_string();
             assert!(!rendered.contains("private-"), "{pin}: {rendered}");
-            if sample["record"].is_null() {
+            if sample["record"].is_null() && sample["completion"].is_null() {
                 assert_eq!(page.len(), 2, "{pin}: {page:?}");
                 assert_eq!(page[1]["name"], "ToolText", "{pin}");
                 assert_eq!(page[1]["props"]["text"], sample["output"], "{pin}");
@@ -322,12 +271,11 @@ fn facts(page: &[Value]) -> BTreeMap<&str, &Value> {
 /// schemas. The document name is only an index; use its `pin` to tag samples.
 #[test]
 #[ignore = "explicit fixture generator"]
-fn export_draft7_checker_inputs() {
+fn export_published_checker_inputs() {
     let output = std::env::var_os("CK_TOOL_VIEW_CHECK_OUTPUT").expect("set the output directory");
     let output = std::path::Path::new(&output);
     std::fs::create_dir_all(output).unwrap();
-    for (index, (pin, kept)) in published().into_iter().enumerate() {
-        let view = candidate(kept);
+    for (index, (pin, view)) in published().into_iter().enumerate() {
         let tool = view.tool.as_ref().unwrap();
         let (plane, samples) = samples(&tool.name);
         let rendered = samples
@@ -358,62 +306,4 @@ fn export_draft7_checker_inputs() {
         )
         .unwrap();
     }
-}
-
-fn export_view_answers(
-    output: &std::path::Path,
-    status: &str,
-    views: &BTreeMap<String, ViewManifest>,
-) {
-    for (pin, view) in views {
-        let parsed = SchemaPin::parse(pin).unwrap();
-        let catalog = view.template["row"]["catalog"]["digest"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("sha256:")
-            .unwrap();
-        assert_eq!(
-            view.template["page"]["catalog"]["digest"],
-            format!("sha256:{catalog}")
-        );
-        let arguments = json!({"pins":[pin]});
-        let answer = answer_with_views(arguments.as_object().unwrap(), views).unwrap();
-        let bytes = serde_json::to_vec(&answer).unwrap();
-        let reply: ViewsReply = serde_json::from_slice(&bytes).unwrap();
-        reply
-            .validate_for(&ViewsRequest::new(vec![pin.clone()]))
-            .unwrap();
-        let filename = format!(
-            "tool-views_{status}_catalog-{}_template-revision-{}_{}_{}_semantics-{}.json",
-            &catalog[..8],
-            view.template_revision,
-            parsed.tool,
-            parsed.schema_digest,
-            parsed.semantics
-        );
-        std::fs::write(output.join(filename), bytes).unwrap();
-    }
-}
-
-/// Capture the exact single-pin response bodies through the production reply
-/// handler. The candidate publication set is local to this explicit generator;
-/// normal `tool.views` requests continue to use the currently served set.
-#[test]
-#[ignore = "explicit phone-reader sample generator"]
-fn export_phone_reader_provider_views() {
-    let output = std::env::var_os("CK_PHONE_READER_VIEW_OUTPUT")
-        .map(std::path::PathBuf::from)
-        .expect("set CK_PHONE_READER_VIEW_OUTPUT to an empty capture directory");
-    std::fs::create_dir_all(&output).unwrap();
-    let current = published();
-    let primary = current
-        .iter()
-        .map(|(pin, kept)| (pin.clone(), candidate(kept.clone())))
-        .collect::<BTreeMap<_, _>>();
-    for view in primary.values() {
-        assert_eq!(view.template_revision, 10);
-        assert_eq!(view.template["row"]["catalog"]["digest"], CATALOG_DIGEST);
-    }
-    export_view_answers(&output, "primary", &primary);
-    export_view_answers(&output, "currently-served", &current);
 }

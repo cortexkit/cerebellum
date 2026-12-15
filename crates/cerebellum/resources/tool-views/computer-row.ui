@@ -1,18 +1,18 @@
-export const action = input.action == "read_state" ? "Read app" : input.action == "press_element" || input.action == "press_point" ? "Press" : input.action == "write_text" || input.action == "type" ? "Type" : input.action == "keys" ? "Press keys" : input.action == "takeover_move" ? "Move pointer" : input.action == "takeover_drag" ? "Drag" : input.action == "takeover_scroll" ? "Scroll" : input.action == "wait" ? "Wait" : input.action == "list_apps" ? "List apps" : input.action == "open_app" ? "Open app" : Replace(input.action, "_", " ")
-export const outcome = view.completion.outcome ?? view.record.outcome
-export const reason = view.completion.outcome == null ? view.record.reason : view.completion.reason
-export const target = input.target ?? input.app ?? view.completion.app ?? view.record.app ?? ""
-export const appName = !Contains(target, " ") && Contains(target, ".") ? Last(Split(target, ".")) : target
+export const target = view.completion.app ?? view.record.app ?? (view.record == null && view.completion == null ? input.target ?? input.app : null) ?? ""
 
-<Card appearance="clear" direction="row" gap="s" align="center">
-<TextContent text={action} maxLines={1} />
+export const name = Lower(target) == "com.apple.finder" ? "Finder" : !Contains(target, " ") && Contains(target, ".") ? Last(Split(target, ".")) ?? "" : target
+
+export const outcome = view.completion.outcome ?? view.record.outcome
+
+export const reason = view.completion.outcome == null ? view.record.reason : view.completion.reason
+
 <Slot width="fill">
-<TextContent text={appName} size="small" maxLines={1} />
+<ToolHeader icon="window"
+  title={input.action == "read_state" ? "Read app" : input.action == "press_element" || input.action == "press_point" ? "Press" : input.action == "write_text" || input.action == "type" ? "Type" : input.action == "keys" ? "Press keys" : input.action == "takeover_move" ? "Move pointer" : input.action == "takeover_drag" ? "Drag" : input.action == "takeover_scroll" ? "Scroll" : input.action == "wait" ? "Wait" : input.action == "list_apps" ? "List apps" : input.action == "open_app" ? "Open app" : Replace(input.action ?? "Computer use", "_", " ")}
+  subtitle={name}
+  failed={outcome == "error"}>
+<Slot width="short" needs={outcome}>
+{outcome == "held" ? <Badge text="Asked you" tone="neutral" /> : outcome == "error" ? <Badge text="Refused" tone="danger" /> : outcome == "partial" ? <Badge text={reason == "outcome_unknown" ? "Unknown" : "Partial"} tone="warning" /> : outcome == "success" ? <Badge text="Done" tone="neutral" /> : null}
 </Slot>
-<Slot width="short">
-{outcome == "held" ? <Badge text={reason == "login_handoff" ? "Signed out" : "Asked you"} tone="neutral" /> : outcome == "error" ? <Badge text="Refused" tone="danger" /> : outcome == "partial" ? <Badge text="Unknown" tone="warning" /> : outcome == "success" ? <Badge text="Done" tone="neutral" /> : null}
+</ToolHeader>
 </Slot>
-<Slot width="short">
-{outcome == null && view.call.phase == "running" ? <Elapsed start={view.call.startedAtMs ?? now} /> : view.completion.durationMs == null && view.record.durationMs == null ? null : <TextContent text={FormatDuration(view.completion.durationMs ?? view.record.durationMs ?? 0)} size="small" maxLines={1} />}
-</Slot>
-</Card>

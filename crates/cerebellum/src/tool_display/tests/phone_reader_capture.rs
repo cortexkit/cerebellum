@@ -4,6 +4,10 @@ use crate::event_publish::{
     Kind,
 };
 use crate::journal::call_records::{Begin, ConsentEnding, ScopeIdentity};
+use cortexkit_role_tool_provider::{
+    call::SchemaPin,
+    views::{ViewEntry, ViewsReply, ViewsRequest},
+};
 use std::path::{Path, PathBuf};
 
 const PRIMARY_VIEW_LABEL: &str = "catalog-91c70fc8_template-revision-10";
@@ -31,15 +35,77 @@ fn served_pin(tool_name: &str) -> String {
         _ => panic!("no display capture for {tool_name}"),
     };
     let digest = cortexkit_role_tool_provider::catalog::schema_digest(&tool.schema).unwrap();
-    cortexkit_role_tool_provider::call::SchemaPin::new(tool.name, digest, 1)
-        .encode()
-        .unwrap()
+    SchemaPin::new(tool.name, digest, 1).encode().unwrap()
 }
 
 fn capture_path(output: &Path, prefix: &str, suffix: &str) -> PathBuf {
     output.join(format!(
         "display_primary_{prefix}_{PRIMARY_VIEW_LABEL}_{suffix}.json"
     ))
+}
+
+fn provider_views() -> Vec<(SchemaPin, Vec<u8>)> {
+    tool_provider::view_replies()
+        .into_iter()
+        .map(|(pin, bytes)| {
+            let reply: ViewsReply = serde_json::from_slice(&bytes).unwrap();
+            reply
+                .validate_for(&ViewsRequest::new(vec![pin.clone()]))
+                .unwrap();
+            let ViewEntry::Manifest(view) = &reply.views[&pin] else {
+                panic!("no view for {pin}");
+            };
+            let catalog = view.template["row"]["catalog"]["digest"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("sha256:")
+                .unwrap();
+            assert_eq!(
+                view.template["page"]["catalog"]["digest"],
+                format!("sha256:{catalog}")
+            );
+            assert_eq!(
+                format!(
+                    "catalog-{}_template-revision-{}",
+                    &catalog[..8],
+                    view.template_revision
+                ),
+                PRIMARY_VIEW_LABEL
+            );
+            (SchemaPin::parse(&pin).unwrap(), bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn phone_reader_capture_labels_match_served_views() {
+    let pins: Vec<_> = provider_views()
+        .into_iter()
+        .map(|(pin, _)| pin.encode().unwrap())
+        .collect();
+    for tool in ["browser_use", "computer_use"] {
+        assert!(pins.contains(&served_pin(tool)), "missing view for {tool}");
+    }
+}
+
+/// Capture the exact single-pin responses. Both sample labels now refer to
+/// the same publication: the phone reader's primary views are the served views.
+#[test]
+#[ignore = "explicit phone-reader sample generator"]
+fn export_phone_reader_provider_views() {
+    let output = std::env::var_os("CK_PHONE_READER_VIEW_OUTPUT")
+        .map(PathBuf::from)
+        .expect("set CK_PHONE_READER_VIEW_OUTPUT to an empty capture directory");
+    std::fs::create_dir_all(&output).unwrap();
+    for (pin, bytes) in provider_views() {
+        for label in ["primary", "currently-served"] {
+            let filename = format!(
+                "tool-views_{label}_{PRIMARY_VIEW_LABEL}_{}_{}_semantics-{}.json",
+                pin.tool, pin.schema_digest, pin.semantics
+            );
+            std::fs::write(output.join(filename), &bytes).unwrap();
+        }
+    }
 }
 
 fn contains(bytes: &[u8], text: &str) -> bool {
