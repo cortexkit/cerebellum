@@ -38,7 +38,12 @@ async fn isolated_plane_without_profile_lifecycle_refuses_rebind_without_touchin
     let planes = Planes::new(Arc::new(HealthState::new()));
     let (reply, question) = planes
         .management
-        .open_profile_root_rebind("isolated-rebind-test", true)
+        .open_profile_root_rebind(
+            "isolated-rebind-test",
+            true,
+            #[cfg(windows)]
+            None,
+        )
         .await;
     assert_eq!(reply["outcome"], "internal_failure");
     assert_eq!(reply["stage"], "profile_registry_unavailable");

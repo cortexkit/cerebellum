@@ -77,23 +77,11 @@ fn open_checked_root(root: &Path, create_missing: bool) -> io::Result<HeldManage
         )
     })?;
     let expected = private_directory_descriptor()?;
+    use crate::profile::windows_rebind::descriptor_parts;
     if descriptor_parts(&actual) != descriptor_parts(&expected) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(held)
-}
-
-// Entry order does not affect access here: the protected access list contains
-// only two explicit allow entries, for the profile user and SYSTEM.
-fn descriptor_parts(sddl: &str) -> (&str, Vec<&str>) {
-    let mut parts = sddl.split('(');
-    let prefix = parts.next().unwrap_or_default();
-    let mut aces: Vec<_> = parts.collect();
-    aces.sort_unstable();
-    // Windows can set the automatic inheritance marker even when protection
-    // prevents inheriting any entries. Still require the protection marker and
-    // compare the entries themselves.
-    (prefix.strip_suffix("AI").unwrap_or(prefix), aces)
 }
 
 struct WindowsCaptureFs;

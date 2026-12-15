@@ -374,6 +374,11 @@ pub struct CardLifecycle {
     /// time. Absent from cards raised by older builds, which ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raised_at_ms: Option<u64>,
+    /// Registration order for Windows rebind asks raised in this process.
+    /// Cards restored from disk have no sequence and rank below new asks.
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub(crate) rebind_raise_sequence: Option<u64>,
     /// The answers feed applied this card's answer but has not acknowledged
     /// it yet, so the session's next call reads the feed again to do so.
     /// Absent unless owed; older builds ignore it.
@@ -500,6 +505,8 @@ pub struct FileRegistryStore {
 }
 
 static TEMPORARY_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[cfg(windows)]
+static REBIND_RAISE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl FileRegistryStore {
     /// A registry file at `path`, raising the format floor that governs
@@ -648,6 +655,9 @@ pub enum Apply {
     /// settlement is still acknowledged, so it is not read again, and no
     /// grant is ever made from it.
     NoRecord,
+    /// The flow consumed the answer but refused to perform the approved operation.
+    #[cfg(any(windows, test))]
+    RefusedAtDispatch,
 }
 
 /// What one pass over the answers feed did.
@@ -655,8 +665,7 @@ pub enum Apply {
 pub struct DrainReport {
     /// Settlements applied in this pass, by elicitation id.
     pub applied: Vec<String>,
-    /// Settlements of this session's cards that the flow had no record for
-    /// ([`Apply::NoRecord`]): acknowledged without any effect.
+    /// Settlements of this session's cards acknowledged without any effect.
     pub without_effect: Vec<String>,
     /// Settlements of cards cerebellum did not raise on this session, which
     /// were not applied.
@@ -965,7 +974,7 @@ impl ConsentDesk {
         );
     }
 
-    fn save(&self) -> Result<(), String> {
+    pub(crate) fn save(&self) -> Result<(), String> {
         let _saving = lock(&self.saving);
         prune_finished(&mut lock(&self.registry));
         if !self.readable {
@@ -1366,6 +1375,12 @@ impl DeskSession<'_> {
                         deferred_use: card.kind.single_use()
                             || card.kind == CardKind::UserBrowserSite,
                         raised_at_ms: Some((self.desk.clock)()),
+                        #[cfg(windows)]
+                        rebind_raise_sequence: (card.kind == CardKind::ProfileReidentification)
+                            .then(|| {
+                                REBIND_RAISE_SEQUENCE
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            }),
                         ..Default::default()
                     },
                 },
@@ -1574,6 +1589,16 @@ impl DeskSession<'_> {
         self.record(wire::CONSENT_GET, wire::id_params(elicitation_id))
             .await
             .map_err(|error| Ending::of_refusal(&error))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn delivered_rebind_deadline_ms(&self, card: &CardRequest) -> Option<u64> {
+        let features = super::features::negotiated(self.route.features());
+        let wire_card = card.clone().for_features(features);
+        let duration = wire_card.params.get("expires_in_ms")?.as_u64()?;
+        // Start the local cutoff before sending the request so round-trip
+        // delay cannot extend a finite deadline the person was shown.
+        Some((self.desk.clock)().saturating_add(duration))
     }
 
     /// Withdraw a card cerebellum raised. A card that already settled keeps
@@ -1910,6 +1935,18 @@ impl DeskSession<'_> {
                     // Not acknowledged: the next call reads it again.
                     Err(ApplyFailed(_)) => return Ok(report),
                 };
+                #[cfg(any(windows, test))]
+                let execution = if applied == Apply::RefusedAtDispatch
+                    && record.state == CardState::Answered
+                    && matches!(ending, Ending::Granted { .. })
+                {
+                    Some(ExecutionReport {
+                        execution: Execution::ApprovedNotExecuted,
+                        reason: Some(ExecutionReason::RefusedAtDispatch),
+                    })
+                } else {
+                    execution
+                };
                 if applied == Apply::Applied
                     // A Chrome site card always writes a lasting grant. The
                     // answers feed already recorded it, so a retry must use
@@ -1933,7 +1970,7 @@ impl DeskSession<'_> {
                 {
                     return Ok(report);
                 }
-                if turn_on && record.state == CardState::Answered {
+                if (turn_on || execution.is_some()) && record.state == CardState::Answered {
                     self.retry_reports_for(Some(&card.elicitation_id)).await;
                 }
                 if !turn_on && stored(&card, &ending).is_err() {
@@ -1970,6 +2007,7 @@ impl DeskSession<'_> {
                         card.kind,
                         CardKind::ProfileReidentification | CardKind::StuckProfileClearance
                     )
+                    && applied == Apply::Applied
                     && matches!(ending, Ending::Granted { .. })
                 {
                     let _ =
@@ -1979,6 +2017,10 @@ impl DeskSession<'_> {
                 match applied {
                     Apply::Applied => report.applied.push(card.elicitation_id.clone()),
                     Apply::NoRecord => report.without_effect.push(card.elicitation_id.clone()),
+                    #[cfg(any(windows, test))]
+                    Apply::RefusedAtDispatch => {
+                        report.without_effect.push(card.elicitation_id.clone())
+                    }
                 }
             }
             match page.continuation {

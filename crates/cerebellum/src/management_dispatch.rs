@@ -1120,9 +1120,16 @@ pub(super) async fn handle_management_request_observed(
             )
             .await;
         }
+        #[cfg(windows)]
+        let live = browser_consent::live(facts, planes, channel, epoch).ok();
         let (reply, question) = planes
             .management
-            .open_profile_root_rebind(&facts.identity.conversation_key, true)
+            .open_profile_root_rebind(
+                &facts.identity.conversation_key,
+                true,
+                #[cfg(windows)]
+                live.as_ref(),
+            )
             .await;
         (reply, question, CardKind::ProfileReidentification)
     };

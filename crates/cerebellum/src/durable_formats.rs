@@ -36,6 +36,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::journal::FILL_LOGIN_ENTRY_FORMAT,
         crate::journal::call_records::CALL_RECORD_FORMAT,
         crate::cingulate_client::desk::CINGULATE_RAISED_FORMAT,
+        #[cfg(windows)]
+        crate::management::windows_rebind_pending::FORMAT,
         // Under `browser/`.
         crate::profile::REGISTRY_FORMAT,
         crate::browser_signed_in::SIGNED_IN_FORMAT,
