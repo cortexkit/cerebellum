@@ -162,6 +162,18 @@ pub(super) fn subject(pending: &PendingProfileRootRebind) -> String {
 
 struct Store(PathBuf);
 
+enum TakePreviewError {
+    Unusable,
+    Superseded,
+    Io(io::Error),
+}
+
+impl From<io::Error> for TakePreviewError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 impl Store {
     fn production() -> io::Result<Self> {
         cerebellum_core::journal::journal_data_path(DIRECTORY)
@@ -264,7 +276,7 @@ impl Store {
             .is_ok_and(|entry| entry.is_some_and(|entry| entry.matches(card) && entry.is_live(now)))
     }
 
-    fn take(&self, card: &RaisedCard, now: u64) -> io::Result<Option<SavedPreview>> {
+    fn take(&self, card: &RaisedCard, now: u64) -> Result<SavedPreview, TakePreviewError> {
         self.take_with_wait(card, now, || std::thread::sleep(READ_RETRY_DELAY))
     }
 
@@ -273,10 +285,12 @@ impl Store {
         card: &RaisedCard,
         now: u64,
         mut wait: impl FnMut(),
-    ) -> io::Result<Option<SavedPreview>> {
+    ) -> Result<SavedPreview, TakePreviewError> {
         let _slot = STORE_LOCK.lock().unwrap();
         let held = match self.open(false) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(TakePreviewError::Unusable);
+            }
             result => result?,
         };
         let name = OsStr::new(PREVIEW_FILE);
@@ -291,20 +305,24 @@ impl Store {
             wait();
             read = Self::read(&held);
         }
-        let Some(entry) = read?.filter(|entry| entry.ask_id == card.elicitation_id) else {
-            return Ok(None);
-        };
+        let entry = read?.ok_or(TakePreviewError::Unusable)?;
+        if entry.ask_id != card.elicitation_id {
+            return Err(TakePreviewError::Superseded);
+        }
         if !entry.matches(card) {
             Self::quarantine(&held, name);
-            return Ok(None);
+            return Err(TakePreviewError::Unusable);
         }
         // Consume the approval before changing the registry so normal process
         // recovery does not have to rely on the registry generation changing.
         held.remove_file_no_follow(name)?;
         if !entry.before_deadline(now) {
-            return Err(io::ErrorKind::TimedOut.into());
+            return Err(TakePreviewError::Io(io::ErrorKind::TimedOut.into()));
         }
-        Ok((entry.raised_at_ms <= now).then_some(entry))
+        if entry.raised_at_ms > now {
+            return Err(TakePreviewError::Unusable);
+        }
+        Ok(entry)
     }
 
     fn quarantine(held: &HeldRoot, name: &OsStr) {
@@ -400,7 +418,7 @@ impl ManagementPlane {
     pub(crate) fn settle_saved_windows_rebind(&self, card: &RaisedCard, ending: &Ending) -> Apply {
         match self.saved_windows_rebind_store() {
             Ok(store) => self.settle_windows_rebind_at(&store, card, ending, crate::wall_clock_ms),
-            Err(error) => self.refuse_unusable(card, ending, RebindRefusal::Io(error)),
+            Err(error) => self.refuse_unusable_preview(card, ending, error.into()),
         }
     }
 
@@ -417,9 +435,8 @@ impl ManagementPlane {
             .unwrap()
             .remove(&card.elicitation_id);
         let entry = match pending {
-            Ok(Some(entry)) => entry,
-            Ok(None) => return self.refuse_unusable(card, ending, RebindRefusal::RootUnstable),
-            Err(error) => return self.refuse_unusable(card, ending, RebindRefusal::Io(error)),
+            Ok(entry) => entry,
+            Err(error) => return self.refuse_unusable_preview(card, ending, error),
         };
         let expires_at_ms = entry.expires_at_ms;
         let before_deadline = || expires_at_ms == NO_DEADLINE || now() < expires_at_ms;
@@ -443,12 +460,23 @@ impl ManagementPlane {
             Err(reply) => self.refuse_windows_rebind(card, reply),
         }
     }
-    fn refuse_unusable(&self, card: &RaisedCard, ending: &Ending, refusal: RebindRefusal) -> Apply {
-        if matches!(ending, Ending::Granted { choice_id } if choice_id == "allow") {
-            self.refuse_windows_rebind(card, rebind_refusal_reply(refusal))
-        } else {
-            Apply::NoRecord
+    fn refuse_unusable_preview(
+        &self,
+        card: &RaisedCard,
+        ending: &Ending,
+        error: TakePreviewError,
+    ) -> Apply {
+        if !matches!(ending, Ending::Granted { choice_id } if choice_id == "allow") {
+            return Apply::NoRecord;
         }
+        let refusal = match error {
+            TakePreviewError::Unusable => RebindRefusal::RootUnstable,
+            // Reject this approval without caching a refusal. A retry should
+            // see the other card's result or run preflight.
+            TakePreviewError::Superseded => return Apply::RefusedAtDispatch,
+            TakePreviewError::Io(error) => RebindRefusal::Io(error),
+        };
+        self.refuse_windows_rebind(card, rebind_refusal_reply(refusal))
     }
 }
 
@@ -736,7 +764,7 @@ pub(crate) mod fixture {
         let mut waits = 0;
         let result = slot.take_with_wait(&cards[0], now, || waits += 1);
         assert!(
-            matches!(result, Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+            matches!(result, Err(TakePreviewError::Io(error)) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
         );
         assert_eq!(waits, 3);
         assert!(slot.path().exists());
@@ -746,7 +774,7 @@ pub(crate) mod fixture {
             drop(locked.take());
         });
         assert!(
-            matches!(result, Ok(Some(_))),
+            result.is_ok(),
             "a sharing violation must not cost the approval"
         );
         assert_eq!(waits, 1);

@@ -248,6 +248,8 @@ bound profile::windows_rebind::native::tests::windows_rebind_late_older_allow_pr
 bound profile::windows_rebind::native::tests::windows_rebind_orders_asks_raised_in_the_same_millisecond
 bound profile::windows_rebind::native::tests::windows_rebind_orders_asks_across_a_backward_clock_step
 bound profile::windows_rebind::native::tests::windows_rebind_newer_success_clears_the_older_refusal
+bound profile::windows_rebind::native::tests::windows_rebind_superseded_after_restart_does_not_mask_newer_success
+bound profile::windows_rebind::native::tests::windows_rebind_superseded_after_restart_leaves_cache_empty
 bound profile::windows_rebind::native::tests::windows_rebind_refusal_requires_the_raised_cards_session_and_agent
 bound profile::windows_rebind::native::tests::windows_rebind_refusal_is_cleared_on_conversation_teardown
 bound profile::windows_rebind::native::tests::windows_rebind_scope_end_preserves_another_scopes_shared_label_refusal

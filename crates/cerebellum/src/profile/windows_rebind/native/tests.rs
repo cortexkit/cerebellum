@@ -982,8 +982,8 @@ async fn windows_rebind_no_deadline_card_replaces_older_pending_for_the_root() {
     );
     assert_eq!(fixture.bytes(), before);
     let (reply, question) = open_rebind(&plane, "conversation").await;
-    assert_eq!(reply["reason"], "root_unstable");
-    assert!(question.is_none());
+    assert_eq!(reply["outcome"], "consent_pending");
+    assert!(question.is_some());
     assert_eq!(
         pending::allow_id(&fixture.scratch, &plane, "newer-card", expires + 100_000),
         Apply::Applied
@@ -1049,6 +1049,16 @@ async fn assert_newer_io_refusal(second_raised_at_ms: u64, older_settles_first: 
     let (_, second) = open_rebind(&plane, "conversation").await;
     let second = second.unwrap();
     assert_ne!(first.subject(), second.subject());
+    let before = fixture.bytes();
+    if older_settles_first {
+        // Settle against the older preview after the profile changed, but before
+        // the newer preview replaces it, so the older card records a refusal.
+        assert_eq!(
+            pending::allow_raised(&fixture.scratch, &plane, &older, 1002),
+            Apply::RefusedAtDispatch
+        );
+        assert!(plane.has_windows_rebind_refusals(pending::live().session()));
+    }
     let newer =
         pending::raise_at(&fixture.scratch, &second, "newer-card", second_raised_at_ms).await;
 
@@ -1062,15 +1072,13 @@ async fn assert_newer_io_refusal(second_raised_at_ms: u64, older_settles_first: 
     );
     let linked_log = fixture.scratch.join("linked-log");
     fs::hard_link(fixture.restored.join(log_name), &linked_log).unwrap();
-    let before = fixture.bytes();
-    let order = if older_settles_first {
-        [&older, &newer]
-    } else {
-        [&newer, &older]
-    };
-    for (card, now) in order.into_iter().zip([1002, 1003]) {
+    assert_eq!(
+        pending::allow_raised(&fixture.scratch, &plane, &newer, 1003),
+        Apply::RefusedAtDispatch
+    );
+    if !older_settles_first {
         assert_eq!(
-            pending::allow_raised(&fixture.scratch, &plane, card, now),
+            pending::allow_raised(&fixture.scratch, &plane, &older, 1004),
             Apply::RefusedAtDispatch
         );
     }
@@ -1100,7 +1108,6 @@ async fn windows_rebind_newer_success_clears_the_older_refusal() {
     let (_, second) = open_rebind(&plane, "conversation").await;
     let second = second.unwrap();
     assert_ne!(first.subject(), second.subject());
-    let newer = pending::raise_at(&fixture.scratch, &second, "newer-card", 1001).await;
 
     let before = fixture.bytes();
     assert_eq!(
@@ -1108,6 +1115,9 @@ async fn windows_rebind_newer_success_clears_the_older_refusal() {
         Apply::RefusedAtDispatch
     );
     assert_eq!(fixture.bytes(), before);
+    assert!(plane.has_windows_rebind_refusals(pending::live().session()));
+
+    let newer = pending::raise_at(&fixture.scratch, &second, "newer-card", 1001).await;
     assert_eq!(
         pending::allow_raised(&fixture.scratch, &plane, &newer, 1003),
         Apply::Applied
@@ -1125,6 +1135,62 @@ async fn windows_rebind_newer_success_clears_the_older_refusal() {
     let (reply, question) = open_rebind(&plane, "conversation").await;
     assert_eq!(reply["outcome"], "rebind_not_needed");
     assert!(question.is_none());
+}
+
+async fn restart_with_superseded_rebind() -> (Fixture, ManagementPlane) {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let plane = management(&fixture);
+    let (_, older) = open_rebind(&plane, "conversation").await;
+    let older = older.unwrap();
+    pending::save_as(&fixture.scratch, &older, "older-card", 1000, None);
+
+    replace_first_profile(&fixture, &fixture.open());
+    let (_, newer) = open_rebind(&plane, "conversation").await;
+    let newer = newer.unwrap();
+    assert_ne!(older.subject(), newer.subject());
+    pending::save_as(&fixture.scratch, &newer, "newer-card", 1001, None);
+    drop(plane);
+
+    let restarted = management(&fixture);
+    assert_eq!(restarted.profile_root_rebind_pending_count().await, 0);
+    (fixture, restarted)
+}
+
+#[tokio::test]
+async fn windows_rebind_superseded_after_restart_does_not_mask_newer_success() {
+    let (fixture, restarted) = restart_with_superseded_rebind().await;
+    assert_eq!(
+        pending::allow_id(&fixture.scratch, &restarted, "older-card", 1002),
+        Apply::RefusedAtDispatch
+    );
+    assert_eq!(
+        pending::allow_id(&fixture.scratch, &restarted, "newer-card", 1003),
+        Apply::Applied
+    );
+
+    let (reply, question) = open_rebind(&restarted, "conversation").await;
+    assert_eq!(reply["outcome"], "rebind_not_needed", "{reply}");
+    assert!(question.is_none());
+}
+
+#[tokio::test]
+async fn windows_rebind_superseded_after_restart_leaves_cache_empty() {
+    let (fixture, restarted) = restart_with_superseded_rebind().await;
+    let before = fixture.bytes();
+    assert_eq!(
+        pending::allow_id(&fixture.scratch, &restarted, "older-card", 1002),
+        Apply::RefusedAtDispatch
+    );
+    assert_eq!(fixture.bytes(), before);
+    assert!(
+        !restarted.has_windows_rebind_refusals(pending::live().session()),
+        "the older approval must not leave a cache entry while the newer card is unanswered"
+    );
+
+    let (reply, question) = open_rebind(&restarted, "conversation").await;
+    assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+    assert!(question.is_some());
 }
 
 async fn seed_deadline_refusal(
