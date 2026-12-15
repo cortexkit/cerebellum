@@ -1,4 +1,4 @@
-use super::{account_directories, DirectoryRefusal, EntryKind};
+use super::{account_directories, is_private_staging_name, DirectoryRefusal, EntryKind};
 use crate::profile::{
     rebind_registry_error, rebind_root_refusal, record_integrity, require_windows_root_path,
     windows_fs, DocumentRootIdentity, DurableRebindElicitation, ProfileRegistry, RebindProvenance,
@@ -340,7 +340,13 @@ impl ProfileRegistry {
         let root = self.windows_rebind_root(&private)?;
         let directory = windows_fs::HeldRoot::open_for_entry_access(root.path(), false)
             .map_err(native_refusal)?;
-        let prefix = format!(".{REGISTRY_FILE}.ck-");
+        self.sweep_held_windows_rebind_staging(&directory)
+    }
+
+    fn sweep_held_windows_rebind_staging(
+        &self,
+        directory: &windows_fs::HeldRoot,
+    ) -> Result<(), RebindRefusal> {
         let entries = directory.entry_readings().map_err(RebindRefusal::Io)?;
         let mut staging = entries
             .into_iter()
@@ -350,17 +356,7 @@ impl ProfileRegistry {
                     && entry
                         .name
                         .to_str()
-                        .and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(".tmp"))
-                        .is_some_and(|suffix| {
-                            (suffix.len() == 32
-                                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                                || suffix.split_once('-').is_some_and(|(pid, sequence)| {
-                                    [pid, sequence].iter().all(|part| {
-                                        !part.is_empty()
-                                            && part.bytes().all(|byte| byte.is_ascii_digit())
-                                    })
-                                })
-                        })
+                        .is_some_and(|name| is_private_staging_name(name, REGISTRY_FILE))
             })
             .peekable();
         if staging.peek().is_none() {
@@ -368,6 +364,11 @@ impl ProfileRegistry {
         }
         // A live rebind holds the same slot from before staging through publish.
         let _slot = self.acquire_rebind_slot_lock()?;
+        // Check the handle that deletion will use, not a new lookup of its path.
+        let held = windows_fs::directory_identity(directory.file()).map_err(native_refusal)?;
+        if held.file != self.root.identity {
+            return Err(RebindRefusal::RootUnstable);
+        }
         for entry in staging {
             let _ = directory.remove_file_no_follow(&entry.name);
         }

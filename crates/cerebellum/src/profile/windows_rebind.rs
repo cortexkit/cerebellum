@@ -67,6 +67,21 @@ pub(crate) use native::descriptor_parts;
 #[cfg(windows)]
 pub use native::WindowsRebindReport;
 
+#[cfg(windows)]
+pub(crate) fn is_private_staging_name(name: &str, target: &str) -> bool {
+    let nonce = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_prefix(target))
+        .and_then(|name| name.strip_prefix(".ck-")?.strip_suffix(".tmp"));
+    // The exclusive writer formats a 128-bit nonce as 32 lowercase hex digits.
+    nonce.is_some_and(|nonce| {
+        nonce.len() == 32
+            && nonce
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 #[cfg(test)]
 mod decision_tests {
     use super::*;

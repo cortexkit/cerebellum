@@ -5,6 +5,7 @@ use super::{
 };
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{Apply, Ending, RaisedCard};
+use crate::profile::windows_rebind::is_private_staging_name;
 use crate::profile::RebindRefusal;
 use crate::windows_launch::data_root::DataRootError;
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
@@ -165,8 +166,9 @@ impl Store {
         if let Ok(entries) = held.entry_readings() {
             for entry in entries {
                 if let Some(name) = entry.name.to_str() {
-                    if (name.starts_with(".preview-") || name.starts_with(".pending.json.ck-"))
-                        && name.ends_with(".tmp")
+                    if !entry.is_directory()
+                        && !entry.is_reparse_point()
+                        && is_private_staging_name(name, PREVIEW_FILE)
                     {
                         let _ = held.remove_file_no_follow(&entry.name);
                     } else if name.strip_suffix(".json").is_some_and(is_digest) {
@@ -602,10 +604,25 @@ pub(crate) mod fixture {
         let cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
             .load()
             .unwrap();
-        let temp = slot.0.join(".preview-orphan.tmp");
+        let temp = slot
+            .0
+            .join(format!(".{PREVIEW_FILE}.ck-{}.tmp", "a".repeat(32)));
         fs::write(&temp, b"unfinished preview").unwrap();
+        let unrelated = [
+            slot.0.join(".preview-orphan.tmp"),
+            slot.0
+                .join(format!(".{PREVIEW_FILE}.ck-operator-notes.tmp")),
+            slot.0
+                .join(format!(".{PREVIEW_FILE}.ck-{}.tmp", "B".repeat(32))),
+        ];
+        for path in &unrelated {
+            fs::write(path, b"not a staging file").unwrap();
+        }
         slot.sweep(deadline - 1, None);
         assert!(!temp.exists());
+        for path in &unrelated {
+            assert_eq!(fs::read(path).unwrap(), b"not a staging file");
+        }
         assert!(
             slot.path().exists(),
             "unknown registry state must not discard a live preview"

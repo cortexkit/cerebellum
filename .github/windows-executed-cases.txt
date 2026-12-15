@@ -252,6 +252,7 @@ bound profile::windows_rebind::native::tests::windows_rebind_retries_a_transient
 bound profile::windows_rebind::native::tests::windows_rebind_startup_sweep_discards_orphaned_preview_before_deadline
 bound profile::windows_rebind::native::tests::windows_rebind_admitted_drain_cleans_only_remote_terminal_previews
 bound profile::windows_rebind::native::tests::windows_rebind_startup_sweeps_only_registry_staging_names
+bound profile::windows_rebind::native::tests::windows_rebind_startup_refuses_a_mismatched_staging_root_handle
 bound profile::windows_rebind::native::tests::windows_rebind_stages_registry_with_a_random_suffix
 bound profile_custody::holder_lock::windows_tests::windows_holder_publication_reconciles_both_ambiguous_renames
 bound profile_custody::holder_lock::windows_tests::windows_custody_pre_intent_stale_break_requires_readable_journal_and_records_basis

@@ -565,17 +565,40 @@ fn windows_rebind_startup_sweeps_only_registry_staging_names() {
     let random = fixture
         .restored
         .join(format!(".{REGISTRY_FILE}.ck-{}.tmp", "f".repeat(32)));
+    let uppercase = fixture
+        .restored
+        .join(format!(".{REGISTRY_FILE}.ck-{}.tmp", "A".repeat(32)));
     let unrelated = fixture
         .restored
         .join(format!(".{REGISTRY_FILE}.ck-unrelated.tmp"));
-    for path in [&legacy, &random, &unrelated] {
+    for path in [&legacy, &random, &uppercase, &unrelated] {
         fs::write(path, b"unfinished").unwrap();
     }
 
     fixture.open().sweep_windows_rebind_staging().unwrap();
-    assert!(!legacy.exists());
     assert!(!random.exists());
+    assert_eq!(fs::read(legacy).unwrap(), b"unfinished");
+    assert_eq!(fs::read(uppercase).unwrap(), b"unfinished");
     assert_eq!(fs::read(unrelated).unwrap(), b"unfinished");
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn windows_rebind_startup_refuses_a_mismatched_staging_root_handle() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let before = fixture.bytes();
+    let staging = fixture
+        .old
+        .join(format!(".{REGISTRY_FILE}.ck-{}.tmp", "a".repeat(32)));
+    fs::write(&staging, b"unrelated root").unwrap();
+    let wrong = windows_fs::HeldRoot::open_for_entry_access(&fixture.old, false).unwrap();
+
+    assert!(matches!(
+        fixture.open().sweep_held_windows_rebind_staging(&wrong),
+        Err(RebindRefusal::RootUnstable)
+    ));
+    assert_eq!(fs::read(staging).unwrap(), b"unrelated root");
     assert_eq!(fixture.bytes(), before);
 }
 
