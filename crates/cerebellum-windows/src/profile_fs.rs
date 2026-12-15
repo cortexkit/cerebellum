@@ -83,25 +83,7 @@ pub fn read_bounded_no_follow(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         OpenError::Io(error) => error,
         _ => invalid(),
     })?;
-    let file = open_relative(
-        root.file(),
-        path.file_name().ok_or_else(invalid)?,
-        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        // Let a writer atomically replace the name, but not write into our snapshot.
-        FILE_SHARE_READ | FILE_SHARE_DELETE,
-        FILE_OPEN,
-        FILE_NON_DIRECTORY_FILE,
-        None,
-    )?;
-    if attributes(&file)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 || file.metadata()?.len() > limit {
-        return Err(invalid());
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(invalid());
-    }
-    Ok(bytes)
+    root.read_bounded_file(path.file_name().ok_or_else(invalid)?, limit)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

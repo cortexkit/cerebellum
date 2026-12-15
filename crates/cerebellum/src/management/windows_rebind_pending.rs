@@ -5,13 +5,11 @@ use crate::cingulate_client::desk::{Apply, Ending, RaisedCard};
 use crate::profile::RebindRefusal;
 use crate::windows_launch::data_root::DataRootError;
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
-use cerebellum_core::private_fs;
-use cerebellum_windows::profile_fs::{read_bounded_no_follow, rename_write_through};
+use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ffi::OsStr;
+use std::io;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 const DIRECTORY: &str = "windows-profile-root-rebind-pending";
@@ -20,7 +18,6 @@ const MAX_PREVIEW_BYTES: u64 = 64 * 1024;
 const NO_DEADLINE: u64 = u64::MAX;
 const PREVIEW_FILE: &str = "pending.json";
 const QUARANTINE_FILE: &str = "pending.quarantined";
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) fn open_refusal(error: DataRootError) -> RebindRefusal {
@@ -89,10 +86,17 @@ impl Store {
         self.0.join(PREVIEW_FILE)
     }
 
-    fn read(&self) -> io::Result<Option<SavedPreview>> {
-        let path = self.path();
+    fn open(&self, create_missing: bool) -> io::Result<HeldRoot> {
+        HeldRoot::open_for_entry_access(&self.0, create_missing).map_err(|error| match error {
+            OpenError::Io(error) => error,
+            other => io::Error::other(format!("pending rebind directory: {other:?}")),
+        })
+    }
+
+    fn read(held: &HeldRoot) -> io::Result<Option<SavedPreview>> {
+        let name = OsStr::new(PREVIEW_FILE);
         let read = (|| {
-            let bytes = read_bounded_no_follow(&path, MAX_PREVIEW_BYTES)?;
+            let bytes = held.read_bounded_file(name, MAX_PREVIEW_BYTES)?;
             let entry: SavedPreview = serde_json::from_slice(&bytes)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             if entry.version != FORMAT.version {
@@ -108,7 +112,7 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => {
                 if error.kind() == io::ErrorKind::InvalidData {
-                    self.quarantine(&path);
+                    Self::quarantine(held, name);
                 }
                 Err(error)
             }
@@ -124,88 +128,78 @@ impl Store {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let _slot = STORE_LOCK.lock().unwrap();
-        private_fs::create_dir_all(&self.0)?;
+        let held = self.open(true)?;
         let path = self.path();
         FormatFloor::governing(&path)
             .raise(FORMAT)
             .map_err(io::Error::other)?;
-        let temporary = self.0.join(format!(
-            ".preview-{}-{}.tmp",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = private_fs::create_new_file(&temporary)?;
-        let result = file.write_all(&bytes).and_then(|()| file.sync_all());
-        drop(file);
-        let result = result.and_then(|()| rename_write_through(&temporary, &path, true));
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-        result
+        held.stage_private_file(OsStr::new(PREVIEW_FILE), &bytes)?
+            .publish()
     }
 
     fn sweep(&self, now: u64, cards: Option<&[RaisedCard]>) {
         let _slot = STORE_LOCK.lock().unwrap();
-        if let Ok(entries) = cerebellum_windows::profile_fs::read_directory_entries(&self.0) {
+        let Ok(held) = self.open(false) else {
+            return;
+        };
+        if let Ok(entries) = held.entry_readings() {
             for entry in entries {
                 if let Some(name) = entry.name.to_str() {
-                    let path = self.0.join(&entry.name);
-                    if name.starts_with(".preview-") && name.ends_with(".tmp") {
-                        let _ = fs::remove_file(path);
+                    if (name.starts_with(".preview-") || name.starts_with(".pending.json.ck-"))
+                        && name.ends_with(".tmp")
+                    {
+                        let _ = held.remove_file_no_follow(&entry.name);
                     } else if name.strip_suffix(".json").is_some_and(|stem| {
                         stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
                     }) {
                         // Former per-card files are not live once the root has one slot.
-                        self.quarantine(&path);
+                        Self::quarantine(&held, &entry.name);
                     }
                 }
             }
         }
-        if let Ok(Some(entry)) = self.read() {
+        if let Ok(Some(entry)) = Self::read(&held) {
             let orphaned = cards.is_some_and(|cards| {
                 !cards
                     .iter()
                     .any(|card| entry.matches(card) && !card.applied && !card.lifecycle.ended)
             });
             if !entry.before_deadline(now) || orphaned {
-                let _ = self.remove();
+                let _ = held.remove_file_no_follow(OsStr::new(PREVIEW_FILE));
             }
         }
     }
 
     fn has_live(&self, card: &RaisedCard, now: u64) -> bool {
         let _slot = STORE_LOCK.lock().unwrap();
-        self.read()
+        self.open(false)
+            .and_then(|held| Self::read(&held))
             .is_ok_and(|entry| entry.is_some_and(|entry| entry.matches(card) && entry.is_live(now)))
     }
 
     fn take(&self, card: &RaisedCard, now: u64) -> io::Result<Option<SavedPreview>> {
         let _slot = STORE_LOCK.lock().unwrap();
-        let Some(entry) = self
-            .read()?
-            .filter(|entry| entry.ask_id == card.elicitation_id)
+        let held = match self.open(false) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let name = OsStr::new(PREVIEW_FILE);
+        let Some(entry) = Self::read(&held)?.filter(|entry| entry.ask_id == card.elicitation_id)
         else {
             return Ok(None);
         };
         if !entry.matches(card) {
-            self.quarantine(&self.path());
+            Self::quarantine(&held, name);
             return Ok(None);
         }
         // Consume the approval before changing the registry so normal process
         // recovery does not have to rely on the registry generation changing.
-        self.remove()?;
+        held.remove_file_no_follow(name)?;
         Ok(entry.is_live(now).then_some(entry))
     }
 
-    fn quarantine(&self, path: &Path) {
-        let _ = rename_write_through(path, &self.0.join(QUARANTINE_FILE), true);
-    }
-
-    fn remove(&self) -> io::Result<()> {
-        match fs::remove_file(self.path()) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
+    fn quarantine(held: &HeldRoot, name: &OsStr) {
+        let _ = held.rename_file_no_follow(name, OsStr::new(QUARANTINE_FILE));
     }
 }
 
@@ -356,7 +350,7 @@ pub(crate) mod fixture {
     };
     use crate::consent_drain::{AppliedSettlement, ConsentDrain, ConsentEffects};
     use serde_json::json;
-    use std::sync::Arc;
+    use std::{fs, path::Path, sync::Arc};
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use subc_protocol::Principal;
 
@@ -470,6 +464,24 @@ pub(crate) mod fixture {
         let slot = Store(directory.join(DIRECTORY));
         assert!(!slot.path().exists());
         assert!(slot.0.join(QUARANTINE_FILE).is_file());
+    }
+
+    pub(crate) fn assert_ancestor_link_is_untouched(directory: &Path) {
+        let target = directory.join("unrelated");
+        fs::create_dir_all(target.join(DIRECTORY)).unwrap();
+        let preview = target.join(DIRECTORY).join(PREVIEW_FILE);
+        fs::write(&preview, b"unrelated").unwrap();
+        let alias = directory.join("alias");
+        std::os::windows::fs::symlink_dir(&target, &alias).unwrap();
+
+        let slot = Store(alias.join(DIRECTORY));
+        assert!(slot
+            .open(false)
+            .and_then(|held| Store::read(&held))
+            .is_err());
+        slot.sweep(0, Some(&[]));
+        assert_eq!(fs::read(&preview).unwrap(), b"unrelated");
+        assert!(!target.join(DIRECTORY).join(QUARANTINE_FILE).exists());
     }
 
     pub(crate) fn assert_startup_sweep(directory: &Path, deadline: u64) {

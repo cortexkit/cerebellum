@@ -716,6 +716,12 @@ async fn windows_rebind_startup_sweep_removes_expired_preview_and_orphan_temp() 
     pending::assert_startup_sweep(&fixture.scratch, expires);
 }
 
+#[test]
+fn windows_rebind_pending_cleanup_refuses_an_ancestor_link() {
+    let fixture = Fixture::new();
+    pending::assert_ancestor_link_is_untouched(&fixture.scratch);
+}
+
 #[tokio::test]
 async fn windows_rebind_no_deadline_card_replaces_older_pending_for_the_root() {
     let fixture = Fixture::new();

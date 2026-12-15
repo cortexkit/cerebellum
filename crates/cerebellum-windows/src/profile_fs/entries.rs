@@ -80,6 +80,61 @@ impl Drop for StagedFile<'_> {
 }
 
 impl HeldRoot {
+    /// Hold a directory and every ancestor without following any reparse point.
+    pub fn open_for_entry_access(path: &Path, create_missing: bool) -> Result<Self, OpenError> {
+        open_directory(path, create_missing, WALK_ACCESS | FILE_LIST_DIRECTORY)
+    }
+
+    pub fn entry_readings(&self) -> io::Result<Vec<DirectoryEntryReading>> {
+        directory_entry_readings(self.file())
+    }
+
+    /// Read one ordinary file relative to this directory, without following links.
+    pub fn read_bounded_file(&self, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+        let file = open_relative(
+            self.file(),
+            name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            // Let a writer replace the name, but not modify the opened file.
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            None,
+        )?;
+        if attributes(&file)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 || file.metadata()?.len() > limit
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    }
+
+    fn open_for_delete(&self, name: &OsStr) -> io::Result<File> {
+        open_relative(
+            self.file(),
+            name,
+            DELETE | SYNCHRONIZE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            None,
+        )
+    }
+
+    /// Remove the named file itself, not the target of a link.
+    pub fn remove_file_no_follow(&self, name: &OsStr) -> io::Result<()> {
+        dispose(&self.open_for_delete(name)?)
+    }
+
+    /// Rename within this directory, moving a link itself rather than its target.
+    pub fn rename_file_no_follow(&self, name: &OsStr, target: &OsStr) -> io::Result<()> {
+        rename_into(&self.open_for_delete(name)?, self.file(), target)
+    }
+
     /// Open an ordinary file for appending without following links. An absent
     /// file is created private; opening an existing file does not change it.
     pub fn append_file_no_follow(&self, name: &OsStr) -> io::Result<AppendHandle> {
@@ -235,6 +290,15 @@ fn rename_into(file: &File, directory: &File, name: &OsStr) -> io::Result<()> {
     // FileRenameInformation resolves a relative name inside RootDirectory,
     // which is what keeps the rename inside the held directory.
     let wide: Vec<u16> = name.encode_wide().collect();
+    if wide.is_empty()
+        || name == "."
+        || name == ".."
+        || wide
+            .iter()
+            .any(|unit| matches!(unit, 0 | 0x2f | 0x3a | 0x5c))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let name_bytes = size_of_val(wide.as_slice());
     // The I/O manager refuses a length below the fixed structure size, even
     // for a name short enough to fit in its padding.
