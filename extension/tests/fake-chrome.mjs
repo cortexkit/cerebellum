@@ -157,7 +157,7 @@ export function fakeChrome() {
     },
     contextMenus: { onClicked: new Event(), create(options) { calls.push(["menu", options]); }, async removeAll() {} },
     alarms: { onAlarm: new Event(), async create(name, options) { calls.push(["alarm", name, options]); } },
-    windows: { onFocusChanged: new Event(), async update(id, options) {
+    windows: { onFocusChanged: new Event(), onRemoved: new Event(), async update(id, options) {
       if (!chrome.allowPopupRecovery) throw new Error("window focus forbidden");
       calls.push(["restoreWindow", id, options]);
       return {};

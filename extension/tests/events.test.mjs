@@ -368,6 +368,8 @@ for (const [source, emit] of [
   ["tabs.onRemoved", (chrome, old) => chrome.tabs.onRemoved.emit(old, { windowId: 3, isWindowClosing: false })],
   ["tabs.onReplaced", (chrome, old) => chrome.tabs.onReplaced.emit(4, old)],
   ["webNavigation.onTabReplaced", (chrome, old) => chrome.webNavigation.onTabReplaced.emit({ tabId: 4, replacedTabId: old })],
+  ["tabs.onUpdated (departure)", (chrome, old) => chrome.tabs.onUpdated.emit(old, { groupId: -1 }, { id: old, windowId: 3, groupId: -1 })],
+  ["tabs.onReplaced (added id)", (chrome, added) => chrome.tabs.onReplaced.emit(added, 4)],
 ]) {
   test(`${source} invalidates custody for an unrecorded live group member`, async () => {
     const f = await setup();
@@ -400,6 +402,41 @@ test("tabGroups.onCreated in the Agent window invalidates custody without adopti
   assert.equal(f.tabs.custodyGeneration, custodyGeneration + 1);
   assert.equal(f.tabs.group, group);
   assert.deepEqual([...f.tabs.tabs.keys()], [2]);
+});
+
+test("windows.onRemoved and early tabs.onCreated hint only for the Agent window", async () => {
+  const f = await setup();
+  listen(f);
+  const { group, membershipHintGeneration, custodyGeneration } = f.tabs;
+  const windowId = group.windowId;
+  f.chrome.windows.onRemoved.emit(windowId + 1);
+  f.chrome.tabs.onCreated.emit({ id: 21, windowId: windowId + 1, groupId: -1 });
+  f.chrome.tabs.onCreated.emit({ id: 22, windowId, groupId: group.id + 1 });
+  assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration);
+  f.chrome.windows.onRemoved.emit(windowId);
+  assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 1);
+  f.chrome.tabs.onCreated.emit({ id: 23, windowId, groupId: -1 });
+  f.chrome.tabs.onCreated.emit({ id: 24, windowId });
+  assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 3);
+  assert.equal(f.tabs.custodyGeneration, custodyGeneration + 3);
+  assert.equal(f.tabs.group, group);
+  assert.deepEqual([...f.tabs.tabs.keys()], [2]);
+});
+
+test("tabGroups remove/create during a cross-window move invalidates without restoring custody", async () => {
+  const f = await setup();
+  listen(f);
+  const { group, membershipHintGeneration } = f.tabs;
+  f.chrome.tabGroups.onRemoved.emit(group);
+  assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 1);
+  assert.equal(f.tabs.group, null);
+  const { custodyGeneration } = f.tabs;
+  f.chrome.tabGroups.onCreated.emit({ id: group.id, windowId: group.windowId + 1 });
+  assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 2);
+  assert.equal(f.tabs.custodyGeneration, custodyGeneration + 1);
+  assert.equal(f.tabs.group, null);
+  assert.equal(f.tabs.tabs.size, 0);
+  assert.equal(f.agent.claims.size, 0);
 });
 
 test("status reconciliation cannot adopt a tab while our own join is pending", async () => {
