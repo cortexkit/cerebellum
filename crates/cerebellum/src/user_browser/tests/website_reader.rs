@@ -401,6 +401,169 @@ async fn detach_and_rejoin_change_only_the_durable_custody_of_the_site_offer() {
     }
 }
 
+fn start_site_holder(
+    fixture: &Fixture,
+    corr: u64,
+) -> (CancelHandle, tokio::task::JoinHandle<Result<Value, Value>>) {
+    let planes = fixture.planes.clone();
+    let request = (1, 1, corr);
+    let registration = planes.cancellations.register(request);
+    let cancel = registration.handle.clone();
+    // The browser queue keeps the conversation's lane occupied until the
+    // tool returns. Call serve_inner directly so both calls reach site
+    // authorization with the same live route and session at the same time.
+    let task = tokio::spawn(crate::computer_grants::tests::with_live(async move {
+        let _registration = registration;
+        let facts = planes.routes.get(1, 1).unwrap();
+        let (writer, _replies) = mpsc::channel(1);
+        serve_inner(
+            &planes,
+            &facts,
+            &writer,
+            request,
+            Route {
+                channel: 1,
+                epoch: 1,
+            },
+            "open_grant",
+            &upgrade_args(),
+        )
+        .await
+    }));
+    (cancel, task)
+}
+
+fn control_site_wait(
+    script: &Arc<ScriptedCingulate>,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<Value>,
+) {
+    let (called, waiting) = tokio::sync::oneshot::channel();
+    let (answer, reply) = tokio::sync::oneshot::channel();
+    script.then(wire::CONSENT_AWAIT, Reply::Controlled { called, reply });
+    (waiting, answer)
+}
+
+#[tokio::test]
+async fn only_the_last_site_holder_can_save_detach_proof() {
+    const ID: &str = "el_shared_site";
+    for cancel_last in [false, true] {
+        tokio::time::timeout(HANG_GUARD, async {
+            let (store, _) = store_at(T);
+            let script = ScriptedCingulate::new();
+            let fixture =
+                Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
+            let desk = &fixture.planes.consent;
+            let registry = FileRegistryStore::new(fixture.registry.join("registry.json"));
+            script.then(
+                wire::CONSENT_REQUEST,
+                Reply::Result(json!({"elicitation_id":ID})),
+            );
+            let (first_waiting, first_answer) = control_site_wait(&script);
+            let (last_waiting, last_answer) = control_site_wait(&script);
+            let (_, first) = start_site_holder(&fixture, 10);
+            first_waiting.await.unwrap();
+            let (cancel, last) = start_site_holder(&fixture, 11);
+            last_waiting.await.unwrap();
+            assert_eq!(
+                fixture.planes.user_browser_cards.0.lock().unwrap().get(ID),
+                Some(&2)
+            );
+            let registered = desk.raised(ID).unwrap();
+            assert!(registered.lifecycle.user_browser_grant.is_some());
+
+            let pending = json!({"elicitation_id":ID,"state":"pending"});
+            let first_detach = detached(ID);
+            script.then(wire::CONSENT_DETACH, Reply::Result(first_detach.clone()));
+            first_answer.send(pending.clone()).unwrap();
+            let reply = first
+                .await
+                .unwrap()
+                .expect_err("detachment does not authorize the call");
+            assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+            assert_eq!(reply["ask_id"], ID);
+            assert!(fixture.planes.user_browser_cards.holds(ID));
+            assert_eq!(desk.raised(ID), Some(registered.clone()));
+            let [held] = registry.load().unwrap().try_into().unwrap();
+            assert_eq!(held.elicitation_id, ID);
+            assert!(!held.lifecycle.user_browser_detached);
+            assert!(held.lifecycle.user_browser_grant.is_none());
+
+            let final_method = if cancel_last {
+                let last_save = fail_registry_saves(&fixture);
+                script.then(
+                    wire::CONSENT_WITHDRAW,
+                    Reply::Result(answer(ID, SITE, Some(T))),
+                );
+                cancel.cancel();
+                let reply = last
+                    .await
+                    .unwrap()
+                    .expect_err("cancellation does not authorize the call");
+                assert_eq!(reply["outcome"], "cancelled", "{reply}");
+                assert_eq!(reply["input_dispatched"], false);
+                assert_eq!(last_save.load().unwrap(), [held]);
+
+                // Restore writes before replaying the old detach reply. Its
+                // rejection must come from the voided offer, not an I/O error.
+                std::fs::remove_dir(registry.path()).unwrap();
+                std::fs::rename(last_save.path(), registry.path()).unwrap();
+                let lock = desk.settlement_lock(&registered.session);
+                let _settlement = lock.lock().await;
+                let stale = Record::parse(first_detach).unwrap();
+                assert_eq!(
+                    desk.record_website_detach(&registered, &stale).unwrap_err(),
+                    "the pending site offer changed"
+                );
+                desk.save().unwrap();
+                wire::CONSENT_WITHDRAW
+            } else {
+                script.then(wire::CONSENT_DETACH, Reply::Result(detached(ID)));
+                last_answer.send(pending).unwrap();
+                let reply = last
+                    .await
+                    .unwrap()
+                    .expect_err("detachment does not authorize the call");
+                assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+                assert_eq!(reply["ask_id"], ID);
+                wire::CONSENT_DETACH
+            };
+            assert!(!fixture.planes.user_browser_cards.holds(ID));
+            assert_eq!(
+                script.methods(),
+                [
+                    wire::CONSENT_REQUEST,
+                    wire::CONSENT_AWAIT,
+                    wire::CONSENT_AWAIT,
+                    wire::CONSENT_DETACH,
+                    final_method
+                ]
+            );
+            let mut expected = registered;
+            if cancel_last {
+                expected.lifecycle.deferred_use = false;
+                expected.lifecycle.user_browser_grant = None;
+            } else {
+                expected.lifecycle.user_browser_detached = true;
+            }
+            let saved = registry.load().unwrap();
+            assert_eq!(saved, [expected.clone()]);
+            let reopened = recovered(&store, &saved);
+            assert_eq!(
+                reopened
+                    .planes
+                    .consent
+                    .open_card_for(&expected.session, &expected.subject),
+                (!cancel_last).then_some(expected)
+            );
+            assert!(rows(&store).is_empty());
+        })
+        .await
+        .expect("both holders reach the scripted consent steps");
+    }
+}
+
 #[tokio::test]
 async fn old_pending_site_intent_cannot_block_a_new_question_or_survive_an_unrelated_save() {
     let (store, _) = store_at(T + 2);
