@@ -185,7 +185,7 @@ echo "example tests: $examples_scanned examples, every one carrying tests declar
 # build exports.
 #
 # A capability is advertised only when the build carries its review revision,
-# read at compile time through option_env!. If release-build.sh's ATTESTATIONS
+# read at compile time through option_env!. If the release ATTESTATIONS list
 # list leaves an identifier out, the release build never exports it, so the
 # capability ships switched off with nothing failing: the build succeeds and
 # ships less than intended. The private input route's identifier was missing
@@ -299,11 +299,11 @@ fi
 rm -rf "$control_scratch"
 trap - EXIT INT TERM
 
-# Real scan across crate sources and scripts/release-build.sh.
+# Real scan across crate sources and the release environment allow-list.
 read_names="$(extract_release_identifiers crates/*/src)"
 listed_names="$(awk '/^readonly ATTESTATIONS=\(/ { in_list = 1; next }
     in_list && /^\)/ { exit }
-    in_list { gsub(/[[:space:]]/, ""); if ($0 != "") print }' scripts/release-build.sh | sort -u)"
+    in_list { gsub(/[[:space:]]/, ""); if ($0 != "") print }' scripts/release/clean-env.sh | sort -u)"
 read_count="$(grep -c . <<< "$read_names" || true)"
 listed_count="$(grep -c . <<< "$listed_names" || true)"
 if [ "$read_count" -eq 0 ] || [ "$listed_count" -eq 0 ]; then
@@ -315,7 +315,7 @@ unlisted="$(find_unlisted_identifiers "$read_names" "$listed_names")"
 if [ -n "$unlisted" ]; then
   echo "release identifiers the code reads but release-build.sh never exports:"
   printf '  %s\n' $unlisted
-  echo "Add each to ATTESTATIONS in scripts/release-build.sh, or its capability ships switched off."
+  echo "Add each to ATTESTATIONS in scripts/release/clean-env.sh, or its capability ships switched off."
   exit 1
 fi
 echo "release identifiers: $read_count read by the code, every one exported by release-build.sh"

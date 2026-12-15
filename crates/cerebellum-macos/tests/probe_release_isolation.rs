@@ -30,8 +30,25 @@ fn release_build_does_not_enable_the_cft_parent_probe() {
         .next()
         .unwrap();
     assert!(
-        features.lines().any(|line| line.trim() == "default = []"),
+        features
+            .lines()
+            .any(|line| line.trim() == "default = [\"computer-use\"]"),
         "probe support must not be enabled through default features"
+    );
+    let computer_use = features
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("computer-use = ["))
+        .and_then(|line| line.strip_suffix(']'))
+        .expect("the default computer-use feature is defined");
+    assert!(
+        computer_use.split(',').map(str::trim).all(|entry| {
+            entry.starts_with("\"dep:")
+                || matches!(
+                    entry,
+                    "\"objc2-core-foundation/default\"" | "\"objc2-foundation/default\""
+                )
+        }),
+        "the default computer-use feature must enable only dependencies, not probe features"
     );
 }
 

@@ -20,6 +20,8 @@ use crate::{
     AcceptedBindFacts,
 };
 
+#[cfg(all(feature = "desk-probe", any(target_os = "macos", all(test, unix))))]
+pub mod desk;
 mod eds;
 mod helper;
 mod journal;
@@ -186,6 +188,27 @@ impl<'a> StoreCall<'a> {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AbilityLauncherKind {
+    Verified,
+    Unverified,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) const fn ability_launcher_kind() -> AbilityLauncherKind {
+    if cfg!(macos_ability_readers_reviewed) {
+        AbilityLauncherKind::Verified
+    } else {
+        AbilityLauncherKind::Unverified
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_14_or_newer(version: std::io::Result<u32>) -> bool {
+    version.is_ok_and(|major| major >= 14)
+}
+
 impl Default for AbilityPlane {
     fn default() -> Self {
         let source: Arc<dyn StatusSource> = match platform() {
@@ -193,10 +216,18 @@ impl Default for AbilityPlane {
             Platform::Linux => Arc::new(eds::EdsSource::production()),
             Platform::MacOs => Arc::new(UnavailableSource(platform())),
         };
-        let mut plane = Self::new(platform(), source, true);
-        if plane.platform == Platform::MacOs {
-            plane.helpers = Some(helper::Helpers::unverified());
-        }
+        #[cfg(target_os = "macos")]
+        let version_supported = macos_14_or_newer(cerebellum_macos::macos_major_version());
+        #[cfg(not(target_os = "macos"))]
+        let version_supported = true;
+        let plane = Self::new(platform(), source, version_supported);
+        #[cfg(target_os = "macos")]
+        let plane = Self {
+            helpers: Some(helper::Helpers::at_startup(
+                ability_launcher_kind() == AbilityLauncherKind::Verified,
+            )),
+            ..plane
+        };
         plane
     }
 }
@@ -506,5 +537,51 @@ impl Refusal {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn default_helpers_resolve_beside_the_kernel_executable_path() {
+    let executable = cerebellum_macos::process_executable_path(std::process::id())
+        .unwrap()
+        .unwrap();
+    let installed = executable.parent().unwrap();
+    let plane = AbilityPlane::default();
+    let helpers = plane.helpers.unwrap();
+    for (unit, name) in [
+        (UnitKind::Pim, "ck-cerebellum-pim"),
+        (UnitKind::Fda, "ck-cerebellum-fda"),
+    ] {
+        assert_eq!(
+            helpers.for_unit(unit).executable_path().unwrap(),
+            installed.join(name)
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn default_ability_helpers_use_the_compiled_review() {
+    use crate::ability_helper::macos::AbilityHelperLauncher;
+
+    let reviewed = option_env!("CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION")
+        .is_some_and(|revision| !revision.trim().is_empty());
+    let expected = if reviewed {
+        AbilityLauncherKind::Verified
+    } else {
+        AbilityLauncherKind::Unverified
+    };
+    assert_eq!(ability_launcher_kind(), expected);
+
+    let helpers = AbilityPlane::default().helpers.unwrap();
+    for kind in [UnitKind::Pim, UnitKind::Fda] {
+        assert_eq!(
+            helpers
+                .for_unit(kind)
+                .uses_launcher::<AbilityHelperLauncher>(),
+            reviewed,
+            "{kind:?} launcher"
+        );
+    }
+}
 #[cfg(test)]
 pub(crate) use tests::fake_calendar_plane;

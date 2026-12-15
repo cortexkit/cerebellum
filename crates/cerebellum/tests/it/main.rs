@@ -40,6 +40,7 @@ mod one_lease_clock;
 mod private_content_query_v1;
 mod private_data_write_scan;
 mod profile_root_rebind;
+mod readers_review_inventory;
 mod session_caller_admission;
 mod support;
 mod tests_never_headed;

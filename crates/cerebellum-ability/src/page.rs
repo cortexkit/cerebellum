@@ -45,9 +45,11 @@ pub struct ChoicePage {
     pub next_cursor: Option<String>,
 }
 
-/// Supply the complete source result, not a pre-cut source page. Tags must come
-/// from each record's own containers. Filtering a source page would create gaps
-/// and let excluded records influence the continuation point.
+/// Supply the complete source result, not a pre-cut source page, unless the
+/// source applies every predicate here and starts at `resume_after` in the same
+/// order. Tags must come from each record's own containers. Filtering a source
+/// page would create gaps and let excluded records influence the continuation
+/// point.
 pub fn build_page(
     token: Token,
     op: &str,
@@ -95,6 +97,23 @@ pub fn build_page(
         sort_key,
     )?;
     Ok(ItemPage { items, next_cursor })
+}
+
+/// Where a list call resumes, for a store that orders and limits in its own
+/// query: `None` on the first page, otherwise the time and id of the last item
+/// the cursor's page returned. Only items strictly after that key, in
+/// `sort_items` order, belong to this page. The store must still pass the rows
+/// it read through `build_page`, which checks the cursor the same way.
+pub fn resume_after(
+    token: Token,
+    op: &str,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+) -> Result<Option<(Option<i64>, String)>, ValidationError> {
+    let context = CursorContext::for_call(token, op, args, scope)?;
+    Ok(context
+        .seek(args.cursor())?
+        .map(|key| (key.time_ms, key.id)))
 }
 
 fn matches_args(item: &Item, args: &ValidatedArgs) -> bool {
@@ -203,7 +222,7 @@ fn qualify_choice_labels(choices: &mut [ScopeChoice]) {
     }
 }
 
-fn cut_page<T: Serialize>(
+pub(crate) fn cut_page<T: Serialize>(
     items: Vec<T>,
     limit: usize,
     context: &CursorContext,

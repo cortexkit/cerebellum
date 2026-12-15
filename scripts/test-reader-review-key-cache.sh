@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+scratch=$(mktemp -d)
+scratch=$(cd "$scratch" && pwd -P)
+source "$here/lib/fail-closed-exit.sh"
+trap 'fail_closed_exit rm -rf "$scratch"' EXIT
+
+# Use the real build script in a small Cargo workspace so this checks Cargo's
+# cached build-script output, not just a fresh invocation of its stale check.
+mkdir "$scratch/repo"
+cd "$scratch/repo"
+# The build script's reviewed paths include .github/workflows/release.yml;
+# Cargo reruns a build script on every build while a watched path is missing.
+cp -R "$here/../crates" "$here" "$here/../.github" "$here/../engram-catalog.json" .
+cat > Cargo.toml <<'EOF'
+[workspace]
+members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim"]
+resolver = "2"
+EOF
+cat > crates/cerebellum/Cargo.toml <<'EOF'
+[package]
+name = "reader-key-fixture"
+version = "0.0.0"
+edition = "2021"
+[lib]
+path = "fixture.rs"
+EOF
+cat > crates/cerebellum/fixture.rs <<'EOF'
+#[cfg(not(macos_ability_readers_reviewed))]
+compile_error!("the fixture did not bind the reader review key");
+EOF
+for role in fda pim; do
+  cat > "crates/cerebellum-ability-$role/Cargo.toml" <<EOF
+[package]
+name = "cerebellum-ability-$role"
+version = "0.0.0"
+edition = "2021"
+autobins = false
+autolib = false
+[features]
+desk-probe = []
+[[bin]]
+name = "ck-cerebellum-$role"
+path = "fixture.rs"
+EOF
+  printf 'fn main() {}\n' > "crates/cerebellum-ability-$role/fixture.rs"
+done
+printf '/build-output/\n' > .gitignore
+cargo generate-lockfile --offline --quiet
+git init -q
+git config user.name 'Reader review fixture'
+git config user.email 'reader-review@example.invalid'
+git add .
+git commit -qm 'Reviewed reader fixture'
+key="fixture@$(git rev-parse HEAD)"
+build_output="$PWD/build-output"
+ambient_build="$scratch/ambient-build"
+reader_build() {
+  CARGO_BUILD_BUILD_DIR="$build_output" CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$key" \
+    cargo check --color never --target-dir "$build_output" --lib --offline --locked --verbose "$@"
+}
+reject_stale_reader_build() {
+  local description=$1 output
+  shift
+  if output=$(reader_build "$@" 2>&1) || [[ $output != *'the key is stale'* ]]; then
+    printf 'Expected the warmed reader build to reject %s as stale:\n%s\n' "$description" "$output" >&2
+    exit 1
+  fi
+}
+CARGO_BUILD_BUILD_DIR="$ambient_build" reader_build
+if [[ -e $ambient_build || ! -d $build_output/debug/build ]]; then
+  echo 'The reader build did not keep its build-script artifacts in its fixture target.' >&2
+  exit 1
+fi
+warm=$(reader_build 2>&1)
+if [[ $warm != *'Fresh reader-key-fixture'* ]]; then
+  printf 'The reader build did not reuse the cached build script:\n%s\n' "$warm" >&2
+  exit 1
+fi
+page=crates/cerebellum-ability/src/page.rs
+printf '\n// unstaged edit\n' >> "$page"
+reject_stale_reader_build 'the unstaged shared paging edit'
+git add "$page"
+reject_stale_reader_build 'the staged shared paging edit'
+git commit -qm 'Unreviewed paging edit'
+reject_stale_reader_build 'a change committed after the review'
+key="fixture@$(git rev-parse HEAD)"
+reader_build
+added=crates/cerebellum-ability/src/fixture_untracked.rs
+printf '// untracked reader source\n' > "$added"
+reject_stale_reader_build 'the untracked file in the reviewed source directory'
+rm -- "$added"
+reader_build
+ignored=crates/cerebellum-ability/src/ignored_reader.rs
+printf '/%s\n' "$ignored" > .git/info/exclude
+printf '// ignored reader source\n' > "$ignored"
+reject_stale_reader_build 'the ignored file in the reviewed source directory'
+rm -- "$ignored"
+reader_build
+identity=crates/cerebellum-core/src/identity.rs
+printf '\n// unstaged shared identity edit\n' >> "$identity"
+reject_stale_reader_build 'the unstaged shared identity edit'
+git restore -- "$identity"
+
+reader_build --release
+printf 'new workspace toolchain input\n' > rust-toolchain.fixture
+reject_stale_reader_build 'the untracked workspace toolchain input' --release
+rm rust-toolchain.fixture
+
+helper_build() {
+  local role=$1
+  shift
+  CARGO_BUILD_BUILD_DIR="$build_output" \
+    cargo check --target-dir "$build_output" --release --offline --locked \
+      -p "cerebellum-ability-$role" --bin "ck-cerebellum-$role" "$@"
+}
+helper_build fda
+helper_build pim
+
+failures=0
+expect_refused() {
+  local label=$1 expected=$2 output
+  shift 2
+  if output=$("$@" 2>&1) || [[ $output != *"$expected"* ]]; then
+    printf 'FAIL %s: expected refusal containing %q:\n%s\n' "$label" "$expected" "$output" >&2
+    failures=$((failures + 1))
+  else
+    printf 'ok   %s\n' "$label"
+  fi
+}
+
+for config in \
+  .cargo/config.toml \
+  .CARGO/config.toml \
+  .Cargo/CONFIG.TOML \
+  crates/cerebellum-ability-pim/.cargo/config; do
+  mkdir -p "$(dirname "$config")"
+  printf '[build]\n' > "$config"
+  git add "$config"
+  git commit -qm 'Add Cargo configuration'
+  key="fixture@$(git rev-parse HEAD)"
+  refusal='release builds refuse repository Cargo config:'
+  expect_refused "cerebellum with $config" "$refusal" reader_build --release
+  expect_refused "FDA helper with $config" "$refusal" helper_build fda
+  expect_refused "PIM helper with $config" "$refusal" helper_build pim
+  git rm -q "$config"
+  git commit -qm 'Remove Cargo configuration'
+done
+
+# Exercise the shell script's own refusal, not only the build scripts it
+# invokes. A crate-level extensionless config is invisible to the ancestor
+# probes, so this case specifically defends the repository find expression.
+script_config=crates/cerebellum-ability-pim/.cargo/config
+mkdir -p "$(dirname "$script_config")"
+printf '[build]\n' > "$script_config"
+git add "$script_config"
+git commit -qm 'Add config for release script refusal'
+mkdir "$scratch/cargo-stub" "$scratch/cargo-home" "$scratch/home"
+cat > "$scratch/cargo-stub/cargo" <<'EOF'
+#!/bin/sh
+echo 'cargo must not run before the release config refusal' >&2
+exit 99
+EOF
+chmod +x "$scratch/cargo-stub/cargo"
+# Preflight compiles the shared scanner with rustc. If Cargo was launched via
+# rustup, use the selected toolchain directly with the fixture's isolated HOME.
+release_path="$PATH"
+if toolchain_rustc=$(rustup which rustc 2>/dev/null); then
+  release_path="$(dirname "$toolchain_rustc"):$PATH"
+fi
+release_preflight() {
+  PATH="$scratch/cargo-stub:$release_path" HOME="$scratch/home" \
+    release_build --preflight "$@"
+}
+source scripts/release/clean-env.sh
+expect_refused 'release-build.sh with crate Cargo config' \
+  "release builds refuse repository Cargo config: $script_config" release_preflight
+git rm -q "$script_config"
+git commit -qm 'Remove release script config fixture'
+
+mkdir .CARGO
+printf '[build]\n' > .CARGO/CONFIG.TOML
+expect_refused 'release-build.sh with case-variant Cargo config' \
+  "$refusal" release_preflight
+rm -r .CARGO
+
+# Build in a fresh target so Cargo cannot reuse a build-script result from
+# before the machine-level config was installed.
+key="fixture@$(git rev-parse HEAD)"
+release_builds_accept_machine_config() {
+  local build_output="$build_output/$1"
+  # Let the file supply the ambient build-dir, not the runner's environment.
+  (unset CARGO_BUILD_BUILD_DIR; reader_build --release; helper_build fda; helper_build pim)
+  if [[ -e $ambient_build || ! -d $build_output/release/build ]]; then
+    echo "The $1 config redirected the fixture's build-script artifacts." >&2
+    exit 1
+  fi
+  printf 'ok   build scripts with %s config\n' "$1"
+}
+
+printf '[build]\nbuild-dir = "%s"\n' "$ambient_build" > "$scratch/cargo-home/config.toml"
+CARGO_HOME="$scratch/cargo-home" release_builds_accept_machine_config CARGO_HOME
+rm "$scratch/cargo-home/config.toml"
+
+mkdir "$scratch/.cargo"
+printf '[build]\nbuild-dir = "%s"\n' "$ambient_build" > "$scratch/.cargo/config.toml"
+expect_refused 'release-build.sh with ancestor Cargo config' \
+  "release builds refuse ancestor Cargo config: $scratch/.cargo/config.toml" release_preflight
+release_builds_accept_machine_config ancestor
+rm "$scratch/.cargo/config.toml"
+
+expect_refused 'release-build.sh with --config value' \
+  'usage: release-build.sh' release_preflight --config 'build.rustflags=[]'
+expect_refused 'release-build.sh with --config=value' \
+  'usage: release-build.sh' release_preflight '--config=build.rustflags=[]'
+
+effective_desk_probe() {
+  CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1ffeature="desk-probe"' helper_build fda
+}
+expect_refused 'FDA helper with effective desk-probe cfg' 'desk-probe pairs this helper' effective_desk_probe
+
+key="fixture@$(git rev-parse HEAD)"
+reader_build --release
+printf '\n' >> engram-catalog.json
+git add engram-catalog.json
+git commit -qm 'Unreviewed backup catalog edit'
+expect_refused 'committed backup catalog edit' 'the key is stale' reader_build --release
+
+if [ "$failures" -ne 0 ]; then exit 1; fi
+echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs and the effective FDA probe cfg checked'
+finished=1

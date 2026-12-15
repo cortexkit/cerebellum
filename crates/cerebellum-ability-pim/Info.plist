@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>ck-cerebellum-pim</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Browser and Computer Use reads the calendars you choose for your Alfonsos.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>Browser and Computer Use reads the reminder lists you choose for your Alfonsos.</string>
+    <key>NSContactsUsageDescription</key>
+    <string>Browser and Computer Use reads the contact groups you choose for your Alfonsos.</string>
+</dict>
+</plist>

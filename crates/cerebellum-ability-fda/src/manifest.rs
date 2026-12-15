@@ -1,0 +1,394 @@
+//! The parts of the public, reverse-engineered chat.db and Envelope Index
+//! schemas that the reader uses. Additional tables and columns are immaterial.
+//! Sources: github.com/johnlarkin1/imessage-schema, the Envelope Index schema
+//! at kb.macfor.io/docs/communication/mail/envelope-index, and the on-disk
+//! layout in redpop/apple-mail-mcp's docs/architecture.md (Reading a body).
+
+use std::path::PathBuf;
+
+use cerebellum_ability::{ids::apple_nanoseconds_to_unix_ms, Token};
+use cerebellum_macos::ability_store::{SqliteReader, SqliteResult};
+
+pub(crate) struct Table {
+    pub(crate) columns: &'static [&'static str],
+    pub(crate) info: &'static str,
+    pub(crate) name: &'static str,
+}
+
+macro_rules! table {
+    ($name:ident: $($column:ident),+ $(,)?) => {
+        Table {
+            columns: &[$(stringify!($column)),+],
+            info: concat!("PRAGMA main.table_info(", stringify!($name), ")"),
+            name: stringify!($name),
+        }
+    };
+}
+
+// Message id = message.guid, conversation id = chat.guid. Foreign keys use
+// the SQLite row ids, not the public ids.
+const MESSAGES: &[Table] = &[
+    table!(chat: ROWID, guid, display_name, chat_identifier, service_name),
+    table!(handle: ROWID, id),
+    table!(chat_handle_join: chat_id, handle_id),
+    table!(message: ROWID, guid, date, is_from_me, handle_id, text, attributedBody),
+    table!(chat_message_join: chat_id, message_id),
+];
+
+// Mailbox id = mailboxes.url, message id = messages.ROWID in decimal. The
+// latter names the .emlx file and is distinct from the RFC Message-ID.
+const MAIL: &[Table] = &[
+    table!(mailboxes: ROWID, url),
+    table!(messages: ROWID, mailbox, date_received, sender, subject, read, flagged, deleted),
+    table!(addresses: ROWID, address, comment),
+    table!(subjects: ROWID, subject),
+    RECIPIENTS,
+];
+
+// The mail page query also selects these rows by ROWID, without declaring it.
+const RECIPIENTS: Table = table!(recipients: message, address, type, position);
+
+pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
+    match token {
+        Token::Messages => Some(MESSAGES),
+        Token::Mail => Some(MAIL),
+        _ => None,
+    }
+}
+
+pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bool> {
+    let Some(tables) = tables(token) else {
+        return Ok(false);
+    };
+    // SQLite's BINARY collation compares in the database's encoding. Page
+    // seek and sort must use the same UTF-8 byte order as the Rust cursor.
+    let mut utf8 = false;
+    reader.query("PRAGMA main.encoding", [], |row| {
+        utf8 = row.get::<_, String>(0)? == "UTF-8";
+        Ok(())
+    })?;
+    if !utf8 {
+        return Ok(false);
+    }
+    for table in tables {
+        let mut exists = false;
+        reader.query(
+            "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+            [table.name],
+            |_| {
+                exists = true;
+                Ok(())
+            },
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        let mut columns = Vec::new();
+        reader.query(table.info, [], |row| {
+            columns.push(row.get::<_, String>(1)?);
+            Ok(())
+        })?;
+        if !table.columns.iter().all(|required| {
+            columns
+                .iter()
+                .any(|present| present.eq_ignore_ascii_case(required))
+        }) {
+            return Ok(false);
+        }
+        // The queries join every table with a declared ROWID, and recipients,
+        // by ROWID.
+        let joined_by_rowid = table.columns.contains(&"ROWID") || table.name == RECIPIENTS.name;
+        if joined_by_rowid && !has_unique_rowids(reader, table.name)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A join on `ROWID` matches at most one row only if the table's `ROWID` is
+/// the implicit rowid or an alias of it. A declared column of that name
+/// shadows the implicit key and may repeat or be NULL, which would repeat
+/// joined rows and make a page look longer than it is.
+///
+/// `PRAGMA table_list` needs SQLite 3.37. An older system SQLite ignores it
+/// and returns no rows, so the store is not recognized.
+fn has_unique_rowids(reader: &SqliteReader, table: &'static str) -> SqliteResult<bool> {
+    // PRAGMA arguments cannot be bound; `table` is one of the manifest's own
+    // literal table names.
+    let mut rowid_table = false;
+    reader.query(&format!("PRAGMA main.table_list('{table}')"), [], |row| {
+        // type and wr (WITHOUT ROWID) in SQLite's table list.
+        rowid_table = row.get::<_, String>(2)? == "table" && row.get::<_, i64>(4)? == 0;
+        Ok(())
+    })?;
+    if !rowid_table {
+        return Ok(false);
+    }
+
+    let mut declared_alias = None;
+    let mut key_columns = 0;
+    // table_xinfo includes generated columns, which can also shadow ROWID.
+    reader.query(&format!("PRAGMA main.table_xinfo('{table}')"), [], |row| {
+        let key = row.get::<_, i64>(5)?;
+        if key > 0 {
+            key_columns += 1;
+        }
+        if row.get::<_, String>(1)?.eq_ignore_ascii_case("rowid") {
+            let integer = row.get::<_, String>(2)?.eq_ignore_ascii_case("INTEGER");
+            let ordinary = row.get::<_, i64>(6)? == 0;
+            declared_alias = Some(key == 1 && integer && ordinary);
+        }
+        Ok(())
+    })?;
+    let Some(alias_candidate) = declared_alias else {
+        return Ok(true);
+    };
+    if !alias_candidate || key_columns != 1 {
+        return Ok(false);
+    }
+
+    // A real alias uses the rowid B-tree, not a separate primary-key index.
+    // In particular, SQLite's column-level INTEGER PRIMARY KEY DESC is not
+    // an alias even though table_xinfo shows INTEGER and a single key column.
+    let mut separate_key = false;
+    reader.query(&format!("PRAGMA main.index_list('{table}')"), [], |row| {
+        separate_key |= row.get::<_, String>(3)? == "pk";
+        Ok(())
+    })?;
+    Ok(!separate_key)
+}
+
+macro_rules! chats {
+    ($last_date:literal, $where:literal) => {
+        concat!(
+            "SELECT c.guid, c.display_name, c.chat_identifier, c.service_name, h.id, ",
+            $last_date,
+            " FROM main.chat c
+              LEFT JOIN main.chat_handle_join ch ON ch.chat_id = c.ROWID
+              LEFT JOIN main.handle h ON h.ROWID = ch.handle_id ",
+            $where,
+            " ORDER BY c.ROWID"
+        )
+    };
+}
+
+pub(crate) const CHAT_CHOICES: &str = chats!("NULL", "");
+pub(crate) const CHAT_BY_GUID: &str = chats!(
+    "(SELECT max(m.date) FROM main.chat_message_join cm
+        JOIN main.message m ON m.ROWID = cm.message_id
+        WHERE cm.chat_id = c.ROWID AND m.date <> 0)",
+    "WHERE c.guid = ?1 COLLATE BINARY"
+);
+pub(crate) const MAILBOX_CHOICES: &str = "SELECT url FROM main.mailboxes";
+pub(crate) const MAILBOX_BY_URL: &str =
+    "SELECT url FROM main.mailboxes WHERE url = ?1 COLLATE BINARY";
+pub(crate) const CHAT_GUID_EXISTS: &str =
+    "SELECT guid FROM main.chat WHERE guid = ?1 COLLATE BINARY LIMIT 2";
+
+/// One page of a chat's messages, ordered and cut in SQL so a long chat is
+/// never loaded whole. Every expression mirrors `build_page`, which still runs
+/// on the rows returned:
+/// - `sort_ms` is `chat_date_ms`: floor division of the nanoseconds, zero and
+///   NULL absent. Rows order by it descending with absent last, then by guid
+///   bytes, the order `sort_items` uses for messages.
+/// - ?2 is `since_ms` (NULL when absent): only rows with a date at or after it.
+/// - ?3 is 1 when a cursor resumes the list, with its last key in ?4 (time,
+///   NULL when absent) and ?5 (id); only rows strictly after that key follow.
+/// - ?6 is one more than the page limit, so the page knows a next one exists.
+pub const MESSAGES_PAGE_IN_CHAT: &str =
+    "SELECT guid, date, is_from_me, handle, text, body, chat FROM (
+    SELECT m.guid AS guid, m.date AS date, m.is_from_me AS is_from_me, h.id AS handle,
+        m.text AS text, m.attributedBody AS body, c.guid AS chat,
+        CASE WHEN m.date IS NULL OR m.date = 0 THEN NULL
+            ELSE m.date / 1000000 - (m.date % 1000000 < 0) + 978307200000 END AS sort_ms
+    FROM main.chat c
+    JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+    JOIN main.message m ON m.ROWID = cm.message_id
+    LEFT JOIN main.handle h ON h.ROWID = m.handle_id
+    WHERE c.guid = ?1 COLLATE BINARY)
+  WHERE (?2 IS NULL OR (sort_ms IS NOT NULL AND sort_ms >= ?2))
+    AND (?3 = 0
+      OR (?4 IS NOT NULL AND (sort_ms < ?4 OR sort_ms IS NULL
+        OR (sort_ms = ?4 AND guid > ?5 COLLATE BINARY)))
+      OR (?4 IS NULL AND sort_ms IS NULL AND guid > ?5 COLLATE BINARY))
+  ORDER BY sort_ms IS NULL, sort_ms DESC, guid COLLATE BINARY
+  LIMIT ?6";
+
+// Rows the index flags as deleted are awaiting expunge, not mail the person
+// keeps. The column comes from the reverse-engineered schema; a NULL is read as
+// not deleted.
+macro_rules! mail_summaries {
+    ($where:literal) => {
+        concat!(
+            "SELECT m.ROWID, b.url, m.date_received,
+        a.address, a.comment, s.subject, m.read, m.flagged
+    FROM main.messages m
+    JOIN main.mailboxes b ON b.ROWID = m.mailbox
+    LEFT JOIN main.addresses a ON a.ROWID = m.sender
+    LEFT JOIN main.subjects s ON s.ROWID = m.subject
+    WHERE b.url = ?1 COLLATE BINARY AND (m.deleted IS NULL OR m.deleted = 0)",
+            $where
+        )
+    };
+}
+
+pub(crate) const MAIL_BY_ID_IN_MAILBOX: &str = mail_summaries!(" AND m.ROWID = ?2");
+
+/// One page of a mailbox's summaries with their To and Cc recipients, in one
+/// statement (one snapshot, no query per message). The parameters and the
+/// ordering follow `MESSAGES_PAGE_IN_CHAT`; `sort_ms` is `mail_date_ms` (zero,
+/// NULL and seconds whose milliseconds overflow are absent) and ties order by
+/// the decimal id's bytes. The first eight columns match `MAIL_BY_ID_IN_MAILBOX`;
+/// each message repeats once per retained recipient, in recipient order. ?7
+/// limits To and Cc independently, with one extra row to mark truncation.
+pub(crate) const MAIL_PAGE_IN_MAILBOX: &str =
+    "SELECT p.message_rowid, p.url, p.date_received, p.address, p.comment, p.subject, p.read,
+        p.flagged, r.type, ra.address, ra.comment
+    FROM (SELECT * FROM (
+        SELECT m.ROWID AS message_rowid, b.url AS url, m.date_received AS date_received,
+            a.address AS address, a.comment AS comment, s.subject AS subject,
+            m.read AS read, m.flagged AS flagged,
+            CASE WHEN m.date_received IS NULL OR m.date_received = 0
+                OR m.date_received > 9223372036854775
+                OR m.date_received < -9223372036854775 THEN NULL
+                ELSE m.date_received * 1000 END AS sort_ms,
+            CAST(m.ROWID AS TEXT) AS sort_id
+        FROM main.messages m
+        JOIN main.mailboxes b ON b.ROWID = m.mailbox
+        LEFT JOIN main.addresses a ON a.ROWID = m.sender
+        LEFT JOIN main.subjects s ON s.ROWID = m.subject
+        WHERE b.url = ?1 COLLATE BINARY AND (m.deleted IS NULL OR m.deleted = 0))
+      WHERE (?2 IS NULL OR (sort_ms IS NOT NULL AND sort_ms >= ?2))
+        AND (?3 = 0
+          OR (?4 IS NOT NULL AND (sort_ms < ?4 OR sort_ms IS NULL
+            OR (sort_ms = ?4 AND sort_id > ?5 COLLATE BINARY)))
+          OR (?4 IS NULL AND sort_ms IS NULL AND sort_id > ?5 COLLATE BINARY))
+      ORDER BY sort_ms IS NULL, sort_ms DESC, sort_id COLLATE BINARY
+      LIMIT ?6) p
+    CROSS JOIN (SELECT 0 AS kind UNION ALL SELECT 1) k
+    LEFT JOIN main.recipients r ON r.ROWID IN (
+        SELECT candidate.ROWID FROM main.recipients candidate
+        JOIN main.addresses a ON a.ROWID = candidate.address AND a.address IS NOT NULL
+        WHERE candidate.message = p.message_rowid AND candidate.type = k.kind
+        ORDER BY candidate.position, candidate.ROWID LIMIT ?7)
+    LEFT JOIN main.addresses ra ON ra.ROWID = r.address
+    ORDER BY p.sort_ms IS NULL, p.sort_ms DESC, p.sort_id COLLATE BINARY,
+        k.kind, r.position, r.ROWID";
+
+// Recipient type 0 is To, 1 is Cc. No Bcc data is returned by the reader.
+pub const MAIL_RECIPIENTS: &str = "SELECT r.type, a.address, a.comment FROM main.recipients r
+    JOIN main.addresses a ON a.ROWID = r.address
+    WHERE r.message = ?1 AND r.type IN (0, 1) ORDER BY r.type, r.position";
+
+/// chat.db dates are nanoseconds since 2001-01-01. Zero is absent.
+pub fn chat_date_ms(raw: i64) -> Option<i64> {
+    apple_nanoseconds_to_unix_ms(raw)
+}
+
+/// Envelope Index dates are Unix seconds. Zero is absent.
+pub fn mail_date_ms(raw: i64) -> Option<i64> {
+    if raw == 0 {
+        return None;
+    }
+    raw.checked_mul(1_000)
+}
+
+struct MailboxUrl<'a> {
+    scheme: &'a str,
+    authority: &'a str,
+    path: &'a str,
+}
+
+fn mailbox_url(url: &str) -> Option<MailboxUrl<'_>> {
+    let (scheme, tail) = url.split_once("://")?;
+    let mut scheme_bytes = scheme.bytes();
+    if !scheme_bytes.next()?.is_ascii_alphabetic()
+        || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let tail = tail.split(['?', '#']).next()?;
+    let (authority, path) = tail.split_once('/').unwrap_or((tail, ""));
+    Some(MailboxUrl {
+        scheme,
+        authority,
+        path,
+    })
+}
+
+pub(crate) fn mailbox_label(url: &str) -> Option<(String, String)> {
+    let url = mailbox_url(url)?;
+    let account = if url.authority.is_empty() {
+        url.scheme
+    } else {
+        url.authority
+    };
+    Some((percent_decode(url.path)?, account.to_owned()))
+}
+
+/// A route from one Envelope Index row, relative to the selected V<n> root.
+/// Only `mailbox_dir` needs enumeration: its UUID children are the store
+/// directories. None of the derived paths may be opened outside that root.
+pub struct EmlxLocation {
+    pub mailbox_dir: PathBuf,
+    rowid: i64,
+}
+
+impl EmlxLocation {
+    /// An empty authority does not identify a disk account. Never guess one
+    /// by scanning the root or matching a mailbox name in another account.
+    pub fn from_row(url: &str, rowid: i64) -> Option<Self> {
+        let url = mailbox_url(url)?;
+        if rowid <= 0 || url.path.is_empty() {
+            return None;
+        }
+        let mut mailbox_dir = PathBuf::from(path_component(url.authority)?);
+        for part in url.path.split('/') {
+            mailbox_dir.push(format!("{}.mbox", path_component(part)?));
+        }
+        Some(Self { mailbox_dir, rowid })
+    }
+
+    /// The full and partial paths for a UUID entry of the exact mailbox.
+    pub fn files_in_store(&self, store: &str) -> Option<(PathBuf, PathBuf)> {
+        if store.len() != 36
+            || !store.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+        {
+            return None;
+        }
+        let mut dir = self.mailbox_dir.join(store).join("Data");
+        let partition = self.rowid / 1_000;
+        if partition > 0 {
+            dir.extend(partition.to_string().chars().rev().map(|c| c.to_string()));
+        }
+        dir.push("Messages");
+        Some((
+            dir.join(format!("{}.emlx", self.rowid)),
+            dir.join(format!("{}.partial.emlx", self.rowid)),
+        ))
+    }
+}
+
+fn path_component(value: &str) -> Option<String> {
+    let decoded = percent_decode(value)?;
+    (!matches!(decoded.as_str(), "" | "." | "..") && !decoded.contains(['/', '\0']))
+        .then_some(decoded)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let mut input = text.bytes();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(byte) = input.next() {
+        decoded.push(if byte == b'%' {
+            let high = char::from(input.next()?).to_digit(16)?;
+            let low = char::from(input.next()?).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
+}

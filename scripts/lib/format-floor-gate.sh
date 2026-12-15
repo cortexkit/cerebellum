@@ -11,15 +11,12 @@
 # the build being staged can read, before the build is handed over.
 #
 # Usage:
-#   scripts/lib/format-floor-gate.sh <versions-out>
+#   scripts/lib/format-floor-gate.sh <versions-out> < <format-versions-report>
 #
-# Runs the `format_versions` example from THIS tree. When FORMAT_VERSIONS_BIN
-# is unset, it builds and runs the example itself; test drivers can build it
-# once and pass its path. It prints the highest version of each format the tree
-# reads, taken from the constants its readers check, and the path of each floor
-# file, resolved by the same data-home resolver the module uses -- so this
-# script resolves no path of its own. XDG_DATA_HOME and the rest of the
-# environment decide which floors it reads, exactly as they do for the module.
+# Read the report from the `format_versions` example, which the release build
+# compiles from the tree being staged. The report names the highest version of
+# each format the tree reads and the paths of its floor files. The example uses
+# the module's data-home resolver, so this script resolves no path of its own.
 # It writes the supported versions to <versions-out>; stage.sh copies them beside
 # the staged binary, so whoever places it can compare versions with target floors.
 #
@@ -38,26 +35,7 @@ if [ "$#" -ne 1 ]; then
 fi
 
 versions_out="$1"
-
-cd "$(dirname "$0")/../.."
-
-# Each case invokes the binary with its own XDG_DATA_HOME. Caching its report
-# would check the first case's floor paths in every later case.
-if [ -n "${FORMAT_VERSIONS_BIN:-}" ]; then
-  if ! report="$("$FORMAT_VERSIONS_BIN")"; then
-    echo "REFUSING: could not run the format_versions example at $FORMAT_VERSIONS_BIN," >&2
-    echo "so what this tree can read, or where its floors are, is unknown." >&2
-    exit 2
-  fi
-else
-  # Unfiltered: a build failure must reach the terminal with its own words.
-  # `--locked` so the build cannot rewrite Cargo.lock on its way to an answer.
-  if ! report="$(cargo run --quiet --locked -p cerebellum --example format_versions)"; then
-    echo "REFUSING: could not build or run the format_versions example," >&2
-    echo "so what this tree can read, or where its floors are, is unknown." >&2
-    exit 2
-  fi
-fi
+report=$(cat)
 
 python3 - "$versions_out" "$report" <<'PY'
 import json

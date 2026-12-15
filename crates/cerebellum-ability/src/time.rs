@@ -7,7 +7,7 @@
 //! This module never discovers a host zone or reads the system clock.
 
 use crate::{items::Event, ValidationError};
-use chrono::{DateTime, LocalResult, TimeZone};
+use chrono::{DateTime, LocalResult, Offset, TimeZone};
 use chrono_tz::{GapInfo, Tz};
 
 pub use chrono::{NaiveDate, NaiveDateTime};
@@ -40,6 +40,17 @@ impl SourceTimeZone {
     /// the first instant after the gap, not the requested minutes after it.
     pub fn local_datetime_ms(&self, local: NaiveDateTime) -> Result<i64, ValidationError> {
         Ok(self.resolve_local(local)?.timestamp_millis())
+    }
+
+    /// Recover the civil date in this time zone from an already-resolved Unix instant.
+    pub fn date_at_ms(&self, ms: i64) -> Result<NaiveDate, ValidationError> {
+        DateTime::from_timestamp_millis(ms)
+            .and_then(|instant| {
+                let utc = instant.naive_utc();
+                utc.checked_add_offset(self.0.offset_from_utc_datetime(&utc).fix())
+            })
+            .map(|local| local.date())
+            .ok_or_else(|| ValidationError::new("date", "unrepresentable local date"))
     }
 
     /// Midnight is not always present or unique. A wholly skipped date has no
@@ -155,6 +166,24 @@ mod tests {
         assert_eq!(wire["start_ms"], utc_ms("2025-03-09T05:00:00Z"));
         assert_eq!(wire["end_ms"], utc_ms("2025-03-10T04:00:00Z"));
         assert_eq!(event.end_ms.unwrap() - event.start_ms.unwrap(), 82_800_000);
+    }
+
+    #[test]
+    fn date_at_ms_uses_the_local_date_on_both_dst_boundaries() {
+        let zone = zone("Australia/Sydney");
+        for (midnight, expected) in [
+            ("2025-10-04T14:00:00Z", "2025-10-05"),
+            ("2025-04-05T13:00:00Z", "2025-04-06"),
+        ] {
+            let midnight = utc_ms(midnight);
+            let expected = date(expected);
+            assert_eq!(zone.date_at_ms(midnight).unwrap(), expected);
+            assert_eq!(
+                zone.date_at_ms(midnight - 1).unwrap(),
+                expected.pred_opt().unwrap()
+            );
+        }
+        assert!(zone.date_at_ms(i64::MAX).is_err());
     }
 
     #[test]

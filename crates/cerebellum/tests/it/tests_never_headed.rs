@@ -13,6 +13,31 @@ const WINDOWS_PROCESS_SECURITY_TEST: &str =
     "cerebellum/src/windows_launch/real_browser_tests/process_security.rs";
 const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/computer_capability/linux_launch_tests.rs";
 const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/computer_capability/linux_picture_tests.rs";
+const MACOS_PEER_TEST: &str = "cerebellum-macos/src/peer_attestation.rs";
+const HARDENED_PEER_SIGN: &str = r#"
+    Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--options", "runtime", "--entitlements",])
+        .arg(&plist)
+        .arg(&signed)
+        .output()
+"#;
+const READERS_INVENTORY_TEST: &str = "cerebellum/tests/it/readers_review_inventory.rs";
+const READERS_METADATA_QUERY: &str = r#"
+    Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args([
+            "metadata", "--locked", "--format-version", "1", "--filter-platform", target,
+            "--manifest-path", &format!("crates/{package}/Cargo.toml"),
+        ])
+        .output()
+"#;
+const READERS_DEP_INFO_CHECK: &str = r#"
+    Command::new(env!("CARGO"));
+    command.current_dir(root).args([
+        "check", "--release", "--locked", "--message-format", "json", "--target", target,
+        "--target-dir", target_dir, "-p", package, "--bin", binary,
+    ]);
+"#;
 const X11_DECODER_SPAWN: &str = r#"
     Command::new("/usr/bin/timeout")
         .args(["5s", &std::env::var("CK_X11_DECODE_PICTURE").unwrap()])
@@ -332,6 +357,30 @@ fn token_positions<'a>(words: &'a [Token], snippet: &str) -> impl Iterator<Item 
         })
 }
 
+fn macos_peer_fixture_spawn(words: &[Token], command: usize) -> bool {
+    let has = |snippet| token_positions(words, snippet).next().is_some();
+    // The code-signing flag test can only sign a private copy of its own image
+    // and relaunch that copy (or the original) as the ignored socket client.
+    has(r#"std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap()"#)
+        && has(r#"
+            let mut executable = std::env::current_exe().unwrap();
+            if hardened {
+                let signed = directory.join("hardened-peer");
+                std::fs::copy(&executable, &signed).unwrap();
+        "#)
+        && has("executable = signed; }")
+        && token_positions(words, "executable").count() == 4
+        && token_positions(words, "signed").count() == 4
+        && (token_positions(words, HARDENED_PEER_SIGN).eq([command])
+            || token_positions(
+                words,
+                r#"Command::new(executable).args([
+                    "--exact", "peer_attestation::tests::socket_client_fixture", "--ignored",
+                ])"#,
+            )
+            .eq([command]))
+}
+
 fn linux_bridge_fixture_spawn(words: &[Token], command: usize) -> bool {
     let has = |snippet| token_positions(words, snippet).next().is_some();
     match words.get(command + 4).map(|word| word.text.as_str()) {
@@ -515,6 +564,16 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         // not timeout itself or any other command it could wrap.
         let x11_decoder = path == LINUX_X11_PICTURE_TEST
             && token_positions(&tokens, X11_DECODER_SPAWN).eq([index]);
+        let macos_peer_fixture =
+            path == MACOS_PEER_TEST && macos_peer_fixture_spawn(&tokens, index);
+        // The inventory reads Cargo's resolved graph. Allow metadata only,
+        // not Cargo commands that could build or start a browser fixture.
+        let reader_metadata = path == READERS_INVENTORY_TEST
+            && token_positions(&tokens, READERS_METADATA_QUERY).eq([index]);
+        // The macOS inventory type-checks the release packages to read rustc's
+        // dependency files. That runs their build scripts, never a browser.
+        let reader_dep_info = path == READERS_INVENTORY_TEST
+            && token_positions(&tokens, READERS_DEP_INFO_CHECK).eq([index]);
         if !fixed_cli
             && !self_reexec
             && !relocated_fixture
@@ -522,6 +581,9 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && !windows_fixture
             && !desktop_fixture
             && !x11_decoder
+            && !macos_peer_fixture
+            && !reader_metadata
+            && !reader_dep_info
         {
             found.push(format!(
                 "{}: Command executable must use a reviewed fixture or test_browser",
@@ -530,6 +592,59 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         }
     }
     found
+}
+
+#[test]
+fn macos_peer_fixture_approval_is_tied_to_its_own_copied_image() {
+    let source = r#"
+        std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        let mut executable = std::env::current_exe().unwrap();
+        if hardened {
+            let signed = directory.join("hardened-peer");
+            std::fs::copy(&executable, &signed).unwrap();
+            let plist = directory.join("entitlements.plist");
+            std::fs::write(&plist, entitlements).unwrap();
+            let output = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--options", "runtime", "--entitlements",])
+                .arg(&plist).arg(&signed).output().unwrap();
+            executable = signed;
+        }
+        Command::new(executable).args([
+            "--exact", "peer_attestation::tests::socket_client_fixture", "--ignored",
+        ]).spawn().unwrap();
+    "#;
+    assert!(violations(MACOS_PEER_TEST, source).is_empty());
+    assert_eq!(violations("cerebellum/tests/other.rs", source).len(), 2);
+    let other_image = source.replace("std::env::current_exe().unwrap()", "browser_path()");
+    assert_eq!(violations(MACOS_PEER_TEST, &other_image).len(), 2);
+}
+
+#[test]
+fn readers_inventory_approval_is_tied_to_cargo_metadata() {
+    assert!(violations(READERS_INVENTORY_TEST, READERS_METADATA_QUERY).is_empty());
+    assert_eq!(
+        violations("cerebellum/tests/other.rs", READERS_METADATA_QUERY).len(),
+        1
+    );
+    let runs_code = READERS_METADATA_QUERY.replace("\"metadata\"", "\"run\"");
+    assert_eq!(violations(READERS_INVENTORY_TEST, &runs_code).len(), 1);
+}
+
+#[test]
+fn readers_dep_info_approval_is_tied_to_a_release_check() {
+    assert!(violations(READERS_INVENTORY_TEST, READERS_DEP_INFO_CHECK).is_empty());
+    assert_eq!(
+        violations("cerebellum/tests/other.rs", READERS_DEP_INFO_CHECK).len(),
+        1
+    );
+    for (from, to) in [("\"check\"", "\"run\""), ("\"--bin\"", "\"--example\"")] {
+        let changed = READERS_DEP_INFO_CHECK.replace(from, to);
+        assert_eq!(
+            violations(READERS_INVENTORY_TEST, &changed).len(),
+            1,
+            "{to}"
+        );
+    }
 }
 
 #[test]

@@ -26,13 +26,6 @@ struct Message {
 extern "C" {
     fn sendmsg(fd: c_int, message: *const Message, flags: c_int) -> isize;
     fn recvmsg(fd: c_int, message: *mut Message, flags: c_int) -> isize;
-    fn getsockopt(
-        fd: c_int,
-        level: c_int,
-        name: c_int,
-        value: *mut c_void,
-        size: *mut u32,
-    ) -> c_int;
     fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
     fn getuid() -> u32;
     fn geteuid() -> u32;
@@ -47,29 +40,6 @@ pub(super) fn uid() -> io::Result<u32> {
         return Err(io::Error::other("setuid probe refused"));
     }
     Ok(real)
-}
-
-pub(super) fn peer_token(socket: &UnixStream) -> io::Result<[u32; 8]> {
-    let mut token = [0u32; 8];
-    let mut size = 32;
-    // SAFETY: Darwin sys/un.h defines LOCAL_PEERTOKEN=6 at SOL_LOCAL=0,
-    // returning an audit_token_t (eight u32s), not a pid or a payload claim.
-    let status = unsafe {
-        getsockopt(
-            socket.as_raw_fd(),
-            0,
-            6,
-            token.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if size != 32 {
-        return Err(io::Error::other("wrong LOCAL_PEERTOKEN size"));
-    }
-    Ok(token)
 }
 
 pub(super) fn inheritable(fd: c_int, inherit: bool) -> io::Result<()> {

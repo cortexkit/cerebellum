@@ -63,6 +63,11 @@ screen text.
 On macOS, desktop control needs Accessibility, Screen Recording and Input
 Monitoring permission for `ck-cerebellum`, granted in System Settings.
 
+In builds that enable the macOS Mail and Messages readers, those readers
+require system SQLite 3.37 or newer. Older versions do not provide the table
+information needed to verify the stores' schema, so the readers report the
+stores as unsupported rather than reading them.
+
 On Linux, an agent can list and open apps, read an app's contents, press
 buttons and other controls, write into fields, and wait for a change. On X11 it
 can also take pictures of an app's windows, type and send keys, and, with your
@@ -174,6 +179,13 @@ Dependencies come from crates.io at exact versions; no other checkout is
 needed. Desktop control is advertised only by builds that carry the security
 review stamps that `scripts/release-build.sh` adds at compile time, so a plain
 development build offers the browser tools only.
+
+For a Windows release, run the launcher in `scripts/release/clean-env.sh` only
+from a trusted native environment. Trust `PATH`, `HOME`, Program Files
+(including `ProgramFiles(x86)`), ProgramData and the installed Windows SDK
+roots. The launcher drops Visual Studio developer-prompt markers and native
+library, header and SDK overrides so Rust can discover the installed MSVC
+linker and SDK instead of taking the first `link.exe` on Git Bash's `PATH`.
 
 ## Layout
 

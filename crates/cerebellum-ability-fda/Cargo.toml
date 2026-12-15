@@ -1,0 +1,25 @@
+[package]
+name = "cerebellum-ability-fda"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Read-only macOS Messages and Mail ability helper"
+
+[features]
+# Desk builds only: the helper accepts the desk driver's identifier instead of
+# ck-cerebellum's. build.rs refuses it in a release build.
+desk-probe = []
+
+[[bin]]
+name = "ck-cerebellum-fda"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cerebellum-ability = { path = "../cerebellum-ability" }
+cerebellum-macos = { path = "../cerebellum-macos", default-features = false, features = ["ability-fda"] }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+cerebellum-macos = { path = "../cerebellum-macos", default-features = false, features = ["test-support"] }
+rusqlite = "=0.37.0"
