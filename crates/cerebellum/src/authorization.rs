@@ -1532,6 +1532,13 @@ mod tests {
         let grants = GrantStore::default()
             .with_agent_grants(rows.clone())
             .with_public_web_baseline(signed_in.clone());
+        let target = ElementClassificationInput::new(
+            NodeIdentityInput::new("target", "frame", 1),
+            TargetKind::Input,
+        )
+        .input_type("text");
+        let classification =
+            classify_click(&NonTypeClassificationInput::new(1, target, ORIGIN)).unwrap();
         let typing = || AuthorizationRequest {
             conversation_key: "conversation",
             action: Action::Type,
@@ -1539,7 +1546,7 @@ mod tests {
             invocation_id: "invocation",
             bind_identity: "agent",
             signed_in_profile: "default",
-            classification: None,
+            classification: Some(&classification),
         };
         with_standing_caller(Some(StandingCaller { holder }), async {
             let public = grants.authorize(typing(), ORIGIN).unwrap();

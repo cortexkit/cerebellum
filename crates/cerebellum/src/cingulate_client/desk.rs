@@ -395,6 +395,19 @@ pub struct UserBrowserGrant {
     pub origin: String,
     pub severity: crate::authorization::Severity,
     pub hazards: BTreeSet<crate::authorization::HazardClass>,
+    /// Choices whose exact identity had no row or prior receipt before the
+    /// request. Only the desk records this evidence for recovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) first_insert_choices: Vec<String>,
+}
+
+impl UserBrowserGrant {
+    pub(crate) fn same_offer(&self, other: &Self) -> bool {
+        self.holder == other.holder
+            && self.origin == other.origin
+            && self.severity == other.severity
+            && self.hazards == other.hazards
+    }
 }
 
 impl CardLifecycle {

@@ -268,7 +268,6 @@ impl WebsiteRaise<'_> {
     pub(crate) fn register(
         self,
         card: &RaisedCard,
-        intent: UserBrowserGrant,
         store: &AgentGrants,
     ) -> Result<RaisedCard, String> {
         let desk = self.desk;
@@ -281,7 +280,6 @@ impl WebsiteRaise<'_> {
             || card.session != observed.session
             || card.subject != observed.subject
             || card.grant_ids != observed.grant_ids
-            || intent != observed.intent
             || store.machine_uuid() != Some(&observed.machine)
         {
             return Err("the recorded site offer does not match the request".into());
@@ -295,7 +293,7 @@ impl WebsiteRaise<'_> {
         }
         let current = registry
             .get_mut(&card.elicitation_id)
-            .filter(|current| *current == card)
+            .filter(|current| *current == card && current.lifecycle.user_browser_grant.is_none())
             .ok_or("site card is no longer recorded")?;
         if !unchanged || current.lifecycle.ended {
             current.lifecycle.deferred_use = false;
@@ -303,6 +301,18 @@ impl WebsiteRaise<'_> {
             desk.save_with_website(&website)?;
             return Err("a site permission changed while the card was raised".into());
         }
+        let mut intent = observed.intent.clone();
+        intent.first_insert_choices = observed
+            .grant_ids
+            .iter()
+            .filter(|choice| {
+                select(&observed.subject, &observed.grant_ids, &intent, choice)
+                    .filter(|selection| selection.frozen)
+                    .and_then(|selection| observed.identities.get(&selection.identity))
+                    .is_some_and(|prior| prior.row.is_none() && prior.receipt.is_none())
+            })
+            .cloned()
+            .collect();
         current.lifecycle.user_browser_grant = Some(intent);
         current.lifecycle.raised_at_ms = Some(observed.before_request);
         let registered = current.clone();
@@ -459,7 +469,10 @@ impl ConsentDesk {
                 session: session.clone(),
                 subject: subject.into(),
                 grant_ids: grant_ids.to_vec(),
-                intent: intent.clone(),
+                intent: UserBrowserGrant {
+                    first_insert_choices: Vec::new(),
+                    ..intent.clone()
+                },
                 machine,
                 identities,
             },
@@ -548,13 +561,24 @@ impl ConsentDesk {
             .get(&selection.identity)
             .and_then(|card| Receipt::of(card));
         let observation = website.registered.get(&current.elicitation_id);
-        // An older build could forget a newer receipt and remove its row
-        // while leaving a competing legacy card pending. After restart that
-        // absence is indistinguishable from a first approval.
-        if !selection.frozen && observation.is_none() && previous.is_none() && latest.is_none() {
+        // After a restart a missing row may have been revoked or pruned, even
+        // if no receipt survives. Only the original request can certify that
+        // the selected identity really was absent when the card went out.
+        if observation.is_none()
+            && previous.is_none()
+            && latest.is_none()
+            && (!selection.frozen || !intent.first_insert_choices.iter().any(|id| id == choice))
+        {
             return Ok(false);
         }
-        if observation.is_some_and(|observed| store.machine_uuid() != Some(&observed.machine)) {
+        if observation.is_some_and(|observed| {
+            store.machine_uuid() != Some(&observed.machine)
+                || current.subject != observed.subject
+                || current.session != observed.session
+                || current.grant_ids != observed.grant_ids
+                || !intent.same_offer(&observed.intent)
+                || !observed.identities.contains_key(&selection.identity)
+        }) {
             return Ok(false);
         }
         let admission = admission(

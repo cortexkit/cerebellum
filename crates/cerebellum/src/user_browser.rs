@@ -2392,13 +2392,18 @@ impl Context<'_> {
                 grant.severity.financial,
             ),
             hazards: grant.hazards.clone(),
+            first_insert_choices: Vec::new(),
         };
         let expected = match self.planes.consent.open_card_for(live.session(), &subject) {
             Some(existing)
                 if existing.kind == card.kind
                     && existing.grant_ids == card.grant_ids
                     && existing.decline_id == card.decline_id
-                    && existing.lifecycle.user_browser_grant.as_ref() == Some(&intent) =>
+                    && existing
+                        .lifecycle
+                        .user_browser_grant
+                        .as_ref()
+                        .is_some_and(|retained| retained.same_offer(&intent)) =>
             {
                 existing
             }
@@ -2420,7 +2425,7 @@ impl Context<'_> {
                     .raised(&ask_id)
                     .ok_or_else(|| refusal("grant_not_recorded"))?;
                 let expected = raising
-                    .register(&raised, intent, store)
+                    .register(&raised, store)
                     .map_err(|_| refusal("grant_storage_unavailable"))?;
                 if codemode {
                     match session
