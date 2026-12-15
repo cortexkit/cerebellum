@@ -19,7 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod member_command_line;
 mod production_session;
+
+use member_command_line::{read_member_command_line, CommandLine};
 
 const HELPER: &str = "windows_launch::real_browser_tests::process_security::process_access_helper";
 const REQUEST: &str = "process-access-request.json";
@@ -188,6 +191,7 @@ fn report_child_access(access: &[ChildAccess]) {
     }
 }
 
+#[cfg(test)]
 fn check_job_children(
     process: &DevToolsProcess,
 ) -> Result<Vec<(ChildTarget, RetainedProcessHandle)>, String> {
@@ -197,34 +201,46 @@ fn check_job_children(
     let mut readings = Vec::new();
     let mut children = Vec::new();
     for &pid in &pids {
-        let Ok(member) = cerebellum_windows::retain_process_handle_for_image(pid) else {
-            // Job membership is a snapshot. Ignore only a PID no longer in it.
-            if !process
-                .job_process_ids()
-                .map_err(|error| error.to_string())?
-                .contains(&pid)
-            {
+        let member = match process.retain_job_member(pid) {
+            Ok(member) => member,
+            Err(error) => {
+                // Job membership is a snapshot. Ignore only a PID no longer in it.
+                if !process
+                    .job_process_ids()
+                    .map_err(|error| error.to_string())?
+                    .contains(&pid)
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "could not retain live job member {pid}: {error}; job PIDs {pids:?}"
+                ));
+            }
+        };
+        let reading = read_member_command_line(
+            || member.command_line_utf16(),
+            || member.image_path(),
+            || member.exit_signaled(),
+            || std::thread::sleep(Duration::from_millis(20)),
+        )
+        .map_err(|error| {
+            format!("command line for job member {pid}: {error}; job PIDs {pids:?}")
+        })?;
+        let (line, recovered) = match reading {
+            CommandLine::Read(line) => (line, None),
+            CommandLine::Recovered(line, evidence) => (line, Some(evidence)),
+            CommandLine::Exited(evidence) => {
+                eprintln!("renderer sandbox: job member {pid} exited; {evidence}");
                 continue;
             }
-            return Err(format!(
-                "could not open live job member {pid}; job PIDs {pids:?}"
-            ));
         };
-        let line = match member.command_line_utf16() {
-            Ok(line) => line,
-            Err(_) if matches!(member.exit_signaled(), Ok(true)) => continue,
-            Err(error) => {
-                return Err(format!(
-                    "command line for job member {pid}: {error}; job PIDs {pids:?}"
-                ))
-            }
-        };
-        if line.is_empty() {
-            return Err(format!(
-                "empty command line for job member {pid}; job PIDs {pids:?}"
-            ));
-        }
         let args = read_command_line_arguments(&line).map_err(|error| error.to_string())?;
+        if let Some(evidence) = recovered {
+            let process_type = args
+                .iter()
+                .find_map(|arg| arg.to_str()?.strip_prefix("--type="));
+            eprintln!("renderer sandbox: command line recovered for job member {pid}; type {process_type:?}; {evidence}");
+        }
         if args.iter().any(|arg| arg == "--type=renderer") {
             let (rid, _) = member
                 .token_integrity_and_administrators()
