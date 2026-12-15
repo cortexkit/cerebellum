@@ -1396,31 +1396,96 @@ fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
 #[tokio::test]
 async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
     use super::website_reader::{answer, recovered, saved_card, store_at, ORIGIN, T};
+    use crate::agent_grants::AgentGrant;
     use crate::website_access::WebsiteAccessOffer;
-    for (worker, choice, offered) in [
-        (false, "allow_all_sites_30m", "allow_30m"),
-        (false, "allow_all_sites_always", "allow_30m"),
-        (true, "allow_all_sites_30m", "allow_30m"),
-        (true, "allow_all_sites_always", "allow_all_sites_always"),
-        (true, "allow_origin_always", "allow_origin_always"),
+
+    const SITE_TEMP: &str = "allow_30m";
+    const SITE_ALWAYS: &str = "allow_origin_always";
+    const PUBLIC_TEMP: &str = "allow_all_sites_30m";
+    const PUBLIC_ALWAYS: &str = "allow_all_sites_always";
+    let expiry = Some(T + 30 * 60 * 1000);
+    let exact = || Some((GrantSubject::Origin(ORIGIN.into()), expiry));
+    let public = Some((GrantSubject::AllSites, expiry));
+    for (worker, offered, choice, expected) in [
+        (false, SITE_TEMP, PUBLIC_TEMP, None),
+        (false, SITE_TEMP, PUBLIC_ALWAYS, None),
+        (true, SITE_TEMP, PUBLIC_TEMP, None),
+        (true, PUBLIC_ALWAYS, PUBLIC_ALWAYS, None),
+        (true, SITE_ALWAYS, SITE_ALWAYS, None),
+        (false, SITE_TEMP, SITE_TEMP, exact()),
+        (true, SITE_TEMP, SITE_TEMP, exact()),
+        (false, PUBLIC_TEMP, PUBLIC_TEMP, public.clone()),
+        (true, PUBLIC_TEMP, PUBLIC_TEMP, public),
+        (
+            false,
+            PUBLIC_ALWAYS,
+            PUBLIC_ALWAYS,
+            Some((GrantSubject::AllSites, None)),
+        ),
+        (
+            false,
+            SITE_ALWAYS,
+            SITE_ALWAYS,
+            Some((GrantSubject::Domain("example.com".into()), None)),
+        ),
     ] {
         let (store, _) = store_at(T + 1);
         let mut card = saved_card("el_card", ORIGIN, WebsiteAccessOffer::Edit, &[offered]);
-        if worker {
-            card.lifecycle.user_browser_grant.as_mut().unwrap().holder = GrantHolder::Worker {
+        let holder = if worker {
+            GrantHolder::Worker {
                 agent_id: "test-project".into(),
                 scope_ref: card.session.scope_ref.clone(),
-            };
-        }
+            }
+        } else {
+            GrantHolder::Head {
+                agent_id: "test-project".into(),
+            }
+        };
+        let intent = card.lifecycle.user_browser_grant.as_mut().unwrap();
+        intent.holder = holder.clone();
+        // Even an inconsistent receipt must not make an unoffered or worker
+        // permanent choice usable. Supply the recovery evidence so only the
+        // offered choice and holder rules can deny these cases.
+        intent.first_insert_choices = vec![choice.into()];
         let fixture = recovered(&store, std::slice::from_ref(&card));
+        let recovered = fixture.planes.consent.raised(&card.elicitation_id).unwrap();
+        assert_eq!(recovered, card);
         let record = Record::parse(answer("el_card", choice, Some(T))).unwrap();
         let lock = fixture.planes.consent.settlement_lock(&card.session);
         let _settlement = lock.lock().await;
-        assert!(!fixture
+        let settled = fixture
             .planes
             .consent
-            .settle_website(&card, &record, &store, false)
-            .unwrap());
-        assert!(rows(&fixture).is_empty());
+            .settle_website(&recovered, &record, &store, false)
+            .unwrap();
+        let case = format!("worker={worker}, offered={offered}, selected={choice}");
+        assert_eq!(settled, expected.is_some(), "{case}");
+        let granted = rows(&fixture);
+        if let Some((subject, expires_at_ms)) = expected {
+            let [row] = granted.as_slice() else {
+                panic!("expected one row: {case}: {granted:?}");
+            };
+            assert!(!row.id.is_empty(), "{case}");
+            assert_eq!(
+                row,
+                &AgentGrant {
+                    id: row.id.clone(),
+                    holder,
+                    subject,
+                    browser_target: Some(BrowserTarget::UserBrowser),
+                    machine_uuid: "test-machine".into(),
+                    granted_at_ms: T,
+                    expires_at_ms,
+                    card_ref: Some("el_card".into()),
+                    max_level: 3,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                "{case}"
+            );
+        } else {
+            assert!(granted.is_empty(), "{case}: {granted:?}");
+        }
     }
 }
