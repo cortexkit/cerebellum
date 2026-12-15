@@ -1,9 +1,46 @@
+use objc2_core_foundation::{CFRetained, CFString};
 use std::ffi::{CStr, OsStr};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
+
+const SC_STATUS_NO_KEY: i32 = 1004;
+
+#[link(name = "SystemConfiguration", kind = "framework")]
+extern "C" {
+    fn SCDynamicStoreCopyConsoleUser(
+        store: *const std::ffi::c_void,
+        uid: *mut libc::uid_t,
+        gid: *mut libc::gid_t,
+    ) -> *mut CFString;
+    fn SCError() -> i32;
+}
+
+/// Home recorded for the primary console user, without using the process's
+/// environment. The lookup can block on directory services.
+pub fn console_user_home() -> io::Result<Option<PathBuf>> {
+    let mut uid = libc::uid_t::MAX;
+    // SAFETY: null requests a temporary store and no group ID. The UID output
+    // is writable. A non-null name is a retained CFString from the Copy call.
+    let name = unsafe {
+        ptr::NonNull::new(SCDynamicStoreCopyConsoleUser(
+            ptr::null(),
+            &mut uid,
+            ptr::null_mut(),
+        ))
+        .map(|name| CFRetained::from_raw(name))
+    };
+    match name {
+        Some(name) if name.to_string() == "loginwindow" => Ok(None),
+        Some(_) if uid != libc::uid_t::MAX => home(uid).map(Some),
+        Some(_) => Err(io::Error::other("console user ID is unreadable")),
+        // SAFETY: SCError reads the calling thread's last framework error.
+        None if unsafe { SCError() } == SC_STATUS_NO_KEY => Ok(None),
+        None => Err(io::Error::other("console user is unreadable")),
+    }
+}
 
 pub(crate) fn home(uid: libc::uid_t) -> io::Result<PathBuf> {
     let mut buffer = vec![0; 1024];

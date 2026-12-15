@@ -58,8 +58,21 @@ pub(crate) async fn detect_linux(choice: DetectionChoice, config: &BrowserConfig
     .await
 }
 
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
+pub(crate) async fn detect_macos(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
+    detect(
+        choice,
+        config,
+        super::macos::resolve,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
 #[cfg_attr(
-    not(any(test, target_os = "linux")),
+    not(any(test, target_os = "linux", target_os = "macos")),
     expect(dead_code, reason = "settings cutover")
 )]
 pub(crate) async fn detect<T: Send + 'static>(

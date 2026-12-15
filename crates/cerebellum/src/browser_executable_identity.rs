@@ -118,7 +118,64 @@ fn verify_code_signed_executable(
     // number of reads is the file's slice count, so a per-read budget would let
     // a universal binary multiply it by four.
     let deadline = Instant::now() + VERIFIER_DEADLINE;
-    let whole_file = read_signing_details(verifier, path, None, deadline)?;
+    let verified = collect_signing_identity(|architecture| {
+        let mut command = signing_command(verifier, path, architecture);
+        verifier_output(deadline, move || command.spawn()).map(|bytes| signing_details(&bytes))
+    })?;
+    if !verified.matches_configured(expected) {
+        return Err(json!({
+            "outcome": "executable_identity_mismatch",
+            "claim_kind": verified.claim_kind(),
+            "expected_identity": expected,
+            "observed_identity": verified.display_identity(),
+        }));
+    }
+    Ok(verified)
+}
+
+/// Read slice hashes for installed code on the resolver's bounded worker.
+/// The caller checks the bundle's signature; display output is not a verdict.
+/// Spawn can stall, so keep it on this worker rather than freeing the reader
+/// slot while a separate thread is still trying to start the helper.
+#[cfg(target_os = "macos")]
+pub(crate) fn installed_slice_identity(
+    path: &Path,
+    budget: crate::browser_choice::resolution::ResolutionBudget,
+) -> Result<VerifiedExecutableIdentity, Value> {
+    installed_slices(budget, Instant::now, |architecture, deadline| {
+        let mut command = signing_command(Path::new("/usr/bin/codesign"), path, architecture);
+        run_verifier_child(deadline, || command.spawn())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn installed_slices(
+    budget: crate::browser_choice::resolution::ResolutionBudget,
+    mut now: impl FnMut() -> Instant,
+    mut read: impl FnMut(Option<&str>, Instant) -> Result<Vec<u8>, Value>,
+) -> Result<VerifiedExecutableIdentity, Value> {
+    let start = now();
+    let deadline = start
+        + budget
+            .remaining_at(start, VERIFIER_DEADLINE)
+            .ok_or_else(|| identity_unverifiable("verifier_timed_out"))?;
+    collect_signing_identity(|architecture| {
+        if now() >= deadline {
+            return Err(identity_unverifiable("verifier_timed_out"));
+        }
+        let bytes = read(architecture, deadline);
+        if now() >= deadline {
+            return Err(identity_unverifiable("verifier_timed_out"));
+        }
+        installed_signing_details(&bytes?, architecture.is_some())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn collect_signing_identity(
+    mut read: impl FnMut(Option<&str>) -> Result<SigningDetails, Value>,
+) -> Result<VerifiedExecutableIdentity, Value> {
+    let whole_file = read(None)?;
     let Some(architectures) = whole_file
         .format
         .as_deref()
@@ -133,7 +190,7 @@ fn verify_code_signed_executable(
     let mut signing_identifier: Option<String> = None;
     let mut slice_code_hashes = BTreeSet::new();
     for architecture in &architectures {
-        let slice = read_signing_details(verifier, path, Some(architecture), deadline)?;
+        let slice = read(Some(architecture))?;
         let (Some(identifier), Some(code_hash)) = (slice.identifier, slice.code_hash) else {
             return Err(identity_unverifiable("verifier_failed"));
         };
@@ -161,19 +218,10 @@ fn verify_code_signed_executable(
         return Err(identity_unverifiable("verifier_failed"));
     };
 
-    let verified = VerifiedExecutableIdentity::CodeSignedFile {
+    Ok(VerifiedExecutableIdentity::CodeSignedFile {
         signing_identifier,
         slice_code_hashes,
-    };
-    if !verified.matches_configured(expected) {
-        return Err(json!({
-            "outcome": "executable_identity_mismatch",
-            "claim_kind": verified.claim_kind(),
-            "expected_identity": expected,
-            "observed_identity": verified.display_identity(),
-        }));
-    }
-    Ok(verified)
+    })
 }
 
 /// The signing facts one `codesign -d` read reported.
@@ -200,14 +248,8 @@ const VERIFIER_DEADLINE: Duration = Duration::from_secs(5);
 #[cfg(target_os = "macos")]
 const VERIFIER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Run the verifier once, for the whole file or for one architecture slice.
 #[cfg(target_os = "macos")]
-fn read_signing_details(
-    verifier: &Path,
-    path: &Path,
-    architecture: Option<&str>,
-    deadline: Instant,
-) -> Result<SigningDetails, Value> {
+fn signing_command(verifier: &Path, path: &Path, architecture: Option<&str>) -> Command {
     let mut command = Command::new(verifier);
     crate::launch_nonce::without_launch_nonce(&mut command);
     command.args(["-d", "--verbose=4"]);
@@ -218,8 +260,12 @@ fn read_signing_details(
         .arg(path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let output = verifier_output(deadline, move || command.spawn())?;
-    let details = String::from_utf8_lossy(&output);
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn signing_details(output: &[u8]) -> SigningDetails {
+    let details = String::from_utf8_lossy(output);
     let mut parsed = SigningDetails {
         identifier: None,
         format: None,
@@ -234,7 +280,29 @@ fn read_signing_details(
             parsed.code_hash = Some(value.to_ascii_lowercase());
         }
     }
-    Ok(parsed)
+    parsed
+}
+
+#[cfg(target_os = "macos")]
+fn installed_signing_details(output: &[u8], slice: bool) -> Result<SigningDetails, Value> {
+    let details = signing_details(output);
+    let format = details.format.as_deref().unwrap_or_default();
+    let format = format.strip_prefix("app bundle with ").unwrap_or(format);
+    let architectures = signed_slice_architectures(format)
+        .ok_or_else(|| identity_unverifiable("verifier_failed"))?;
+    let valid_format = (format.starts_with("Mach-O thin (") && architectures.len() == 1)
+        || (!slice
+            && format.starts_with("Mach-O universal (")
+            && architectures.len() > 1
+            && architectures.iter().collect::<BTreeSet<_>>().len() == architectures.len());
+    let valid_hash = details
+        .code_hash
+        .as_deref()
+        .is_some_and(|hash| hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if !valid_format || (slice && !valid_hash) {
+        return Err(identity_unverifiable("verifier_failed"));
+    }
+    Ok(details)
 }
 
 #[cfg(target_os = "macos")]
@@ -903,6 +971,109 @@ fi
 
         assert_eq!(refusal["outcome"], "identity_unverifiable");
         assert_eq!(refusal["reason"], "verifier_failed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_slice_inventory_requires_complete_matching_architectures() {
+        use crate::browser_choice::resolution::ResolutionBudget;
+
+        const HASH_X86: &str = "11223344556677889900aabbccddeeff00112233";
+        const HASH_ARM: &str = "223344556677889900aabbccddeeff0011223344";
+        let start = Instant::now();
+        let inventory = |format: &str, observations: &[(&str, &str, &str)]| {
+            let mut reads = observations.iter();
+            installed_slices(
+                ResolutionBudget::until(start + Duration::from_secs(8)),
+                || start,
+                |requested, deadline| {
+                    assert_eq!(deadline, start + Duration::from_secs(5));
+                    if let Some(requested) = requested {
+                        let (arch, observed, hash) = reads.next().unwrap();
+                        assert_eq!(requested, *arch);
+                        Ok(format!("Format=Mach-O thin ({observed})\nIdentifier=com.google.Chrome\nCDHash={hash}\n").into_bytes())
+                    } else {
+                        Ok(format!("Format={format}\n").into_bytes())
+                    }
+                },
+            )
+        };
+        let universal = "Mach-O universal (x86_64 arm64)";
+        for (format, readings, hashes) in [
+            (
+                universal,
+                &[("x86_64", "x86_64", HASH_X86), ("arm64", "arm64", HASH_ARM)][..],
+                BTreeSet::from([HASH_X86.to_owned(), HASH_ARM.to_owned()]),
+            ),
+            (
+                "Mach-O thin (arm64)",
+                &[("arm64", "arm64", HASH_ARM)][..],
+                BTreeSet::from([HASH_ARM.to_owned()]),
+            ),
+        ] {
+            assert_eq!(
+                inventory(format, readings).unwrap(),
+                VerifiedExecutableIdentity::CodeSignedFile {
+                    signing_identifier: "com.google.Chrome".to_owned(),
+                    slice_code_hashes: hashes,
+                }
+            );
+        }
+        for (format, readings) in [
+            ("Mach-O universal (arm64)", &[][..]),
+            ("Mach-O universal (arm64 arm64)", &[][..]),
+            (universal, &[("x86_64", "arm64", HASH_ARM)][..]),
+            (
+                universal,
+                &[("x86_64", "x86_64", HASH_X86), ("arm64", "arm64", "")][..],
+            ),
+        ] {
+            assert_eq!(
+                inventory(format, readings).unwrap_err()["reason"],
+                "verifier_failed"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_slice_inventory_discards_a_late_slice_under_the_same_deadline() {
+        use crate::browser_choice::resolution::ResolutionBudget;
+        use std::cell::Cell;
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(100);
+        let now = Cell::new(start);
+        let mut calls = Vec::new();
+        let refusal = installed_slices(ResolutionBudget::until(deadline), || now.get(), |arch, limit| {
+            assert_eq!(limit, deadline);
+            calls.push(arch.map(str::to_owned));
+            if arch.is_some() {
+                now.set(deadline);
+                Ok(b"Format=Mach-O thin (x86_64)\nIdentifier=com.google.Chrome\nCDHash=11223344556677889900aabbccddeeff00112233\n".to_vec())
+            } else {
+                Ok(b"Format=Mach-O universal (x86_64 arm64)\n".to_vec())
+            }
+        }).unwrap_err();
+        assert_eq!(calls, [None, Some("x86_64".to_owned())]);
+        assert_eq!(refusal["reason"], "verifier_timed_out");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_slice_inventory_reads_a_native_executable_without_starting_it() {
+        use crate::browser_choice::resolution::ResolutionBudget;
+
+        let identity = installed_slice_identity(
+            Path::new("/bin/sleep"),
+            ResolutionBudget::until(Instant::now() + VERIFIER_DEADLINE),
+        )
+        .unwrap();
+        assert!(
+            matches!(identity, VerifiedExecutableIdentity::CodeSignedFile {
+            signing_identifier, slice_code_hashes,
+        } if signing_identifier == "com.apple.sleep" && !slice_code_hashes.is_empty())
+        );
     }
 
     #[cfg(target_os = "macos")]

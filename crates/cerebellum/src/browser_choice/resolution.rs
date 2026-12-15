@@ -33,7 +33,7 @@ impl ResolutionBudget {
 pub(crate) enum ResolutionFailure {
     /// Every supported source for the selected product confirmed absence.
     #[cfg_attr(
-        not(any(test, target_os = "linux")),
+        not(any(test, target_os = "linux", target_os = "macos")),
         expect(dead_code, reason = "settings cutover")
     )]
     NotInstalled,

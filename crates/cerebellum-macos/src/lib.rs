@@ -254,9 +254,10 @@ pub use ax_state::{
 };
 #[cfg(target_os = "macos")]
 pub use code_signing::{
-    audit_token_satisfies_requirement, bundle_code_satisfies_requirement,
-    bundle_code_signing_identity, code_satisfies_requirement, code_signing_identity,
-    current_process_leaf_sha1, CodeSigningError, CodeSigningIdentity, RequirementCheck,
+    audit_token_satisfies_requirement, bundle_code_requirement_all_architectures,
+    bundle_code_satisfies_requirement, bundle_code_signing_identity, code_satisfies_requirement,
+    code_signing_identity, current_process_leaf_sha1, BundleCodeReading, CodeSigningError,
+    CodeSigningIdentity, RequirementCheck,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use event_tap::{uptime_now_ns, SessionEventTap};
@@ -298,6 +299,8 @@ pub use macos::{
 pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 #[cfg(target_os = "macos")]
 pub use network_sandbox::{apply_helper_sandbox, HelperSandbox};
+#[cfg(target_os = "macos")]
+pub use passwd::console_user_home;
 #[cfg(target_os = "macos")]
 pub use peer_attestation::{
     local_socket_peer_audit_token, local_socket_peer_pid, parent_peer_satisfies_requirement,

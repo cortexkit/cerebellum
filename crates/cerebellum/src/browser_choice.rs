@@ -4,6 +4,8 @@ pub(crate) mod detection;
 pub(crate) mod launch;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 pub(crate) mod resolution;
 
 use std::sync::Arc;

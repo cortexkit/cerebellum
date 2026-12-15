@@ -1,0 +1,285 @@
+use super::*;
+use crate::browser_choice::detection::{self, Detection, DetectionChoice, DetectionHooks};
+use crate::browser_choice::resolution::ResolutionWorkers;
+use crate::browser_choice::BrowserTiming;
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::{symlink, PermissionsExt},
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
+
+const VERSION_A: &str = "11223344556677889900aabbccddeeff00112233";
+const VERSION_B: &str = "223344556677889900aabbccddeeff0011223344";
+
+fn budget() -> ResolutionBudget {
+    ResolutionBudget::until(Instant::now() + Duration::from_secs(10))
+}
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "ck-mac-resolution-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn machine(&self) -> PathBuf {
+        self.0.join("machine/Applications")
+    }
+
+    fn home(&self) -> PathBuf {
+        self.0.join("user")
+    }
+
+    fn bundle(applications: &Path) -> PathBuf {
+        applications.join(BUNDLE_NAME)
+    }
+
+    fn install(applications: &Path) -> PathBuf {
+        let bundle = Self::bundle(applications);
+        let executable = bundle.join(EXECUTABLE);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(
+            bundle.join("Contents/Info.plist"),
+            "not used by fake signer",
+        )
+        .unwrap();
+        write_executable(&executable);
+        bundle
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn write_executable(path: &Path) {
+    fs::write(path, "not a runnable program").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum Reading {
+    Approved(&'static str),
+    WrongDeveloper,
+    WrongIdentifier,
+    WrongExecutable,
+    Unreadable,
+    ReplacedDuringRequirement,
+    ReplacedDuringSlices,
+}
+
+struct FakeEvidence {
+    home: PathBuf,
+    reading: Reading,
+    calls: Arc<Mutex<Vec<Call>>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Call {
+    Home,
+    Requirement(PathBuf),
+    Slices(PathBuf),
+}
+
+impl BundleEvidence for FakeEvidence {
+    fn console_home(&self) -> io::Result<Option<PathBuf>> {
+        self.calls.lock().unwrap().push(Call::Home);
+        Ok(Some(self.home.clone()))
+    }
+
+    fn requirement(&self, bundle: &Path, requirement: &str) -> Result<BundleCodeReading, ()> {
+        assert_eq!(requirement, CHROME_PARENT_REQUIREMENT);
+        assert!(requirement.contains("identifier \"com.google.Chrome\""));
+        assert!(requirement.contains("subject.OU] = \"EQHXZ8M8AV\""));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::Requirement(bundle.to_owned()));
+        let executable = bundle.join(EXECUTABLE);
+        match self.reading {
+            Reading::WrongDeveloper => Ok(BundleCodeReading::NotSatisfied(-67050)),
+            Reading::Unreadable => Err(()),
+            Reading::WrongExecutable => Ok(BundleCodeReading::Satisfied {
+                main_executable: bundle.join("Contents/MacOS/Another Program"),
+            }),
+            Reading::ReplacedDuringRequirement => {
+                // Replace a directory, retaining the old file and inode;
+                // agreeing slice output must not make the new app acceptable.
+                fs::rename(bundle, bundle.with_extension("old")).unwrap();
+                Fixture::install(bundle.parent().unwrap());
+                Ok(BundleCodeReading::Satisfied {
+                    main_executable: executable,
+                })
+            }
+            _ => Ok(BundleCodeReading::Satisfied {
+                main_executable: executable,
+            }),
+        }
+    }
+
+    fn slice_identity(
+        &self,
+        path: &Path,
+        budget: ResolutionBudget,
+    ) -> Result<VerifiedExecutableIdentity, ()> {
+        assert!(check_budget(budget).is_ok());
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::Slices(path.to_owned()));
+        if matches!(self.reading, Reading::ReplacedDuringSlices) {
+            fs::rename(path, path.with_extension("old")).unwrap();
+            write_executable(path);
+        }
+        let (identifier, hash) = match self.reading {
+            Reading::Approved(hash) => ("com.google.Chrome", hash),
+            Reading::WrongIdentifier => ("com.example.Chrome", VERSION_A),
+            _ => ("com.google.Chrome", VERSION_A),
+        };
+        Ok(VerifiedExecutableIdentity::CodeSignedFile {
+            signing_identifier: identifier.to_owned(),
+            slice_code_hashes: BTreeSet::from([hash.to_owned()]),
+        })
+    }
+}
+
+#[tokio::test]
+async fn installed_bundle_selection_detection_and_preflight_share_the_same_evidence() {
+    let fixture = Fixture::new();
+    let machine = fixture.machine();
+    let user_bundle = Fixture::install(&fixture.home().join("Applications"));
+    let mut fake = FakeEvidence {
+        home: fixture.home(),
+        reading: Reading::Approved(VERSION_A),
+        calls: Arc::default(),
+    };
+    let calls = fake.calls.clone();
+    let take_calls = || std::mem::take(&mut *calls.lock().unwrap());
+    let expected_reads = |bundle: &Path| {
+        vec![
+            Call::Requirement(bundle.to_owned()),
+            Call::Slices(bundle.join(EXECUTABLE)),
+        ]
+    };
+
+    let user = resolve_with(&fake, &machine, budget()).unwrap();
+    assert_eq!(user.bundle, user_bundle);
+    let mut expected = vec![Call::Home];
+    expected.extend(expected_reads(&user_bundle));
+    assert_eq!(take_calls(), expected);
+
+    let machine_bundle = Fixture::install(&machine);
+    let detection_machine = machine.clone();
+    let detector = FakeEvidence {
+        calls: calls.clone(),
+        home: fixture.home(),
+        reading: fake.reading,
+    };
+    static WORKERS: ResolutionWorkers = ResolutionWorkers::new();
+    let found = detection::detect(
+        DetectionChoice::Automatic {
+            product: BrowserProduct::ChromeStable,
+        },
+        &BrowserTiming::default().into_pathless_config(),
+        move |_, budget| resolve_with(&detector, &detection_machine, budget),
+        Some(DetectionHooks {
+            supported: true,
+            workers: &WORKERS,
+        }),
+    )
+    .await;
+    assert!(matches!(found, Detection::Detected { name } if name.as_str() == "Google Chrome"));
+    assert_eq!(take_calls(), expected_reads(&machine_bundle));
+
+    for version in [VERSION_A, VERSION_B] {
+        if version == VERSION_B {
+            fs::rename(&machine_bundle, machine_bundle.with_extension("previous")).unwrap();
+            Fixture::install(&machine);
+        }
+        fake.reading = Reading::Approved(version);
+        let proof = resolve_with(&fake, &machine, budget()).unwrap();
+        assert_eq!(proof.bundle, machine_bundle);
+        assert_eq!(proof.image.path, machine_bundle.join(EXECUTABLE));
+        assert_eq!(
+            proof.identity,
+            VerifiedExecutableIdentity::CodeSignedFile {
+                signing_identifier: "com.google.Chrome".to_owned(),
+                slice_code_hashes: BTreeSet::from([version.to_owned()]),
+            }
+        );
+        assert_eq!(take_calls(), expected_reads(&machine_bundle));
+    }
+
+    for (reading, reads_slices) in [
+        (Reading::WrongDeveloper, false),
+        (Reading::WrongIdentifier, true),
+        (Reading::WrongExecutable, false),
+        (Reading::Unreadable, false),
+        (Reading::ReplacedDuringRequirement, false),
+        (Reading::ReplacedDuringSlices, true),
+    ] {
+        fake.reading = reading;
+        assert_eq!(
+            resolve_with(&fake, &machine, budget()).unwrap_err(),
+            ResolutionFailure::Unverified
+        );
+        let mut expected = expected_reads(&machine_bundle);
+        if !reads_slices {
+            expected.pop();
+        }
+        assert_eq!(take_calls(), expected);
+    }
+
+    fs::remove_dir_all(&machine_bundle).unwrap();
+    symlink(&user_bundle, &machine_bundle).unwrap();
+    assert_eq!(
+        resolve_with(&fake, &machine, budget()).unwrap_err(),
+        ResolutionFailure::Unverified
+    );
+    assert!(take_calls().is_empty());
+    fs::remove_file(&machine_bundle).unwrap();
+    fs::create_dir(&machine_bundle).unwrap();
+    assert_eq!(
+        resolve_with(&fake, &machine, budget()).unwrap_err(),
+        ResolutionFailure::Unverified
+    );
+    assert!(take_calls().is_empty());
+
+    fs::remove_dir(&machine_bundle).unwrap();
+    fs::remove_dir_all(&user_bundle).unwrap();
+    assert_eq!(
+        resolve_with(&fake, &machine, budget()).unwrap_err(),
+        ResolutionFailure::NotInstalled
+    );
+    assert_eq!(take_calls(), [Call::Home]);
+    assert_eq!(
+        resolve_with(&fake, &machine, ResolutionBudget::until(Instant::now())).unwrap_err(),
+        ResolutionFailure::Expired
+    );
+    assert!(take_calls().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_detection_does_not_read_the_native_install() {
+    assert_eq!(
+        detection::detect_macos(
+            DetectionChoice::Disabled,
+            &BrowserTiming::default().into_pathless_config()
+        )
+        .await,
+        Detection::Off
+    );
+}
