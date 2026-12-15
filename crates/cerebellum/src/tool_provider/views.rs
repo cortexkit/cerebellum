@@ -31,12 +31,11 @@ const COMPUTER_PAGE: &str = include_str!("../../resources/tool-views/computer-pa
 /// --catalog` prints it. Catalog 1.1 can change without changing our template
 /// sources, but the display server refuses a template naming a retired digest.
 const TOOL_CATALOG_DIGEST: &str =
-    "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb";
+    "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1";
 
 /// Raised whenever a template changes. A pin's record schema and reads never
 /// change; the display server replaces a kept view only at a higher revision.
-pub(crate) const TEMPLATE_REVISION: u64 = 8;
-const BROWSER_KEYS_TEMPLATE_REVISION: u64 = 9;
+const TEMPLATE_REVISION: u64 = 10;
 
 fn template(profile: &str, source: &str) -> Value {
     json!({
@@ -54,30 +53,20 @@ fn templates(tool: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn tool_templates(tool: &str, input: &Value) -> (Value, u64) {
+fn tool_templates(tool: &str, input: &Value) -> Value {
     let (row, page) = templates(tool);
-    // Old browser pins do not declare `input.key`; keep their original
-    // templates so every input reference remains valid for its own pin.
-    let keys = tool == flat_tools::BROWSER_USE && input["properties"].get("key").is_some();
-    let source = |template: &'static str| {
-        if keys {
-            std::borrow::Cow::Owned(template.replacen(
-                "export const action = ",
-                "export const action = input.action == \"press_key\" ? \"Press key: \" + (input.key ?? \"\") : ",
-                1,
-            ))
-        } else {
-            std::borrow::Cow::Borrowed(template)
-        }
+    // Older browser pins have no key property, so only rows for pins that
+    // declare it can include the key in the title.
+    let row = if tool == flat_tools::BROWSER_USE && input["properties"].get("key").is_some() {
+        std::borrow::Cow::Owned(row.replacen(
+            "input.action == \"press_key\" ? \"Press key\" : ",
+            "input.action == \"press_key\" ? \"Press key: \" + (input.key ?? \"\") : ",
+            1,
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(row)
     };
-    (
-        json!({"row": template("tool_row", &source(row)), "page": template("tool_page", &source(page))}),
-        if keys {
-            BROWSER_KEYS_TEMPLATE_REVISION
-        } else {
-            TEMPLATE_REVISION
-        },
-    )
+    json!({"row": template("tool_row", &row), "page": template("tool_page", page)})
 }
 
 /// The view for one pin, read from the published table as data. Neither the
@@ -85,12 +74,12 @@ fn tool_templates(tool: &str, input: &Value) -> (Value, u64) {
 /// code, so a later definition change cannot alter a pin already served.
 fn view(pin: &str, entry: &Value) -> ViewManifest {
     let tool = SchemaPin::parse(pin).expect("published pin").tool;
-    let (template, revision) = tool_templates(&tool, &entry["tool"]["input_schema"]);
+    let template = tool_templates(&tool, &entry["tool"]["input_schema"]);
     let schema = serde_json::from_value(entry["record_schema"].clone()).expect("kept schema");
     let reads = serde_json::from_value(entry["reads"].clone()).expect("kept reads");
     let tool = serde_json::from_value(entry["tool"].clone()).expect("kept tool definition");
     ViewManifest::new(schema, reads, template)
-        .with_template_revision(revision)
+        .with_template_revision(TEMPLATE_REVISION)
         .with_tool(tool)
 }
 

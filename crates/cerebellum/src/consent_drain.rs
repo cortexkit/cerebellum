@@ -11,7 +11,7 @@ use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{
     AbilityAnswers, Apply, ApplyFailed, ConsentDesk, DrainReport, Ending, RaisedCard, RegistryStore,
 };
-use crate::cingulate_client::live_call::{LiveCall, NotLive};
+use crate::cingulate_client::live_call::{LiveCall, NotLive, SessionKey};
 use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use crate::cingulate_client::wire::Record;
 use crate::{AcceptedBindFacts, BoundRoute, Frame, Planes};
@@ -33,6 +33,12 @@ pub struct AppliedSettlement {
 /// `ApplyFailed` in that case, so the drain cannot ack before the holder's write.
 pub trait ConsentEffects: Send + Sync {
     fn has_pending(&self, card: &RaisedCard) -> bool;
+    #[cfg(windows)]
+    fn check_remote_pending(&self, _card: &RaisedCard) -> bool {
+        false
+    }
+    #[cfg(windows)]
+    fn discard_pending(&self, _card: &RaisedCard) {}
     fn apply(
         &self,
         card: &RaisedCard,
@@ -137,6 +143,33 @@ impl ConsentDrain {
                 // Absence of an adapter is not proof of a lost pending record.
                 continue;
             };
+            #[cfg(windows)]
+            if adapter.check_remote_pending(card) {
+                use crate::cingulate_client::wire::CardState;
+                // Only an admitted route can check a saved card with Cingulate.
+                // An answered grant still needs settlement from the feed.
+                match session.get(&card.elicitation_id).await {
+                    Ok(record)
+                        if record.elicitation_id == card.elicitation_id
+                            && record.state == CardState::Expired =>
+                    {
+                        adapter.discard_pending(card)
+                    }
+                    Ok(record)
+                        if record.elicitation_id == card.elicitation_id
+                            && record.state == CardState::Withdrawn =>
+                    {
+                        adapter.discard_pending(card);
+                        desk.forget(std::slice::from_ref(&card.elicitation_id));
+                    }
+                    Err(Ending::NoAnswer) => {
+                        adapter.discard_pending(card);
+                        desk.forget(std::slice::from_ref(&card.elicitation_id));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if card.kind.single_use() || card.lifecycle.deferred_use || adapter.has_pending(card) {
                 continue;
             }
@@ -201,6 +234,25 @@ impl ConsentDrain {
     }
 }
 
+pub(crate) fn forget_session(planes: &Planes, session: &SessionKey) {
+    let _ = planes.consent.forget_session(session);
+    #[cfg(windows)]
+    planes
+        .management
+        .end_windows_rebind_sessions(|owner| owner == session);
+}
+
+pub(crate) fn forget_sessions_before(planes: &Planes, stamp: &subc_protocol::scope::ScopeStamp) {
+    let owner = serde_json::to_string(&stamp.owner).unwrap_or_default();
+    let _ = planes
+        .consent
+        .forget_sessions_before(&owner, &stamp.scope_ref, stamp.scope_epoch);
+    #[cfg(windows)]
+    planes.management.end_windows_rebind_sessions(|session| {
+        session.precedes(&owner, &stamp.scope_ref, stamp.scope_epoch)
+    });
+}
+
 /// Require the same admitted head or worker session as consent-raising calls.
 /// An operator's direct route cannot borrow
 /// the agent's permission to reach Cingulate merely by copying its scope stamp.
@@ -248,6 +300,22 @@ impl CingulateOpener for UnconfiguredCingulate {
 /// Failure to resolve the production registry path is an unreadable registry,
 /// not permission to replace durable consent state with an empty memory store.
 pub(crate) struct UnavailableRegistry(pub String);
+
+pub(crate) fn production_registry(real_module: bool) -> Arc<dyn RegistryStore> {
+    #[cfg(not(windows))]
+    let _ = real_module;
+    match crate::cingulate_client::desk::FileRegistryStore::production() {
+        Ok(store) => {
+            #[cfg(windows)]
+            if real_module {
+                let cards = store.load().ok();
+                crate::management::windows_rebind_pending::sweep_at_startup(cards.as_deref());
+            }
+            Arc::new(store)
+        }
+        Err(error) => Arc::new(UnavailableRegistry(error)),
+    }
+}
 
 impl RegistryStore for UnavailableRegistry {
     fn load(&self) -> Result<Vec<RaisedCard>, String> {
@@ -918,6 +986,56 @@ mod tests {
                 assert_eq!(report.acked, Some(1));
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn consumed_profile_rebind_refusal_is_not_reported_as_executed() {
+        struct RefusedRebind;
+        impl ConsentEffects for RefusedRebind {
+            fn has_pending(&self, _: &RaisedCard) -> bool {
+                true
+            }
+            fn apply(
+                &self,
+                _: &RaisedCard,
+                _: &Record,
+                _: &Ending,
+            ) -> Result<AppliedSettlement, ApplyFailed> {
+                Ok(AppliedSettlement {
+                    effect: Apply::RefusedAtDispatch,
+                    completion: None,
+                })
+            }
+        }
+
+        let cingulate = ScriptedCingulate::new().accept_execution_reports();
+        cingulate.report_features(Some(crate::cingulate_client::features::CingulateFeatures {
+            no_expiry: true,
+            ..Default::default()
+        }));
+        feed(&cingulate);
+        let (planes, _dir, store) = planes(
+            &[card(CardKind::ProfileReidentification)],
+            Arc::new(cingulate.clone()),
+        );
+        planes
+            .consent_drain
+            .register(CardKind::ProfileReidentification, Arc::new(RefusedRebind));
+        ordinary_reply(&invoke(&planes, 1).await);
+        let card = store.load().unwrap().pop().unwrap();
+        assert!(card.applied && card.lifecycle.acked);
+        assert_eq!(
+            card.lifecycle.final_report,
+            Some(crate::cingulate_client::desk::ExecutionReport {
+                execution: wire::Execution::ApprovedNotExecuted,
+                reason: Some(wire::ExecutionReason::RefusedAtDispatch),
+            })
+        );
+        assert!(cingulate.calls().iter().any(|(method, params)| {
+            method == wire::CONSENT_REPORT_EXECUTION
+                && params["execution"] == "approved_not_executed"
+                && params["reason"] == "refused_at_dispatch"
+        }));
     }
 
     async fn deadline_in_wait(hold: bool) {

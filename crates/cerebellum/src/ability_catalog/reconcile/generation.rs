@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{super::verify::Pin, records::AppliedSnapshot};
+use super::{
+    super::verify::Pin,
+    records::{AppliedSnapshot, InstalledPackage},
+};
 
 #[derive(Deserialize)]
 pub(super) struct GenerationRead {
@@ -32,11 +35,19 @@ pub(super) struct Generation {
     pub(super) id: String,
     state: State,
     closure: Vec<Value>,
+    #[serde(default, deserialize_with = "recorded_consumers")]
+    pub(super) consumers: Option<Vec<String>>,
     error: Option<PinError>,
     #[serde(default)]
     pinned_status: Vec<PinStatus>,
     #[serde(skip)]
     pub(super) abilities: BTreeMap<String, AbilityPin>,
+}
+
+fn recorded_consumers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
@@ -121,14 +132,19 @@ impl GenerationRead {
         }
     }
 
-    pub(super) fn retain_locked(&self, snapshot: &mut AppliedSnapshot) {
+    pub(super) fn retain_locked(
+        &self,
+        snapshot: &mut AppliedSnapshot,
+        deferred: &BTreeMap<String, InstalledPackage>,
+    ) {
         let locked: BTreeMap<_, _> = self
             .locked
             .iter()
             .map(|entry| (entry.name.as_str(), entry.incarnation.as_str()))
             .collect();
         snapshot.packages.retain(|name, entry| {
-            locked.get(name.as_str()).copied() == Some(entry.incarnation.as_str())
+            deferred.contains_key(name)
+                || locked.get(name.as_str()).copied() == Some(entry.incarnation.as_str())
         });
     }
 
@@ -169,12 +185,43 @@ impl Generation {
         Some(())
     }
 
-    pub(super) fn matches(&self, snapshot: &AppliedSnapshot) -> bool {
+    pub(super) fn requires_cerebellum(&self) -> Option<bool> {
+        self.consumers
+            .as_ref()
+            .map(|modules| modules.iter().any(|id| id == "cerebellum"))
+    }
+
+    pub(super) fn includes_incarnation(&self, name: &str, incarnation: &str) -> bool {
+        self.abilities
+            .get(name)
+            .is_some_and(|pin| pin.incarnation == incarnation)
+    }
+
+    pub(super) fn matches(
+        &self,
+        snapshot: &AppliedSnapshot,
+        retained: &BTreeMap<String, InstalledPackage>,
+    ) -> bool {
         snapshot.generation_id.as_deref() == Some(&self.id)
-            && snapshot.packages.len() == self.abilities.len()
-            && self.abilities.iter().all(|(name, entry)| {
+            && snapshot.packages.len()
+                == retained.len()
+                    + self
+                        .abilities
+                        .keys()
+                        .filter(|name| !retained.contains_key(*name))
+                        .count()
+            && self
+                .abilities
+                .iter()
+                .filter(|(name, _)| !retained.contains_key(*name))
+                .all(|(name, entry)| {
+                    snapshot.packages.get(name).is_some_and(|applied| {
+                        applied.incarnation == entry.incarnation && applied.copy.pin == entry.pin
+                    })
+                })
+            && retained.iter().all(|(name, entry)| {
                 snapshot.packages.get(name).is_some_and(|applied| {
-                    applied.incarnation == entry.incarnation && applied.copy.pin == entry.pin
+                    applied.incarnation == entry.incarnation && applied.copy == entry.copy
                 })
             })
     }

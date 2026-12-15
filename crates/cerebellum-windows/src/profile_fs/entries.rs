@@ -5,15 +5,198 @@ use super::*;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+    FileRenameInformation, NtSetInformationFile, FILE_OPEN_IF, FILE_RENAME_INFORMATION,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 
 const ENTRY_ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-/// One entry directly inside a directory. Its attributes are read on a handle
-/// opened with `FILE_OPEN_REPARSE_POINT`, so a symbolic link or junction
-/// reports itself rather than its target.
+fn private_file_descriptor() -> io::Result<Descriptor> {
+    let user = current_process_token_user_sid()?;
+    Descriptor::new(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)"))
+}
+
+/// Render the private file creation descriptor as a Windows security reading.
+pub fn private_file_security() -> io::Result<String> {
+    private_file_descriptor()?.owner_and_dacl()
+}
+
+/// An append handle with security and link-count readings for that same file.
+pub struct AppendHandle(File);
+
+impl AppendHandle {
+    pub fn file(&self) -> &File {
+        &self.0
+    }
+
+    pub fn link_count(&self) -> io::Result<u32> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The output pointer is to a live, correctly sized structure.
+        if unsafe { GetFileInformationByHandle(self.0.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.nNumberOfLinks)
+    }
+
+    pub fn owner_sid(&self) -> io::Result<String> {
+        owner_sid(&self.0)
+    }
+
+    pub fn owner_and_dacl(&self) -> io::Result<String> {
+        owner_and_dacl(&self.0)
+    }
+}
+
+/// A synced file held open in its destination directory until publication.
+pub struct StagedFile<'a> {
+    file: File,
+    directory: &'a File,
+    name: &'a OsStr,
+    published: bool,
+}
+
+impl StagedFile<'_> {
+    pub fn owner_sid(&self) -> io::Result<String> {
+        owner_sid(&self.file)
+    }
+
+    pub fn owner_and_dacl(&self) -> io::Result<String> {
+        owner_and_dacl(&self.file)
+    }
+
+    pub fn publish(mut self) -> io::Result<()> {
+        rename_into(&self.file, self.directory, self.name)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = dispose(&self.file);
+        }
+    }
+}
+
+impl HeldRoot {
+    /// Hold a directory and every ancestor without following any reparse point.
+    pub fn open_for_entry_access(path: &Path, create_missing: bool) -> Result<Self, OpenError> {
+        open_directory(path, create_missing, WALK_ACCESS | FILE_LIST_DIRECTORY)
+    }
+
+    pub fn entry_readings(&self) -> io::Result<Vec<DirectoryEntryReading>> {
+        directory_entry_readings(self.file())
+    }
+
+    /// Read one ordinary file relative to this directory, without following links.
+    pub fn read_bounded_file(&self, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+        let file = open_relative(
+            self.file(),
+            name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            // Let a writer replace the name, but not modify the opened file.
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            None,
+        )?;
+        if attributes(&file)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 || file.metadata()?.len() > limit
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    }
+
+    fn open_for_delete(&self, name: &OsStr) -> io::Result<File> {
+        open_relative(
+            self.file(),
+            name,
+            DELETE | SYNCHRONIZE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            None,
+        )
+    }
+
+    /// Remove the named file itself, not the target of a link.
+    pub fn remove_file_no_follow(&self, name: &OsStr) -> io::Result<()> {
+        dispose(&self.open_for_delete(name)?)
+    }
+
+    /// Rename within this directory, moving a link itself rather than its target.
+    pub fn rename_file_no_follow(&self, name: &OsStr, target: &OsStr) -> io::Result<()> {
+        rename_into(&self.open_for_delete(name)?, self.file(), target)
+    }
+
+    /// Open an ordinary file for appending without following links. An absent
+    /// file is created private; opening an existing file does not change it.
+    pub fn append_file_no_follow(&self, name: &OsStr) -> io::Result<AppendHandle> {
+        let file = open_relative(
+            self.file(),
+            name,
+            (FILE_GENERIC_WRITE & !FILE_WRITE_DATA) | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            FILE_OPEN_IF,
+            FILE_NON_DIRECTORY_FILE,
+            Some(&private_file_descriptor()?),
+        )?;
+        if attributes(&file)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(AppendHandle(file))
+    }
+
+    /// Exclusively create and sync a private file for later handle-relative
+    /// publication. A stale temporary name cannot supply the file or its DACL.
+    pub fn stage_private_file<'a>(
+        &'a self,
+        name: &'a OsStr,
+        bytes: &[u8],
+    ) -> io::Result<StagedFile<'a>> {
+        let directory = self.file();
+        let descriptor = private_file_descriptor()?;
+        let create = || {
+            open_relative(
+                directory,
+                &private_temporary_name(name)?,
+                FILE_GENERIC_WRITE | DELETE | READ_CONTROL,
+                0,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE,
+                Some(&descriptor),
+            )
+        };
+        let mut result = create();
+        for _ in 0..3 {
+            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists) {
+                break;
+            }
+            result = create();
+        }
+        let mut staged = StagedFile {
+            file: result?,
+            directory,
+            name,
+            published: false,
+        };
+        staged.file.write_all(bytes)?;
+        staged.file.sync_all()?;
+        Ok(staged)
+    }
+}
+
+/// One entry directly inside a directory, with the attributes of the entry
+/// itself rather than any target of a symbolic link or junction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryEntryReading {
     pub name: OsString,
@@ -21,6 +204,10 @@ pub struct DirectoryEntryReading {
 }
 
 impl DirectoryEntryReading {
+    pub fn is_directory(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
     pub fn is_reparse_point(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
@@ -109,6 +296,28 @@ fn temporary_name(name: &OsStr) -> OsString {
     temporary
 }
 
+fn private_temporary_name(name: &OsStr) -> io::Result<OsString> {
+    let mut nonce = [0; 16];
+    // The system RNG needs no provider handle and writes 16 bytes to the buffer.
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            nonce.as_mut_ptr(),
+            16,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "temporary file name RNG: {status:#x}"
+        )));
+    }
+    let mut temporary = OsString::from(".");
+    temporary.push(name);
+    temporary.push(format!(".ck-{:032x}.tmp", u128::from_ne_bytes(nonce)));
+    Ok(temporary)
+}
+
 fn rename_into(file: &File, directory: &File, name: &OsStr) -> io::Result<()> {
     // Call the NT service, not SetFileInformationByHandle(FileRenameInfo):
     // that Win32 wrapper accepts only a full destination path and fails with
@@ -116,6 +325,15 @@ fn rename_into(file: &File, directory: &File, name: &OsStr) -> io::Result<()> {
     // FileRenameInformation resolves a relative name inside RootDirectory,
     // which is what keeps the rename inside the held directory.
     let wide: Vec<u16> = name.encode_wide().collect();
+    if wide.is_empty()
+        || name == "."
+        || name == ".."
+        || wide
+            .iter()
+            .any(|unit| matches!(unit, 0 | 0x2f | 0x3a | 0x5c))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let name_bytes = size_of_val(wide.as_slice());
     // The I/O manager refuses a length below the fixed structure size, even
     // for a name short enough to fit in its padding.

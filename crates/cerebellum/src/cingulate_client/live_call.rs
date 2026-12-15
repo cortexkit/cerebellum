@@ -66,7 +66,7 @@ impl SessionKey {
         (owner, &self.scope_ref, self.scope_epoch)
     }
 
-    pub(super) fn precedes(&self, owner: &str, scope_ref: &str, epoch: u64) -> bool {
+    pub(crate) fn precedes(&self, owner: &str, scope_ref: &str, epoch: u64) -> bool {
         self.scope_epoch < epoch
             && self
                 == &Self {

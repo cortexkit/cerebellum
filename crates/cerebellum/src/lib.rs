@@ -1538,7 +1538,7 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             // as a runner whose earlier watcher stopped while the scope lived:
             // forget_ended below clears it, so it must be revoked now.
             conversations.extend(planes.scopes.epoch_conversations(&key));
-            let _ = planes.consent.forget_session(&session);
+            consent_drain::forget_session(&planes, &session);
             revoke_scope(&planes, &conversations).await;
             planes.scopes.forget_ended(&key);
             return;
@@ -1552,6 +1552,9 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
             .consent
             .awaiting_execution_sessions()
             .contains(&session);
+        #[cfg(windows)]
+        let consent_waiting =
+            consent_waiting || planes.management.has_windows_rebind_refusals(&session);
         let held_waiting = planes.calls.has_pending_scope(&held_scope_identity(&key));
         #[cfg(any(windows, test))]
         let approval_needs_cleanup = planes
@@ -1766,11 +1769,7 @@ async fn scope_epoch_admits_bind(
             }
             // Every lower epoch's session has ended, whether or not a route of
             // it is still bound: forget the cards they raised, here only.
-            let _ = planes.consent.forget_sessions_before(
-                &serde_json::to_string(&stamp.owner).unwrap_or_default(),
-                &stamp.scope_ref,
-                stamp.scope_epoch,
-            );
+            consent_drain::forget_sessions_before(planes, &stamp);
             for conversation_key in &ended_conversations {
                 planes
                     .management
@@ -2238,11 +2237,7 @@ fn prepare_module(
         BrowserSurface::Available(browser) => Some(browser.clone()),
         BrowserSurface::NotConfigured | BrowserSurface::Refused(_) => None,
     };
-    let registry: Arc<dyn cingulate_client::desk::RegistryStore> =
-        match cingulate_client::desk::FileRegistryStore::production() {
-            Ok(store) => Arc::new(store),
-            Err(error) => Arc::new(consent_drain::UnavailableRegistry(error)),
-        };
+    let registry = consent_drain::production_registry(enable_user_bridge);
     let mut planes = Planes::with_browser_config(Arc::clone(&health_state), browser_config.clone())
         .with_cingulate(
             Arc::new(cingulate_client::route::DaemonCingulate::supervised(

@@ -180,7 +180,13 @@ pub(crate) async fn raise(
         .retain(|id, completion| !*completion.done.borrow() && desk.raised(id).is_some());
     let subject =
         crate::cingulate_client::subject::with_device_check(question.subject(), device_check);
+    #[cfg(windows)]
+    let saved_rebind = management.uses_saved_windows_rebind(kind);
     if let Some(card) = desk.open_card_for(live.session(), &subject) {
+        #[cfg(windows)]
+        let may_join = !saved_rebind || management.has_saved_windows_rebind(&card);
+        #[cfg(not(windows))]
+        let may_join = true;
         let completion = management
             .browser_consent
             .state
@@ -189,11 +195,27 @@ pub(crate) async fn raise(
             .open
             .get(&card.elicitation_id)
             .cloned();
-        if let Some(completion) = completion {
+        if let Some(completion) = completion.filter(|_| may_join) {
             management.rekey_consent(kind, &question.ask_id, None);
             crate::codemode::prepare_consent(&card.elicitation_id, kind).await?;
             return Ok((card.elicitation_id, completion));
         }
+        #[cfg(windows)]
+        if saved_rebind {
+            if may_join {
+                crate::codemode::prepare_consent(&card.elicitation_id, kind).await?;
+                return Ok((card.elicitation_id, Completion::new()));
+            }
+            // A card with no usable preview cannot approve this request.
+            if let Err(ending) = session.withdraw(&card.elicitation_id).await {
+                if desk.raised(&card.elicitation_id).is_some() {
+                    return Err(ending);
+                }
+            }
+        } else {
+            return Err(Ending::DeliveryFailed);
+        }
+        #[cfg(not(windows))]
         return Err(Ending::DeliveryFailed);
     }
     management
@@ -217,12 +239,36 @@ pub(crate) async fn raise(
     )
     .map_err(|_| Ending::DeliveryFailed)?
     .with_device_check(device_check);
+    #[cfg(windows)]
+    let delivered_deadline_ms = saved_rebind
+        .then(|| session.delivered_rebind_deadline_ms(&card))
+        .flatten();
     let ask_id = if detached {
         session.raise_detached(card, &subject).await?
     } else {
         session.raise(card, &subject).await?
     };
     crate::codemode::prepare_consent(&ask_id, kind).await?;
+    #[cfg(windows)]
+    if saved_rebind {
+        // The returned id and the preview must both survive before reporting
+        // that this detached question can be answered after a restart.
+        let recorded = desk.save().is_ok()
+            && desk.raised(&ask_id).is_some_and(|raised| {
+                management
+                    .save_windows_rebind(&raised, question, delivered_deadline_ms)
+                    .is_ok()
+            });
+        if !recorded {
+            let _ = session.withdraw(&ask_id).await;
+            return Err(Ending::DeliveryFailed);
+        }
+    }
+    #[cfg(windows)]
+    if !saved_rebind {
+        management.record_prepared_consent(question, &ask_id);
+    }
+    #[cfg(not(windows))]
     management.record_prepared_consent(question, &ask_id);
     let completion = Completion::new();
     management
@@ -379,8 +425,34 @@ pub(crate) async fn park(
 
 struct BrowserEffects(Weak<ManagementPlane>);
 impl ConsentEffects for BrowserEffects {
+    #[cfg(windows)]
+    fn check_remote_pending(&self, card: &RaisedCard) -> bool {
+        self.0.upgrade().is_some_and(|management| {
+            management.uses_saved_windows_rebind(card.kind)
+                && !management
+                    .browser_consent
+                    .state
+                    .lock()
+                    .unwrap()
+                    .creating
+                    .contains(&card.subject)
+        })
+    }
+
+    #[cfg(windows)]
+    fn discard_pending(&self, card: &RaisedCard) {
+        if let Some(management) = self.0.upgrade() {
+            management.discard_saved_windows_rebind(card);
+        }
+    }
+
     fn has_pending(&self, card: &RaisedCard) -> bool {
         self.0.upgrade().is_some_and(|management| {
+            #[cfg(windows)]
+            if management.uses_saved_windows_rebind(card.kind) {
+                // Include expired previews so settlement can remove them.
+                return true;
+            }
             let state = management.browser_consent.state.lock().unwrap();
             state.creating.contains(&card.subject) || state.open.contains_key(&card.elicitation_id)
         })
@@ -397,6 +469,28 @@ impl ConsentEffects for BrowserEffects {
                 completion: None,
             });
         };
+        #[cfg(windows)]
+        if management.uses_saved_windows_rebind(card.kind) {
+            let state = management.browser_consent.state.lock().unwrap();
+            if state.creating.contains(&card.subject) {
+                return Err(ApplyFailed(
+                    "the browser card is still being recorded".into(),
+                ));
+            }
+            drop(state);
+            let effect = management.settle_saved_windows_rebind(card, ending);
+            let completion = management
+                .browser_consent
+                .state
+                .lock()
+                .unwrap()
+                .open
+                .remove(&card.elicitation_id);
+            return Ok(AppliedSettlement {
+                effect,
+                completion: completion.map(|completion| Arc::clone(&completion.done)),
+            });
+        }
         let completion = management
             .browser_consent
             .state
@@ -439,6 +533,17 @@ pub(crate) fn register(planes: &Planes) {
     ] {
         planes.consent_drain.register(kind, adapter.clone());
     }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn register_rebind_fixture(
+    drain: &crate::consent_drain::ConsentDrain,
+    management: &Arc<ManagementPlane>,
+) {
+    drain.register(
+        CardKind::ProfileReidentification,
+        Arc::new(BrowserEffects(Arc::downgrade(management))),
+    );
 }
 
 #[cfg(test)]

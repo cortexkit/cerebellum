@@ -30,6 +30,17 @@ pub fn open_production() -> Result<Option<ProfileLifecycle>, DataRootError> {
     open_browser_root(&home).map(Some)
 }
 
+/// A rebind checks an existing restore; it must never create a new browser root.
+pub(crate) fn open_for_rebind() -> Result<Option<ProfileLifecycle>, DataRootError> {
+    if !crate::browser_build_admits() {
+        return Ok(None);
+    }
+    let home = cerebellum_core::platform_dirs::data_home().ok_or(DataRootError::MissingDataHome)?;
+    let root = home.join("cortexkit").join("cerebellum").join("browser");
+    let held = HeldManagedRoot::open_windows(&root, false).map_err(RegistryError::from)?;
+    open_profile_root(held).map(Some)
+}
+
 /// Use an explicit existing data home; a missing one never falls back to production.
 pub fn open_at_data_home(home: &Path) -> Result<Option<ProfileLifecycle>, DataRootError> {
     if !crate::browser_build_admits() {

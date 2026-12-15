@@ -343,6 +343,8 @@ dependencies = [
  "cortexkit-doctor",
  "cortexkit-doctor-conformance",
  "cortexkit-lease",
+ "cortexkit-occipital-lang",
+ "cortexkit-occipital-registry",
  "cortexkit-paths",
  "cortexkit-resource-busy",
  "cortexkit-role-agent-data",
@@ -834,6 +836,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-occipital-lang"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f6f70d22091e546337b49d90e431b760035868cc096274f4de9d3b44b385020"
+dependencies = [
+ "cortexkit-rich-ui-syntax",
+ "hmac-sha256",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cortexkit-occipital-registry"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "153691b1c7e7311b02504e66bc0f6313854436a6372fd17a619ae99e244c59c6"
+dependencies = [
+ "cortexkit-occipital-lang",
+ "cortexkit-role-tool-display",
+ "hmac-sha256",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-paths"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -871,6 +898,15 @@ version = "0.1.0"
 source = "git+https://github.com/cortexkit/commons?rev=067701f1ab61cd2c81aa58fb66b0cb65fbaef9e7#067701f1ab61cd2c81aa58fb66b0cb65fbaef9e7"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "cortexkit-rich-ui-syntax"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48a5d94246c50fdc96bfc75699c68fd6735704643b245e1d3689f81726a40e94"
+dependencies = [
+ "pulldown-cmark",
 ]
 
 [[package]]
@@ -1464,6 +1500,12 @@ checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest",
 ]
+
+[[package]]
+name = "hmac-sha256"
+version = "1.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31a17b77a21a02f480e364d98169d1ffff4d510db7fbd968bcc1f7a501decef9"
 
 [[package]]
 name = "http"
@@ -2210,6 +2252,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "278e9268c93b9e498a2da46c34d90ba93a3255eb99009646398f34bc73ab36eb"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]
@@ -3313,6 +3366,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

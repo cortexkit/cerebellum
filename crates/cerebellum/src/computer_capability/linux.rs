@@ -452,6 +452,7 @@ pub(super) struct LinuxSession {
 pub(super) struct WriteTimingForTest {
     pub(super) setter_ack: Option<Duration>,
     pub(super) settle: Option<Duration>,
+    pub(super) before_current_focus: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[cfg(test)]
