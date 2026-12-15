@@ -50,12 +50,18 @@ For guarded input, the extension queries the live Agent group before the final
 renderer hit test and dispatch. A mismatch with the installed inventory refreshes
 the session rules and repeats the input checks. A mismatch with recorded handovers
 invalidates blocked-destination details even when the installed rules are current.
-Chrome does not make the membership query and the command atomic: a membership
-change during the final checks or dispatch can still race the command.
+For a verified press, a Chrome event that signals a possible membership change
+invalidates the live group check even if it arrives during the hit test. The
+press gets at most two attempts to check the live group. If the second check is
+invalidated or disagrees with the installed rules, the extension refuses with
+`interaction_epoch_changed` before sending that press. Chrome does not make
+the group check, hit test and command atomic: an unobserved membership change
+can still race dispatch.
 A matching release owed during cleanup refreshes a stale guard before sending.
-If the refresh fails, the extension tries to arm the same rules without tab
-exemptions. It sends the release even if Chrome cannot confirm that update and
-does not reuse that scope for more input.
+If the refresh fails or its live check is invalidated, the extension tries to
+apply the same rules without exempting already-open tabs outside the Agent group
+and popup tree. It sends the release even if Chrome cannot confirm that update
+and does not reuse that scope for more input.
 A late attach is detached, not replayed. If detachment cannot be
 established (including an unresolved attach), the port is closed rather than
 acknowledging a false `detached:true`. `goodbye` has `{type:"goodbye",route}` and
