@@ -3172,7 +3172,10 @@ mod tests {
         // wall-clock on a machine that also runs builds, and a sleep only ever
         // overshoots, so the count it proves would drift under load.
         source.snapshot_error_at = Some((2, SourceError::Deadline));
-        let timeout = Duration::from_millis(50);
+        // Long enough that the reader's own budget check never fires on a
+        // loaded runner: a 50 ms budget once expired before node 1 as well,
+        // and the count read 2.
+        let timeout = Duration::from_secs(60);
         let options = AxReadOptions {
             timeout,
             max_depth: 10,
