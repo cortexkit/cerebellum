@@ -104,7 +104,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build the public trailer verifier
         working-directory: trusted
-        run: cargo build --locked --release -p cerebellum-bridge-protocol --bin peer-trailer
+        shell: bash
+        run: |
+          verifier_target=$(mktemp -d "$RUNNER_TEMP/peer-trailer.XXXXXXXX")
+          CARGO_BUILD_BUILD_DIR="$verifier_target" \
+            cargo build --locked --release --target-dir "$verifier_target" \
+              -p cerebellum-bridge-protocol --bin peer-trailer
+          printf 'PEER_TRAILER=%s/release/peer-trailer\n' "$verifier_target" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
         with:
@@ -123,7 +129,6 @@ jobs:
         run: |
           manifest=candidate/candidate-manifest.json
           assets=candidate/assets
-          verifier=trusted/target/release/peer-trailer
           checker=trusted/scripts/release/verify-assets.sh
           if ! jq -e --slurpfile auth authorization.json \
             --arg run_id "$RUN_ID" --arg attempt "$RUN_ATTEMPT" --arg rev "$RELEASE_COMMIT" --arg tag "$RELEASE_TAG" '
@@ -152,7 +157,7 @@ jobs:
           fi
           key=$(jq -er '.public_key | select(type == "string" and test("^[A-Fa-f0-9]{64}$"))' "$manifest")
           CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$key" BRIDGE_PEER_SIGNING_FINGERPRINT="$pin" \
-            bash "$checker" --verify-trailers "$assets" "$open" "$verifier"
+            bash "$checker" --verify-trailers "$assets" "$open" "$PEER_TRAILER"
 
       - name: Stage the authorized bytes as a draft
         env:

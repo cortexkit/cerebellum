@@ -14,7 +14,7 @@ default = []
 # lives in cerebellum-core.
 test-observer = ["cerebellum-core/test-observer"]
 # Keep display capture out of default builds; only the manual desk probe opts in.
-desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cerebellum-computer/desk-probe", "cerebellum-windows/desk-probe"]
+desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cerebellum-computer/desk-probe", "cerebellum-windows/desk-probe", "rustix/termios"]
 # Stock Chrome for Testing has an ad-hoc loader signature, not Google's
 # Developer ID. This weaker pin is for operator-approved browser tests only;
 # cerebellum-macos rejects the feature in signing-attested release builds.
@@ -135,6 +135,7 @@ cortexkit-test-support = "=0.1.16"
 
 [target.'cfg(unix)'.dev-dependencies]
 cortexkit-doctor-conformance = "=0.4.1"
+rustix = { version = "1.1.4", features = ["pty"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 cerebellum-linux = { path = "../cerebellum-linux", features = ["atspi-test-support", "x11-test-support"] }
@@ -150,6 +151,14 @@ cortexkit-lease = { version = "=0.1.3", features = ["test-support"] }
 # tests that passed whenever anyone ran them directly. Tests that are neither
 # broken nor unwritten, merely invisible to the only command anyone runs, are
 # worse than missing ones: the count going up reads as coverage.
+[[example]]
+name = "ability_helper_hello"
+test = true
+
+[[example]]
+name = "macos_abilities_desk_check"
+required-features = ["desk-probe"]
+
 [[example]]
 name = "live_native_click"
 test = true

@@ -6,18 +6,47 @@ release_script=${1:-$here/release-build.sh}
 scratch=$(mktemp -d)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
-mkdir "$scratch/scripts"
-cp "$release_script" "$scratch/scripts/release-build.sh"
-cat > "$scratch/scripts/check-repo-path-deps.sh" <<'EOF'
+scratch=$(cd "$scratch" && pwd -P)
+mkdir -p "$scratch/repo/scripts/lib" "$scratch/repo/scripts/release" \
+  "$scratch/repo/crates" "$scratch/machine-home/.cargo"
+cd "$scratch/repo"
+# The fixture has its own Git history. Keep testing the exemption for the
+# capture review key, but do not require the fixture to contain other reviewed commits.
+while IFS= read -r line; do
+  case "$line" in
+    'export CEREBELLUM_CAPTURE_REVIEW_REVISION='*) ;;
+    'export CEREBELLUM_'*'_REVIEW_REVISION='*) continue ;;
+  esac
+  printf '%s\n' "$line"
+done < "$release_script" > scripts/release-build.sh
+cp "$here/lib/fail-closed-exit.sh" "$here/lib/format-floor-gate.sh" scripts/lib/
+cp "$here/release/check-cargo-config.rs" "$here/release/clean-env.sh" scripts/release/
+cp "$here/../crates/release-cargo-config.rs" crates/
+cat > scripts/check-repo-path-deps.sh <<'EOF'
 #!/usr/bin/env bash
+if [[ ${LANG:-} == C ]]; then
+  for name in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS RUSTFLAGS CARGO_PROFILE_RELEASE_OPT_LEVEL; do
+    [[ ${!name+x} != x ]] || { printf 'inherited %s\n' "$name"; exit 1; }
+  done
+  [[ -n ${CARGO_HOME:-} && -d $CARGO_HOME ]] || { echo 'no isolated Cargo home'; exit 1; }
+  shopt -s dotglob nullglob
+  entries=("$CARGO_HOME"/*)
+  [[ ${#entries[@]} == 0 ]] || { echo 'Cargo home is not empty'; exit 1; }
+  [[ ${CARGO_BUILD_BUILD_DIR:-} == "${CARGO_HOME%/*}/target" ]] || {
+    echo 'Cargo intermediate artifacts do not have a private build directory'
+    exit 1
+  }
+  expected_remaps="--remap-path-prefix=$CARGO_HOME=/cargo-home"$'\x1f'"--remap-path-prefix=${CARGO_HOME%/*}/target=/cargo-target"
+  [[ $CARGO_ENCODED_RUSTFLAGS == "$expected_remaps" ]] || { echo 'unexpected compiler remaps'; exit 1; }
+  printf 'isolated-cargo-home=%s\n' "$CARGO_HOME"
+fi
 printf 'preflight-reached (%s)\n' "${CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION-<unset>}"
 EOF
-chmod +x "$scratch/scripts/check-repo-path-deps.sh"
-cd "$scratch"
+chmod +x scripts/check-repo-path-deps.sh
 git init -q
 git config user.name 'Release gate test'
 git config user.email 'release-gate@example.invalid'
-git add scripts
+git add scripts crates
 git commit -qm 'Fixture tree'
 review_commit=$(git rev-parse HEAD)
 git commit --allow-empty -qm 'Build commit'
@@ -27,25 +56,36 @@ later_commit=$(git commit-tree 'HEAD^{tree}' -p "$build_commit" -m 'Unreviewed d
 key=CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION
 agent_key=CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
 takeover_key=CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
-preflight() {
-  env -i PATH="$PATH" "$@" bash scripts/release-build.sh --preflight
-}
+release_path="$PATH"
+if toolchain_rustc=$(rustup which rustc 2>/dev/null); then
+  release_path="$(dirname "$toolchain_rustc"):$PATH"
+fi
+source scripts/release/clean-env.sh
+preflight() (
+  export PATH="$release_path" HOME="$scratch/machine-home"
+  for assignment in "$@"; do export "$assignment"; done
+  release_build --preflight
+)
+failures=0
+checks=0
 accepts() {
   local expected=$1 output status=0
   shift
+  checks=$((checks + 1))
   output=$(preflight "$@" 2>&1) || status=$?
   if [[ $status != 0 || $output != "$expected" ]]; then
     printf 'Expected success with %q, got status %s:\n%s\n' "$expected" "$status" "$output" >&2
-    exit 1
+    failures=$((failures + 1))
   fi
 }
 refuses() {
   local expected=$1 output status=0
   shift
+  checks=$((checks + 1))
   output=$(preflight "$@" 2>&1) || status=$?
   if [[ $status != 1 || $output != *"$expected"* || $output == *preflight-reached* ]]; then
     printf 'Expected refusal containing %q, got status %s:\n%s\n' "$expected" "$status" "$output" >&2
-    exit 1
+    failures=$((failures + 1))
   fi
 }
 
@@ -72,6 +112,233 @@ touch untracked
 refuses 'release builds require a clean Git worktree'
 rm untracked
 
+printf '[build]\n' > "$scratch/machine-home/.cargo/config.toml"
+expect_isolated_environment() {
+  local output status=0 isolated
+  checks=$((checks + 1))
+  output=$(preflight LANG=C HOME="$scratch/machine-home" "$@" 2>&1) || status=$?
+  isolated=${output%%$'\n'*}
+  if [[ $status != 0 || $isolated != isolated-cargo-home=* ||
+        $output != *'preflight-reached (<unset>)' || -e ${isolated#*=} ]]; then
+    printf 'Expected an empty, temporary Cargo home and filtered environment, got status %s:\n%s\n' "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+}
+expect_isolated_environment
+expect_isolated_environment CARGO_HOME="$scratch/machine-home/.cargo"
+expect_isolated_environment CARGO_BUILD_BUILD_DIR="$scratch/earlier-build"
+rm "$scratch/machine-home/.cargo/config.toml"
+expect_isolated_environment \
+  RUSTC=compiler CARGO_BUILD_RUSTC=other-compiler CARGO_BUILD_RUSTFLAGS=flags \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=target-flags \
+  CARGO_ENCODED_RUSTFLAGS=encoded-flags RUSTFLAGS=plain-flags CARGO_PROFILE_RELEASE_OPT_LEVEL=0
+expect_isolated_environment RUSTC_WRAPPER=wrapper RUSTC_WORKSPACE_WRAPPER=workspace-wrapper \
+  CARGO_BUILD_RUSTC_WRAPPER=build-wrapper CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=build-workspace-wrapper
+printf 'echo "untrusted Bash startup ran" >&2\nexit 99\n' > "$scratch/bash-startup"
+expect_isolated_environment BASH_ENV="$scratch/bash-startup"
+
+# Exercise the system Bash (3.2 on macOS), not a newer Bash from PATH.
+for function_name in cargo builtin; do
+  checks=$((checks + 1))
+  status=0
+  output=$(env -i PATH="$release_path" HOME="$scratch/machine-home" /bin/bash --noprofile --norc -c '
+    cargo() { return 99; }
+    builtin() { return 0; }
+    export -f "$1"
+    exec /bin/bash --noprofile --norc scripts/release-build.sh --readers-bound
+  ' bash "$function_name" 2>&1) || status=$?
+  if [[ $status != 1 || $output != *'release builds refuse inherited Bash functions'* ]]; then
+    printf 'Expected a direct run to refuse the exported %s function, got status %s:\n%s\n' \
+      "$function_name" "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+done
+
+checks=$((checks + 1))
+status=0
+output=$(env -i PATH="$release_path" HOME="$scratch/machine-home"$'\nBASH_FUNC_cargo%%=not-a-function' \
+  /bin/bash --noprofile --norc scripts/release-build.sh --readers-bound 2>&1) || status=$?
+if [[ $status != 0 || $output != no ]]; then
+  printf 'Expected a direct run to accept a function-like line in an allowed value, got status %s:\n%s\n' \
+    "$status" "$output" >&2
+  failures=$((failures + 1))
+fi
+
+# Check the format example's build arguments without compiling the workspace
+# in this scratch repo. The version check still uses the real pinned Cargo.
+mkdir "$scratch/format-cargo"
+{
+  printf '#!/usr/bin/env bash\nreal_cargo=%q\n' "$(PATH="$release_path" command -v cargo)"
+  cat <<'EOF'
+set -euo pipefail
+if [[ $1 == -vV ]]; then exec "$real_cargo" "$@"; fi
+[[ $# == 9 && $1 == build && $2 == --quiet && $3 == --locked && $4 == --target-dir &&
+   $6 == -p && $7 == cerebellum && $8 == --example && $9 == format_versions ]]
+[[ $5 == "${CARGO_HOME%/*}/target" && $CARGO_BUILD_BUILD_DIR == "$5" && ! -e $5 ]]
+[[ -z ${CARGO_TARGET_DIR+x} && -z ${XDG_DATA_HOME+x} && -z ${FORMAT_VERSIONS_BIN+x} ]]
+example="$5/debug/examples/format_versions"
+mkdir -p "${example%/*}"
+cat > "$example" <<'EXAMPLE'
+#!/usr/bin/env bash
+printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$XDG_DATA_HOME"
+EXAMPLE
+chmod +x "$example"
+EOF
+} > "$scratch/format-cargo/cargo"
+chmod +x "$scratch/format-cargo/cargo"
+checks=$((checks + 1))
+status=0
+output=$(PATH="$scratch/format-cargo:$release_path" HOME="$scratch/machine-home" \
+  CARGO_TARGET_DIR="$scratch/old-target" CARGO_BUILD_BUILD_DIR="$scratch/old-build" \
+  XDG_DATA_HOME="$scratch/ambient-data" FORMAT_VERSIONS_BIN=/unused \
+  release_build --check-format-floor "$scratch/receipt.json" "$scratch/format-data" 2>&1) || status=$?
+if [[ $status != 0 || $output != *"fixture=$scratch/format-data/format-floor.json"* ||
+      ! -f $scratch/receipt.json || $(<"$scratch/receipt.json") != '{"fixture": 1}' ]]; then
+  printf 'Expected the release format-floor check to use a private build and the requested data home, got status %s:\n%s\n' \
+    "$status" "$output" >&2
+  failures=$((failures + 1))
+fi
+
+for arg in -vFtest-observer --manifest-path=other/Cargo.toml --target-dir=earlier --config=build.rustflags=[]; do
+  checks=$((checks + 1))
+  status=0
+  output=$(PATH="$release_path" HOME="$scratch/machine-home" \
+    release_build --preflight "$arg" 2>&1) || status=$?
+  if [[ $status != 1 || $output != *'usage: release-build.sh'* ]]; then
+    printf 'Expected the release argument allow-list to refuse %q, got status %s:\n%s\n' "$arg" "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+done
+
+mkdir -p crates/probe "$scratch/linked-config" "$scratch/.cargo" cached/.cargo target/fixture/.cargo
+printf '[build]\n' > "$scratch/linked-config/config"
+ln -s "$scratch/linked-config" crates/probe/.cargo
+refuses 'release builds refuse repository Cargo config: crates/probe/.cargo/config'
+rm crates/probe/.cargo
+printf '[build]\n' > "$scratch/.cargo/config.toml"
+refuses "release builds refuse ancestor Cargo config: $scratch/.cargo/config.toml"
+rm "$scratch/.cargo/config.toml"
+
+for location in "$PWD" "$scratch"; do
+  for file in rust-toolchain rust-toolchain.toml; do
+    touch "$location/$file"
+    refuses "release builds refuse rustup toolchain file: $location/$file"
+    rm "$location/$file"
+  done
+done
+
+mkdir "$scratch/wrong-cargo"
+printf '#!/bin/sh\necho "cargo 0.0.0 (fixture)"\n' > "$scratch/wrong-cargo/cargo"
+chmod +x "$scratch/wrong-cargo/cargo"
+refuses 'release builds require Cargo 1.100.0' PATH="$scratch/wrong-cargo:$release_path"
+mkdir "$scratch/wrong-rustc"
+cat > "$scratch/wrong-rustc/rustc" <<'EOF'
+#!/usr/bin/env bash
+if [[ $1 == -vV ]]; then printf 'rustc 0.0.0 (fixture)\nrelease: 0.0.0\n'; exit; fi
+EOF
+printf 'exec %q "$@"\n' "$(PATH="$release_path" command -v rustc)" >> "$scratch/wrong-rustc/rustc"
+chmod +x "$scratch/wrong-rustc/rustc"
+refuses 'release builds require rustc 1.100.0' PATH="$scratch/wrong-rustc:$release_path"
+printf '#!/bin/sh\nprintf "release: 1.100.0\\ncommit-hash: wrong\\n"\n' > "$scratch/wrong-cargo/cargo"
+refuses 'release builds require Cargo 1.100.0' PATH="$scratch/wrong-cargo:$release_path"
+printf '#!/bin/sh\nprintf "release: 1.100.0\\ncommit-hash: wrong\\n"\n' > "$scratch/wrong-rustc/rustc"
+refuses 'release builds require rustc 1.100.0' PATH="$scratch/wrong-rustc:$release_path"
+
+rustup_home="$scratch/machine-home/.rustup"
+RUSTUP_HOME="$rustup_home" rustup toolchain link release-fixture "$(dirname "$(dirname "$toolchain_rustc")")"
+RUSTUP_HOME="$rustup_home" rustup default release-fixture >/dev/null
+mkdir "$scratch/sibling"
+RUSTUP_HOME="$rustup_home" rustup override set release-fixture --path "$scratch/sibling"
+accepts 'preflight-reached (<unset>)'
+for location in "$PWD" "$scratch"; do
+  RUSTUP_HOME="$rustup_home" rustup override set release-fixture --path "$location"
+  refuses 'release builds refuse rustup directory override'
+  RUSTUP_HOME="$rustup_home" rustup override unset --path "$location"
+done
+rm -rf "$rustup_home"
+
+touch cached/CACHEDIR.TAG cached/.cargo/config
+git add cached
+git commit -qm 'Fixture cache directory'
+accepts 'preflight-reached (<unset>)'
+touch target/fixture/.cargo/config
+refuses 'release builds refuse repository Cargo config: target/fixture/.cargo/config'
+rm -r cached target
+git add -u
+git commit -qm 'Remove Cargo scan fixtures'
+
+for name in DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH; do
+  checks=$((checks + 1))
+  status=0
+  # Source in the running shell so macOS cannot strip DYLD_* while starting Bash.
+  output=$(env -i PATH="$release_path" HOME="$scratch/machine-home" /bin/bash --noprofile --norc -c '
+    export "$1=/unused"
+    source scripts/release-build.sh --readers-bound
+  ' bash "$name" 2>&1) || status=$?
+  if [[ $status != 1 || $output != *"unexpected release environment variable: $name"* ]]; then
+    printf 'Expected the release entry point to refuse inherited %s, got status %s:\n%s\n' \
+      "$name" "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+done
+
+if [[ $OSTYPE == darwin* ]]; then
+  # Use a dependency-free workspace so the actual release invocation can
+  # build and strip both binaries without a network or a seeded Cargo home.
+  mkdir -p src/bin examples native-host/src/bin "$scratch/release-output"
+  cat > Cargo.toml <<'EOF'
+[package]
+name = "cerebellum"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+members = ["native-host"]
+EOF
+  cat > native-host/Cargo.toml <<'EOF'
+[package]
+name = "cerebellum-native-host"
+version = "0.0.0"
+edition = "2021"
+EOF
+  printf 'fn main() { println!("strip fixture"); }\n' > src/bin/ck-cerebellum.rs
+  cp src/bin/ck-cerebellum.rs native-host/src/bin/ck-cerebellum-native-host.rs
+  cp src/bin/ck-cerebellum.rs examples/what_ships.rs
+  PATH="$release_path" CARGO_HOME="$scratch/lock-cargo" cargo generate-lockfile --offline
+  git add Cargo.toml Cargo.lock src examples native-host
+  git commit -qm 'Build the Mach-O strip fixture'
+
+  mac_sysroot=$("$toolchain_rustc" --print sysroot)
+  mac_host=$("$toolchain_rustc" --print host-tuple)
+  llvm_next_to_objcopy="lib/rustlib/$mac_host/lib/libLLVM.dylib"
+  if [[ -e $mac_sysroot/$llvm_next_to_objcopy || -L $mac_sysroot/$llvm_next_to_objcopy ]]; then
+    # Some cached toolchains already put LLVM where rust-objcopy looks by default.
+    # Restore the affected layout in a private copy without modifying the cache.
+    cp -cR "$mac_sysroot" "$scratch/toolchain"
+    chmod -R u+w "$scratch/toolchain"
+    rm "$scratch/toolchain/$llvm_next_to_objcopy"
+    mac_sysroot="$scratch/toolchain"
+  fi
+
+  status=0
+  output=$(PATH="$mac_sysroot/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$scratch/machine-home" \
+    DYLD_FALLBACK_LIBRARY_PATH=/unused DYLD_INSERT_LIBRARIES=/unused \
+    release_build --output-dir "$scratch/release-output" 2>&1) || status=$?
+  if [[ $status != 0 ]]; then
+    printf 'Expected the clean macOS release build to succeed, got status %s:\n%s\n' "$status" "$output" >&2
+    exit 1
+  fi
+  for binary in ck-cerebellum ck-cerebellum-native-host; do
+    debug_entries=$(nm -a "$scratch/release-output/$binary" | awk '$2 == "-" { n++ } END { print n+0 }')
+    if [[ $debug_entries != 0 ]]; then
+      printf 'macOS release strip: %s has %s debug-map entries, expected 0:\n%s\n' \
+        "$binary" "$debug_entries" "$output" >&2
+      exit 1
+    fi
+    echo "macOS release strip: $binary has 0 debug-map entries"
+  done
+fi
+
 # Changing only the capture SHA disqualifies the key from the ancestry
 # exception, which is tied to the exact historical name and value.
 # The pattern and replacement live in variables: Bash 3.2 (macOS) keeps a
@@ -86,5 +353,6 @@ git add scripts/release-build.sh
 git commit -qm 'Change capture key'
 refuses "CEREBELLUM_CAPTURE_REVIEW_REVISION (cerebellum-capture-review/v1@$later_commit) does not name an ancestor"
 
-echo 'Release review key preflight: 13 cases passed'
+[[ $failures == 0 ]] || exit 1
+echo "Release review key preflight: $checks cases passed"
 finished=1

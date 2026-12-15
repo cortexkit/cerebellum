@@ -10,6 +10,7 @@ pub mod cursor;
 pub mod emlx;
 pub mod events;
 pub mod filter;
+pub mod helper_server;
 pub mod ical;
 pub mod ids;
 pub mod items;

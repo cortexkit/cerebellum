@@ -1,0 +1,7 @@
+/System/Library/Frameworks/Contacts.framework/Versions/A/Contacts
+/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+/System/Library/Frameworks/EventKit.framework/Versions/A/EventKit
+/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+/System/Library/Frameworks/Security.framework/Versions/A/Security
+/usr/lib/libSystem.B.dylib
+/usr/lib/libobjc.A.dylib

@@ -30,12 +30,16 @@ new_data_home() {
   mkdir -p "$home/cortexkit/cerebellum/journal" "$home/cortexkit/cerebellum/browser"
 }
 
-# expect <case> <exit status> <data home> [text the output must contain] [binary]
+check_floor() {
+  XDG_DATA_HOME="$1" "$FORMAT_VERSIONS_BIN" | "$GATE" "$TMP_DIR/versions.json"
+}
+
+# expect <case> <exit status> <data home> [text the output must contain]
 expect() {
-  local name="$1" want="$2" home="$3" needle="${4:-}" binary="${5:-$FORMAT_VERSIONS_BIN}" got output
+  local name="$1" want="$2" home="$3" needle="${4:-}" got output
   checks=$((checks + 1))
   set +e
-  output="$(XDG_DATA_HOME="$home" FORMAT_VERSIONS_BIN="$binary" "$GATE" "$TMP_DIR/versions.json" 2>&1)"
+  output="$(check_floor "$home" 2>&1)"
   got=$?
   set -e
   if [ "$got" -ne "$want" ]; then
@@ -67,7 +71,6 @@ if [ ! -x "$FORMAT_VERSIONS_BIN" ]; then
   echo "REFUSING: format_versions binary is not executable: $FORMAT_VERSIONS_BIN" >&2
   exit 2
 fi
-export FORMAT_VERSIONS_BIN
 
 # Missing floor files are floor zero. The run also shows the floors were
 # located under the scratch data home by the module's resolver, and yields
@@ -108,7 +111,7 @@ floor "$home/cortexkit/cerebellum/journal/format-floor.json" 'dict(supported)'
 floor "$home/cortexkit/cerebellum/browser/format-floor.json" '{first: supported[first] + 1}'
 expect "a browser floor one version above the build refuses, naming the format and file" 1 "$home" \
   "  $first: on disk at version"
-if XDG_DATA_HOME="$home" "$GATE" "$TMP_DIR/versions.json" 2>&1 | grep -F ': on disk at version' |
+if check_floor "$home" 2>&1 | grep -F ': on disk at version' |
   grep -vqF "  $first: on disk at version $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d[sys.argv[2]] + 1)' "$TMP_DIR/supported.json" "$first"), this build reads up to"; then
   echo "FAIL the refusal named a format that is not short" >&2
   failures=$((failures + 1))

@@ -103,7 +103,7 @@ fn single_window_capture_probe_module_and_exports_require_the_desk_probe_feature
         (
             lib,
             "pub use cursor_overlay::{prepare_app_use_desk_probe, probe_overlay_capture_exclusion, with_app_use_desk_probe_run_loop,};",
-            "#[cfg(all(target_os = \"macos\", feature = \"desk-probe\"))]",
+            "#[cfg(all(target_os = \"macos\", feature = \"computer-use\", feature = \"desk-probe\"))]",
         ),
     ] {
         assert!(

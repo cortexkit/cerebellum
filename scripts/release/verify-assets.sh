@@ -126,12 +126,17 @@ jq -e 'type == "object" and all(to_entries[];
   (.key == "linux" or .key == "windows") and
   (.value | type == "string" and length > 0 and . != "ci-unreviewed"))' <<< "$open" >/dev/null
 matrix=$(bash "$0" --matrix)
+# The reader helpers ship only from a build that carries the macOS readers key;
+# release-build.sh is where that key is bound, so ask it rather than restate it.
+source "$(dirname "$0")/clean-env.sh"
+readers=$(release_build --readers-bound)
 cmp "$manifest" "$assets/release-manifest.json"
 cd "$assets"
 
-expected=$(jq -r --argjson open "$open" '.include[] | .platform as $platform |
+expected=$(jq -r --argjson open "$open" --arg readers "$readers" '.include[] | .platform as $platform |
   ("ck-cerebellum", (if .os == "darwin" or (.os as $os | $open | has($os))
-    then "ck-cerebellum-native-host", "ck-cerebellum-extension" else empty end)) + "-" + $platform + ".zip"' <<< "$matrix")
+    then "ck-cerebellum-native-host", "ck-cerebellum-extension" else empty end),
+    (if .os == "darwin" and $readers == "yes" then "ck-cerebellum-pim", "ck-cerebellum-fda" else empty end)) + "-" + $platform + ".zip"' <<< "$matrix")
 archives=()
 while IFS= read -r archive; do archives+=("$archive"); done <<< "$expected"
 # The module page is checked like an archive: it must be present with its sidecar.

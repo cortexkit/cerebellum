@@ -3,8 +3,9 @@
 # checksum only after this script returns.
 set -euo pipefail
 
-binary="${1:?usage: $0 <binary> <archive>}"
-archive="${2:?usage: $0 <binary> <archive>}"
+usage="usage: $0 <binary> <archive> [entitlements]"
+binary="${1:?$usage}"
+archive="${2:?$usage}"
 : "${APP_STORE_CONNECT_API_KEY_PATH:?App Store Connect API key path is required}"
 : "${APP_STORE_CONNECT_API_KEY_ID:?App Store Connect API key ID is required}"
 : "${APP_STORE_CONNECT_API_ISSUER_ID:?App Store Connect API issuer ID is required}"
@@ -25,7 +26,11 @@ fi
 # The module and native host authenticate each other using the deployed name
 # and Team ID 5R5846NBPW. Another valid Developer ID would notarize an unusable pair.
 name=${binary##*/}
-codesign --force --options runtime --timestamp --identifier "$name" --sign "$identity" "$binary"
+sign_args=(--force --options runtime --timestamp --identifier "$name" --sign "$identity")
+if [[ $# -ge 3 ]]; then
+  sign_args+=(--entitlements "${3:?$usage}")
+fi
+codesign "${sign_args[@]}" "$binary"
 codesign --verify --strict \
   -R="identifier \"$name\" and anchor apple generic and certificate leaf[subject.OU] = \"5R5846NBPW\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" \
   "$binary"

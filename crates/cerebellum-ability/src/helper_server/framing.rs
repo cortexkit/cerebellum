@@ -1,0 +1,92 @@
+use std::{
+    io::{self, ErrorKind},
+    time::{Duration, Instant},
+};
+
+use super::{Clock, Reply, Request};
+
+pub const REQUEST_MAX: usize = 256 * 1024;
+pub const REPLY_MAX: usize = 4 * 1024 * 1024;
+pub const IDLE_LIMIT: Duration = Duration::from_secs(30);
+pub(super) const IDLE_BACKSTOP: Duration = IDLE_LIMIT.saturating_mul(2);
+
+pub trait Transport {
+    /// Read at most `bytes.len()` bytes by the given deadline. Zero means EOF;
+    /// a deadline with no data returns `TimedOut` or `WouldBlock`.
+    fn read(&mut self, bytes: &mut [u8], deadline: Instant) -> io::Result<usize>;
+
+    /// Deliver all the supplied bytes, or return an error.
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
+}
+
+pub(super) fn write_reply(transport: &mut impl Transport, reply: &Reply) -> io::Result<()> {
+    let body = serde_json::to_vec(reply)?;
+    if body.len() > REPLY_MAX {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    transport.write_all(&(body.len() as u32).to_be_bytes())?;
+    transport.write_all(&body)
+}
+
+pub(super) fn read_request(
+    transport: &mut impl Transport,
+    clock: &impl Clock,
+    deadline: Option<Instant>,
+) -> io::Result<Request> {
+    let mut header = [0; 4];
+    read_exact(transport, clock, &mut header, deadline)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > REQUEST_MAX {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut body = vec![0; len];
+    read_exact(transport, clock, &mut body, deadline)?;
+    serde_json::from_slice(&body).map_err(io::Error::other)
+}
+
+fn read_exact(
+    transport: &mut impl Transport,
+    clock: &impl Clock,
+    mut bytes: &mut [u8],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let now = clock.now();
+        // A pending consent is not idle. Renew its read window without losing
+        // the bytes already read, but never renew an ordinary frame's deadline.
+        let until = deadline.unwrap_or(now + IDLE_BACKSTOP);
+        if now >= until {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        match transport.read(bytes, until) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(count) => bytes = &mut bytes[count..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if deadline.is_none() && is_timeout(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if deadline.is_some_and(|until| clock.now() >= until) {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+pub(super) fn discard_input(transport: &mut impl Transport, clock: &impl Clock) -> io::Result<()> {
+    let deadline = clock.now() + IDLE_BACKSTOP;
+    let mut bytes = [0; 4096];
+    while clock.now() < deadline {
+        match transport.read(&mut bytes, deadline) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if is_timeout(&error) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn is_timeout(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+}

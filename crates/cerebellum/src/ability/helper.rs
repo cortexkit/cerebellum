@@ -1,7 +1,10 @@
 //! Async helper serving keeps exclusive use of the helper's request queue
 //! through prompt teardown and the journal commit, without parking a pool thread.
 
-use std::{io, path::Path, sync::Arc};
+use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+use std::{io, path::Path};
 
 use cerebellum_ability::{
     cursor::CursorContext,
@@ -21,12 +24,17 @@ use super::{
 };
 use crate::{
     ability_grants::card_picks::PickRequest,
-    ability_helper::{
-        Completion, ErrorCode, Failure, HelperFuture, Launcher, Manager, PermissionStatus, Process,
-        Reply, Request,
-    },
+    ability_helper::{Completion, ErrorCode, Failure, Manager, PermissionStatus, Reply, Request},
     ability_source::{SourceLease, UnitKind, SOURCE_LIMIT},
     terminal_arbiter::TerminalArbiter,
+};
+
+#[cfg(any(target_os = "macos", test))]
+use crate::ability_helper::Launcher;
+#[cfg(target_os = "macos")]
+use crate::ability_helper::{
+    macos::{installed_directory, AbilityHelperLauncher},
+    HelperFuture, Process,
 };
 
 #[cfg(test)]
@@ -42,6 +50,7 @@ pub(super) struct Helpers {
 }
 
 impl Helpers {
+    #[cfg(test)]
     pub(super) fn new(commit: String, launcher: Arc<dyn Launcher>) -> Self {
         Self {
             pim: Arc::new(Manager::new(
@@ -53,8 +62,26 @@ impl Helpers {
         }
     }
 
-    pub(super) fn unverified() -> Self {
-        Self::new(env!("CEREBELLUM_BUILD_REV").into(), Arc::new(Unverified))
+    #[cfg(target_os = "macos")]
+    pub(super) fn at_startup(verified_launcher_enabled: bool) -> Self {
+        let directory = installed_directory();
+        let launcher: Arc<dyn Launcher> = if verified_launcher_enabled {
+            Arc::new(AbilityHelperLauncher::default())
+        } else {
+            Arc::new(Unverified)
+        };
+        let manager = |kind| {
+            Arc::new(Manager::with_directory(
+                kind,
+                env!("CEREBELLUM_BUILD_REV").into(),
+                launcher.clone(),
+                directory.clone(),
+            ))
+        };
+        Self {
+            pim: manager(UnitKind::Pim),
+            fda: manager(UnitKind::Fda),
+        }
     }
 
     pub(super) fn for_unit(&self, kind: UnitKind) -> Arc<Manager> {
@@ -74,9 +101,9 @@ impl Helpers {
     }
 }
 
-// The concrete macOS identity-verified launcher is supplied by the platform
-// adapter. Until the adapter installs the launcher, both helpers fail closed.
+#[cfg(target_os = "macos")]
 struct Unverified;
+#[cfg(target_os = "macos")]
 impl Launcher for Unverified {
     fn start<'a>(
         &'a self,
@@ -103,6 +130,7 @@ fn reply(completion: Completion) -> Result<Reply, Refusal> {
             ErrorCode::AbilityItemNotFound => Refusal::ItemNotFound,
             ErrorCode::AbilitySourceTimeout => Refusal::SourceTimeout,
             ErrorCode::AbilitySourceFailed => Refusal::SourceFailed,
+            ErrorCode::HelperUnverified => Refusal::Unavailable("helper_unverified"),
         }),
         Completion::Reply(reply) => Ok(reply),
         Completion::Unanswered => Err(Refusal::SourceFailed),
@@ -349,6 +377,10 @@ async fn unavailable(
 
 // Bound one enumeration even if the helper keeps returning advancing cursors.
 const MAX_HELPER_CHOICE_PAGES: usize = 64;
+// Bound what one enumeration holds in memory. Every page is within its own
+// limits, but 64 full pages would still be about 50 MiB. Real calendars,
+// lists, groups, chats and mailboxes come to far less than this.
+const MAX_HELPER_CHOICE_BYTES: usize = 4 * MAX_PAGE_BYTES;
 
 async fn collect_choices(
     helper: &Manager,
@@ -360,6 +392,7 @@ async fn collect_choices(
     let context = CursorContext::for_choices(token, key).map_err(|_| Refusal::SourceFailed)?;
     let mut helper_cursor = None;
     let mut choices: Vec<ScopeChoice> = Vec::new();
+    let mut held_bytes = 0;
     for _ in 0..MAX_HELPER_CHOICE_PAGES {
         let result = helper
             .request(
@@ -392,6 +425,17 @@ async fn collect_choices(
             context
                 .validate_choice_position(next, &last.id)
                 .map_err(|_| Refusal::SourceFailed)?;
+        }
+        held_bytes += page
+            .iter()
+            .map(|choice| {
+                choice.id.len()
+                    + choice.label.len()
+                    + choice.account.as_ref().map_or(0, String::len)
+            })
+            .sum::<usize>();
+        if held_bytes > MAX_HELPER_CHOICE_BYTES {
+            return Err(Refusal::SourceFailed);
         }
         choices.extend(page);
         if tokio::time::Instant::now() >= deadline {
@@ -591,6 +635,7 @@ fn validate_choices(
                 .map(|value| {
                     value
                         .as_str()
+                        .filter(|account| account.len() <= CHOICE_LABEL_BYTES)
                         .map(str::to_owned)
                         .ok_or(Refusal::SourceFailed)
                 })

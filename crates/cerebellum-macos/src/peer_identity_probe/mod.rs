@@ -139,10 +139,10 @@ fn helper() -> Result<()> {
     let mut channel = unsafe { UnixStream::from_raw_fd(3) };
     channel.set_read_timeout(Some(TIMEOUT))?;
     channel.set_write_timeout(Some(TIMEOUT))?;
-    let token = transport::peer_token(&channel)?;
+    let token = crate::local_socket_peer_audit_token(&channel)?;
     serve_candidate(
         &mut channel,
-        || match crate::code_signing::audit_token_satisfies_requirement(token, &required) {
+        || match crate::audit_token_satisfies_requirement(token, &required, TIMEOUT) {
             Ok(RequirementCheck::Satisfied) => Ok(()),
             other => Err(fail(format!("LOCAL_PEERTOKEN refused: {other:?}"))),
         },

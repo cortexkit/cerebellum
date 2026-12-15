@@ -18,8 +18,27 @@
 # minted revision enters the build; a revision that lives only in the message
 # that announced it is one nobody can rebuild from.
 set -euo pipefail
-
-cd "$(dirname "$0")/.."
+# Call release_build from clean-env.sh to start this Bash with a clean environment.
+# These checks can refuse inherited functions and variables, but cannot undo shell startup.
+# An inherited function can shadow a shell builtin, so use external tools.
+# Stock macOS awk cannot split on NUL. Replace original newlines as well so
+# only NUL record separators become line breaks, never newlines in a value.
+inherited_functions=$(/usr/bin/env -0 | LC_ALL=C /usr/bin/tr '\000\n' '\n\001' | LC_ALL=C /usr/bin/awk '
+  /^BASH_FUNC_[^=]+=/ { found = 1 }
+  END { if (found) print "yes" }
+')
+if [[ -n $inherited_functions ]]; then
+  printf 'error: release builds refuse inherited Bash functions; use the clean release launcher.\n' >&2
+  exit 1
+fi
+source "$(dirname "${BASH_SOURCE[0]}")/release/clean-env.sh"
+while IFS= read -r name; do
+  case "$name" in PWD | SHLVL | _) continue ;; esac
+  if ! release_env_allows "$name"; then
+    printf 'error: unexpected release environment variable: %s\n' "$name" >&2
+    exit 1
+  fi
+done < <(compgen -e)
 
 # ---------------------------------------------------------------------------
 # Minted attestations
@@ -312,95 +331,136 @@ export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-rev
 #
 # ---------------------------------------------------------------------------
 
-# The identifiers the compiler reads. Kept as one list so the loop below and
-# the check after it cannot disagree about what exists.
-readonly ATTESTATIONS=(
-  CEREBELLUM_TAKEOVER_POINTER_FRONTING_REVIEW_REVISION
-  CEREBELLUM_CAPTURE_REVIEW_REVISION
-  CEREBELLUM_SEMANTIC_ACTUATION_REVIEW_REVISION
-  CEREBELLUM_WINDOWS_ACTUATION_REVIEW_REVISION
-  # Windows desktop control rows, each unbound until SUBC reviews its slice.
-  CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION
-  CEREBELLUM_WINDOWS_APP_LAUNCH_REVIEW_REVISION
-  CEREBELLUM_WINDOWS_APP_STATE_REVIEW_REVISION
-  CEREBELLUM_WINDOWS_CAPTURE_REVIEW_REVISION
-  CEREBELLUM_WINDOWS_ELEMENT_ADDRESSED_REVIEW_REVISION
-  CEREBELLUM_WINDOWS_FRONTING_REVIEW_REVISION
-  CEREBELLUM_WINDOWS_INPUT_BRACKET_REVIEW_REVISION
-  CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION
-  # Linux desktop control rows, each unbound until SUBC reviews its slice.
-  CEREBELLUM_LINUX_APP_IDENTITY_REVIEW_REVISION
-  CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION
-  CEREBELLUM_LINUX_SEMANTIC_REVIEW_REVISION
-  CEREBELLUM_LINUX_X11_CAPTURE_REVIEW_REVISION
-  CEREBELLUM_LINUX_X11_FRONTING_REVIEW_REVISION
-  CEREBELLUM_LINUX_X11_TAKEOVER_REVIEW_REVISION
-  # Chrome handoff on Linux and Windows, each unbound until SUBC reviews it.
-  CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION
-  CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION
-  # Windows agent browser, independent of Chrome handoff.
-  CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
-  # The public half of the release key the Chrome helper and cerebellum use to
-  # recognise each other's signed binaries. Not a secret, but unbound until
-  # the release workflow signs with the vault key, so no build trusts a
-  # signature nothing produced.
-  CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY
-  CEREBELLUM_APP_STATE_REVIEW_REVISION
-  CEREBELLUM_ELEMENT_ADDRESSED_REVIEW_REVISION
-  CEREBELLUM_TAKEOVER_DISPATCH_REVIEW_REVISION
-  CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
-  # Installed ability execution.
-  CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
-  CEREBELLUM_APP_USE_FRONTING_REVIEW_REVISION
-  CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION
-  CEREBELLUM_RELEASE_SIGNING_TOPOLOGY_REVISION
-  CEREBELLUM_INPUT_REVIEW_REVISION
-  CEREBELLUM_GLOBAL_DISPATCH_REVIEW_REVISION
-  CEREBELLUM_ATTENDANCE_CONTRACT_OWNER
-  CEREBELLUM_ATTENDANCE_CONTRACT_REVISION
-)
+# Keep the release workflow's installed version in sync with this pin.
+readonly REVIEWED_RUST_VERSION=1.100.0
+readonly REVIEWED_RUSTC_COMMIT=0ef1bc386059596dada8fb65b50425aab2ea637a
+readonly REVIEWED_CARGO_COMMIT=3acc79c0c841844675bc53a605922dbfc441e750
 
-# A misspelled export sets a variable the compiler never reads, so the gate it
-# was meant to satisfy reports a missing input and the capability is withheld.
-# That fails closed, which is why it is dangerous: the build succeeds, ships
-# less than intended, and the report blames an absent attestation for one that
-# was supplied. Caught here rather than left to be noticed.
-for exported in $(compgen -v | grep '^CEREBELLUM_' || true); do
-  known=no
-  for name in "${ATTESTATIONS[@]}"; do
-    [[ "$exported" == "$name" ]] && known=yes && break
-  done
-  if [[ "$known" == no ]]; then
-    echo "error: $exported is set and the compiler reads no such attestation." >&2
-    echo "       Compare it against the names in compiled_release_inputs." >&2
-    exit 1
-  fi
-done
+release_main() {
+cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
+
+# Whether this build carries the macOS readers key, for the scripts that decide
+# whether the two reader helpers ship. A build without the key never launches
+# them, so it must not ship them either: a person would be asked to grant Full
+# Disk Access to a helper nothing uses, and the grant would stay reachable.
+if [[ $# == 1 && $1 == --readers-bound ]]; then
+  if [[ -n ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]]; then echo yes; else echo no; fi
+  exit 0
+fi
+readers_bound=no
+[[ -z ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]] || readers_bound=yes
 
 preflight_only=false
-if [[ ${1:-} == --preflight ]]; then
+output_dir=
+format_receipt=
+if [[ $# == 1 && $1 == --preflight ]]; then
   preflight_only=true
-  shift
+elif [[ $# == 3 && $1 == --check-format-floor && -n $2 ]]; then
+  format_receipt=$2
+  format_data_home=$3
+elif [[ $# == 2 && $1 == --output-dir ]]; then
+  output_dir=$2
+  if [[ $output_dir != /* || ! -d $output_dir || -L $output_dir ]] || ! (
+    shopt -s nullglob dotglob
+    entries=("$output_dir"/*)
+    [[ ${#entries[@]} == 0 ]]
+  ); then
+    echo 'error: release output requires an absolute path to an empty directory, not a symlink.' >&2
+    exit 1
+  fi
+else
+  echo 'usage: release-build.sh --output-dir <empty directory> | --preflight | --readers-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
+  exit 1
 fi
 
-# A release build takes no feature switches from its caller: the shipped
-# feature set is the crates' defaults, and test-only features (the bridge test
-# identities, the Chrome-for-Testing parent probe) must never ride in through
-# "$@". Refusing every feature argument covers all of them, including ones
-# added later.
-for arg in "$@"; do
-  case "$arg" in
-    --*features* | -F | -F*)
-      echo "error: release builds accept no feature arguments (got: $arg)." >&2
-      exit 1 ;;
-    *bridge-test-identities*)
-      echo 'error: bridge-test-identities is forbidden in a release build.' >&2
-      exit 1 ;;
-  esac
+# Rustup can find a toolchain file in the checkout or any physical ancestor.
+directory=$PWD
+while :; do
+  for toolchain_file in "${directory%/}/rust-toolchain" "${directory%/}/rust-toolchain.toml"; do
+    if [[ -e $toolchain_file || -L $toolchain_file ]]; then
+      printf 'error: release builds refuse rustup toolchain file: %s\n' "$toolchain_file" >&2
+      exit 1
+    fi
+  done
+  [[ $directory != / ]] || break
+  directory=$(dirname "$directory")
 done
-if [[ -n ${CARGO_FEATURE_BRIDGE_TEST_IDENTITIES:-} || ${RUSTFLAGS:-} == *bridge-test-identities* ||
-      ${CARGO_ENCODED_RUSTFLAGS:-} == *bridge-test-identities* ]]; then
-  echo 'error: bridge-test-identities is forbidden in a release build.' >&2
+
+# Let rustup resolve settings.toml overrides itself, including paths as
+# canonicalized by the host. A matching override is forbidden even when it
+# names the same version as the default. PATH and HOME must point to trusted
+# tools and configuration; fresh Cargo downloads require trusted network access.
+rustup_settings="$HOME/.rustup/settings.toml"
+if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]] && [[ -n ${USERPROFILE:-} ]]; then
+  rustup_settings="$(cygpath -u "$USERPROFILE")/.rustup/settings.toml"
+fi
+if [[ -e $rustup_settings || -L $rustup_settings ]]; then
+  if ! active_toolchain=$(rustup show active-toolchain) || [[ $active_toolchain != *' (default)' ]]; then
+    printf 'error: release builds refuse rustup directory overrides or an unverifiable default: %s\n' "$active_toolchain" >&2
+    exit 1
+  fi
+fi
+
+# Cargo walks up from the checkout even with an empty Cargo home. Check real
+# parents, probing the literal names to catch case-insensitive lookup too.
+directory=$PWD
+while [[ $directory != / ]]; do
+  directory=$(dirname "$directory")
+  cargo_directory=${directory%/}/.cargo
+  for config in "$cargo_directory/config" "$cargo_directory/config.toml" "$cargo_directory"/config*; do
+    if [[ -e $config || -L $config ]]; then
+      printf 'error: release builds refuse ancestor Cargo config: %s\n' "$config" >&2
+      exit 1
+    fi
+  done
+done
+
+# A new private home makes Cargo download registry crates and verify the
+# Cargo.lock checksums rather than trust an already unpacked source tree.
+release_tmp=$(mktemp -d)
+source scripts/lib/fail-closed-exit.sh
+trap 'fail_closed_exit rm -rf -- "$release_tmp"' EXIT
+release_tmp=$(cd -P "$release_tmp" && pwd)
+export CARGO_HOME="$release_tmp/cargo-home"
+mkdir -- "$CARGO_HOME"
+# Keep compiled build scripts and binaries from earlier builds out of this build.
+cargo_target_dir="$release_tmp/target"
+# Do not embed either random directory in compiler-produced paths.
+remap_home=$CARGO_HOME
+remap_target=$cargo_target_dir
+if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]]; then
+  remap_home=$(cygpath -aw "$remap_home")
+  remap_target=$(cygpath -aw "$remap_target")
+fi
+# Cargo can keep intermediates outside --target-dir; pin both to the same tree.
+export CARGO_BUILD_BUILD_DIR="$remap_target"
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$remap_home=/cargo-home"$'\x1f'"--remap-path-prefix=$remap_target=/cargo-target"
+
+rustc_version=$(rustc -vV)
+if [[ $'\n'$rustc_version$'\n' != *$'\n'"release: $REVIEWED_RUST_VERSION"$'\n'* ||
+      $'\n'$rustc_version$'\n' != *$'\n'"commit-hash: $REVIEWED_RUSTC_COMMIT"$'\n'* ]]; then
+  printf 'error: release builds require rustc %s (%s), got:\n%s\n' "$REVIEWED_RUST_VERSION" "$REVIEWED_RUSTC_COMMIT" "$rustc_version" >&2
+  exit 1
+fi
+if [[ $OSTYPE == darwin* ]]; then
+  rust_sysroot=$(rustc --print sysroot)
+  if [[ $rust_sysroot != /* || $rust_sysroot == *:* || ! -d $rust_sysroot/lib ]]; then
+    printf 'error: invalid macOS Rust sysroot for the release library path: %q\n' "$rust_sysroot" >&2
+    exit 1
+  fi
+  # Without the rustup proxy, rust-objcopy needs this path to load libLLVM
+  # and strip debug maps. Use only the sysroot reported by the version- and
+  # commit-checked compiler on trusted PATH and the system fallback directories.
+  export DYLD_FALLBACK_LIBRARY_PATH="$rust_sysroot/lib:/usr/local/lib:/usr/lib"
+fi
+# Compile the same repository walk used by the crate build scripts, without
+# invoking Cargo before the walk has checked the checkout for configuration.
+rustc --edition=2021 scripts/release/check-cargo-config.rs -o "$release_tmp/check-cargo-config"
+"$release_tmp/check-cargo-config"
+cargo_version=$(cargo -vV)
+if [[ $'\n'$cargo_version$'\n' != *$'\n'"release: $REVIEWED_RUST_VERSION"$'\n'* ||
+      $'\n'$cargo_version$'\n' != *$'\n'"commit-hash: $REVIEWED_CARGO_COMMIT"$'\n'* ]]; then
+  printf 'error: release builds require Cargo %s (%s), got:\n%s\n' "$REVIEWED_RUST_VERSION" "$REVIEWED_CARGO_COMMIT" "$cargo_version" >&2
   exit 1
 fi
 
@@ -451,9 +511,10 @@ windows_review=${CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION:-}
 # Refuse Cargo path dependencies outside this checkout before compiling the tool.
 scripts/check-repo-path-deps.sh
 if [[ -n $linux_review || -n $windows_review || -n ${CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY:-} ]]; then
-  cargo run --locked -q -p cerebellum-bridge-protocol --bin peer-trailer -- preflight
+  cargo run --locked --target-dir "$cargo_target_dir" -q -p cerebellum-bridge-protocol --bin peer-trailer -- preflight
 fi
 if $preflight_only; then
+  finished=1
   exit 0
 fi
 
@@ -472,6 +533,21 @@ if ! $build_host; then
   unset CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY
 fi
 
+suffix=
+if [[ "$target" == *-windows-* ]]; then suffix=.exe; fi
+if [[ -n $format_receipt ]]; then
+  # XDG_DATA_HOME selects the floors to read, not how Cargo builds the reader.
+  if ! cargo build --quiet --locked --target-dir "$cargo_target_dir" -p cerebellum --example format_versions ||
+     ! report=$(XDG_DATA_HOME="$format_data_home" "$cargo_target_dir/debug/examples/format_versions$suffix"); then
+    echo 'REFUSING: could not build or run the format_versions example,' >&2
+    echo 'so what this tree can read, or where its floors are, is unknown.' >&2
+    exit 2
+  fi
+  printf '%s\n' "$report" | scripts/lib/format-floor-gate.sh "$format_receipt"
+  finished=1
+  exit 0
+fi
+
 echo "==> building with the attestations that exist"
 for name in "${ATTESTATIONS[@]}"; do
   value=${!name:-<unbound>}
@@ -481,42 +557,47 @@ for name in "${ATTESTATIONS[@]}"; do
   printf '    %-48s %s\n' "$name" "$value"
 done
 
+packages=(cerebellum)
+if $build_host; then
+  packages+=(cerebellum-native-host)
+fi
+if [[ "$target" == *-apple-darwin && $readers_bound == yes ]]; then
+  packages+=(cerebellum-ability-pim cerebellum-ability-fda)
+fi
+images=()
 if [[ "$target" == *-linux-* ]]; then
   source scripts/release/linux-zigbuild.sh
-  zig_tools=$(mktemp -d)
-  source scripts/lib/fail-closed-exit.sh
-  trap 'fail_closed_exit rm -rf -- "$zig_tools"' EXIT
+  zig_tools="$release_tmp/zig"
+  mkdir -- "$zig_tools"
   install_release_zigbuild "$zig_tools" "$target"
 
-  cargo_target_dir=${CARGO_TARGET_DIR:-target}
-  packages=(cerebellum)
-  if $build_host; then
-    packages+=(cerebellum-native-host)
-  fi
-  images=()
   for package in "${packages[@]}"; do
     # Use Zig's glibc 2.28 sysroot, not the runner's glibc.
     cargo zigbuild --release --locked --target "$target.2.28" --target-dir "$cargo_target_dir" \
-      -p "$package" --bin "ck-$package" "$@"
+      -p "$package" --bin "ck-$package"
     images+=("$cargo_target_dir/$target/release/ck-$package")
   done
   python3 scripts/release/check-glibc.py "${images[@]}"
 
-  # Stage only checked images at the paths used by signing and packaging.
-  mkdir -p "$cargo_target_dir/release"
-  for image in "${images[@]}"; do
-    install -m 755 -- "$image" "$cargo_target_dir/release/"
-  done
 else
-  cargo build --release --locked -p cerebellum --bin ck-cerebellum "$@"
-  if $build_host; then
-    cargo build --release --locked -p cerebellum-native-host --bin ck-cerebellum-native-host "$@"
-  fi
+  # Build separately so each helper gets only its own macOS features.
+  for package in "${packages[@]}"; do
+    binary="ck-${package/cerebellum-ability-/cerebellum-}"
+    cargo build --release --locked --target-dir "$cargo_target_dir" -p "$package" --bin "$binary"
+    images+=("$cargo_target_dir/release/$binary$suffix")
+  done
 fi
 
 echo
 echo "==> what this build advertises"
 # Read from the production path rather than restated here, so this cannot claim
 # a capability the build does not actually offer.
-cargo run --release --locked -q -p cerebellum --example what_ships
+cargo run --release --locked --target-dir "$cargo_target_dir" -q -p cerebellum --example what_ships
+
+# Only hand the named products of this successful invocation to the caller.
+install -m 755 -- "${images[@]}" "$output_dir/"
+printf '==> release binaries: %s\n' "$output_dir"
 finished=1
+}
+
+release_main "$@"
