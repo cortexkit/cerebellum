@@ -1354,3 +1354,76 @@ async fn keyed_replays_use_the_current_routes_result_reader() {
         assert_eq!(second.body, exchange(&planes, 10, call).await.body);
     }
 }
+
+/// Capture the exact `tool.catalog` response bodies Chat Views fetches to learn
+/// the current catalog `generation` before it retains a `tool.views` view.
+/// The capture goes through the production frame dispatcher.
+///
+/// Chat Views sends `{"name":"tool.catalog","arguments":{}}`. The provider
+/// serves no presets: a non-null outer `preset` is refused. The default reply
+/// carries `generation` (equal to `catalog_digest`); preset refusals are ERROR
+/// bodies with no generation.
+#[tokio::test]
+#[ignore = "explicit phone-reader sample generator"]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn export_phone_reader_provider_catalog() {
+    use std::path::PathBuf;
+
+    let output = std::env::var_os("CK_PHONE_READER_VIEW_OUTPUT")
+        .map(PathBuf::from)
+        .expect("set CK_PHONE_READER_VIEW_OUTPUT to an empty capture directory");
+    std::fs::create_dir_all(&output).unwrap();
+
+    #[cfg(any(target_os = "macos", windows))]
+    let mut planes = planes(true);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let planes = planes(true);
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        planes.computer_admitted = Arc::new(["computer.wait".into()].into());
+    }
+    bind(&planes, 9, "prefrontal").await;
+
+    // Default request, as Chat Views sends it: empty arguments.
+    let reply = catalog(&planes, json!({})).await;
+    assert_eq!(reply.header.ty, FrameType::Response, "{}", body(&reply));
+    let answer: CatalogAnswer = serde_json::from_slice(&reply.body).unwrap();
+    assert!(
+        !answer.generation.is_empty(),
+        "catalog reply carries generation"
+    );
+    assert_eq!(answer.generation, answer.catalog_digest);
+    let digest_prefix = answer
+        .generation
+        .get(..8)
+        .unwrap_or(&answer.generation)
+        .to_owned();
+    let platform = std::env::consts::OS;
+    std::fs::write(
+        output.join(format!(
+            "tool-catalog_{platform}_catalog-{digest_prefix}_default.json"
+        )),
+        &reply.body,
+    )
+    .unwrap();
+
+    // Head and worker presets are not distinguished: the provider serves no
+    // presets, so capture the actual refusal bodies.
+    for preset in ["head", "worker"] {
+        let refusal = exchange(
+            &planes,
+            9,
+            json!({"name":"tool.catalog","arguments":{},"preset":preset}),
+        )
+        .await;
+        assert_eq!(refusal.header.ty, FrameType::Error, "{preset}");
+        let refusal_body = body(&refusal);
+        assert_eq!(refusal_body["code"], "invalid_request");
+        assert_eq!(refusal_body["detail"]["field"], "preset");
+        std::fs::write(
+            output.join(format!("tool-catalog_preset-{preset}.json")),
+            &refusal.body,
+        )
+        .unwrap();
+    }
+}

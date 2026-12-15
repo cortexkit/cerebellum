@@ -135,13 +135,21 @@ pub(super) fn published_replies() -> Vec<(String, Vec<u8>)> {
 }
 
 pub(super) fn answer(arguments: &Map<String, Value>) -> Result<Value, ErrorBody> {
+    answer_with_views(arguments, &published())
+}
+
+/// Resolve a request against one immutable publication set. Capture harnesses
+/// use the same request validation and reply encoding for a candidate set.
+fn answer_with_views(
+    arguments: &Map<String, Value>,
+    kept: &BTreeMap<String, ViewManifest>,
+) -> Result<Value, ErrorBody> {
     if let Some(field) = arguments.keys().find(|field| field.as_str() != "pins") {
         return Err(errors::invalid_request(field, "unknown views member"));
     }
     let request: ViewsRequest = serde_json::from_value(Value::Object(arguments.clone()))
         .map_err(|_| errors::invalid_request("pins", "expected an array of pins"))?;
     request.validate()?;
-    let kept = published();
     let reply = ViewsReply::new(
         request
             .pins
