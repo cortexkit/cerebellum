@@ -381,6 +381,23 @@ impl ProfileRegistry {
         sync: impl FnOnce(&File) -> io::Result<()>,
         before_deadline: impl Fn() -> bool,
     ) -> Result<WindowsRebindReport, RebindRefusal> {
+        self.commit_windows_rebind_with_staged_dacl_read(
+            provenance,
+            expected,
+            sync,
+            before_deadline,
+            |staged| staged.owner_and_dacl(),
+        )
+    }
+
+    fn commit_windows_rebind_with_staged_dacl_read(
+        &self,
+        provenance: &RebindProvenance,
+        expected: &WindowsRebindReport,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+        before_deadline: impl Fn() -> bool,
+        read_staged_dacl: impl FnOnce(&windows_fs::StagedFile<'_>) -> io::Result<String>,
+    ) -> Result<WindowsRebindReport, RebindRefusal> {
         let private = PrivateDirectories::read()?;
         let root = self.windows_rebind_root(&private)?;
         let _slot = self.acquire_rebind_slot_lock()?;
@@ -447,9 +464,13 @@ impl ProfileRegistry {
         private.check(
             Path::new(REGISTRY_FILE),
             staged.owner_sid(),
-            || staged.owner_and_dacl(),
+            || read_staged_dacl(&staged),
             &windows_fs::private_file_security().map_err(RebindRefusal::Io)?,
         )?;
+        // Check before publish: the staged security reads can outlast the approval.
+        if !before_deadline() {
+            return Err(RebindRefusal::Io(io::ErrorKind::TimedOut.into()));
+        }
         staged.publish().map_err(RebindRefusal::Io)?;
         drop((profile_holds, profiles_parent));
         Ok(report)

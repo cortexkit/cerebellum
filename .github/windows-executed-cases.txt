@@ -242,6 +242,7 @@ bound profile::windows_rebind::native::tests::windows_rebind_drain_reports_refus
 bound profile::windows_rebind::native::tests::windows_rebind_startup_sweep_removes_expired_preview_and_orphan_temp
 bound profile::windows_rebind::native::tests::windows_rebind_no_deadline_card_replaces_older_pending_for_the_root
 bound profile::windows_rebind::native::tests::windows_rebind_cannot_publish_if_deadline_passes_during_commit
+bound profile::windows_rebind::native::tests::windows_rebind_cannot_publish_if_deadline_passes_during_staged_dacl_read
 bound profile::windows_rebind::native::tests::windows_rebind_rechecks_root_dacl_after_provenance_sync
 bound profile::windows_rebind::native::tests::windows_rebind_rechecks_profiles_parent_dacl_after_provenance_sync
 bound profile::windows_rebind::native::tests::windows_rebind_rechecks_staged_registry_dacl_before_publish

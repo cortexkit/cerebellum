@@ -374,6 +374,32 @@ fn windows_rebind_rechecks_staged_registry_dacl_before_publish() {
 }
 
 #[test]
+fn windows_rebind_cannot_publish_if_deadline_passes_during_staged_dacl_read() {
+    let fixture = Fixture::new();
+    fixture.copy_root();
+    let registry = fixture.open();
+    let preview = registry.preview_rebind().unwrap();
+    let before = fixture.bytes();
+    let expired = std::cell::Cell::new(false);
+    let result = registry.commit_windows_rebind_with_staged_dacl_read(
+        &provenance(),
+        &preview,
+        File::sync_all,
+        || !expired.get(),
+        |staged| {
+            let dacl = staged.owner_and_dacl()?;
+            expired.set(true);
+            Ok(dacl)
+        },
+    );
+    assert!(expired.get(), "the staged DACL read must succeed");
+    assert!(
+        matches!(result, Err(RebindRefusal::Io(error)) if error.kind() == io::ErrorKind::TimedOut)
+    );
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
 fn windows_rebind_names_the_foreign_owned_root_without_rewriting_security() {
     let fixture = Fixture::new();
     fixture.copy_root();
