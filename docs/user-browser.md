@@ -1,24 +1,36 @@
 # Using your own Chrome
 
 `browser_use` defaults to the agent's own browser. To work in your signed-in
-Chrome, explicitly use `browser: "user"`. The `browser: "user"` target is available
-only when the existing own-browser configuration is valid; loading the extension alone does
-not enable the tool.
+Chrome, install the CortexKit extension and use `browser: "user"`.
 
 The extension controls only tabs in its coloured **Agent** group and tabs you
 hand over through its UI. An agent opens a background tab with `open_tab`, or
 claims a handed-over tab with `claim_tab`. Page actions must name the returned
-opaque `tab` handle. Tabs outside the group are not visible to the agent. Closing
-a route releases its claims and detaches the debugger; it does not close your
-tabs or quit Chrome.
+opaque `tab` handle. Tabs outside the group are not visible to the agent.
+An agent and its programs share the tab claim. Ending a program does not
+release the agent's claim. To take a tab back, move it out of the **Agent**
+group. Releasing a claim does not close the tab or quit Chrome.
 
 ## Permission and freshness
 
-The first visit to each site asks for permission to use **your own Chrome, signed
-in as you**. Choose allow on this site for 30 minutes, always on this site, or
-don't allow. There is no
-all-sites grant. Grants for the agent's own browser do not authorize the user
-browser, and vice versa. During input or navigation and until the page and its
+In **your Chrome**, the agent uses your sign-in. Approving a site here does
+not approve it in the agent's own browser, or vice versa. You can decline or
+choose one of the permissions on the card:
+
+- **30 minutes** for a named site covers only the same protocol, host and
+  port. It does not extend to other subdomains.
+- **Always** for a public HTTPS site on the standard port covers its domain
+  and subdomains. For example, approving `https://shop.example.com` also
+  covers `https://example.com` and `https://help.example.com`. Other sites
+  use the same site boundaries as the 30-minute option. Cards for workers
+  do not offer Always.
+- **All public sites** is offered only if enabled under **Your Chrome tabs**
+  and the request qualifies. It does not cover local addresses, lasting
+  changes, sign-in or payment forms, or forms the browser cannot fully check.
+
+## Navigation and pictures
+
+During input or navigation and until the page and its
 network traffic quiet down or the wait times out, the guard blocks page, frame,
 and popup navigations to unapproved sites, including redirects. Popup rules match
 the request initiator's host against the agent-controlled page, its frames and
@@ -29,9 +41,8 @@ If the guard still blocks an approved site, the agent can ask you to open the
 page and hand over the tab instead of requesting the same grant. For example,
 Chrome's rule size limit makes the public-sites rules conservatively block DNS
 labels of 32 or more characters, unless a domain or exact origin grant covers
-the destination. Already-open
-tabs are excluded unless they are in the Agent group or were opened by the
-handed tab or one of its popups. For that brief window a new
+the destination. Already-open tabs are excluded unless they are in the Agent
+group or were opened by the handed tab or one of its popups. For that brief window a new
 tab you open from any of those hosts can be affected too. The popup rules stay
 armed after the debugger detaches, for about five seconds from the agent's
 last input. That covers delayed popups while Chrome still recognizes the input.
