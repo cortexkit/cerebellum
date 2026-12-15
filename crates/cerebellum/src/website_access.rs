@@ -110,13 +110,6 @@ pub(crate) struct InvalidFrozenWebsiteOffer;
 /// or the original demand. Pass the card's frozen granting IDs (not its decline
 /// ID), after matching them against the card being settled. The caller must still
 /// verify that the particular answered ID was offered.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the versioned website card reader does not yet use this policy"
-    )
-)]
 pub(crate) fn all_public_offer(
     site_severity: Severity,
     site_hazards: &BTreeSet<HazardClass>,
