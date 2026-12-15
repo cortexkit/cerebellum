@@ -26,7 +26,10 @@ the granted hosts (including subdomains), not against a specific opener. The
 rules allow exact granted origins, HTTPS destinations covered by a domain
 grant, and destinations covered by an all-public-sites grant where one exists.
 If the guard still blocks an approved site, the agent can ask you to open the
-page and hand over the tab instead of requesting the same grant. Already-open
+page and hand over the tab instead of requesting the same grant. For example,
+Chrome's rule size limit makes the public-sites rules conservatively block DNS
+labels of 32 or more characters, unless a domain or exact origin grant covers
+the destination. Already-open
 tabs are excluded unless they are in the Agent group or were opened by the
 handed tab or one of its popups. For that brief window a new
 tab you open from any of those hosts can be affected too. The popup rules stay

@@ -297,7 +297,9 @@ requests. They exclude existing tabs outside the Agent group and the handed
 tab's opener-descendant chain, and match initiator hosts
 from the tab's frame inventory, granted hosts and continued document requests.
 The rules allow exact origins, HTTPS domain grants and sites covered by the
-pinned public suffix rules when a public-sites grant applies. Their five-second
+pinned public suffix rules when a public-sites grant applies. Chrome's regex
+size limit forces a conservative bound on DNS label length for public-sites
+rules. Their five-second
 input activation window does not require the debugger to stay attached. An
 identical plan can reuse the rules; a different one waits for Chrome to confirm
 removal, or refuses with `navigation_guard_busy` at its deadline.

@@ -3,6 +3,7 @@ const label = "[a-z0-9-]+";
 const defaultPort = "\\.?/";
 const regex = (regexFilter, extra) => ({ regexFilter, isUrlFilterCaseSensitive: true, ...extra });
 const rule = (priority, type, condition) => ({ priority, action: { type }, condition });
+const MAX_PUBLIC_RULE_LABEL = 31;
 
 export const EXACT_GRANT_PRIORITY = 6;
 export const domainAllow = domains => rule(EXACT_GRANT_PRIORITY, "allow", regex(
@@ -50,7 +51,11 @@ export function publicSiteRules({ rules, excluded_suffixes }) {
   // approved exact origin or domain. A slash after the hostname rejects ports.
   if (excluded_suffixes.length) templates.push(rule(5, "block", { requestDomains: excluded_suffixes }));
   templates.push(rule(5, "block", regex(`${web}(?:${label}\\.)*(?:-[a-z0-9-]*|${label}-)(?:\\.|/)`)));
-  templates.push(rule(5, "block", regex(`${web}(?:${label}\\.)*[a-z0-9-]{64}`)));
+  // Chrome's regex memory limit rejects the exact 63-character DNS label
+  // bound. A configured proxy can receive even an overlong hostname, so stop
+  // conservatively at a length this filter can represent. Only the public-site
+  // allow is narrowed; a separately granted origin or domain still wins.
+  templates.push(rule(5, "block", regex(`${web}(?:[-.0-z]*\\.)?[-0-z]{${MAX_PUBLIC_RULE_LABEL + 1}}`)));
   templates.push(rule(5, "block", regex(`${web}(?:${label}\\.)*(?:[0-9]+|0x[a-z0-9-]*)${defaultPort}`)));
   return { templates, initiators };
 }

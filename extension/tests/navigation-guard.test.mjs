@@ -288,13 +288,14 @@ test("the grouped public-site rules agree with Fetch on exact, wildcard and exce
     priority, allow: action.type === "allow", pattern: condition.regexFilter && new RegExp(condition.regexFilter),
     domains: condition.requestDomains && new Set(condition.requestDomains),
   })).sort((a, b) => b.priority - a.priority);
-  const compare = value => {
+  const compare = (value, restricted = false) => {
     const url = new URL(value);
     const labels = url.hostname.replace(/\.$/, "").split(".");
     const suffixes = labels.map((_, i) => labels.slice(i).join("."));
     const match = compiled.find(({ pattern, domains }) => (!pattern || pattern.test(url.href))
       && (!domains || suffixes.some(suffix => domains.has(suffix))));
-    assert.equal(match?.allow ?? false, covered(url), url.href);
+    if (restricted) assert.equal(covered(url), true, `${url.href} is still covered by the grant`);
+    assert.equal(match?.allow ?? false, !restricted && covered(url), url.href);
   };
   for (const row of rules.split(/\r?\n/).filter(line => line && !line.startsWith("//"))) {
     const bare = row.replace(/^!|^\*\./, "");
@@ -304,6 +305,9 @@ test("the grouped public-site rules agree with Fetch on exact, wildcard and exce
     "127.0.0.1", "127.1", "0x7f000001", "[::1]", "a.-dash.com", "dash-.com", "empty..com", "_bad.com", `${"a".repeat(64)}.com`]) {
     compare(`http://${authority}/`);
   }
+  compare(`https://short.${"a".repeat(31)}.com/${"p".repeat(64)}`);
+  compare(`https://short.${"a".repeat(16)}-${"a".repeat(15)}.com/`, true);
+  compare(`https://${"a".repeat(63)}.com/`, true);
 });
 
 test("an unsupported public-site regex refuses before rule installation or input", async () => {
