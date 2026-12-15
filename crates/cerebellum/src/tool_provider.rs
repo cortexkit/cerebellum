@@ -616,7 +616,7 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "52553041975fa0a1a5d1c05fde670b903464af8669da787aff9276551033e350",
+                "cb16c60bee290ac6babf16eac611369d574c26b556fb39a3af21c9ced086cb03",
                 "b4cbaccc52a7367754918b1d93f438a32692afaca9fbd94bd92e5c0b55ffa506",
                 "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
             ],
@@ -624,7 +624,7 @@ mod tests {
         (
             "computer.use/v1",
             [
-                "9b27e8d0885d0ffe4b5af781fcabd0935cdf5a21bc75f6d78c979613a4574c6f",
+                "90a201ddf41f1fd27f8cfae7aaeeb43742ff3a6e13038d93c7509dd1e0c21fce",
                 "7a1d0521b4e11d320162b23022f7ef422b29ef04b31caf5f763b5f9dd1d2aabc",
                 "0ededd64bf00f229ea8f5814df87d10fbc0a62f7c291aae0d9e80e1c859bff68",
             ],
