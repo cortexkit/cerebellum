@@ -116,7 +116,7 @@ fn schema_declaration() -> Value {
     let each_app = ("each_app", "Each new app asks you");
     let computer_use = json!({
         // The agent cursor overlay is drawn only on macOS.
-        "agent_cursor": platforms(field("boolean", "Show Fonso's cursor", "Show Fonso's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
+        "agent_cursor": platforms(field("boolean", "Show the Fonso's cursor", "Show the Fonso's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
         "app_use": app_use,
         "app_approval": bounded_approval(
             "App approval",

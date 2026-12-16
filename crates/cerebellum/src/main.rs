@@ -30,7 +30,7 @@ fn print_usage() {
         "  --version                 Print the version and exit.\n",
         "  --manifest                Print the module manifest as JSON and exit.\n",
         "  doctor ...                Check the browser setup without starting the module; see 'ck-cerebellum doctor --help'.\n",
-        "  --agent-cursor            Run the helper that draws Fonso's cursor (started by the module itself).\n",
+        "  --agent-cursor            Run the helper that draws the Fonso's cursor (started by the module itself).\n",
         "  --help, -h                Print this usage and exit."
     );
     println!("{usage}");
