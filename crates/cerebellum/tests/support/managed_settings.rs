@@ -17,8 +17,7 @@ pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
         return Some(home.into());
     }
     let home = cortexkit_test_support::ScratchDir::new("cerebellum-managed-settings");
-    // The test deletes its daemon home at shutdown. Keep the phase log in a
-    // separate scratch directory that the parent drops even on timeout.
+    // Keep parent diagnostics out of the service's home, even on timeout.
     let diagnostics = cortexkit_test_support::ScratchDir::new("cerebellum-settings-phases");
     let phase_log = diagnostics.path().join("phases");
     File::create(&phase_log).expect("create fenced settings phase log");
@@ -36,10 +35,31 @@ pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
         // test home instead of the operator's keychain.
         .env("SUBC_TEST_CONFIG_GATE", "1")
         .kill_on_drop(true);
-    #[cfg(windows)]
-    let child_output = cerebellum_windows::spawn::output_tokio_command(&mut command);
-    #[cfg(not(windows))]
-    let child_output = command.output();
+    let child_output = async {
+        // On a cold Mac all fenced children can miss the shared fixture at once
+        // and each strip and sign the same large image. Publish it once in the
+        // parent, inside the existing timeout. Children still verify the copy
+        // themselves and keep their own isolated settings and data directories.
+        #[cfg(target_os = "macos")]
+        {
+            static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+            READY
+                .get_or_init(|| async {
+                    tokio::task::spawn_blocking(|| {
+                        let _ = cortexkit_test_support::ckdev_binary(env!(
+                            "CARGO_BIN_EXE_ck-cerebellum"
+                        ));
+                    })
+                    .await
+                    .expect("prepare the shared development binary");
+                })
+                .await;
+        }
+        #[cfg(windows)]
+        return cerebellum_windows::spawn::output_tokio_command(&mut command).await;
+        #[cfg(not(windows))]
+        command.output().await
+    };
     let output = tokio::time::timeout(hang_guard, child_output)
         .await
         .unwrap_or_else(|_| {
