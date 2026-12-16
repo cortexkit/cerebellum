@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn channel_consumer_mints_then_presents_before_opening_routes() {
-    let owner = Arc::new(ControlRequests::starting_at(FIRST_CLAIM_CORR));
+    let owner = Arc::new(ControlRequests::new(CorrelationRange::Claim));
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     owner.connect(&tx);
     let (mut client, mut daemon) = tokio::io::duplex(4096);
     let fake = async {
         let mint = rx.recv().await.unwrap();
-        assert_eq!(mint.header.corr, FIRST_CLAIM_CORR);
+        assert_eq!(mint.header.corr, 1 << 48);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&mint.body).unwrap(),
             json!({"op":"claim.mint","purpose":"self"})
@@ -52,14 +52,14 @@ async fn channel_consumer_mints_then_presents_before_opening_routes() {
 
 #[tokio::test]
 async fn channel_claim_mint_unavailable_or_timed_out_never_continues_as_direct() {
-    let owner = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let owner = ControlRequests::new(CorrelationRange::Claim);
     let (mut client, mut daemon) = tokio::io::duplex(4096);
     assert_eq!(
         bind_with_owner(&mut client, &owner, Duration::from_millis(10)).await,
         Err(ClaimError::MintUnavailable)
     );
     let (tx, _rx) = mpsc::channel::<Frame>(4);
-    let owner = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let owner = ControlRequests::new(CorrelationRange::Claim);
     owner.connect(&tx);
     assert_eq!(
         bind_with_owner(&mut client, &owner, Duration::from_millis(10)).await,
@@ -75,7 +75,7 @@ async fn channel_claim_mint_unavailable_or_timed_out_never_continues_as_direct()
 
 #[tokio::test]
 async fn channel_claim_refusal_is_typed_and_does_not_present() {
-    let owner = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let owner = ControlRequests::new(CorrelationRange::Claim);
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     owner.connect(&tx);
     let (mut client, _daemon) = tokio::io::duplex(4096);
@@ -95,8 +95,8 @@ async fn channel_claim_refusal_is_typed_and_does_not_present() {
 
 #[tokio::test]
 async fn claim_and_scope_responses_do_not_cross_even_with_colliding_ids() {
-    let claims = ControlRequests::starting_at(FIRST_CLAIM_CORR);
-    let scopes = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let claims = ControlRequests::new(CorrelationRange::Claim);
+    let scopes = ControlRequests::new(CorrelationRange::Claim);
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     let mint = ClaimMintRequest::new(ClaimPurpose::SelfConnection);
     let scope = json!({"op":"scope.describe","ref":"test"});
@@ -120,6 +120,44 @@ async fn claim_and_scope_responses_do_not_cross_even_with_colliding_ids() {
     );
     assert!(matches!(claim, Some(ControlAnswer::Response(_))));
     assert!(matches!(scope, Some(ControlAnswer::Response(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn claim_correlation_boundary_refuses_without_sending() {
+    let last = (1 << 52) - 1;
+    let mut owner = ControlRequests::new(CorrelationRange::Claim);
+    owner.seed_last_allocated(last - 1);
+    let (writer, mut outgoing) = mpsc::channel(4);
+    assert!(owner.connect(&writer));
+    let deadline = Duration::from_secs(1);
+
+    assert_eq!(
+        mint(&owner, deadline).await.err(),
+        Some(ClaimError::MintUnavailable)
+    );
+    assert_eq!(outgoing.try_recv().unwrap().header.corr, last);
+    for _ in 0..2 {
+        assert_eq!(
+            mint(&owner, deadline).await.err(),
+            Some(ClaimError::MintUnavailable)
+        );
+        assert!(matches!(
+            outgoing.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    assert_eq!(owner.outstanding(), 0);
+}
+
+#[test]
+fn launch_correlation_boundary_never_reuses_a_value() {
+    let last = (1 << 56) - 1;
+    let mut correlations = Correlations::new(CorrelationRange::Launch);
+    correlations.seed_last_allocated(last - 2);
+    assert_eq!(correlations.allocate(), Some(last - 1));
+    assert_eq!(correlations.allocate(), Some(last));
+    assert_eq!(correlations.allocate(), None);
+    assert_eq!(correlations.allocate(), None);
 }
 
 #[test]
@@ -183,7 +221,7 @@ fn channel_route_body_keeps_target_identity_and_scope_without_a_nonce() {
 
 #[tokio::test]
 async fn channel_claim_presentation_refusal_never_continues_as_direct() {
-    let owner = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let owner = ControlRequests::new(CorrelationRange::Claim);
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     owner.connect(&tx);
     let (mut client, mut daemon) = tokio::io::duplex(4096);

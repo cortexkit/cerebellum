@@ -15,16 +15,20 @@ use subc_transport::{read_frame, write_frame};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
-use crate::scope_watch::{ControlAnswer, ControlRequests};
+use crate::scope_watch::{ControlAnswer, ControlRequests, CorrelationRange, Correlations};
 
 pub(crate) trait ModuleStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ModuleStream for T {}
 pub(crate) type Stream = Box<dyn ModuleStream>;
 
-// Scope requests start at 2^40; operator confirmation starts at 2^63.
-const FIRST_CLAIM_CORR: u64 = 1 << 48;
 static OWNER: OnceLock<ControlRequests> = OnceLock::new();
 static LIVE: AtomicBool = AtomicBool::new(false);
+
+#[expect(
+    dead_code,
+    reason = "No live launch request uses the reserved range yet"
+)]
+static LAUNCH_CORRELATIONS: Correlations = Correlations::new(CorrelationRange::Launch);
 
 pub(crate) struct RegistrationLease;
 impl Drop for RegistrationLease {
@@ -42,7 +46,7 @@ pub(crate) fn take_before_any_spawn() -> Result<Option<Stream>, crate::ModuleErr
         return Ok(None);
     };
     OWNER
-        .set(ControlRequests::starting_at(FIRST_CLAIM_CORR))
+        .set(ControlRequests::new(CorrelationRange::Claim))
         .map_err(|_| crate::ModuleError::Message("registration owner already installed".into()))?;
     Ok(Some(Box::new(channel)))
 }
