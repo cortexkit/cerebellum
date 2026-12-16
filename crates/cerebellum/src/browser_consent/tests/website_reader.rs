@@ -742,6 +742,18 @@ async fn later_answer_then_revoke_does_not_restore_delayed_older_batch() {
         .await;
     assert!(fixture.rows().is_empty());
     assert_eq!(fixture.writes(), writes);
+    // Neither receipt grants anything now. Only the newer answer ever did.
+    use crate::cingulate_client::desk::{RegistryStore, WebsiteEffect};
+    let cards = FileRegistryStore::new(fixture.root.join("registry.json"))
+        .load()
+        .unwrap();
+    let effect = |id: &str| {
+        let card = cards.iter().find(|card| card.elicitation_id == id).unwrap();
+        assert!(card.applied && card.lifecycle.answered, "{id}");
+        card.lifecycle.website_effect.clone()
+    };
+    assert!(matches!(effect("newer"), Some(WebsiteEffect::Applied(_))));
+    assert_eq!(effect("older"), Some(WebsiteEffect::NotApplied));
 }
 
 #[tokio::test]

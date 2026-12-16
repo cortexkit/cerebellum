@@ -2739,6 +2739,19 @@ fn bound_always_scope(origin: &str, domain: Option<&str>) -> String {
     )
 }
 
+fn assert_saved_effect(fixture: &Fixture, id: &str, granted: bool) {
+    use crate::cingulate_client::desk::WebsiteEffect;
+    let card = saved_registry(fixture)
+        .into_iter()
+        .find(|card| card.elicitation_id == id)
+        .unwrap();
+    assert!(card.applied && card.lifecycle.answered, "{id}");
+    match (granted, card.lifecycle.website_effect) {
+        (true, Some(WebsiteEffect::Applied(_))) | (false, Some(WebsiteEffect::NotApplied)) => {}
+        (_, effect) => panic!("{id}: granted={granted}, saved effect={effect:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_restored_always_offer_cannot_save_a_scope_its_card_did_not_show() {
     for (changed, selected) in [(false, ALWAYS), (true, ALWAYS), (true, PUBLIC_ALWAYS)] {
@@ -2769,6 +2782,7 @@ async fn a_restored_always_offer_cannot_save_a_scope_its_card_did_not_show() {
         let fixture = recovered(&store, &registered);
         fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
         drain(&fixture, vec![answer("el_old", selected, Some(T))]).await;
+        assert_saved_effect(&fixture, "el_old", !(changed && selected == ALWAYS));
         let tab = fixture.claim(1).await;
         let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
         if changed && selected == ALWAYS {
@@ -2929,6 +2943,7 @@ async fn an_older_chrome_card_cannot_replace_a_named_always_permission_after_res
         assert!(fixture.state.lock().unwrap().inputs.is_empty(), "{form}");
         let desk = &fixture.planes.consent;
         assert!(desk.open_card_for(&later.session, &later.subject).is_none());
+        assert_saved_effect(&fixture, "el_later", !refused);
         let tab = fixture.claim(1).await;
         let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
         assert_eq!(snapshot["outcome"], "ok", "{form}: {snapshot}");

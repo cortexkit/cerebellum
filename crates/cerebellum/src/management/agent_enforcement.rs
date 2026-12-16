@@ -503,6 +503,20 @@ impl ManagementPlane {
                 latest.as_ref(),
             );
             if matches!(admission, BrowserAnswerAdmission::Unproven) {
+                // A competing answer can prevent the entire batch from being
+                // written. If any site already names this card, this may be
+                // a replay; do not infer what the original write did.
+                let replay = selected.iter().any(|(_, _, row, latest)| {
+                    row.as_ref().and_then(|row| row.card_ref.as_deref()) == Some(card_ref)
+                        || latest
+                            .as_ref()
+                            .is_some_and(|receipt| receipt.card == card_ref)
+                });
+                if !replay {
+                    answer
+                        .desk
+                        .note_website_effect(&current, WebsiteEffect::NotApplied);
+                }
                 return BrowserGrantSettlement::NotGranted;
             }
             let row = AgentGrant {

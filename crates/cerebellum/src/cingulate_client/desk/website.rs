@@ -781,9 +781,8 @@ impl ConsentDesk {
         }
         if !selection.always && observation.is_none() {
             // A restored offer can still grant Always, but a timed answer
-            // cannot start a lease in a new process. Record that distinction
-            // when the drain closes the card, without creating a grant.
-            self.note_website_effect(&current, WebsiteEffect::NotApplied);
+            // cannot start a lease in a new process. The drain records the
+            // skipped write with the answer when it closes the card.
             return Ok(false);
         }
         // A card raised before choices were bound to their scopes (a bare or
