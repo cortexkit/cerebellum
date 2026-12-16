@@ -972,6 +972,31 @@ pub trait AppStateSource: Send + Sync {
     ) -> Result<OpenedApp, OpenAppError> {
         Err(OpenAppError::Failed)
     }
+
+    /// Run the same inventory and window checks with creation on the authenticated
+    /// daemon connection. A source that cannot do so must not fall back in-job.
+    #[cfg(windows)]
+    fn open_app_with_daemon(
+        &self,
+        _app: &InstalledApp,
+        _bounds: OpenAppBounds,
+        _create: DaemonCreate<'_>,
+    ) -> Result<OpenedApp, OpenAppError> {
+        Err(OpenAppError::Failed)
+    }
+}
+
+#[cfg(windows)]
+pub type DaemonCreate<'a> =
+    Box<dyn FnOnce(&std::path::Path, Instant) -> Result<DaemonCreated, OpenAppError> + 'a>;
+
+#[cfg(windows)]
+pub struct DaemonCreated {
+    pub app: cerebellum_windows::SuspendedApp,
+    pub sent: cerebellum_windows::SentCreate,
+    pub cleanup: Box<dyn FnOnce(bool)>,
+    pub gate: Box<dyn WindowsLaunchGate>,
+    pub deadline: Instant,
 }
 
 pub enum OpenAppRequest<'a> {
@@ -989,12 +1014,17 @@ pub trait WindowsLaunchGate {
         true
     }
     fn refuse_image(&self);
-    /// Run only the non-blocking native resume and return its result, or None
-    /// if a stop already won. Do not do cleanup or tracing inside `native`.
+    /// Run the non-blocking native resume and transfer ownership, or return
+    /// None if stop or expiry won. Do not wait, terminate or trace in `native`.
     fn resume(
         &self,
         native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>>;
+    fn resume_refusal(&self) -> OpenAppError {
+        OpenAppError::StoppedBeforeResume
+    }
+    /// Record possible dispatch before anything can unwind after native resume.
+    fn note_possible_resume(&self) {}
     /// Creation failed, the child exited, or resume transferred ownership.
     fn creation_released(&self) {}
     /// The child's exit is unconfirmed but its creation handle is queued for reaping.

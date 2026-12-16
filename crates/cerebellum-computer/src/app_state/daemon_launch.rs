@@ -1,8 +1,6 @@
 //! Binding and cleanup for a child delivered by the daemon, not created in our job.
 
-#![cfg_attr(not(test), allow(dead_code))] // No live launch path uses the guard yet.
-
-use super::source::OpenAppError;
+use super::source::{OpenAppError, WindowsLaunchGate, WindowsResumeFailure};
 use super::suspended_launch::{terminate_and_wait, ExitCleanup, EXIT_WAIT_MS};
 use std::io;
 
@@ -20,6 +18,7 @@ pub(crate) trait Child: ExitCleanup {
     fn reply_identity(&self) -> (u32, u64);
     fn binding_readings(&self) -> io::Result<BindingReadings>;
     fn retain_process(&self) -> io::Result<Self::Process>;
+    fn resume(&self) -> Result<(), WindowsResumeFailure>;
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +66,28 @@ pub(crate) trait Reap<A: Child> {
 struct Prepared<F> {
     resumed: F,
     terminated: F,
+}
+
+/// Once the thread may run, dropping the SDK owner must only close handles.
+/// On successful resume, this guard sends the prepared daemon settlement once,
+/// even if the resume callback unwinds.
+struct Runnable<A, S: Settlement<A>> {
+    _app: A,
+    settlement: Option<S>,
+    prepared: Option<Prepared<S::Frame>>,
+    resumed: bool,
+}
+
+impl<A, S: Settlement<A>> Drop for Runnable<A, S> {
+    fn drop(&mut self) {
+        if self.resumed {
+            if let (Some(settlement), Some(prepared)) =
+                (self.settlement.take(), self.prepared.take())
+            {
+                settlement.send(prepared.resumed);
+            }
+        }
+    }
 }
 
 /// Owns the sole cleanup callback from receipt through binding and refusal.
@@ -145,6 +166,41 @@ where
         self.retained
             .as_ref()
             .and_then(|result| result.as_ref().ok())
+    }
+
+    pub(crate) fn resume(
+        mut self,
+        gate: &dyn WindowsLaunchGate,
+    ) -> Result<A::Process, OpenAppError> {
+        let result = gate.resume(&mut || {
+            let result = self.app.as_ref().expect("bound SDK owner").resume();
+            if result != Err(WindowsResumeFailure::NotResumed) {
+                // Move out of the destructive guard before publishing evidence
+                // or returning to the gate. The moves cannot call user code.
+                let runnable = self.app.take().map(|app| Runnable {
+                    _app: app,
+                    settlement: self.settlement.take(),
+                    prepared: self.prepared.take(),
+                    resumed: result.is_ok(),
+                });
+                gate.note_possible_resume();
+                // Drop also sends during unwind, without waiting for any reply.
+                drop(runnable);
+            }
+            result
+        });
+        match result {
+            Some(Ok(())) => self
+                .retained
+                .take()
+                .and_then(Result::ok)
+                .ok_or(OpenAppError::ResumeOutcomeUnknown),
+            Some(Err(WindowsResumeFailure::AlreadyRunnable)) => {
+                Err(OpenAppError::ResumeOutcomeUnknown)
+            }
+            Some(Err(WindowsResumeFailure::NotResumed)) => Err(OpenAppError::ResumeFailed),
+            None => Err(gate.resume_refusal()),
+        }
     }
 }
 

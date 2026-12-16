@@ -1,38 +1,163 @@
-use super::{AppStateSource, InstalledApp, ResolvedInstalled, Value};
+use super::{AppStateSource, InstalledApp, OpenAppError, ResolvedInstalled, Value};
 use crate::computer_capability::{fronting::Fronting, target_resolution::names_in_part};
+use crate::registration::{LaunchConnection, LaunchRoute};
 use crate::terminal_arbiter::windows_launch::creation::{
-    CreateError, CreationCleanupGuard, DaemonCreation,
+    CreateError, CreationEvidence, CreationWaiter, DaemonCreation, ResumeAuthority,
 };
 use crate::terminal_arbiter::windows_launch::LaunchPermit;
 use cerebellum_computer::app_state::source::{
-    AppStateReadError, RunningAppInstance, WindowsLaunchGate, WindowsResumeFailure,
+    AppStateReadError, DaemonCreated, OpenAppBounds, OpenedApp, RunningAppInstance,
+    WindowsLaunchGate, WindowsResumeFailure,
 };
+use cerebellum_computer::app_state::LaunchLatch;
 use cerebellum_computer::platform::windows::{fronting::BackgroundForeground, identity::Principal};
 use serde_json::json;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 const SESSION_WRITABLE_REMEDY: &str = "Can't be opened from the app list. Ask the person to start it; once it runs, it can be approved for this session.";
 
-/// The returned process and thread handles are not bound to the approved image
-/// and cannot use the destructive cleanup for a child created in the module's
-/// own job. Dropping this token only closes the handles; the guard reports
-/// unconfirmed exit until ownership of cleanup is established.
-#[allow(dead_code)] // Not called by the in-job open_app path.
-pub(super) struct DaemonCreated {
-    pub(super) app: subc_client_rs::app_launch::SuspendedApp,
-    pub(super) sent: cerebellum_windows::SentCreate,
-    pub(super) cleanup: CreationCleanupGuard,
+pub(super) enum WorkerLaunch {
+    InJob(ResumeGate),
+    Refused,
+    Daemon(DaemonCreation, LaunchConnection, Arc<ResumeEvidence>),
+    #[cfg(test)]
+    Script(DaemonCreation, Arc<ResumeEvidence>, LaunchScript),
 }
 
-#[allow(dead_code)] // Launch selection still uses the in-job path.
-pub(super) fn create_suspended_with_daemon(
+#[cfg(test)]
+pub(in crate::computer_capability) type LaunchScript =
+    Box<dyn FnOnce(DaemonCreation, Arc<ResumeEvidence>) -> Result<OpenedApp, OpenAppError> + Send>;
+
+pub(super) struct Attempt {
+    pub(super) worker: WorkerLaunch,
+    pub(super) evidence: Arc<ResumeEvidence>,
+    // Dropping this waiter prevents a detached worker from creating or resuming.
+    pub(super) waiter: Option<CreationWaiter>,
+}
+
+impl Attempt {
+    pub(super) fn prepare(
+        route: LaunchRoute,
+        work: &super::super::quarantine::CallWork,
+        cancel: &crate::CancelHandle,
+        deadline: Instant,
+        #[cfg(test)] script: Option<LaunchScript>,
+    ) -> Result<Self, CreateError> {
+        let terminal = work.terminal.clone();
+        #[cfg(test)]
+        if let Some(script) = script {
+            let (attempt, waiter) =
+                DaemonCreation::capture(terminal, cancel.clone(), deadline, deadline)?;
+            let creation = waiter.evidence();
+            let evidence = Arc::new(ResumeEvidence::new(creation.latch.clone(), Some(creation)));
+            return Ok(Self {
+                worker: WorkerLaunch::Script(attempt, evidence.clone(), script),
+                evidence,
+                waiter: Some(waiter),
+            });
+        }
+        if let LaunchRoute::Daemon(connection) = route {
+            let (attempt, waiter) =
+                DaemonCreation::capture(terminal, cancel.clone(), deadline, deadline)?;
+            let creation = waiter.evidence();
+            let evidence = Arc::new(ResumeEvidence::new(creation.latch.clone(), Some(creation)));
+            return Ok(Self {
+                worker: WorkerLaunch::Daemon(attempt, connection, evidence.clone()),
+                evidence,
+                waiter: Some(waiter),
+            });
+        }
+        let evidence = Arc::new(ResumeEvidence::new(super::arm_launch(work, cancel), None));
+        let worker = match route {
+            LaunchRoute::InJob => WorkerLaunch::InJob(ResumeGate::prepare(
+                terminal,
+                cancel.clone(),
+                evidence.clone(),
+                deadline,
+            )),
+            LaunchRoute::Refused => {
+                if let Some(terminal) = terminal {
+                    terminal.prepare_windows_launch();
+                }
+                WorkerLaunch::Refused
+            }
+            LaunchRoute::Daemon(_) => unreachable!(),
+        };
+        Ok(Self {
+            worker,
+            evidence,
+            waiter: None,
+        })
+    }
+}
+
+impl WorkerLaunch {
+    pub(super) fn is_daemon(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self, Self::Script(..)) {
+            return true;
+        }
+        matches!(self, Self::Daemon(..))
+    }
+
+    pub(super) fn open(
+        self,
+        source: &dyn AppStateSource,
+        app: &InstalledApp,
+        bounds: OpenAppBounds,
+    ) -> (Result<OpenedApp, OpenAppError>, bool) {
+        match self {
+            #[cfg(test)]
+            Self::Script(attempt, evidence, script) => (script(attempt, evidence), false),
+            Self::InJob(gate) => (source.open_app_with_resume_gate(app, bounds, &gate), true),
+            Self::Refused => (Err(OpenAppError::Failed), false),
+            Self::Daemon(attempt, connection, evidence) => (
+                source.open_app_with_daemon(
+                    app,
+                    bounds,
+                    Box::new(move |path, end| {
+                        create_suspended_with_daemon(
+                            attempt.limit_process_deadline(end),
+                            &connection,
+                            daemon_request(path)?,
+                            evidence,
+                        )
+                    }),
+                ),
+                false,
+            ),
+        }
+    }
+}
+
+fn daemon_request(
+    path: &std::path::Path,
+) -> Result<subc_protocol::session::AppLaunchSuspended, OpenAppError> {
+    if !path.is_absolute() {
+        return Err(OpenAppError::Failed);
+    }
+    let image = path.to_str().ok_or(OpenAppError::Failed)?.to_owned();
+    let working_directory = path
+        .parent()
+        .and_then(std::path::Path::to_str)
+        .ok_or(OpenAppError::Failed)?
+        .to_owned();
+    Ok(subc_protocol::session::AppLaunchSuspended {
+        image,
+        arguments: Vec::new(),
+        working_directory,
+    })
+}
+
+fn create_suspended_with_daemon(
     launch: DaemonCreation,
-    connection: &crate::registration::LaunchConnection,
+    connection: &LaunchConnection,
     request: subc_protocol::session::AppLaunchSuspended,
-) -> Result<DaemonCreated, super::OpenAppError> {
+    evidence: Arc<ResumeEvidence>,
+) -> Result<DaemonCreated, OpenAppError> {
     let (sent, cleanup) = launch.handoff(
         || connection.reserve_create(request),
         |prepared, cleanup| {
@@ -42,10 +167,29 @@ pub(super) fn create_suspended_with_daemon(
         },
     )?;
     let (app, cleanup) = cleanup.receive(|wait| sent.receive(wait))?;
-    Ok(DaemonCreated { app, sent, cleanup })
+    let deadline = cleanup.deadline();
+    let gate = Box::new(daemon_resume_gate(&cleanup, evidence));
+    Ok(DaemonCreated {
+        app,
+        sent,
+        cleanup: Box::new(cleanup.into_cleanup()),
+        gate,
+        deadline,
+    })
 }
 
-impl From<CreateError> for super::OpenAppError {
+pub(in crate::computer_capability) fn daemon_resume_gate(
+    cleanup: &crate::terminal_arbiter::windows_launch::creation::CreationCleanupGuard,
+    evidence: Arc<ResumeEvidence>,
+) -> impl WindowsLaunchGate + use<> {
+    ResumeGate {
+        authority: Authority::Daemon(cleanup.resume_authority()),
+        evidence,
+        refusal: OnceLock::new(),
+    }
+}
+
+impl From<CreateError> for OpenAppError {
     fn from(error: CreateError) -> Self {
         match error {
             CreateError::Failed => Self::Failed,
@@ -56,19 +200,70 @@ impl From<CreateError> for super::OpenAppError {
 }
 
 pub(super) struct ResumeGate {
-    terminal: Option<(Arc<crate::TerminalArbiter>, LaunchPermit)>,
-    cancel: crate::CancelHandle,
-    latch: Arc<cerebellum_computer::app_state::LaunchLatch>,
-    deadline: Instant,
+    authority: Authority,
+    evidence: Arc<ResumeEvidence>,
+    refusal: OnceLock<CreateError>,
+}
+
+enum Authority {
+    InJob {
+        terminal: Option<(Arc<crate::TerminalArbiter>, LaunchPermit)>,
+        cancel: crate::CancelHandle,
+        deadline: Instant,
+    },
+    Daemon(ResumeAuthority),
+}
+
+pub(in crate::computer_capability) struct ResumeEvidence {
+    pub(super) latch: Arc<LaunchLatch>,
+    creation: Option<CreationEvidence>,
     exit_unconfirmed: AtomicBool,
-    resume_may_have_run: AtomicBool,
+    possible_resume: AtomicBool,
+    not_resumed: AtomicBool,
+}
+
+impl ResumeEvidence {
+    fn new(latch: Arc<LaunchLatch>, creation: Option<CreationEvidence>) -> Self {
+        Self {
+            latch,
+            creation,
+            exit_unconfirmed: AtomicBool::new(false),
+            possible_resume: AtomicBool::new(false),
+            not_resumed: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn exit_unconfirmed(&self) -> bool {
+        self.exit_unconfirmed.load(Ordering::Acquire)
+            || self
+                .creation
+                .as_ref()
+                .is_some_and(CreationEvidence::exit_unconfirmed)
+    }
+
+    pub(super) fn resume_may_have_run(&self) -> bool {
+        // A worker can unwind after admission without reporting a native
+        // result. Only a definite NotResumed can clear that uncertainty.
+        self.possible_resume.load(Ordering::Acquire)
+            || (self.latch.started() && !self.not_resumed.load(Ordering::Acquire))
+    }
+
+    pub(super) fn interrupted_worker(&self) -> OpenAppError {
+        if self.resume_may_have_run() {
+            OpenAppError::ResumeOutcomeUnknown
+        } else if self.not_resumed.load(Ordering::Acquire) {
+            OpenAppError::ResumeFailed
+        } else {
+            OpenAppError::Failed
+        }
+    }
 }
 
 impl ResumeGate {
     pub(super) fn prepare(
         terminal: Option<Arc<crate::TerminalArbiter>>,
         cancel: crate::CancelHandle,
-        latch: Arc<cerebellum_computer::app_state::LaunchLatch>,
+        evidence: Arc<ResumeEvidence>,
         deadline: Instant,
     ) -> Self {
         let terminal = terminal.map(|terminal| {
@@ -76,36 +271,45 @@ impl ResumeGate {
             (terminal, permit)
         });
         Self {
-            terminal,
-            cancel,
-            latch,
-            deadline,
-            exit_unconfirmed: AtomicBool::new(false),
-            resume_may_have_run: AtomicBool::new(false),
+            authority: Authority::InJob {
+                terminal,
+                cancel,
+                deadline,
+            },
+            evidence,
+            refusal: OnceLock::new(),
         }
     }
 
-    pub(super) fn exit_unconfirmed(&self) -> bool {
-        self.exit_unconfirmed.load(Ordering::Acquire)
-    }
-
-    pub(super) fn resume_may_have_run(&self) -> bool {
-        self.resume_may_have_run.load(Ordering::Acquire)
+    fn in_job_terminal(&self) -> Option<&(Arc<crate::TerminalArbiter>, LaunchPermit)> {
+        match &self.authority {
+            Authority::InJob { terminal, .. } => terminal.as_ref(),
+            Authority::Daemon(_) => None,
+        }
     }
 }
 
 impl WindowsLaunchGate for ResumeGate {
     fn begin_creation(&self) -> bool {
-        !self.cancel.is_cancelled()
-            && Instant::now() < self.deadline
-            && self
-                .terminal
+        let Authority::InJob {
+            terminal,
+            cancel,
+            deadline,
+        } = &self.authority
+        else {
+            return false;
+        };
+        !cancel.is_cancelled()
+            && Instant::now() < *deadline
+            && terminal
                 .as_ref()
                 .is_none_or(|(terminal, permit)| terminal.begin_windows_creation(*permit))
     }
 
     fn refuse_image(&self) {
-        if let Some((terminal, permit)) = &self.terminal {
+        if let Authority::Daemon(authority) = &self.authority {
+            authority.refuse_image();
+        } else if let Some((terminal, permit)) = self.in_job_terminal() {
             terminal.refuse_windows_launch_image(*permit);
         }
     }
@@ -114,34 +318,69 @@ impl WindowsLaunchGate for ResumeGate {
         &self,
         native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
-        if self.cancel.is_cancelled() || Instant::now() >= self.deadline {
-            self.latch.stop();
-            return None;
-        }
-        let result = if let Some((terminal, permit)) = &self.terminal {
-            terminal.resume_windows_launch(*permit, native)
-        } else if self.latch.start() {
+        let mut run = || {
             let result = native();
-            self.latch.complete();
-            Some(result)
-        } else {
-            None
+            if result == Err(WindowsResumeFailure::NotResumed) {
+                self.evidence.not_resumed.store(true, Ordering::Release);
+            }
+            result
         };
-        if result.is_some_and(|result| result != Err(WindowsResumeFailure::NotResumed)) {
-            self.resume_may_have_run.store(true, Ordering::Release);
+        match &self.authority {
+            Authority::Daemon(authority) => match authority.resume(run) {
+                Ok(result) => Some(result),
+                Err(error) => {
+                    let _ = self.refusal.set(error);
+                    None
+                }
+            },
+            Authority::InJob {
+                terminal,
+                cancel,
+                deadline,
+            } => {
+                if cancel.is_cancelled() || Instant::now() >= *deadline {
+                    self.evidence.latch.stop();
+                    return None;
+                }
+                if let Some((terminal, permit)) = terminal {
+                    terminal.resume_windows_launch(*permit, run)
+                } else if self.evidence.latch.start() {
+                    let result = run();
+                    self.evidence.latch.complete();
+                    Some(result)
+                } else {
+                    None
+                }
+            }
         }
-        result
+    }
+
+    fn resume_refusal(&self) -> OpenAppError {
+        self.refusal
+            .get()
+            .copied()
+            .unwrap_or(CreateError::Stopped)
+            .into()
+    }
+
+    fn note_possible_resume(&self) {
+        self.evidence.possible_resume.store(true, Ordering::Release);
+        if let Some(creation) = &self.evidence.creation {
+            creation.transfer_runnable_child();
+        }
     }
 
     fn unconfirmed_exit(&self) {
-        self.exit_unconfirmed.store(true, Ordering::Release);
-        if let Some((terminal, permit)) = &self.terminal {
+        self.evidence
+            .exit_unconfirmed
+            .store(true, Ordering::Release);
+        if let Some((terminal, permit)) = self.in_job_terminal() {
             terminal.note_unconfirmed_windows_exit(*permit);
         }
     }
 
     fn creation_released(&self) {
-        if let Some((terminal, permit)) = &self.terminal {
+        if let Some((terminal, permit)) = self.in_job_terminal() {
             terminal.release_windows_creation(*permit);
         }
     }

@@ -1800,7 +1800,7 @@ impl TerminalArbiter {
                 // starts a mutation. The gate/witness is stronger evidence:
                 // never describe a possibly dispatched action as still queued
                 // or waiting for permission.
-                unknown_dispatch_reply(Some(cause), state.step, state.release.is_some())
+                state.unknown_stop_dispatch_reply(cause)
             } else if matches!(cause, TerminalCause::Deadline) {
                 json!({"outcome":"action_deadline_exceeded",
                     "detail":{"dispatched":false,"step":state.step.name()}})
@@ -1883,8 +1883,8 @@ impl TerminalArbiter {
     /// Whether a Cancel frame for this call has already chosen its reply.
     ///
     /// A Cancel picks the reply here, synchronously, before the call's own
-    /// work can see that it was cancelled. Until cleanup ends, a worker reply
-    /// with the same stop outcome can still replace that body (see
+    /// work can see that it was cancelled. For calls without daemon creation,
+    /// a worker reply with the same stop outcome can replace that body (see
     /// `preserve_stop_refusal`). A call parked on a consent card that ends
     /// because of the Cancel checks this and sends no reply of its own, so
     /// the bytes on the wire cannot depend on whether its reply would have
@@ -1913,7 +1913,7 @@ impl TerminalArbiter {
 
     fn preserve_stop_refusal(&self, reply: Frame) {
         let mut state = self.state.lock().unwrap();
-        if state.reply_finalized || state.possibly_dispatched {
+        if state.stop_refusal_fixed() {
             return;
         }
         let Some(cause) = state.cause else {
@@ -1997,26 +1997,6 @@ impl TerminalArbiter {
 }
 
 impl TerminalState {
-    fn stop_open_app_launch(&mut self) -> Option<bool> {
-        let launch = self.open_app_launch.as_ref()?;
-        let dispatched = launch.stop();
-        #[cfg(any(windows, test))]
-        if self.daemon_creation
-            && matches!(
-                self.creation_cleanup,
-                windows_launch::CreationCleanup::NotStarted
-                    | windows_launch::CreationCleanup::Pending
-            )
-            && !launch.creation_committed()
-        {
-            // Once stopped, a worker cannot commit a create. Record the proof
-            // here rather than waiting for its reservation guard to drop.
-            self.creation_cleanup =
-                windows_launch::CreationCleanup::Released(tokio::time::Instant::now());
-        }
-        Some(dispatched)
-    }
-
     fn launch_execution(&self) -> Option<crate::cingulate_client::wire::Execution> {
         #[cfg(any(windows, test))]
         {
@@ -2055,7 +2035,7 @@ fn unknown_dispatch_reply(cause: Option<TerminalCause>, step: CallStep, release:
 
 #[cfg(any(windows, test))]
 pub(crate) fn unknown_open_app_dispatch_reply() -> Value {
-    unknown_dispatch_reply(None, CallStep::Dispatch, false)
+    computer_stop::uncertain_open_app_reply(unknown_dispatch_reply(None, CallStep::Dispatch, false))
 }
 fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
     // A panic payload can itself have a panicking destructor. Do not let

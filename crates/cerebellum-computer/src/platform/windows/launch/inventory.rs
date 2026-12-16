@@ -777,6 +777,25 @@ pub fn installed_for_open_app_test(target: &str) -> (InstalledApps, String) {
     )
 }
 
+/// A classic entry for a mock source that does not launch a process.
+#[cfg(feature = "test-support")]
+pub fn installed_launch_fixture() -> InstalledApp {
+    let (inventory, _wake, candidate) = inventory_fixture::fixture();
+    let principal = inventory_fixture::verified(&inventory, &candidate, "fixture-editor.exe");
+    InstalledApp {
+        name: candidate.title.clone(),
+        bundle_identity: principal.to_string(),
+        path: candidate.entry.clone(),
+        version: None,
+        build_version: None,
+        windows_entry: Some(Arc::new(InstalledWindowsEntry {
+            candidate,
+            principal,
+            session_writable: false,
+        })),
+    }
+}
+
 #[cfg(test)]
 mod wait_tests {
     use super::{

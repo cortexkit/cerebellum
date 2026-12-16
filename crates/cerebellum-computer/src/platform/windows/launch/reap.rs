@@ -34,7 +34,6 @@ impl Default for State {
 
 enum Entry {
     InJob(SuspendedProcess),
-    #[allow(dead_code)] // Not yet reachable from open_app.
     Daemon(DaemonReap<SdkChild>),
 }
 

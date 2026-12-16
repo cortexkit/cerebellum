@@ -27,7 +27,7 @@ mod capture_facts;
 mod daemon_app_facts;
 #[cfg(windows)]
 pub use daemon_app_facts::{
-    clone_daemon_process, daemon_app_handle_facts, terminate_daemon_process,
+    clone_daemon_process, daemon_app_handle_facts, resume_daemon_thread, terminate_daemon_process,
     wait_for_daemon_process_exit, DaemonAppHandleFacts,
 };
 #[cfg(all(windows, feature = "desk-probe", not(debug_assertions)))]

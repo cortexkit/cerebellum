@@ -7,7 +7,7 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use windows_sys::Win32::{
     Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT},
-    System::Threading::{GetProcessId, GetProcessIdOfThread},
+    System::Threading::{GetProcessId, GetProcessIdOfThread, ResumeThread},
 };
 
 pub struct DaemonAppHandleFacts {
@@ -65,4 +65,10 @@ pub fn terminate_daemon_process(app: &SuspendedApp) -> io::Result<()> {
 
 pub fn wait_for_daemon_process_exit(app: &SuspendedApp, timeout_ms: u32) -> io::Result<bool> {
     process::wait_for_exit_signal(app.process_handle(), timeout_ms)
+}
+
+/// Return the previous suspend count from the thread held by the SDK.
+pub fn resume_daemon_thread(app: &SuspendedApp) -> u32 {
+    // SAFETY: The SDK owns the thread handle for the duration of the call.
+    unsafe { ResumeThread(app.thread_handle().as_raw_handle()) }
 }

@@ -1,14 +1,16 @@
 use super::super::{
     app_state::windows::{eligible_state, is_default_desktop},
     identity::{
-        frame_proof, frame_target_pid, retained_identity, LiveIdentity, Principal, IDENTITY_BOUND,
+        frame_proof, frame_target_pid, retained_identity, retained_launch_identity, LiveIdentity,
+        Principal, IDENTITY_BOUND,
     },
 };
 use super::inventory::{Fresh, LaunchInventory};
 use super::reap::ReapQueue;
 use super::script_host;
 use crate::app_state::source::{
-    InstalledApp, OpenAppBounds, OpenAppError, OpenedApp, WindowsLaunchGate, WindowsResumeFailure,
+    DaemonCreate, DaemonCreated, InstalledApp, OpenAppBounds, OpenAppError, OpenedApp,
+    WindowsLaunchGate, WindowsResumeFailure,
 };
 use crate::app_state::suspended_launch::{
     verify_child, ExitCleanup, SuspendedChild, SuspendedLaunch,
@@ -20,6 +22,7 @@ use cerebellum_windows::{
     ImageMappingReading, RetainedProcessHandle, SuspendedProcess,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ELEVATION_REQUIRED: i32 = 740;
@@ -164,12 +167,17 @@ impl ExitCleanup for SuspendedProcess {
     }
 }
 
+pub(in crate::platform::windows) enum Launch<'a> {
+    InJob(&'a dyn WindowsLaunchGate),
+    Daemon(DaemonCreate<'a>),
+}
+
 pub(in crate::platform::windows) fn open(
     inventory: &LaunchInventory,
     app: &InstalledApp,
     bounds: OpenAppBounds,
     app_blocked: fn(&LiveIdentity) -> bool,
-    gate: &dyn WindowsLaunchGate,
+    launch: Launch<'_>,
 ) -> Result<OpenedApp, OpenAppError> {
     let began = Instant::now();
     let ready = began + bounds.ready_timeout;
@@ -195,10 +203,27 @@ pub(in crate::platform::windows) fn open(
     .map_err(launch_error)?
     .into_iter()
     .collect();
-    let launched = dispatch(&fresh.principal, || {
-        start_shortcut(&fresh, process_end, gate, &inventory.reap)
+    let launched = dispatch(&fresh.principal, || match launch {
+        Launch::InJob(gate) => start_shortcut(&fresh, process_end, gate, &inventory.reap),
+        Launch::Daemon(create) => {
+            if !may_start() {
+                return Err(OpenAppError::Failed);
+            }
+            let reap = inventory.reap.reserve().ok_or(OpenAppError::PendingReap)?;
+            let DaemonCreated {
+                app,
+                sent,
+                cleanup,
+                gate,
+                deadline,
+            } = create(&fresh.final_path, process_end)?;
+            let bound = super::daemon::bind(app, sent, reap, cleanup)?;
+            super::daemon::check_policy(&bound, &fresh, deadline, &*gate)?;
+            bound.resume(&*gate)
+        }
     })?;
     let started = Instant::now();
+    let launched = Arc::new(launched);
     let end = ready.min(started + bounds.window_timeout);
     let mut opened = OpenedApp {
         pid: launched.pid(),
@@ -210,10 +235,10 @@ pub(in crate::platform::windows) fn open(
         windows_process_generation: None,
     };
     while Instant::now() < end && is_default_desktop() {
-        if let Some((owner, number, generation)) =
+        if let Some((pid, number, generation)) =
             launched_window(&fresh, &launched, &previous, app_blocked, end)
         {
-            opened.pid = owner.pid();
+            opened.pid = pid;
             opened.has_window = true;
             opened.frontmost = super::foreground_window() == Some(number);
             opened.first_window_ms = Some(began.elapsed().as_millis() as u64);
@@ -227,12 +252,12 @@ pub(in crate::platform::windows) fn open(
 
 fn launched_window(
     fresh: &Fresh,
-    launched: &RetainedProcessHandle,
+    launched: &Arc<RetainedProcessHandle>,
     previous: &HashSet<u32>,
     app_blocked: fn(&LiveIdentity) -> bool,
     end: Instant,
-) -> Option<(RetainedProcessHandle, u32, u64)> {
-    let parents: HashMap<_, _> = process_parents().ok()?.into_iter().collect();
+) -> Option<(u32, u32, u64)> {
+    let mut parents = None;
     for number in desktop_window_numbers().ok()? {
         if Instant::now() >= end {
             break;
@@ -245,13 +270,33 @@ fn launched_window(
             if previous.contains(&number) {
                 return None;
             }
-            let owner = retain_image_process(pid).ok()?;
-            if !may_target(&owner) || !descendant(&owner, launched, &parents) {
+            let root = pid == launched.pid();
+            let owner = if root {
+                Arc::clone(launched)
+            } else {
+                let owner = retain_image_process(pid).ok()?;
+                if parents.is_none() {
+                    parents = Some(process_parents().ok()?.into_iter().collect());
+                }
+                if !descendant(&owner, launched, parents.as_ref()?) {
+                    return None;
+                }
+                Arc::new(owner)
+            };
+            if !may_target(&owner) {
                 return None;
             }
             let proof = frame_proof(&owner, pid, number).ok()??;
-            let (owner, identity) =
-                retained_identity(owner, end.min(Instant::now() + IDENTITY_BOUND)).ok()?;
+            let identity_end = end.min(Instant::now() + IDENTITY_BOUND);
+            let (owner, identity) = if root {
+                let identity = retained_launch_identity(Arc::clone(&owner), identity_end).ok()?;
+                (owner, identity)
+            } else {
+                // This is the only Arc for a newly opened descendant.
+                let (owner, identity) =
+                    retained_identity(Arc::into_inner(owner)?, identity_end).ok()?;
+                (Arc::new(owner), identity)
+            };
             if identity.principal != fresh.principal
                 || app_blocked(&identity)
                 || Instant::now() >= end
@@ -263,7 +308,7 @@ fn launched_window(
             (is_default_desktop()
                 && may_target(&owner)
                 && frame_proof(&owner, pid, number).ok()?? == proof)
-                .then_some((owner, number, identity.generation))
+                .then_some((pid, number, identity.generation))
         })();
         if observed.is_some() {
             return observed;

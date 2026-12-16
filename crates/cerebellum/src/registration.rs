@@ -31,21 +31,102 @@ const _: () = {
 };
 
 /// A typed reply source paired with the egress queue of the same connection.
-/// Kept out of ordinary call dispatch until daemon launch is wired end to end.
 #[cfg(windows)]
-#[allow(dead_code)]
+#[derive(Clone)]
 pub(crate) struct LaunchConnection {
     replies: LaunchReplies,
     writer: mpsc::Sender<Frame>,
 }
 
 #[cfg(windows)]
-impl LaunchConnection {
-    #[allow(dead_code)]
-    pub(crate) fn new(replies: LaunchReplies, writer: mpsc::Sender<Frame>) -> Self {
-        Self { replies, writer }
-    }
+#[derive(Clone, Default)]
+pub(crate) enum LaunchRoute {
+    #[default]
+    InJob,
+    Refused,
+    Daemon(LaunchConnection),
+}
 
+#[cfg(windows)]
+impl LaunchRoute {
+    pub(super) fn negotiate(
+        eligible_registration: bool,
+        capabilities: &[String],
+        operations: &[String],
+        replies: Option<LaunchReplies>,
+        writer: mpsc::Sender<Frame>,
+    ) -> Self {
+        match launch_selection(eligible_registration, capabilities, operations) {
+            LaunchSelection::InJob => Self::InJob,
+            LaunchSelection::Refused => Self::Refused,
+            LaunchSelection::Daemon => match replies {
+                Some(replies) if replies.support() == cerebellum_windows::LaunchSupport::Ready => {
+                    Self::Daemon(LaunchConnection { replies, writer })
+                }
+                _ => Self::Refused,
+            },
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchSelection {
+    InJob,
+    Refused,
+    Daemon,
+}
+
+#[cfg(any(windows, test))]
+fn launch_selection(
+    eligible: bool,
+    capabilities: &[String],
+    operations: &[String],
+) -> LaunchSelection {
+    use subc_protocol::session::{
+        APP_LAUNCH_SETTLED_OP, APP_LAUNCH_SUSPENDED_CAPABILITY, APP_LAUNCH_SUSPENDED_OP,
+    };
+    if !eligible
+        || !capabilities
+            .iter()
+            .any(|cap| cap == APP_LAUNCH_SUSPENDED_CAPABILITY)
+    {
+        LaunchSelection::InJob
+    } else if [APP_LAUNCH_SUSPENDED_OP, APP_LAUNCH_SETTLED_OP]
+        .into_iter()
+        .all(|op| operations.iter().any(|present| present == op))
+    {
+        LaunchSelection::Daemon
+    } else {
+        LaunchSelection::Refused
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn launch_selection_requires_trusted_registration_capability_and_both_operations() {
+    use subc_protocol::session::{
+        APP_LAUNCH_SETTLED_OP, APP_LAUNCH_SUSPENDED_CAPABILITY, APP_LAUNCH_SUSPENDED_OP,
+    };
+    let ops = [APP_LAUNCH_SUSPENDED_OP.into(), APP_LAUNCH_SETTLED_OP.into()];
+    let cap = [APP_LAUNCH_SUSPENDED_CAPABILITY.into()];
+    assert_eq!(launch_selection(false, &cap, &ops), LaunchSelection::InJob);
+    assert_eq!(launch_selection(true, &[], &ops), LaunchSelection::InJob);
+    assert_eq!(
+        launch_selection(true, &["app-launch-suspended".into()], &ops),
+        LaunchSelection::InJob
+    );
+    assert_eq!(launch_selection(true, &cap, &ops), LaunchSelection::Daemon);
+    for incomplete in [&ops[..1], &ops[1..], &[]] {
+        assert_eq!(
+            launch_selection(true, &cap, incomplete),
+            LaunchSelection::Refused
+        );
+    }
+}
+
+#[cfg(windows)]
+impl LaunchConnection {
     pub(crate) fn reserve_create(
         &self,
         request: subc_protocol::session::AppLaunchSuspended,

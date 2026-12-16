@@ -65,10 +65,6 @@ fn missing_daemon_features(ack: &ModuleHelloAckBody, expect_settings: bool) -> S
 pub(super) struct ConnectionControl<'a> {
     pub(super) settings: Option<&'a Session>,
     pub(super) origin: registration::Origin,
-    // Kept with this connection for the launch worker. A TCP HELLO_ACK and a
-    // prepared fixture never install a launch source.
-    #[cfg(windows)]
-    _launch_replies: Option<&'a cerebellum_windows::LaunchReplies>,
     missing_features: &'a str,
     #[cfg(not(test))]
     shared_bus: Option<&'a shared_bus::SharedBus>,
@@ -122,6 +118,14 @@ pub(super) async fn run(
         let can_declare = declaration.is_some();
         send_hello(&writer, &config, real_module, can_declare).await?;
         let ack = decode_hello_ack(incoming.read().await)?;
+        #[cfg(windows)]
+        let launch_route = registration::LaunchRoute::negotiate(
+            real_module && origin == registration::Origin::Inherited,
+            &ack.subc_capabilities,
+            &ack.subc_ops,
+            launch_replies,
+            writer.clone(),
+        );
         let managed = can_declare
             && ack
                 .subc_capabilities
@@ -132,8 +136,6 @@ pub(super) async fn run(
         let connection_control = ConnectionControl {
             settings: session.as_ref(),
             origin,
-            #[cfg(windows)]
-            _launch_replies: launch_replies.as_ref(),
             missing_features: &missing_features,
             #[cfg(not(test))]
             shared_bus: None,
@@ -175,6 +177,10 @@ pub(super) async fn run(
                         live = effective;
                     }
                     let mut prepared = prepare_module(&config, prepare, real_module);
+                    #[cfg(windows)]
+                    if let Ok(plane) = &prepared.planes.computer {
+                        plane.install_launch_route(launch_route);
+                    }
                     deadlines.install_display(Arc::clone(&prepared.planes.routes.display));
                     prepared.planes.egress_deadlines = deadlines;
                     if real_module {

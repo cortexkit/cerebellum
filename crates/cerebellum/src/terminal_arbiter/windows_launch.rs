@@ -201,7 +201,10 @@ impl TerminalArbiter {
         state.windows_launch = WindowsLaunch::ImageRefused;
         // A pre-resume stop can race the image check. While the route waits
         // for cleanup, retain the more specific proof that the app did not run.
-        if !self.packaged_invocation() && matches!(state.cause, Some(TerminalCause::Cancelled)) {
+        if !state.daemon_creation
+            && !self.packaged_invocation()
+            && matches!(state.cause, Some(TerminalCause::Cancelled))
+        {
             if let Some(reply) = &mut state.chosen {
                 *reply = rebuild_body(reply.clone(), |body| *body = image_refusal_reply());
             }
@@ -213,13 +216,13 @@ impl TerminalArbiter {
         permit: LaunchPermit,
         resume: impl FnOnce() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
-        self.resume_at_boundary(permit, || {}, resume)
+        self.resume_at_boundary(permit, || true, resume)
     }
 
     fn resume_at_boundary(
         &self,
         permit: LaunchPermit,
-        before_admission: impl FnOnce(),
+        admit: impl FnOnce() -> bool,
         resume: impl FnOnce() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
         let launch = {
@@ -236,8 +239,7 @@ impl TerminalArbiter {
         };
         // A suspended child cannot run. ResumeThread is the launch boundary;
         // a stop that loses admission must not wait for that native call.
-        before_admission();
-        if !launch.start() {
+        if !admit() || !launch.start() {
             return None;
         }
         let result = resume();
@@ -384,6 +386,7 @@ mod tests {
                     || {
                         at_boundary.wait();
                         resume.wait();
+                        true
                     },
                     || panic!("stop won"),
                 )
@@ -421,6 +424,87 @@ mod tests {
             assert_eq!(body["outcome"], "launch_failed", "{body}");
             assert_eq!(body["detail"]["reason"], "identity_indeterminate", "{body}");
             assert!(body.get("pid").is_none());
+        }
+    }
+
+    #[test]
+    fn daemon_launch_does_not_replace_a_chosen_cancellation_with_late_worker_refusals() {
+        let terminal = open_app_terminal();
+        let (permit, latch) = terminal.prepare_daemon_launch().unwrap();
+        assert!(terminal.begin_daemon_creation(permit));
+        assert!(latch.commit_creation());
+        assert!(terminal.stop(TerminalCause::Cancelled));
+        let chosen = reply(&terminal);
+        assert_eq!(chosen["outcome"], "cancelled");
+
+        terminal.refuse_windows_launch_image(permit);
+        let worker = rebuild_body(
+            terminal.state.lock().unwrap().chosen.clone().unwrap(),
+            |body| {
+                body["detail"]["exit_confirmed"] = json!(false);
+            },
+        );
+        terminal.preserve_stop_refusal(worker);
+        assert_eq!(reply(&terminal), chosen);
+
+        terminal.acknowledge_daemon_creation(permit, false);
+        finalize_stop(&mut terminal.state.lock().unwrap(), None, false);
+        assert_eq!(reply(&terminal), chosen);
+    }
+
+    #[test]
+    fn daemon_launch_worker_timeout_and_terminal_deadline_preserve_the_first_choice() {
+        use std::time::Duration;
+        for worker_first in [false, true] {
+            for late_cleanup in [false, true] {
+                let terminal = open_app_terminal();
+                let (permit, latch) = terminal.prepare_daemon_launch().unwrap();
+                assert!(terminal.begin_daemon_creation(permit));
+                assert!(latch.commit_creation());
+                let worker = Frame::build_with_version(
+                    PROTOCOL_VERSION,
+                    FrameType::Response,
+                    control_flags(),
+                    1,
+                    1,
+                    1,
+                    serde_json::to_vec(&json!({"outcome":"launch_failed", "detail":{
+                        "dispatched":false, "exit_confirmed":false
+                    }}))
+                    .unwrap(),
+                )
+                .unwrap();
+                if worker_first {
+                    terminal.acknowledge_daemon_creation(permit, true);
+                    assert!(terminal.complete(worker));
+                    assert!(!terminal.stop(TerminalCause::Deadline));
+                } else {
+                    assert!(terminal.stop(TerminalCause::Deadline));
+                    terminal.acknowledge_daemon_creation(permit, true);
+                    assert!(!terminal.complete(worker));
+                }
+                {
+                    let mut state = terminal.state.lock().unwrap();
+                    let CreationCleanup::Queued(acknowledged) = state.creation_cleanup else {
+                        panic!("the worker did not report unconfirmed exit");
+                    };
+                    let cutoff = if late_cleanup {
+                        acknowledged - Duration::from_nanos(1)
+                    } else {
+                        acknowledged
+                    };
+                    finalize_stop(&mut state, Some(cutoff), false);
+                }
+                let body = reply(&terminal);
+                let expected = match (worker_first, late_cleanup) {
+                    (true, _) => "launch_failed",
+                    (false, false) => "action_deadline_exceeded",
+                    (false, true) => "dispatch_outcome_unknown",
+                };
+                assert_eq!(body["outcome"], expected, "{body}");
+                assert_eq!(body["detail"]["dispatched"], false, "{body}");
+                assert_eq!(body["detail"]["exit_confirmed"], false, "{body}");
+            }
         }
     }
 

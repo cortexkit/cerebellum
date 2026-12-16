@@ -1,21 +1,19 @@
 //! This adapter is separate from the module's in-job launch and its destructive drop.
 
-#![allow(dead_code)] // Not yet called by open_app.
-
 use super::inventory::Fresh;
 use super::reap::ReapSlot;
 use super::windows::{may_start, may_target};
 use crate::app_state::daemon_launch::{
     BindingReadings, Child, Guard, Settlement, SettlementOutcome,
 };
-use crate::app_state::source::{OpenAppError, WindowsLaunchGate};
+use crate::app_state::source::{OpenAppError, WindowsLaunchGate, WindowsResumeFailure};
 use crate::app_state::suspended_launch::ExitCleanup;
 use crate::platform::windows::identity::Principal;
 use cerebellum_windows::writability::{DesktopAclToken, DesktopTokenFacts};
 use cerebellum_windows::{
-    clone_daemon_process, daemon_app_handle_facts, file_identity, terminate_daemon_process,
-    wait_for_daemon_process_exit, AppLaunchOutcome, ImageMappingReading, RetainedProcessHandle,
-    SentCreate, SettlementFrame, SuspendedApp,
+    clone_daemon_process, daemon_app_handle_facts, file_identity, resume_daemon_thread,
+    terminate_daemon_process, wait_for_daemon_process_exit, AppLaunchOutcome, ImageMappingReading,
+    RetainedProcessHandle, SentCreate, SettlementFrame, SuspendedApp,
 };
 use std::io;
 use std::time::Instant;
@@ -42,6 +40,14 @@ impl Child for SdkChild {
 
     fn retain_process(&self) -> io::Result<Self::Process> {
         clone_daemon_process(&self.0)
+    }
+
+    fn resume(&self) -> Result<(), WindowsResumeFailure> {
+        match resume_daemon_thread(&self.0) {
+            1 => Ok(()),
+            0 => Err(WindowsResumeFailure::AlreadyRunnable),
+            _ => Err(WindowsResumeFailure::NotResumed),
+        }
     }
 }
 

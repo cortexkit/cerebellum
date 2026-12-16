@@ -7,7 +7,7 @@ use crate::terminal_arbiter::windows_launch::{
     tests::{open_app_terminal, reply},
     CreationCleanup,
 };
-use std::sync::mpsc;
+use std::sync::{atomic::AtomicUsize, mpsc};
 use tokio::sync::{mpsc as writer, oneshot};
 
 fn cancel_for(terminal: Option<&Arc<TerminalArbiter>>) -> CancelHandle {
@@ -163,6 +163,64 @@ async fn expired_during_reservation_releases_both_permits_without_sending() {
         assert!(!waiter.exit_unconfirmed());
     })
     .await;
+}
+
+#[tokio::test]
+async fn bound_launch_rechecks_the_earliest_deadline_at_native_admission() {
+    for terminal_call in [false, true] {
+        for (process_secs, action_secs, winning_secs) in [(2, 4, 2), (4, 2, 2), (25, 30, 20)] {
+            let terminal = terminal_call.then(open_app_terminal);
+            let cancel = cancel_for(terminal.as_ref());
+            with_app_grant(cancel.clone(), async {
+                let base = Instant::now();
+                let end = base + Duration::from_secs(winning_secs);
+                let (mut attempt, waiter) = DaemonCreation::capture(
+                    terminal.clone(),
+                    cancel.clone(),
+                    base + Duration::from_secs(process_secs),
+                    base + Duration::from_secs(action_secs),
+                )
+                .unwrap();
+                let phase = Arc::new(AtomicUsize::new(0));
+                let clock = phase.clone();
+                attempt.clock = Some(Box::new(move || match clock.load(Ordering::Acquire) {
+                    0 => base,
+                    _ if clock.fetch_add(1, Ordering::AcqRel) < 3 => end - Duration::from_nanos(1),
+                    _ => end,
+                }));
+                let (writer, mut frames) = writer::channel(2);
+                let (settle, cleanup) = attempt
+                    .handoff(
+                        || reserve(&writer),
+                        |(create, settle), cleanup| {
+                            cleanup.commit()?;
+                            drop(create.send("create"));
+                            Ok(settle)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(cleanup.deadline(), end);
+                let (_pair, cleanup) = cleanup.receive(|_| Ok(Some(()))).unwrap();
+                let resume = cleanup.resume_authority();
+                let cleanup = cleanup.into_cleanup();
+                phase.store(1, Ordering::Release);
+                assert_eq!(
+                    resume.resume(|| panic!("the earliest deadline expired at native admission")),
+                    Err(CreateError::TimedOut)
+                );
+                assert!(!cancel.is_cancelled());
+                assert!(!waiter.latch.started());
+                assert_eq!(frames.try_recv().unwrap(), "create");
+                assert!(frames.is_empty());
+                // Simulate bound cleanup confirming exit. The guard tests check
+                // the native operations that are required for that confirmation.
+                cleanup(true);
+                drop(settle);
+                assert!(!waiter.exit_unconfirmed());
+            })
+            .await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -420,7 +478,7 @@ async fn real_grant_loss_stops_an_outstanding_create_in_both_call_shapes() {
                     },
                 )?;
                 let mut entered = Some(entered);
-                let (_app, _) = cleanup.receive(|_| {
+                let (_app, cleanup) = cleanup.receive(|_| {
                     entered.take().unwrap().send(()).unwrap();
                     Ok(Some(
                         reply_arrived
@@ -428,8 +486,12 @@ async fn real_grant_loss_stops_an_outstanding_create_in_both_call_shapes() {
                             .unwrap(),
                     ))
                 })?;
-                drop(settle.send("settle"));
-                panic!("late pair reached resume");
+                let resume = cleanup.resume_authority();
+                let finish_cleanup = cleanup.into_cleanup();
+                let result = resume.resume(|| panic!("late pair reached resume"));
+                drop(settle);
+                finish_cleanup(false);
+                result.map(|_| ())
             });
             waiting_for_reply.await.unwrap();
             assert_eq!(frames.try_recv().unwrap(), "create");

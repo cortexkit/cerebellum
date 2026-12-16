@@ -17,6 +17,8 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod windows;
+#[cfg(all(windows, test))]
+pub(super) use windows::{daemon_resume_gate, LaunchScript};
 
 #[cfg(test)]
 tokio::task_local! {
@@ -83,6 +85,11 @@ where
     S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
+    #[cfg(windows)]
+    pub(crate) fn install_launch_route(&self, route: crate::registration::LaunchRoute) {
+        let _ = self.launch_route.set(route);
+    }
+
     pub(super) async fn serve_open_app<C: MonotonicClock>(
         &self,
         arguments: &Value,
@@ -250,20 +257,33 @@ where
             return cancelled_before_dispatch();
         }
         let work = super::quarantine::CallWork::current();
-        let latch = arm_launch(&work, &context.cancel);
         let launch_deadline = work.dispatch_deadline();
         #[cfg(windows)]
-        let resume_gate = (native_windows_app(&app) && running.is_none() && request.url.is_none())
-            .then(|| {
-                Arc::new(windows::ResumeGate::prepare(
-                    work.terminal.clone(),
-                    context.cancel.clone(),
-                    latch.clone(),
+        let (worker_launch, resume_evidence, _creation_waiter) =
+            if native_windows_app(&app) && running.is_none() && request.url.is_none() {
+                match windows::Attempt::prepare(
+                    self.launch_route.get().cloned().unwrap_or_default(),
+                    &work,
+                    &context.cancel,
                     launch_deadline,
-                ))
-            });
+                    #[cfg(test)]
+                    self.launch_script.lock().unwrap().take(),
+                ) {
+                    Ok(attempt) => (Some(attempt.worker), Some(attempt.evidence), attempt.waiter),
+                    Err(_) => return cancelled_before_dispatch(),
+                }
+            } else {
+                (None, None, None)
+            };
         #[cfg(windows)]
-        let guarded_windows_launch = resume_gate.is_some();
+        let latch = resume_evidence
+            .as_ref()
+            .map(|evidence| evidence.latch.clone())
+            .unwrap_or_else(|| arm_launch(&work, &context.cancel));
+        #[cfg(not(windows))]
+        let latch = arm_launch(&work, &context.cancel);
+        #[cfg(windows)]
+        let guarded_windows_launch = resume_evidence.is_some();
         let conversation_key = context.identity.conversation_key.clone();
         let rejection: &[u8] = br#"{"outcome":"dispatch_stopped"}"#;
         #[cfg(windows)]
@@ -300,10 +320,18 @@ where
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
         #[cfg(windows)]
-        let launch_resume_gate = resume_gate.clone();
+        let launch_resume_evidence = resume_evidence.clone();
         let open = move |reservation: &mut OpenAppReservation<R, T, S>| {
             let _ax = launch_work.bound_ax();
             let mut refused_before_launch = false;
+            #[cfg(windows)]
+            let mut in_job_creation = false;
+            #[cfg(not(windows))]
+            let in_job_creation = false;
+            #[cfg(windows)]
+            {
+                reservation.resume_evidence = launch_resume_evidence.clone();
+            }
             #[cfg(windows)]
             let foreground =
                 (background && launching.windows_entry.is_some()).then(windows::sample);
@@ -338,6 +366,18 @@ where
                 // The worker can itself queue or spend time revalidating the
                 // app. Check again before either launch or URL delivery.
                 if !launch_live(&launch_work, &launch_cancel, launch_deadline) {
+                    #[cfg(windows)]
+                    if worker_launch
+                        .as_ref()
+                        .is_some_and(windows::WorkerLaunch::is_daemon)
+                    {
+                        launch_latch.stop();
+                        return Err(if launch_cancel.is_cancelled() || launch_work.stopped() {
+                            OpenAppError::StoppedBeforeResume
+                        } else {
+                            OpenAppError::TimedOut
+                        });
+                    }
                     refused_before_launch = true;
                     launch_latch.stop();
                     return Err(OpenAppError::Failed);
@@ -367,8 +407,10 @@ where
                 // platform was asked to open the app as a real launch attempt.
                 launch_started.store(true, Ordering::Release);
                 #[cfg(windows)]
-                if let Some(gate) = launch_resume_gate.as_deref() {
-                    return source.open_app_with_resume_gate(&launching, bounds, gate);
+                if let Some(worker) = worker_launch {
+                    let (result, in_job) = worker.open(&*source, &launching, bounds);
+                    in_job_creation = in_job;
+                    return result;
                 }
                 let request = url
                     .as_deref()
@@ -378,7 +420,7 @@ where
             let opened = launch();
             launch_latch.complete();
             #[cfg(windows)]
-            let guarded = launch_resume_gate.is_some();
+            let guarded = launch_resume_evidence.is_some();
             #[cfg(not(windows))]
             let guarded = false;
             // Guarded Windows launches carry their own cleanup and resume evidence.
@@ -388,8 +430,8 @@ where
                 #[cfg(windows)]
                 let summary = {
                     let mut summary = summary;
-                    if let Some(gate) = &launch_resume_gate {
-                        attach_resume_evidence(&mut summary, gate);
+                    if let Some(evidence) = &launch_resume_evidence {
+                        attach_resume_evidence(&mut summary, evidence);
                     }
                     summary
                 };
@@ -409,7 +451,7 @@ where
             });
             #[cfg(not(windows))]
             let changed: Option<super::fronting::Fronting> = None;
-            (opened, changed, refused_before_launch)
+            (opened, changed, refused_before_launch, in_job_creation)
         };
         let opening = match reservation.submit(latch.clone(), &work, &context.cancel, open) {
             Ok(opening) => opening,
@@ -419,10 +461,20 @@ where
         let opened = cerebellum_windows::desk_step!("launch.worker.join", opening.await);
         #[cfg(not(windows))]
         let opened = opening.await;
-        let (reservation, (opened, foreground_change, refused_before_launch)) = match opened {
-            Ok((reservation, opened)) => (Some(reservation), opened),
-            Err(_) => (None, (Err(OpenAppError::Failed), None, false)),
-        };
+        let (reservation, (opened, foreground_change, refused_before_launch, in_job_creation)) =
+            match opened {
+                Ok((reservation, opened)) => (Some(reservation), opened),
+                Err(_) => {
+                    #[cfg(windows)]
+                    let error = resume_evidence.as_deref().map_or(
+                        OpenAppError::Failed,
+                        windows::ResumeEvidence::interrupted_worker,
+                    );
+                    #[cfg(not(windows))]
+                    let error = OpenAppError::Failed;
+                    (None, (Err(error), None, false, false))
+                }
+            };
         if refused_before_launch {
             return reservation
                 .expect("stopped launch worker returned its reservation")
@@ -474,12 +526,7 @@ where
                 "remedy":"The launch deadline expired before the application could run. This launch did not run the application."
             }),
             #[cfg(windows)]
-            Err(OpenAppError::Failed)
-                if guarded_windows_launch
-                    && !resume_gate
-                        .as_deref()
-                        .is_some_and(windows::ResumeGate::resume_may_have_run) =>
-            {
+            Err(OpenAppError::Failed) if guarded_windows_launch => {
                 json!({
                     "outcome":"launch_failed", "detail":{"dispatched":false},
                     "remedy":"The application could not be opened safely. This launch did not run the application."
@@ -536,9 +583,9 @@ where
             }),
         };
         #[cfg(windows)]
-        let exit_unconfirmed = resume_gate
+        let exit_unconfirmed = resume_evidence
             .as_deref()
-            .is_some_and(windows::ResumeGate::exit_unconfirmed);
+            .is_some_and(windows::ResumeEvidence::exit_unconfirmed);
         // Foreground mode brings the opened application to the front through
         // the same one-way front and guards every action uses: once a running
         // application is found, or a launch reports its first window. The
@@ -605,14 +652,10 @@ where
         } else {
             None
         };
-        if native_windows_app(&app) && opened.as_ref().is_ok_and(|opened| !opened.already_running) {
-            let limit =
-                "On Windows, apps opened this way close when Browser and Computer Use restarts.";
-            reply["launch_note"] = json!(match reply["launch_note"].as_str() {
-                Some(note) => format!("{note}\n{limit}"),
-                None => limit.to_owned(),
-            });
-        }
+        append_restart_note(
+            &mut reply,
+            in_job_creation && opened.as_ref().is_ok_and(|opened| !opened.already_running),
+        );
         // Record app, outcome and resume evidence, not the path,
         // window content, request text, PID or frontmost state.
         let summary = open_app_summary(
@@ -626,8 +669,8 @@ where
             let mut summary = summary;
             // A cancellation can still win after the audit row is finalized.
             // Record the resume evidence regardless of whether stop has won yet.
-            if let Some(gate) = &resume_gate {
-                attach_resume_evidence(&mut summary, gate);
+            if let Some(evidence) = &resume_evidence {
+                attach_resume_evidence(&mut summary, evidence);
             }
             summary
         };
@@ -643,6 +686,15 @@ where
                 )
                 .await;
         } else {
+            // The blocking worker owned the audit reservation. On unwind its
+            // drop records the evidence, but the join cannot acknowledge it.
+            #[cfg(windows)]
+            if guarded_windows_launch {
+                apply_open_app_evidence(&summary, &mut reply, exit_unconfirmed);
+            } else {
+                apply_open_app_audit(&summary, &mut reply, exit_unconfirmed, false);
+            }
+            #[cfg(not(windows))]
             apply_open_app_audit(&summary, &mut reply, exit_unconfirmed, false);
         }
         if reply["outcome"] != "audit_unavailable" {
@@ -659,6 +711,17 @@ where
         }
         admission.decorate(&mut reply);
         reply
+    }
+}
+
+fn append_restart_note(reply: &mut Value, in_job_creation: bool) {
+    if in_job_creation {
+        let limit =
+            "On Windows, apps opened this way close when Browser and Computer Use restarts.";
+        reply["launch_note"] = json!(match reply["launch_note"].as_str() {
+            Some(note) => format!("{note}\n{limit}"),
+            None => limit.to_owned(),
+        });
     }
 }
 
@@ -680,9 +743,9 @@ fn open_app_summary(app: &InstalledApp, outcome: &str) -> Value {
 }
 
 #[cfg(windows)]
-fn attach_resume_evidence(summary: &mut Value, gate: &windows::ResumeGate) {
-    summary["detail"] = json!({"dispatched": gate.resume_may_have_run(), "step": "dispatch"});
-    if gate.exit_unconfirmed() {
+fn attach_resume_evidence(summary: &mut Value, evidence: &windows::ResumeEvidence) {
+    summary["detail"] = json!({"dispatched": evidence.resume_may_have_run(), "step": "dispatch"});
+    if evidence.exit_unconfirmed() {
         crate::terminal_arbiter::windows_launch::mark_exit_unconfirmed(summary);
     }
 }
@@ -697,6 +760,8 @@ pub(super) struct OpenAppReservation<
     rejection: &'static [u8],
     launch: Option<Arc<LaunchLatch>>,
     known_outcome: Option<Vec<u8>>,
+    #[cfg(windows)]
+    resume_evidence: Option<Arc<windows::ResumeEvidence>>,
 }
 
 impl<
@@ -805,6 +870,17 @@ impl<
             return;
         };
         let material = self.known_outcome.take().unwrap_or_else(|| {
+            #[cfg(windows)]
+            if let Some(evidence) = &self.resume_evidence {
+                let outcome = if evidence.resume_may_have_run() {
+                    "dispatch_outcome_unknown"
+                } else {
+                    "launch_failed"
+                };
+                let mut summary = json!({"outcome":outcome});
+                attach_resume_evidence(&mut summary, evidence);
+                return summary.to_string().into_bytes();
+            }
             if self.launch.as_ref().is_some_and(|launch| launch.started()) {
                 // Unwinding across the native request does not prove that the
                 // application did not run.
@@ -937,6 +1013,8 @@ pub(super) async fn reserve_open_app_audit<
         rejection,
         launch: None,
         known_outcome: None,
+        #[cfg(windows)]
+        resume_evidence: None,
     })
 }
 
@@ -977,12 +1055,7 @@ pub(super) fn apply_open_app_audit(
     exit_unconfirmed: bool,
     finalized: bool,
 ) {
-    if let Some(dispatched) = summary["detail"]["dispatched"].as_bool() {
-        reply["detail"]["dispatched"] = json!(dispatched);
-    }
-    if exit_unconfirmed {
-        reply["detail"]["exit_confirmed"] = json!(false);
-    }
+    apply_open_app_evidence(summary, reply, exit_unconfirmed);
     if !finalized {
         let remedy = if reply["detail"]["dispatched"] == false {
             "The application was not resumed, but the result could not be journaled; list_apps before retrying."
@@ -999,6 +1072,15 @@ pub(super) fn apply_open_app_audit(
             failure["effect_status"] = json!("effect_indeterminate");
         }
         *reply = failure;
+    }
+}
+
+fn apply_open_app_evidence(summary: &Value, reply: &mut Value, exit_unconfirmed: bool) {
+    if let Some(dispatched) = summary["detail"]["dispatched"].as_bool() {
+        reply["detail"]["dispatched"] = json!(dispatched);
+    }
+    if exit_unconfirmed {
+        reply["detail"]["exit_confirmed"] = json!(false);
     }
 }
 
@@ -1095,6 +1177,16 @@ fn windows_launch_open_app_cancel_bodies_mark_no_dispatch_before_egress() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn windows_launch_restart_note_only_describes_in_job_creation() {
+    let daemon = json!({"outcome":"launched_no_window", "launch_note":"Existing readiness note."});
+    let mut reply = daemon.clone();
+    append_restart_note(&mut reply, false);
+    assert_eq!(reply, daemon);
+    append_restart_note(&mut reply, true);
+    assert_eq!(reply["launch_note"], "Existing readiness note.\nOn Windows, apps opened this way close when Browser and Computer Use restarts.");
 }
 
 fn native_windows_app(_app: &InstalledApp) -> bool {

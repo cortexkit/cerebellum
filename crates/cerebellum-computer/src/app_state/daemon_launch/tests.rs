@@ -28,6 +28,8 @@ enum Fault {
     TerminatedPayload,
     PayloadUnwind,
     Clone,
+    AlreadyRunnable,
+    NotResumed,
 }
 
 struct Fixture {
@@ -105,6 +107,141 @@ impl Child for FakeApp {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(ProcessRef(self.0.clone()))
+    }
+
+    fn resume(&self) -> Result<(), WindowsResumeFailure> {
+        self.0.event("native resume");
+        match self.0.fault {
+            Fault::AlreadyRunnable => Err(WindowsResumeFailure::AlreadyRunnable),
+            Fault::NotResumed => Err(WindowsResumeFailure::NotResumed),
+            _ => Ok(()),
+        }
+    }
+}
+
+struct Gate<'a> {
+    fixture: &'a Fixture,
+    stop: bool,
+    panic: bool,
+}
+
+impl WindowsLaunchGate for Gate<'_> {
+    fn refuse_image(&self) {}
+
+    fn resume(
+        &self,
+        native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
+    ) -> Option<Result<(), WindowsResumeFailure>> {
+        if self.stop {
+            return None;
+        }
+        Some(native())
+    }
+
+    fn note_possible_resume(&self) {
+        self.fixture.event("possible dispatch");
+        assert!(
+            !self.panic,
+            "after native resume but before the callback returns"
+        );
+    }
+}
+
+#[test]
+fn daemon_resume_settles_once_even_if_the_gate_unwinds_before_recording_success() {
+    for panic in [false, true] {
+        let fixture = Fixture::new(Fault::None, Wait::Confirmed);
+        let queued = RefCell::default();
+        let gate = Gate {
+            fixture: &fixture,
+            stop: false,
+            panic,
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let guard = fixture.guard(&queued).bind().unwrap();
+            assert!(guard.process().is_some());
+            drop(guard.resume(&gate).unwrap());
+        }));
+        assert_eq!(result.is_err(), panic);
+        fixture.assert_events(&[
+            "read binding",
+            "prepare resumed",
+            "prepare terminated",
+            "clone",
+            "native resume",
+            "possible dispatch",
+            "settle resumed",
+            "release permit",
+            "close pair",
+            "close retained process",
+        ]);
+        assert!(queued.borrow().is_empty());
+    }
+}
+
+#[test]
+fn daemon_resume_cleans_up_only_when_the_thread_is_known_not_to_run() {
+    for (fault, stop, expected, tail) in [
+        (
+            Fault::AlreadyRunnable,
+            false,
+            OpenAppError::ResumeOutcomeUnknown,
+            &[
+                "native resume",
+                "possible dispatch",
+                "close pair",
+                "release permit",
+                "close retained process",
+            ][..],
+        ),
+        (
+            Fault::NotResumed,
+            false,
+            OpenAppError::ResumeFailed,
+            &[
+                "native resume",
+                "terminate SDK owner",
+                "wait SDK owner",
+                "settle terminated",
+                "release permit",
+                "close pair",
+                "released",
+                "close retained process",
+            ][..],
+        ),
+        (
+            Fault::None,
+            true,
+            OpenAppError::StoppedBeforeResume,
+            &[
+                "terminate SDK owner",
+                "wait SDK owner",
+                "settle terminated",
+                "release permit",
+                "close pair",
+                "released",
+                "close retained process",
+            ][..],
+        ),
+    ] {
+        let fixture = Fixture::new(fault, Wait::Confirmed);
+        let queued = RefCell::default();
+        let gate = Gate {
+            fixture: &fixture,
+            stop,
+            panic: false,
+        };
+        let result = fixture.guard(&queued).bind().unwrap().resume(&gate);
+        assert_eq!(result.err(), Some(expected));
+        let mut events = vec![
+            "read binding",
+            "prepare resumed",
+            "prepare terminated",
+            "clone",
+        ];
+        events.extend_from_slice(tail);
+        fixture.assert_events(&events);
+        assert!(queued.borrow().is_empty());
     }
 }
 
