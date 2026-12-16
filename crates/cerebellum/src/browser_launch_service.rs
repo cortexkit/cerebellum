@@ -89,6 +89,10 @@ fn process_control_failure(
 #[path = "browser_launch_service_reap_tests.rs"]
 mod failed_reap_tests;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "browser_launch_service_mac_reap_tests.rs"]
+mod mac_reap_tests;
+
 fn map_poisoned_mutex<T>(
     result: Result<T, std::sync::PoisonError<T>>,
     stage: &'static str,
@@ -1651,14 +1655,22 @@ impl OwnedBrowserProcess for ProductionProcess {
             .process
             .take()
             .ok_or(ProcessControlFailure::new(ProcessControlStep::ReapWait))?;
+        // Callers arrive here after seeing the browser exit or killing it, so
+        // macOS takes the bounded reap that cannot hang on a live browser.
+        // Every macOS failure is returned, even after the shutdown killer ran:
+        // there it only signals, which proves neither death nor reap.
+        #[cfg(target_os = "macos")]
+        process
+            .reap_exited()
+            .map_err(|error| process_control_failure(ProcessControlStep::ReapWait, error))?;
+        // Linux's shutdown killer reaps the child itself, so a failed wait
+        // after it confirmed this generation dead has nothing left to reap.
+        #[cfg(target_os = "linux")]
         if let Err(error) = process.wait() {
             if !self.shutdown_kill.dead.load(Ordering::Acquire) {
                 return Err(process_control_failure(ProcessControlStep::ReapWait, error));
             }
         }
-        // A failed wait after the shutdown killer confirmed this generation
-        // dead means the child was already reaped (Linux reaps inside the
-        // kill), so there is nothing left to wait for.
         self.reaped = true;
         Ok(())
     }

@@ -89,10 +89,9 @@ pub enum LaunchProfile {
     /// A profile the profile registry minted and holds custody of. Recovery
     /// releases that custody after terminating an orphaned browser.
     Registry(cerebellum_core::identity::ProfileDisposition),
-    /// A throwaway profile `browser.capture_login` created in its own capture
-    /// directory. It was never registered and never held registry custody, so
-    /// recovery terminates an orphaned browser and releases nothing; the
-    /// capture directory's own residue sweep deletes the files.
+    /// A throwaway profile `browser.capture_login` made in its capture directory.
+    /// Never registered, it holds no registry custody: recovery stops an orphaned
+    /// browser and releases nothing, and the capture cleanup removes its files.
     Capture,
 }
 
@@ -120,6 +119,7 @@ impl<'de> Deserialize<'de> for LaunchProfile {
     }
 }
 
+pub(crate) mod capture_ownership;
 mod commit;
 mod identity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1770,9 +1770,8 @@ impl BarredLaunchProcess for MacOsBarredProcess {
 impl HandshakeProcess for cerebellum_macos::ReleasedChild {
     fn observe_exit(&mut self) -> Option<ChildExitStatus> {
         let generation = self.generation();
-        if cerebellum_macos::process_start_time_micros(generation.pid)
-            == Some(generation.start_time_micros)
-        {
+        let start = cerebellum_macos::process_start_time_micros(generation.pid);
+        if start == Some(generation.start_time_micros) {
             None
         } else {
             Some(ChildExitStatus::Unknown)
@@ -1780,7 +1779,8 @@ impl HandshakeProcess for cerebellum_macos::ReleasedChild {
     }
 
     fn wait_and_reap(self) -> Result<(), PlatformLaunchError> {
-        self.wait().map_err(|_| PlatformLaunchError::ProcessControl)
+        self.reap_exited()
+            .map_err(|_| PlatformLaunchError::ProcessControl)
     }
 
     fn terminate_and_reap(self) -> Result<(), PlatformLaunchError> {

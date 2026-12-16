@@ -57,10 +57,71 @@ impl CaptureLauncher for ChosenLaunchService {
     }
 
     fn scratch_on_unproven_cleanup(&self) -> CaptureScratch {
-        match self.choice {
-            BrowserChoice::Automatic { .. } => CaptureScratch::Retain,
-            _ => CaptureScratch::Dispose,
+        // A cleanup that failed leaves a started browser possibly running, so
+        // it never proves the capture profile unused, whichever browser was
+        // chosen.
+        CaptureScratch::Retain
+    }
+}
+
+/// What the capture directory's checked cleanup reads from this service:
+/// the launch journal's capture intents, and the process and lock readings
+/// launch recovery takes before it releases a profile. Without a configured
+/// executable (an automatic or path-free service) any Chrome or Chromium
+/// process counts as a browser.
+struct CaptureScratchEvidence {
+    journal: SharedLaunchJournal,
+    configured_executable: Option<PathBuf>,
+    process_table: Arc<dyn crate::launch_recovery::ProcessTable + Send + Sync>,
+}
+
+impl crate::login_capture::ScratchEvidence for CaptureScratchEvidence {
+    fn recorded_captures(
+        &self,
+        candidates: &std::collections::BTreeMap<String, crate::login_capture::CaptureCandidate>,
+    ) -> std::collections::BTreeSet<String> {
+        let wanted = candidates
+            .iter()
+            .map(|(attempt, candidate)| {
+                (
+                    attempt.clone(),
+                    (path_bytes(&candidate.directory), candidate.stamp.clone()),
+                )
+            })
+            .collect();
+        // The lookup reads the journal's memory; nothing here touches the
+        // disk or the process table while the lock is held.
+        match self.journal.lock() {
+            Ok(journal) => journal.as_ref().map_or_else(Default::default, |journal| {
+                journal.recorded_capture_attempts(&wanted)
+            }),
+            Err(_) => Default::default(),
         }
+    }
+
+    fn profile_use(
+        &self,
+        directory: &std::path::Path,
+    ) -> Option<crate::launch_recovery::ProfileEvidence> {
+        Some(crate::launch_recovery::read_profile_evidence(
+            directory,
+            self.configured_executable.as_deref(),
+            self.process_table.as_ref(),
+        ))
+    }
+}
+
+impl ProductionLaunchService {
+    /// The checked cleanup's evidence, read from this service's journal and
+    /// recovery readers. Published whether or not a launcher is.
+    pub(crate) fn capture_scratch_evidence(
+        &self,
+    ) -> Arc<dyn crate::login_capture::ScratchEvidence> {
+        Arc::new(CaptureScratchEvidence {
+            journal: Arc::clone(&self.journal),
+            configured_executable: self.recovery.configured_executable.clone(),
+            process_table: Arc::clone(&self.recovery.process_table),
+        })
     }
 }
 
@@ -135,7 +196,12 @@ impl ProductionLaunchService {
                 session_kind: accepted.identity.session_kind,
             },
             profile: LaunchProfileIdentity {
-                profile_uuid: launch_attempt_id.to_string(),
+                // A stamped capture records the identities its directory had
+                // when it was created, so the capture cleanup can tell that
+                // directory from one put at the same path later.
+                profile_uuid: placement
+                    .creation_stamp()
+                    .map_or_else(|| launch_attempt_id.to_string(), str::to_owned),
                 canonical_profile_path: path_bytes(&profile_directory),
                 disposition: LaunchProfile::Capture,
             },
@@ -208,7 +274,7 @@ impl ProductionLaunchService {
             journal: Arc::clone(&self.journal),
             launch_attempt_id: launch_attempt_id.to_string(),
             grace_period: Duration::from_millis(self.config.termination_grace_period_ms),
-            closed: false,
+            progress: CloseProgress::default(),
             crash_reports,
         }))
     }
@@ -261,9 +327,46 @@ struct ProductionCaptureBrowser {
     journal: SharedLaunchJournal,
     launch_attempt_id: String,
     grace_period: Duration,
-    closed: bool,
+    progress: CloseProgress,
     /// Deleted when the capture browser is closed; see [`CrashReportDirectory`].
     crash_reports: Option<CrashReportDirectory>,
+}
+
+/// What closing a capture browser has achieved so far. Each step runs at
+/// most once and its result sticks, so calling close again never turns a
+/// failed step into success.
+#[derive(Default)]
+struct CloseProgress {
+    reaped: Option<bool>,
+    record_closed: Option<bool>,
+    crash_reports_removed: Option<bool>,
+}
+
+impl CloseProgress {
+    /// Run the steps not yet run and report whether all of them succeeded.
+    ///
+    /// The launch record is closed only after the browser was reaped. A
+    /// browser whose reap failed may still be running, and its active
+    /// record is what startup recovery uses to find and stop it; the failed
+    /// reap also consumed the child handle, so nothing here can prove it
+    /// gone later. The crash-report directory is removed either way.
+    fn attempt(
+        &mut self,
+        reap: impl FnOnce() -> bool,
+        close_record: impl FnOnce() -> bool,
+        remove_crash_reports: impl FnOnce() -> bool,
+    ) -> bool {
+        let reaped = *self.reaped.get_or_insert_with(reap);
+        let record_closed = reaped && *self.record_closed.get_or_insert_with(close_record);
+        let crash_reports_removed = *self
+            .crash_reports_removed
+            .get_or_insert_with(remove_crash_reports);
+        reaped && record_closed && crash_reports_removed
+    }
+
+    fn reap_failed(&self) -> bool {
+        self.reaped == Some(false)
+    }
 }
 
 fn capture_drive<T>(
@@ -353,6 +456,11 @@ impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
     }
 
     fn liveness(&mut self) -> crate::browser_launch::BrowserProcessLiveness {
+        // A failed reap consumed the child handle without proving the
+        // browser gone, so its absence below says nothing.
+        if self.progress.reap_failed() {
+            return crate::browser_launch::BrowserProcessLiveness::Unreadable;
+        }
         match self.process.process.as_ref() {
             Some(process) => {
                 platform_generation_liveness(BrowserProcessGeneration::from(process.generation()))
@@ -363,35 +471,39 @@ impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
     }
 
     fn close(&mut self) -> Result<(), crate::login_capture::CaptureDriveError> {
-        if self.closed {
-            return Ok(());
-        }
-        let reaped = match self
-            .process
-            .request_graceful_termination_with_budget(self.grace_period)
-            .and_then(|remaining| self.process.wait_for_exit(remaining))
-        {
-            Ok(true) => self.process.wait_until_reaped(),
-            _ => self.process.force_terminate(),
-        };
-        // The launch record is closed whatever the reap did, so a failed reap
-        // is not also reported as a launch nobody finished.
-        let recorded = ProductionSessionCleanup::finalize_journal(
-            &self.journal,
-            &self.launch_attempt_id,
-            &mut Some(BrowserSessionTerminalOutcome::Closed),
+        let (process, grace_period) = (&mut self.process, self.grace_period);
+        let (journal, launch_attempt_id) = (&self.journal, &self.launch_attempt_id);
+        let crash_reports = &mut self.crash_reports;
+        let closed = self.progress.attempt(
+            || {
+                match process
+                    .request_graceful_termination_with_budget(grace_period)
+                    .and_then(|remaining| process.wait_for_exit(remaining))
+                {
+                    Ok(true) => process.wait_until_reaped(),
+                    _ => process.force_terminate(),
+                }
+                .is_ok()
+            },
+            || {
+                ProductionSessionCleanup::finalize_journal(
+                    journal,
+                    launch_attempt_id,
+                    &mut Some(BrowserSessionTerminalOutcome::Closed),
+                )
+                .is_ok()
+            },
+            || {
+                crash_reports
+                    .take()
+                    .map_or(Ok(()), CrashReportDirectory::remove)
+                    .is_ok()
+            },
         );
-        // The crash-report directory is deleted whether or not the reap
-        // succeeded, and a failure to delete it is reported with the others
-        // rather than dropped.
-        let crash_reports_deleted = self
-            .crash_reports
-            .take()
-            .map_or(Ok(()), CrashReportDirectory::remove);
-        self.closed = true;
-        match (reaped, recorded, crash_reports_deleted) {
-            (Ok(()), Ok(()), Ok(())) => Ok(()),
-            _ => Err(crate::login_capture::CaptureDriveError),
+        if closed {
+            Ok(())
+        } else {
+            Err(crate::login_capture::CaptureDriveError)
         }
     }
 }
@@ -401,5 +513,290 @@ impl Drop for ProductionCaptureBrowser {
     /// not leave the browser running with a live session in it.
     fn drop(&mut self) {
         let _ = crate::login_capture::CaptureBrowser::close(self);
+    }
+}
+
+#[cfg(test)]
+mod close_progress_tests {
+    use super::CloseProgress;
+    use std::cell::Cell;
+
+    /// A failed reap never becomes a successful close on a later call, and
+    /// the launch record startup recovery needs is never closed for it.
+    #[test]
+    fn a_failed_reap_stays_failed_and_keeps_the_launch_record() {
+        let (reaps, records, crash) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let mut progress = CloseProgress::default();
+        for _ in 0..3 {
+            let closed = progress.attempt(
+                || {
+                    reaps.set(reaps.get() + 1);
+                    false
+                },
+                || {
+                    records.set(records.get() + 1);
+                    true
+                },
+                || {
+                    crash.set(crash.get() + 1);
+                    true
+                },
+            );
+            assert!(!closed, "a retry reported a failed reap as closed");
+        }
+        assert!(progress.reap_failed());
+        assert_eq!(reaps.get(), 1, "the consumed child cannot be reaped again");
+        assert_eq!(records.get(), 0, "the launch record was closed");
+        assert_eq!(crash.get(), 1);
+    }
+
+    #[test]
+    fn a_reaped_browser_closes_its_record_once_and_stays_closed() {
+        let records = Cell::new(0);
+        let mut progress = CloseProgress::default();
+        for _ in 0..2 {
+            assert!(progress.attempt(
+                || true,
+                || {
+                    records.set(records.get() + 1);
+                    true
+                },
+                || true,
+            ));
+        }
+        assert_eq!(records.get(), 1);
+        assert!(!progress.reap_failed());
+    }
+
+    #[test]
+    fn a_failed_record_close_is_not_reported_closed_on_retry() {
+        let mut progress = CloseProgress::default();
+        assert!(!progress.attempt(|| true, || false, || true));
+        assert!(!progress.attempt(|| true, || true, || true));
+    }
+}
+
+#[cfg(test)]
+mod scratch_evidence_tests {
+    use std::ffi::OsString;
+
+    use cerebellum_core::journal::InMemoryJournalStorage;
+
+    use super::*;
+    use crate::browser_launch::{
+        AttestedLaunchRequest, AuthorizedLaunchIntent, DurableLaunchJournal, LaunchProfile,
+        LaunchProfileIdentity, LaunchRouteIdentity, PreSpawnIdentityVerification,
+        VerifiedExecutableIdentity,
+    };
+    use crate::launch_recovery::{ProcessFact, ProcessTable, ProcessUsers, Unreadable};
+    use crate::login_capture::test_support::{fixture_with, Fixture, PrivateTree, MARKER};
+    use crate::login_capture::{capture_stamp, run_approved_for_launch_test, CaptureFs, HostFs};
+
+    /// A process table in which no process runs, read in full: no browser
+    /// uses any directory, and Chrome's lock (absent here) names nobody.
+    struct NoBrowsers;
+
+    impl ProcessTable for NoBrowsers {
+        fn this_user(&self) -> Option<u32> {
+            Some(501)
+        }
+        fn process_ids(&self) -> Result<Vec<u32>, Unreadable> {
+            Ok(Vec::new())
+        }
+        fn users(&self, _: u32) -> ProcessFact<ProcessUsers> {
+            ProcessFact::Gone
+        }
+        fn arguments(&self, _: u32) -> ProcessFact<Vec<OsString>> {
+            ProcessFact::Gone
+        }
+        fn executable(&self, _: u32) -> Result<Option<PathBuf>, Unreadable> {
+            Ok(None)
+        }
+        fn host_name(&self) -> Option<String> {
+            Some("synthetic-host".into())
+        }
+    }
+
+    /// The intent `launch_capture_browser` writes for `directory`, with
+    /// `profile_uuid` as its profile uuid.
+    fn capture_intent(directory: &std::path::Path, profile_uuid: &str) -> AuthorizedLaunchIntent {
+        let attempt = attempt_of(directory);
+        AttestedLaunchRequest {
+            launch_attempt_id: attempt.clone(),
+            holder_id: attempt,
+            route: LaunchRouteIdentity {
+                principal: "direct:agent".into(),
+                conversation_key: "conversation-1".into(),
+                agent_project_id: "project-1".into(),
+                session_kind: cerebellum_core::identity::SessionKind::Primary,
+            },
+            profile: LaunchProfileIdentity {
+                profile_uuid: profile_uuid.into(),
+                canonical_profile_path: path_bytes(directory),
+                disposition: LaunchProfile::Capture,
+            },
+            executable: PathBuf::from("/synthetic/Browser"),
+            arguments: vec![OsString::from("--remote-debugging-pipe")],
+            environment: vec![],
+            verified_executable_identity: VerifiedExecutableIdentity::ImageDigest {
+                sha256: "a1b2".into(),
+            },
+            pre_spawn_identity_verification: PreSpawnIdentityVerification::Established,
+        }
+        .durable_intent()
+    }
+
+    fn attempt_of(directory: &std::path::Path) -> String {
+        let name = directory.file_name().unwrap().to_str().unwrap();
+        format!("capture-{}", name.strip_prefix("profile-").unwrap())
+    }
+
+    /// Create `name` in the tree's root as a capture does, and return it with
+    /// the stamp that capture's launch records.
+    fn created_with_stamp(tree: &PrivateTree, name: &str) -> (PathBuf, String) {
+        let created = HostFs
+            .create_profile(&tree.root, std::ffi::OsStr::new(name))
+            .unwrap();
+        let directory = tree.root.join(name);
+        let (root, profile) = created
+            .stable
+            .expect("the test host reads stable identities");
+        let stamp = capture_stamp(&attempt_of(&directory), &directory, &root, &profile);
+        std::fs::write(directory.join(MARKER), b"synthetic").unwrap();
+        (directory, stamp)
+    }
+
+    fn journal(storage: InMemoryJournalStorage) -> ProductionLaunchJournal {
+        DurableLaunchJournal::open(
+            launch_journal_config(),
+            crate::PlaneJournalStorage::InMemory(storage),
+        )
+        .unwrap()
+    }
+
+    /// Record each intent as a launch before a restart, then reopen the
+    /// journal and consume each record as startup recovery does once the
+    /// browser is proven gone.
+    fn recovered_journal(intents: &[AuthorizedLaunchIntent]) -> ProductionLaunchJournal {
+        let storage = InMemoryJournalStorage::new();
+        let mut before_restart = journal(storage.clone());
+        let sequences: Vec<u64> = intents
+            .iter()
+            .map(|intent| {
+                crate::browser_launch::capture_ownership::record_dispatched_for_test(
+                    &mut before_restart,
+                    intent,
+                )
+            })
+            .collect();
+        drop(before_restart);
+        let mut recovered = journal(storage);
+        for sequence in sequences {
+            assert!(recovered.terminalize_recovered(sequence).is_some());
+        }
+        recovered
+    }
+
+    /// A module just started over `tree`: nothing in memory about earlier
+    /// captures, and the production evidence over `journal` with process
+    /// readings that show no browser.
+    fn restarted_module(tree: &PrivateTree, journal: ProductionLaunchJournal) -> Fixture {
+        let root = tree.root.clone();
+        let fixture = fixture_with(move |env| {
+            env.fs = Arc::new(HostFs);
+            env.root = Some(root);
+        });
+        fixture
+            .module
+            .set_scratch_evidence(Arc::new(CaptureScratchEvidence {
+                journal: Arc::new(Mutex::new(Some(journal))),
+                configured_executable: None,
+                process_table: Arc::new(NoBrowsers),
+            }));
+        fixture
+    }
+
+    fn accepted() -> AcceptedBindFacts {
+        AcceptedBindFacts::from_bind(
+            &subc_protocol::BindIdentity::new("test", "test-session".to_string()),
+            Some(subc_protocol::Principal::Direct),
+            None,
+            None,
+            &subc_protocol::RouteTarget::ManagementSurface {
+                module_id: "cerebellum".to_string(),
+            },
+        )
+    }
+
+    /// After a restart, the cleanup removes the profile whose recovered
+    /// intent carries the stamp rederived from it. A profile whose intent has
+    /// no stamp (written before stamps existed) and one with no intent stay,
+    /// and the next sign-in starts no browser.
+    #[tokio::test]
+    async fn only_a_profile_whose_recovered_intent_carries_its_stamp_is_removed() {
+        let tree = PrivateTree::new();
+        let (stamped, stamp) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-3");
+        let (legacy, _) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-4");
+        let (unrecorded, _) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-5");
+        let journal = recovered_journal(&[
+            capture_intent(&stamped, &stamp),
+            capture_intent(&legacy, &attempt_of(&legacy)),
+        ]);
+        let fixture = restarted_module(&tree, journal);
+
+        fixture.module.sweep_at_startup();
+        assert!(!stamped.exists());
+        assert!(legacy.join(MARKER).exists());
+        assert!(unrecorded.join(MARKER).exists());
+        let capture = run_approved_for_launch_test(&fixture.module, &accepted(), || false).await;
+        assert_eq!(capture.reply["outcome"], "capture_residue_present");
+        assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 0);
+        assert_eq!(tree.entries(), vec![legacy, unrecorded]);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Swapped {
+        Directory,
+        Root,
+    }
+
+    /// A directory, or the capture root holding it, replaced by another
+    /// before the restart keeps its place even though the journal kept the
+    /// original's stamped intent for the same path: the stamp rederived from
+    /// what is there now differs. Nothing is deleted, the original survives
+    /// where it was moved, and the next sign-in starts no browser.
+    #[tokio::test]
+    async fn a_directory_swapped_before_a_restart_is_kept_despite_its_intent() {
+        for swapped in [Swapped::Directory, Swapped::Root] {
+            let tree = PrivateTree::new();
+            let (directory, stamp) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-3");
+            let moved = tree.base.join("moved");
+            match swapped {
+                Swapped::Directory => std::fs::rename(&directory, &moved).unwrap(),
+                Swapped::Root => {
+                    std::fs::rename(&tree.root, &moved).unwrap();
+                    cerebellum_core::private_fs::create_dir(&tree.root).unwrap();
+                }
+            }
+            PrivateTree::directory(&directory);
+            let journal = recovered_journal(&[capture_intent(&directory, &stamp)]);
+            let fixture = restarted_module(&tree, journal);
+
+            fixture.module.sweep_at_startup();
+            assert!(directory.join(MARKER).exists(), "{swapped:?}");
+            let capture =
+                run_approved_for_launch_test(&fixture.module, &accepted(), || false).await;
+            assert_eq!(
+                capture.reply["outcome"], "capture_residue_present",
+                "{swapped:?}"
+            );
+            assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 0);
+            assert!(directory.join(MARKER).exists(), "{swapped:?}");
+            let original = match swapped {
+                Swapped::Directory => moved,
+                Swapped::Root => moved.join("profile-18f3a2b4c5d6e7f8-1a2b-3"),
+            };
+            assert!(original.join(MARKER).exists(), "{swapped:?}");
+        }
     }
 }

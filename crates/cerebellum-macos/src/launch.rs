@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{process_start_time, ProcessStartTime};
 
@@ -417,7 +417,7 @@ impl BarredChild {
         std::mem::forget(self);
         result.map(|_| ReleasedChild {
             generation,
-            reaped: false,
+            reap: ReapState::default(),
         })
     }
 
@@ -446,7 +446,7 @@ impl Drop for BarredChild {
 /// Ownership of a released target remains represented by this handle.
 pub struct ReleasedChild {
     generation: ProcessGeneration,
-    reaped: bool,
+    reap: ReapState,
 }
 
 /// A kernel exit observation for an owned child. Waiting does not reap it.
@@ -556,7 +556,7 @@ impl ReleasedChild {
 
     /// Observe the owned child independently of any pipes it inherited.
     pub fn watch_exit(&self) -> io::Result<ChildExitWatch> {
-        if self.reaped {
+        if self.reap.reaped {
             return Ok(ChildExitWatch(None));
         }
         ChildExitWatch::new(self.generation.pid)
@@ -565,63 +565,262 @@ impl ReleasedChild {
     /// Reap an exited child without waiting; the returned value is its raw
     /// `waitpid` status. The handle still owns a running child.
     pub fn try_wait_status(&mut self) -> Option<i32> {
-        if self.reaped {
+        if self.reap.reaped {
             return None;
         }
         let pid = self.generation.pid as c_int;
         let mut status = 0;
         // SAFETY: waitpid only observes/reaps our child and writes a c_int.
         if unsafe { waitpid(pid, &mut status, WNOHANG) } == pid {
-            self.reaped = true;
+            self.reap.reaped = true;
             Some(status)
         } else {
             None
         }
     }
 
-    /// Wait until the target exits and reap it in the launcher.
+    /// Block until the target exits, then reap it in the launcher.
+    ///
+    /// A deliberate wait with no bound of its own. The ability helper's
+    /// teardown waits here on a helper that may still be running and bounds the
+    /// wait from outside, killing the helper when its own timer runs out. A
+    /// caller that has already seen the target exit, such as the browser
+    /// launch and session paths, uses `reap_exited` instead, which cannot block.
+    /// If this wait fails, dropping the handle still runs the bounded cleanup.
     pub fn wait(mut self) -> Result<(), ProcessControlError> {
         let result = wait_for_pid(self.generation.pid as c_int);
         if result.is_ok() {
-            self.reaped = true;
+            self.reap.reaped = true;
         }
         result
     }
 
+    /// Reap a target whose exit the caller has already observed.
+    ///
+    /// This never signals and never blocks in `waitpid`: it polls the owned pid
+    /// with `WNOHANG` until `RELEASED_CHILD_CLEANUP_BUDGET` runs out, which
+    /// covers the short gap between the kernel announcing an exit and the
+    /// zombie becoming reapable. A target that is still running when the budget
+    /// ends is reported as `Reap(TimedOut)` and left unreaped; dropping the
+    /// handle afterwards does not signal or wait again. Use `wait` only where
+    /// waiting for a running target to exit is the point.
+    pub fn reap_exited(mut self) -> Result<(), ProcessControlError> {
+        self.reap
+            .reap_exited(&mut KernelChildCalls(self.generation))
+    }
+
     /// Terminate only if the PID still names the released generation, then reap
-    /// the launcher's direct child.
+    /// the launcher's direct child within `RELEASED_CHILD_CLEANUP_BUDGET`.
+    ///
+    /// Any failure here is final for this handle: dropping it afterwards does
+    /// not signal or wait again.
     pub fn terminate_and_reap(mut self) -> Result<(), ProcessControlError> {
-        verify_generation(self.generation)?;
-        // SAFETY: a plain pid and signal are passed by value. The generation was
-        // checked immediately above; a mismatch is refused rather than signaled.
-        let signal_result = if unsafe { kill(self.generation.pid as c_int, SIGKILL) } == 0 {
-            Ok(())
-        } else {
-            Err(ProcessControlError::Signal(
-                io::Error::last_os_error().kind(),
-            ))
-        };
-        let reap_result = wait_for_pid(self.generation.pid as c_int);
-        if reap_result.is_ok() {
-            self.reaped = true;
-        }
-        signal_result?;
-        reap_result
+        self.reap.terminate(&mut KernelChildCalls(self.generation))
     }
 }
 
 impl Drop for ReleasedChild {
     fn drop(&mut self) {
+        self.reap
+            .drop_cleanup(&mut KernelChildCalls(self.generation));
+    }
+}
+
+/// The longest one cleanup of a released child may spend reaping it.
+///
+/// The caller is usually holding something until cleanup ends, such as a
+/// profile slot, so a child that will not exit must not hold it forever.
+/// After a `SIGKILL` the kernel normally makes the child reapable within
+/// milliseconds; the budget only bounds the case where it does not.
+const RELEASED_CHILD_CLEANUP_BUDGET: Duration = Duration::from_secs(2);
+
+/// The longest single pause between two non-blocking reap attempts.
+const REAP_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// What the kernel says now holds a released child's pid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenerationReading {
+    /// The recorded generation still holds the pid.
+    Exact,
+    /// No process holds the pid: the child has exited and is at most a zombie
+    /// waiting for this launcher to reap it.
+    Absent,
+    /// A different process holds the pid, so the child was reaped by someone
+    /// else and the pid may now belong to another child of this launcher.
+    Replaced,
+    /// The start time could not be read, so nothing is known about the pid.
+    Unreadable,
+}
+
+/// The kernel calls that cleaning up one released child makes.
+///
+/// A seam so tests can make each call stall, fail or be interrupted on demand,
+/// which a real child cannot be made to do reliably.
+trait OwnedChildCalls {
+    fn read_generation(&mut self) -> GenerationReading;
+    /// Send `SIGKILL` to the owned pid.
+    fn send_kill(&mut self) -> Result<(), io::ErrorKind>;
+    /// One `waitpid(pid, WNOHANG)`: `Ok(true)` when it reaped the child,
+    /// `Ok(false)` when the child has not exited yet.
+    fn try_reap(&mut self) -> Result<bool, io::ErrorKind>;
+    fn now(&mut self) -> Instant;
+    fn pause(&mut self, duration: Duration);
+}
+
+/// The real kernel calls, made on one released child's pid.
+struct KernelChildCalls(ProcessGeneration);
+
+impl OwnedChildCalls for KernelChildCalls {
+    fn read_generation(&mut self) -> GenerationReading {
+        match process_start_time(self.0.pid) {
+            ProcessStartTime::Started(start) if start == self.0.start_time_micros => {
+                GenerationReading::Exact
+            }
+            ProcessStartTime::Started(_) => GenerationReading::Replaced,
+            ProcessStartTime::NoSuchProcess => GenerationReading::Absent,
+            ProcessStartTime::NotPermitted
+            | ProcessStartTime::LayoutMismatch
+            | ProcessStartTime::Unclassified(_)
+            | ProcessStartTime::NoStartTime => GenerationReading::Unreadable,
+        }
+    }
+
+    fn send_kill(&mut self) -> Result<(), io::ErrorKind> {
+        // SAFETY: a plain pid and signal are passed by value. Callers send this
+        // only right after reading the exact generation.
+        if unsafe { kill(self.0.pid as c_int, SIGKILL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().kind())
+        }
+    }
+
+    fn try_reap(&mut self) -> Result<bool, io::ErrorKind> {
+        let pid = self.0.pid as c_int;
+        let mut status = 0;
+        // SAFETY: waitpid only observes or reaps this launcher's own child and
+        // writes one c_int; WNOHANG makes it return at once.
+        match unsafe { waitpid(pid, &mut status, WNOHANG) } {
+            reaped if reaped == pid => Ok(true),
+            0 => Ok(false),
+            -1 => Err(io::Error::last_os_error().kind()),
+            _ => Err(io::ErrorKind::Other),
+        }
+    }
+
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Whether a released child has been reaped, and whether its one cleanup
+/// attempt has been used up.
+#[derive(Debug, Default)]
+struct ReapState {
+    reaped: bool,
+    /// Set by the first bounded reap or termination, whatever its result,
+    /// so a failed or timed-out attempt is not followed by a second budget
+    /// when the handle is dropped.
+    cleanup_spent: bool,
+}
+
+impl ReapState {
+    fn reap_exited(&mut self, calls: &mut impl OwnedChildCalls) -> Result<(), ProcessControlError> {
+        self.cleanup_spent = true;
         if self.reaped {
+            return Ok(());
+        }
+        let deadline = calls.now() + RELEASED_CHILD_CLEANUP_BUDGET;
+        let result = reap_by(calls, deadline);
+        self.reaped = result.is_ok();
+        result
+    }
+
+    fn terminate(&mut self, calls: &mut impl OwnedChildCalls) -> Result<(), ProcessControlError> {
+        self.cleanup_spent = true;
+        if self.reaped {
+            // An already reaped child no longer owns its pid, so there is
+            // nothing this handle may signal.
+            return Err(ProcessControlError::GenerationChanged);
+        }
+        let (result, reaped) = terminate_then_reap(calls);
+        self.reaped = reaped;
+        result
+    }
+
+    fn drop_cleanup(&mut self, calls: &mut impl OwnedChildCalls) {
+        if self.reaped || self.cleanup_spent {
             return;
         }
-        if verify_generation(self.generation).is_ok() {
-            // SAFETY: the exact generation was checked immediately before this
-            // best-effort ownership cleanup.
-            let _ = unsafe { kill(self.generation.pid as c_int, SIGKILL) };
+        self.cleanup_spent = true;
+        self.reaped = terminate_then_reap(calls).1;
+    }
+}
+
+/// Kill the released child if its exact generation still holds the pid, then
+/// reap it by one deadline. Returns the result and whether the child was
+/// reaped, which can be true even when the result is an error.
+///
+/// Nothing is signalled unless the generation reads as exact. When it cannot
+/// be read, or the signal is refused, the child may still be running, so it
+/// gets one non-blocking reap attempt and no wait.
+fn terminate_then_reap(
+    calls: &mut impl OwnedChildCalls,
+) -> (Result<(), ProcessControlError>, bool) {
+    let deadline = calls.now() + RELEASED_CHILD_CLEANUP_BUDGET;
+    match calls.read_generation() {
+        GenerationReading::Exact => match calls.send_kill() {
+            Ok(()) => {
+                let result = reap_by(calls, deadline);
+                let reaped = result.is_ok();
+                (result, reaped)
+            }
+            Err(kind) => (
+                Err(ProcessControlError::Signal(kind)),
+                calls.try_reap() == Ok(true),
+            ),
+        },
+        // The child has already exited, so reaping it waits on no live process.
+        // Still reported as a changed generation, because it was not this call
+        // that ended it.
+        GenerationReading::Absent => {
+            let reaped = reap_by(calls, deadline).is_ok();
+            (Err(ProcessControlError::GenerationChanged), reaped)
         }
-        if wait_for_pid(self.generation.pid as c_int).is_ok() {
-            self.reaped = true;
+        // Not even a non-blocking reap: the pid may now name a different child
+        // of this launcher, and reaping that one would take its exit status
+        // from whoever owns it.
+        GenerationReading::Replaced => (Err(ProcessControlError::GenerationChanged), false),
+        GenerationReading::Unreadable => (
+            Err(ProcessControlError::GenerationChanged),
+            calls.try_reap() == Ok(true),
+        ),
+    }
+}
+
+/// Reap the owned pid with `WNOHANG` until it is reaped or `deadline` passes.
+///
+/// Makes at least one attempt even when the deadline has already passed. An
+/// interrupted attempt is retried at once, but only after checking the
+/// deadline, so a stream of interruptions cannot extend the wait.
+fn reap_by(calls: &mut impl OwnedChildCalls, deadline: Instant) -> Result<(), ProcessControlError> {
+    loop {
+        let interrupted = match calls.try_reap() {
+            Ok(true) => return Ok(()),
+            Ok(false) => false,
+            Err(io::ErrorKind::Interrupted) => true,
+            Err(kind) => return Err(ProcessControlError::Reap(kind)),
+        };
+        let now = calls.now();
+        if now >= deadline {
+            return Err(ProcessControlError::Reap(io::ErrorKind::TimedOut));
+        }
+        if !interrupted {
+            calls.pause(REAP_POLL_INTERVAL.min(deadline - now));
         }
     }
 }
@@ -2563,6 +2762,76 @@ mod tests {
     }
 
     #[test]
+    fn reaping_an_exited_released_target_reaps_it_in_the_launcher() {
+        let _serial = serialize_launch_fixtures();
+        let released = spawn_shell("exit 0")
+            .release()
+            .expect("release exact generation");
+        let generation = released.generation();
+        assert!(released
+            .watch_exit()
+            .expect("watch the target")
+            .wait(Duration::from_secs(5))
+            .expect("observe the exit"));
+
+        released.reap_exited().expect("reap the exited target");
+
+        assert_reaped_by_launcher(generation.pid);
+    }
+
+    /// A target that is still running is left running, not waited out and not
+    /// killed by the handle's destructor, once the reap budget is spent.
+    #[test]
+    fn reaping_a_running_released_target_gives_up_within_the_budget() {
+        let _serial = serialize_launch_fixtures();
+        let released = spawn_shell("exec /bin/sleep 30")
+            .release()
+            .expect("release exact generation");
+        let generation = released.generation();
+        let started = Instant::now();
+
+        assert_eq!(
+            released.reap_exited(),
+            Err(ProcessControlError::Reap(io::ErrorKind::TimedOut))
+        );
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= RELEASED_CHILD_CLEANUP_BUDGET
+                && elapsed < RELEASED_CHILD_CLEANUP_BUDGET + Duration::from_secs(3),
+            "the reap took {elapsed:?}"
+        );
+        assert_eq!(
+            process_start_time(generation.pid),
+            ProcessStartTime::Started(generation.start_time_micros),
+            "the handle signalled a target it was only asked to reap"
+        );
+        assert_eq!(
+            terminate_exact_generation(generation),
+            Ok(TerminationOutcome::Signalled)
+        );
+        waitpid_status_retry(generation.pid as c_int).expect("reap the killed target");
+        assert_reaped_by_launcher(generation.pid);
+    }
+
+    #[test]
+    fn dropping_a_released_target_kills_and_reaps_it() {
+        let _serial = serialize_launch_fixtures();
+        let released = spawn_shell("exec /bin/sleep 30")
+            .release()
+            .expect("release exact generation");
+        let generation = released.generation();
+
+        drop(released);
+
+        assert_eq!(
+            process_start_time(generation.pid),
+            ProcessStartTime::NoSuchProcess
+        );
+        assert_reaped_by_launcher(generation.pid);
+    }
+
+    #[test]
     fn the_target_does_not_inherit_an_unintended_parent_descriptor() {
         let _serial = serialize_launch_fixtures();
         let directory = TestDirectory::new("descriptor-authority");
@@ -2838,6 +3107,344 @@ mod termination_tests {
 
         assert_eq!(outcome, TerminationOutcome::Signalled);
         let _ = target.wait();
+    }
+}
+
+/// The cleanup of a released child, driven through scripted kernel calls so a
+/// stalled, refused or interrupted call happens on demand and every call the
+/// cleanup makes can be checked.
+#[cfg(test)]
+mod released_reap_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        ReadGeneration,
+        Kill,
+        TryReap,
+        Pause(Duration),
+    }
+
+    /// Scripted answers on a clock that moves only when the cleanup looks at
+    /// it or pauses: each reading advances it one millisecond, standing in for
+    /// the time real calls take, and a pause advances it by the pause.
+    struct ScriptedCalls {
+        generation: GenerationReading,
+        kill: Result<(), io::ErrorKind>,
+        reaps: VecDeque<Result<bool, io::ErrorKind>>,
+        /// The answer to every reap attempt after `reaps` runs out.
+        then: Result<bool, io::ErrorKind>,
+        start: Instant,
+        elapsed: Duration,
+        calls: Vec<Call>,
+    }
+
+    impl ScriptedCalls {
+        /// A child that never becomes reapable unless `reaping` says so.
+        fn new(generation: GenerationReading) -> Self {
+            Self {
+                generation,
+                kill: Ok(()),
+                reaps: VecDeque::new(),
+                then: Ok(false),
+                start: Instant::now(),
+                elapsed: Duration::ZERO,
+                calls: Vec::new(),
+            }
+        }
+
+        fn reaping(
+            mut self,
+            first: impl IntoIterator<Item = Result<bool, io::ErrorKind>>,
+            then: Result<bool, io::ErrorKind>,
+        ) -> Self {
+            self.reaps = first.into_iter().collect();
+            self.then = then;
+            self
+        }
+
+        fn count(&self, call: Call) -> usize {
+            self.calls.iter().filter(|made| **made == call).count()
+        }
+
+        fn pauses(&self) -> Vec<Duration> {
+            self.calls
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Pause(duration) => Some(*duration),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl OwnedChildCalls for ScriptedCalls {
+        fn read_generation(&mut self) -> GenerationReading {
+            self.calls.push(Call::ReadGeneration);
+            self.generation
+        }
+
+        fn send_kill(&mut self) -> Result<(), io::ErrorKind> {
+            self.calls.push(Call::Kill);
+            self.kill
+        }
+
+        fn try_reap(&mut self) -> Result<bool, io::ErrorKind> {
+            self.calls.push(Call::TryReap);
+            self.reaps.pop_front().unwrap_or(self.then)
+        }
+
+        fn now(&mut self) -> Instant {
+            self.elapsed += Duration::from_millis(1);
+            self.start + self.elapsed
+        }
+
+        fn pause(&mut self, duration: Duration) {
+            self.calls.push(Call::Pause(duration));
+            self.elapsed += duration;
+        }
+    }
+
+    /// The whole attempt stays within one budget, give or take the last pause
+    /// and the scripted clock's own millisecond steps.
+    fn assert_within_one_budget(calls: &ScriptedCalls) {
+        assert!(
+            calls.elapsed >= RELEASED_CHILD_CLEANUP_BUDGET,
+            "gave up early, after {:?}",
+            calls.elapsed
+        );
+        assert!(
+            calls.elapsed <= RELEASED_CHILD_CLEANUP_BUDGET + 2 * REAP_POLL_INTERVAL,
+            "took {:?}",
+            calls.elapsed
+        );
+        assert!(calls
+            .pauses()
+            .iter()
+            .all(|pause| !pause.is_zero() && *pause <= REAP_POLL_INTERVAL));
+    }
+
+    #[test]
+    fn a_killed_child_that_never_becomes_reapable_times_out_by_one_deadline() {
+        let mut calls = ScriptedCalls::new(GenerationReading::Exact);
+        let mut state = ReapState::default();
+
+        assert_eq!(
+            state.terminate(&mut calls),
+            Err(ProcessControlError::Reap(io::ErrorKind::TimedOut))
+        );
+
+        assert!(!state.reaped);
+        assert_eq!(calls.count(Call::ReadGeneration), 1);
+        assert_eq!(calls.count(Call::Kill), 1);
+        assert_eq!(calls.calls[..2], [Call::ReadGeneration, Call::Kill]);
+        assert_within_one_budget(&calls);
+    }
+
+    #[test]
+    fn drop_after_a_failed_or_timed_out_attempt_neither_signals_nor_waits() {
+        let attempts: [(&str, fn(&mut ReapState, &mut ScriptedCalls)); 3] = [
+            ("timed-out termination", |state, calls| {
+                let _ = state.terminate(calls);
+            }),
+            ("timed-out reap", |state, calls| {
+                let _ = state.reap_exited(calls);
+            }),
+            ("refused signal", |state, calls| {
+                calls.kill = Err(io::ErrorKind::PermissionDenied);
+                let _ = state.terminate(calls);
+            }),
+        ];
+        for (name, attempt) in attempts {
+            let mut state = ReapState::default();
+            attempt(
+                &mut state,
+                &mut ScriptedCalls::new(GenerationReading::Exact),
+            );
+            assert!(!state.reaped, "{name}");
+
+            let mut later = ScriptedCalls::new(GenerationReading::Exact);
+            state.drop_cleanup(&mut later);
+
+            assert!(later.calls.is_empty(), "{name}: drop ran a second cleanup");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_generation_is_never_signalled_and_gets_one_non_blocking_reap() {
+        for (reap, reaped) in [(Ok(false), false), (Ok(true), true)] {
+            let mut calls = ScriptedCalls::new(GenerationReading::Unreadable).reaping([], reap);
+            let mut state = ReapState::default();
+
+            assert_eq!(
+                state.terminate(&mut calls),
+                Err(ProcessControlError::GenerationChanged)
+            );
+
+            assert_eq!(calls.calls, [Call::ReadGeneration, Call::TryReap]);
+            assert_eq!(state.reaped, reaped);
+        }
+
+        // The destructor's own cleanup takes the same care.
+        let mut calls = ScriptedCalls::new(GenerationReading::Unreadable);
+        let mut state = ReapState::default();
+        state.drop_cleanup(&mut calls);
+        assert_eq!(calls.calls, [Call::ReadGeneration, Call::TryReap]);
+    }
+
+    #[test]
+    fn a_replaced_generation_is_neither_signalled_nor_reaped() {
+        let mut calls = ScriptedCalls::new(GenerationReading::Replaced).reaping([], Ok(true));
+        let mut state = ReapState::default();
+
+        assert_eq!(
+            state.terminate(&mut calls),
+            Err(ProcessControlError::GenerationChanged)
+        );
+
+        assert_eq!(calls.calls, [Call::ReadGeneration]);
+        assert!(!state.reaped);
+    }
+
+    #[test]
+    fn a_refused_signal_gets_one_non_blocking_reap_and_no_wait() {
+        let mut calls = ScriptedCalls::new(GenerationReading::Exact);
+        calls.kill = Err(io::ErrorKind::PermissionDenied);
+        let mut state = ReapState::default();
+
+        assert_eq!(
+            state.terminate(&mut calls),
+            Err(ProcessControlError::Signal(io::ErrorKind::PermissionDenied))
+        );
+
+        assert_eq!(
+            calls.calls,
+            [Call::ReadGeneration, Call::Kill, Call::TryReap]
+        );
+        assert!(!state.reaped);
+    }
+
+    #[test]
+    fn an_absent_generation_is_reaped_without_a_signal() {
+        let mut calls =
+            ScriptedCalls::new(GenerationReading::Absent).reaping([Ok(false)], Ok(true));
+        let mut state = ReapState::default();
+
+        assert_eq!(
+            state.terminate(&mut calls),
+            Err(ProcessControlError::GenerationChanged)
+        );
+
+        assert_eq!(calls.count(Call::Kill), 0);
+        assert_eq!(calls.count(Call::TryReap), 2);
+        assert!(state.reaped);
+    }
+
+    #[test]
+    fn a_killed_child_is_reaped_once_it_becomes_reapable() {
+        let mut calls =
+            ScriptedCalls::new(GenerationReading::Exact).reaping([Ok(false), Ok(false)], Ok(true));
+        let mut state = ReapState::default();
+
+        assert_eq!(state.terminate(&mut calls), Ok(()));
+
+        assert!(state.reaped);
+        assert_eq!(calls.count(Call::Kill), 1);
+        assert_eq!(calls.count(Call::TryReap), 3);
+        assert_eq!(calls.pauses(), [REAP_POLL_INTERVAL, REAP_POLL_INTERVAL]);
+
+        let mut later = ScriptedCalls::new(GenerationReading::Exact);
+        state.drop_cleanup(&mut later);
+        assert!(later.calls.is_empty());
+    }
+
+    #[test]
+    fn interrupted_reaps_retry_at_once_but_never_past_the_deadline() {
+        let interrupted = Err(io::ErrorKind::Interrupted);
+        let mut calls = ScriptedCalls::new(GenerationReading::Exact)
+            .reaping([interrupted, interrupted, interrupted], Ok(true));
+        let mut state = ReapState::default();
+
+        assert_eq!(state.terminate(&mut calls), Ok(()));
+        assert_eq!(calls.count(Call::TryReap), 4);
+        assert!(calls.pauses().is_empty());
+
+        // Interrupted forever: the deadline still ends it.
+        let mut calls = ScriptedCalls::new(GenerationReading::Exact).reaping([], interrupted);
+        let mut state = ReapState::default();
+
+        assert_eq!(
+            state.terminate(&mut calls),
+            Err(ProcessControlError::Reap(io::ErrorKind::TimedOut))
+        );
+        assert!(!state.reaped);
+        assert_within_one_budget(&calls);
+    }
+
+    #[test]
+    fn a_reap_failure_other_than_an_interruption_ends_the_attempt_at_once() {
+        let mut calls =
+            ScriptedCalls::new(GenerationReading::Exact).reaping([], Err(io::ErrorKind::Other));
+        let mut state = ReapState::default();
+
+        assert_eq!(
+            state.terminate(&mut calls),
+            Err(ProcessControlError::Reap(io::ErrorKind::Other))
+        );
+        assert_eq!(calls.count(Call::TryReap), 1);
+        assert!(calls.pauses().is_empty());
+    }
+
+    #[test]
+    fn reaping_an_observed_exit_never_reads_the_generation_or_signals() {
+        let mut calls = ScriptedCalls::new(GenerationReading::Exact).reaping([Ok(false)], Ok(true));
+        let mut state = ReapState::default();
+
+        assert_eq!(state.reap_exited(&mut calls), Ok(()));
+
+        assert_eq!(
+            calls.calls,
+            [
+                Call::TryReap,
+                Call::Pause(REAP_POLL_INTERVAL),
+                Call::TryReap
+            ]
+        );
+        assert!(state.reaped);
+
+        let mut calls = ScriptedCalls::new(GenerationReading::Exact);
+        let mut state = ReapState::default();
+        assert_eq!(
+            state.reap_exited(&mut calls),
+            Err(ProcessControlError::Reap(io::ErrorKind::TimedOut))
+        );
+        assert_eq!(calls.count(Call::ReadGeneration), 0);
+        assert_eq!(calls.count(Call::Kill), 0);
+        assert_within_one_budget(&calls);
+    }
+
+    #[test]
+    fn a_drop_with_no_earlier_attempt_cleans_up_exactly_once() {
+        let mut calls = ScriptedCalls::new(GenerationReading::Exact).reaping([], Ok(true));
+        let mut state = ReapState::default();
+
+        state.drop_cleanup(&mut calls);
+
+        assert_eq!(
+            calls.calls,
+            [Call::ReadGeneration, Call::Kill, Call::TryReap]
+        );
+        assert!(state.reaped);
+
+        // A child that is never reaped still gets only the one budget.
+        let mut calls = ScriptedCalls::new(GenerationReading::Exact);
+        let mut state = ReapState::default();
+        state.drop_cleanup(&mut calls);
+        assert_within_one_budget(&calls);
+        let mut later = ScriptedCalls::new(GenerationReading::Exact);
+        state.drop_cleanup(&mut later);
+        assert!(later.calls.is_empty());
     }
 }
 

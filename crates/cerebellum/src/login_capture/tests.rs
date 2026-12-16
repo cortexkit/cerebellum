@@ -21,6 +21,9 @@ use crate::cingulate_client::wire;
 use crate::cingulate_client::{Reply, ScriptedCingulate};
 use crate::computer_grants::{AlwaysOpenRoute, LoginCapability, QuestionCarrier};
 
+#[cfg(unix)]
+mod cleanup_tests;
+
 fn accepted() -> AcceptedBindFacts {
     AcceptedBindFacts::from_bind(
         &subc_protocol::BindIdentity::new("test", "test-session".to_string()),
@@ -627,11 +630,8 @@ async fn an_undeletable_profile_stores_nothing() {
     assert_eq!(fixture.vault.opens.load(Ordering::SeqCst), 0);
     assert_eq!(outcome.journal.deletion_succeeded, Some(false));
 
-    // The profile left behind is residue, and the next capture says so.
-    fixture
-        .fs
-        .directories_undeletable
-        .store(false, Ordering::SeqCst);
+    // The profile left behind is residue. While it still cannot be deleted,
+    // the next capture's cleanup fails again and refuses by path.
     let (next, _) = capture(&fixture, &ollama(), allow()).await;
     assert_eq!(next.reply["outcome"], "capture_residue_present");
     assert_eq!(
@@ -642,6 +642,17 @@ async fn an_undeletable_profile_stores_nothing() {
         .as_str()
         .unwrap()
         .starts_with("deletion_failed:"));
+    assert_eq!(next.reply["remedy"], cleanup::PREVIOUS_SIGN_IN_MAY_BE_OPEN);
+
+    // Once it can be deleted, the next capture's cleanup removes it (this
+    // process created it and no browser uses it) and the sign-in goes ahead.
+    fixture
+        .fs
+        .directories_undeletable
+        .store(false, Ordering::SeqCst);
+    let (after, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(after.reply["outcome"], "captured", "{}", after.reply);
+    assert!(!fixture.fs.exists(placement.profile_directory()));
 }
 
 // --- residue --------------------------------------------------------------
@@ -656,10 +667,13 @@ async fn leftover_residue_refuses_the_next_capture_by_path() {
         let (outcome, question) = capture(&fixture, &ollama(), allow()).await;
         assert_eq!(outcome.reply["outcome"], "capture_residue_present");
         assert_eq!(outcome.reply["path"], leftover.display().to_string());
-        assert!(outcome.reply["remedy"]
-            .as_str()
-            .unwrap()
-            .contains(&leftover.display().to_string()));
+        // An entry the module cannot prove it made is never deleted, and the
+        // person is not told to delete it either.
+        assert_eq!(
+            outcome.reply["remedy"],
+            cleanup::PREVIOUS_SIGN_IN_MAY_BE_OPEN
+        );
+        assert!(fixture.fs.exists(&leftover));
         assert!(question.is_none(), "the person was asked anyway");
         assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 0);
     }
@@ -668,7 +682,7 @@ async fn leftover_residue_refuses_the_next_capture_by_path() {
 #[tokio::test]
 async fn a_startup_sweep_that_cannot_delete_leaves_the_refusal_in_place() {
     let fixture = fixture();
-    let stale = Path::new(ROOT).join("profile-stale");
+    let stale = Path::new(ROOT).join(STALE_PROFILE);
     fixture.fs.plant(Path::new(ROOT), FakeEntry::Dir);
     fixture.fs.plant(&stale, FakeEntry::Dir);
     fixture.fs.undeletable.lock().unwrap().insert(stale.clone());
@@ -681,13 +695,18 @@ async fn a_startup_sweep_that_cannot_delete_leaves_the_refusal_in_place() {
     assert_eq!(outcome.reply["reason"], "deletion_failed:PermissionDenied");
 }
 
-/// At startup nothing in the capture root is in use, so all of it goes at
-/// once: a profile a crashed capture left, and a cookie file an earlier build
-/// wrote.
+/// A profile name as `new_capture_id` spells one. The fixture's fake journal
+/// records an intent for every such name unless a test says otherwise.
+const STALE_PROFILE: &str = "profile-18f3a2b4c5d6e7f8-1a2b-3";
+
+/// At startup the checked cleanup removes a profile whose launch intent the
+/// journal keeps and that no browser uses, and keeps what it cannot prove
+/// it made, such as a cookie file an earlier build wrote, which then stops
+/// the next capture.
 #[tokio::test]
-async fn the_startup_sweep_deletes_all_residue() {
+async fn the_startup_sweep_deletes_only_unused_profiles_it_made() {
     let fixture = fixture();
-    let profile = Path::new(ROOT).join("profile-crashed");
+    let profile = Path::new(ROOT).join(STALE_PROFILE);
     let old_file = Path::new(ROOT).join("login-old.cookie");
     fixture.fs.plant(Path::new(ROOT), FakeEntry::Dir);
     fixture.fs.plant(&profile, FakeEntry::Dir);
@@ -697,13 +716,12 @@ async fn the_startup_sweep_deletes_all_residue() {
     );
 
     fixture.module.sweep_at_startup();
-    assert!(
-        fixture.fs.contents().is_empty(),
-        "{:?}",
-        fixture.fs.contents()
-    );
+    assert!(!fixture.fs.exists(&profile));
+    assert!(fixture.fs.exists(&old_file));
     let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
-    assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+    assert_eq!(outcome.reply["outcome"], "capture_residue_present");
+    assert_eq!(outcome.reply["path"], old_file.display().to_string());
+    assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -870,10 +888,14 @@ async fn registry_capture_startup_skips_blanket_sweep_and_reports_residue() {
     assert_eq!(outcome.reply["outcome"], "capture_residue_present");
     assert_eq!(outcome.reply["remedy"], WINDOWS_CLEANUP_REMEDY);
     assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 0);
+    // The registry's own recovery owns that directory; the checked cleanup
+    // never looks at it.
+    assert!(fixture.evidence.use_reads.lock().unwrap().is_empty());
+    assert!(fixture.evidence.journal_queries.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn non_registry_capture_cleanup_keeps_the_existing_replies() {
+async fn non_registry_capture_cleanup_never_advises_deleting_residue() {
     let fixture = fixture();
     fixture
         .fs
@@ -890,7 +912,7 @@ async fn non_registry_capture_cleanup_keeps_the_existing_replies() {
     assert_eq!(outcome.reply["outcome"], "capture_residue_present");
     assert_eq!(
         outcome.reply["remedy"],
-        format!("remove {path}, then retry the capture")
+        cleanup::PREVIOUS_SIGN_IN_MAY_BE_OPEN
     );
 }
 
@@ -2116,11 +2138,20 @@ async fn a_cancel_keeps_a_slow_detach_alive_past_the_polling_timer() {
         },
     );
     tokio::pin!(capture);
-    std::future::poll_fn(|cx| {
-        assert!(std::future::Future::poll(capture.as_mut(), cx).is_pending());
-        std::task::Poll::Ready(())
-    })
-    .await;
+    // The capture first runs the capture-directory cleanup on the blocking
+    // pool, so poll until it is waiting on the person.
+    for _ in 0..5_000 {
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(capture.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        if script.methods().len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         script.methods(),
         [wire::CONSENT_REQUEST, wire::CONSENT_AWAIT]

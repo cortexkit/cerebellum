@@ -2315,10 +2315,16 @@ fn prepare_module(
     }
     browser_choice::publish_startup(&planes, config.browser.timing, real_module);
     // After launch recovery has terminated any capture browser a previous
-    // module process left running, remove the profiles it left.
+    // module process left running, remove the profiles it left that no
+    // browser uses. The cleanup reads the process table, so it runs on the
+    // blocking pool instead of holding up startup.
+    // Test daemons (`real_module` false) never sweep the production root.
     #[cfg(not(windows))]
     if real_module {
-        planes.capture.sweep_at_startup();
+        let capture = Arc::clone(&planes.capture);
+        drop(tokio::task::spawn_blocking(move || {
+            capture.sweep_at_startup();
+        }));
     }
     let idle_enforcer = browser_config.clone().map(|browser| {
         let sessions = planes.sessions.clone();

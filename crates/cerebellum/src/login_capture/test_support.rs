@@ -2,6 +2,7 @@
 //! module's tests and the management-dispatch tests in `lib.rs`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,10 +16,21 @@ use crate::browser_launch::BrowserProcessLiveness;
 
 use super::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
 use super::{
-    BackupExclusion, CaptureBrowser, CaptureDriveError, CaptureEnv, CaptureFs,
+    BackupExclusion, CaptureBrowser, CaptureCandidate, CaptureDriveError, CaptureEnv, CaptureFs,
     CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CapturePlacement, CapturePresentError,
-    CookieHeader, CookieHeaderError, ResidueEntry, SessionProbe, ToolError,
+    CookieHeader, CookieHeaderError, ProfileIdentity, RemovalGate, ResidueEntry, ScratchEvidence,
+    ScratchIdentity, ScratchKind, SessionProbe, StableIdentity, ToolError,
 };
+use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
+
+/// Evidence that no browser uses a directory: every process read, none
+/// names it, and Chrome's lock is absent.
+pub(crate) fn unused_profile_evidence() -> ProfileEvidence {
+    ProfileEvidence {
+        processes: ProcessReading::NoneNamesDirectory { examined: 1 },
+        singleton_lock: SingletonLockReading::Absent,
+    }
+}
 
 /// What one scripted verification load reports.
 #[derive(Clone, Debug)]
@@ -249,6 +261,67 @@ impl CaptureFs for FakeFs {
         self.events.push("profile_deleted");
         Ok(())
     }
+
+    /// Every planted entry reads as this user's private entry; a test that
+    /// needs another owner, a symbolic link or a swap uses real directories.
+    fn scratch_identity(&self, path: &Path) -> io::Result<ScratchIdentity> {
+        use std::hash::{Hash, Hasher};
+        let kind = match self.entries.lock().unwrap().get(path) {
+            Some(FakeEntry::Dir) => ScratchKind::Directory,
+            Some(FakeEntry::File(_)) => ScratchKind::File,
+            None => return Err(io::ErrorKind::NotFound.into()),
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        Ok(ScratchIdentity {
+            kind,
+            owned_by_this_user: true,
+            private: true,
+            device: 1,
+            inode: hasher.finish(),
+        })
+    }
+
+    fn create_profile(&self, root: &Path, name: &OsStr) -> io::Result<ProfileIdentity> {
+        let path = root.join(name);
+        self.create_profile_dir(&path)?;
+        self.profile_identity(root, name)
+    }
+
+    /// Fake identities: the root's and the entry's from their paths, and
+    /// stable identities derived from those.
+    fn profile_identity(&self, root: &Path, name: &OsStr) -> io::Result<ProfileIdentity> {
+        let root_identity = self.scratch_identity(root)?;
+        let directory = self.scratch_identity(&root.join(name))?;
+        let stable = |identity: &ScratchIdentity| StableIdentity {
+            volume_uuid: [1; 16],
+            inode: identity.inode,
+            birth_seconds: 1,
+            birth_nanoseconds: 0,
+        };
+        Ok(ProfileIdentity {
+            root: root_identity,
+            directory,
+            stable: Some((stable(&root_identity), stable(&directory))),
+        })
+    }
+
+    fn remove_profile(
+        &self,
+        root: &Path,
+        name: &OsStr,
+        expected: &ProfileIdentity,
+        gate: &mut RemovalGate<'_>,
+    ) -> io::Result<()> {
+        let now = self.profile_identity(root, name)?;
+        if expected.stable.is_none() || now != *expected {
+            return Err(super::identity_changed_error());
+        }
+        // The fake removes the whole tree in one step, so its gate comes
+        // right before that step.
+        gate.pass()?;
+        self.remove_dir_all(&root.join(name))
+    }
 }
 
 pub(crate) struct FakeExclusion {
@@ -430,6 +503,8 @@ pub(crate) struct BrowserScript {
     pub(crate) launch_refusal: Option<String>,
     pub(crate) present_error: Option<CapturePresentError>,
     pub(crate) close_fails: bool,
+    /// The close panics, as browser work that fails part way.
+    pub(crate) close_panics: bool,
     /// Verification results in order; the last repeats once the rest are
     /// used.
     pub(crate) verifications: Vec<ScriptedVerification>,
@@ -453,6 +528,7 @@ impl Default for BrowserScript {
             launch_refusal: None,
             present_error: None,
             close_fails: false,
+            close_panics: false,
             verifications: vec![ScriptedVerification::works()],
             cookie_names_churn: false,
         }
@@ -467,6 +543,107 @@ pub(crate) struct FakeLauncher {
     pub(crate) verifications: Verifications,
     /// When set, each launch waits here before it returns.
     pub(crate) launch_gate: Mutex<Option<Arc<BlockingGate>>>,
+    /// When set, each browser this launches waits here when it is closed.
+    pub(crate) close_gate: Mutex<Option<Arc<BlockingGate>>>,
+    /// When set, each browser this launches waits here when it is dropped.
+    pub(crate) drop_gate: Mutex<Option<Arc<BlockingGate>>>,
+}
+
+/// Which candidates the fake journal says a retained capture intent names.
+#[derive(Clone, Debug)]
+pub(crate) enum Recorded {
+    /// Every candidate, as if each had its intent in the journal.
+    All,
+    /// Only these launch attempt ids.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "the tests that name attempts use Unix directories"
+        )
+    )]
+    Only(BTreeSet<String>),
+    /// Exactly these intents, as a launch records them: the attempt, the
+    /// profile directory and the stamp it carries as its profile uuid. A
+    /// candidate is recorded only when all three match.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "the tests that record intents use Unix directories"
+        )
+    )]
+    Intents(BTreeMap<String, CaptureCandidate>),
+}
+
+/// The checked cleanup's evidence, scripted.
+pub(crate) struct FakeEvidence {
+    pub(crate) recorded: Mutex<Recorded>,
+    /// What every process and lock reading answers; `None` stands for
+    /// readings that could not be taken.
+    pub(crate) profile_use: Mutex<Option<ProfileEvidence>>,
+    /// Every set of candidates the journal was asked about, in order.
+    pub(crate) journal_queries: Mutex<Vec<BTreeMap<String, CaptureCandidate>>>,
+    /// Every directory whose process and lock readings were taken, in order.
+    pub(crate) use_reads: Mutex<Vec<PathBuf>>,
+    /// Runs inside each process and lock reading, so a test can change the
+    /// directory between the checks and the deletion, or hold the reading.
+    pub(crate) during_use_read: Mutex<Option<EvidenceHook>>,
+    /// Answers for the next process and lock readings, in order, before
+    /// `profile_use` answers again.
+    pub(crate) use_script: Mutex<VecDeque<Option<ProfileEvidence>>>,
+}
+
+/// See [`FakeEvidence::during_use_read`].
+pub(crate) type EvidenceHook = Box<dyn Fn(&Path) + Send>;
+
+impl Default for FakeEvidence {
+    fn default() -> Self {
+        Self {
+            recorded: Mutex::new(Recorded::All),
+            profile_use: Mutex::new(Some(unused_profile_evidence())),
+            journal_queries: Mutex::new(Vec::new()),
+            use_reads: Mutex::new(Vec::new()),
+            during_use_read: Mutex::new(None),
+            use_script: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl ScratchEvidence for FakeEvidence {
+    fn recorded_captures(
+        &self,
+        candidates: &BTreeMap<String, CaptureCandidate>,
+    ) -> BTreeSet<String> {
+        self.journal_queries
+            .lock()
+            .unwrap()
+            .push(candidates.clone());
+        match &*self.recorded.lock().unwrap() {
+            Recorded::All => candidates.keys().cloned().collect(),
+            Recorded::Only(ids) => candidates
+                .keys()
+                .filter(|id| ids.contains(*id))
+                .cloned()
+                .collect(),
+            Recorded::Intents(intents) => candidates
+                .iter()
+                .filter(|(id, candidate)| intents.get(*id) == Some(*candidate))
+                .map(|(id, _)| id.clone())
+                .collect(),
+        }
+    }
+
+    fn profile_use(&self, directory: &Path) -> Option<ProfileEvidence> {
+        self.use_reads.lock().unwrap().push(directory.to_path_buf());
+        if let Some(hook) = self.during_use_read.lock().unwrap().as_ref() {
+            hook(directory);
+        }
+        if let Some(scripted) = self.use_script.lock().unwrap().pop_front() {
+            return scripted;
+        }
+        self.profile_use.lock().unwrap().clone()
+    }
 }
 
 /// Holds a fake's blocking call until the test opens it, so the test can act
@@ -501,6 +678,25 @@ impl BlockingGate {
 
     pub(crate) fn entered(&self) -> bool {
         self.state.lock().unwrap().0
+    }
+
+    /// Block until a call has reached the gate, giving up after thirty
+    /// seconds; whether one did.
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "the tests that wait on it are Unix-only")
+    )]
+    pub(crate) fn wait_entered(&self) -> bool {
+        let give_up = Instant::now() + Duration::from_secs(30);
+        let mut state = self.state.lock().unwrap();
+        while !state.0 {
+            let left = give_up.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+        true
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -540,6 +736,8 @@ impl CaptureLauncher for FakeLauncher {
             closed: false,
             verifications: self.verifications.clone(),
             verified: 0,
+            close_gate: self.close_gate.lock().unwrap().clone(),
+            drop_gate: self.drop_gate.lock().unwrap().clone(),
         }))
     }
 }
@@ -553,6 +751,16 @@ struct FakeBrowser {
     closed: bool,
     verifications: Verifications,
     verified: usize,
+    close_gate: Option<Arc<BlockingGate>>,
+    drop_gate: Option<Arc<BlockingGate>>,
+}
+
+impl Drop for FakeBrowser {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.drop_gate {
+            gate.pass();
+        }
+    }
 }
 
 impl CaptureBrowser for FakeBrowser {
@@ -665,6 +873,13 @@ impl CaptureBrowser for FakeBrowser {
     }
 
     fn close(&mut self) -> Result<(), CaptureDriveError> {
+        if let Some(gate) = &self.close_gate {
+            gate.pass();
+        }
+        assert!(
+            !self.script.close_panics,
+            "synthetic failure of the browser's close"
+        );
         if !self.closed {
             self.closed = true;
             self.events.push("browser_closed");
@@ -683,6 +898,9 @@ pub(crate) struct Fixture {
     pub(crate) fs: Arc<FakeFs>,
     pub(crate) exclusion: Arc<FakeExclusion>,
     pub(crate) launcher: Arc<FakeLauncher>,
+    /// The cleanup's evidence. By default every candidate has its intent in
+    /// the journal and no browser uses anything.
+    pub(crate) evidence: Arc<FakeEvidence>,
     pub(crate) vault: Arc<FakeVault>,
     pub(crate) events: Events,
 }
@@ -736,6 +954,8 @@ fn fixture_configuring_launcher(
         placements: Mutex::new(Vec::new()),
         verifications: Verifications::default(),
         launch_gate: Mutex::new(None),
+        close_gate: Mutex::new(None),
+        drop_gate: Mutex::new(None),
     });
     let vault = Arc::new(FakeVault {
         open_fails: Mutex::new(None),
@@ -764,6 +984,8 @@ fn fixture_configuring_launcher(
     };
     adjust(&mut env);
     let module = Arc::new(CaptureModule::new(env));
+    let evidence = Arc::new(FakeEvidence::default());
+    module.set_scratch_evidence(evidence.clone());
     if configure_launcher {
         module.set_launcher(launcher.clone());
     }
@@ -772,6 +994,7 @@ fn fixture_configuring_launcher(
         fs,
         exclusion,
         launcher,
+        evidence,
         vault,
         events,
     }
@@ -783,4 +1006,83 @@ pub(crate) fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle.as_bytes())
+}
+
+/// A private directory under `/tmp` with a fresh random name, holding one
+/// capture root. Created exclusively, so an existing path is never adopted;
+/// on drop it removes its tree only if the directory at its path is still
+/// the one it created.
+#[cfg(unix)]
+pub(crate) struct PrivateTree {
+    pub(crate) base: PathBuf,
+    pub(crate) root: PathBuf,
+    identity: (u64, u64),
+}
+
+/// The marker file each synthetic directory holds.
+#[cfg(unix)]
+pub(crate) const MARKER: &str = "synthetic-marker";
+
+#[cfg(unix)]
+impl PrivateTree {
+    pub(crate) fn new() -> Self {
+        use std::os::unix::fs::MetadataExt;
+        for _ in 0..16 {
+            let mut random = [0_u8; 12];
+            getrandom::getrandom(&mut random).unwrap();
+            let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            let base = PathBuf::from(format!("/tmp/ck-capture-cleanup-{name}"));
+            match cerebellum_core::private_fs::create_dir(&base) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create {}: {error}", base.display()),
+            }
+            let metadata = std::fs::symlink_metadata(&base).unwrap();
+            let identity = (metadata.dev(), metadata.ino());
+            let base = base.canonicalize().unwrap();
+            let root = base.join(super::CAPTURE_ROOT_NAME);
+            cerebellum_core::private_fs::create_dir(&root).unwrap();
+            return Self {
+                base,
+                root,
+                identity,
+            };
+        }
+        panic!("no fresh name for a private test directory");
+    }
+
+    /// A private directory at `path` holding one marker file.
+    pub(crate) fn directory(path: &Path) -> PathBuf {
+        cerebellum_core::private_fs::create_dir(path).unwrap();
+        std::fs::write(path.join(MARKER), b"synthetic").unwrap();
+        path.to_path_buf()
+    }
+
+    /// A private directory named `name` in the capture root.
+    pub(crate) fn profile(&self, name: &str) -> PathBuf {
+        Self::directory(&self.root.join(name))
+    }
+
+    /// The capture root's entries, sorted.
+    pub(crate) fn entries(&self) -> Vec<PathBuf> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&self.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        entries
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateTree {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        let ours = std::fs::symlink_metadata(&self.base).is_ok_and(|metadata| {
+            metadata.file_type().is_dir() && (metadata.dev(), metadata.ino()) == self.identity
+        });
+        if ours {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
 }
