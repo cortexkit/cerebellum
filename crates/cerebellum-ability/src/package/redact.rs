@@ -3,7 +3,8 @@ use std::fmt::Write;
 use serde_json::Value;
 
 use super::{
-    invalid, push_member, review::COMMAND_MEMBERS, scan::Segment, PackageError, PackageReason,
+    invalid, push_member, review::COMMAND_MEMBERS, scan::Segment, schema::Keyword, PackageError,
+    PackageReason,
 };
 
 pub(super) fn scan_error((reason, mut path): (PackageReason, Vec<Segment>)) -> PackageError {
@@ -81,30 +82,26 @@ impl Walk {
             | (LinuxIdentity, "desktop_id") => End,
             (AppCommand, key) if COMMAND_MEMBERS.contains(&key) => End,
 
-            // Recognize every keyword in the package schema dialect, even when
-            // it is misplaced. Values like property names are not keywords.
-            (Schema, "items") => Schema,
-            (Schema, "anyOf") => Schemas,
-            (Schema, "enum" | "required") => Scalars,
-            (
-                Schema,
-                "type"
-                | "title"
-                | "description"
-                | "default"
-                | "properties"
-                | "additionalProperties"
-                | "uniqueItems"
-                | "minItems"
-                | "maxItems"
-                | "minLength"
-                | "maxLength"
-                | "x-maxUtf8Bytes"
-                | "x-maxSerializedBytes"
-                | "format"
-                | "minimum"
-                | "maximum",
-            ) => End,
+            // A schema keyword can be named even when it is misplaced. Never
+            // descend into property names or objects inside literal values.
+            (Schema, key) => match Keyword::parse(key) {
+                Some(Keyword::Items) => Schema,
+                Some(Keyword::AnyOf) => Schemas,
+                Some(Keyword::Enum | Keyword::Required) => Scalars,
+                Some(
+                    Keyword::Type
+                    | Keyword::Annotation
+                    | Keyword::Default
+                    | Keyword::Properties
+                    | Keyword::AdditionalProperties
+                    | Keyword::UniqueItems
+                    | Keyword::ItemLimit
+                    | Keyword::StringLimit
+                    | Keyword::Format
+                    | Keyword::IntegerLimit,
+                ) => End,
+                None => return false,
+            },
             _ => return false,
         };
         push_member(&mut self.field, key);

@@ -333,6 +333,85 @@ fn validation_redacts_to_the_first_unknown_member_at_its_position() {
 }
 
 #[test]
+fn scan_redacts_schema_fields_by_keyword_and_container_position() {
+    let output = "/operations/0/output";
+    for (members, suffix) in [
+        (
+            r#""items":{"anyOf":[{}, {"minLength":-0}]}"#,
+            "/items/anyOf/1/minLength",
+        ),
+        (
+            r#""items":{"anyOf":{"1":{"minLength":-0}}}"#,
+            "/items/anyOf",
+        ),
+        (r#""properties":{"type":{"minLength":-0}}"#, "/properties"),
+        (r#""properties":[-0]"#, "/properties"),
+        (r#""enum":[{}, {"type":-0}]"#, "/enum/1"),
+        (r#""default":{"type":-0}"#, "/default"),
+        (r#""x-maxUtf8Bytes":-0"#, "/x-maxUtf8Bytes"),
+        (r#""x-maxUTF8Bytes":-0"#, ""),
+    ] {
+        let raw = format!(r#"{{"operations":[{{"output":{{{members}}}}}]}}"#);
+        review_refused(&raw, &format!("{output}{suffix}"), NumberNotInteger);
+    }
+}
+
+#[test]
+fn redaction_does_not_change_legacy_scan_or_validator_pointers() {
+    let mut ordinary = manifest();
+    ordinary["reach"] = json!({"apps":[],"sites":["https://example.com"],"stores":[]});
+    let valid = ordinary.to_string();
+    let name = ordinary["name"].as_str().unwrap();
+    let temp = TestDir::new();
+    let dir = temp.package(name, valid.as_bytes(), MODULE);
+    load_dir(&dir).unwrap();
+    load_bytes(valid.as_bytes(), MODULE.into()).unwrap();
+    parse_builtin(valid.as_bytes()).unwrap();
+    review_manifest(valid.as_bytes()).unwrap();
+
+    let legacy_root_key = "/review-private-marker\u{0001}~0~1";
+    let properties = "/operations/0/input/properties";
+    for (raw, review_field, legacy_field, reason) in [
+        (
+            valid.replacen('{', &format!(r#"{{{PRIVATE_KEY}:0,"#), 1),
+            "",
+            legacy_root_key.to_owned(),
+            MemberUnknown,
+        ),
+        (
+            valid.replacen(
+                '{',
+                &format!(r#"{{{PRIVATE_KEY}:0,"\u0072eview-private-marker\u0001~\/":1,"#),
+                1,
+            ),
+            "",
+            legacy_root_key.to_owned(),
+            DuplicateMember,
+        ),
+        (
+            valid.replacen(
+                r#""properties":{}"#,
+                &format!(r#""properties":{{{PRIVATE_KEY}:{{"type":"unknown"}}}}"#),
+                1,
+            ),
+            properties,
+            format!("{properties}{legacy_root_key}/type"),
+            SchemaType,
+        ),
+    ] {
+        review_refused(&raw, review_field, reason);
+        let bytes = raw.as_bytes();
+        refused(
+            load_dir(temp.package(name, bytes, MODULE)),
+            &legacy_field,
+            reason,
+        );
+        refused(load_bytes(bytes, MODULE.into()), &legacy_field, reason);
+        refused(parse_builtin(bytes), &legacy_field, reason);
+    }
+}
+
+#[test]
 fn review_uses_the_manifest_byte_and_document_depth_limits() {
     let mut boundary = COMMAND_MANIFEST.to_owned();
     boundary.push_str(&" ".repeat(MAX_MANIFEST_BYTES as usize - boundary.len()));
