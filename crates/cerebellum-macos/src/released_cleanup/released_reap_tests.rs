@@ -169,7 +169,12 @@ fn drop_after_a_failed_or_timed_out_attempt_neither_signals_nor_waits() {
 
 #[test]
 fn an_unreadable_generation_is_never_signalled_and_gets_one_non_blocking_reap() {
-    for (reap, reaped) in [(Ok(false), false), (Ok(true), true)] {
+    // A reap that finds the child still unreaped hands it to the late
+    // collector; one that reaps it leaves nothing to hand off.
+    for (reap, reaped, then) in [
+        (Ok(false), false, Some(Call::Defer)),
+        (Ok(true), true, None),
+    ] {
         let mut calls = ScriptedCalls::new(GenerationReading::Unreadable).reaping([], reap);
         let mut state = ReapState::default();
 
@@ -178,7 +183,11 @@ fn an_unreadable_generation_is_never_signalled_and_gets_one_non_blocking_reap() 
             Err(ProcessControlError::GenerationChanged)
         );
 
-        assert_eq!(calls.calls, [Call::ReadGeneration, Call::TryReap]);
+        let expected: Vec<Call> = [Call::ReadGeneration, Call::TryReap]
+            .into_iter()
+            .chain(then)
+            .collect();
+        assert_eq!(calls.calls, expected);
         assert_eq!(state.reaped, reaped);
     }
 
@@ -186,7 +195,10 @@ fn an_unreadable_generation_is_never_signalled_and_gets_one_non_blocking_reap() 
     let mut calls = ScriptedCalls::new(GenerationReading::Unreadable);
     let mut state = ReapState::default();
     state.drop_cleanup(&mut calls);
-    assert_eq!(calls.calls, [Call::ReadGeneration, Call::TryReap]);
+    assert_eq!(
+        calls.calls,
+        [Call::ReadGeneration, Call::TryReap, Call::Defer]
+    );
 }
 
 #[test]
@@ -216,7 +228,8 @@ fn a_refused_signal_gets_one_non_blocking_reap_and_no_wait() {
 
     assert_eq!(
         calls.calls,
-        [Call::ReadGeneration, Call::Kill, Call::TryReap]
+        [Call::ReadGeneration, Call::Kill, Call::TryReap, Call::Defer],
+        "a child found still unreaped is handed to the late collector"
     );
     assert!(!state.reaped);
 }
@@ -411,12 +424,8 @@ fn a_child_still_unreaped_when_the_budget_ends_is_handed_off_once() {
 fn nothing_is_handed_off_without_proof_the_child_is_still_the_launchers_and_unreaped() {
     let interrupted = Err(io::ErrorKind::Interrupted);
     let mut cases = vec![
-        // The pid may name another child now, or nothing is known about it.
+        // The pid may name another child now.
         ("replaced", ScriptedCalls::new(GenerationReading::Replaced)),
-        (
-            "unreadable",
-            ScriptedCalls::new(GenerationReading::Unreadable),
-        ),
         // Only interruptions: no attempt ever answered.
         (
             "only interruptions",
@@ -438,9 +447,21 @@ fn nothing_is_handed_off_without_proof_the_child_is_still_the_launchers_and_unre
             ScriptedCalls::new(GenerationReading::Exact).reaping([Ok(false)], Ok(true)),
         ),
     ];
-    let mut refused = ScriptedCalls::new(GenerationReading::Exact);
-    refused.kill = Err(io::ErrorKind::PermissionDenied);
-    cases.push(("refused signal", refused));
+    // A child left unsignalled gets one reap, which proves nothing when it is
+    // interrupted or fails, and leaves nothing to wait for when it reaps.
+    for (name, reap) in [
+        ("interrupted", interrupted),
+        ("failed", Err(io::ErrorKind::Other)),
+        ("reaped", Ok(true)),
+    ] {
+        let mut refused = ScriptedCalls::new(GenerationReading::Exact).reaping([], reap);
+        refused.kill = Err(io::ErrorKind::PermissionDenied);
+        cases.push((name, refused));
+        cases.push((
+            name,
+            ScriptedCalls::new(GenerationReading::Unreadable).reaping([], reap),
+        ));
+    }
 
     for (name, mut calls) in cases {
         let _ = ReapState::default().terminate(&mut calls);
@@ -507,4 +528,65 @@ fn a_blocking_wait_on_an_already_reaped_child_returns_at_once_without_waiting() 
         later.calls,
         [Call::ReadGeneration, Call::Kill, Call::TryReap]
     );
+}
+
+/// A child the cleanup could not signal, because the signal was refused or
+/// its generation could not be read, may keep running. Its one non-blocking
+/// reap finding it still unreaped proves it is still the launcher's own, so
+/// it goes to the late collector instead of being left with no waiter. The
+/// cleanup still fails, and the handle never waits or signals again.
+#[test]
+fn a_child_left_unsignalled_but_found_unreaped_is_handed_off_once() {
+    type Attempt = fn(&mut ReapState, &mut ScriptedCalls) -> Result<(), ProcessControlError>;
+    let attempts: [(&str, Attempt, bool); 2] = [
+        ("termination", |state, calls| state.terminate(calls), true),
+        (
+            "drop",
+            |state, calls| {
+                state.drop_cleanup(calls);
+                Ok(())
+            },
+            false,
+        ),
+    ];
+    for (attempt_name, attempt, reports) in attempts {
+        let mut refused = ScriptedCalls::new(GenerationReading::Exact);
+        refused.kill = Err(io::ErrorKind::PermissionDenied);
+        let unreadable = ScriptedCalls::new(GenerationReading::Unreadable);
+        for (name, mut calls, expected) in [
+            (
+                "refused signal",
+                refused,
+                Err(ProcessControlError::Signal(io::ErrorKind::PermissionDenied)),
+            ),
+            (
+                "unreadable generation",
+                unreadable,
+                Err(ProcessControlError::GenerationChanged),
+            ),
+        ] {
+            let mut state = ReapState::default();
+
+            let result = attempt(&mut state, &mut calls);
+
+            if reports {
+                assert_eq!(result, expected, "{attempt_name}, {name}");
+            }
+            assert_eq!(calls.count(Call::TryReap), 1, "{attempt_name}, {name}");
+            assert_eq!(calls.count(Call::Defer), 1, "{attempt_name}, {name}");
+            assert_eq!(calls.calls.last(), Some(&Call::Defer));
+            assert!(calls.pauses().is_empty(), "{attempt_name}, {name}: waited");
+            assert!(
+                !state.reaped,
+                "{attempt_name}, {name}: a hand-off is not a reap"
+            );
+
+            let mut later = ScriptedCalls::new(GenerationReading::Exact);
+            state.drop_cleanup(&mut later);
+            assert!(
+                later.calls.is_empty(),
+                "{attempt_name}, {name}: the drop waited or signalled"
+            );
+        }
+    }
 }

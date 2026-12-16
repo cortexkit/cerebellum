@@ -465,6 +465,8 @@ fn an_unguarded_target_that_refuses_its_kill_gets_one_reap_and_no_wait() {
 
     assert_eq!(script.count(Call::ReapTarget), 1);
     assert_eq!(script.pauses(), 0);
+    // That reap found the target still unreaped, so it is handed off.
+    assert_eq!(script.calls.last(), Some(&Call::DeferTarget));
 }
 
 #[test]
@@ -670,18 +672,83 @@ fn nothing_unproven_is_handed_off() {
         assert_eq!(script.deferrals(), before, "{command:?}: second command");
     }
 
-    // A target whose kill is refused may stay suspended; it gets its one
-    // reap and is not handed off.
-    let mut script = Script::answering(exited(102));
-    script.kill_target = Err(io::ErrorKind::PermissionDenied);
-    let _ = command_barred_target(&mut script, Release);
-    scripts.push(("refused target kill".to_owned(), script));
-    let mut script = Script::stalled();
-    script.kill_target = Err(io::ErrorKind::PermissionDenied);
-    let _ = kill_and_reap_unguarded_target(&mut script);
-    scripts.push(("refused unguarded kill".to_owned(), script));
+    // A target whose kill is refused gets its one reap. Unless that reap
+    // finds it still unreaped, nothing shows it is still the launcher's
+    // child, so it is not handed off.
+    for (name, reap) in [
+        ("interrupted", Err(io::ErrorKind::Interrupted)),
+        ("not ours", Err(io::ErrorKind::NotFound)),
+        ("reaped", Ok(true)),
+    ] {
+        let mut script = Script::answering(exited(102));
+        script.kill_target = Err(io::ErrorKind::PermissionDenied);
+        script.target_alive = reap;
+        let _ = command_barred_target(&mut script, Release);
+        scripts.push((format!("refused target kill, reap {name}"), script));
+        let mut script = Script::stalled();
+        script.kill_target = Err(io::ErrorKind::PermissionDenied);
+        script.target_alive = reap;
+        let _ = kill_and_reap_unguarded_target(&mut script);
+        scripts.push((format!("refused unguarded kill, reap {name}"), script));
+    }
 
     for (name, script) in scripts {
         assert_eq!(script.deferrals(), 0, "{name}: {:?}", script.calls);
+    }
+}
+
+/// A target whose kill is refused may stay suspended for good, so it is not
+/// waited for. But one reap that finds it still unreaped proves it is still
+/// the launcher's own child, which nothing else will wait for, so it goes to
+/// the late collector alone, and the refusal is still reported.
+#[test]
+fn a_target_whose_kill_is_refused_and_found_unreaped_is_handed_off_alone() {
+    let refused = Err(ProcessControlError::Signal(io::ErrorKind::PermissionDenied));
+    let mut scenarios = Vec::new();
+
+    for (name, command, status) in [
+        ("refused release", Release, exited(102)),
+        ("termination after a nonzero exit", Terminate, exited(10)),
+    ] {
+        let mut script = Script::answering(status);
+        script.kill_target = Err(io::ErrorKind::PermissionDenied);
+        let result = command_barred_target(&mut script, command);
+        scenarios.push((name, script, result));
+    }
+    let mut script = Script::stalled();
+    script.kill_target = Err(io::ErrorKind::PermissionDenied);
+    let result = kill_and_reap_unguarded_target(&mut script);
+    scenarios.push(("unguarded target", script, result));
+
+    for (name, script, result) in scenarios {
+        assert_eq!(result, refused, "{name}: a hand-off changed the result");
+        assert_eq!(
+            script.calls[script.calls.len() - 3..],
+            [Call::KillTarget, Call::ReapTarget, Call::DeferTarget],
+            "{name}: {:?}",
+            script.calls
+        );
+        assert_eq!(script.count(Call::DeferPair), 0, "{name}");
+        assert_eq!(script.count(Call::ReapTarget), 1, "{name}: waited");
+        assert_eq!(script.count(Call::KillTarget), 1, "{name}: signalled again");
+        assert!(
+            script.last(Call::ReapGuardian) < script.first(Call::DeferTarget),
+            "{name}: handed off before the guardian was confirmed gone"
+        );
+    }
+
+    // Containing a stalled guardian: once the guardian is confirmed gone, the
+    // target its kill missed is reaped against the deadline and then handed
+    // off, as any target still unreaped then is.
+    for command in [Release, Terminate] {
+        let mut script = Script::stalled();
+        script.kill_target = Err(io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            command_barred_target(&mut script, command),
+            Err(ProcessControlError::Reap(io::ErrorKind::TimedOut))
+        );
+        assert_eq!(script.calls.last(), Some(&Call::DeferTarget), "{command:?}");
+        assert_eq!(script.deferrals(), 1, "{command:?}");
+        script.assert_within_one_budget();
     }
 }

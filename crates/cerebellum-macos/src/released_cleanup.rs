@@ -3,10 +3,11 @@
 //!
 //! The caller is usually holding something until a cleanup returns, such as a
 //! profile slot, so each cleanup reaps against one deadline. A child still
-//! unreaped at that deadline, but shown by a reap attempt to be the launcher's
-//! own, is handed to the late collector in `late_reap`, which from then on is
-//! its only waiter; the handle never signals or waits for it again, and the
-//! cleanup still reports its timeout.
+//! unreaped at that deadline, or left running because it could not be
+//! signalled or its generation could not be read, but shown by a reap attempt
+//! to be the launcher's own, is handed to the late collector in `late_reap`,
+//! which from then on is its only waiter; the handle never signals or waits
+//! for it again, and the cleanup still reports its failure.
 //!
 //! The decisions make no system calls of their own, so their tests run on
 //! every host with each call scripted; `launch` supplies the real calls on
@@ -52,8 +53,9 @@ pub(crate) trait OwnedChildCalls: Clock {
     /// `Ok(false)` when the child has not exited yet.
     fn try_reap(&mut self) -> Result<bool, io::ErrorKind>;
     /// Hand the owned pid to the late collector, which becomes its only
-    /// waiter. Made at most once per handle, only after a bounded reap ran out
-    /// of time having found the child still unreaped.
+    /// waiter. Made at most once per handle, only after a reap attempt found
+    /// the child still unreaped: when a bounded reap ran out of time, or when
+    /// the child could not be signalled or its generation could not be read.
     fn defer_reap(&mut self);
 }
 
@@ -143,7 +145,8 @@ impl ReapState {
 ///
 /// Nothing is signalled unless the generation reads as exact. When it cannot
 /// be read, or the signal is refused, the child may still be running, so it
-/// gets one non-blocking reap attempt and no wait.
+/// gets one non-blocking reap attempt and no wait, and goes to the late
+/// collector if that attempt finds it still unreaped.
 fn terminate_then_reap(
     calls: &mut impl OwnedChildCalls,
 ) -> (Result<(), ProcessControlError>, bool) {
@@ -155,10 +158,7 @@ fn terminate_then_reap(
                 let reaped = result.is_ok();
                 (result, reaped)
             }
-            Err(kind) => (
-                Err(ProcessControlError::Signal(kind)),
-                calls.try_reap() == Ok(true),
-            ),
+            Err(kind) => (Err(ProcessControlError::Signal(kind)), reap_once(calls)),
         },
         // The child has already exited, so reaping it waits on no live process.
         // Still reported as a changed generation, because it was not this call
@@ -173,8 +173,27 @@ fn terminate_then_reap(
         GenerationReading::Replaced => (Err(ProcessControlError::GenerationChanged), false),
         GenerationReading::Unreadable => (
             Err(ProcessControlError::GenerationChanged),
-            calls.try_reap() == Ok(true),
+            reap_once(calls),
         ),
+    }
+}
+
+/// One non-blocking reap of a child that may still be running, with no wait,
+/// reporting whether it reaped the child.
+///
+/// The handle has not reaped its child, so a reap that finds the pid still
+/// unreaped proves the child is still the launcher's own: no other process
+/// can hold its pid until it is reaped. Such a child goes to the late
+/// collector rather than being left with no waiter. An interrupted or failed
+/// reap proves nothing and hands nothing off.
+fn reap_once(calls: &mut impl OwnedChildCalls) -> bool {
+    match calls.try_reap() {
+        Ok(true) => true,
+        Ok(false) => {
+            calls.defer_reap();
+            false
+        }
+        Err(_) => false,
     }
 }
 
