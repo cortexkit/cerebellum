@@ -834,7 +834,9 @@ impl ScopeRevocation {
         }
     }
 
-    /// Record in the screenshot fence what a broker describe answer ends.
+    /// Record, in the screenshot fence (`captures`), the epochs a broker
+    /// describe answer definitively ends, so no later screenshot read of them
+    /// succeeds.
     fn fence_broker_answer(&self, key: &ScopeKey, answer: Option<&DescribeAnswer>) {
         let Some(answer) = answer else {
             return;
