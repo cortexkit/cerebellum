@@ -30,7 +30,7 @@ async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the
     let (writer, mut outgoing) = mpsc::channel(8);
     let offer = choices(&f, ROOT).await;
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
-    let check = confirmation(&mut outgoing, "Turn on Package sample for this Alfonso").await;
+    let check = confirmation(&mut outgoing, "Turn on Package sample for this Fonso").await;
     apply_card_version(&catalog, 2, "1.0.0", "second", false).await;
     allow(&f, check);
     assert_eq!(reply(&mut outgoing, 7).await["outcome"], "ability_changed");
@@ -40,7 +40,7 @@ async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the
     mark_withdrawn(&catalog, AGENT);
     let offer = choices(&f, ROOT).await;
     start(&f, &writer, 8, grant_params(&offer, first_pick(&offer))).await;
-    let check = confirmation(&mut outgoing, "Turn on Package sample for this Alfonso").await;
+    let check = confirmation(&mut outgoing, "Turn on Package sample for this Fonso").await;
     allow(&f, check);
     assert_eq!(
         reply(&mut outgoing, 8).await,
@@ -345,7 +345,7 @@ async fn reach_acts_and_removal_epoch_each_invalidate_a_waiting_grant() {
         let offer = choices(&f, EXAMPLE).await;
         let (writer, mut outgoing) = mpsc::channel(8);
         start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
-        let check = confirmation(&mut outgoing, "Turn on Notes for this Alfonso").await;
+        let check = confirmation(&mut outgoing, "Turn on Notes for this Fonso").await;
         if kind == "removal" {
             let old = manifest.lock().unwrap().take();
             assert_eq!(
@@ -379,7 +379,7 @@ async fn a_disappearing_picked_id_invalidates_a_waiting_grant() {
     let offer = choices(&f, ABILITY).await;
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
-    let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
     f.choices
         .lock()
         .unwrap()
@@ -395,7 +395,7 @@ async fn revoke_of_an_absent_row_invalidates_a_waiting_grant() {
     let offer = choices(&f, ABILITY).await;
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
-    let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
     assert_eq!(
         call(&f.planes, REVOKE, params(REVOKE)).await,
         json!({"result":{"state":"none"}})
@@ -411,10 +411,10 @@ async fn only_the_first_confirmed_grant_commits() {
     let offer = choices(&f, ABILITY).await;
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
-    let older = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    let older = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
     let second_pick = json!({"calendar":[offer["sections"][0]["options"][1]["id"]]});
     start(&f, &writer, 8, grant_params(&offer, second_pick)).await;
-    let newer = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    let newer = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
     assert_ne!(older, newer);
     allow(&f, newer);
     assert_eq!(
@@ -453,7 +453,7 @@ async fn refused_confirmation_outcomes_are_audited_once_without_a_row_or_event()
         let (writer, mut outgoing) = mpsc::channel(8);
         let corr = 7 + index as u64;
         start(&f, &writer, corr, grant_params(&offer, first_pick(&offer))).await;
-        let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+        let check = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
         check_reply(&f, check, kind, answer);
         let expected = match reason {
             None => refusal("operator_confirmation_declined"),
@@ -489,7 +489,7 @@ async fn management_cancel_after_confirmation_cannot_commit() {
     let offer = choices(&f, ABILITY).await;
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
-    let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
     allow(&f, check);
     tokio::time::timeout(HANG_GUARD, entered.notified())
         .await
@@ -516,7 +516,7 @@ async fn restart_drain_keeps_the_grant_in_flight_through_its_terminal_reply() {
     let offer = choices(&f, ABILITY).await;
     let (writer, mut outgoing) = mpsc::channel(1);
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
-    let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
     // Hold the writer full while the arbiter tries to forward the withdrawal and reply.
     writer
         .send(frame(FrameType::Pong, 0, 0, 123, Value::Null))
@@ -625,7 +625,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
         let settings_pick = json!({"calendar":[offer["sections"][0]["options"][1]["id"]]});
         let (writer, mut outgoing) = mpsc::channel(8);
         start(&f, &writer, 7, grant_params(&offer, settings_pick)).await;
-        let check = confirmation(&mut outgoing, "Turn on Calendar for this Alfonso").await;
+        let check = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
         if settings_first {
             allow(&f, check);
             assert_eq!(

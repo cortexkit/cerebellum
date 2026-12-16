@@ -60,14 +60,20 @@ sign fda
 "$checker" "$scratch/pim" pim
 "$checker" "$scratch/fda" fda
 
-# Require exact user-facing copy for all three keys. The Contacts case below
-# rejects its previous sentence specifically; the other cases use synthetic text.
+# Require exact user-facing copy for all three keys. Each case rejects an
+# earlier sentence for its key: Calendars and Reminders the wording that said
+# "your Alfonsos" before the partners were called Fonsos, and Contacts an older
+# sentence that named contact groups only.
 for key in NSCalendarsFullAccessUsageDescription NSRemindersFullAccessUsageDescription NSContactsUsageDescription; do
   cp "$pim_info" "$scratch/wrong-usage.plist"
-  wording="synthetic unapproved wording for $key"
-  if [[ "$key" == NSContactsUsageDescription ]]; then
-    wording='Browser and Computer Use reads the contact groups you choose for your Alfonsos.'
-  fi
+  case "$key" in
+    NSCalendarsFullAccessUsageDescription)
+      wording='Browser and Computer Use reads the calendars you choose for your Alfonsos.' ;;
+    NSRemindersFullAccessUsageDescription)
+      wording='Browser and Computer Use reads the reminder lists you choose for your Alfonsos.' ;;
+    NSContactsUsageDescription)
+      wording='Browser and Computer Use reads the contact groups you choose for your Alfonsos.' ;;
+  esac
   /usr/libexec/PlistBuddy -c "Set :$key $wording" "$scratch/wrong-usage.plist"
   build pim "$scratch/wrong-usage.plist" wrong-usage
   refuses "PIM wrong $key wording" "$key must match approved wording" \

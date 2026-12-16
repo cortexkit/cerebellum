@@ -17,7 +17,7 @@ use crate::{
 
 pub const ALLOW: &str = "Allow";
 pub const DECLINE: &str = "Decline";
-pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already waiting. Answer it, or turn the ability on from the Alfonso's settings page.";
+pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already waiting. Answer it, or turn the ability on in this Fonso's settings.";
 pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try again.";
 
 pub(super) enum SectionKind {
@@ -91,13 +91,13 @@ async fn read_name(route: &dyn CookieVault, agent_id: &str) -> Option<String> {
 }
 
 fn alfonso_name(name: Option<&str>) -> &str {
-    name.unwrap_or("this Alfonso")
+    name.unwrap_or("this Fonso")
 }
 
 pub fn title(ability_title: &str, name: Option<&str>) -> String {
     match name {
         Some(name) => format!("Let {name} use {ability_title}?"),
-        // The card's own header names the Alfonso, so a missing name needs no stand-in here.
+        // The card's own header names the Fonso, so a missing name needs no stand-in here.
         None => format!("Allow {ability_title}?"),
     }
 }

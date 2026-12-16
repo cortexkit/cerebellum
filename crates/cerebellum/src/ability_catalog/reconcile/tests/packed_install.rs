@@ -59,7 +59,7 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
         concat!(
             "Install check (@cortexkit/ability-install-check · version 1.0.0)\n",
             "It can read.\nSites: https://example.com.\n",
-            "Each Alfonso can use it only after you turn it on in that Alfonso's settings.",
+            "Each Fonso can use it only after you turn it on in that Fonso's settings.",
         )
     );
     assert!(!home.copy(&pin).exists());

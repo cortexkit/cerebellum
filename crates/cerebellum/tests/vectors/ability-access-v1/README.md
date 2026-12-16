@@ -30,14 +30,14 @@ included; codemode settles clashes when a program starts.
 Automations may call `list` from a flow route for the agent whose ID the daemon
 stamped on that route (`list.automation`). A codemode program may call `list`
 for the agent of its linked head, provided that head qualifies for
-`ability_use` (`list.codemode`). Both samples show an Alfonso with the built-in
+`ability_use` (`list.codemode`). Both samples show a Fonso with the built-in
 Calendar and the installed `@acme/ability-planner` turned on. The planner declares
 `calendar`, the same as the built-in, and `@acme/ability-browser-notes`
 declares `browser_use`, the name of a tool. `list.foreign-agent` shows a run
 asking for another agent: it gets `operator_authority_required`, which
 Automations treats as no abilities. A run may call no other `ability_access`
 method, including `guides`. The `guides` sample is an operator read for the same
-Alfonso. These samples use the Linux built-ins and configure the host review
+Fonso. These samples use the Linux built-ins and configure the host review
 key, so the installed rows are not marked `ability_host_unavailable`.
 
 Each `list` row and successful `choices` reply includes the ability's manifest
