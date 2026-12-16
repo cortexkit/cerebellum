@@ -466,23 +466,34 @@ pub fn desk_lose_coverage_on_next_read() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::platform::windows) enum PreflightRefusal {
     UnsafeDesktop,
-    UnreadableForeground,
+    UnboundForeground,
+    UnreadableIntegrity,
     Elevated,
     Changed,
 }
 
-fn foreground_preflight<W>(
+fn foreground_preflight<const CONFIRM_ELEVATION: bool, W>(
     desktop_safe: impl FnOnce() -> bool,
     read_foreground: impl FnOnce() -> Option<W>,
-    safe_integrity: impl FnOnce(&W) -> bool,
+    integrity: impl FnOnce(&W) -> TokenIntegrity,
     is_foreground: impl FnOnce(&W) -> bool,
 ) -> Result<W, PreflightRefusal> {
     if !desktop_safe() {
         return Err(PreflightRefusal::UnsafeDesktop);
     }
-    let previous = read_foreground().ok_or(PreflightRefusal::UnreadableForeground)?;
-    if !safe_integrity(&previous) {
-        return Err(PreflightRefusal::Elevated);
+    let previous = read_foreground().ok_or(PreflightRefusal::UnboundForeground)?;
+    match integrity(&previous) {
+        TokenIntegrity::Unreadable => return Err(PreflightRefusal::UnreadableIntegrity),
+        TokenIntegrity::Elevated => {
+            // Dispatch already refuses here. An attended receipt needs proof
+            // that the elevated binding is still the actual foreground.
+            return Err(if CONFIRM_ELEVATION && !is_foreground(&previous) {
+                PreflightRefusal::Changed
+            } else {
+                PreflightRefusal::Elevated
+            });
+        }
+        TokenIntegrity::Safe => {}
     }
     if !is_foreground(&previous) {
         return Err(PreflightRefusal::Changed);
@@ -491,11 +502,12 @@ fn foreground_preflight<W>(
 }
 
 /// Read admission facts without acquiring the foreground-write lock or starting an observer.
-pub(in crate::platform::windows) fn native_preflight() -> Result<Binding, PreflightRefusal> {
-    foreground_preflight(
+pub(in crate::platform::windows) fn native_preflight<const CONFIRM_ELEVATION: bool>(
+) -> Result<Binding, PreflightRefusal> {
+    foreground_preflight::<CONFIRM_ELEVATION, _>(
         desktop_safe,
         || foreground_window_number().and_then(|hwnd| Binding::read(hwnd, None)),
-        Binding::safe_integrity,
+        Binding::preflight_integrity,
         Binding::is_foreground,
     )
 }
@@ -524,16 +536,16 @@ pub(in crate::platform::windows) fn run_native(
     };
     // Check the input desktop and the current foreground window before
     // subscribing to input or sending probes.
-    let previous = match native_preflight() {
+    let previous = match native_preflight::<false>() {
         Ok(previous) => previous,
         Err(PreflightRefusal::UnsafeDesktop) => {
             cerebellum_windows::desk_note!("input_observer.preflight", "refused=unsafe_desktop");
             return refuse(hooks, BracketStop::ObserverUnavailable);
         }
-        Err(PreflightRefusal::UnreadableForeground) => {
+        Err(PreflightRefusal::UnboundForeground) => {
             return refuse(hooks, BracketStop::PreviousUnknown);
         }
-        Err(PreflightRefusal::Elevated) => {
+        Err(PreflightRefusal::UnreadableIntegrity | PreflightRefusal::Elevated) => {
             cerebellum_windows::desk_note!(
                 "input_observer.preflight",
                 "refused=previous_integrity"

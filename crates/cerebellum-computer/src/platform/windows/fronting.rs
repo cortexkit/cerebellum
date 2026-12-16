@@ -6,7 +6,7 @@ use super::picture::common_keys;
 use super::*;
 use cerebellum_windows::{
     foreground_window_number, last_input_tick, retain_image_process, set_foreground_window,
-    window_routing_facts, ProcessStartTime, RetainedProcessHandle,
+    window_routing_facts, ProcessStartTime, RetainedProcessHandle, TokenFacts,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -71,9 +71,22 @@ fn generation(process: &RetainedProcessHandle) -> Option<u64> {
 }
 
 fn readable_integrity(process: &RetainedProcessHandle) -> bool {
-    process
-        .token_facts()
-        .is_some_and(|token| !token.elevated && token.integrity_rid <= 0x2000)
+    token_integrity(process.token_facts()) == TokenIntegrity::Safe
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenIntegrity {
+    Safe,
+    Elevated,
+    Unreadable,
+}
+
+fn token_integrity(token: Option<TokenFacts>) -> TokenIntegrity {
+    match token {
+        None => TokenIntegrity::Unreadable,
+        Some(token) if token.elevated || token.integrity_rid > 0x2000 => TokenIntegrity::Elevated,
+        Some(_) => TokenIntegrity::Safe,
+    }
 }
 
 /// An exact HWND and the retained generation the frame represents. Keep the
@@ -137,6 +150,16 @@ impl Binding {
 
     fn safe_integrity(&self) -> bool {
         readable_integrity(&self.owner) && readable_integrity(&self.target)
+    }
+
+    fn preflight_integrity(&self) -> TokenIntegrity {
+        let owner = token_integrity(self.owner.token_facts());
+        // A binding whose frame owner is its target retains the same handle.
+        if owner == TokenIntegrity::Safe && !Arc::ptr_eq(&self.owner, &self.target) {
+            token_integrity(self.target.token_facts())
+        } else {
+            owner
+        }
     }
 
     fn is_shell_desktop(&self) -> bool {

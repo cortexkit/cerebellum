@@ -15,7 +15,7 @@ const PROBE_SPACE: u16 = 0x20;
 pub enum Preflight {
     UnsafeDesktop,
     UnreadableForeground,
-    /// The binding exists but its owner or target integrity is unsafe or unreadable.
+    /// The binding is still foreground and its owner or target has elevated or higher integrity.
     Elevated,
     Changed,
     Allowed,
@@ -24,9 +24,11 @@ pub enum Preflight {
 /// Return only the initial admission result, even if the foreground is safe.
 /// This does not start an observer, post a heartbeat, or dispatch input.
 pub fn preflight() -> Preflight {
-    match native_preflight() {
+    match native_preflight::<true>() {
         Err(PreflightRefusal::UnsafeDesktop) => Preflight::UnsafeDesktop,
-        Err(PreflightRefusal::UnreadableForeground) => Preflight::UnreadableForeground,
+        Err(PreflightRefusal::UnboundForeground | PreflightRefusal::UnreadableIntegrity) => {
+            Preflight::UnreadableForeground
+        }
         Err(PreflightRefusal::Elevated) => Preflight::Elevated,
         Err(PreflightRefusal::Changed) => Preflight::Changed,
         Ok(_) => Preflight::Allowed,

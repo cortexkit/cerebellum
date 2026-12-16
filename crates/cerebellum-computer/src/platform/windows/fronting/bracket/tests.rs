@@ -444,23 +444,35 @@ fn previous_window_missing_or_a_same_pid_sibling_refuses_without_probes() {
 fn native_preflight_distinguishes_refusals_and_blocks_posting() {
     use std::cell::Cell;
 
-    for (expected, checks) in [
-        (Err(PreflightRefusal::UnsafeDesktop), 1),
-        (Err(PreflightRefusal::UnreadableForeground), 2),
-        (Err(PreflightRefusal::Elevated), 3),
-        (Err(PreflightRefusal::Changed), 4),
-        (Ok(()), 4),
-    ] {
+    fn check<const CONFIRM_ELEVATION: bool>(
+        desktop_safe: bool,
+        bound: bool,
+        token: Option<TokenFacts>,
+        still_foreground: bool,
+        expected: Result<(), PreflightRefusal>,
+        checks: usize,
+    ) {
         let stage = Cell::new(0);
-        let check = |next, refusal| {
+        let visited = |next| {
             assert_eq!(stage.replace(next), next - 1);
-            expected != Err(refusal)
         };
-        let result = foreground_preflight(
-            || check(1, PreflightRefusal::UnsafeDesktop),
-            || check(2, PreflightRefusal::UnreadableForeground).then_some(()),
-            |()| check(3, PreflightRefusal::Elevated),
-            |()| check(4, PreflightRefusal::Changed),
+        let result = foreground_preflight::<CONFIRM_ELEVATION, _>(
+            || {
+                visited(1);
+                desktop_safe
+            },
+            || {
+                visited(2);
+                bound.then_some(())
+            },
+            |()| {
+                visited(3);
+                token_integrity(token)
+            },
+            |()| {
+                visited(4);
+                still_foreground
+            },
         );
         let mut posted = false;
         // A fake post records entry past the same Result gate as native dispatch.
@@ -469,6 +481,33 @@ fn native_preflight_distinguishes_refusals_and_blocks_posting() {
         assert_eq!(stage.get(), checks);
         assert_eq!(posted, expected.is_ok());
     }
+
+    use PreflightRefusal::*;
+    let medium = Some(TokenFacts {
+        elevated: false,
+        integrity_rid: 0x2000,
+    });
+    let elevated = Some(TokenFacts {
+        elevated: true,
+        integrity_rid: 0x2000,
+    });
+    let high = Some(TokenFacts {
+        elevated: false,
+        integrity_rid: 0x3000,
+    });
+
+    check::<true>(false, true, medium, true, Err(UnsafeDesktop), 1);
+    check::<true>(true, false, medium, true, Err(UnboundForeground), 2);
+    check::<true>(true, true, None, true, Err(UnreadableIntegrity), 3);
+    check::<true>(true, true, elevated, true, Err(Elevated), 4);
+    check::<true>(true, true, high, true, Err(Elevated), 4);
+    check::<true>(true, true, elevated, false, Err(Changed), 4);
+    check::<true>(true, true, medium, false, Err(Changed), 4);
+    check::<true>(true, true, medium, true, Ok(()), 4);
+
+    // Native dispatch still refuses at the token read, before rechecking the route.
+    check::<false>(true, true, elevated, false, Err(Elevated), 3);
+    check::<false>(true, true, None, false, Err(UnreadableIntegrity), 3);
 }
 
 #[test]
