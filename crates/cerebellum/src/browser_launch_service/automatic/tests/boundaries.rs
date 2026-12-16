@@ -62,8 +62,21 @@ impl Install {
 
 #[cfg(target_os = "macos")]
 fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
+    use crate::browser_crash_reports::{CrashReportDirectory, Tmutil};
     use sha2::{Digest, Sha256};
     use std::{os::unix::fs::OpenOptionsExt, process::Stdio};
+
+    // On a fresh test VM, the first Time Machine query can outlast the
+    // launch check and stop the test before it reaches the suspended child.
+    // Prime the service on a throwaway directory, never the launch directory.
+    // Each launch still needs its own real answer within five seconds.
+    static BACKUP_READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    BACKUP_READY.get_or_init(|| {
+        CrashReportDirectory::create_with(&Tmutil, Duration::from_secs(30))
+            .expect("Time Machine must confirm the fixture directory is excluded")
+            .remove()
+            .expect("remove the backup check fixture");
+    });
 
     let bundle = path.join("Fixture.app/Contents");
     fs::create_dir_all(bundle.join("MacOS")).unwrap();
