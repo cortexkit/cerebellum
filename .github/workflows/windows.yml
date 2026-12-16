@@ -12,6 +12,9 @@ jobs:
   windows-browser:
     name: Windows browser (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
     # The Arm runner can take 75 minutes on a slow day with every test passing
     # (run 49577965653 was cancelled in its final case check).
     timeout-minutes: 95
