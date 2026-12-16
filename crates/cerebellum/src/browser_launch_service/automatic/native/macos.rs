@@ -144,12 +144,12 @@ fn first_image(
     budget: ResolutionBudget,
 ) -> Result<ExecutableIdentityChain, ()> {
     require_generation(generation)?;
-    let requirement = cerebellum_macos::code_satisfies_requirement(
-        generation.pid,
-        requirement,
-        remaining(budget)?,
-    )
-    .map_err(|_| ())?;
+    remaining(budget)?;
+    // The resolution worker must hold its permit for the entire signing read,
+    // including any time the platform spends on it after the caller times out.
+    let requirement =
+        cerebellum_macos::code_satisfies_requirement_blocking(generation.pid, requirement)
+            .map_err(|_| ())?;
     if !matches!(requirement, RequirementCheck::Satisfied) {
         return Err(());
     }
