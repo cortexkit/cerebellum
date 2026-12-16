@@ -382,7 +382,16 @@ pub struct CardLifecycle {
     /// The exact authority offered by a person's Chrome site card. Retaining it
     /// with the card lets a later call store a durable answer before acking it,
     /// even when that call requests a different action or the process restarted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Older builds use `user_browser_grant` without checking which sites
+    /// the card offered or whether Browser and Computer Use has restarted
+    /// since the request. Read their spelling on upgrade, but leave them
+    /// no grant to apply on rollback.
+    #[serde(
+        default,
+        rename = "website_intent",
+        alias = "user_browser_grant",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub user_browser_grant: Option<UserBrowserGrant>,
     /// Only a pending Your Chrome card whose detach was confirmed may carry
     /// a grant intent across a restart.
