@@ -4,15 +4,15 @@ Each heading is a setting's key path. The Settings page shows one sentence per s
 
 ## `/computer_use/app_use`
 
-Whether the agent works in apps from the background or brings them to the front. Bringing apps to the front needs your confirmation on this computer.
+Whether a Fonso, your AI partner in Alfonso, works in apps from the background or brings them to the front. Bringing apps to the front needs your confirmation on this computer.
 
 ## `/browser/executable_path`
 
-Full path to the browser program the agent uses. Leave it empty to turn the agent browser off. On macOS and Linux, a path also needs the expected identity (`/browser/expected_identity`). On Windows, leave it out to search the standard install locations.
+Full path to the browser program the Fonso uses. Leave it empty to turn the Fonso's own browser off. On macOS and Linux, a path also needs the expected identity (`/browser/expected_identity`). On Windows, leave it out to search the standard install locations.
 
 ## `/browser/expected_identity`
 
-The signature the browser program must carry before the agent starts it. Leave it empty when no browser program is set.
+The signature the browser program must carry before the Fonso starts it. Leave it empty when no browser program is set.
 
 ## `/browser/termination_grace_period_ms`
 
