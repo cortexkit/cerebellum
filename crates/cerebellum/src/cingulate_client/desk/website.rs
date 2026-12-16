@@ -780,6 +780,17 @@ impl ConsentDesk {
             // the caller whether its action is still permitted.
             return Ok(current.lifecycle.answered && current.lifecycle.settled_at_ms == answered_at);
         }
+        // A card raised before choices were bound to their scopes (a bare or
+        // `:demand=` subject) never recorded which site its named Always
+        // choice showed, and today's domain rule may name a different scope.
+        // Its answer cannot grant or replace a permanent site permission, even
+        // when an earlier answer for today's scope is proven to come first.
+        // The public Always choice has one fixed scope, so it stays usable.
+        // Refusing here holds the waiting action and closes the card, so the
+        // next request asks again; earlier receipts and rows are untouched.
+        if selection.always && !selection.frozen && selection.identity.subject != Site::AllPublic {
+            return Ok(false);
+        }
         let start = match answered_at {
             Some(at) => at,
             None if selection.always => now,
