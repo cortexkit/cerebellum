@@ -1,51 +1,55 @@
 use super::*;
 use crate::support::HANG_GUARD;
-use cerebellum::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
+use cerebellum::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
 
-fn store() -> Arc<AgentGrants> {
-    Arc::new(AgentGrants::in_memory(Some("test-machine".into())))
-}
-fn planes(store: Arc<AgentGrants>) -> (Planes, Arc<RecordingLauncher>) {
-    let (mut planes, launcher) = flow_planes();
-    planes.management = Arc::new(
-        cerebellum::management::ManagementPlane::new(Arc::new(
-            cerebellum::management::PlatformResolver::new(),
-        ))
-        .with_agent_grants(store.clone()),
-    );
-    planes.browser = Arc::new(
-        Arc::try_unwrap(planes.browser)
-            .ok()
-            .unwrap()
-            .with_grants_installed(
-                cerebellum::authorization::GrantStore::default().with_agent_grants(store),
-            ),
-    );
-    (planes, launcher)
-}
-fn seed(store: &Arc<AgentGrants>, target: BrowserTarget) -> String {
-    let now = store.now_ms();
-    store
-        .upsert(
-            AgentGrant {
-                id: String::new(),
-                holder: GrantHolder::Head {
-                    agent_id: "pj-scope-agent".into(),
-                },
-                subject: GrantSubject::Origin("https://page.example:8443".into()),
-                browser_target: Some(target),
-                machine_uuid: "test-machine".into(),
-                granted_at_ms: now,
-                expires_at_ms: Some(now + 1_800_000),
-                card_ref: Some("card".into()),
-                max_level: 3,
-                hazards: vec![],
-                team_id: None,
-                designated_requirement: None,
-            },
-            now,
+const AGENT: &str = "pj-scope-agent";
+const SITE: &str = "https://page.example:8443";
+
+async fn grant(planes: &Planes, target: BrowserTarget) -> String {
+    let store = planes.management.agent_grants();
+    if target == BrowserTarget::AgentProfile {
+        // Approve the agent's request before its unattended flow starts.
+        // Only a live answer gives the service a temporary permission.
+        bind_management_route_for(planes, AGENT).await;
+        open_grant_and_allow(
+            planes,
+            1,
+            json!({"origins":[SITE],"severity_tier":3,"hazards":[]}),
         )
-        .unwrap()
+        .await;
+    } else {
+        let now = store.now_ms();
+        store
+            .upsert(
+                AgentGrant {
+                    id: String::new(),
+                    holder: GrantHolder::Head {
+                        agent_id: AGENT.into(),
+                    },
+                    subject: GrantSubject::Origin(SITE.into()),
+                    browser_target: Some(target),
+                    machine_uuid: store.machine_uuid().unwrap().into(),
+                    granted_at_ms: now,
+                    expires_at_ms: None,
+                    card_ref: Some("card".into()),
+                    max_level: 3,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                now,
+            )
+            .unwrap();
+    }
+    let [row] = permission_support::rows(store, AGENT).try_into().unwrap();
+    assert_eq!(row.subject, GrantSubject::Origin(SITE.into()));
+    assert_eq!(row.browser_target, Some(target));
+    assert_eq!(row.max_level, 3);
+    assert_eq!(
+        row.expires_at_ms.is_some(),
+        target == BrowserTarget::AgentProfile
+    );
+    row.id
 }
 fn navigate() -> Value {
     json!({"action":"navigate", "url":"https://page.example:8443/page", "intent":"read the page", "severity":{"tier":3,"credential":false,"financial":false}})
@@ -58,9 +62,9 @@ async fn unified_browser_dispatch_requires_delegation_and_the_correct_target() {
         (false, BrowserTarget::AgentProfile),
         (true, BrowserTarget::UserBrowser),
     ] {
-        let store = store();
-        let id = seed(&store, target);
-        let (planes, launcher) = planes(store.clone());
+        let (planes, launcher) = flow_planes();
+        let id = grant(&planes, target).await;
+        let store = planes.management.agent_grants();
         let mut stamp = flow_stamp();
         stamp.attributes.delegates = delegates;
         bind_flow_wire(&planes, Some(stamp), reserved("basal")).await;
@@ -88,9 +92,9 @@ async fn unified_browser_dispatch_requires_delegation_and_the_correct_target() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoking_the_delegated_browser_row_stops_the_production_inflight_action() {
-    let store = store();
-    let id = seed(&store, BrowserTarget::AgentProfile);
-    let (planes, launcher) = planes(store.clone());
+    let (planes, launcher) = flow_planes();
+    let id = grant(&planes, BrowserTarget::AgentProfile).await;
+    let store = planes.management.agent_grants();
     bind_flow_wire(&planes, Some(flow_stamp()), reserved("basal")).await;
     let launched = flow_wire_call(&planes, 1, json!({"action":"launch"})).await;
     assert_eq!(launched["outcome"], "launched", "{launched}");
