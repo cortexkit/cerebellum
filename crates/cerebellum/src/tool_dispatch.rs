@@ -2398,56 +2398,74 @@ pub(super) async fn handle_browser_control(
                 browser_session::LaunchSlot::Acquired { browser_session_id } => browser_session_id,
                 browser_session::LaunchSlot::Refused(refusal) => return refusal,
             };
-            let launch = if let Some(refusal) =
+            let _slot = planes
+                .sessions
+                .guard_launch_attempt(&accepted.identity.conversation_key, &browser_session_id);
+            if let Some(refusal) =
                 browser_launch_prerequisite(&planes.browser_choice, planes.runtime_browser.as_ref())
             {
-                Err(refusal)
-            } else if let Some(service) = planes.launch_service.clone() {
-                let accepted = accepted.clone();
-                let id = browser_session_id.clone();
-                let invocation = crate::grant_enforcement::current_invocation();
-                tokio::task::spawn_blocking(move || {
-                    let holder = accepted
-                        .flow_id
-                        .as_ref()
-                        .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
-                            cortexkit_resource_busy::Holder::flow(flow_id.clone())
-                        });
-                    profile_custody::with_lease_holder(holder, || {
-                        service.launch_cancellable(&accepted, &id, &|| {
-                            invocation
-                                .as_ref()
-                                .is_some_and(|guard| guard.check().is_err())
-                        })
-                    })
-                })
-                .await
-                .unwrap_or_else(|_| Err(json!({"outcome": "internal_failure"})))
-            } else {
-                Err(no_launch_service_refusal(&planes.browser_choice, config))
-            };
-            match launch {
-                Ok(browser) => {
-                    publish_browser_launch(
-                        planes,
-                        &accepted.identity,
-                        config,
-                        &browser_session_id,
-                        browser,
-                    )
-                    .await
-                }
-                Err(outcome) => {
-                    planes.sessions.abandon_launch_attempt(
-                        &accepted.identity.conversation_key,
-                        &browser_session_id,
-                    );
-                    outcome
-                }
+                return refusal;
             }
+            let Some(service) = planes.launch_service.clone() else {
+                return no_launch_service_refusal(&planes.browser_choice, config);
+            };
+            start_browser_launch(planes, accepted, config, &browser_session_id, service)
+                .await
+                .unwrap_or_else(|_| json!({"outcome":"internal_failure"}))
         }
         _ => json!({"outcome": "internal_failure"}),
     }
+}
+
+fn start_browser_launch(
+    planes: &Planes,
+    accepted: &AcceptedBindFacts,
+    config: &BrowserConfig,
+    session_id: &str,
+    service: Arc<dyn browser_session::BrowserSessionLauncher>,
+) -> tokio::task::JoinHandle<Value> {
+    let invocation = crate::grant_enforcement::current_invocation();
+    let identity = accepted.identity.clone();
+    let accepted = accepted.clone();
+    let config = config.clone();
+    let worker_config = config.clone();
+    let id = session_id.to_owned();
+    let session_id = id.clone();
+    let planes = planes.clone();
+    let launch = tokio::task::spawn_blocking(move || {
+        let holder = accepted
+            .flow_id
+            .as_ref()
+            .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
+                cortexkit_resource_busy::Holder::flow(flow_id.clone())
+            });
+        profile_custody::with_lease_holder(holder, || {
+            service.launch_cancellable(&accepted, &id, &|| {
+                invocation
+                    .as_ref()
+                    .is_some_and(|guard| guard.check().is_err())
+            })
+        })
+        .map(|browser| browser_session::PendingBrowser::new(browser, &worker_config))
+    });
+    // Dropping the caller releases its provisional slot, not responsibility
+    // for the process the blocking launcher may still return.
+    tokio::spawn(async move {
+        match launch
+            .await
+            .unwrap_or_else(|_| Err(json!({"outcome":"internal_failure"})))
+        {
+            Ok(browser) => {
+                publish_browser_launch(&planes, &identity, &config, &session_id, browser).await
+            }
+            Err(outcome) => {
+                planes
+                    .sessions
+                    .abandon_launch_attempt(&identity.conversation_key, &session_id);
+                outcome
+            }
+        }
+    })
 }
 
 async fn publish_browser_launch(
@@ -2455,44 +2473,22 @@ async fn publish_browser_launch(
     identity: &cerebellum_core::identity::RouteIdentity,
     config: &BrowserConfig,
     session_id: &str,
-    browser: browser_session::LaunchedBrowser,
+    mut browser: browser_session::PendingBrowser,
 ) -> Value {
-    let browser_session::LaunchedBrowser {
-        process,
-        cleanup,
-        executable_identity_checkpoints,
-    } = browser;
+    let executable_identity_checkpoints = browser.executable_identity_checkpoints;
     let key = &identity.conversation_key;
     let clock = planes.lease_clock.as_ref();
     let established = planes
         .browser
         .publish_session_context(identity.clone(), session_id, || {
-            planes.sessions.try_establish_ready(
-                key,
-                identity.profile_disposition,
-                config,
-                clock,
-                process,
-                cleanup,
-            )
+            browser.establish(&planes.sessions, identity, session_id, config, clock)
         })
         .await;
     let (id, lease, cancelled) = match established {
         Ok(ready) => ready,
-        Err(browser) => {
-            #[cfg(all(windows, windows_agent_browser_reviewed))]
-            let refusal = tokio::task::spawn_blocking(move || {
-                crate::browser_launch_service::reap_unpublished(browser)
-            })
-            .await
-            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}));
-            #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
-            let refusal = {
-                drop(browser);
-                json!({"outcome": "internal_failure"})
-            };
+        Err(()) => {
+            let refusal = browser.reap().await;
             planes.sessions.abandon_launch_attempt(key, session_id);
-            planes.browser.end_session_context(key, session_id).await;
             return refusal;
         }
     };

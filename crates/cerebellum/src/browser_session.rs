@@ -2709,36 +2709,14 @@ impl BrowserSessions {
         Ok(())
     }
 
-    /// Install a launched browser in the route's launching session.
-    ///
-    /// Returns the session id, its lease, and whether the session went
-    /// terminal while the browser was starting (a close won the race), in
-    /// which case the terminalizer now tears it down. A browser the table will
-    /// not take (the slot was abandoned or the table is poisoned) is dropped
-    /// here, outside every lock; use [`Self::try_establish_ready`] to get it
-    /// back instead.
-    pub fn establish_ready<C: MonotonicClock>(
+    fn try_establish_matching_slot<C: MonotonicClock>(
         &self,
         route_key: &str,
+        expected_session_id: Option<&str>,
         disposition: ProfileDisposition,
         config: &BrowserConfig,
         clock: &C,
-        process: Box<dyn OwnedBrowserProcess>,
-        cleanup: Box<dyn SessionCleanup>,
-    ) -> Option<(String, BrowserLease, bool)> {
-        self.try_establish_ready(route_key, disposition, config, clock, process, cleanup)
-            .ok()
-    }
-
-    /// [`Self::establish_ready`], handing a refused browser back.
-    pub fn try_establish_ready<C: MonotonicClock>(
-        &self,
-        route_key: &str,
-        disposition: ProfileDisposition,
-        config: &BrowserConfig,
-        clock: &C,
-        process: Box<dyn OwnedBrowserProcess>,
-        cleanup: Box<dyn SessionCleanup>,
+        UnestablishedBrowser { process, cleanup }: UnestablishedBrowser,
     ) -> Result<(String, BrowserLease, bool), UnestablishedBrowser> {
         let Ok(Some(cell)) = self.active_cell(route_key) else {
             return Err(UnestablishedBrowser { process, cleanup });
@@ -2751,7 +2729,9 @@ impl BrowserSessions {
         let Ok(mut meta) = cell.meta() else {
             return Err(UnestablishedBrowser { process, cleanup });
         };
-        if meta.lifecycle != Lifecycle::Launching {
+        if meta.lifecycle != Lifecycle::Launching
+            || expected_session_id.is_some_and(|id| id != cell.browser_session_id)
+        {
             drop(meta);
             drop(driver);
             return Err(UnestablishedBrowser { process, cleanup });
@@ -8354,3 +8334,4 @@ mod launch_slots;
 mod shutdown_threads;
 mod sweep;
 pub(crate) use held_idle::IdleHold;
+pub(crate) use launch_slots::PendingBrowser;

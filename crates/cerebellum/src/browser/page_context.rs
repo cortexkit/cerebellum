@@ -33,25 +33,31 @@ impl BrowserPlane {
     }
     pub async fn open_context(&self, identity: RouteIdentity) -> Result<(), BrowserError> {
         let _lane = self.lane(&identity.conversation_key).await;
-        self.replace_context(identity, None).await;
-        Ok(())
+        self.replace_context(identity, None, || Ok(())).await
     }
 
-    pub(crate) async fn publish_session_context<T>(
+    pub(crate) async fn publish_session_context<T, E>(
         &self,
         identity: RouteIdentity,
         session_id: &str,
-        publish: impl FnOnce() -> T,
-    ) -> T {
+        publish: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         // A page call must not see the new driver with the previous browser's
         // state. Keep dispatch behind the lane until both are installed.
         let _lane = self.lane(&identity.conversation_key).await;
-        self.replace_context(identity, Some(session_id)).await;
-        publish()
+        self.replace_context(identity, Some(session_id), publish)
+            .await
     }
 
-    async fn replace_context(&self, identity: RouteIdentity, session_id: Option<&str>) {
+    async fn replace_context<T, E>(
+        &self,
+        identity: RouteIdentity,
+        session_id: Option<&str>,
+        publish: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut state = self.state.lock().await;
+        // A refused driver never owns the page state, even briefly.
+        let result = publish()?;
         // A relaunch can overtake cleanup of the previous context. Discard its
         // page state here rather than making the new browser wait for cleanup.
         // Snapshot and ref counters carry over without their old bindings:
@@ -84,6 +90,7 @@ impl BrowserPlane {
             drop(state);
             self.journal.lock().await.invocations.remove(&key);
         }
+        Ok(result)
     }
 
     pub async fn end_context(&self, identity: &RouteIdentity, _crashed: bool) {
