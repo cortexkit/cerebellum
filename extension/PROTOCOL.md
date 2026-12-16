@@ -297,7 +297,7 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
-The guarded keyboard contract requires `extension_revision:27` on `attached`.
+Guarded input requires `extension_revision:29` on `attached`.
 A guarded `Input.insertText` or key-down includes the intended node as
 `params.focusBackendNodeId` in its verified frame scope. A key-down
 must be followed by its matching key-up in that scope. The extension strips the
@@ -524,14 +524,39 @@ cancels active work and invalidates its handle.
 
 An isolated-world sentinel is injected only into group members. It reads no page
 text, URLs or field values, and persists between debugger attachments. Trusted
-click/key/wheel/input/touch events increment the interaction epoch only outside
-the extension's own debugger attachment for that tab. CDP input is also trusted,
-so an attached action's input cannot be distinguished from the person's by
-`isTrusted` or an event fingerprint. The action window starts when attach succeeds
-and ends when detach completes, with no grace period. Sentinel event timestamps
-and bounded sequence history attribute delayed messages to the event's actual
-side of those boundaries; missing history refuses input rather than hiding it.
-Outside the window, even a click identical to the preceding agent click counts.
+click, key, wheel, input and touch events increment the interaction epoch outside
+the tab's action windows. Inside a window, `isTrusted` and event fingerprints
+cannot distinguish the person's input from trusted CDP input.
+
+An attachment can have more than one action window. The first opens when the
+debugger attaches. The extension closes it before checking a frame's first
+paint for mouse or key input, then opens a new one immediately before dispatch.
+It also closes the current window for a focus probe, the focus preparation
+paint wait, a pending download observation or a navigation settle wait.
+Detaching closes any window still open. There is no grace period. Even a click
+identical to the last agent click counts outside the window. Missing history
+stops input.
+
+Each frame and the extension worker have separate clocks. Every direct sample
+places the frame's reading between the worker's request and reply. The worker
+intersects these bounds for that observer, allowing for timer rounding. It
+discounts an event only if it can place it inside one action window, including
+the start but not the end. A new document, a back-forward cache restore or
+contradictory samples invalidate the previous baseline.
+
+When rounding obscures an edge, message order can prove it. As it opens a
+window for mouse or key input, the worker sends the target frame's observer
+a unique mark without waiting for a reply. Only events after the sequence the
+observer recorded on receipt of that mark can use it to prove the start. A
+late mark cannot account for earlier events. A notification received by the
+worker before that same window closes proves its events preceded the close,
+even if checking tab membership finishes later. Neither message changes the
+clock bounds. Any event still ambiguous counts as the person's input.
+
+After a press, a refusal can still require a matching release. That release can
+trigger the page's click handler. A refusal with `input_dispatched: true` does
+not mean the click had no effect. Read the page before considering another click.
+
 Focus/blur, tab activation and window focus never count as interaction.
 Cursor movement alone
 (`pointermove`/`mousemove`) is not interaction and is neither observed nor attributed.
