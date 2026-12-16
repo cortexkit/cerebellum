@@ -1,3 +1,5 @@
+//! The capture owner keeps a temporary profile until the browser has closed.
+
 use super::*;
 
 /// What the throwaway profile's disposal found.

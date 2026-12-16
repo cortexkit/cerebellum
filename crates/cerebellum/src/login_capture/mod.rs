@@ -40,7 +40,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[path = "../browser_launch_service/capture_scratch.rs"]
 mod scratch;
 use scratch::{capture_cleanup_remedy, delete_recording, ResidueCause, RETAINED_SCRATCH_REMEDY};
 
