@@ -3195,6 +3195,9 @@ pub struct Planes {
     pub routes: Arc<RouteBindings>,
     pub browser: Arc<BrowserPlane>,
     pub(crate) browser_choice: browser_choice::BrowserChoice,
+    browser_timing: browser_choice::BrowserTiming,
+    #[cfg(test)]
+    browser_detection_for_test: Option<management_dispatch::browser_detect::TestDetector>,
     pub browser_config: Option<BrowserConfig>,
     #[cfg(test)]
     synthetic_browser_dispatch: bool,

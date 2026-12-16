@@ -194,6 +194,11 @@ fn management_surface() -> ProviderRole {
                  running browser; both are read again before anything is cleared.",
             ),
             (
+                crate::management::DETECT_BROWSER,
+                "Check whether the applied agent browser setting can find and verify Google Chrome \
+                 without launching it. Local Desktop operator only.",
+            ),
+            (
                 crate::management::REVOKE_ACCESS,
                 "Remove the calling agent's own standing browser access: every standing grant, \
                  or the one for origin. Only narrows, so it asks nobody.",
@@ -1158,6 +1163,7 @@ mod tests {
             .unwrap();
         for operation in phone_operations {
             let name = operation["name"].as_str().unwrap();
+            assert_ne!(name, crate::management::DETECT_BROWSER);
             assert!(
                 operations.iter().any(|operation| operation.name == name),
                 "Callosum declares {name}, which is not on the management surface"
@@ -1189,6 +1195,14 @@ mod tests {
             .iter()
             .map(|operation| operation.name.as_str())
             .collect();
+        let [detect] = operations
+            .iter()
+            .filter(|operation| operation.name == "browser.detect")
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected one browser.detect")
+        };
+        assert_eq!(detect.kind, ManagementOperationKind::Query);
         assert_eq!(
             advertised,
             vec![
@@ -1210,6 +1224,7 @@ mod tests {
                 crate::management::REBIND_PROFILE_ROOT,
                 crate::management::CAPTURE_LOGIN,
                 crate::management::CLEAR_LAUNCH_RECOVERY,
+                "browser.detect",
                 crate::management::REVOKE_ACCESS,
                 crate::management::REVOKE_GRANT,
                 crate::management::LIST_GRANTS,

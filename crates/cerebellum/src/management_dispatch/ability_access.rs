@@ -54,7 +54,11 @@ pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) 
         && (is_phone(facts.principal.as_ref())
             || serde_json::from_slice::<Value>(&frame.body)
                 .ok()
-                .is_some_and(|body| body["method"].as_str().is_some_and(is_operation)))
+                .is_some_and(|body| {
+                    body["method"].as_str().is_some_and(|method| {
+                        is_operation(method) || method == crate::management::DETECT_BROWSER
+                    })
+                }))
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +70,27 @@ enum Caller {
     AgentRun,
 }
 
+fn outside_agent_run(facts: &AcceptedBindFacts) -> bool {
+    facts.flow_id.is_none()
+        && facts.codemode_head.is_none()
+        && !facts
+            .scope
+            .as_ref()
+            .is_some_and(|s| s.attributes.flow_id.is_some())
+        && !facts.acts_as_agent
+        && !facts.agent_project_id_attested
+        && facts.call_mode == CallMode::Classic
+}
+
+pub(super) fn desktop_operator(facts: &AcceptedBindFacts) -> bool {
+    outside_agent_run(facts)
+        && facts.principal == Some(Principal::Direct)
+        && facts
+            .operator_app
+            .as_ref()
+            .is_some_and(|app| app.app == "alfonso-desktop")
+}
+
 fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
     // Use the same agent authority as `ability_use` without borrowing the
     // linked head's operator authority. `handle` checks the requested agent.
@@ -73,25 +98,14 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
         return (method == LIST && crate::ability_use::agent(facts).is_some())
             .then_some(Caller::AgentRun);
     }
-    if facts
-        .scope
-        .as_ref()
-        .is_some_and(|s| s.attributes.flow_id.is_some())
-        || facts.acts_as_agent
-        || facts.agent_project_id_attested
-        || facts.call_mode != CallMode::Classic
-    {
+    if desktop_operator(facts) {
+        return Some(Caller::Desktop);
+    }
+    if !outside_agent_run(facts) {
         return None;
     }
     let principal = facts.principal.as_ref();
-    if principal == Some(&Principal::Direct)
-        && facts
-            .operator_app
-            .as_ref()
-            .is_some_and(|app| app.app == "alfonso-desktop")
-    {
-        Some(Caller::Desktop)
-    } else if is_phone(principal) {
+    if is_phone(principal) {
         let production = facts.peer_build.as_deref() == Some("production");
         (method == LIST || (production && matches!(method, CHOICES | GRANT | REVOKE)))
             .then_some(Caller::Phone)
@@ -182,7 +196,7 @@ impl<'a> GrantParams<'a> {
     }
 }
 
-fn member<'a, T>(
+pub(super) fn member<'a, T>(
     object: &'a Map<String, Value>,
     key: &str,
     path: &str,
@@ -194,11 +208,11 @@ fn member<'a, T>(
     convert(value).ok_or_else(|| invalid(path, "wrong_type"))
 }
 
-fn pointer(parent: &str, member: &str) -> String {
+pub(super) fn pointer(parent: &str, member: &str) -> String {
     format!("{parent}/{}", member.replace('~', "~0").replace('/', "~1"))
 }
 
-fn invalid(field: impl AsRef<str>, reason: &str) -> Value {
+pub(super) fn invalid(field: impl AsRef<str>, reason: &str) -> Value {
     json!({"outcome": "invalid_request", "detail": {"field": field.as_ref(), "reason": reason}})
 }
 
@@ -340,7 +354,7 @@ fn surviving_ids(offer: &OfferedPicks, row: &GrantRow, version: &AbilityVersion)
     Value::Object(sections.collect())
 }
 
-fn refusal(outcome: &str) -> Value {
+pub(super) fn refusal(outcome: &str) -> Value {
     json!({"outcome": outcome})
 }
 

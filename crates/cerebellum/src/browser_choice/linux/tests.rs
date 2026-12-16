@@ -407,3 +407,34 @@ async fn linux_detection_keeps_disabled_off_without_needing_a_reader() {
         detection::Detection::Off,
     );
 }
+
+#[test]
+fn alternate_chrome_channels_do_not_turn_failed_stable_inspection_into_absence() {
+    for channel in ["beta", "unstable"] {
+        let scratch = Scratch::new();
+        let image = scratch
+            .0
+            .join(format!("opt/google/chrome-{channel}/chrome"));
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+        fs::write(&image, VERSION_A).unwrap();
+        fs::set_permissions(&image, Permissions::from_mode(0o755)).unwrap();
+        for (rpm, expected) in [
+            (
+                Ok(RpmChromeStableStatus::NotInstalled),
+                ResolutionFailure::NotInstalled,
+            ),
+            (
+                Err(Refusal::AppIdentityUnproven),
+                ResolutionFailure::Unverified,
+            ),
+        ] {
+            assert_missing(
+                &scratch.0,
+                DPKG_CHROME,
+                Ok(DpkgPackageStatus::NotInstalled),
+                Some(rpm),
+                expected,
+            );
+        }
+    }
+}

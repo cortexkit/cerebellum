@@ -354,9 +354,15 @@ pub(crate) fn construct(
 
 impl BrowserConstruction {
     pub(crate) fn capture(&self) -> Arc<login_capture::CaptureModule> {
+        let capture = |env| {
+            Arc::new(
+                login_capture::CaptureModule::new(env)
+                    .with_browser_off(matches!(self.choice, BrowserChoice::Disabled)),
+            )
+        };
         #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
         if let Some(env) = &self.capture_env {
-            return Arc::new(login_capture::CaptureModule::new(env.clone()));
+            return capture(env.clone());
         }
         let deadline = self
             .config
@@ -371,7 +377,7 @@ impl BrowserConstruction {
         );
         #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
         let env = login_capture::CaptureEnv::production(deadline);
-        Arc::new(login_capture::CaptureModule::new(env))
+        capture(env)
     }
 
     pub(crate) fn attach_launcher(

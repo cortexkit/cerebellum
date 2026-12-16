@@ -168,6 +168,41 @@ fn wrong_machine_publisher(image: &HeldExecutable) -> SignatureStatus {
 }
 
 #[test]
+fn alternate_chrome_channels_do_not_mask_an_unreadable_stable_image() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for channel in ["Beta", "Dev"] {
+        let fixture = Fixture::new();
+        let native = native_pe_machine().unwrap();
+        install_header(
+            &fixture.0.join(format!(
+                r"machine\Google\Chrome {channel}\Application\chrome.exe"
+            )),
+            native,
+        );
+        let roots = fixture
+            .roots()
+            .with_signature_reading(|_| signature_reading("Google LLC"));
+        assert!(matches!(
+            resolve(&roots, BrowserProduct::ChromeStable),
+            Err(ResolutionFailure::NotInstalled)
+        ));
+        let stable = fixture.machine_image();
+        install_header(&stable, native);
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(stable)
+            .unwrap();
+        assert!(matches!(
+            resolve(&roots, BrowserProduct::ChromeStable),
+            Err(ResolutionFailure::Unverified)
+        ));
+    }
+}
+
+#[test]
 fn windows_wrong_signer_and_unsigned_images_are_unverified_without_fallthrough() {
     let fixture = Fixture::new();
     let machine = fixture.machine_image();
@@ -430,15 +465,17 @@ async fn windows_explicit_fixture_uses_its_path_without_automatic_resolution() {
 #[tokio::test]
 async fn windows_automatic_control_and_capture_each_resolve_pathless_once() {
     use crate::login_capture::test_support::{fixture as vault_fixture, SharedFakeVault};
+    use crate::management_dispatch::browser_detect::tests as detection;
     use crate::tests::{bind_identity_for_test, capture_initial_reply, ScriptedConsent};
     let _serial = SERVICE_TESTS.lock().await;
     let fixture = Fixture::new();
     let reads = Arc::new(AtomicUsize::new(0));
-    let (planes, service, trace) = service_fixture(
+    let roots = fixture
+        .roots()
+        .with_signature_reading(wrong_machine_publisher);
+    let (mut planes, service, trace) = service_fixture(
         &fixture.0,
-        fixture
-            .roots()
-            .with_signature_reading(wrong_machine_publisher),
+        roots.clone(),
         automatic_choice(),
         AutomaticHooks {
             before_discovery: Some(Arc::new({
@@ -451,13 +488,33 @@ async fn windows_automatic_control_and_capture_each_resolve_pathless_once() {
         },
         Some(true),
     );
+    let detector_roots = fixture
+        .roots()
+        .with_signature_reading(|_| signature_reading("Google LLC"));
+    planes
+        .routes
+        .insert(detection::CHANNEL, 1, detection::desktop());
+    detection::inject(&mut planes, true, move |product, _| {
+        let candidate = detector_roots.clone();
+        resolve(&candidate, product).map(drop)
+    });
+    assert_eq!(
+        detection::body(&detection::query_reply(&planes).await),
+        detection::status("not_installed")
+    );
+    let native = native_pe_machine().unwrap();
+    install_header(&fixture.machine_image(), native);
+    assert_eq!(
+        detection::body(&detection::query_reply(&planes).await),
+        detection::status("detected")
+    );
+    fs::remove_file(fixture.machine_image()).unwrap();
     let launch = planes.launch_service.as_ref().unwrap();
     assert_eq!(
         launch.launch(&accepted(), "attempt").err(),
         Some(json!({"outcome":"executable_missing"}))
     );
     assert_eq!(reads.load(Ordering::SeqCst), 1);
-    let native = native_pe_machine().unwrap();
     install_header(&fixture.machine_image(), native);
     install_header(&fixture.user_image(), native);
     assert_eq!(
@@ -465,6 +522,13 @@ async fn windows_automatic_control_and_capture_each_resolve_pathless_once() {
         Some(json!({"outcome":"identity_unverifiable", "reason_code":"executable_probe_failed"})),
     );
     assert_eq!(reads.load(Ordering::SeqCst), 2);
+    detection::inject(&mut planes, true, move |product, _| {
+        resolve(&roots, product).map(drop)
+    });
+    assert_eq!(
+        detection::body(&detection::query_reply(&planes).await),
+        detection::status("unverified")
+    );
 
     let consent = ScriptedConsent::new();
     consent

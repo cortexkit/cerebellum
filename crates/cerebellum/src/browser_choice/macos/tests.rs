@@ -187,6 +187,39 @@ impl BundleEvidence for FakeEvidence {
     }
 }
 
+#[test]
+fn alternate_chrome_bundles_do_not_mask_an_unreadable_stable_bundle() {
+    for channel in ["Beta", "Dev"] {
+        let fixture = Fixture::new();
+        let machine = fixture.machine();
+        let stable = Fixture::install(&machine);
+        fs::rename(
+            &stable,
+            machine.join(format!("Google Chrome {channel}.app")),
+        )
+        .unwrap();
+        let fake = FakeEvidence {
+            home: fixture.home(),
+            console: Ok(Some(OWN_UID)),
+            effective: OWN_UID,
+            read_fixture_files: true,
+            reading: Reading::Approved(VERSION_A),
+            calls: Arc::default(),
+        };
+        assert_eq!(
+            resolve_with(&fake, &machine, budget()).unwrap_err(),
+            ResolutionFailure::NotInstalled
+        );
+        // A loop makes the Stable source unreadable without relying on the
+        // fixture runner's permissions or whether it runs as root.
+        symlink(&stable, &stable).unwrap();
+        assert_eq!(
+            resolve_with(&fake, &machine, budget()).unwrap_err(),
+            ResolutionFailure::Unverified
+        );
+    }
+}
+
 #[tokio::test]
 async fn installed_bundle_selection_detection_and_preflight_share_the_same_evidence() {
     let fixture = Fixture::new();

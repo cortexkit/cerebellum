@@ -84,6 +84,24 @@ pub(crate) struct Hooks {
 }
 
 #[cfg(test)]
+impl Hooks {
+    pub(crate) fn report_absence_before_profile_setup() -> Self {
+        Self {
+            // If a reader actually starts, it must differ from the refusal
+            // produced when the worker pool has no room to start one.
+            resolve: Some(std::sync::Arc::new(|_, _| {
+                Err(ResolutionFailure::NotInstalled)
+            })),
+            acquired: Some(std::sync::Arc::new(|_, _, _, _| {
+                panic!("a launch without an executable must not acquire a profile")
+            })),
+            journal: Some(cerebellum_core::journal::InMemoryJournalStorage::new()),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
 type TestProfileObserver = dyn Fn(bool, &Path, &Path, &str) + Send + Sync;
 
 pub(super) struct Attempt<'a> {
