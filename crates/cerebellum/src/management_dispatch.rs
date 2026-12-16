@@ -294,7 +294,7 @@ pub(super) async fn handle_management_request_observed(
         ))
         .await;
     }
-    if ability_access::is_phone(facts.principal.as_ref()) {
+    if ability_access::is_paired_device(facts) {
         return send_route_error(
             writer,
             ver,
