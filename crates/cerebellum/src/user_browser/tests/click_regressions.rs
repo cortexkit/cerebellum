@@ -174,6 +174,7 @@ async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
         Some(24),
         Some(25),
         Some(26),
+        Some(27),
         None,
     ] {
         fixture.state.lock().unwrap().extension_revision = Some(found);
