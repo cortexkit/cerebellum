@@ -61,10 +61,8 @@ impl Install {
 }
 
 #[cfg(target_os = "macos")]
-fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
+fn prime_backup_service() {
     use crate::browser_crash_reports::{CrashReportDirectory, Tmutil};
-    use sha2::{Digest, Sha256};
-    use std::{os::unix::fs::OpenOptionsExt, process::Stdio};
 
     // On a fresh test VM, the first Time Machine query can outlast the
     // launch check and stop the test before it reaches the suspended child.
@@ -77,6 +75,12 @@ fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
             .remove()
             .expect("remove the backup check fixture");
     });
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
+    use sha2::{Digest, Sha256};
+    use std::{os::unix::fs::OpenOptionsExt, process::Stdio};
 
     let bundle = path.join("Fixture.app/Contents");
     fs::create_dir_all(bundle.join("MacOS")).unwrap();
@@ -257,6 +261,8 @@ struct ServiceFixture {
 
 impl ServiceFixture {
     fn new(replacement_is_byte_identical: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        prime_backup_service();
         Self {
             install: Arc::new(Install::new(replacement_is_byte_identical)),
             effects: Arc::new(Effects::default()),
