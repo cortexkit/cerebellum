@@ -1,3 +1,5 @@
+mod paired_recordings;
+
 use super::*;
 use crate::call_context::CALL_DEADLINE;
 use crate::management_dispatch::handle_management_request;

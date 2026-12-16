@@ -419,16 +419,23 @@ impl PairedBind {
     /// absent, as the protocol specifies. An app carrying any build stamp, a
     /// route carrying an operator app or a session scope, or a harness of any
     /// other shape is refused rather than read as some weaker device.
+    ///
+    /// `peer` is the result of [`Self::peer_stamps`]; `None` means the stamps
+    /// could not be read strictly, which refuses a Callosum bind rather than
+    /// reading it as a device without stamps.
     pub fn classify(
         principal: &Option<Principal>,
         identity: &BindIdentity,
-        peer: &subc_protocol::peer::RouteBindPeer,
+        peer: Option<&subc_protocol::peer::RouteBindPeer>,
         scope: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Self {
         if !matches!(principal, Some(Principal::Reserved { module_id }) if module_id == PAIRED_DEVICE_CARRIER)
         {
             return Self::NotPaired;
         }
+        let Some(peer) = peer else {
+            return Self::Refused;
+        };
         if scope.is_some() || peer.operator_app.is_some() {
             return Self::Refused;
         }
@@ -451,6 +458,28 @@ impl PairedBind {
         } else {
             Self::Refused
         }
+    }
+
+    /// Read the daemon's peer stamps from a `route.bind` body strictly.
+    ///
+    /// A paired desktop app has its own harness and no phone build stamp.
+    /// A malformed stamp must never satisfy that absence check.
+    /// `None` when the body is not a JSON object, when a stamp has the wrong
+    /// type or appears twice, or when a stamp is present as `null`: the daemon
+    /// omits a stamp it does not send and never sends `null`. A key that is
+    /// simply missing still reads as absent.
+    pub fn peer_stamps(body: &[u8]) -> Option<subc_protocol::peer::RouteBindPeer> {
+        const STAMPS: [&str; 4] = ["observed_peer", "operator_app", "caller", "peer_build"];
+        let fields: serde_json::Map<String, Value> = serde_json::from_slice(body).ok()?;
+        if STAMPS
+            .iter()
+            .any(|key| fields.get(*key).is_some_and(Value::is_null))
+        {
+            return None;
+        }
+        // The typed decode refuses a wrong type or a repeated stamp; the map
+        // above keeps only one of two repeated keys and cannot see them.
+        serde_json::from_slice(body).ok()
     }
 
     /// The classified device, if the bind names one.
@@ -2193,7 +2222,12 @@ mod tests {
         let development = RouteBindPeer::new().with_peer_build(Some("development".into()));
         let bare = RouteBindPeer::new();
         let classify = |principal: &Option<Principal>, harness: &str, peer: &RouteBindPeer| {
-            PairedBind::classify(principal, &BindIdentity::new(harness, "s"), peer, None)
+            PairedBind::classify(
+                principal,
+                &BindIdentity::new(harness, "s"),
+                Some(peer),
+                None,
+            )
         };
         let device = PairedBind::Device;
         for (harness, peer, expected) in [
@@ -2248,10 +2282,43 @@ mod tests {
             1,
             subc_protocol::scope::ScopeKind::Head,
         );
-        let identity = BindIdentity::new(PHONE, "s");
+        let identity = BindIdentity::new(APP, "s");
         assert_eq!(
-            PairedBind::classify(&callosum, &identity, &production, Some(&scope)),
+            PairedBind::classify(&callosum, &identity, Some(&bare), Some(&scope)),
             PairedBind::Refused
         );
+        // Unreadable stamps refuse a Callosum bind and change nothing for others.
+        assert_eq!(
+            PairedBind::classify(&callosum, &identity, None, None),
+            PairedBind::Refused
+        );
+        assert_eq!(
+            PairedBind::classify(&Some(Principal::Direct), &identity, None, None),
+            PairedBind::NotPaired
+        );
+    }
+
+    #[test]
+    fn peer_stamps_read_missing_keys_as_absent_and_refuse_null_bad_types_and_repeats() {
+        let read = |body: &str| PairedBind::peer_stamps(body.as_bytes());
+        let empty = read(r#"{"op":"route.bind"}"#).unwrap();
+        assert!(empty.peer_build.is_none() && empty.operator_app.is_none());
+        let stamped = read(r#"{"op":"route.bind","peer_build":"production"}"#).unwrap();
+        assert_eq!(stamped.peer_build.as_deref(), Some("production"));
+        for body in [
+            r#"{"peer_build":null}"#,
+            r#"{"operator_app":null}"#,
+            r#"{"observed_peer":null}"#,
+            r#"{"caller":null}"#,
+            r#"{"peer_build":5}"#,
+            r#"{"peer_build":["production"]}"#,
+            r#"{"operator_app":"alfonso-desktop"}"#,
+            r#"{"peer_build":"production","peer_build":"production"}"#,
+            r#"{"peer_build":"development","peer_build":"production"}"#,
+            "[]",
+            "not json",
+        ] {
+            assert!(read(body).is_none(), "{body}");
+        }
     }
 }

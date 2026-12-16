@@ -200,6 +200,7 @@ async fn only_the_exact_fingerprint_grammar_binds() {
     }
     for harness in [
         format!("fed-computer:{hex}"),
+        format!("fed-sim:{hex}"),
         format!("fed-simulator:{hex}"),
         hex.to_owned(),
         "test".to_owned(),
@@ -276,6 +277,13 @@ async fn stamps_scope_and_surface_decide_what_a_device_bind_admits() {
     for harness in [PHONE_HARNESS, APP_HARNESS] {
         let stamps = RouteBindPeer::new().with_operator_app(desktop_app.clone());
         assert_refused(&f, bind_device(&f, harness, stamps).await, "operator app");
+        // The stamps each device binds with when valid, so the scope or the
+        // surface alone decides each refusal below.
+        let valid = if harness == APP_HARNESS {
+            RouteBindPeer::new()
+        } else {
+            production()
+        };
         let scope = ScopeStamp::new(callosum(), "settings", 1, ScopeKind::Head);
         let identity = BindIdentity::new(harness, "settings");
         let reply = bind_as(
@@ -283,7 +291,7 @@ async fn stamps_scope_and_surface_decide_what_a_device_bind_admits() {
             Some(callosum()),
             identity,
             target(),
-            production(),
+            valid.clone(),
             Some(scope),
         )
         .await;
@@ -292,15 +300,7 @@ async fn stamps_scope_and_surface_decide_what_a_device_bind_admits() {
         let tools = RouteTarget::ToolProvider {
             module_id: "cerebellum".into(),
         };
-        let reply = bind_as(
-            &f.planes,
-            Some(callosum()),
-            identity,
-            tools,
-            production(),
-            None,
-        )
-        .await;
+        let reply = bind_as(&f.planes, Some(callosum()), identity, tools, valid, None).await;
         assert_refused(&f, reply, "tool route");
     }
     // A phone without the daemon's production stamp may only read access.
@@ -420,5 +420,103 @@ async fn a_stopped_or_closed_route_never_approves_a_pending_grant() {
             assert_no_effect(&f, ABILITY);
             assert_eq!(f.planes.routes.get(19, 1).is_none(), close, "{harness}");
         }
+    }
+}
+
+/// A `route.bind` body for channel 19, epoch 1 on the management surface, as
+/// the daemon encodes it, with `extra` JSON members appended as raw text so a
+/// test can send a member twice or with a type the typed encoder cannot write.
+fn raw_bind_body(
+    principal: Principal,
+    harness: &str,
+    stamps: RouteBindPeer,
+    extra: &str,
+) -> Vec<u8> {
+    let bind = ModuleControlRequest::RouteBind {
+        principal: Some(principal),
+        target: target(),
+        route_channel: 19,
+        epoch: 1,
+        identity: BindIdentity::new(harness, "settings"),
+        admission_facts: None,
+        consumer_capabilities: None,
+        scope: None,
+        role_versions: None,
+        call_mode: None,
+    };
+    let mut body = encode_route_bind(&bind, &stamps).unwrap();
+    if !extra.is_empty() {
+        assert_eq!(body.pop(), Some(b'}'));
+        body.extend_from_slice(format!(",{extra}}}").as_bytes());
+    }
+    body
+}
+
+async fn bind_raw(f: &Fixture, body: Vec<u8>) -> (FrameType, Value) {
+    let frame = Frame::build(FrameType::Request, crate::control_flags(), 0, 0, 3, body).unwrap();
+    exchange(&f.planes, frame).await
+}
+
+#[tokio::test]
+async fn null_mistyped_or_repeated_peer_stamps_refuse_both_paired_kinds() {
+    // Controls: the same raw path binds each device when its stamps are well formed.
+    for (harness, stamps, device) in [
+        (PHONE_HARNESS, production(), PairedDevice::ProductionPhone),
+        (
+            PHONE_HARNESS,
+            RouteBindPeer::new(),
+            PairedDevice::UnprovenPhone,
+        ),
+        (APP_HARNESS, RouteBindPeer::new(), PairedDevice::App),
+    ] {
+        let f = unbound();
+        let reply = bind_raw(&f, raw_bind_body(callosum(), harness, stamps, "")).await;
+        assert_bound(&f, reply, device);
+    }
+    let f = unbound();
+    for extra in [
+        // Present as null: the daemon omits an unsent stamp and never sends null.
+        r#""peer_build":null"#,
+        r#""operator_app":null"#,
+        r#""observed_peer":null"#,
+        r#""caller":null"#,
+        // The wrong type.
+        r#""peer_build":5"#,
+        r#""peer_build":true"#,
+        r#""peer_build":["production"]"#,
+        r#""peer_build":{}"#,
+        r#""operator_app":"alfonso-desktop""#,
+        r#""operator_app":5"#,
+        // Repeated. The control request decoder accepts these envelopes, as
+        // the `principal_denied` reply (not `unknown_control_op`) shows.
+        r#""peer_build":"production","peer_build":"production""#,
+        r#""peer_build":"development","peer_build":"production""#,
+    ] {
+        for harness in [PHONE_HARNESS, APP_HARNESS] {
+            let body = raw_bind_body(callosum(), harness, RouteBindPeer::new(), extra);
+            assert_refused(&f, bind_raw(&f, body).await, &format!("{harness} {extra}"));
+        }
+    }
+    assert_no_effect(&f, ABILITY);
+}
+
+#[tokio::test]
+async fn unreadable_peer_stamps_change_nothing_for_other_management_binds() {
+    // On a direct route null leaves the operator stamp intact, but a type
+    // error makes the entire set of peer facts unreadable.
+    for (extra, expected) in [
+        (r#""peer_build":null"#, json!({"result":{"state":"none"}})),
+        (r#""peer_build":5"#, refusal("operator_authority_required")),
+    ] {
+        let f = unbound();
+        let stamps =
+            RouteBindPeer::new().with_operator_app(Some(OperatorApp::new("alfonso-desktop", 42)));
+        let body = raw_bind_body(Principal::Direct, PHONE_HARNESS, stamps, extra);
+        let (ty, reply) = bind_raw(&f, body).await;
+        assert_eq!(ty, FrameType::Response, "{extra}: {reply}");
+        let route = f.planes.routes.get(19, 1).unwrap();
+        assert_eq!(route.paired_device, None);
+        assert_eq!(route.peer_build, None, "{extra}");
+        assert_eq!(call(&f.planes, GET, params(GET)).await, expected, "{extra}");
     }
 }

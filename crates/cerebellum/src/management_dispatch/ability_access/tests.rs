@@ -224,7 +224,8 @@ async fn admission_matrix_is_applied_before_params_or_store_reads() {
     // even when facts carrying them reach the dispatcher.
     let mut legacy_phone = facts(principal("fed-phone:test"));
     legacy_phone.peer_build = Some("production".into());
-    // A paired kind on a route Callosum did not open admits nothing either.
+    // A paired kind on a route Callosum did not open adds no access: the row
+    // keeps exactly the principal's own reads and revoke.
     let mut foreign_device = facts(principal("prefrontal"));
     foreign_device.paired_device = Some(PairedDevice::App);
     let mut acting = desktop();

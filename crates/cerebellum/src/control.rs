@@ -210,17 +210,20 @@ pub(super) async fn handle_control_request(
             role_versions: _,
             call_mode,
         } => {
-            use cerebellum_core::identity::PairedBind;
+            use cerebellum_core::identity::{PairedBind, PAIRED_DEVICE_CARRIER};
             let surface = RouteSurface::from_target(&target);
-            // Daemon stamps outside the bind variant: the operator app and the
-            // attested phone build. Read once, before admission, because a
-            // paired device is classified from them.
-            let peer = serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body)
-                .unwrap_or_default();
-            // Only this module's management surface serves paired devices, and
-            // only their ability settings operations; see `ability_access::admit`.
+            // Only paired management routes distinguish an absent stamp from
+            // an unreadable one. Keep the extra check off ordinary tool binds.
+            let peer = if surface == RouteSurface::Management
+                && matches!(&principal, Some(subc_protocol::Principal::Reserved { module_id })
+                    if module_id == PAIRED_DEVICE_CARRIER)
+            {
+                PairedBind::peer_stamps(&frame.body)
+            } else {
+                serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body).ok()
+            };
             let paired = if surface == RouteSurface::Management {
-                PairedBind::classify(&principal, &identity, &peer, scope.as_ref())
+                PairedBind::classify(&principal, &identity, peer.as_ref(), scope.as_ref())
             } else {
                 PairedBind::NotPaired
             };
@@ -407,8 +410,10 @@ pub(super) async fn handle_control_request(
             // delegation. Retaining it also lets call records name the scope
             // and lets its owner withdraw calls when the scope is revoked.
             .with_scope(scope);
-            accepted_facts.operator_app = peer.operator_app;
-            accepted_facts.peer_build = peer.peer_build;
+            if let Some(peer) = peer {
+                accepted_facts.operator_app = peer.operator_app;
+                accepted_facts.peer_build = peer.peer_build;
+            }
             accepted_facts.paired_device = paired.device();
             accepted_facts.call_mode =
                 call_mode.unwrap_or(subc_protocol::call_mode::CallMode::Classic);
