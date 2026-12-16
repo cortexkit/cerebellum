@@ -11,6 +11,7 @@ use super::{
     MAX_MANIFEST_BYTES,
 };
 
+mod app_command_vectors;
 mod review;
 mod schema;
 
