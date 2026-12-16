@@ -11,6 +11,7 @@ use cerebellum_ability::{
     package::{builtin_manifest, parse_builtin, Package, PackageError},
     Platform,
 };
+use cerebellum_core::identity::{PairedBind, PairedDevice};
 use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
@@ -37,21 +38,28 @@ pub(crate) fn is_operation(method: &str) -> bool {
     matches!(method, CHOICES | GRANT | REVOKE | GET | LIST | GUIDES)
 }
 
-pub(crate) fn is_phone(principal: Option<&Principal>) -> bool {
-    matches!(principal, Some(Principal::Reserved { module_id })
-        if module_id.strip_prefix("fed-phone:").is_some_and(|id| !id.is_empty()))
+/// Whether Callosum opened this route for a paired phone or app. Such a route
+/// reaches only the ability settings operations `admit` allows it.
+pub(crate) fn is_paired_device(facts: &AcceptedBindFacts) -> bool {
+    facts.surface == RouteSurface::Management
+        && facts.paired_device.is_some()
+        && matches!(&facts.principal, Some(Principal::Reserved { module_id })
+            if module_id == cerebellum_core::identity::PAIRED_DEVICE_CARRIER)
 }
 
-pub(crate) fn bind_admitted(principal: &Option<Principal>, target: &RouteTarget) -> bool {
-    RouteSurface::from_target(target) == RouteSurface::Management && is_phone(principal.as_ref())
+/// A bind classified as a paired device is admitted to the management surface
+/// alone; it does not make the device a first-party caller and opens no other
+/// surface.
+pub(crate) fn bind_admitted(paired: PairedBind, target: &RouteTarget) -> bool {
+    RouteSurface::from_target(target) == RouteSurface::Management && paired.device().is_some()
 }
 
 /// Settings requests never settle conversation cards, so dispatch them before
-/// resolving a session or draining its consent answers. Also send phone routes
-/// to the management dispatcher before any other surface can handle them.
+/// resolving a session or draining its consent answers. Also send paired-device
+/// routes to the management dispatcher before any other surface can handle them.
 pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) -> bool {
     facts.surface == RouteSurface::Management
-        && (is_phone(facts.principal.as_ref())
+        && (is_paired_device(facts)
             || serde_json::from_slice::<Value>(&frame.body)
                 .ok()
                 .is_some_and(|body| body["method"].as_str().is_some_and(is_operation)))
@@ -60,7 +68,8 @@ pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) 
 #[derive(Clone, Copy)]
 enum Caller {
     Desktop,
-    Phone,
+    /// A paired phone or app relayed by Callosum.
+    Device,
     Prefrontal,
     /// A flow or codemode program run, which may list only its own agent's abilities.
     AgentRun,
@@ -91,10 +100,12 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
             .is_some_and(|app| app.app == "alfonso-desktop")
     {
         Some(Caller::Desktop)
-    } else if is_phone(principal) {
-        let production = facts.peer_build.as_deref() == Some("production");
-        (method == LIST || (production && matches!(method, CHOICES | GRANT | REVOKE)))
-            .then_some(Caller::Phone)
+    } else if let Some(device) = facts.paired_device.filter(|_| is_paired_device(facts)) {
+        // A production phone and a paired app may change access; a phone
+        // without the daemon's production stamp may only read it.
+        let changes = matches!(device, PairedDevice::ProductionPhone | PairedDevice::App);
+        (method == LIST || (changes && matches!(method, CHOICES | GRANT | REVOKE)))
+            .then_some(Caller::Device)
     } else if principal.is_some_and(cerebellum_core::principal::is_prefrontal)
         && matches!(method, REVOKE | GET | LIST | GUIDES)
     {
@@ -515,7 +526,7 @@ async fn dispatch(
     }
     let request = match caller {
         Caller::Desktop => PickRequest::DesktopChoices,
-        Caller::Phone => PickRequest::PhoneChoices,
+        Caller::Device => PickRequest::ChoicesWithoutSetup,
         Caller::Prefrontal | Caller::AgentRun => {
             unreachable!("prefrontal and agent runs are not admitted to choices")
         }

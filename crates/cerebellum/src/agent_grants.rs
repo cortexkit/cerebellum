@@ -1,8 +1,9 @@
 //! Agent-owned grants and their read-only legacy projection.
 //!
-//! Opening or listing never writes. The first mutation saves the entire legacy
+//! Opening or listing never writes. The first mutation saves the legacy
 //! projection and its change atomically; the presence of that file is the migration
-//! marker, even when it contains no rows. Legacy files are then ignored.
+//! marker, even when it contains no rows. Legacy files are then ignored. No save
+//! includes this computer's temporary website permissions: they live only in memory.
 
 pub(crate) mod browser_answer;
 mod enforcement;
@@ -37,6 +38,7 @@ use crate::browser_standing_grants::{StandingBrowserGrant, StandingSubject};
 
 mod app_approval_exceptions;
 use app_approval_exceptions::AppApprovalExceptions;
+pub(crate) use app_approval_exceptions::APP_APPROVAL_EXCEPTIONS_FORMAT;
 use website_lease::WebsiteLeases;
 
 pub const AGENT_GRANT_STORE_FILE: &str = "agent-grants.json";
@@ -586,7 +588,7 @@ impl AgentGrants {
         next.check()?;
         // Publish only after the durable write succeeds, so a failed mutation
         // neither changes enforcement nor marks a legacy projection migrated.
-        self.storage.save(&next)?;
+        self.save_without_temporary_websites(&mut next)?;
         let ready = enforcement::classification::prepare(
             self,
             state,
@@ -606,6 +608,55 @@ impl AgentGrants {
         self.changed
             .send_modify(|version| *version = version.wrapping_add(1));
         Ok(())
+    }
+
+    /// Save every row except this computer's temporary website permissions.
+    ///
+    /// Temporary website access lasts only as long as this process: its
+    /// deadline also depends on the suspend-inclusive clock, which a file
+    /// cannot carry. An older build reading the file checks only the wall
+    /// clock, so a saved temporary row would let it grant that access again
+    /// within the thirty minutes. The rows stay in memory so later answers for
+    /// the same identity can tell which answer is newer. Rows of other
+    /// computers are kept: they are inert here and belong to the computer
+    /// that wrote them. If this computer's identity is unknown, no temporary
+    /// website row can be shown to belong elsewhere. Write the file even when
+    /// nothing remains, so a temporary answer that replaced an Always grant
+    /// durably removes it, and the legacy stores are never read again.
+    fn save_without_temporary_websites(
+        &self,
+        state: &mut AgentGrantStoreState,
+    ) -> Result<(), AgentGrantStoreError> {
+        let machine = self.machine_uuid.as_deref();
+        let temporary = |row: &AgentGrant| {
+            row.temporary_website() && machine.is_none_or(|machine| machine == row.machine_uuid)
+        };
+        if !state.grants.iter().any(temporary) {
+            return self.storage.save(state);
+        }
+        let mut durable = AgentGrantStoreState {
+            version: state.version,
+            grants: Vec::with_capacity(state.grants.len()),
+        };
+        let mut held = Vec::new();
+        for (index, row) in state.grants.drain(..).enumerate() {
+            if temporary(&row) {
+                held.push((index, row));
+            } else {
+                durable.grants.push(row);
+            }
+        }
+        let saved = self.storage.save(&durable);
+        // Rebuild in the original allocation in one pass. Inserting each
+        // temporary row separately would keep shifting the permanent rows.
+        let mut remaining = durable.grants.into_iter();
+        for (index, row) in held {
+            let before = index - state.grants.len();
+            state.grants.extend(remaining.by_ref().take(before));
+            state.grants.push(row);
+        }
+        state.grants.extend(remaining);
+        saved
     }
 }
 

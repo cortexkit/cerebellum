@@ -916,12 +916,15 @@ async fn repeat_marks_write_only_when_new_or_an_hour_old() {
 #[derive(Default)]
 struct WriteGate {
     entered: tokio::sync::Notify,
+    writes: std::sync::atomic::AtomicUsize,
     open: std::sync::Mutex<bool>,
     released: std::sync::Condvar,
 }
 
 impl WriteGate {
     fn hold(&self) {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.entered.notify_one();
         let guard = self.open.lock().unwrap();
         drop(self.released.wait_while(guard, |open| !*open).unwrap());
@@ -1019,13 +1022,19 @@ async fn a_stuck_write_releases_the_reply_at_its_deadline_and_fails_closed() {
     assert_eq!(query(&planes, "unknown").await["private_content"], true);
     drop(release);
     tokio::time::resume();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !planes.private_content.write_idle() {
-            tokio::task::yield_now().await;
-        }
-    })
+    // Both reply deadlines have already been checked. The disk write can
+    // finish later; wait for its permit instead of timing a filesystem sync.
+    tokio::time::timeout(
+        crate::test_support::HANG_GUARD,
+        planes.private_content.wait_for_writer(),
+    )
     .await
-    .unwrap();
+    .expect("the released writer must return its permit");
+    assert_eq!(
+        gate.writes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the second reply must not start another write"
+    );
     assert_eq!(
         planes.private_content.health(),
         "unreadable",

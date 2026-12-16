@@ -24,6 +24,7 @@ use crate::browser::state_text::{self, Filters, RenderInput, Zoom};
 use crate::browser_standing_grants::{always_subject, RevokeTarget, StandingBrowserGrants};
 use crate::cingulate_client::card::{consent_request, CardKind};
 use crate::cingulate_client::desk::{Apply, ApplyFailed, Detach, Ending, InCall, RaisedCard};
+#[cfg(test)]
 use crate::cingulate_client::subject;
 use crate::cingulate_client::wire::Record;
 use crate::classification::{
@@ -1151,7 +1152,7 @@ fn site_hazard_words(hazard: &str) -> &'static str {
 
 /// Both site answers cover reversible changes even when a read raised the
 /// card. Lasting changes need a higher ceiling; hazards are granted separately.
-fn site_grant_tier(tier: u8) -> u8 {
+pub(crate) fn site_grant_tier(tier: u8) -> u8 {
     tier.max(authorization::MUTATE_REVERSIBLE)
 }
 
@@ -2351,7 +2352,6 @@ impl Context<'_> {
             CONSENT_DEADLINE,
             crate::call_context::current_call_key().as_deref(),
             None,
-            None,
         )
         .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?
         .with_device_check(approvals.device_check);
@@ -2372,15 +2372,14 @@ impl Context<'_> {
             .check_device_presence(approvals.device_check)
             .map_err(|ending| consent_unavailable(&ending))?;
         let grant_ids = session.delivered_grant_ids(&card);
-        let mut subject = format!(
-            "{}:demand={}",
-            subject::user_browser_site(origin),
-            json!([severity.tier, grant.hazards])
-        );
-        if choices.first().is_some_and(|choice| choice.all_sites()) {
-            subject.push_str(":all_sites=true");
-        }
-        let subject = subject::with_device_check(subject, approvals.device_check);
+        let subject = crate::permission_cards::website_subject::chrome_demand(
+            origin,
+            severity,
+            &grant.hazards,
+            &grant_ids,
+            approvals.device_check,
+        )
+        .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?;
         if self
             .planes
             .consent

@@ -329,14 +329,14 @@ async fn prefrontal_head_offers_thirty_minutes_on_loopback_and_public_origins() 
         );
     }
     assert_eq!(rows(&fixture).len(), 2);
+    // The answers were saved, but temporary website rows stay only in memory.
     assert_eq!(
         FilesystemAgentGrantStorage::new(&path)
             .load()
             .unwrap()
             .unwrap()
-            .grants
-            .len(),
-        2
+            .grants,
+        Vec::new()
     );
     let restarted = open();
     assert!(restarted
@@ -645,8 +645,13 @@ async fn apply_detached_site_answer(
     // The observer may be replaced while consent is detached. The retry's new
     // read, not a pre-card observation, must authorize the following input.
     fixture.state.lock().unwrap().observer_continuity += 1;
+    let answered_at = fixture.planes.management.agent_grants().now_ms();
+    let answer = super::website_reader::answer("el_late_site", choice, Some(answered_at));
     script
-        .then(wire::CONSENT_ANSWERS, Reply::Result(json!({"records":[{"elicitation_id":"el_late_site","state":"answered","answered_choice_id":choice}],"cursor":1})))
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({"records":[answer],"cursor":1})),
+        )
         .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     // Status does not retry the original demand. Its admitted-call drain must
     // nevertheless make the durable answer available to subsequent actions.

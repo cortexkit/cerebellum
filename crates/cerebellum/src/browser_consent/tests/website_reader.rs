@@ -262,7 +262,6 @@ async fn the_same_site_in_both_browsers_has_independent_answer_order() {
         Duration::from_secs(60),
         None,
         None,
-        None,
     )
     .unwrap();
     fixture.raised("chrome");
@@ -574,4 +573,48 @@ async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
         .unwrap()
         .is_live());
     assert!(store.authorize(&rows[0].holder, demand(private)).is_none());
+}
+
+#[tokio::test]
+async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
+    for (origin, saved) in [
+        (
+            "https://shop.example.org.",
+            GrantSubject::Origin("https://shop.example.org.".into()),
+        ),
+        (
+            "https://shop.example.org",
+            GrantSubject::Domain("example.org".into()),
+        ),
+    ] {
+        let fixture = Fixture::new(false);
+        fixture
+            .file("always", &[origin], Browse, &[OriginAlways])
+            .await;
+        fixture.clock.advance_ms(5);
+        fixture
+            .feed(vec![answer("always", OriginAlways, 104)])
+            .await;
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), 1, "{origin}");
+        assert_eq!(rows[0].subject, saved, "{origin}");
+        assert_eq!(rows[0].expires_at_ms, None);
+        authorization::with_standing_caller(
+            Some(StandingCaller {
+                holder: rows[0].holder.clone(),
+            }),
+            async {
+                let grants = fixture.planes.management.browser_grants();
+                let grants = grants.lock().await;
+                // The page that produced the card is covered.
+                let read = grants.authorize_document(
+                    AuthorizationRequest::snapshot("conv", "read", "browser-tests"),
+                    origin,
+                    false,
+                );
+                assert!(read.is_ok(), "{origin}: {:?}", read.as_ref().err());
+            },
+        )
+        .await;
+    }
 }

@@ -272,6 +272,7 @@ start_parallel_phase "scripts/lib/format-floor-gate.test.sh" scripts/lib/format-
 start_parallel_phase "scripts/watch-ci.test.sh" scripts/watch-ci.test.sh
 start_parallel_phase "scripts/install-extension.test.sh" scripts/install-extension.test.sh
 start_parallel_phase "Linux release glibc floor" bash scripts/release/check-glibc.test.sh
+start_parallel_phase "release manifest format ceilings" bash scripts/release/verify-assets.test.sh
 wait_parallel_phases
 
 # Mach-O linking and ad-hoc signing require macOS. Keep this phase separate

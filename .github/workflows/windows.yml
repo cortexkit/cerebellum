@@ -240,7 +240,8 @@ jobs:
           exit 0
 
   # The six handoff configurations rebuild the library for each set of keys.
-  # They use a disconnected bridge, so they can run alongside the Chrome tests.
+  # They check which calls the module admits without connecting to Chrome,
+  # so they can run alongside the tests that launch the browser.
   windows-handoff:
     name: Windows tab handoff (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}

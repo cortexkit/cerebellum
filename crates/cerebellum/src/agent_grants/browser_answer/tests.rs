@@ -558,7 +558,15 @@ fn failed_replacement_and_unrelated_save_leave_existing_website_deadlines_unchan
         Err(AgentGrantStoreError::WriteFailed { .. })
     ));
     assert!(selected.is_live() && untouched.is_live());
-    assert_eq!(storage.load().unwrap().unwrap().grants[0], *selected.row());
+    // Neither the first timed answer nor the failed one reached the file.
+    assert_eq!(storage.load().unwrap().unwrap().grants, Vec::new());
+    assert_eq!(
+        store
+            .browser_answer_row(&first.holder, &first.subject, BrowserTarget::UserBrowser)
+            .unwrap()
+            .as_ref(),
+        Some(selected.row())
+    );
 
     storage.fail_save.store(false, Ordering::Relaxed);
     let mut unrelated = row("https://third.example", "el-always");
@@ -574,9 +582,20 @@ fn failed_replacement_and_unrelated_save_leave_existing_website_deadlines_unchan
     let persisted = storage.load().unwrap().unwrap();
     assert!(
         ids.iter()
-            .all(|id| persisted.grants.iter().any(|row| row.id == *id)),
-        "inert rows are still exact ordering evidence"
+            .all(|id| persisted.grants.iter().all(|row| row.id != *id)),
+        "timed rows are never saved"
     );
+    for origin in [SITE, OTHER] {
+        let kept = store
+            .browser_answer_row(
+                &first.holder,
+                &GrantSubject::Origin(origin.into()),
+                BrowserTarget::UserBrowser,
+            )
+            .unwrap()
+            .expect("inert rows are still exact ordering evidence in this process");
+        assert!(ids.contains(&kept.id));
+    }
 }
 
 #[test]

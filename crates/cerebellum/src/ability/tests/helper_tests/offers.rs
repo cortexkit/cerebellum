@@ -274,7 +274,7 @@ async fn only_attended_calls_and_desktop_choices_may_run_setup() {
     for mode in [
         PickRequest::AttendedCall,
         PickRequest::DesktopChoices,
-        PickRequest::PhoneChoices,
+        PickRequest::ChoicesWithoutSetup,
         PickRequest::Grant,
     ] {
         let (planes, fake) = fixture_helper(Config {
@@ -301,7 +301,7 @@ async fn only_attended_calls_and_desktop_choices_may_run_setup() {
                     ["status", "setup", "proceed", "status", "choices"]
                 );
             }
-            PickRequest::PhoneChoices | PickRequest::Grant => {
+            PickRequest::ChoicesWithoutSetup | PickRequest::Grant => {
                 let error = result.unwrap_err();
                 assert_eq!(
                     error,
