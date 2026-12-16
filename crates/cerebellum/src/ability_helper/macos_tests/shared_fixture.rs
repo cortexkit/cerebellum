@@ -147,16 +147,12 @@ pub(crate) fn copy_bounded(from: &Path, to: &Path) {
 /// Launcher fixture that starts the named peer child below in a copy of the
 /// running test executable.
 pub(crate) fn fixture(child: &str) -> Fixture {
+    let child = peer_test(child);
     Fixture {
-        arguments: [
-            "--ignored",
-            "--exact",
-            &peer_test(child),
-            "--test-threads=1",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect(),
+        arguments: ["--ignored", "--exact", child.as_str(), "--test-threads=1"]
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
         requirement: Some(Ok(designated_requirement(std::process::id()))),
         ..Default::default()
     }
