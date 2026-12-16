@@ -1,6 +1,10 @@
 use super::{fixture::attended::Window, handoff::Foreground, Duration, Instant, Result, Run};
-use crate::input_cues::{Cue, MANUAL};
-use cerebellum_computer::platform::windows::attended_person_input::{AttendedWatch, Transitions};
+use crate::input_cues::{
+    poll, recover, return_step, Admission, Checkpoint, Confirmation, Cue, Desktop, Refusals, MANUAL,
+};
+use cerebellum_computer::platform::windows::attended_person_input::{
+    preflight, AttendedWatch, Preflight,
+};
 use std::thread;
 
 const HANDOFF: Duration = Duration::from_secs(90);
@@ -52,45 +56,86 @@ fn measure(run: &mut Run, window: &mut Window) -> Result<()> {
     run.failures += usize::from(!swallowed || errors != 0);
 
     let first = echo(&watch, window, None)?.ok_or("owned fixture heartbeat was not observed")?;
-    let before = watch.transitions();
-    window.show(Cue::Lock)?;
-    let lock_notified = wait(|| {
-        let after = watch.transitions();
-        Ok(after.locks > before.locks && after.unlocks > before.unlocks)
-    })?;
-    let after_lock = watch.transitions();
-    let recovered = echo(&watch, window, Some(Cue::LockReturn))?;
-    let restarted = recovered.is_some_and(|at| at > first);
-    transition_row(run, "lock_unlock", before, after_lock, restarted)?;
-    run.failures += usize::from(!lock_notified || !restarted);
-
-    let before = watch.transitions();
-    window.show(Cue::Uac)?;
-    let saw_secure_desktop =
-        wait(|| Ok(!cerebellum_windows::input_desktop_name().is_ok_and(|name| name == "Default")))?;
-    run.line(format_args!(
-        "raw_input uac secure_desktop_seen={saw_secure_desktop}"
-    ))?;
-    let desktop_notified =
-        wait(|| Ok(watch.transitions().desktop_switches > before.desktop_switches))?;
-    let after_uac = echo(&watch, window, Some(Cue::UacReturn))?;
-    let restarted = after_uac
-        .zip(recovered)
-        .is_some_and(|(after, before)| after > before);
-    transition_row(run, "uac", before, watch.transitions(), restarted)?;
-    run.failures += usize::from(!saw_secure_desktop || !desktop_notified || !restarted);
+    let recovered = checkpoint(run, &watch, window, Checkpoint::Lock, Some(first))?;
+    checkpoint(run, &watch, window, Checkpoint::Admin, recovered)?;
     Ok(())
 }
 
-fn wait(mut ready: impl FnMut() -> Result<bool>) -> Result<bool> {
-    let end = Instant::now() + HANDOFF;
-    while Instant::now() < end {
-        if ready()? {
-            return Ok(true);
-        }
-        thread::sleep(Duration::from_millis(25));
+fn checkpoint(
+    run: &mut Run,
+    watch: &AttendedWatch,
+    window: &mut Window,
+    checkpoint: Checkpoint,
+    previous_echo: Option<Instant>,
+) -> Result<Option<Instant>> {
+    let (cue, label) = match checkpoint {
+        Checkpoint::Lock => (Cue::Lock, "lock_unlock"),
+        Checkpoint::Admin => (Cue::Uac, "uac"),
+    };
+    let before = watch.transitions();
+    window.show(cue)?;
+    let mut refusals = Refusals::default();
+    let confirmation = wait_for(|| {
+        // Bracket admission with desktop reads. Unreadable or mismatched
+        // readings cannot confirm which kind of desktop hosted the refusal.
+        let before_desktop = desktop();
+        let admission = match preflight() {
+            Preflight::UnsafeDesktop => Admission::UnsafeDesktop,
+            Preflight::Elevated => Admission::Elevated,
+            Preflight::Allowed | Preflight::Changed | Preflight::UnreadableForeground => {
+                Admission::Unconfirmed
+            }
+        };
+        refusals.observe(before_desktop, admission, desktop());
+        let after = watch.transitions();
+        Ok(refusals.confirm(
+            checkpoint,
+            after.desktop_switches > before.desktop_switches,
+            after.locks > before.locks && after.unlocks > before.unlocks,
+        ))
+    })?;
+    let recovered = recover(confirmation, |cue| echo(watch, window, Some(cue)));
+    let restarted = recovered.as_ref().is_ok_and(|at| {
+        at.zip(previous_echo)
+            .is_some_and(|(after, before)| after > before)
+    });
+    let evidence = confirmation.map_or("unconfirmed", Confirmation::tag);
+    let after = watch.transitions();
+    run.line(format_args!(
+        "raw_input {label} evidence={evidence} unsafe_desktop_refusal={} elevated_default_refusal={} desktop_switches={} wts_locks={} wts_unlocks={} coverage_restarted={restarted}",
+        refusals.unsafe_desktop, refusals.elevated_default, after.desktop_switches - before.desktop_switches,
+        after.locks - before.locks, after.unlocks - before.unlocks,
+    ))?;
+    if confirmation.is_none() {
+        return Err(
+            format!("raw_input {label}: refusal evidence not confirmed before timeout").into(),
+        );
     }
-    Ok(false)
+    run.failures += usize::from(!restarted);
+    recovered
+}
+
+fn desktop() -> Desktop {
+    match cerebellum_windows::input_desktop_name() {
+        Ok(name) if name == "Default" => Desktop::Default,
+        Ok(name) if !name.is_empty() => Desktop::Other,
+        _ => Desktop::Unreadable,
+    }
+}
+
+fn wait(mut ready: impl FnMut() -> Result<bool>) -> Result<bool> {
+    Ok(wait_for(|| Ok(ready()?.then_some(())))?.is_some())
+}
+
+fn wait_for<T>(step: impl FnMut() -> Result<Option<T>>) -> Result<Option<T>> {
+    let end = Instant::now() + HANDOFF;
+    poll(
+        || Instant::now() < end,
+        step,
+        || {
+            thread::sleep(Duration::from_millis(25));
+        },
+    )
 }
 
 fn echo(
@@ -101,15 +146,18 @@ fn echo(
     let (hwnd, pid) = (window.number, window.pid());
     let needs_click = return_cue.is_some();
     if !wait(|| {
-        if !cerebellum_windows::input_desktop_name().is_ok_and(|name| name == "Default") {
-            return Ok(false);
+        let current = desktop();
+        let owned_foreground = || Foreground::observe().matches(hwnd, pid);
+        if !needs_click {
+            return Ok(current == Desktop::Default && owned_foreground());
         }
-        // Arm the return click only after the desktop is back. A click before
-        // the lock or secure prompt cannot confirm that coverage recovered.
-        if let Some(cue) = return_cue.take() {
-            window.show(cue)?;
-        }
-        Ok(Foreground::observe().matches(hwnd, pid) && (!needs_click || window.clicked()?))
+        return_step(
+            &mut return_cue,
+            current,
+            window,
+            |window, cue| Ok(window.show(cue)?),
+            |window| Ok(owned_foreground() && window.clicked()? && owned_foreground()),
+        )
     })? {
         if !needs_click || return_cue.is_some() {
             return Err("owned fixture did not return to the Default foreground".into());
@@ -117,16 +165,4 @@ fn echo(
         return Ok(None);
     }
     Ok(watch.echo_in_fixture(hwnd, pid))
-}
-
-fn transition_row(
-    run: &mut Run,
-    label: &str,
-    before: Transitions,
-    after: Transitions,
-    restarted: bool,
-) -> Result<()> {
-    run.line(format_args!("raw_input {label} desktop_switches={} wts_locks={} wts_unlocks={} coverage_restarted={restarted}",
-        after.desktop_switches - before.desktop_switches, after.locks - before.locks, after.unlocks - before.unlocks))?;
-    Ok(())
 }

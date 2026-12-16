@@ -99,10 +99,10 @@ impl Cue {
                 );
             }
             Self::Space => "3. Press Space once now",
-            Self::Lock => "4. Lock Windows, sign back in\r\nand click this window",
+            Self::Lock => "4. Lock Windows, then sign back in.\r\nWait for the return cue.",
             Self::LockReturn => "4. Signed back in?\r\nClick this window to continue",
-            Self::Uac => "5. Open an administrator prompt,\r\nchoose No and click this window",
-            Self::UacReturn => "5. Back from the prompt?\r\nClick this window to continue",
+            Self::Uac => "5. Focus the administrator window.\r\nIf prompted, choose No.",
+            Self::UacReturn => "5. Administrator check finished.\r\nClick this window to continue",
             Self::Done => "Done. Input test passed.\r\nClick this window to close",
             Self::Failed => "Input test failed.\r\nClick this window to close",
             Self::UiFailed => {
@@ -118,9 +118,262 @@ pub(super) fn seconds_left(elapsed: Duration) -> u64 {
     remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Desktop {
+    Default,
+    Other,
+    Unreadable,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Admission {
+    UnsafeDesktop,
+    Elevated,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Checkpoint {
+    Lock,
+    Admin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Confirmation {
+    LockUnsafeDesktop,
+    AdminSeparateDesktop,
+    AdminElevatedDefault,
+}
+
+impl Confirmation {
+    pub(super) fn tag(self) -> &'static str {
+        match self {
+            Self::LockUnsafeDesktop => "unsafe_desktop",
+            Self::AdminSeparateDesktop => "separate_desktop",
+            Self::AdminElevatedDefault => "elevated_default",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Refusals {
+    pub(super) unsafe_desktop: bool,
+    pub(super) elevated_default: bool,
+}
+
+impl Refusals {
+    pub(super) fn observe(&mut self, before: Desktop, admission: Admission, after: Desktop) {
+        match (before, admission, after) {
+            (Desktop::Other, Admission::UnsafeDesktop, Desktop::Other) => {
+                self.unsafe_desktop = true;
+            }
+            (Desktop::Default, Admission::Elevated, Desktop::Default) => {
+                self.elevated_default = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn confirm(
+        &self,
+        checkpoint: Checkpoint,
+        desktop_switched: bool,
+        lock_round_trip: bool,
+    ) -> Option<Confirmation> {
+        match checkpoint {
+            Checkpoint::Lock if self.unsafe_desktop && lock_round_trip => {
+                Some(Confirmation::LockUnsafeDesktop)
+            }
+            Checkpoint::Admin if self.elevated_default => Some(Confirmation::AdminElevatedDefault),
+            Checkpoint::Admin if self.unsafe_desktop && desktop_switched => {
+                Some(Confirmation::AdminSeparateDesktop)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn poll<T, E>(
+    mut before_deadline: impl FnMut() -> bool,
+    mut step: impl FnMut() -> Result<Option<T>, E>,
+    mut pause: impl FnMut(),
+) -> Result<Option<T>, E> {
+    while before_deadline() {
+        if let Some(value) = step()? {
+            return Ok(before_deadline().then_some(value));
+        }
+        pause();
+    }
+    Ok(None)
+}
+
+pub(super) fn recover<T, E>(
+    confirmation: Option<Confirmation>,
+    echo: impl FnOnce(Cue) -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    match confirmation {
+        Some(Confirmation::LockUnsafeDesktop) => echo(Cue::LockReturn),
+        Some(Confirmation::AdminSeparateDesktop | Confirmation::AdminElevatedDefault) => {
+            echo(Cue::UacReturn)
+        }
+        None => Ok(None),
+    }
+}
+
+pub(super) fn return_step<T, E>(
+    cue: &mut Option<Cue>,
+    desktop: Desktop,
+    fixture: &mut T,
+    arm: impl FnOnce(&mut T, Cue) -> Result<(), E>,
+    clicked_and_owned: impl FnOnce(&mut T) -> Result<bool, E>,
+) -> Result<bool, E> {
+    if desktop != Desktop::Default {
+        return Ok(false);
+    }
+    if let Some(cue) = cue.take() {
+        // Showing the return cue clears clicks recorded before the cue.
+        arm(fixture, cue)?;
+        return Ok(false);
+    }
+    clicked_and_owned(fixture)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn windows_desk_attended_vm_admin_needs_no_desktop_switch() {
+        // The administrator window takes focus on Default and produces no switch notification.
+        let tick = Cell::new(0);
+        let mut refusals = Refusals::default();
+        let confirmed = poll(
+            || tick.get() < 3,
+            || {
+                let admission = if tick.get() == 1 {
+                    Admission::Elevated
+                } else {
+                    Admission::Unconfirmed
+                };
+                refusals.observe(Desktop::Default, admission, Desktop::Default);
+                Ok::<_, io::Error>(refusals.confirm(Checkpoint::Admin, false, false))
+            },
+            || tick.set(tick.get() + 1),
+        )
+        .unwrap();
+        assert_eq!(confirmed.map(Confirmation::tag), Some("elevated_default"));
+        assert_eq!(tick.get(), 1, "confirmation must not wait for a switch");
+        assert_eq!(refusals.confirm(Checkpoint::Lock, true, true), None);
+    }
+
+    #[test]
+    fn windows_desk_attended_distinguishes_lock_and_separate_desktop_admin() {
+        let mut refusals = Refusals::default();
+        assert_eq!(refusals.confirm(Checkpoint::Lock, true, true), None);
+        assert_eq!(refusals.confirm(Checkpoint::Admin, true, true), None);
+        refusals.observe(Desktop::Other, Admission::UnsafeDesktop, Desktop::Other);
+        assert_eq!(refusals.confirm(Checkpoint::Lock, true, false), None);
+        assert_eq!(refusals.confirm(Checkpoint::Admin, false, true), None);
+
+        let lock = refusals.confirm(Checkpoint::Lock, false, true);
+        let admin = refusals.confirm(Checkpoint::Admin, true, false);
+        assert_eq!(lock.map(Confirmation::tag), Some("unsafe_desktop"));
+        assert_eq!(admin.map(Confirmation::tag), Some("separate_desktop"));
+        for (confirmed, expected_cue) in [(lock, Cue::LockReturn), (admin, Cue::UacReturn)] {
+            assert_eq!(
+                recover(confirmed, |cue| Ok::<_, io::Error>(Some(cue))).unwrap(),
+                Some(expected_cue)
+            );
+        }
+    }
+
+    #[test]
+    fn windows_desk_attended_unconfirmed_admin_times_out_without_arming_or_posting() {
+        use Admission::{Elevated, Unconfirmed, UnsafeDesktop};
+        use Desktop::{Default, Other, Unreadable};
+        let samples = [
+            (Default, Unconfirmed, Default), // Ordinary focus or unreadable foreground integrity.
+            (Unreadable, UnsafeDesktop, Unreadable),
+            (Other, Unconfirmed, Other),
+            (Default, UnsafeDesktop, Other),
+            (Other, Elevated, Default),
+            (Default, Elevated, Unreadable),
+        ];
+        let tick = Cell::new(0);
+        let mut refusals = Refusals::default();
+        let confirmed = poll(
+            || tick.get() < samples.len(),
+            || {
+                let (before, admission, after) = samples[tick.get()];
+                refusals.observe(before, admission, after);
+                Ok::<_, io::Error>(refusals.confirm(Checkpoint::Admin, true, true))
+            },
+            || tick.set(tick.get() + 1),
+        )
+        .unwrap();
+        assert_eq!(tick.get(), samples.len());
+        assert_eq!(confirmed, None);
+        assert_eq!(refusals.confirm(Checkpoint::Lock, true, true), None);
+        let posts = Cell::new(0);
+        assert_eq!(
+            recover::<(), io::Error>(confirmed, |_| {
+                // If armed, the operator's next click would allow an owned echo.
+                posts.set(posts.get() + 1);
+                Ok(Some(()))
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(posts.get(), 0, "a late click must not arm return or post");
+    }
+
+    #[test]
+    fn windows_desk_attended_evidence_read_finishing_at_deadline_is_too_late() {
+        let before_deadline = Cell::new(true);
+        assert_eq!(
+            poll(
+                || before_deadline.get(),
+                || {
+                    before_deadline.set(false);
+                    Ok::<_, io::Error>(Some(Confirmation::AdminElevatedDefault))
+                },
+                || panic!("evidence that arrived at the deadline must end the wait"),
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_desk_attended_return_requires_a_fresh_owned_click_on_default() {
+        let mut cue = Some(Cue::UacReturn);
+        // A click before the cue is cleared when the fixture displays it.
+        let mut fixture = (true, true); // clicked, owns foreground
+        let step = |cue: &mut Option<Cue>, desktop, fixture: &mut (bool, bool)| {
+            return_step(
+                cue,
+                desktop,
+                fixture,
+                |fixture: &mut (bool, bool), cue| {
+                    assert_eq!(cue, Cue::UacReturn);
+                    fixture.0 = false;
+                    Ok(())
+                },
+                |fixture| Ok::<_, io::Error>(fixture.0 && fixture.1),
+            )
+            .unwrap()
+        };
+        assert!(!step(&mut cue, Desktop::Other, &mut fixture));
+        assert!(!step(&mut cue, Desktop::Unreadable, &mut fixture));
+        assert_eq!(cue, Some(Cue::UacReturn));
+        assert!(!step(&mut cue, Desktop::Default, &mut fixture));
+        assert!(!step(&mut cue, Desktop::Default, &mut fixture));
+        fixture = (true, false);
+        assert!(!step(&mut cue, Desktop::Default, &mut fixture));
+        fixture = (true, true);
+        assert!(step(&mut cue, Desktop::Default, &mut fixture));
+    }
 
     #[test]
     fn windows_desk_attended_requires_one_short_titled_frame() {
@@ -171,10 +424,10 @@ mod tests {
                 "1. Click here to start",
                 "2. Type scratch text and move the mouse.\r\n12 seconds remaining",
                 "3. Press Space once now",
-                "4. Lock Windows, sign back in\r\nand click this window",
+                "4. Lock Windows, then sign back in.\r\nWait for the return cue.",
                 "4. Signed back in?\r\nClick this window to continue",
-                "5. Open an administrator prompt,\r\nchoose No and click this window",
-                "5. Back from the prompt?\r\nClick this window to continue",
+                "5. Focus the administrator window.\r\nIf prompted, choose No.",
+                "5. Administrator check finished.\r\nClick this window to continue",
                 "Done. Input test passed.\r\nClick this window to close",
             ]
         );
