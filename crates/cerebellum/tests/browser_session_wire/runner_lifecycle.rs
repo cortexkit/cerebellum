@@ -265,17 +265,22 @@ async fn bind_image_broker(planes: &Planes) {
     .await;
 }
 
-fn resolve_image(scope_ref: &str, handle: &str) -> Frame {
+fn resolve_image(stamp: &ScopeStamp, handle: &str) -> Frame {
+    let scope = ScopeParent::new(stamp.owner.clone(), &stamp.scope_ref, stamp.scope_epoch);
+    let mut params = json!({"scope":scope,"handle":handle});
+    if stamp.parent_state == Some(ParentState::Linked) {
+        params["parent_scope"] = json!(stamp
+            .parent
+            .as_ref()
+            .expect("a linked fixture has a parent"));
+    }
     Frame::build(
         FrameType::Request,
         cerebellum::control_flags(),
         BROKER,
         3,
         5,
-        serde_json::to_vec(
-            &json!({"method":"image.resolve", "params":{"scope_ref":scope_ref,"handle":handle}}),
-        )
-        .unwrap(),
+        serde_json::to_vec(&json!({"method":"image.resolve", "params":params})).unwrap(),
     )
     .unwrap()
 }
@@ -340,7 +345,7 @@ async fn replayed_screenshot_cannot_resolve_after_end_even_when_close_was_lost()
     let replayed = exchange(&planes, &writer, &mut output, screenshot(8)).await;
     assert_eq!(body(&replayed)["image_handle"], handle);
 
-    cerebellum::handle_frame_for_test(resolve_image("s-1", handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), handle), &writer, &planes)
         .await
         .unwrap();
     let query = describe_scope(&mut output, "s-1").await;
@@ -371,7 +376,7 @@ async fn live_linked_run_image_checks_the_capture_and_borrowed_head_epochs() {
     assert!(planes.scopes.control.connect(&writer));
     let handle = capture(&planes, RUN, RUN_SCOPE);
     for (status, binary) in [("live", true), ("ended", false)] {
-        cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
+        cerebellum::handle_frame_for_test(resolve_image(&run_stamp(1), &handle), &writer, &planes)
             .await
             .unwrap();
         let run = describe_scope(&mut output, RUN_SCOPE).await;
@@ -401,7 +406,7 @@ async fn live_linked_run_image_checks_the_capture_and_borrowed_head_epochs() {
         &planes,
         &writer,
         &mut output,
-        resolve_image(RUN_SCOPE, &handle),
+        resolve_image(&run_stamp(1), &handle),
     )
     .await;
     assert_eq!(
@@ -418,7 +423,7 @@ async fn unreadable_scope_answer_refuses_a_held_handle() {
     let handle = capture(&planes, HEAD, "s-1");
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
         .await
         .unwrap();
     let query = describe_scope(&mut output, "s-1").await;
@@ -446,7 +451,7 @@ async fn unanswered_scope_describe_refuses_a_held_handle() {
     let handle = capture(&planes, HEAD, "s-1");
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
         .await
         .unwrap();
     let _unanswered = describe_scope(&mut output, "s-1").await;
@@ -463,7 +468,7 @@ async fn an_epoch_advance_during_describe_cannot_authorize_the_old_handle() {
     let handle = capture(&planes, HEAD, "s-1");
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
         .await
         .unwrap();
     let query = describe_scope(&mut output, "s-1").await;
@@ -495,7 +500,7 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
     bind_image_broker(&planes).await;
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&run_stamp(1), &handle), &writer, &planes)
         .await
         .unwrap();
     for stamp in [run_stamp(1), chat_stamp()] {
@@ -547,7 +552,7 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
         &planes,
         &writer,
         &mut output,
-        resolve_image(RUN_SCOPE, &handle),
+        resolve_image(&run_stamp(1), &handle),
     )
     .await;
     assert!(
@@ -829,7 +834,7 @@ async fn a_live_answer_whose_stamp_has_expired_refuses_a_held_handle() {
     assert!(planes.scopes.control.connect(&writer));
     let past = cerebellum::wall_clock_ms_for_test() - 1;
     for (expires_at_ms, binary) in [(None, true), (Some(past), false)] {
-        cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+        cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
             .await
             .unwrap();
         let query = describe_scope(&mut output, "s-1").await;
@@ -871,7 +876,7 @@ async fn a_live_answer_without_the_exact_stamp_refuses_a_held_handle() {
         live_as(&other_ref),
         other_epoch,
     ] {
-        cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+        cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
             .await
             .unwrap();
         let query = describe_scope(&mut output, "s-1").await;
@@ -902,7 +907,7 @@ async fn a_run_bind_at_a_higher_epoch_refuses_an_in_flight_resolve_of_the_old_ru
     let handle = capture(&planes, RUN, RUN_SCOPE);
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&run_stamp(1), &handle), &writer, &planes)
         .await
         .unwrap();
     let run = describe_scope(&mut output, RUN_SCOPE).await;

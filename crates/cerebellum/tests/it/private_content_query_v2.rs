@@ -23,18 +23,23 @@ use std::sync::Arc;
 use cerebellum::browser::navigation::BrowserSnapshotObservation;
 use cerebellum::browser_config::BrowserConfig;
 use cerebellum::browser_session::*;
+use cerebellum::handle_tool_request_for_test_with_planes;
 use cerebellum::snapshot_store::{AxRecord, CommittedDocument, SnapshotKind};
-use cerebellum::{handle_frame_for_test, handle_tool_request_for_test_with_planes};
+use cerebellum::{handle_frame_for_test, handle_tool_request_for_test_with_existing_planes};
 use cerebellum::{JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::session::ModuleControlRequest;
-use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget};
+use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget};
+use tokio::sync::mpsc;
+
+use super::image_resolve_v2::{answer_scope_describe, live_scope, receive, scope_of};
 
 fn directory() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/vectors/private-content-query-v1")
+        .join("tests/vectors/private-content-query-v2")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -59,7 +64,7 @@ fn frame(frame: &Frame) -> Value {
 fn check(case: &str, state: &str, request: &Frame, reply: &Frame) {
     assert_eq!(reply.header.ty, FrameType::Response);
     let value = json!({
-        "contract": "private-content-query-v1", "case": case, "state": state,
+        "contract": "private-content-query-v2", "case": case, "state": state,
         "principal": "reserved:broca",
         "request": frame(request), "reply": frame(reply),
     });
@@ -217,7 +222,29 @@ impl SessionCleanup for Cleanup {
     }
 }
 
-/// Drives the real management handler for the three pinned cases and compares
+async fn query_reply(
+    planes: &Planes,
+    writer: &mpsc::Sender<Frame>,
+    output: &mut mpsc::Receiver<Frame>,
+    request: &Frame,
+    describes: &[(ScopeParent, Value)],
+) -> Frame {
+    handle_frame_for_test(request.clone(), writer, planes)
+        .await
+        .unwrap();
+    for (asked, answer) in describes {
+        answer_scope_describe(planes, writer, output, asked, answer.clone()).await;
+    }
+    let reply = receive(output).await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert_eq!(reply.header.channel, request.header.channel);
+    assert_eq!(reply.header.corr, request.header.corr);
+    assert!(!reply.header.flags.is_binary());
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+    reply
+}
+
+/// Drives the real management handler for the pinned cases and compares
 /// the exact request and reply bytes.
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
@@ -257,8 +284,26 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
         .await
         .unwrap();
     output.recv().await.unwrap();
-    let facts = planes.routes.accepted_bind_for_test(7, 1).unwrap();
-    let marked_scope = facts.identity.conversation_key.clone();
+    let mut facts = planes.routes.accepted_bind_for_test(7, 1).unwrap();
+    let head = ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "prefrontal".into(),
+        },
+        "test-session",
+        1,
+        ScopeKind::Head,
+    )
+    .with_owner_authorized(true)
+    .with_attributes(
+        ScopeAttributes::new()
+            .with_agent_id(Some(facts.identity.agent_project_id.clone()))
+            .with_delegates(true),
+    );
+    let marked_scope = scope_of(&head);
+    // Keep the synthetic browser route's profile and conversation; the stamp
+    // is the authority for attributing the content delivered on that route.
+    facts.scope = Some(head.clone());
+    planes.routes.insert_for_test(7, 1, facts.clone());
     signed_in
         .record(
             &facts.identity.agent_project_id,
@@ -310,7 +355,7 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
         .unwrap();
     // The snapshot carries page text while the profile holds login evidence,
     // so the reply path records a `signed_in_site` mark for this scope.
-    handle_tool_request_for_test_with_planes(
+    handle_tool_request_for_test_with_existing_planes(
         tool(json!({"action":"snapshot"}), 2),
         &writer,
         &planes,
@@ -324,6 +369,7 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
         .is_some_and(|text| !text.is_empty()));
 
     // Bind Broca's management route through the production control path.
+    assert!(planes.scopes.control.connect(&writer));
     let bind = ModuleControlRequest::RouteBind {
         route_channel: 9,
         epoch: 1,
@@ -369,11 +415,9 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
         )
     };
 
-    let request = query(11, json!({"scope_ref": marked_scope}));
-    handle_frame_for_test(request.clone(), &writer, &planes)
-        .await
-        .unwrap();
-    let reply = output.recv().await.unwrap();
+    let marked_proof = [(marked_scope.clone(), live_scope(&head))];
+    let request = query(11, json!({"scope": marked_scope}));
+    let reply = query_reply(&planes, &writer, &mut output, &request, &marked_proof).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&reply.body).unwrap(),
         json!({"private_content": true, "sources": ["signed_in_site"]})
@@ -385,11 +429,30 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
         &reply,
     );
 
-    let request = query(12, json!({"scope_ref": "unmarked-scope"}));
-    handle_frame_for_test(request.clone(), &writer, &planes)
-        .await
-        .unwrap();
-    let reply = output.recv().await.unwrap();
+    let flow = ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "basal".into(),
+        },
+        "flow/installation/first",
+        1,
+        ScopeKind::Ephemeral,
+    )
+    .with_owner_authorized(true)
+    .with_attributes(
+        ScopeAttributes::new()
+            .with_agent_id(Some("unmarked-flow-agent".into()))
+            .with_flow_id(Some("first".into())),
+    );
+    let flow_scope = scope_of(&flow);
+    let request = query(12, json!({"scope": flow_scope}));
+    let reply = query_reply(
+        &planes,
+        &writer,
+        &mut output,
+        &request,
+        &[(flow_scope, live_scope(&flow))],
+    )
+    .await;
     assert_eq!(
         serde_json::from_slice::<Value>(&reply.body).unwrap(),
         json!({"private_content": false, "sources": []})
@@ -401,16 +464,13 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
         &reply,
     );
 
-    // The first live call sent `owner` beside `scope_ref`: an unknown field is
-    // refused, naming it, and the refusal shape below is what callers pin.
+    // The tuple owns the owner field; an owner beside it is still an unknown
+    // parameter and must be rejected before the supervisor sees a lookup.
     let request = query(
         13,
-        json!({"scope_ref": marked_scope, "owner": "reserved:broca"}),
+        json!({"scope": marked_scope, "owner": "reserved:broca"}),
     );
-    handle_frame_for_test(request.clone(), &writer, &planes)
-        .await
-        .unwrap();
-    let reply = output.recv().await.unwrap();
+    let reply = query_reply(&planes, &writer, &mut output, &request, &[]).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&reply.body).unwrap(),
         json!({
@@ -427,6 +487,91 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
         &reply,
     );
 
+    // The local route carries a real mark at this ref and epoch. The other
+    // owner's unknown scope must not inherit that route's specific sources.
+    let conflicting_scope = ScopeParent::new(flow.owner, &head.scope_ref, head.scope_epoch);
+    let request = query(14, json!({"scope": conflicting_scope}));
+    let reply = query_reply(
+        &planes,
+        &writer,
+        &mut output,
+        &request,
+        &[(
+            conflicting_scope,
+            json!({
+                "op":"scope.describe", "status":"not_live",
+                "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+            }),
+        )],
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body).unwrap(),
+        json!({"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]})
+    );
+    check(
+        "unknown-owner",
+        "the supervisor does not know this owner at the marked scope ref and epoch",
+        &request,
+        &reply,
+    );
+
+    let run = ScopeStamp::new(
+        head.owner.clone(),
+        "linked-program",
+        3,
+        ScopeKind::Ephemeral,
+    )
+    .with_owner_authorized(true)
+    .with_attributes(
+        ScopeAttributes::new()
+            .with_agent_id(head.attributes.agent_id.clone())
+            .with_run_id(Some("linked-program".into())),
+    )
+    .with_parent(Some(marked_scope.clone()))
+    .with_parent_state(Some(ParentState::Linked));
+    let run_scope = scope_of(&run);
+    let request = query(15, json!({"scope":run_scope,"parent_scope":marked_scope}));
+    let reply = query_reply(
+        &planes,
+        &writer,
+        &mut output,
+        &request,
+        &[(run_scope, live_scope(&run)), marked_proof[0].clone()],
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body).unwrap(),
+        json!({"private_content": true, "sources": ["signed_in_site"]})
+    );
+
+    let request = query(16, json!({"scope":marked_scope}));
+    let reply = query_reply(&planes, &writer, &mut output, &request, &marked_proof).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body).unwrap(),
+        json!({"private_content": true, "sources": ["signed_in_site"]}),
+        "the unknown owner cannot clear or broaden the head's actual mark"
+    );
+
+    for (params, field) in [
+        (json!({}), "scope"),
+        (json!({"scope_ref": "test-session"}), "scope_ref"),
+        (
+            json!({"scope": marked_scope, "scope_ref": "test-session"}),
+            "scope_ref",
+        ),
+        (
+            json!({"scope": marked_scope, "parent_scope": null}),
+            "parent_scope",
+        ),
+    ] {
+        let request = query(17, params);
+        let reply = query_reply(&planes, &writer, &mut output, &request, &[]).await;
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["outcome"], "invalid_request", "{body}");
+        assert_eq!(body["detail"]["field"], field, "{body}");
+    }
+
     let pinned = std::fs::read_to_string(directory().join("SHA256SUMS")).unwrap();
     assert_eq!(pinned, sums());
     let names: Vec<&str> = pinned
@@ -439,7 +584,8 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
             "README.md",
             "success-marked.json",
             "success-unmarked.json",
-            "unknown-field.json"
+            "unknown-field.json",
+            "unknown-owner.json",
         ]
     );
 }

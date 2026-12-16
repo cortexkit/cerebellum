@@ -1,5 +1,5 @@
-//! Byte goldens for `image.resolve`: the request Broca sends for a codemode
-//! program's screenshot handle, and the reply cerebellum returns, captured at
+//! Byte goldens for `image.resolve`: the request Broca sends for a program's
+//! screenshot handle, and the reply cerebellum returns, captured at
 //! the production `handle_frame` entry point rather than assembled from an
 //! expected JSON object.
 //!
@@ -15,9 +15,10 @@ use cerebellum::{JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
+use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget};
+use tokio::sync::mpsc;
 
 /// The image bytes the fixture read returns.
 const FIXTURE_BYTES: &[u8] = &[
@@ -29,7 +30,7 @@ const CAPTURE_SCOPE: &str = "vector-head";
 const CONVERSATION: &str = "test-session";
 
 fn directory() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/image-resolve-v1")
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/image-resolve-v2")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -47,23 +48,78 @@ fn head_stamp() -> ScopeStamp {
         ScopeKind::Head,
     )
     .with_owner_authorized(true)
+    .with_attributes(ScopeAttributes::new().with_agent_id(Some("vector-head-agent".into())))
+}
+
+pub(super) fn scope_of(stamp: &ScopeStamp) -> ScopeParent {
+    ScopeParent::new(stamp.owner.clone(), &stamp.scope_ref, stamp.scope_epoch)
+}
+
+pub(super) async fn receive(output: &mut mpsc::Receiver<Frame>) -> Frame {
+    tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
+        .await
+        .expect("the expected wire frame did not arrive")
+        .expect("the test wire closed")
+}
+
+pub(super) fn live_scope(stamp: &ScopeStamp) -> Value {
+    json!({
+        "op":"scope.describe", "status":"live", "scope_epoch":stamp.scope_epoch,
+        "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+        "scope":stamp,
+    })
+}
+
+pub(super) async fn answer_scope_describe(
+    planes: &Planes,
+    writer: &mpsc::Sender<Frame>,
+    output: &mut mpsc::Receiver<Frame>,
+    asked: &ScopeParent,
+    answer: Value,
+) {
+    let describe = receive(output).await;
+    assert_eq!(
+        (describe.header.ty, describe.header.channel),
+        (FrameType::Request, 0),
+        "expected scope.describe for {asked:?}, got {}",
+        String::from_utf8_lossy(&describe.body)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&describe.body).unwrap(),
+        json!({"op":"scope.describe", "owner":asked.owner, "ref":asked.scope_ref})
+    );
+    handle_frame_for_test(
+        Frame::build(
+            FrameType::Response,
+            cerebellum::control_flags(),
+            0,
+            0,
+            describe.header.corr,
+            serde_json::to_vec(&answer).unwrap(),
+        )
+        .unwrap(),
+        writer,
+        planes,
+    )
+    .await
+    .unwrap();
 }
 
 /// The reply a `computer_use` read returns with an image, carrying the handle
 /// the production reply path would attach for a capture under `scope`.
-fn held_reply(planes: &Planes, scope: &str) -> Value {
+fn held_reply(planes: &Planes, stamp: &ScopeStamp, fixture_bytes: &[u8]) -> Value {
     let facts = planes
         .routes
         .accepted_bind_for_test(7, 1)
         .expect("the fixture tool route is bound");
-    let facts = facts.with_scope(Some(head_stamp()));
-    let bytes = cerebellum_core::serde_base64::encode(FIXTURE_BYTES);
+    let facts = facts.with_scope(Some(stamp.clone()));
+    let bytes = cerebellum_core::serde_base64::encode(fixture_bytes);
     let reply = json!({
         "outcome": "completed",
         "image": {"image_id": "image-1", "mime": "image/png", "data_b64": bytes,
                   "width_px": 1, "height_px": 1},
     });
-    cerebellum::mint_image_handle_for_test(planes, &facts, scope, reply)
+    cerebellum::mint_image_handle_for_test(planes, &facts, &stamp.scope_ref, reply)
 }
 
 /// A `browser_use` status call, which binds this fixture's tool route.
@@ -90,8 +146,7 @@ async fn bind_tool_route(planes: &Planes, writer: &tokio::sync::mpsc::Sender<Fra
 /// minted. A handle is 16 random bytes by design, so a corpus that pinned a
 /// real one could never be regenerated: this fixed value is the one shape a
 /// handle may take, and both bodies' bytes and the whole wire frame are pinned
-/// with it. It is never looked up: the resolve cases answer from the store's
-/// refusal path whatever handle they name.
+/// with it. The wire handler still receives the actual minted handle.
 const RECORDED_HANDLE: &str = "ih0123456789abcdef0123456789abcdef";
 
 /// `text` with the fixture's own handle replaced by `RECORDED_HANDLE`.
@@ -160,7 +215,7 @@ fn check(case: &str, state: &str, handle: &str, request: &Frame, reply: &Frame) 
         reply
     };
     let value = json!({
-        "contract": "image-resolve-v1", "case": case, "state": state,
+        "contract": "image-resolve-v2", "case": case, "state": state,
         "principal": "reserved:broca",
         "handle": RECORDED_HANDLE,
         "request": request,
@@ -210,6 +265,42 @@ fn suspicious_path(text: &str) -> bool {
         .any(|prefix| text.contains(prefix))
 }
 
+fn assert_image(reply: &Frame, expected_bytes: &[u8]) {
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert!(
+        reply.header.flags.is_binary(),
+        "a resolve success is binary"
+    );
+    // The body starts with a big-endian JSON header length, followed by the
+    // header and the decoded image itself.
+    let head_length = u32::from_be_bytes(reply.body[..4].try_into().unwrap()) as usize;
+    let head = &reply.body[4..4 + head_length];
+    assert_eq!(
+        serde_json::from_slice::<Value>(head).unwrap(),
+        json!({
+            "content_type": "image/png",
+            "sha256": hex(&Sha256::digest(expected_bytes)),
+            "length": expected_bytes.len(),
+        })
+    );
+    assert_eq!(&reply.body[4 + head_length..], expected_bytes);
+    assert!(!suspicious_path(&String::from_utf8_lossy(head)));
+}
+
+fn assert_unavailable(reply: &Frame) {
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert!(!reply.header.flags.is_binary());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body).unwrap(),
+        json!({
+            "outcome": "image_unavailable",
+            "context": Value::Null,
+            "session": Value::Null,
+            "detail": {"field": "handle"},
+        })
+    );
+}
+
 /// Drives the real management handler for the three pinned cases and compares
 /// the exact request and reply bytes.
 #[tokio::test]
@@ -248,7 +339,9 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
             .conversation_key,
         CONVERSATION
     );
-    let held = held_reply(&planes, CAPTURE_SCOPE);
+    let stamp = head_stamp();
+    let scope = scope_of(&stamp);
+    let held = held_reply(&planes, &stamp, FIXTURE_BYTES);
     assert_eq!(held["outcome"], "completed");
     let handle = held["image_handle"].as_str().unwrap().to_owned();
 
@@ -298,65 +391,13 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
         )
     };
 
-    let request = resolve(11, json!({"handle": handle, "scope_ref": CAPTURE_SCOPE}));
+    let request = resolve(11, json!({"handle": handle, "scope": scope}));
     handle_frame_for_test(request.clone(), &writer, &planes)
         .await
         .unwrap();
-    let describe = output.recv().await.unwrap();
-    assert_eq!(
-        (describe.header.ty, describe.header.channel),
-        (FrameType::Request, 0)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&describe.body).unwrap(),
-        json!({
-            "op":"scope.describe", "owner":{"kind":"reserved","module_id":"prefrontal"}, "ref":CAPTURE_SCOPE
-        })
-    );
-    handle_frame_for_test(
-        Frame::build(
-            FrameType::Response,
-            cerebellum::control_flags(),
-            0,
-            0,
-            describe.header.corr,
-            serde_json::to_vec(&json!({
-                "op":"scope.describe", "status":"live", "scope_epoch":1,
-                "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
-                "scope": head_stamp(),
-            }))
-            .unwrap(),
-        )
-        .unwrap(),
-        &writer,
-        &planes,
-    )
-    .await
-    .unwrap();
-    let reply = output.recv().await.unwrap();
-    assert!(
-        reply.header.flags.is_binary(),
-        "a resolve success is a binary frame"
-    );
-    let expected_sha256: String = Sha256::digest(FIXTURE_BYTES)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    // `u32` big-endian head length, the head JSON, then the image's own bytes.
-    let head_length = u32::from_be_bytes(reply.body[..4].try_into().unwrap()) as usize;
-    let head: Value = serde_json::from_slice(&reply.body[4..4 + head_length]).unwrap();
-    assert_eq!(
-        head,
-        json!({
-            "content_type": "image/png",
-            "sha256": expected_sha256,
-            "length": FIXTURE_BYTES.len(),
-        })
-    );
-    assert_eq!(&reply.body[4 + head_length..], FIXTURE_BYTES);
-    assert!(!suspicious_path(&String::from_utf8_lossy(
-        &reply.body[4..4 + head_length]
-    )));
+    answer_scope_describe(&planes, &writer, &mut output, &scope, live_scope(&stamp)).await;
+    let reply = receive(&mut output).await;
+    assert_image(&reply, FIXTURE_BYTES);
     check(
         "success",
         "a screenshot handle resolves to exactly the bytes the reply carried",
@@ -367,12 +408,12 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
 
     let request = resolve(
         12,
-        json!({"handle": handle, "scope_ref": CAPTURE_SCOPE, "owner": "reserved:broca"}),
+        json!({"handle": handle, "scope": scope, "owner": "reserved:broca"}),
     );
     handle_frame_for_test(request.clone(), &writer, &planes)
         .await
         .unwrap();
-    let reply = output.recv().await.unwrap();
+    let reply = receive(&mut output).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&reply.body).unwrap(),
         json!({
@@ -390,18 +431,19 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
         &reply,
     );
 
-    // The handle exists and was minted under a scope. Naming another scope is
-    // one way to fall outside the authorized union; a handle that was never
-    // minted is the other. Both answer the same bytes.
-    let request = resolve(
-        13,
-        json!({"handle": handle, "scope_ref": "another-conversation"}),
+    // A held handle outside the requested scope and an unknown handle are
+    // indistinguishable, even to the supervisor: neither triggers a describe.
+    let other = ScopeParent::new(
+        stamp.owner.clone(),
+        "another-conversation",
+        stamp.scope_epoch,
     );
+    let request = resolve(13, json!({"handle": handle, "scope": other}));
     handle_frame_for_test(request.clone(), &writer, &planes)
         .await
         .unwrap();
-    let reply = output.recv().await.unwrap();
-    let other_scope: Value = serde_json::from_slice(&reply.body).unwrap();
+    let reply = receive(&mut output).await;
+    assert_unavailable(&reply);
     check(
         "image-unavailable",
         "a handle outside the caller's scope is refused as if it did not exist",
@@ -411,24 +453,17 @@ async fn image_resolve_wire_shapes_match_their_goldens() {
     );
 
     let never_minted = format!("ih{}", "0".repeat(32));
-    let request = resolve(
-        14,
-        json!({"handle": never_minted, "scope_ref": CAPTURE_SCOPE}),
-    );
+    let request = resolve(14, json!({"handle": never_minted, "scope": scope}));
     handle_frame_for_test(request, &writer, &planes)
         .await
         .unwrap();
-    let unknown: Value = serde_json::from_slice(&output.recv().await.unwrap().body).unwrap();
+    let unknown = receive(&mut output).await;
+    assert_unavailable(&unknown);
     assert_eq!(
-        other_scope,
-        json!({
-            "outcome": "image_unavailable",
-            "context": Value::Null,
-            "session": Value::Null,
-            "detail": {"field": "handle"},
-        })
+        reply.body, unknown.body,
+        "a refusal must not say which it is"
     );
-    assert_eq!(other_scope, unknown, "a refusal must not say which it is");
+    assert_eq!(planes.scopes.control.outstanding(), 0);
 
     let pinned = std::fs::read_to_string(directory().join("SHA256SUMS")).unwrap();
     assert_eq!(pinned, sums());
@@ -476,7 +511,7 @@ async fn closing_the_conversations_last_route_drops_its_handles() {
     .await
     .unwrap();
     output.recv().await.unwrap();
-    let handle = held_reply(&planes, CAPTURE_SCOPE)["image_handle"]
+    let handle = held_reply(&planes, &head_stamp(), FIXTURE_BYTES)["image_handle"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -590,7 +625,7 @@ async fn a_non_broca_caller_cannot_resolve_a_handle() {
     let (fixture, mut fixture_output) = tokio::sync::mpsc::channel(4);
     bind_tool_route(&planes, &fixture).await;
     fixture_output.recv().await.unwrap();
-    let handle = held_reply(&planes, CAPTURE_SCOPE)["image_handle"]
+    let handle = held_reply(&planes, &head_stamp(), FIXTURE_BYTES)["image_handle"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -615,7 +650,7 @@ async fn a_non_broca_caller_cannot_resolve_a_handle() {
         21,
         json!({
             "method": "image.resolve",
-            "params": {"handle": handle, "scope_ref": CAPTURE_SCOPE},
+            "params": {"handle": handle, "scope": scope_of(&head_stamp())},
         }),
     )
     .await;
@@ -640,7 +675,7 @@ async fn a_first_party_management_caller_other_than_broca_cannot_resolve() {
     let (fixture, mut fixture_output) = tokio::sync::mpsc::channel(4);
     bind_tool_route(&planes, &fixture).await;
     fixture_output.recv().await.unwrap();
-    let handle = held_reply(&planes, CAPTURE_SCOPE)["image_handle"]
+    let handle = held_reply(&planes, &head_stamp(), FIXTURE_BYTES)["image_handle"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -662,7 +697,7 @@ async fn a_first_party_management_caller_other_than_broca_cannot_resolve() {
         22,
         json!({
             "method": "image.resolve",
-            "params": {"handle": handle, "scope_ref": CAPTURE_SCOPE},
+            "params": {"handle": handle, "scope": scope_of(&head_stamp())},
         }),
     )
     .await;
@@ -693,6 +728,7 @@ async fn a_worker_stamped_management_route_is_refused_before_any_describe() {
         .with_owner_authorized(true)
         .with_attributes(ScopeAttributes::new().with_agent_id(Some("worker-agent".into())))
         .with_parent(Some(ScopeParent::new(prefrontal.clone(), CAPTURE_SCOPE, 1)));
+    let worker_scope = scope_of(&worker);
     bind_management(
         &planes,
         &writer,
@@ -708,7 +744,7 @@ async fn a_worker_stamped_management_route_is_refused_before_any_describe() {
         23,
         json!({
             "method": "image.resolve",
-            "params": {"handle": "ih0123456789abcdef0123456789abcdef", "scope_ref": "worker-scope"},
+            "params": {"handle": RECORDED_HANDLE, "scope": worker_scope},
         }),
     )
     .await;
@@ -746,7 +782,7 @@ async fn a_non_broca_resolve_with_an_extra_field_is_refused_for_its_caller() {
         24,
         json!({
             "method": "image.resolve",
-            "params": {"handle": "ih0123456789abcdef0123456789abcdef", "scope_ref": CAPTURE_SCOPE},
+            "params": {"handle": RECORDED_HANDLE, "scope": scope_of(&head_stamp())},
             "extra": true,
         }),
     )
@@ -787,145 +823,213 @@ async fn broca_management_route_serves_only_its_two_operations() {
     assert_eq!(body["code"], "principal_denied", "{body}");
 }
 
-/// A run's screenshot resolves for the harness that started it: the run
-/// captures under its own scope, and Broca asks only with the head's scope
-/// ref, which the union widens to the live run's head and so to its capture.
-///
-/// This is the union's contract, not a second capture path: the handle is
-/// minted for the run's scope directly, and the head's route plus the run's
-/// route are what the union has to walk to reach it.
+struct BrokerWire {
+    planes: Planes,
+    writer: mpsc::Sender<Frame>,
+    output: mpsc::Receiver<Frame>,
+}
+
+impl BrokerWire {
+    async fn bind() -> Self {
+        let planes = Planes::with_browser_config_journaling(
+            Arc::new(HealthState::new()),
+            None,
+            JournalPersistence::Isolated,
+        );
+        let (writer, mut output) = mpsc::channel(8);
+        bind_tool_route(&planes, &writer).await;
+        receive(&mut output).await;
+        assert!(planes.scopes.control.connect(&writer));
+        bind_management(
+            &planes,
+            &writer,
+            Principal::Reserved {
+                module_id: "broca".into(),
+            },
+            "broca-conversation",
+            None,
+        )
+        .await;
+        assert_eq!(receive(&mut output).await.header.ty, FrameType::Response);
+        Self {
+            planes,
+            writer,
+            output,
+        }
+    }
+
+    fn capture(&self, stamp: &ScopeStamp, bytes: &[u8]) -> String {
+        held_reply(&self.planes, stamp, bytes)["image_handle"]
+            .as_str()
+            .expect("the capture minted a handle")
+            .to_owned()
+    }
+
+    async fn resolve(
+        &mut self,
+        corr: u64,
+        params: Value,
+        describes: &[(ScopeParent, Value)],
+    ) -> Frame {
+        let request = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            10,
+            1,
+            corr,
+            serde_json::to_vec(&json!({"method":"image.resolve", "params":params})).unwrap(),
+        )
+        .unwrap();
+        handle_frame_for_test(request, &self.writer, &self.planes)
+            .await
+            .unwrap();
+        for (asked, answer) in describes {
+            answer_scope_describe(
+                &self.planes,
+                &self.writer,
+                &mut self.output,
+                asked,
+                answer.clone(),
+            )
+            .await;
+        }
+        let reply = receive(&mut self.output).await;
+        assert_eq!((reply.header.channel, reply.header.corr), (10, corr));
+        assert_eq!(self.planes.scopes.control.outstanding(), 0);
+        reply
+    }
+}
+
 #[tokio::test]
-async fn a_runs_handle_resolves_through_its_head() {
-    let planes = Planes::with_browser_config_journaling(
-        Arc::new(HealthState::new()),
-        None,
-        JournalPersistence::Isolated,
-    );
-    let (writer, mut output) = tokio::sync::mpsc::channel(8);
-    bind_tool_route(&planes, &writer).await;
-    output.recv().await.unwrap();
-
-    let core = Principal::Reserved {
-        module_id: "prefrontal".into(),
-    };
-    let admission = json!({
-        "agentProjectId": "test-project",
-        "sessionKind": "primary",
-        "effectiveCapabilityScope": ["*"],
-    });
-    // The head's own tool route.
-    let head_facts = cerebellum::AcceptedBindFacts::from_bind(
-        &BindIdentity::new("fixture", "head-conversation".to_string()),
-        Some(core.clone()),
-        Some(&admission),
-        None,
-        &RouteTarget::ToolProvider {
-            module_id: "cerebellum".into(),
-        },
-    )
-    .with_scope(Some(
-        ScopeStamp::new(core.clone(), "head-scope", 1, ScopeKind::Head)
-            .with_owner_authorized(true)
-            .with_attributes(
-                subc_protocol::scope::ScopeAttributes::new()
-                    .with_agent_id(Some("test-project".into()))
-                    .with_delegates(true),
-            ),
-    ));
-    planes.routes.insert_for_test(5, 1, head_facts.clone());
-
-    // The run: an ephemeral scope whose linked parent is that head.
-    let run_stamp = ScopeStamp::new(core, "run-scope", 1, ScopeKind::Ephemeral)
+async fn a_linked_run_can_resolve_its_heads_capture_but_not_the_reverse() {
+    let mut wire = BrokerWire::bind().await;
+    let head = head_stamp();
+    let head_scope = scope_of(&head);
+    let run = ScopeStamp::new(head.owner.clone(), "vector-run", 3, ScopeKind::Ephemeral)
         .with_owner_authorized(true)
         .with_attributes(
-            subc_protocol::scope::ScopeAttributes::new()
-                .with_agent_id(Some("test-project".into()))
-                .with_run_id(Some("run-scope".into())),
+            ScopeAttributes::new()
+                .with_agent_id(head.attributes.agent_id.clone())
+                .with_run_id(Some("vector-run".into())),
         )
-        .with_parent(Some(subc_protocol::scope::ScopeParent::new(
-            Principal::Reserved {
-                module_id: "prefrontal".into(),
-            },
-            "head-scope",
-            1,
-        )))
-        .with_parent_state(Some(subc_protocol::scope::ParentState::Linked));
-    let run_facts = cerebellum::AcceptedBindFacts::from_bind(
-        &BindIdentity::new("fixture", "run-conversation".to_string()),
-        Some(Principal::Reserved {
-            module_id: "basal".into(),
-        }),
-        Some(&admission),
-        None,
-        &RouteTarget::ToolProvider {
-            module_id: "cerebellum".into(),
-        },
-    )
-    .with_scope(Some(run_stamp));
-    planes.routes.insert_for_test(6, 1, run_facts);
+        .with_parent(Some(head_scope.clone()))
+        .with_parent_state(Some(ParentState::Linked));
+    let run_scope = scope_of(&run);
+    let head_handle = wire.capture(&head, FIXTURE_BYTES);
+    let run_handle = wire.capture(&run, FIXTURE_BYTES);
+    let proofs = [
+        (run_scope.clone(), live_scope(&run)),
+        (head_scope.clone(), live_scope(&head)),
+    ];
+    let linked =
+        |handle: &str| json!({"handle":handle,"scope":run_scope,"parent_scope":head_scope});
 
-    // The table is what the union walks: the run under its own scope, its
-    // parent naming the head, and the head itself under a head stamp.
-    let stamps = planes.routes.scope_stamps_for_test();
-    assert!(
-        stamps.iter().any(|stamp| stamp.scope_ref == "run-scope"
-            && stamp
-                .parent
-                .as_ref()
-                .is_some_and(|head| head.scope_ref == "head-scope")),
-        "the fixture's run route lost its parent: {stamps:?}"
+    assert_image(
+        &wire.resolve(30, linked(&head_handle), &proofs).await,
+        FIXTURE_BYTES,
     );
-    assert!(stamps.iter().any(|stamp| stamp.scope_ref == "head-scope"));
+    assert_unavailable(
+        &wire
+            .resolve(31, json!({"handle":run_handle,"scope":head_scope}), &[])
+            .await,
+    );
 
-    // A capture on the run's route names the run's scope.
-    let handle = held_reply(&planes, "run-scope")["image_handle"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    // The run's own capture gets past the initial handle match; the run's
+    // daemon stamp, not the supplied parent epoch, decides the association.
+    let wrong_parent = ScopeParent::new(head.owner.clone(), &head.scope_ref, head.scope_epoch + 1);
+    assert_unavailable(
+        &wire
+            .resolve(
+                32,
+                json!({"handle":run_handle,"scope":run_scope,"parent_scope":wrong_parent}),
+                &proofs[..1],
+            )
+            .await,
+    );
+    let unsynced_head = json!({
+        "op":"scope.describe", "status":"not_live",
+        "daemon_incarnation":"test", "owner_synced":false, "owner_configured":true,
+    });
+    assert_unavailable(
+        &wire
+            .resolve(
+                33,
+                linked(&head_handle),
+                &[proofs[0].clone(), (head_scope.clone(), unsynced_head)],
+            )
+            .await,
+    );
+    assert_image(
+        &wire.resolve(34, linked(&run_handle), &proofs).await,
+        FIXTURE_BYTES,
+    );
+    assert_image(
+        &wire.resolve(35, linked(&head_handle), &proofs).await,
+        FIXTURE_BYTES,
+    );
+}
 
-    // Broca binds its management route through the production control path.
-    let (broca, mut broca_output) = tokio::sync::mpsc::channel(4);
-    bind_management(
-        &planes,
-        &broca,
+#[tokio::test]
+async fn a_held_image_does_not_follow_the_short_ref_across_owners_or_epochs() {
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let bytes = cerebellum_core::serde_base64::decode(PNG_B64).unwrap();
+    let mut wire = BrokerWire::bind().await;
+    let stamp = head_stamp();
+    let scope = scope_of(&stamp);
+    let handle = wire.capture(&stamp, &bytes);
+    let params = json!({"handle": handle, "scope": scope});
+    let live = [(scope, live_scope(&stamp))];
+    assert_image(&wire.resolve(40, params.clone(), &live).await, &bytes);
+
+    // Lifecycle checks treat the old module name as equivalent; capture checks
+    // require the exact owner even when ref and epoch match.
+    let another_owner = ScopeParent::new(
         Principal::Reserved {
-            module_id: "broca".into(),
+            module_id: "prefrontal-core".into(),
         },
-        "broca-conversation",
-        None,
-    )
-    .await;
-    let bound = broca_output.recv().await.unwrap();
-    assert_eq!(bound.header.ty, FrameType::Response);
+        CAPTURE_SCOPE,
+        stamp.scope_epoch,
+    );
+    let wrong_owner = wire
+        .resolve(41, json!({"handle":handle,"scope":another_owner}), &[])
+        .await;
+    assert_unavailable(&wrong_owner);
+    assert_image(&wire.resolve(42, params.clone(), &live).await, &bytes);
 
-    // The union names the run's capture when Broca names the head, and adds
-    // nothing for a scope no run was bound under.
-    let run_union = cerebellum::private_content_scope_union_for_test(&planes, "run-scope", None);
-    assert!(
-        run_union.iter().any(|scope| scope == "head-scope"),
-        "naming the run must reach its head: {run_union:?}"
-    );
-    let head_union = cerebellum::private_content_scope_union_for_test(&planes, "head-scope", None);
-    assert_eq!(head_union, ["head-scope"], "the head names no run");
-    assert_eq!(
-        cerebellum::private_content_scope_union_for_test(&planes, "another-scope", None),
-        ["another-scope"]
-    );
-    // The handle itself resolves only when the run's scope is in the union.
-    assert!(planes
-        .image_handle_store()
-        .resolve_for_test(
-            &handle,
-            &["head-scope", "run-scope"],
-            cerebellum::wall_clock_ms_for_test()
-        )
-        .is_some());
-    assert!(planes
-        .image_handle_store()
-        .resolve_for_test(
-            &handle,
-            &["head-scope"],
-            cerebellum::wall_clock_ms_for_test()
-        )
-        .is_none());
+    let another_epoch = ScopeParent::new(stamp.owner, CAPTURE_SCOPE, stamp.scope_epoch + 1);
+    let wrong_epoch = wire
+        .resolve(43, json!({"handle":handle,"scope":another_epoch}), &[])
+        .await;
+    assert_unavailable(&wrong_epoch);
+    assert_eq!(wrong_owner.body, wrong_epoch.body);
+    assert_image(&wire.resolve(44, params, &live).await, &bytes);
+
+    for (scope, field) in [
+        (
+            json!({"owner":false,"ref":CAPTURE_SCOPE,"scope_epoch":1}),
+            "scope.owner",
+        ),
+        (
+            json!({"owner":live[0].0.owner,"ref":"","scope_epoch":1}),
+            "scope.ref",
+        ),
+        (
+            json!({"owner":live[0].0.owner,"ref":CAPTURE_SCOPE}),
+            "scope.scope_epoch",
+        ),
+        (
+            json!({"owner":live[0].0.owner,"ref":CAPTURE_SCOPE,"scope_epoch":-1}),
+            "scope.scope_epoch",
+        ),
+    ] {
+        let reply = wire
+            .resolve(45, json!({"handle":handle,"scope":scope}), &[])
+            .await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        assert!(!reply.header.flags.is_binary());
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["outcome"], "invalid_request", "{body}");
+        assert_eq!(body["detail"]["field"], field, "{body}");
+    }
+    assert_eq!(wire.planes.image_handle_store().held(), 1);
 }
