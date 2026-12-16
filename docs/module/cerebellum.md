@@ -1,6 +1,6 @@
 # Browser and Computer Use
 
-Browser and Computer Use lets a Fonso, your AI partner in Alfonso, use a web browser and the desktop apps on your computer on your behalf, with you approving what it may do. A Fonso can work in a browser of its own, in Chrome tabs you hand it, or in the apps on your screen. Apart from reading public web pages in its own browser, a Fonso needs your approval for each site and each app, and some things are refused outright, whatever you approve.
+Your Fonso, the AI partner you work with in Alfonso, can use a separate browser, Chrome tabs you hand over, and desktop apps. You decide which sites and apps it can use. Reading public pages in its own browser usually needs no approval. Some actions are always blocked.
 
 ## What it does
 
@@ -23,7 +23,7 @@ Other modules it works with:
 - **Chat Views** shows each browser and desktop action as a row in the conversation.
 - **Fonsos and Projects** supplies each Fonso's name and picture, which it shows on the Fonso's cursor.
 - **Automations** can run browser and app actions in a flow, within approvals you have already given, since nobody is there to answer a card.
-- **Backup and Restore** includes its journals and approvals in backups, and leaves out the profiles of the Fonsos' own browsers because they hold signed-in sessions.
+- **Backup and Restore** includes journals and approvals, but excludes browser profiles because they hold signed-in sessions.
 
 ## How to use it
 
@@ -35,7 +35,7 @@ Other modules it works with:
 
 Reading public pages and following ordinary links in the Fonso's own browser doesn't ask. Anything that makes a lasting change, signs in, pays, or uses a site that isn't on the public internet always asks.
 
-The Fonso's own browser closes by itself after a period in which the Fonso doesn't use it (see `/browser/browser_idle_timeout_ms`).
+The Fonso's browser closes automatically after a period of inactivity (see `/browser/browser_idle_timeout_ms`).
 
 ### Hand a tab in your own Chrome to a Fonso
 
@@ -45,7 +45,7 @@ The Fonso's own browser closes by itself after a period in which the Fonso doesn
 
 Chrome shows a debugging bar while the Fonso acts. To take a tab back, click the toolbar button again, drag the tab out of the **Agent** group, or close it. Tabs outside the group are invisible to the Fonso. When the Fonso is done it releases its tabs, but it never closes your tabs or quits Chrome.
 
-If you click or type in a tab the Fonso is working in, the Fonso has to read the page again before it can act.
+If you click or type in a shared tab, your Fonso must read the page again before acting.
 
 ### Install the Chrome extension
 
@@ -90,7 +90,7 @@ A Fonso can also fill a sign-in form in its own browser from a login you saved i
 
 By default, Fonsos work in apps in the background, without bringing them to the front. Where an action needs the app in front (some shortcuts, or a picture of a covered window), the app comes forward briefly and your app comes back.
 
-If you set `/computer_use/app_use` to `foreground`, Fonsos bring apps to the front and type into them. CortexKit asks you to confirm this on your computer before it takes effect, unless you already approved that settings change. If you decline or don't answer, Fonsos keep working in the background.
+If you set `/computer_use/app_use` to `foreground`, Fonsos bring apps to the front and type into them. CortexKit asks you to confirm the change unless you already approved it in Settings. If you decline or don't answer, Fonsos keep working in the background.
 
 ### Stop a Fonso
 
@@ -126,7 +126,7 @@ Where the platforms differ:
 
 ### What it can reach
 
-- **The Fonsos' own browser profiles**, one per Fonso, kept apart from your own browsing.
+- **Separate browser profiles**, one per Fonso, kept apart from your own browsing.
 - **Only the Chrome tabs you hand over**, plus tabs a Fonso opens in the **Agent** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open. Text reads mask some field values as a help, not a promise: a picture can still show them.
 - **Only the apps and sites you approve**, apart from reading public pages and following ordinary links in the Fonso's own browser. It holds no passwords or other credentials of its own: signed-in sessions it captures go straight to the Credential Vault, and saved logins come from the vault only to be filled into the Fonso's own browser.
 
@@ -145,8 +145,8 @@ The switch back to the previous window is reported as restored only when one con
 Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/share` on macOS and Linux, `%LOCALAPPDATA%` on Windows, or `XDG_DATA_HOME` when that is set. It holds:
 
 - **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
-- **Your approvals** for sites, apps and the whole computer, and a list of sites the Fonsos' own browsers have signed in to (the site names only, not the sessions).
-- **The Fonsos' own browser profiles**, which hold the Fonsos' signed-in sessions. Backups leave these out; everything else above is included in backups.
+- **Your approvals** for sites, apps and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions).
+- **Browser profiles** for your Fonsos, including signed-in sessions. Backups leave these out and include everything else listed above.
 
 Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
 
@@ -222,7 +222,7 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 
 ### `/computer_use/app_use`
 
-**How the Fonso uses apps.** `background` (the default) lets Fonsos work in apps without bringing them to the front. `foreground` lets Fonsos bring apps to the front and type into them, and asks you to confirm on your computer before it takes effect unless you already approved the settings change. Applies right away, at the Fonso's next app action. Setting it to `foreground` widens what Fonsos can do.
+**How apps are used.** `background` (the default) lets Fonsos work in apps without bringing them to the front. `foreground` lets Fonsos bring apps to the front and type into them. You must confirm this wider access unless you already approved the change in Settings. The setting applies to the next app action.
 
 ### `/computer_use/app_approval`
 
@@ -297,10 +297,10 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 - On every platform: "The configured browser program is missing; reinstall Chrome or clear the browser program setting."
 - On Linux:
   - "browser.expected_identity: required when browser.executable_path is set"
-  - "The Fonso's own browser is off: the Chrome it runs changed since it was pinned, usually by an update." `ck doctor` can fix this by trusting the Chrome program now installed, after you confirm, because that widens what is trusted.
-  - "The pin for the Fonso's own browser changed; the fix is unavailable because the image or a parent folder is not root-owned or can be changed by your account."
-  - "The Fonso's own browser is pinned, not yet in use; the new pin applies after phone approval or a module restart, whichever this install needs."
-  - "The applied identity of the Fonso's own browser is unknown; restart Cerebellum so it can identify the browser program."
+  - "The Fonso browser is off: the Chrome it runs changed since it was pinned, usually by an update." After you confirm, `ck doctor` can trust the installed version of Chrome.
+  - "The Fonso browser's pin changed; the fix is unavailable because the image or a parent folder is not root-owned or can be changed by your account."
+  - "The Fonso browser is pinned, not yet in use; the new pin applies after approval or a module restart, whichever this install needs."
+  - "The Fonso browser's applied identity is unknown; restart Cerebellum so it can identify the browser program."
 - On Windows:
   - "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
   - "Couldn't check whether programs running as you can change your Chrome install."

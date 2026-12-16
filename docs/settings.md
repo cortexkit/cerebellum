@@ -4,7 +4,7 @@ Each heading is a setting's key path. The Settings page shows one sentence per s
 
 ## `/computer_use/app_use`
 
-Whether a Fonso, your AI partner in Alfonso, works in apps from the background or brings them to the front. Bringing apps to the front needs your confirmation on this computer.
+Choose whether your Fonso, your AI partner in Alfonso, works in apps in the background or brings them to the front. Bringing apps to the front needs your confirmation.
 
 ## `/browser/executable_path`
 
