@@ -205,7 +205,9 @@ jobs:
     needs: [verify, preflight, signing-preflight]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.signing-preflight.result == 'success' || needs.signing-preflight.result == 'skipped') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # Native Mac tests can take over 30 minutes. Leave time for the separate
+    # release build and, on tags, signing and notarization.
+    timeout-minutes: ${{ matrix.os == 'darwin' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.regular_matrix) }}
@@ -252,6 +254,7 @@ jobs:
 
       - name: Test workspace on the native macOS target
         if: runner.os == 'macOS'
+        timeout-minutes: 45
         shell: bash
         run: |
           set -euo pipefail
