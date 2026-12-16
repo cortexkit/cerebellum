@@ -110,6 +110,11 @@ mod barred_cleanup;
 mod cursor_overlay;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod cursor_schedule;
+// Orders reaping the launcher's own children against a generation-checked
+// signal. The ordering makes no system calls, so its tests run on every host.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod child_status;
 // Scripted process calls let every host test cleanup when a child exits
 // after the launcher's deadline.
 #[cfg(any(target_os = "macos", test))]

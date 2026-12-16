@@ -3,6 +3,19 @@
 //! Policy does not live here. The functions accept an exact executable, argument
 //! vector, environment, and descriptor set, then return process and code-signing
 //! facts. Callers decide whether those facts authorize release.
+//!
+//! For the launcher's own children, collecting an exit status is serialized
+//! with an independent generation-checked termination. Every nonblocking
+//! `waitpid` here that can consume such a child's status, including each reap
+//! made by a deliberate `ReleasedChild::wait`, takes the same process-local
+//! guard that `terminate_exact_generation` holds from its start-time read
+//! through its `SIGKILL`. So none of those reaps can release the pid, and let
+//! the kernel give it to another process, between that check and that signal.
+//! The guard is never held across a blocking wait or a sleep: a deliberate
+//! wait blocks on the child's exit notification with the guard released, so a
+//! timeout cleanup can still terminate the child it waits for. This is a
+//! guarantee about the launcher's own children only, not about reparented
+//! orphans or any other process this launcher does not reap itself.
 
 use std::ffi::{c_char, c_int, c_short, c_void, CString, OsStr, OsString};
 use std::io;
@@ -15,6 +28,10 @@ pub use crate::barred_cleanup::ProcessControlError;
 use crate::barred_cleanup::{
     command_barred_target, kill_and_reap_unguarded_target, Clock, GuardedCalls, GuardianCommand,
     TargetCalls,
+};
+use crate::child_status::{
+    exclusively, signal_exact_generation, wait_for_status, DeliberateWaitCalls, ExactSignalCalls,
+    ExitNotice, CHILD_STATUS,
 };
 use crate::late_reap::LateChild;
 #[cfg(test)]
@@ -310,46 +327,31 @@ pub enum ImageIdentityError {
 /// unreadable start time is refused rather than treated as a mismatch, since
 /// not knowing is not the same as knowing it differs.
 ///
+/// The read and the signal run under the guard every child-status reap in
+/// this module takes, so a concurrent wait on one of the launcher's own
+/// children cannot release the pid between them.
+///
 /// Lives here because this crate is the only one permitted raw system calls,
 /// and a caller that instead spawned `/bin/kill` would achieve the same effect
 /// while stepping outside the boundary that makes such calls auditable.
 pub fn terminate_exact_generation(
     generation: ProcessGeneration,
 ) -> Result<TerminationOutcome, ProcessControlError> {
-    // Read the start time directly rather than through `verify_generation`,
+    // The start time is read directly rather than through `verify_generation`,
     // which folds an unreadable reading into "changed". Here the difference
     // decides whether a signal is sent, and NOT KNOWING WHETHER THIS IS THE
     // SAME PROCESS MUST NOT READ AS KNOWING IT IS NOT: the first is a refusal,
     // the second would let a caller conclude the orphan is already gone.
-    match process_start_time(generation.pid) {
-        ProcessStartTime::Started(start) if start == generation.start_time_micros => {}
-        ProcessStartTime::Started(_) | ProcessStartTime::NoSuchProcess => {
-            return Ok(TerminationOutcome::AlreadyGoneOrReplaced)
-        }
-        // Every reading that is not an answer refuses to signal. Unclassified
-        // joins them for the reason the others are here: not knowing why the
-        // kernel refused is not evidence about which process holds this pid,
-        // and a signal sent on that basis could land on a replacement.
-        ProcessStartTime::NotPermitted
-        | ProcessStartTime::LayoutMismatch
-        | ProcessStartTime::Unclassified(_)
-        | ProcessStartTime::NoStartTime => return Err(ProcessControlError::GenerationChanged),
-    }
-
-    if unsafe { kill(generation.pid as c_int, SIGKILL) } != 0 {
-        // A signal that fails because the process left in the meantime is the
-        // outcome we wanted, not a failure.
-        return match process_start_time(generation.pid) {
-            ProcessStartTime::Started(start) if start == generation.start_time_micros => {
-                Err(ProcessControlError::Signal(io::ErrorKind::Other))
-            }
-            ProcessStartTime::Started(_) | ProcessStartTime::NoSuchProcess => {
-                Ok(TerminationOutcome::AlreadyGoneOrReplaced)
-            }
-            _ => Err(ProcessControlError::Signal(io::ErrorKind::Other)),
-        };
-    }
-    Ok(TerminationOutcome::Signalled)
+    // Every reading that is not an answer, `Unclassified` included, refuses to
+    // signal: not knowing why the kernel refused is not evidence about which
+    // process holds this pid, and a signal sent on that basis could land on a
+    // replacement.
+    let signalled = signal_exact_generation(&CHILD_STATUS, &mut KernelChildCalls(generation))?;
+    Ok(if signalled {
+        TerminationOutcome::Signalled
+    } else {
+        TerminationOutcome::AlreadyGoneOrReplaced
+    })
 }
 
 /// What a generation-checked termination did.
@@ -504,16 +506,29 @@ impl ChildExitWatch {
 
     /// Wait at most `timeout`. A timeout is not a process-exit event.
     pub fn wait(&self, timeout: std::time::Duration) -> io::Result<bool> {
-        use crate::kqueue::{kevent, KernelEvent, Timespec, EVFILT_PROC, NOTE_EXIT};
-        let Some(queue) = &self.0 else {
-            return Ok(true);
-        };
-        let timeout = Timespec {
+        let timeout = crate::kqueue::Timespec {
             seconds: isize::try_from(timeout.as_secs()).unwrap_or(isize::MAX),
             nanoseconds: timeout.subsec_nanos() as isize,
         };
+        self.wait_until(Some(&timeout))
+    }
+
+    /// Wait with no deadline, for a caller that has nothing else to do until
+    /// the child exits and must not wake while it runs.
+    fn wait_without_deadline(&self) -> io::Result<bool> {
+        self.wait_until(None)
+    }
+
+    /// `None` waits with no deadline.
+    fn wait_until(&self, timeout: Option<&crate::kqueue::Timespec>) -> io::Result<bool> {
+        use crate::kqueue::{kevent, KernelEvent, EVFILT_PROC, NOTE_EXIT};
+        let Some(queue) = &self.0 else {
+            return Ok(true);
+        };
         let mut event = std::mem::MaybeUninit::<KernelEvent>::uninit();
-        // SAFETY: no changes; the event slot and timeout are valid for the call.
+        let timeout = timeout.map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: no changes; the event slot is valid for the call, and the
+        // timeout is null or points at a Timespec borrowed for the call.
         match unsafe {
             kevent(
                 queue.as_raw_fd(),
@@ -521,7 +536,7 @@ impl ChildExitWatch {
                 0,
                 event.as_mut_ptr(),
                 1,
-                &timeout,
+                timeout,
             )
         } {
             -1 => Err(io::Error::last_os_error()),
@@ -573,13 +588,12 @@ impl ReleasedChild {
             return None;
         }
         let pid = self.generation.pid as c_int;
-        let mut status = 0;
-        // SAFETY: waitpid only observes/reaps our child and writes a c_int.
-        if unsafe { waitpid(pid, &mut status, WNOHANG) } == pid {
-            self.reap.note_reaped();
-            Some(status)
-        } else {
-            None
+        match try_reap_pid(pid) {
+            Ok(Some(status)) => {
+                self.reap.note_reaped();
+                Some(status)
+            }
+            Ok(None) | Err(_) => None,
         }
     }
 
@@ -660,6 +674,18 @@ impl OwnedChildCalls for KernelChildCalls {
 
     fn defer_reap(&mut self) {
         hand_off_late(LateChild::Alone(self.0.pid as c_int));
+    }
+}
+
+/// `terminate_exact_generation`'s read and signal: the same start-time
+/// reading and `SIGKILL` a handle's own termination makes.
+impl ExactSignalCalls for KernelChildCalls {
+    fn read_generation(&mut self) -> GenerationReading {
+        OwnedChildCalls::read_generation(self)
+    }
+
+    fn send_kill(&mut self) -> Result<(), io::ErrorKind> {
+        OwnedChildCalls::send_kill(self)
     }
 }
 
@@ -785,9 +811,14 @@ fn send_sigkill(pid: c_int) -> Result<(), io::ErrorKind> {
     }
 }
 
-/// One `waitpid(pid, WNOHANG)`: the raw status when it reaped the child,
-/// `None` while the child is still running.
+/// One `waitpid(pid, WNOHANG)` under the child-status guard: the raw status
+/// when it reaped the child, `None` while the child is still running.
 fn try_reap_pid(pid: c_int) -> Result<Option<c_int>, io::ErrorKind> {
+    exclusively(&CHILD_STATUS, || waitpid_nohang(pid))
+}
+
+/// One `waitpid(pid, WNOHANG)` with no guard; callers take the guard.
+fn waitpid_nohang(pid: c_int) -> Result<Option<c_int>, io::ErrorKind> {
     if pid <= 0 {
         return Err(io::ErrorKind::InvalidInput);
     }
@@ -1462,17 +1493,50 @@ fn wait_for_pid(pid: c_int) -> Result<(), ProcessControlError> {
         .map_err(ProcessControlError::Reap)
 }
 
+/// Wait for the owned child `pid` to exit and reap it, returning its raw
+/// status. The exit notification is set up before the first reap, so an exit
+/// between that reap and the wait is still reported; a child that had
+/// already exited reports at once. Without a notification the wait falls
+/// back to paced nonblocking reaps.
 fn waitpid_status_retry(pid: c_int) -> Result<c_int, io::ErrorKind> {
-    loop {
-        let mut status = 0;
-        let result = unsafe { waitpid(pid, &mut status, 0) };
-        if result == pid {
-            return Ok(status);
+    if pid <= 0 {
+        return Err(io::ErrorKind::InvalidInput);
+    }
+    let mut calls = KernelDeliberateWait {
+        pid,
+        watch: ChildExitWatch::new(pid as u32).ok(),
+    };
+    wait_for_status(&CHILD_STATUS, &mut calls)
+}
+
+/// The real calls a deliberate wait makes on one owned child.
+struct KernelDeliberateWait {
+    pid: c_int,
+    /// `None` when the exit notification could not be set up.
+    watch: Option<ChildExitWatch>,
+}
+
+impl DeliberateWaitCalls for KernelDeliberateWait {
+    fn try_reap(&mut self) -> Result<Option<c_int>, io::ErrorKind> {
+        // `wait_for_status` holds the guard around this call.
+        waitpid_nohang(self.pid)
+    }
+
+    fn await_exit(&mut self) -> ExitNotice {
+        let Some(watch) = &self.watch else {
+            return ExitNotice::Unavailable;
+        };
+        match watch.wait_without_deadline() {
+            Ok(true) => ExitNotice::Exited,
+            // Returning with no exit event leaves nothing known to wait for.
+            Ok(false) => ExitNotice::Unavailable,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => ExitNotice::Interrupted,
+            Err(_) => ExitNotice::Unavailable,
         }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error.kind());
-        }
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
     }
 }
 
