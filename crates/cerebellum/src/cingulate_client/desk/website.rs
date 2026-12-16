@@ -762,12 +762,6 @@ impl ConsentDesk {
             return Ok(false);
         }
         let observation = website.registered.get(&current.elicitation_id);
-        if !current.applied && !selection.always && observation.is_none() {
-            // A restored offer is still drainable for an Always answer. Its
-            // timed answer grants nothing. The drain closes it without saving
-            // it as the previous approval for future cards to supersede.
-            return Ok(false);
-        }
         if answered_at.is_some_and(|at| at > now)
             || (answered_at.is_none()
                 && (selection.frozen || record.raw.get("answered_at_ms").is_some()))
@@ -784,6 +778,13 @@ impl ConsentDesk {
             // This is a join, not a second write. Only the live store can tell
             // the caller whether its action is still permitted.
             return Ok(current.lifecycle.answered && current.lifecycle.settled_at_ms == answered_at);
+        }
+        if !selection.always && observation.is_none() {
+            // A restored offer can still grant Always, but a timed answer
+            // cannot start a lease in a new process. Record that distinction
+            // when the drain closes the card, without creating a grant.
+            self.note_website_effect(&current, WebsiteEffect::NotApplied);
+            return Ok(false);
         }
         // A card raised before choices were bound to their scopes (a bare or
         // `:demand=` subject) never recorded which site its named Always
