@@ -1,7 +1,8 @@
 use super::*;
 use crate::agent_grants::{
-    AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, BrowserTarget,
-    GrantHolder, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
+    AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
+    BrowserTarget, ClassificationUpgrade, ClassificationUse, GrantDemand, GrantHolder,
+    GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 use crate::browser_standing_grants::ManualWallClock;
 use crate::cingulate_client::desk::{CardLifecycle, RegistryStore, UserBrowserGrant};
@@ -237,6 +238,137 @@ async fn held_browse_to_edit_approval_inserts_text_once_without_refreshing_the_c
     assert_eq!(after.id, before.id);
     assert_ne!(after.card_ref, before.card_ref);
     assert_eq!(after.expires_at_ms, Some(after.granted_at_ms + 30 * MINUTE));
+}
+
+#[tokio::test]
+async fn public_browse_and_named_site_edit_remain_independent() {
+    const OTHER: &str = "https://example.org";
+    let clock = Arc::new(ManualWallClock::at(T + 2));
+    let durable = Arc::new(InMemoryAgentGrantStorage::default());
+    let store = open_recovery_store(&durable, &clock);
+    let offer = saved_card(
+        "el_public_browse",
+        ORIGIN,
+        WebsiteAccessOffer::Browse,
+        &[PUBLIC],
+    );
+    let fixture = detach_offers(&store, &[offer], None).await;
+    drain(&fixture, vec![answer("el_public_browse", PUBLIC, Some(T))]).await;
+    let [browse] = rows(&store).try_into().unwrap();
+    assert_eq!(browse.max_level, authorization::COMPOSE);
+    assert_eq!(browse.subject, GrantSubject::AllSites);
+    fixture
+        .planes
+        .approvals
+        .write()
+        .unwrap()
+        .user_browser_all_sites = true;
+    {
+        let mut features = fixture.site.features.lock().unwrap();
+        features.option_group = true;
+        features.card_picks = true;
+    }
+    *fixture.site.clock.lock().unwrap() = Some(clock);
+    fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+    let tab = fixture.claim(1).await;
+    let (page, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(page["outcome"], "ok", "{page}");
+    assert!(
+        cards.is_empty(),
+        "the public Browse row funds the initial read"
+    );
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+
+    *fixture.site.next_id.lock().unwrap() = Some("el_named_edit".into());
+    let (edited, cards) = fixture.call(1, type_message(&tab, &page), SITE).await;
+    assert_eq!(edited["outcome"], "ok", "{edited}");
+    assert_eq!(edited["input_dispatched"], true, "{edited}");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":ORIGIN}));
+    {
+        let mut state = fixture.state.lock().unwrap();
+        assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+        assert_eq!(state.typed_value, "sample");
+        let [(plan, step)] = state
+            .commands
+            .iter()
+            .flat_map(|plan| {
+                plan["commands"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |step| (plan, step))
+            })
+            .filter(|(_, step)| step["method"] == "Input.insertText")
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(plan["tab"], tab);
+        assert_eq!(step["params"]["text"], "sample");
+        let document = state.tabs.get_mut(&tab).unwrap();
+        assert_eq!(document.url, format!("{ORIGIN}/"));
+        document.url = format!("{OTHER}/");
+        document.loader += 1;
+        state.main_peer = Some("1.1.1.1");
+    }
+
+    let (page, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(page["outcome"], "ok", "{page}");
+    assert!(cards.is_empty(), "the public Browse row still funds reads");
+    let before_denial = fixture.state.lock().unwrap().commands.len();
+    let (refused, cards) = fixture.call(1, type_message(&tab, &page), "deny").await;
+    assert_eq!(refused["reason"], "consent_declined", "{refused}");
+    assert_eq!(refused["input_dispatched"], false, "{refused}");
+    assert_eq!(cards.len(), 1, "the other origin needs its own Edit grant");
+    assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":OTHER}));
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+    assert!(!state.commands[before_denial..]
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .any(|step| step["method"]
+            .as_str()
+            .is_some_and(|method| method.starts_with("Input.") || method == "DOM.focus")));
+    drop(state);
+
+    let saved = durable.load().unwrap().unwrap().grants;
+    assert_eq!(saved.len(), 2);
+    assert_eq!(rows(&store), saved);
+    assert!(saved.contains(&browse), "the Browse row was not replaced");
+    let edit = saved.iter().find(|row| row.id != browse.id).unwrap();
+    for (row, scope, level, card, granted) in [
+        (
+            &browse,
+            GrantSubject::AllSites,
+            authorization::COMPOSE,
+            "el_public_browse",
+            T,
+        ),
+        (
+            edit,
+            GrantSubject::Origin(ORIGIN.into()),
+            authorization::MUTATE_REVERSIBLE,
+            "el_named_edit",
+            T + 3,
+        ),
+    ] {
+        assert_eq!(row.subject, scope);
+        assert_eq!(row.max_level, level);
+        assert!(row.hazards.is_empty());
+        assert_eq!(row.card_ref.as_deref(), Some(card));
+        assert_eq!(row.granted_at_ms, granted);
+        assert_eq!(row.expires_at_ms, Some(granted + 30 * MINUTE));
+        assert_eq!(
+            row.holder,
+            GrantHolder::Head {
+                agent_id: "test-project".into()
+            }
+        );
+        assert_eq!(row.browser_target, Some(BrowserTarget::UserBrowser));
+        assert_eq!(row.machine_uuid, "test-machine");
+        assert_eq!(row.team_id, None);
+        assert_eq!(row.designated_requirement, None);
+    }
 }
 
 #[tokio::test]
@@ -568,6 +700,15 @@ fn control_site_wait(
     (waiting, answer)
 }
 
+fn website_demand(tier: u8) -> GrantDemand {
+    GrantDemand::Browser {
+        target: BrowserTarget::UserBrowser,
+        origin: ORIGIN.into(),
+        severity: Severity::new(tier, false, false),
+        hazards: BTreeSet::new(),
+    }
+}
+
 fn start_classification_holder(
     fixture: &Fixture,
     corr: u64,
@@ -689,6 +830,82 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_settled_desk_offer_refuses_a_late_classification_waiter_with_a_live_read() {
+    tokio::time::timeout(HANG_GUARD, async {
+        const ID: &str = "el_edit_before_late_join";
+        let (store, clock) = store_at(T + 2);
+        let browse = saved_card(
+            "el_domain_read",
+            ORIGIN,
+            WebsiteAccessOffer::Browse,
+            &[ALWAYS],
+        );
+        let earlier = detach_offers(&store, &[browse], None).await;
+        drain(&earlier, vec![answer("el_domain_read", ALWAYS, Some(T))]).await;
+        let [old] = rows(&store).try_into().unwrap();
+        assert_eq!(old.subject, GrantSubject::Domain("example.com".into()));
+        let selected = store
+            .authorize(&old.holder, website_demand(authorization::OBSERVE))
+            .unwrap();
+        let early = ClassificationUse::new(&selected).unwrap();
+        let late = ClassificationUse::new(&selected).unwrap();
+        let action = website_demand(authorization::MUTATE_REVERSIBLE);
+
+        let script = ScriptedCingulate::new();
+        let fixture = Fixture::with_saved_cards(
+            Some(Arc::new(script.clone())),
+            Some(store.clone()),
+            true,
+            &saved_registry(&earlier),
+        );
+        script.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":ID})),
+        );
+        let (waiting, approval) = control_site_wait(&script);
+        let (_cancel, held) = start_site_holder(&fixture, 100);
+        waiting.await.unwrap();
+        let desk = &fixture.planes.consent;
+        let card = desk.raised(ID).unwrap();
+        let lock = desk.settlement_lock(&card.session);
+        let pending = {
+            let _settlement = lock.lock().await;
+            desk.hold_website_classification(
+                &card,
+                &store,
+                &early,
+                action.clone(),
+                CancelHandle::pending(),
+            )
+            .expect("the pending card accepts a waiter using the observed Domain row")
+        };
+
+        clock.advance_ms(1);
+        approval.send(answer(ID, SITE, Some(T + 3))).unwrap();
+        assert!(held.await.unwrap().is_ok());
+        assert!(desk.raised(ID).unwrap().applied);
+        assert!(rows(&store).contains(&old));
+        assert!(early.is_live());
+        assert!(late.is_live());
+        let cancel = CancelHandle::pending();
+        let _settlement = lock.lock().await;
+        assert!(desk
+            .open_website_offer(&card.session, &card.subject)
+            .is_none());
+        assert!(desk
+            .hold_website_classification(&card, &store, &late, action.clone(), cancel.clone())
+            .is_none());
+        assert!(
+            ClassificationUpgrade::arm(&late, &store, ID, action, cancel).is_some(),
+            "the desk must refuse the settled card even when the store can still arm this read"
+        );
+        drop(pending);
+    })
+    .await
+    .unwrap();
+}
+
 fn text_posts(fixture: &Fixture) -> usize {
     fixture
         .state
@@ -777,8 +994,6 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
 
 #[tokio::test]
 async fn restarting_while_an_upgrade_is_held_does_not_apply_its_delayed_approval() {
-    use crate::agent_grants::AgentGrantStorage;
-
     const ID: &str = "el_held_edit_at_restart";
     let clock = Arc::new(ManualWallClock::at(T + 2));
     let durable = Arc::new(InMemoryAgentGrantStorage::default());
@@ -864,6 +1079,122 @@ async fn restarting_while_an_upgrade_is_held_does_not_apply_its_delayed_approval
     assert_eq!(refused["input_dispatched"], false, "{refused}");
     assert_eq!(cards.len(), 1, "a fresh edit must ask again");
     assert!(restarted.state.lock().unwrap().inputs.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leaves_no_authority() {
+    tokio::time::timeout(HANG_GUARD, async {
+        const ID: &str = "el_published_edit_at_restart";
+        let clock = Arc::new(ManualWallClock::at(T + 2));
+        let durable = Arc::new(InMemoryAgentGrantStorage::default());
+        let store = open_recovery_store(&durable, &clock);
+        let earlier = earlier_browse_receipt(&store).await;
+        let [old] = rows(&store).try_into().unwrap();
+        let script = ScriptedCingulate::new();
+        let fixture = Fixture::with_saved_cards(
+            Some(Arc::new(script.clone())),
+            Some(store.clone()),
+            true,
+            &earlier,
+        );
+        let tab = fixture.claim(1).await;
+        let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+        assert!(cards.is_empty());
+        script.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":ID})),
+        );
+        let (waiting, approval) = control_site_wait(&script);
+        let frame = tool_frame(1, 100, type_message(&tab, &snapshot));
+        let registration = fixture.planes.cancellations.register((1, 1, 100));
+        let (writer, _replies) = mpsc::channel(16);
+        let arrival = crate::browser_queue::arrive(&frame, &fixture.planes);
+        let mut held = Box::pin(crate::computer_grants::tests::with_live(async {
+            let _registration = registration;
+            crate::browser_queue::scope(
+                arrival,
+                crate::handle_route_request(frame, &writer, &fixture.planes),
+            )
+            .await
+        }));
+        tokio::select! {
+            _ = &mut held => panic!("the input call finished before waiting for approval"),
+            entered = waiting => entered.unwrap(),
+        }
+        assert!(fixture.planes.user_browser_cards.holds(ID));
+
+        let desk = &fixture.planes.consent;
+        let card = desk.raised(ID).unwrap();
+        let published = {
+            let lock = desk.settlement_lock(&card.session);
+            let _settlement = lock.lock().await;
+            let selected = store
+                .authorize(&old.holder, website_demand(authorization::OBSERVE))
+                .unwrap();
+            let read = ClassificationUse::new(&selected).unwrap();
+            let _pending = desk
+                .hold_website_classification(
+                    &card,
+                    &store,
+                    &read,
+                    website_demand(authorization::MUTATE_REVERSIBLE),
+                    CancelHandle::pending(),
+                )
+                .unwrap();
+            clock.advance_ms(1);
+            let record = Record::parse(answer(ID, SITE, Some(T + 3))).unwrap();
+            assert!(desk.settle_website(&card, &record, &store, false).unwrap());
+            assert!(read.is_live(), "the desk published a working handoff");
+            assert!(!selected.is_live(), "the timed predecessor was replaced");
+            drop(held);
+            assert!(approval.is_closed());
+            let [successor] = rows(&store).try_into().unwrap();
+            assert_eq!(successor.id, old.id);
+            assert_eq!(successor.card_ref.as_deref(), Some(ID));
+            assert_eq!(successor.max_level, authorization::MUTATE_REVERSIBLE);
+            assert_eq!(successor.granted_at_ms, T + 3);
+            assert_eq!(successor.expires_at_ms, Some(T + 3 + 30 * MINUTE));
+            assert_eq!(
+                durable.load().unwrap().unwrap().grants,
+                std::slice::from_ref(&successor)
+            );
+            successor
+        };
+        let saved = saved_registry(&fixture);
+        let receipt = saved.iter().find(|row| row.elicitation_id == ID).unwrap();
+        assert!(receipt.applied && receipt.lifecycle.answered);
+        assert_eq!(receipt.lifecycle.answer_choice.as_deref(), Some(SITE));
+        assert!(fixture.state.lock().unwrap().inputs.is_empty());
+        drop(fixture);
+        drop(store);
+
+        let restart_clock = Arc::new(ManualWallClock::at(T + 4));
+        let store = open_recovery_store(&durable, &restart_clock);
+        let restarted = recovered(&store, &saved);
+        assert_eq!(restarted.planes.consent.raised(ID).as_ref(), Some(receipt));
+        assert_eq!(
+            durable.load().unwrap().unwrap().grants,
+            std::slice::from_ref(&published)
+        );
+        assert!(
+            published.is_usable(store.now_ms(), store.machine_uuid()),
+            "wall time remains on the row"
+        );
+        assert!(rows(&store).is_empty());
+        for tier in [authorization::OBSERVE, authorization::MUTATE_REVERSIBLE] {
+            assert!(store
+                .authorize(&published.holder, website_demand(tier))
+                .is_none());
+        }
+        let tab = restarted.claim(1).await;
+        let (refused, cards) = restarted.snapshot(1, &tab, "deny").await;
+        assert_eq!(refused["reason"], "consent_declined", "{refused}");
+        assert_eq!(cards.len(), 1, "the published row cannot fund a new read");
+        assert!(restarted.state.lock().unwrap().inputs.is_empty());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

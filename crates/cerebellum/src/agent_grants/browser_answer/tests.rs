@@ -912,6 +912,15 @@ fn a_predecessor_that_expires_during_the_durable_save_cannot_hand_off() {
 
 #[tokio::test]
 async fn revocation_after_publish_before_the_watcher_rearms_closes_the_commit_gate() {
+    check_revocation_after_publish(true).await;
+}
+
+#[tokio::test]
+async fn classification_alone_blocks_commit_when_its_published_successor_is_revoked() {
+    check_revocation_after_publish(false).await;
+}
+
+async fn check_revocation_after_publish(track_edit: bool) {
     use crate::grant_enforcement::{self, commit_current};
     let storage = Arc::new(CountedStorage::default());
     let wall = Arc::new(ManualWallClock::at(T));
@@ -941,14 +950,17 @@ async fn revocation_after_publish_before_the_watcher_rearms_closes_the_commit_ga
             ),
             BrowserAnswerWrite::Applied(_)
         ));
-        let edit = store
-            .authorize(&old.row().holder, browser_demand(MUTATE_REVERSIBLE))
-            .unwrap();
-        grant_enforcement::track(&edit);
+        if track_edit {
+            let edit = store
+                .authorize(&old.row().holder, browser_demand(MUTATE_REVERSIBLE))
+                .unwrap();
+            grant_enforcement::track(&edit);
+        }
         assert!(commit_current());
         // No await since publication: the watcher cannot have re-armed yet.
-        assert!(store.revoke(&edit.row().id, store.now_ms()).unwrap());
+        assert!(store.revoke(&old.row().id, store.now_ms()).unwrap());
         assert!(!cancel.is_cancelled());
+        assert!(!read.is_live());
         assert!(!commit_current());
         tokio::time::timeout(std::time::Duration::from_secs(2), cancel.cancelled())
             .await
