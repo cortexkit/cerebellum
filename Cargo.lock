@@ -455,6 +455,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "subc-os",
+ "subc-protocol",
+ "subc-transport",
  "tokio",
  "unicode-segmentation",
  "xkeysym",

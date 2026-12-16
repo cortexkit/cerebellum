@@ -218,8 +218,7 @@ pub(in crate::platform::windows) fn open(
                 deadline,
             } = create(&fresh.final_path, process_end)?;
             let bound = super::daemon::bind(app, sent, reap, cleanup)?;
-            super::daemon::check_policy(&bound, &fresh, deadline, &*gate)?;
-            bound.resume(&*gate)
+            bound.check_policy_and_resume(&fresh, deadline, &*gate)
         }
     })?;
     let started = Instant::now();

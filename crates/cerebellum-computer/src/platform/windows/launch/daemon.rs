@@ -87,7 +87,21 @@ impl Settlement<SdkChild> for SentCreate {
     }
 }
 
-type BoundLaunch<'a, C> = Guard<SdkChild, SentCreate, C, ReapSlot<'a>>;
+pub(super) struct BoundLaunch<'a, C: FnOnce(bool)>(Guard<SdkChild, SentCreate, C, ReapSlot<'a>>);
+
+impl<C: FnOnce(bool)> BoundLaunch<'_, C> {
+    /// Keep the native resume behind the policy check and retain cleanup on refusal.
+    pub(super) fn check_policy_and_resume(
+        self,
+        fresh: &Fresh,
+        end: Instant,
+        gate: &dyn WindowsLaunchGate,
+    ) -> Result<RetainedProcessHandle, OpenAppError> {
+        let process = self.0.process().expect("binding retained the process");
+        check_policy(process, fresh, end, gate)?;
+        self.0.resume(gate)
+    }
+}
 
 /// Move the attempt's cleanup owner here before inspecting the pair. The
 /// consuming callback receives true only if the held process signaled exit.
@@ -97,16 +111,17 @@ pub(super) fn bind<C: FnOnce(bool)>(
     reap: ReapSlot<'_>,
     cleanup: C,
 ) -> Result<BoundLaunch<'_, C>, OpenAppError> {
-    Guard::new(SdkChild(app), sent, cleanup, reap).bind()
+    Guard::new(SdkChild(app), sent, cleanup, reap)
+        .bind()
+        .map(BoundLaunch)
 }
 
-pub(super) fn check_policy<C: FnOnce(bool)>(
-    launch: &BoundLaunch<'_, C>,
+fn check_policy(
+    process: &RetainedProcessHandle,
     fresh: &Fresh,
     end: Instant,
     gate: &dyn WindowsLaunchGate,
 ) -> Result<(), OpenAppError> {
-    let process = launch.process().expect("binding retained the process");
     let expected =
         file_identity(fresh.file.read_only_handle()).map_err(|_| OpenAppError::Failed)?;
     if !matches!(process.image_mapping(&fresh.file), Ok(ImageMappingReading::SameFile(actual)) if actual == expected)
@@ -142,3 +157,6 @@ fn matches_sign_in(caller: &DesktopTokenFacts, child: &DesktopTokenFacts) -> boo
         && caller.session == child.session
         && caller.user_sid == child.user_sid
 }
+
+#[cfg(test)]
+mod native_policy;

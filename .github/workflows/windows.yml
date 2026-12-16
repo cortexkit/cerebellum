@@ -156,7 +156,7 @@ jobs:
           $expected = @{}
           foreach ($line in Get-Content .github/windows-executed-cases.txt) {
             if ($line -match '^\s*(#|$)') { continue }
-            if ($line -cnotmatch '^(unbound|bound|real|headful|desk-x64|desk-arm64|launch-handles|launch-slots|launch-guard|launch-wire) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
+            if ($line -cnotmatch '^(unbound|bound|real|headful|desk-x64|desk-arm64|launch-handles|launch-slots|launch-guard|launch-wire|launch-policy) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
               throw "Invalid Windows case: $line"
             }
             $phase, $case = $Matches[1], $Matches[2]
@@ -213,6 +213,43 @@ jobs:
               if ($passed -cnotcontains $case) { throw "Missing executed Windows case: $phase $case" }
             }
           }
+
+      - name: Check native daemon launch image policy and cleanup
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          $workspace = cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Test-Executable($package, $kind, $target, $selector) {
+            $member = @($workspace.packages | Where-Object { $_.name -ceq $package })
+            if ($member.Count -ne 1) { throw "Expected one workspace package named $package" }
+            $build = @(cargo test --locked --target $env:RUST_TARGET -p $package @selector --no-run --message-format=json)
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build $package/$target" }
+            $executables = @($build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+              $_.reason -ceq 'compiler-artifact' -and $_.package_id -ceq $member[0].id -and
+                $_.target.name -ceq $target -and $_.target.kind -ccontains $kind -and
+                $_.profile.test -eq $true -and $_.executable
+            } | ForEach-Object { $_.executable })
+            if ($executables.Count -ne 1 -or -not (Test-Path -LiteralPath $executables[0] -PathType Leaf)) {
+              throw "Expected one executable from Cargo for $package/$target"
+            }
+            return $executables[0]
+          }
+          $consumer = 'platform::windows::launch::daemon::native_policy::windows_daemon_policy_refuses_mapped_image_before_resume'
+          $supervisor = 'windows_daemon_policy_fixture_supervisor'
+          $env:CK_TEST_DAEMON_POLICY_CONSUMER_EXE = Test-Executable 'cerebellum-computer' 'lib' 'cerebellum_computer' @('--lib')
+          $fixture = Test-Executable 'cerebellum-windows' 'test' 'native_daemon_policy' @('--test', 'native_daemon_policy')
+          $out = @(& $fixture $supervisor --exact --ignored --show-output --format=pretty --test-threads=1)
+          $status = $LASTEXITCODE
+          $out | Write-Host
+          $passed = @($out | Where-Object { $_ -cmatch '^test \S+ \.\.\. ok\s*$' })
+          $receipt = @($out | Where-Object { $_ -ceq "verified isolated policy consumer: $consumer" })
+          if ($status -ne 0 -or $passed.Count -ne 1 -or $passed[0] -cne "test $supervisor ... ok" -or $receipt.Count -ne 1) {
+            throw 'Both exact native daemon policy cases must pass on the same isolated inherited connection'
+          }
+          $report = Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt'
+          @("launch-policy $supervisor", "launch-policy $consumer") | Add-Content -LiteralPath $report
 
       - name: Remove capture-login fixture trust
         if: always()

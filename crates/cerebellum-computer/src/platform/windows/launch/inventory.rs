@@ -697,6 +697,23 @@ pub(super) struct Fresh {
     _entry_lock: File,
 }
 
+#[cfg(test)]
+impl Fresh {
+    pub(super) fn mapping_fixture(path: PathBuf) -> Self {
+        Self {
+            file: lock_image_file(&path).unwrap(),
+            _entry_lock: File::open(&path).unwrap(),
+            final_path: path,
+            principal: Principal::Signed {
+                root: [0; 32],
+                cn: "fixture".into(),
+                organization: "fixture".into(),
+                program: "fixture.exe".into(),
+            },
+        }
+    }
+}
+
 #[test]
 fn windows_stream_image_hash_timeout_leaves_the_cache_unverified_and_retryable() {
     let slot = verification_state(Err(IdentityError::ImageHashDeadline));
