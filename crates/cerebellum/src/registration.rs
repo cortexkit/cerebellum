@@ -13,18 +13,29 @@ use subc_protocol::claim::{
 };
 use subc_protocol::{Frame, FrameType};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
-use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
+#[cfg(unix)]
+use tokio::io::WriteHalf;
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::scope_watch::{ControlAnswer, ControlRequests, CorrelationRange, Correlations};
+use crate::scope_watch::{ControlAnswer, ControlRequests, CorrelationRange};
 use crate::{configure_tcp_keepalive, ModuleError};
+#[cfg(windows)]
+use cerebellum_windows::{LaunchReplies, RegistrationHandoff, RegistrationReader};
 
 pub(crate) trait ModuleStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ModuleStream for T {}
 pub(crate) type Stream = Box<dyn ModuleStream>;
 
-pub(super) struct Handoff(Stream);
+pub(super) enum Handoff {
+    #[cfg(windows)]
+    Inherited(RegistrationHandoff),
+    #[cfg(unix)]
+    Inherited(Stream),
+    #[cfg(all(windows, test))]
+    Fixture(Stream),
+}
 
 /// The authentication handshake does not turn a TCP connection into an
 /// inherited registration. Keep the connection's origin past the handshake.
@@ -35,9 +46,45 @@ pub(super) enum Origin {
     Tcp,
 }
 
-pub(super) struct Authenticated {
-    stream: Stream,
-    origin: Origin,
+pub(super) enum Authenticated {
+    Plain(Stream, Origin),
+    #[cfg(windows)]
+    Inherited(RegistrationReader, Writer),
+}
+
+#[cfg(unix)]
+type Writer = WriteHalf<Stream>;
+#[cfg(windows)]
+type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+
+pub(super) enum Reader {
+    Plain(ReadHalf<Stream>),
+    #[cfg(windows)]
+    Inherited(RegistrationReader),
+}
+
+impl Reader {
+    pub(super) async fn read_one(self) -> (Result<Option<Frame>, String>, Self) {
+        match self {
+            Self::Plain(mut reader) => {
+                let (frame, _) = crate::read_one(&mut reader).await;
+                (frame, Self::Plain(reader))
+            }
+            #[cfg(windows)]
+            Self::Inherited(reader) => {
+                let (frame, reader) = reader.read_one().await;
+                (frame, Self::Inherited(reader))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn launch_replies(&self) -> Option<LaunchReplies> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Inherited(reader) => Some(reader.launch_replies()),
+        }
+    }
 }
 
 impl Authenticated {
@@ -47,40 +94,55 @@ impl Authenticated {
     ) -> Result<Self, ModuleError> {
         let conn = connection_file::read(path)
             .map_err(|e| ModuleError::Message(format!("reading connection file: {e}")))?;
-        let (mut stream, origin) = if let Some(Handoff(stream)) = handoff {
-            (stream, Origin::Inherited)
-        } else {
-            let endpoint = conn
-                .endpoints
-                .first()
-                .ok_or_else(|| ModuleError::Message("connection file has no endpoints".into()))?;
-            let addr = format!("{}:{}", endpoint.host, endpoint.port);
-            let stream = TcpStream::connect(&addr)
-                .await
-                .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?;
-            configure_tcp_keepalive(&stream)?;
-            (Box::new(stream) as Stream, Origin::Tcp)
+        let (mut stream, origin) = match handoff {
+            #[cfg(windows)]
+            Some(Handoff::Inherited(handoff)) => {
+                let (reader, writer) = handoff
+                    .authenticate(&conn, Duration::from_secs(5), crate::HELLO_CORR)
+                    .await
+                    .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
+                return Ok(Self::Inherited(reader, Box::new(writer)));
+            }
+            #[cfg(unix)]
+            Some(Handoff::Inherited(stream)) => (stream, Origin::Inherited),
+            #[cfg(all(windows, test))]
+            Some(Handoff::Fixture(stream)) => (stream, Origin::Inherited),
+            None => {
+                let endpoint = conn.endpoints.first().ok_or_else(|| {
+                    ModuleError::Message("connection file has no endpoints".into())
+                })?;
+                let addr = format!("{}:{}", endpoint.host, endpoint.port);
+                let stream = TcpStream::connect(&addr)
+                    .await
+                    .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?;
+                configure_tcp_keepalive(&stream)?;
+                (Box::new(stream) as Stream, Origin::Tcp)
+            }
         };
         authenticate_client(&mut stream, &conn, Duration::from_secs(5))
             .await
             .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
-        Ok(Self { stream, origin })
+        Ok(Self::Plain(stream, origin))
     }
 
-    pub(super) fn split(self) -> (Origin, ReadHalf<Stream>, WriteHalf<Stream>) {
-        let (reader, writer) = tokio::io::split(self.stream);
-        (self.origin, reader, writer)
+    pub(super) fn split(self) -> (Origin, Reader, Writer) {
+        match self {
+            Self::Plain(stream, origin) => {
+                let (reader, writer) = tokio::io::split(stream);
+                #[cfg(windows)]
+                let writer = Box::new(writer);
+                (origin, Reader::Plain(reader), writer)
+            }
+            #[cfg(windows)]
+            Self::Inherited(reader, writer) => {
+                (Origin::Inherited, Reader::Inherited(reader), writer)
+            }
+        }
     }
 }
 
 static OWNER: OnceLock<ControlRequests> = OnceLock::new();
 static LIVE: AtomicBool = AtomicBool::new(false);
-
-#[expect(
-    dead_code,
-    reason = "No live launch request uses the reserved range yet"
-)]
-static LAUNCH_CORRELATIONS: Correlations = Correlations::new(CorrelationRange::Launch);
 
 pub(crate) struct RegistrationLease;
 impl Drop for RegistrationLease {
@@ -93,15 +155,20 @@ impl Drop for RegistrationLease {
 /// On Windows the SDK consumes the decision pinned by main; on Unix adoption
 /// sets close-on-exec before returning the channel.
 pub(super) fn take_before_any_spawn() -> Result<Option<Handoff>, ModuleError> {
+    #[cfg(windows)]
+    let channel = RegistrationHandoff::take_before_any_spawn();
+    #[cfg(unix)]
     let channel = subc_client_rs::registration::adopt_channel()
-        .map_err(|error| ModuleError::Message(format!("registration channel: {error}")))?;
+        .map(|channel| channel.map(|stream| Box::new(stream) as Stream));
+    let channel =
+        channel.map_err(|error| ModuleError::Message(format!("registration channel: {error}")))?;
     let Some(channel) = channel else {
         return Ok(None);
     };
     OWNER
         .set(ControlRequests::new(CorrelationRange::Claim))
         .map_err(|_| ModuleError::Message("registration owner already installed".into()))?;
-    Ok(Some(Handoff(Box::new(channel))))
+    Ok(Some(Handoff::Inherited(channel)))
 }
 
 pub(super) fn connect(

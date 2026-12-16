@@ -65,6 +65,10 @@ fn missing_daemon_features(ack: &ModuleHelloAckBody, expect_settings: bool) -> S
 pub(super) struct ConnectionControl<'a> {
     pub(super) settings: Option<&'a Session>,
     pub(super) origin: registration::Origin,
+    // Kept with this connection for the launch worker. A TCP HELLO_ACK and a
+    // prepared fixture never install a launch source.
+    #[cfg(windows)]
+    _launch_replies: Option<&'a cerebellum_windows::LaunchReplies>,
     missing_features: &'a str,
     #[cfg(not(test))]
     shared_bus: Option<&'a shared_bus::SharedBus>,
@@ -100,7 +104,10 @@ pub(super) async fn run(
             Ok(connection) => connection,
             Err(error) => return ModuleEnding::Disconnected(Err(error)),
         };
-    let (origin, mut read_half, write_half) = connection.split();
+    let (origin, reader, write_half) = connection.split();
+    #[cfg(windows)]
+    let launch_replies = real_module.then(|| reader.launch_replies()).flatten();
+    let mut incoming = Incoming::new(reader, registration::Reader::read_one);
     let deadlines = Arc::new(ConnectionDeadlines::default());
     let mut preparing: Option<JoinHandle<Preparation>> = None;
     let mut ready: Option<Prepared> = None;
@@ -114,7 +121,7 @@ pub(super) async fn run(
             .and_then(settings::config_declaration);
         let can_declare = declaration.is_some();
         send_hello(&writer, &config, real_module, can_declare).await?;
-        let ack = expect_hello_ack(&mut read_half).await?;
+        let ack = decode_hello_ack(incoming.read().await)?;
         let managed = can_declare
             && ack
                 .subc_capabilities
@@ -125,11 +132,12 @@ pub(super) async fn run(
         let connection_control = ConnectionControl {
             settings: session.as_ref(),
             origin,
+            #[cfg(windows)]
+            _launch_replies: launch_replies.as_ref(),
             missing_features: &missing_features,
             #[cfg(not(test))]
             shared_bus: None,
         };
-        let mut incoming = Incoming::new(&mut read_half, read_one);
         let mut waiting = VecDeque::new();
         let module_id = config.module_id.clone();
         let startup = async {

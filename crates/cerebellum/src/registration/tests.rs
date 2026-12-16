@@ -1,4 +1,5 @@
 use super::*;
+use crate::scope_watch::Correlations;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -303,13 +304,11 @@ async fn channel_claim_presentation_refusal_never_continues_as_direct() {
 #[tokio::test]
 async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
     let (client, daemon) = tokio::io::duplex(128 * 1024);
-    check_connection(
-        Some(Handoff(Box::new(client))),
-        1,
-        async { daemon },
-        Origin::Inherited,
-    )
-    .await;
+    #[cfg(unix)]
+    let handoff = Handoff::Inherited(Box::new(client));
+    #[cfg(windows)]
+    let handoff = Handoff::Fixture(Box::new(client));
+    check_connection(Some(handoff), 1, async { daemon }, Origin::Inherited).await;
 }
 
 #[tokio::test]
@@ -354,7 +353,9 @@ async fn check_connection<S: ModuleStream>(
     .unwrap();
     let module = async {
         let connection = Authenticated::connect(&path, handoff).await.unwrap();
-        let (origin, mut reader, mut writer) = connection.split();
+        let (origin, reader, mut writer) = connection.split();
+        #[cfg(windows)]
+        assert!(reader.launch_replies().is_none());
         let (tx, mut rx) = mpsc::channel(1);
         crate::send_hello_for_test(
             &tx,
@@ -367,7 +368,8 @@ async fn check_connection<S: ModuleStream>(
         write_frame(&mut writer, &rx.recv().await.unwrap())
             .await
             .unwrap();
-        let ack = crate::expect_hello_ack(&mut reader).await.unwrap();
+        let (frame, _) = reader.read_one().await;
+        let ack = crate::decode_hello_ack(frame).unwrap();
         assert_eq!(ack.subc_capabilities, [APP_LAUNCH_SUSPENDED_CAPABILITY]);
         assert_eq!(origin, expected_origin);
         if expected_origin == Origin::Tcp {

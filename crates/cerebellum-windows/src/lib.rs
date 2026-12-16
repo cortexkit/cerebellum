@@ -79,6 +79,8 @@ mod input_facts;
 mod junction_fixture;
 #[cfg(windows)]
 mod launch_facts;
+#[cfg(any(windows, test))]
+mod launch_reply_slots;
 #[cfg(windows)]
 mod named_pipe;
 #[cfg(windows)]
@@ -93,6 +95,10 @@ mod pointer_facts;
 pub mod process;
 #[cfg(windows)]
 mod process_readings;
+#[cfg(windows)]
+mod registration;
+#[cfg(windows)]
+pub use registration::{LaunchReplies, LaunchSupport, RegistrationHandoff, RegistrationReader};
 #[cfg(windows)]
 pub mod profile_fs;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]

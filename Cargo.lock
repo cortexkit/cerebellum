@@ -523,7 +523,11 @@ dependencies = [
 name = "cerebellum-windows"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+ "subc-client-rs",
  "subc-os",
+ "subc-protocol",
+ "subc-transport",
  "tokio",
  "windows",
  "windows-sys 0.61.2",

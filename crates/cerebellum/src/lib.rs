@@ -3028,13 +3028,19 @@ async fn send_hello(
     send(writer, frame).await
 }
 
+#[cfg(test)]
 async fn expect_hello_ack<R>(reader: &mut R) -> Result<ModuleHelloAckBody, ModuleError>
 where
     R: AsyncRead + Unpin,
 {
-    let frame = read_frame(reader)
-        .await
-        .map_err(|e| ModuleError::Message(e.to_string()))?
+    decode_hello_ack(read_frame(reader).await.map_err(|e| e.to_string()))
+}
+
+fn decode_hello_ack(
+    frame: Result<Option<Frame>, String>,
+) -> Result<ModuleHelloAckBody, ModuleError> {
+    let frame = frame
+        .map_err(ModuleError::Message)?
         .ok_or_else(|| ModuleError::Message("connection closed before HELLO_ACK".into()))?;
     match frame.header.ty {
         FrameType::HelloAck => serde_json::from_slice(&frame.body).map_err(ModuleError::Json),
