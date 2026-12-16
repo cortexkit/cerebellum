@@ -210,7 +210,29 @@ pub(super) async fn handle_control_request(
             role_versions: _,
             call_mode,
         } => {
+            use cerebellum_core::identity::PairedBind;
             let surface = RouteSurface::from_target(&target);
+            // Daemon stamps outside the bind variant: the operator app and the
+            // attested phone build. Read once, before admission, because a
+            // paired device is classified from them.
+            let peer = serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body)
+                .unwrap_or_default();
+            // Only this module's management surface serves paired devices, and
+            // only their ability settings operations; see `ability_access::admit`.
+            let paired = if surface == RouteSurface::Management {
+                PairedBind::classify(&principal, &identity, &peer, scope.as_ref())
+            } else {
+                PairedBind::NotPaired
+            };
+            if paired == PairedBind::Refused {
+                return send_principal_denied(
+                    writer,
+                    frame.header.ver,
+                    frame.header.corr,
+                    &principal,
+                )
+                .await;
+            }
             let catalog_consumer = surface == RouteSurface::CatalogConsumer;
             if catalog_consumer && !ability_catalog::caller_admitted(principal.as_ref()) {
                 let error = ability_catalog::caller_forbidden();
@@ -309,7 +331,7 @@ pub(super) async fn handle_control_request(
                 && !private_content::bind_admitted(&principal, &target)
                 && !crate::agent_data::bind_admitted(&principal, &target)
                 && !catalog_consumer
-                && !management_dispatch::ability_access::bind_admitted(&principal, &target)
+                && !management_dispatch::ability_access::bind_admitted(paired, &target)
                 && !view_reader
             {
                 return send_principal_denied(
@@ -385,12 +407,9 @@ pub(super) async fn handle_control_request(
             // delegation. Retaining it also lets call records name the scope
             // and lets its owner withdraw calls when the scope is revoked.
             .with_scope(scope);
-            if let Ok(peer) =
-                serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body)
-            {
-                accepted_facts.operator_app = peer.operator_app;
-                accepted_facts.peer_build = peer.peer_build;
-            }
+            accepted_facts.operator_app = peer.operator_app;
+            accepted_facts.peer_build = peer.peer_build;
+            accepted_facts.paired_device = paired.device();
             accepted_facts.call_mode =
                 call_mode.unwrap_or(subc_protocol::call_mode::CallMode::Classic);
             if let Some(head) = head {

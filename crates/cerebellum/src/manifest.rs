@@ -436,10 +436,10 @@ fn callosum_declarations() -> ProviderDeclarations {
         (
             "phone_operations".into(),
             json!([
-                {"surface": "management", "name": LIST, "audience": ["phone", "simulator"]},
-                {"surface": "management", "name": CHOICES, "audience": ["phone"]},
-                {"surface": "management", "name": GRANT, "audience": ["phone"]},
-                {"surface": "management", "name": REVOKE, "audience": ["phone"]}
+                {"surface": "management", "name": LIST, "audience": ["phone", "simulator", "app"]},
+                {"surface": "management", "name": CHOICES, "audience": ["phone", "app"]},
+                {"surface": "management", "name": GRANT, "audience": ["phone", "app"]},
+                {"surface": "management", "name": REVOKE, "audience": ["phone", "app"]}
             ]),
         ),
     ]);
@@ -1124,10 +1124,10 @@ mod tests {
             "callosum": {
                 "version": 1,
                 "phone_operations": [
-                    {"surface": "management", "name": "ability_access.list", "audience": ["phone", "simulator"]},
-                    {"surface": "management", "name": "ability_access.choices", "audience": ["phone"]},
-                    {"surface": "management", "name": "ability_access.grant", "audience": ["phone"]},
-                    {"surface": "management", "name": "ability_access.revoke", "audience": ["phone"]}
+                    {"surface": "management", "name": "ability_access.list", "audience": ["phone", "simulator", "app"]},
+                    {"surface": "management", "name": "ability_access.choices", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "ability_access.grant", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "ability_access.revoke", "audience": ["phone", "app"]}
                 ]
             }
         });
@@ -1140,6 +1140,19 @@ mod tests {
             .unwrap()
             .iter()
             .all(|operation| operation["name"] != "ability_access.get"));
+        // A simulator may at most read access; it is never offered a change.
+        for operation in declarations["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap()
+        {
+            let audience = operation["audience"].as_array().unwrap();
+            let simulator = audience.iter().any(|entry| entry == "simulator");
+            assert_eq!(
+                simulator,
+                operation["name"] == "ability_access.list",
+                "{operation}"
+            );
+        }
     }
 
     #[test]
