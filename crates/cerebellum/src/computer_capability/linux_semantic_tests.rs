@@ -864,6 +864,13 @@ fn keep_fixture_clock_paused() -> std::sync::mpsc::Sender<()> {
     done
 }
 
+async fn resume_fixture_clock() {
+    // AT-SPI sets absolute deadlines on the standard monotonic clock.
+    let now = Instant::from_std(std::time::Instant::now());
+    tokio::time::advance(now.saturating_duration_since(Instant::now())).await;
+    tokio::time::resume();
+}
+
 async fn await_current_focus_request(
     effects: &Arc<Effects>,
     timing: &std::sync::Mutex<WriteTimingForTest>,
@@ -914,9 +921,7 @@ async fn normal_clock_refuses_held_focus() {
     // The earlier state read recorded focus, and the write already checked
     // the addressed element's ancestry. Catch up to the standard clock used
     // to set the AT-SPI deadline, then let that timer expire on current focus.
-    let now = Instant::from_std(std::time::Instant::now());
-    tokio::time::advance(now.saturating_duration_since(Instant::now())).await;
-    tokio::time::resume();
+    resume_fixture_clock().await;
     let refused = write.await;
     assert_eq!(refused["outcome"], "secure_field_refused", "{refused}");
     assert_eq!(refused["reason"], "focus_unreadable", "{refused}");
@@ -1061,8 +1066,9 @@ async fn linux_semantic_wire_uses_exact_peer_and_applies_addressed_floors() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn linux_semantic_press_after_slow_post_write_focus_read() {
+    let _clock = keep_fixture_clock_paused();
     let bus = TestAtspiBus::start().await;
     let editor = bus.app("Semantic Editor").await;
     let other = bus.app("Unrelated Editor").await;
@@ -1079,7 +1085,6 @@ async fn linux_semantic_press_after_slow_post_write_focus_read() {
     let button = element(&read, "Apply");
 
     write_with_slow_post_write_focus(&planes, &editor.effects, &entry).await;
-    *editor.effects.keyboard_focus.lock().unwrap() = None;
 
     let pressed = wire(&planes, "press_element", json!({"element_id":button})).await;
     assert_eq!(pressed["outcome"], "completed", "{pressed}");
@@ -1087,8 +1092,9 @@ async fn linux_semantic_press_after_slow_post_write_focus_read() {
     assert_eq!(other.effects.posts.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn linux_semantic_press_refuses_focus_change_after_slow_post_write_focus_read() {
+    let _clock = keep_fixture_clock_paused();
     let bus = TestAtspiBus::start().await;
     let editor = bus.app("Semantic Editor").await;
     let (planes, _) = rig(SessionKind::X11, bus.selected.clone(), false);
@@ -1111,27 +1117,90 @@ async fn linux_semantic_press_refuses_focus_change_after_slow_post_write_focus_r
     assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn linux_semantic_press_refuses_when_fresh_focus_read_times_out() {
+    let _clock = keep_fixture_clock_paused();
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Semantic Editor").await;
+    let (planes, _) = rig(SessionKind::X11, bus.selected.clone(), false);
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Semantic Editor"}),
+        || {},
+    )
+    .await;
+    let button = element(&read, "Apply");
+
+    // Hold all label state replies: focus can be sampled before the press
+    // checks it again at dispatch.
+    let gate = editor
+        .effects
+        .label_state_gate
+        .get_or_init(|| tokio::sync::Semaphore::new(0));
+    let press = wire(&planes, "press_element", json!({"element_id":button}));
+    tokio::pin!(press);
+    tokio::select! {
+        () = editor.effects.label_state_held.notified() => {},
+        reply = &mut press => panic!("the press did not reach a held focus read: {reply}"),
+    }
+    resume_fixture_clock().await;
+    let refused = press.await;
+    gate.close();
+    assert_eq!(refused["outcome"], "secure_field_refused", "{refused}");
+    assert_eq!(refused["reason"], "focus_unreadable", "{refused}");
+    assert_eq!(editor.effects.posts.load(Ordering::SeqCst), 0);
+}
+
+async fn await_label_state_request(
+    requested: oneshot::Receiver<()>,
+    write: Pin<&mut impl Future<Output = Value>>,
+) {
+    tokio::select! {
+        requested = requested => requested.expect("the fixture dropped the held label read"),
+        reply = write => panic!("the write finished before reading the held label: {reply}"),
+    }
+}
+
 async fn write_with_slow_post_write_focus(
     planes: &crate::Planes,
     effects: &Arc<Effects>,
     entry: &str,
 ) {
-    let posted = Arc::downgrade(effects);
-    *effects.keyboard_focus.lock().unwrap() = Some(Box::new(move || {
-        // After the setter, report the same focus but miss the short focus
-        // deadline while still answering within the tree read's longer bound.
-        if posted.upgrade().unwrap().posts.load(Ordering::SeqCst) != 0 {
-            KeyboardFocus::Slow
-        } else {
-            KeyboardFocus::Entry
-        }
-    }));
-    let written = wire(
+    let readback = effects
+        .text_read_gate_after_post
+        .get_or_init(|| tokio::sync::Semaphore::new(0));
+    let write = wire(
         planes,
         "write_text",
         json!({"element_id":entry,"text":"Hello 🦀","write_mode":"replace_value"}),
-    )
-    .await;
+    );
+    tokio::pin!(write);
+    tokio::select! {
+        () = effects.text_read_held.notified() => {},
+        reply = &mut write => panic!("the write never reached post-setter readback: {reply}"),
+    }
+
+    // Arm the hold before releasing the value read, so it only catches a
+    // post-write focus sample. Holding the label does not lock the entry.
+    let (requested, release) = effects.hold_next_label_state();
+    readback.close();
+    await_label_state_request(requested, write.as_mut()).await;
+
+    // The next tree read can reach the label only after the short focus
+    // sample gave up. Pause again there, before releasing either reply, so
+    // the write's full tree and the following press don't race the clock.
+    let (next_requested, next_release) = effects.hold_next_label_state();
+    resume_fixture_clock().await;
+    await_label_state_request(next_requested, write.as_mut()).await;
+    tokio::time::pause();
+    release
+        .send(())
+        .expect("the timed-out label reply was dropped");
+    next_release
+        .send(())
+        .expect("the next label reply was dropped");
+    let written = write.await;
     assert_eq!(written["outcome"], "completed", "{written}");
     assert_eq!(written["effect_status"], "effect_observed", "{written}");
     assert!(state_text(&written).contains("Hello 🦀"), "{written}");

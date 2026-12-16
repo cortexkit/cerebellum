@@ -460,6 +460,8 @@ pub struct Effects {
     pub file_chooser: AtomicBool,
     pub keyboard_focus: Mutex<Option<FocusReading>>,
     next_label_state: Mutex<Option<LabelStateHold>>,
+    pub label_state_gate: std::sync::OnceLock<tokio::sync::Semaphore>,
+    pub label_state_held: tokio::sync::Notify,
     pub keyboard_pending_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     keyboard_main_loop: tokio::sync::Mutex<()>,
     pub keyboard_entry_in_second_window: AtomicBool,
@@ -950,6 +952,10 @@ impl Accessible {
             }
         }
         if self.node.path == LABEL {
+            if let Some(gate) = self.effects.label_state_gate.get() {
+                self.effects.label_state_held.notify_one();
+                let _ = gate.acquire().await;
+            }
             if let Some(read_started) = self.effects.keyboard_qt_walk.get() {
                 read_started.notified().await;
             }
