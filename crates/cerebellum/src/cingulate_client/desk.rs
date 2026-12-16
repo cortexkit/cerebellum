@@ -776,7 +776,7 @@ pub struct ConsentDesk {
     /// The grant store's suspend-inclusive clock, read when each reply from
     /// the consent service arrives. A timed website answer is bounded by that
     /// arrival; without it the answer cannot grant a temporary permission.
-    receipt_clock: Mutex<Option<Arc<crate::agent_grants::WebsiteClock>>>,
+    receipt_clock: Option<Arc<crate::agent_grants::WebsiteClock>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -812,7 +812,7 @@ impl ConsentDesk {
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             clock: Arc::new(crate::wall_clock_ms),
-            receipt_clock: Mutex::new(None),
+            receipt_clock: None,
         }
     }
 
@@ -835,7 +835,7 @@ impl ConsentDesk {
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             clock: Arc::new(crate::wall_clock_ms),
-            receipt_clock: Mutex::new(None),
+            receipt_clock: None,
         };
         // Never reuse a claimed approval after a restart. A dispatch with no
         // final outcome may have run; a claim not yet dispatched did not run.
@@ -1011,22 +1011,15 @@ impl ConsentDesk {
         mut self,
         clock: Option<Arc<crate::agent_grants::WebsiteClock>>,
     ) -> Self {
-        self.receipt_clock = Mutex::new(clock);
+        self.receipt_clock = clock;
         self
-    }
-
-    /// Point an installed test desk at the clock of a grant store swapped in
-    /// after the desk was built.
-    #[cfg(test)]
-    pub(crate) fn set_receipt_clock(&self, clock: Option<Arc<crate::agent_grants::WebsiteClock>>) {
-        *lock(&self.receipt_clock) = clock;
     }
 
     /// The elapsed reading for a reply arriving now, if this desk has a clock.
     fn arrival_reading(&self) -> Option<u64> {
         #[cfg(not(test))]
         use cerebellum_core::clock::MonotonicClock;
-        let clock = lock(&self.receipt_clock).clone()?;
+        let clock = self.receipt_clock.as_ref()?;
         Some(clock.suspend_inclusive_now().as_nanos())
     }
 
