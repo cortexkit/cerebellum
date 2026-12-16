@@ -1,0 +1,22 @@
+//! Read-only text recognition from the pixels of a released picture.
+
+mod contract;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use contract::{read_picture_text_with, PictureTextPasses};
+pub use contract::{
+    OutlinePass, Pass, PictureTextFacts, RawLine, RawLineGeometry, RawQuad, RawRect, TextPass,
+};
+
+/// Without a native reader, leave the picture untouched and report no facts.
+pub fn read_picture_text(
+    _bgra: &[u8],
+    _width: u32,
+    _height: u32,
+    _keep_going: &dyn Fn() -> bool,
+) -> PictureTextFacts {
+    PictureTextFacts {
+        text: Pass::Unavailable,
+        outlines: OutlinePass::NotRun,
+    }
+}
