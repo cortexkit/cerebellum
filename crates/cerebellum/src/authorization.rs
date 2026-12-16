@@ -1149,12 +1149,16 @@ pub(crate) fn site_input_floor(
         ) => selects || picks_value || input_type == Some("number"),
         Some(Key::Tab | Key::ShiftTab) => false,
         None => {
+            // A click can hit the number spinner or the search clear button
+            // even when hit testing reports only the input itself.
+            let has_native_pointer_control = matches!(input_type, Some("number" | "search"));
             action == Action::Type
                 || (matches!(action, Action::Click | Action::ClickPoint)
                     && (selects_value
                         || selects
                         || record.is_some_and(|record| record.native_option)
                         || picks_value
+                        || has_native_pointer_control
                         || resets))
         }
     };

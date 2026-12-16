@@ -97,6 +97,7 @@ struct Browser {
     login_step: Arc<AtomicUsize>,
     checkbox_page: Arc<AtomicBool>,
     checked: Arc<AtomicBool>,
+    native_field: Arc<Mutex<Option<&'static str>>>,
     frames: Arc<Mutex<Vec<FrameDocument>>>,
     readable_frames: Arc<Mutex<Vec<FrameDocument>>>,
 }
@@ -170,6 +171,7 @@ impl OwnedBrowserProcess for Process {
         _: u64,
     ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
         let origin = canonical_origin_from_url(origin).unwrap();
+        let input_type = self.0.native_field.lock().unwrap().unwrap_or("text");
         let targets = [
             (
                 "Button",
@@ -193,7 +195,7 @@ impl OwnedBrowserProcess for Process {
                     NodeIdentityInput::new("target", "frame-main", 44),
                     TargetKind::Input,
                 )
-                .input_type("text"),
+                .input_type(input_type),
             ),
             (
                 "Submit",
@@ -446,8 +448,8 @@ impl OwnedBrowserProcess for Process {
         })
     }
 
-    /// Every point is on the submit button of a sign-in form, so a click
-    /// there carries the credential form-submit hazard.
+    /// Points hit the native field when configured, otherwise the submit
+    /// button of a sign-in form that has a password field.
     fn classify_point(
         &mut self,
         _: &str,
@@ -458,6 +460,19 @@ impl OwnedBrowserProcess for Process {
     ) -> Result<Result<NonTypeClassificationRecord, ClassificationUnavailable>, NavigationDriveError>
     {
         let origin = canonical_origin_from_url(document_url).expect("the page has an origin");
+        if let Some(input_type) = *self.0.native_field.lock().unwrap() {
+            let target = ElementClassificationInput::new(
+                NodeIdentityInput::new("target", "frame-main", 44),
+                TargetKind::Input,
+            )
+            .input_type(input_type);
+            return Ok(Ok(classify_click(&NonTypeClassificationInput::new(
+                document_epoch,
+                target,
+                origin,
+            ))
+            .unwrap()));
+        }
         let target = ElementClassificationInput::new(
             NodeIdentityInput::new("target", "frame-main", 42),
             TargetKind::Button,
@@ -2064,6 +2079,81 @@ async fn baseline_public_reads_and_ordinary_clicks_need_no_card() {
             "{row}"
         );
         assert_eq!(row["format_version"], "ck-browser-journal/v8");
+    }
+}
+
+async fn native_field_pointer_requires_edit(kind: &'static str, action: &str) {
+    use cerebellum::authorization::{COMPOSE, MUTATE_REVERSIBLE};
+    use cerebellum::browser::Operation;
+    use cerebellum::browser_signed_in::SignedInDomains;
+
+    let mut fixture = Fixture::new();
+    *fixture.browser.native_field.lock().unwrap() = Some(kind);
+    let route = fixture
+        .route(Session::primary("c-native-field", AGENT))
+        .await;
+    let snapshot = public_snapshot(&fixture, &route, PUBLIC).await;
+    let args = if action == "browser.click_point" {
+        let shot = fixture.call(&route, "browser.screenshot", json!({})).await;
+        assert_authorized(&shot, "native field screenshot");
+        json!({"snapshot_id":shot["snapshot_id"],"x_px":0,"y_px":0,
+            "image_width_px":shot["image_width_px"],"image_height_px":shot["image_height_px"]})
+    } else {
+        json!({"snapshot_id":snapshot["snapshot_id"],"ref":named_ref(&snapshot, "Text")})
+    };
+    let mut args = args;
+    args["intent"] = json!("click the field");
+    args["severity"] = json!({"tier":COMPOSE,"credential":false,"financial":false});
+
+    let profile = SignedInDomains::profile_name(&route.identity);
+    assert!(!fixture.signed_in.is_signed_in(AGENT, &profile, PUBLIC));
+    for (phase, allowed) in [("public baseline", true), ("Browse", false), ("Edit", true)] {
+        if phase == "Browse" {
+            fixture.signed_in.record(AGENT, &profile, PUBLIC).unwrap();
+            fixture.seed(AGENT, GrantSubject::Origin(PUBLIC.into()), COMPOSE, &[]);
+        } else if phase == "Edit" {
+            fixture.seed(
+                AGENT,
+                GrantSubject::Origin(PUBLIC.into()),
+                MUTATE_REVERSIBLE,
+                &[],
+            );
+        }
+        let log_start = fixture.planes.browser.operation_log().await.len();
+        let reply = fixture.call(&route, action, args.clone()).await;
+        let log = fixture.planes.browser.operation_log().await;
+        let posts: Vec<_> = log[log_start..]
+            .iter()
+            .map(|(_, op)| op)
+            .filter(|op| matches!(op, Operation::CdpInputPress | Operation::CdpInputRelease))
+            .collect();
+        let case = format!("{phase}: {kind} {action}");
+        if allowed {
+            assert_authorized(&reply, &case);
+            assert_eq!(
+                posts,
+                [&Operation::CdpInputPress, &Operation::CdpInputRelease]
+            );
+        } else {
+            assert!(posts.is_empty(), "{case} posted pointer input: {reply}");
+            assert_refused(&reply, &case);
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn native_field_click_requires_edit_after_sign_in() {
+    for kind in ["number", "search"] {
+        native_field_pointer_requires_edit(kind, "browser.click").await;
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn native_field_click_point_requires_edit_after_sign_in() {
+    for kind in ["number", "search"] {
+        native_field_pointer_requires_edit(kind, "browser.click_point").await;
     }
 }
 
