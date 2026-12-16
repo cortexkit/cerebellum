@@ -14,19 +14,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
+use cerebellum_core::format_floor::{read_floors, DurableFormat, FormatFloor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
 mod agent_marks;
+mod format;
+#[cfg(test)]
+mod format_tests;
 
 pub(crate) const QUERY: &str = "private_content.query";
 pub(crate) const CAPABILITY: &str = "private-content-marks/v2";
-/// Agent attribution and imported agent marks require version 3. Unattributed
-/// writes still use version 2, leaving rollback possible until attribution is used.
-pub const PRIVATE_CONTENT_FORMAT: DurableFormat = DurableFormat::new("private-content-marks", 3);
+/// Highest readable format. Writes retain the loaded version and physical floor.
+pub const PRIVATE_CONTENT_FORMAT: DurableFormat = DurableFormat::new("private-content-marks", 4);
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const REFRESH_MS: u64 = 60 * 60 * 1000;
 const FILE_NAME: &str = "private-content-marks.json";
@@ -52,7 +54,8 @@ const SOURCES: [Source; 3] = [
 ];
 
 /// How long a scope's mark is kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Retention {
     /// A head agent (or another long-lived agent scope) keeps what it read in
     /// its context for its whole life, so its marks never expire. There is
@@ -96,6 +99,8 @@ struct Document {
     runs: Marks,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     agents: BTreeMap<String, BTreeSet<Source>>,
+    #[serde(skip)]
+    sessions: format::Sessions,
 }
 
 /// The first stored shape: one map, every entry kept 24 hours.
@@ -153,12 +158,7 @@ impl Document {
             for (scope, sources) in other.marks(retention) {
                 let mine = self.marks_mut(retention).entry(scope.clone()).or_default();
                 for (source, time) in sources {
-                    let entry = mine.entry(*source).or_insert_with(|| time.clone());
-                    if time.agent() != entry.agent() {
-                        *entry = Mark::Legacy(time.time().max(entry.time()));
-                    } else if time.time() > entry.time() {
-                        *entry = time.clone();
-                    }
+                    merge_mark(mine, *source, time);
                 }
             }
         }
@@ -168,7 +168,17 @@ impl Document {
                 .or_default()
                 .extend(sources);
         }
+        self.sessions.merge(&other.sessions);
         self.version = self.version.max(other.version);
+    }
+}
+
+fn merge_mark(marks: &mut BTreeMap<Source, Mark>, source: Source, incoming: &Mark) {
+    let existing = marks.entry(source).or_insert_with(|| incoming.clone());
+    if incoming.agent() != existing.agent() {
+        *existing = Mark::Legacy(incoming.time().max(existing.time()));
+    } else if incoming.time() > existing.time() {
+        *existing = incoming.clone();
     }
 }
 
@@ -184,6 +194,9 @@ fn load(path: &Path) -> io::Result<Option<Document>> {
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid());
+    }
+    if format::requires_v4(&bytes)? {
+        return format::read_v4(&bytes).map(Some).map_err(Into::into);
     }
     let value: Value = serde_json::from_slice(&bytes)?;
     let document = match value.get("version").and_then(Value::as_u64) {
@@ -622,7 +635,7 @@ impl PrivateContent {
                         },
                     );
                 if agent.is_some() {
-                    state.document.version = 3;
+                    state.document.version = state.document.version.max(3);
                 }
                 // Memory always holds the newest timestamp, but the file is
                 // rewritten only for a new (scope, source) pair or, for a run,
@@ -743,8 +756,15 @@ impl PrivateContent {
             )?;
             self.state.lock().unwrap().marker_missing = false;
         }
-        let document = self.state.lock().unwrap().document.clone();
-        let bytes = serde_json::to_vec(&document).expect("marks serialize");
+        let floor = read_floors(self.floor.path().expect("durable floor path"))
+            .map_err(io::Error::other)?;
+        let version = floor.get(PRIVATE_CONTENT_FORMAT.name).copied().unwrap_or(0);
+        PRIVATE_CONTENT_FORMAT
+            .refuse_newer(version)
+            .map_err(io::Error::other)?;
+        let mut document = self.state.lock().unwrap().document.clone();
+        document.version = document.version.max(version);
+        let bytes = format::write_document(&document)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(io::Error::other("private-content marks exceed size limit"));
         }
@@ -758,6 +778,7 @@ impl PrivateContent {
         // Recorded while still holding the writer permit, so the persisted
         // copy always matches the newest file on disk.
         let mut state = self.state.lock().unwrap();
+        state.document.version = state.document.version.max(document.version);
         state.persisted = document;
         // If another mark's write failed or timed out after this mark read the
         // failure count, this write does not clear the failed state; the next
@@ -775,6 +796,7 @@ fn prune(document: &mut Document, now: u64) {
         sources.retain(|_, mark| now.saturating_sub(mark.time()) < RETENTION_MS);
         !sources.is_empty()
     });
+    document.sessions.prune(now);
 }
 
 /// Browser reply fields that never carry page or screen content. Paths name

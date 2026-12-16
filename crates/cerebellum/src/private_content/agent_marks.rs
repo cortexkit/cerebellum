@@ -127,7 +127,7 @@ impl PrivateContent {
     ) -> bool {
         let failures = {
             let mut state = self.state.lock().unwrap();
-            state.document.version = 3;
+            state.document.version = state.document.version.max(3);
             state
                 .document
                 .agents
