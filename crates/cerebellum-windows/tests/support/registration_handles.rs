@@ -23,6 +23,9 @@ use windows_sys::Win32::System::Threading::{
 const PROCESS_RIGHTS: u32 =
     PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE;
 const THREAD_RIGHTS: u32 = THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION;
+// Current Windows adds THREAD_RESUME to the granted mask when it copies a
+// thread handle with THREAD_SUSPEND_RESUME. Never request that extra bit.
+const THREAD_RESUME: u32 = 0x1000;
 pub(super) const WAIT_MS: u32 = 15_000;
 
 pub(super) struct Target {
@@ -112,16 +115,18 @@ impl Target {
         thread_owner: &Self,
         reply: &AppLaunchSuspendedReply,
     ) {
-        for (remote, original, rights) in [
+        for (remote, original, rights, implied) in [
             (
                 reply.process_handle,
                 self.process().as_handle(),
                 PROCESS_RIGHTS,
+                0,
             ),
             (
                 reply.thread_handle,
                 thread_owner.thread.as_handle(),
                 THREAD_RIGHTS,
+                THREAD_RESUME,
             ),
         ] {
             let copy = copy_back(receiver, remote).expect("the transferred handle is still live");
@@ -131,7 +136,7 @@ impl Target {
                 unsafe { CompareObjectHandles(copy.as_raw_handle(), original.as_raw_handle()) },
                 0
             );
-            assert_eq!(granted_access(copy.as_handle()), rights);
+            assert_eq!(granted_access(copy.as_handle()) & !implied, rights);
         }
     }
 }
