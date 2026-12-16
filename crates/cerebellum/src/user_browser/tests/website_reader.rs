@@ -166,6 +166,45 @@ fn saved_registry(fixture: &Fixture) -> Vec<RaisedCard> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn only_the_new_reader_sees_the_intent_to_apply_a_detached_site_answer() {
+    let (store, _) = store_at(T - 1);
+    let card = saved_card(
+        "el_compat",
+        ORIGIN,
+        WebsiteAccessOffer::Edit,
+        &[SITE, ALWAYS],
+    );
+    let fixture = detach_offers(&store, &[card], None).await;
+    let path = fixture.registry.join("registry.json");
+    let file = FileRegistryStore::new(path.clone());
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let [saved] = file.load().unwrap().try_into().unwrap();
+    assert!(saved.lifecycle.user_browser_detached);
+    let intent = saved.lifecycle.user_browser_grant.as_ref().unwrap();
+    assert_eq!(intent.origin, ORIGIN);
+    assert_eq!(intent.first_insert_choices.len(), 2);
+
+    // Older builds look for user_browser_grant without checking which
+    // sites the person saw next to the selected option.
+    let lifecycle = &mut raw["cards"][0]["lifecycle"];
+    assert!(lifecycle.get("user_browser_grant").is_none());
+    let terms = lifecycle.get("website_intent").unwrap().clone();
+    assert_eq!(terms, serde_json::to_value(intent).unwrap());
+
+    // Either spelling alone is readable. Neither takes priority if both
+    // are present, including when their contents are identical.
+    lifecycle["user_browser_grant"] = terms;
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert!(file.load().unwrap_err().contains("duplicate field"));
+    raw["cards"][0]["lifecycle"]
+        .as_object_mut()
+        .unwrap()
+        .remove("website_intent");
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert_eq!(file.load().unwrap(), [saved]);
+}
+
 async fn persisted_after_detach(store: &Arc<AgentGrants>, cards: &[RaisedCard]) -> Vec<RaisedCard> {
     saved_registry(&detach_offers(store, cards, None).await)
 }
