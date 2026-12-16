@@ -2848,18 +2848,27 @@ mod tests {
 
     /// Stop a fixture's guardian and confirm the stop, so the command the
     /// launcher writes next is never read.
-    fn stop_guardian(child: &BarredChild) -> c_int {
+    fn stop_guardian(child: &BarredChild) -> (c_int, u64) {
         let guardian = child.guardian_pid;
+        // Do not stop a child unless the timeout path can identify it again.
+        let ProcessStartTime::Started(start) = process_start_time(guardian as u32) else {
+            panic!("the fixture guardian has no readable start time");
+        };
         assert_eq!(unsafe { kill(guardian, SIGSTOP) }, 0, "stop the guardian");
-        let mut status = 0;
-        // WUNTRACED reports the stop without reaping the guardian.
-        assert_eq!(
-            unsafe { waitpid(guardian, &mut status, WUNTRACED) },
-            guardian,
-            "observe the guardian's stop"
-        );
+        let end = Instant::now() + BARRED_CLEANUP_BUDGET;
+        let status = poll_by(&mut KernelTargetCalls(guardian), end, |_| {
+            let mut status = 0;
+            // SAFETY: this is the fixture's own child. WUNTRACED reports
+            // the stop and WNOHANG keeps the setup itself bounded.
+            match unsafe { waitpid(guardian, &mut status, WUNTRACED | WNOHANG) } {
+                0 => Ok(None),
+                pid if pid == guardian => Ok(Some(status)),
+                _ => Err(io::Error::last_os_error().kind()),
+            }
+        })
+        .expect("observe the guardian's stop before the setup deadline");
         assert_eq!(status & 0x7f, 0x7f, "the guardian is stopped");
-        guardian
+        (guardian, start)
     }
 
     /// A pre-release command whose guardian is stopped gives up within one
@@ -2877,8 +2886,7 @@ mod tests {
             effect.display()
         ));
         let target = child.generation().pid;
-        let guardian = stop_guardian(&child);
-        let guardian_start = process_start_time(guardian as u32);
+        let (guardian, guardian_start) = stop_guardian(&child);
 
         let (sender, receiver) = std::sync::mpsc::channel();
         let started = Instant::now();
@@ -2890,16 +2898,17 @@ mod tests {
         if matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
             // A broken command can still be waiting on the stopped child.
             // A slow sender alone isn't evidence the PID still belongs to it.
-            if matches!(guardian_start, ProcessStartTime::Started(start)
-                if process_start_time(guardian as u32) == ProcessStartTime::Started(start))
-            {
+            if process_start_time(guardian as u32) == ProcessStartTime::Started(guardian_start) {
                 let _ = send_sigkill(guardian);
             }
         }
+        // A timed-out command may still be blocked even after the rescue
+        // attempt. Never wait for its thread to prove it missed the deadline.
+        let result = result.expect("the command returned within its budget");
         commander.join().expect("join the command thread");
 
         assert_eq!(
-            result.expect("the command returned within its budget"),
+            result,
             Err(ProcessControlError::Reap(io::ErrorKind::TimedOut)),
             "a stalled guardian must fail the command"
         );
