@@ -1,11 +1,13 @@
+use std::future::Future;
 use std::io::ErrorKind;
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::os::raw::c_int;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use cerebellum_core::identity::AcceptedBindFacts;
-use cerebellum_macos::{ProcessControlError, ReleasedChild, SpawnError};
+use cerebellum_macos::{ExecutedImageIdentity, ProcessControlError, ProcessGeneration, SpawnError};
 use serde_json::json;
 
 use super::super::{
@@ -14,30 +16,29 @@ use super::super::{
 use super::{
     accepted, journal, run_approved_for_launch_test, Fixture, InMemoryJournalStorage, MARKER,
 };
-use crate::browser_launch::macos_process::{map_release_error, map_spawn_error};
+use crate::browser_launch::macos_process::native_fixture::{NativeCall, NativeOutcome};
 use crate::browser_launch::{
-    AttestedLaunchRequest, BarredLaunchProcess, BarredProcessLauncher, BrowserProcessGeneration,
-    ExecutableIdentityChain, ExecutableIdentityClaim, ExecutableIdentityRecord, LaunchProfile,
-    LaunchProfileIdentity, LaunchRouteIdentity, PlatformLaunchError, PreSpawnIdentityVerification,
-    VerifiedExecutableIdentity,
+    AttestedLaunchRequest, LaunchProfile, LaunchProfileIdentity, LaunchRouteIdentity,
+    MacOsProcessLauncher, PreSpawnIdentityVerification, VerifiedExecutableIdentity,
 };
 use crate::browser_launch_readiness::{launch_attested_to_readiness_with_pipe, UnixCdpPipe};
 use crate::login_capture::test_support::{self, Events, FakeEntry, FakeFs};
 use crate::login_capture::{
     CaptureBrowser, CaptureLaunchRefusal, CaptureLauncher, CapturePlacement, CaptureScratch,
 };
+use crate::test_support::HANG_GUARD;
 
 const SIGNING_ID: &str = "fixture.browser";
 const CDHASH: &str = "1212121212121212121212121212121212121212";
 const MARKER_CONTENT: &[u8] = b"synthetic";
+/// `ENOENT` on macOS, as a spawn that found no executable reports it.
+const SYNTHETIC_SPAWN_ENOENT: c_int = 2;
 
-enum NativeFailure {
-    Spawn(SpawnError),
-    Release(ProcessControlError),
-}
-
+/// Runs every capture through the production macOS launcher, whose platform
+/// calls answer with `outcome` for a synthetic child and report themselves to
+/// the fixture's event log as `native_<call>`.
 struct CaptureFixtureLauncher {
-    failure: NativeFailure,
+    outcome: NativeOutcome,
     fs: Arc<FakeFs>,
     events: Events,
 }
@@ -90,9 +91,20 @@ impl CaptureLauncher for CaptureFixtureLauncher {
             },
             pre_spawn_identity_verification: PreSpawnIdentityVerification::Established,
         };
+        let events = self.events.clone();
+        let mut launcher = MacOsProcessLauncher::with_native_outcome(
+            self.outcome.clone(),
+            Arc::new(move |call: NativeCall| {
+                events.push(match call {
+                    NativeCall::Spawn => "native_spawn",
+                    NativeCall::Release => "native_release",
+                    NativeCall::Terminate => "native_terminate",
+                })
+            }),
+        );
         let result = launch_attested_to_readiness_with_pipe(
             &mut journal(InMemoryJournalStorage::new()),
-            &mut NativeLauncher(self),
+            &mut launcher,
             &request,
             |_| -> UnixCdpPipe { panic!("a failed launch must not start a CDP handshake") },
             NonZeroU64::new(1_000).unwrap(),
@@ -106,78 +118,65 @@ impl CaptureLauncher for CaptureFixtureLauncher {
     }
 }
 
-/// Supply native outcomes and matching image facts without owning a child.
-/// Failures use the explicit macOS launcher's native error conversions.
-struct NativeLauncher<'a>(&'a CaptureFixtureLauncher);
-
-impl<'a> BarredProcessLauncher for NativeLauncher<'a> {
-    type Process = BarredFixture<'a>;
-
-    fn spawn_barred(
-        &mut self,
-        request: &AttestedLaunchRequest,
-    ) -> Result<Self::Process, PlatformLaunchError> {
-        self.0.events.push("native_spawn");
-        match &self.0.failure {
-            NativeFailure::Spawn(error) => Err(map_spawn_error(error.clone())),
-            NativeFailure::Release(error) => Ok(BarredFixture {
-                executable: request.executable.clone(),
-                error: error.clone(),
-                events: &self.0.events,
-            }),
-        }
-    }
-}
-
-struct BarredFixture<'a> {
-    executable: PathBuf,
-    error: ProcessControlError,
-    events: &'a Events,
-}
-
-impl BarredLaunchProcess for BarredFixture<'_> {
-    type Released = ReleasedChild;
-
-    fn generation(&self) -> BrowserProcessGeneration {
-        BrowserProcessGeneration {
-            pid: 123,
-            start_time_micros: 1,
-            boot_id: None,
-        }
-    }
-
-    fn executed_image_identity(&self) -> Result<ExecutableIdentityChain, PlatformLaunchError> {
-        Ok(ExecutableIdentityChain::NoWalkPerformed {
-            attestation: ExecutableIdentityRecord {
-                claim: ExecutableIdentityClaim::CodeSigned {
-                    signing_identifier: SIGNING_ID.into(),
-                    unique_code_hash: CDHASH.into(),
-                },
-                path: Some(self.executable.clone()),
-            },
-        })
-    }
-
-    fn terminate_and_reap(self) -> Result<(), PlatformLaunchError> {
-        panic!("the matching fixture image must reach release, not terminate")
-    }
-
-    fn release(self) -> Result<Self::Released, PlatformLaunchError> {
-        self.events.push("native_release");
-        Err(map_release_error(self.error))
-    }
-}
-
-fn fixture_with_failure(failure: NativeFailure) -> Fixture {
+fn fixture_with_outcome(outcome: NativeOutcome) -> Fixture {
     let fixture = test_support::fixture();
     fixture
         .module
         .set_launcher(Arc::new(CaptureFixtureLauncher {
-            failure,
+            outcome,
             fs: fixture.fs.clone(),
             events: fixture.events.clone(),
         }));
     fixture
+}
+
+/// A suspended child whose image matches the request, so the launch reaches
+/// release, and whose release then fails with `release_error`.
+fn release_fails(release_error: ProcessControlError) -> NativeOutcome {
+    NativeOutcome::ReleaseFails {
+        generation: ProcessGeneration {
+            pid: 123,
+            start_time_micros: 1,
+        },
+        image: ExecutedImageIdentity {
+            signing_identifier: SIGNING_ID.into(),
+            unique_code_hash: CDHASH.into(),
+        },
+        release_error,
+    }
+}
+
+/// Run a whole test, retries included, on its own thread and runtime, and fail
+/// it if it has not finished within `HANG_GUARD` of real time. A body that
+/// overruns is abandoned, not joined, and its runtime is dropped on its own
+/// thread, so a stuck launch cannot hang the test while the runtime shuts down.
+fn with_watchdog<F, Fut>(body: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()>,
+{
+    let (report, finished) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("capture-native-failure-test".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build the test runtime");
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(body())));
+            let _ = report.send(outcome);
+        })
+        .expect("start the test thread");
+    match finished.recv_timeout(HANG_GUARD) {
+        Ok(Ok(())) => {}
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the capture test did not finish within {HANG_GUARD:?}")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("the capture test thread ended without reporting")
+        }
+    }
 }
 
 fn assert_no_follow_on_actions(fixture: &Fixture, native_actions: &[&str]) {
@@ -203,8 +202,8 @@ fn assert_no_follow_on_actions(fixture: &Fixture, native_actions: &[&str]) {
     assert_eq!(fixture.vault.calls(), 0);
 }
 
-async fn assert_profile_retained(failure: NativeFailure, native_actions: &[&str]) {
-    let fixture = fixture_with_failure(failure);
+async fn assert_profile_retained(outcome: NativeOutcome, native_actions: &[&str]) {
+    let fixture = fixture_with_outcome(outcome);
     let facts = accepted();
     let capture = run_approved_for_launch_test(&fixture.module, &facts, || false).await;
     assert_eq!(capture.reply["outcome"], "capture_launch_failed");
@@ -244,33 +243,39 @@ async fn assert_profile_retained(failure: NativeFailure, native_actions: &[&str]
     assert_no_follow_on_actions(&fixture, native_actions);
 }
 
-#[tokio::test]
-async fn native_spawn_cleanup_unproven_keeps_capture_scratch() {
-    assert_profile_retained(
-        NativeFailure::Spawn(SpawnError::TerminationUnproven),
-        &["native_spawn"],
-    )
-    .await;
+#[test]
+fn native_spawn_cleanup_unproven_keeps_capture_scratch() {
+    with_watchdog(|| {
+        assert_profile_retained(
+            NativeOutcome::SpawnFails(SpawnError::TerminationUnproven),
+            &["native_spawn"],
+        )
+    });
 }
 
-#[tokio::test]
-async fn native_release_reap_timeout_keeps_capture_scratch() {
-    assert_profile_retained(
-        NativeFailure::Release(ProcessControlError::Reap(ErrorKind::TimedOut)),
-        &["native_spawn", "native_release"],
-    )
-    .await;
+#[test]
+fn native_release_reap_timeout_keeps_capture_scratch() {
+    with_watchdog(|| {
+        assert_profile_retained(
+            release_fails(ProcessControlError::Reap(ErrorKind::TimedOut)),
+            &["native_spawn", "native_release"],
+        )
+    });
 }
 
-#[tokio::test]
-async fn ordinary_native_spawn_failure_disposes_capture_scratch() {
-    let fixture = fixture_with_failure(NativeFailure::Spawn(SpawnError::Spawn(libc::ENOENT)));
-    let capture = run_approved_for_launch_test(&fixture.module, &accepted(), || false).await;
-    assert_eq!(capture.reply["outcome"], "capture_launch_failed");
-    assert_eq!(capture.reply["stage"], "readiness_error_mapping");
-    assert_eq!(capture.journal.outcome, "refused:capture_launch_failed");
-    assert_eq!(capture.journal.deletion_succeeded, Some(true));
-    assert_eq!(fixture.fs.profile_delete_attempts.load(SeqCst), 1);
-    assert!(fixture.fs.contents().is_empty());
-    assert_no_follow_on_actions(&fixture, &["native_spawn"]);
+#[test]
+fn ordinary_native_spawn_failure_disposes_capture_scratch() {
+    with_watchdog(|| async {
+        let fixture = fixture_with_outcome(NativeOutcome::SpawnFails(SpawnError::Spawn(
+            SYNTHETIC_SPAWN_ENOENT,
+        )));
+        let capture = run_approved_for_launch_test(&fixture.module, &accepted(), || false).await;
+        assert_eq!(capture.reply["outcome"], "capture_launch_failed");
+        assert_eq!(capture.reply["stage"], "readiness_error_mapping");
+        assert_eq!(capture.journal.outcome, "refused:capture_launch_failed");
+        assert_eq!(capture.journal.deletion_succeeded, Some(true));
+        assert_eq!(fixture.fs.profile_delete_attempts.load(SeqCst), 1);
+        assert!(fixture.fs.contents().is_empty());
+        assert_no_follow_on_actions(&fixture, &["native_spawn"]);
+    });
 }
