@@ -845,9 +845,10 @@ async fn flow_parent_admission_refuses_new_dispatch_on_an_ended_link() {
     assert_eq!(*launcher.launches.lock().unwrap(), 0, "{}", body(&launch));
     assert_eq!(launch.header.ty, FrameType::Response);
     assert_eq!(body(&launch)["outcome"], "consent_unavailable");
+    assert_eq!(body(&launch)["detail"]["reason"], "run_parent_not_linked");
     assert_eq!(
-        body(&launch)["detail"]["reason"],
-        "flow_carrier_not_admitted"
+        body(&launch)["remedy"],
+        "the run requires a linked parent head scope"
     );
     assert!(launcher.effects.lock().unwrap().is_empty());
 }

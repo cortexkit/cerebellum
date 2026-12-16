@@ -1608,9 +1608,17 @@ async fn images_nested_reads_and_intercepted_page_names_are_content() {
 
 #[tokio::test]
 async fn a_linked_flow_neither_borrows_a_screenshot_nor_marks_its_parent() {
+    // Keep the owner and Fonso identical in the second case. The flow itself
+    // must prevent inheritance, not just the owner mismatch in the first case.
+    for owner in ["basal", "prefrontal"] {
+        check_linked_flow(owner).await;
+    }
+}
+
+async fn check_linked_flow(owner: &str) {
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
     let head = head_stamp("flow-parent", FIXTURE_AGENT);
-    let flow = ScopeStamp::new(principal("basal").unwrap(), "flow", 0, ScopeKind::Ephemeral)
+    let flow = ScopeStamp::new(principal(owner).unwrap(), "flow", 0, ScopeKind::Ephemeral)
         .with_owner_authorized(true)
         .with_attributes(
             ScopeAttributes::new()
