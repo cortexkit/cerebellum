@@ -13,10 +13,13 @@ import sys
 
 
 ROLES = ("pim", "fda")
-PIM_USAGE_KEYS = {
-    "NSCalendarsFullAccessUsageDescription",
-    "NSRemindersFullAccessUsageDescription",
-    "NSContactsUsageDescription",
+PIM_USAGE_MESSAGES = {
+    "NSCalendarsFullAccessUsageDescription":
+        "Browser and Computer Use reads the calendars you choose for your Alfonsos.",
+    "NSRemindersFullAccessUsageDescription":
+        "Browser and Computer Use reads the reminder lists you choose for your Alfonsos.",
+    "NSContactsUsageDescription":
+        "Browser and Computer Use reads contacts in the groups or accounts you choose for your Alfonsos.",
 }
 PIM_ENTITLEMENTS = {
     "com.apple.security.personal-information.calendars",
@@ -84,16 +87,17 @@ def check_info(binary, arch, role):
     if start is None:
         raise Refusal(f"{label}: missing embedded XML")
     info = plist_dict(dumped[start.end():].strip(), label)
-    expected = {"CFBundleIdentifier"} | (PIM_USAGE_KEYS if role == "pim" else set())
+    usage_messages = PIM_USAGE_MESSAGES if role == "pim" else {}
+    expected = {"CFBundleIdentifier"} | usage_messages.keys()
     if info.keys() != expected:
         raise Refusal(f"{label}: wrong keys (missing {sorted(expected - info.keys())}, "
                       f"extra {sorted(info.keys() - expected)})")
     identifier = f"ck-cerebellum-{role}"
     if info["CFBundleIdentifier"] != identifier:
         raise Refusal(f"{label}: expected identifier {identifier}")
-    for key in expected - {"CFBundleIdentifier"}:
-        if not isinstance(info[key], str) or not info[key].strip():
-            raise Refusal(f"{label}: {key} must be a nonempty string")
+    for key, message in usage_messages.items():
+        if info[key] != message:
+            raise Refusal(f"{label}: {key} must match approved wording {message!r}")
 
 
 def check_entitlements(binary, arch, role):
