@@ -15,15 +15,17 @@ export const waited = queued == null && held == null ? null : (queued ?? 0) > 0 
 export const screenLocked = outcome == "error" && reason == "screen_locked"
 export const status = outcome == "success" ? "Done" : outcome == "held" ? "Approval asked" : screenLocked ? "Refused before anything was sent" : outcome == "error" ? "Refused" : outcome == "partial" ? (reason == "outcome_unknown" ? "Outcome unknown" : "Partial result") : "No outcome kept"
 export const ended = status + (outcome == "success" && duration != null ? ", after " + FormatDuration(duration ?? 0, "compact") : "")
-export const refusalTitle = screenLocked ? "Refused: the screen is locked" : reason == "consent_declined" ? "Refused: approval declined" : reason == "consent_expired" ? "Refused: approval expired" : "Refused"
+export const refusalTitle = screenLocked ? "Refused: the screen is locked" : reason == "consent_expired" ? "Refused: approval expired" : "Refused"
+export const declined = outcome == "error" && reason == "consent_declined"
+export const declinedText = kind == "press_element" && app != null && name != "" ? "You declined the request to press a control in " + name + "." : "You declined this desktop request."
 
-<CardHeader title={action} subtitle={name} />
-{outcome == "error" ? <Callout tone="danger" title={refusalTitle} description={screenLocked ? "Nothing reached the app. Desktop control acts only while the screen is unlocked." : null} /> : null}
-{recorded ? <Facts>
+{declined ? <TextContent text={declinedText} /> : <CardHeader title={action} subtitle={name} />}
+{outcome == "error" && !declined ? <Callout tone="danger" title={refusalTitle} description={screenLocked ? "Nothing reached the app. Desktop control acts only while the screen is unlocked." : null} /> : null}
+{recorded && !declined ? <Facts>
 <Fact label="Did" value={did} />
 <Fact label="In" value={place} detail={app == name ? null : app} />
 <Fact label="Ended" value={ended} detail={outcome == "held" ? null : reason} />
 <Fact label="Waited" value={waited} />
 </Facts> : null}
-{recorded ? <Hint text="Cerebellum keeps what was done and how it ended, never what was on the screen. Open Raw to see what the Fonso received." /> : null}
+{recorded && !declined ? <Hint text="Cerebellum keeps what was done and how it ended, never what was on the screen. Open Raw to see what the Fonso received." /> : null}
 {!recorded && view.output != null ? <ToolText text={view.output ?? ""} /> : null}

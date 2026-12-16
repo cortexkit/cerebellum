@@ -32,6 +32,12 @@ fn browser_samples() -> Vec<Value> {
                "output":"private-page-text"}),
         json!({"input":{"action":"type","text":"private-typed-text"},
                "record":{"plane":"browser","action":"type","outcome":"success","durationMs":55,"queuedMs":0}}),
+        json!({"input":{"action":"click","element_id":"private-element"},
+               "record":{"plane":"browser","action":"click","site":"https://example.test:8443",
+                         "outcome":"held","reason":"consent","durationMs":20,"queuedMs":0},
+               "completion":{"outcome":"error","reason":"consent_declined"}}),
+        json!({"input":input,"record":record("error",Some("consent_declined")),
+               "completion":{"outcome":"success"}}),
     ]
 }
 
@@ -63,6 +69,16 @@ fn computer_samples() -> Vec<Value> {
                "output":"private-screen-text"}),
         json!({"input":{"action":"write_text","text":"private-typed-text","element_id":"element-1"},
                "record":{"plane":"computer","action":"write_text","outcome":"success","durationMs":55,"queuedMs":0}}),
+        json!({"input":input,"record":record("held",Some("consent")),
+               "completion":{"outcome":"error","reason":"consent_declined"}}),
+        json!({"input":input,"completion":{"outcome":"error","reason":"consent_declined"},
+               "output":"private-screen-text"}),
+        json!({"input":{"action":"read_state","app":"com.apple.finder"},
+               "record":{"plane":"computer","action":"read_state","app":"com.apple.finder",
+                         "outcome":"held","reason":"consent","durationMs":20,"queuedMs":0},
+               "completion":{"outcome":"error","reason":"consent_declined"}}),
+        json!({"input":input,"record":record("error",Some("consent_declined")),
+               "completion":{"outcome":"success"}}),
     ]
 }
 
@@ -213,9 +229,16 @@ fn served_views_pass_the_registry_and_render_without_private_data() {
             assert_eq!(row[0]["name"], "Slot", "{pin}");
             let header = &row[0]["children"][0];
             assert_eq!(header["name"], "ToolHeader", "{pin}: {row:?}");
-            assert_eq!(page[0]["name"], "CardHeader", "{pin}");
             let rendered = json!([row, page]).to_string();
             assert!(!rendered.contains("private-"), "{pin}: {rendered}");
+            // A declined request's page is one sentence; the tests below check
+            // its wording. Every other page keeps the full card.
+            if declined(&sample) {
+                assert_eq!(page.len(), 1, "{pin}: {page:?}");
+                assert_eq!(page[0]["name"], "TextContent", "{pin}");
+                continue;
+            }
+            assert_eq!(page[0]["name"], "CardHeader", "{pin}");
             if sample["record"].is_null() && sample["completion"].is_null() {
                 assert_eq!(page.len(), 2, "{pin}: {page:?}");
                 assert_eq!(page[1]["name"], "ToolText", "{pin}");
@@ -274,6 +297,242 @@ fn facts(page: &[Value]) -> BTreeMap<&str, &Value> {
         .collect()
 }
 
+/// Whether a sample's final outcome is a declined approval. A completion's
+/// outcome replaces the record's, reason included, as the templates read it.
+fn declined(sample: &Value) -> bool {
+    let last = if sample["completion"]["outcome"].is_null() {
+        &sample["record"]
+    } else {
+        &sample["completion"]
+    };
+    last["outcome"] == "error" && last["reason"] == "consent_declined"
+}
+
+fn consent_declined() -> Value {
+    json!({"outcome":"error","reason":"consent_declined"})
+}
+
+/// Render a declined sample with every published view of `tool` and check that
+/// the page is exactly `sentence`, once, with none of the `absent` text. The
+/// row must stay the refused row, and rendering must leave the recorded data
+/// as it was, raw reason code included.
+fn assert_one_sentence(tool: &str, sample: &Value, sentence: &str, absent: &[&str]) {
+    let before = sample.clone();
+    assert!(declined(sample), "{sample}");
+    let mut rendered_views = 0;
+    for (pin, manifest) in published() {
+        if manifest.tool.as_ref().unwrap().name != tool {
+            continue;
+        }
+        rendered_views += 1;
+        let page = render(&manifest, Profile::ToolPage, sample);
+        assert_eq!(
+            page,
+            vec![json!({"name":"TextContent","props":{"text":sentence},"children":[]})],
+            "{pin}: {sample}"
+        );
+        let text = Value::Array(page).to_string();
+        assert_eq!(text.matches("You declined").count(), 1, "{pin}: {text}");
+        let row = render(&manifest, Profile::ToolRow, sample);
+        let header = &row[0]["children"][0];
+        assert_eq!(header["name"], "ToolHeader", "{pin}: {row:?}");
+        assert_eq!(header["props"]["failed"], true, "{pin}: {row:?}");
+        assert_eq!(
+            header["children"][0]["children"][0]["props"]["text"], "Refused",
+            "{pin}: {row:?}"
+        );
+        // The row's title is the card title the page used to repeat.
+        let title = header["props"]["title"].as_str().unwrap();
+        for unwanted in [
+            title,
+            "CardHeader",
+            "Callout",
+            "Facts",
+            "\"Did\"",
+            "Hint",
+            "Cerebellum keeps",
+            "Open Raw",
+            "consent_declined",
+            "Refused",
+            "https://",
+            "private-",
+        ]
+        .iter()
+        .chain(absent)
+        {
+            assert!(!text.contains(unwanted), "{pin}: {unwanted:?} in {text}");
+        }
+    }
+    assert!(rendered_views > 0, "no published view for {tool}");
+    assert_eq!(sample, &before);
+    assert!(before.to_string().contains("consent_declined"));
+}
+
+#[test]
+fn a_declined_browser_request_shows_one_sentence() {
+    let input = json!({"action":"navigate","url":"https://private-user@requested.example.test/private-path"});
+    let held = |action: &str, site: Option<&str>| {
+        let mut record = json!({
+            "plane":"browser", "action":action, "outcome":"held", "reason":"consent",
+            "durationMs":20, "queuedMs":0,
+        });
+        if let Some(site) = site {
+            record["site"] = json!(site);
+        }
+        record
+    };
+    let open = "You declined the request to open example.test.";
+    let generic = "You declined this browser request.";
+    for (sample, sentence, absent) in [
+        (
+            json!({"input":input,"record":held("navigate",Some("https://example.test:8443")),"completion":consent_declined()}),
+            open,
+            &["8443", "requested.example.test"][..],
+        ),
+        // A record that itself ended declined, with no completion after it.
+        (
+            json!({"input":input,"record":{"plane":"browser","action":"navigate","site":"https://example.test",
+                                          "outcome":"error","reason":"consent_declined","durationMs":20}}),
+            open,
+            &["requested.example.test"][..],
+        ),
+        // No recorded site: the requested URL never stands in for it.
+        (
+            json!({"input":input,"record":held("navigate",None),"completion":consent_declined()}),
+            generic,
+            &["requested.example.test", "open"][..],
+        ),
+        (
+            json!({"input":input,"completion":consent_declined(),"output":"private-page-text"}),
+            generic,
+            &["requested.example.test", "open"][..],
+        ),
+        // A known site, but not a request to open it.
+        (
+            json!({"input":{"action":"click","element_id":"private-element"},
+                   "record":held("click",Some("https://example.test:8443")),"completion":consent_declined()}),
+            generic,
+            &["example.test"][..],
+        ),
+    ] {
+        assert_one_sentence(flat_tools::BROWSER_USE, &sample, sentence, absent);
+    }
+}
+
+#[test]
+fn a_declined_desktop_request_shows_one_sentence() {
+    let input =
+        json!({"action":"press_element","app":"com.apple.Notes","element_id":"private-element"});
+    let held = |action: &str, app: Option<&str>| {
+        let mut record = json!({
+            "plane":"computer", "action":action, "outcome":"held", "reason":"consent",
+            "durationMs":20, "queuedMs":0,
+        });
+        if let Some(app) = app {
+            record["app"] = json!(app);
+        }
+        record
+    };
+    let generic = "You declined this desktop request.";
+    for (sample, sentence, absent) in [
+        (
+            json!({"input":input,"record":held("press_element",Some("com.apple.Notes")),"completion":consent_declined()}),
+            "You declined the request to press a control in Notes.",
+            &["com.apple", "element_id"][..],
+        ),
+        (
+            json!({"input":{"action":"press_element","app":"com.apple.finder","element_id":"private-element"},
+                   "record":held("press_element",Some("com.apple.finder")),"completion":consent_declined()}),
+            "You declined the request to press a control in Finder.",
+            &["com.apple"][..],
+        ),
+        // A record that itself ended declined, with no completion after it.
+        (
+            json!({"input":input,"record":{"plane":"computer","action":"press_element","app":"com.apple.Notes",
+                                          "outcome":"error","reason":"consent_declined","durationMs":20}}),
+            "You declined the request to press a control in Notes.",
+            &["com.apple"][..],
+        ),
+        // No recorded app: the requested app never stands in for it.
+        (
+            json!({"input":input,"record":held("press_element",None),"completion":consent_declined()}),
+            generic,
+            &["Notes", "press a control"][..],
+        ),
+        (
+            json!({"input":input,"completion":consent_declined(),"output":"private-screen-text"}),
+            generic,
+            &["Notes", "press a control"][..],
+        ),
+        // A known app, but not a request to press a control in it.
+        (
+            json!({"input":{"action":"read_state","app":"com.apple.Notes"},
+                   "record":held("read_state",Some("com.apple.Notes")),"completion":consent_declined()}),
+            generic,
+            &["Notes"][..],
+        ),
+    ] {
+        assert_one_sentence(flat_tools::COMPUTER_USE, &sample, sentence, absent);
+    }
+}
+
+/// Every outcome other than a declined approval keeps the full card, including a
+/// completion that replaced a declined record and an unrecorded call's output.
+#[test]
+fn other_outcomes_keep_the_full_card() {
+    for (tool, input, target) in [
+        (
+            flat_tools::BROWSER_USE,
+            json!({"action":"navigate","url":"https://requested.example.test/"}),
+            json!({"plane":"browser","action":"navigate","site":"https://example.test"}),
+        ),
+        (
+            flat_tools::COMPUTER_USE,
+            json!({"action":"press_element","app":"com.apple.Notes","element_id":"element-1"}),
+            json!({"plane":"computer","action":"press_element","app":"com.apple.Notes"}),
+        ),
+    ] {
+        let record = |outcome: &str, reason: Option<&str>| {
+            let mut record = target.clone();
+            record["outcome"] = json!(outcome);
+            record["durationMs"] = json!(20);
+            if let Some(reason) = reason {
+                record["reason"] = json!(reason);
+            }
+            record
+        };
+        let mut samples = vec![
+            json!({"input":input,"record":record("error",Some("consent_declined")),"completion":{"outcome":"success"}}),
+            json!({"input":input,"record":record("held",Some("consent")),"completion":{"outcome":"error","reason":"consent_expired"}}),
+            json!({"input":input,"record":record("held",Some("consent"))}),
+            json!({"input":input,"record":record("success",None)}),
+            json!({"input":input,"record":record("partial",Some("outcome_unknown"))}),
+            json!({"input":input,"record":record("error",Some("invalid_request"))}),
+        ];
+        if tool == flat_tools::COMPUTER_USE {
+            samples.push(json!({"input":input,"record":record("error",Some("screen_locked"))}));
+        }
+        for (pin, manifest) in published() {
+            if manifest.tool.as_ref().unwrap().name != tool {
+                continue;
+            }
+            for sample in &samples {
+                assert!(!declined(sample), "{sample}");
+                let page = render(&manifest, Profile::ToolPage, sample);
+                let text = Value::Array(page.clone()).to_string();
+                assert_eq!(page[0]["name"], "CardHeader", "{pin}: {text}");
+                assert!(facts(&page).contains_key("Did"), "{pin}: {text}");
+                assert!(text.contains("Open Raw"), "{pin}: {text}");
+                assert!(!text.contains("You declined"), "{pin}: {text}");
+            }
+            let unrecorded = json!({"input":input,"output":"The tool replied."});
+            let page = render(&manifest, Profile::ToolPage, &unrecorded);
+            assert_eq!(page.len(), 2, "{pin}: {page:?}");
+            assert_eq!(page[0]["name"], "CardHeader", "{pin}");
+            assert_eq!(page[1]["name"], "ToolText", "{pin}");
+        }
+    }
+}
 /// Write one checker document for each exact pin, including the historical
 /// schemas. The document name is only an index; use its `pin` to tag samples.
 #[test]

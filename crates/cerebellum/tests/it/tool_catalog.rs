@@ -316,7 +316,7 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
         };
         assert_eq!(view.record_schema.name, "cerebellum_call");
         // A catalog change also raises the revision so readers replace retained views.
-        assert_eq!(view.template_revision, 11, "{}", tool.name);
+        assert_eq!(view.template_revision, 12, "{}", tool.name);
         assert!(view.reads.is_empty());
         assert_eq!(view.template["row"]["profile"], "tool_row");
         assert_eq!(view.template["page"]["profile"], "tool_page");
