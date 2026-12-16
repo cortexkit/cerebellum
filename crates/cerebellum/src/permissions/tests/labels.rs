@@ -63,7 +63,7 @@ async fn provider_site_labels_describe_disclosed_form_hazards() {
         assert_eq!(ty, FrameType::Response);
         assert_eq!(
             reply["grants"][0]["scope_label"],
-            format!("the site https://github.com in the agent browser; consent includes {consent}")
+            format!("the site https://github.com in the Fonso browser; consent includes {consent}")
         );
     }
 }

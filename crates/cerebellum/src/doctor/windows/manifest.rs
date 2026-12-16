@@ -20,16 +20,16 @@ pub(super) const MACHINE_INSTALL_BYPASSED: Definition = Definition {
     severity: Severity::Warning,
     summary: MACHINE_INSTALL_BYPASSED_SUMMARY,
 };
-pub(super) const MACHINE_INSTALL_BYPASSED_SUMMARY: &str = "The Chrome set for your agents is not the one installed for everyone on this computer. It doesn't get that install's protection against changes.";
+pub(super) const MACHINE_INSTALL_BYPASSED_SUMMARY: &str = "The Chrome set for your Fonsos is not the one installed for everyone on this computer. It doesn't get that install's protection against changes.";
 pub(super) const TEARDOWN_PENDING: Definition = Definition {
     id: "browser.teardown_pending",
     severity: Severity::Warning,
-    summary: "A Chrome window started for your agents may still be open. Close it, or restart Browser and Computer Use.",
+    summary: "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use.",
 };
 pub(super) const TEARDOWN_UNKNOWN: Definition = Definition {
     id: "browser.teardown_status_unknown",
     severity: Severity::Info,
-    summary: "Couldn't tell whether a Chrome window started for your agents is still in use.",
+    summary: "Couldn't tell whether a Chrome window started for your Fonsos is still in use.",
 };
 
 pub(super) struct Definition {

@@ -36,11 +36,11 @@ const UNKNOWN: ExpectedFinding = (
 );
 const BYPASSED: ExpectedFinding = (
     "browser.machine_install_bypassed",
-    "The Chrome set for your agents is not the one installed for everyone on this computer. It doesn't get that install's protection against changes.",
+    "The Chrome set for your Fonsos is not the one installed for everyone on this computer. It doesn't get that install's protection against changes.",
 );
 const PENDING: ExpectedFinding = (
     "browser.teardown_pending",
-    "A Chrome window started for your agents may still be open. Close it, or restart Browser and Computer Use.",
+    "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use.",
 );
 const MISSING: ExpectedFinding = (
     "browser.executable_missing",

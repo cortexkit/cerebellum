@@ -35,7 +35,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Save your ollama.com login for the agent?",
+  "prompt": "Save your ollama.com login in the Credential Vault?",
   "requester_ref": "pf:card-golden",
   "scope": {
     "account": "work",

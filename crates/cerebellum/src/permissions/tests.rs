@@ -266,6 +266,24 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
         // The frozen contract examples omit allowed actions in site labels.
         // Keep their shape, lifetimes and provenance pinned, but compare the
         // display text against a literal served-reply golden instead.
+        //
+        // The frozen examples also name the browser by its former name in
+        // the two site rows. Only those two scope labels are swapped, and only
+        // after checking the frozen row holds exactly the former text and the
+        // served golden exactly the current text; every other byte still
+        // comes from the frozen example.
+        const RENAMED_SITE_SCOPES: [(&str, &str, &str); 2] = [
+            (
+                "grt_03",
+                "the site github.com in the agent browser",
+                "the site github.com in the Fonso browser",
+            ),
+            (
+                "grt_04",
+                "every site in the agent browser",
+                "every site in the Fonso browser",
+            ),
+        ];
         let mut original: Value = serde_json::from_slice(&canonical).unwrap();
         let served = served_list_reply();
         for row in original["reply"]["grants"].as_array_mut().unwrap() {
@@ -276,6 +294,16 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
                 .find(|rendered| rendered["id"] == row["id"])
                 .unwrap();
             row["subject_label"] = rendered["subject_label"].clone();
+            if let Some((_, frozen, current)) =
+                RENAMED_SITE_SCOPES.iter().find(|(id, ..)| row["id"] == *id)
+            {
+                assert_eq!(row["scope_label"], *frozen, "{name}: frozen scope label");
+                assert_eq!(
+                    rendered["scope_label"], *current,
+                    "{name}: served scope label golden"
+                );
+                row["scope_label"] = rendered["scope_label"].clone();
+            }
         }
         canonical = serde_json::to_vec(&original).unwrap();
     }

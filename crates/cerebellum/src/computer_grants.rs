@@ -2785,7 +2785,7 @@ fn question_body_for_scope(
         ),
         GrantNeed::Takeover => (
             "Allow mouse and keyboard control".to_string(),
-            "Let the agent control your mouse and keyboard?".to_string(),
+            "Allow control of your mouse and keyboard?".to_string(),
             Target {
                 kind: TargetKind::Machine,
                 label: "your mouse and keyboard".into(),
@@ -2944,7 +2944,7 @@ mod consent_card_tests {
                 r#"{"effect":"grant","id":"allow_once","label":"Allow this takeover once"},"#,
                 r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
                 r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
-                r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Let the agent control your mouse and keyboard?","scope":{"takeover":"machine"},"#,
+                r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Allow control of your mouse and keyboard?","scope":{"takeover":"machine"},"#,
                 r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}}"#,
             ),
         );
