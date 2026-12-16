@@ -2352,7 +2352,6 @@ impl Context<'_> {
             CONSENT_DEADLINE,
             crate::call_context::current_call_key().as_deref(),
             None,
-            None,
         )
         .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?
         .with_device_check(approvals.device_check);
