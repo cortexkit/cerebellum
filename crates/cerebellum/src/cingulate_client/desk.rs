@@ -1114,11 +1114,17 @@ impl ConsentDesk {
             card.lifecycle.answered = true;
             card.lifecycle.answer_choice = record.answered_choice_id.clone();
             card.lifecycle.settled_at_ms = record.raw.get("answered_at_ms").and_then(Value::as_u64);
-            // A decline never installs a permission. Every caller marks the
-            // card applied next, which saves this with it.
-            if card.lifecycle.answer_choice.as_ref() == Some(&card.decline_id)
-                && card.lifecycle.website_effect.is_none()
-            {
+            // The user-browser path marks the card applied before writing a
+            // grant. An offered answer still unapplied here never reached the
+            // store (for example, its site scope changed). An already applied
+            // card with no website_effect must keep that field unset. The
+            // agent browser writes in the opposite order, so only a decline
+            // proves no write here for both browsers.
+            let no_write = card.lifecycle.answer_choice.as_ref().is_some_and(|choice| {
+                *choice == card.decline_id
+                    || (card.kind == CardKind::UserBrowserSite && card.grant_ids.contains(choice))
+            });
+            if no_write && card.lifecycle.website_effect.is_none() {
                 card.lifecycle.website_effect = Some(WebsiteEffect::NotApplied);
             }
         }
