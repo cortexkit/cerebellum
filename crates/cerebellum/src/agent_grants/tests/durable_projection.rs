@@ -537,6 +537,43 @@ fn legacy_timed_rows_stay_out_of_the_file_but_other_computers_rows_stay() {
 }
 
 #[test]
+fn interleaved_rows_keep_their_order_even_on_a_failed_write() {
+    let fixture = Fixture::new();
+    let store = fixture.open(&empty_legacy());
+    let mut choices = timed_choices().into_iter();
+    let mut state = AgentGrantStoreState::default();
+    for (i, timed) in [true, false, false, true, true, false, true, false]
+        .into_iter()
+        .enumerate()
+    {
+        let mut row = if timed {
+            let mut row = choices.next().unwrap();
+            row.granted_at_ms = T;
+            row.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
+            row
+        } else {
+            permanent_app(&format!("app.example{i}"))
+        };
+        row.id = i.to_string();
+        state.grants.push(row);
+    }
+    state.check().unwrap();
+    let original = state.clone();
+    for refuse in [true, false] {
+        fixture.storage.fail.store(refuse, Ordering::Relaxed);
+        let result = store.save_without_temporary_websites(&mut state);
+        assert_eq!(state, original);
+        assert_eq!(result.is_err(), refuse);
+        if refuse {
+            assert!(!fixture.path.exists());
+        } else {
+            let ids: Vec<_> = fixture.saved().into_iter().map(|row| row.id).collect();
+            assert_eq!(ids, ["1", "2", "5", "7"]);
+        }
+    }
+}
+
+#[test]
 fn without_a_machine_identity_no_timed_website_row_is_saved() {
     let mut timed = browser(MACHINE);
     timed.granted_at_ms = T;
