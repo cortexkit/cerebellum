@@ -106,10 +106,19 @@ mod cursor_geometry;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod barred_cleanup;
+// The one waiter left for a launcher child whose bounded cleanup ran out of
+// time, and the bounded cleanup of a released child. Like `barred_cleanup`,
+// their decisions make no system calls, so their tests run on every host.
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod cursor_overlay;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod cursor_schedule;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod late_reap;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod released_cleanup;
 // The badge's timings, shared with the module through one source file: this
 // crate cannot depend on `cerebellum-computer`, which declares the same file
 // as its own module. The module works out each picture's motion with it and

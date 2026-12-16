@@ -16,7 +16,10 @@
 //! alive after that reap could signal an unrelated process that took it.
 //!
 //! A command that runs out of time is a failure. It never means the target
-//! did not start or that either child was reaped.
+//! did not start or that either child was reaped. A child it gave up on while
+//! still provably the launcher's own and unreaped is handed to the late
+//! collector in `late_reap`, which from then on is its only waiter; the
+//! command itself never waits or signals again.
 //!
 //! The decisions here make no system calls of their own, so their tests run on
 //! every host with each call scripted; `launch` supplies the real calls on
@@ -91,6 +94,33 @@ pub(crate) fn poll_by<C: Clock, T>(
     }
 }
 
+/// Reap one owned PID with `poll_by` until `deadline`, and hand it to the late
+/// collector through `defer` if time runs out after an attempt found it
+/// still unreaped.
+///
+/// That attempt is the evidence that the PID is still this launcher's own
+/// unreaped child, so no other process can hold it and nothing else will wait
+/// for it. Interruptions alone prove nothing, and any other failure, such as
+/// `ECHILD`, means the PID may no longer be ours, so neither is handed off.
+/// The result is unchanged by a hand-off: a timeout is still a timeout.
+pub(crate) fn reap_or_defer<C: Clock>(
+    calls: &mut C,
+    deadline: Instant,
+    mut try_reap: impl FnMut(&mut C) -> Result<bool, io::ErrorKind>,
+    defer: impl FnOnce(&mut C),
+) -> Result<(), io::ErrorKind> {
+    let mut seen_unreaped = false;
+    let result = poll_by(calls, deadline, |calls| {
+        let attempt = try_reap(calls);
+        seen_unreaped |= attempt == Ok(false);
+        attempt.map(|reaped| reaped.then_some(()))
+    });
+    if result == Err(io::ErrorKind::TimedOut) && seen_unreaped {
+        defer(calls);
+    }
+    result
+}
+
 /// The calls made on the barred target, the launcher's own direct child,
 /// which no one else reaps. While it is unreaped its PID cannot be reused.
 pub(crate) trait TargetCalls: Clock {
@@ -99,6 +129,11 @@ pub(crate) trait TargetCalls: Clock {
     /// One `waitpid(target, WNOHANG)`: `Ok(true)` when it reaped the target,
     /// `Ok(false)` while the target has not exited.
     fn try_reap_target(&mut self) -> Result<bool, io::ErrorKind>;
+    /// Hand the target alone to the late collector, which becomes its only
+    /// waiter. Made at most once per command, only once no live guardian can
+    /// signal the target any more, and only after a reap attempt found the
+    /// target still unreaped.
+    fn defer_target_reap(&mut self);
 }
 
 /// The calls made on a barred target's guardian and its command pipe.
@@ -119,6 +154,11 @@ pub(crate) trait GuardedCalls: TargetCalls {
     fn try_reap_guardian(&mut self) -> Result<Option<c_int>, io::ErrorKind>;
     /// Send `SIGKILL` to the guardian's PID.
     fn kill_guardian(&mut self) -> Result<(), io::ErrorKind>;
+    /// Hand the guardian and its target together to the late collector,
+    /// which reaps the guardian first and only then the target. Made at most
+    /// once per command, only for a guardian a reap attempt found still
+    /// running and that no reap has since confirmed gone.
+    fn defer_pair_reap(&mut self);
 }
 
 /// What the launcher tells the guardian to do with the suspended target.
@@ -230,17 +270,27 @@ pub(crate) fn kill_and_reap_unguarded_target(
 /// have sent one. The target is reaped only once the guardian's own exit has been
 /// confirmed, so its PID is never released while the guardian could still
 /// signal it. Nothing here reports success: the caller fails either way.
+///
+/// A guardian not confirmed gone by the deadline is still the launcher's own
+/// unreaped child, as the earlier reap attempt that found it running showed,
+/// so it goes to the late collector together with its target, in that order.
+/// A reap that fails outright, such as with `ECHILD`, leaves both PIDs
+/// unproven, and neither is handed off.
 fn contain_stalled_guardian(calls: &mut impl GuardedCalls, deadline: Instant) {
     let guardian_signalled = calls.kill_guardian().is_ok();
     // The target is still the launcher's unreaped direct child, so its PID
     // cannot have been reused.
     let _ = calls.kill_target();
     if !guardian_signalled {
+        calls.defer_pair_reap();
         return;
     }
-    let guardian_gone = poll_by(calls, deadline, |calls| calls.try_reap_guardian()).is_ok();
-    if guardian_gone {
-        let _ = reap_target_by(calls, deadline);
+    match poll_by(calls, deadline, |calls| calls.try_reap_guardian()) {
+        Ok(_) => {
+            let _ = reap_target_by(calls, deadline);
+        }
+        Err(io::ErrorKind::TimedOut) => calls.defer_pair_reap(),
+        Err(_) => {}
     }
 }
 
@@ -262,13 +312,18 @@ fn kill_and_reap_target(
     }
 }
 
+/// Reap the target by `deadline`, handing it to the late collector if it is
+/// still unreaped then. Only for a target no live guardian can signal any more.
 fn reap_target_by(
     calls: &mut impl TargetCalls,
     deadline: Instant,
 ) -> Result<(), ProcessControlError> {
-    poll_by(calls, deadline, |calls| {
-        calls.try_reap_target().map(|reaped| reaped.then_some(()))
-    })
+    reap_or_defer(
+        calls,
+        deadline,
+        |calls| calls.try_reap_target(),
+        |calls| calls.defer_target_reap(),
+    )
     .map_err(ProcessControlError::Reap)
 }
 
