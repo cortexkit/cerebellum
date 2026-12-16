@@ -3617,7 +3617,9 @@ mod tests {
         assert_eq!(cursor.drawn().tips[AGENT].serial, 5);
     }
 
-    #[tokio::test]
+    // Keep host scheduling delays out of the fake geometry read's deadline.
+    // Tokio holds paused time while its blocking read is queued or running.
+    #[tokio::test(start_paused = true)]
     async fn a_followed_window_gone_hides_the_badge_immediately() {
         let (cursor, mut receiver) = Coordinator::channel();
         let geometry = FollowGeometry::new();
