@@ -299,6 +299,7 @@ async fn prefrontal_head_offers_thirty_minutes_on_loopback_and_public_origins() 
             &LegacyGrantStores::beside(&path),
             Some("test-machine".into()),
         )
+        .with_test_website_clock()
     };
     let store = Arc::new(open());
     assert!(store.can_record());
@@ -408,8 +409,11 @@ async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clo
     // A non-default port keeps Always origin-scoped too: this tests a lifetime
     // replacement of the same subject, which must keep its revocable row id.
     let clock = Arc::new(ManualWallClock::at(999));
-    let store =
-        Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone()));
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_test_website_clock(),
+    );
     let fixture = Fixture::with_agent_grants(None, Some(store));
     *fixture.site.clock.lock().unwrap() = Some(clock.clone());
     let (reply, cards) = fixture
@@ -534,7 +538,11 @@ async fn a_late_thirty_minute_answer_keeps_its_original_deadline() {
     let now = 10_000_000 * MINUTE;
     for (answered_ago, expires) in [(20, Some(now + 10 * MINUTE)), (31, None)] {
         let clock = Arc::new(ManualWallClock::at(now));
-        let store = Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock));
+        let store = Arc::new(
+            AgentGrants::in_memory(Some("test-machine".into()))
+                .with_clock(clock)
+                .with_test_website_clock(),
+        );
         let script = ScriptedCingulate::new().accept_execution_reports();
         let fixture = Fixture::with_agent_grants(Some(Arc::new(Arc::clone(&script))), Some(store));
         let tab = fixture.claim(1).await;
@@ -667,8 +675,11 @@ async fn detached_all_sites_answer_cannot_renew_or_restore_a_revoked_row() {
     ] {
         let script = ScriptedCingulate::new().accept_execution_reports();
         let clock = Arc::new(ManualWallClock::at(crate::wall_clock_ms()));
-        let store =
-            Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone()));
+        let store = Arc::new(
+            AgentGrants::in_memory(Some("test-machine".into()))
+                .with_clock(clock.clone())
+                .with_test_website_clock(),
+        );
         let fixture =
             Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
         fixture
@@ -1389,7 +1400,7 @@ async fn forged_user_browser_all_sites_answers_never_write_a_row() {
 #[test]
 fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
     use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
-    let store = AgentGrants::in_memory(Some("test-machine".into()));
+    let store = AgentGrants::in_memory(Some("test-machine".into())).with_test_website_clock();
     let worker = |scope: &str| GrantHolder::Worker {
         agent_id: "head".into(),
         scope_ref: scope.into(),

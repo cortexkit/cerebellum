@@ -45,6 +45,7 @@ fn open(storage: &Arc<CountedStorage>) -> AgentGrants {
     }
     AgentGrants::open(storage.clone(), &Empty, Some(MACHINE.into()))
         .with_clock(Arc::new(ManualWallClock::at(T)))
+        .with_test_website_clock()
 }
 
 fn row(origin: &str, card: &str) -> AgentGrant {
@@ -71,6 +72,131 @@ fn prior(row: &AgentGrant, observed_at_ms: u64) -> BrowserAnswerAdmission<'_> {
         previous: row,
         previous_answer_not_after_ms: observed_at_ms,
     }
+}
+
+#[test]
+fn a_store_without_the_service_clock_refuses_timed_website_answers() {
+    let store =
+        AgentGrants::in_memory(Some(MACHINE.into())).with_clock(Arc::new(ManualWallClock::at(T)));
+    let observed = store.observe_website_time();
+    let settled = store.observe_website_time();
+    assert_eq!(settled.wall_ms, T);
+    let deadline = observed.deadline(&settled, T);
+    assert!(deadline.is_none());
+
+    let mut temporary = row(SITE, "el-temporary");
+    temporary.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
+    assert_eq!(
+        store.apply_browser_answer(
+            vec![(temporary, BrowserAnswerAdmission::Insert)],
+            Some(T),
+            T,
+            deadline.as_ref(),
+        ),
+        Ok(BrowserAnswerWrite::NotApplied)
+    );
+    assert!(store.live_rows(None, T).unwrap().is_empty());
+
+    assert!(matches!(
+        store.apply_browser_answer(
+            vec![(row(SITE, "el-always"), BrowserAnswerAdmission::Insert)],
+            Some(T),
+            T,
+            None,
+        ),
+        Ok(BrowserAnswerWrite::Applied(_))
+    ));
+    assert_eq!(
+        store.live_rows(None, T).unwrap()[0].card_ref.as_deref(),
+        Some("el-always")
+    );
+}
+
+#[test]
+fn attaching_a_new_clock_cannot_restore_an_existing_lease_or_reuse_an_old_sample() {
+    let store = open(&Arc::new(CountedStorage::default()));
+    let mut site = row(SITE, "el-before");
+    site.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
+    let observed = store.observe_website_time();
+    let deadline = observed.deadline(&observed, T).unwrap();
+    assert!(matches!(
+        store.apply_browser_answer(
+            vec![(site.clone(), BrowserAnswerAdmission::Insert)],
+            Some(T),
+            T,
+            Some(&deadline),
+        ),
+        Ok(BrowserAnswerWrite::Applied(_))
+    ));
+    assert_eq!(store.live_rows(None, T).unwrap().len(), 1);
+
+    let store = store.with_test_website_clock();
+    assert!(store.live_rows(None, T).unwrap().is_empty());
+    let now = store.observe_website_time();
+    assert!(observed.deadline(&now, T).is_none());
+    site.subject = GrantSubject::Origin(OTHER.into());
+    assert_eq!(
+        store.apply_browser_answer(
+            vec![(site, BrowserAnswerAdmission::Insert)],
+            Some(T),
+            T,
+            Some(&deadline),
+        ),
+        Ok(BrowserAnswerWrite::NotApplied)
+    );
+}
+
+#[test]
+fn unrelated_authorizations_do_not_sample_the_website_clock() {
+    use cerebellum_core::clock::{MonoInstant, MonotonicClock};
+
+    #[derive(Default)]
+    struct CountingClock(AtomicUsize);
+    impl MonotonicClock for CountingClock {
+        fn now(&self) -> MonoInstant {
+            MonoInstant::from_nanos(1)
+        }
+
+        fn suspend_inclusive_now(&self) -> MonoInstant {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            self.now()
+        }
+    }
+
+    let clock = Arc::new(CountingClock::default());
+    let store =
+        Arc::new(open(&Arc::new(CountedStorage::default())).with_lease_clock(clock.clone()));
+    let mut site = row(SITE, "el-site");
+    site.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
+    let holder = site.holder.clone();
+    let time = store.observe_website_time();
+    let deadline = time.deadline(&time, T).unwrap();
+    assert!(matches!(
+        store.apply_browser_answer(
+            vec![(site, BrowserAnswerAdmission::Insert)],
+            Some(T),
+            T,
+            Some(&deadline),
+        ),
+        Ok(BrowserAnswerWrite::Applied(_))
+    ));
+    let mut takeover = row(OTHER, "el-takeover");
+    takeover.subject = GrantSubject::WholeComputer;
+    takeover.browser_target = None;
+    store.upsert(takeover, T).unwrap();
+
+    let before = clock.0.load(Ordering::Relaxed);
+    assert!(store.live_rows(Some("other-agent"), T).unwrap().is_empty());
+    assert!(store
+        .authorize(&holder, GrantDemand::Takeover)
+        .unwrap()
+        .is_live());
+    assert_eq!(clock.0.load(Ordering::Relaxed), before);
+    assert_eq!(
+        store.live_rows(Some(holder.agent_id()), T).unwrap().len(),
+        2
+    );
+    assert!(clock.0.load(Ordering::Relaxed) > before);
 }
 
 #[test]

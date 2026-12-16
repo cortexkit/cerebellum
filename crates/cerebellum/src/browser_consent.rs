@@ -713,7 +713,8 @@ mod tests {
                         grant_storage.as_ref(),
                         Some("machine-test".into()),
                     )
-                    .with_clock(clock.clone()),
+                    .with_clock(clock.clone())
+                    .with_test_website_clock(),
                 )),
             );
             planes.browser = Arc::new(

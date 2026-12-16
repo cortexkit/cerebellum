@@ -22,9 +22,9 @@ pub use legacy::{LegacyGrantSource, LegacyGrantStores};
 pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentGrantStorage};
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cerebellum_core::clock::{MonotonicClock, SystemClock};
+use cerebellum_core::clock::MonotonicClock;
 use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
@@ -251,7 +251,7 @@ pub struct AgentGrants {
     // withdrawal, and clearing an exception after a card answer.
     app_approval_exceptions: Mutex<AppApprovalExceptions>,
     clock: Arc<dyn crate::browser_standing_grants::WallClock>,
-    lease_clock: OnceLock<Arc<dyn MonotonicClock + Send + Sync>>,
+    lease_clock: Option<Arc<dyn MonotonicClock + Send + Sync>>,
     changed: tokio::sync::watch::Sender<u64>,
     active: Mutex<Vec<std::sync::Weak<crate::grant_enforcement::CallGrants>>>,
     pub(crate) revoke_drain: crate::grant_revokes::FirstDrain,
@@ -289,7 +289,7 @@ impl AgentGrants {
             }),
             app_approval_exceptions: Mutex::new(AppApprovalExceptions::in_memory()),
             clock: Arc::new(crate::browser_standing_grants::SystemWallClock),
-            lease_clock: OnceLock::new(),
+            lease_clock: None,
             changed: tokio::sync::watch::channel(0).0,
             active: Mutex::new(Vec::new()),
             revoke_drain: Default::default(),
@@ -318,15 +318,23 @@ impl AgentGrants {
         lock(&self.state).stored.as_ref().err().cloned()
     }
 
-    pub(crate) fn with_lease_clock(mut self, clock: Arc<dyn MonotonicClock + Send + Sync>) -> Self {
-        self.lease_clock = OnceLock::from(clock);
+    /// Use the shared clock from `Planes::lease_clock` before sharing the store
+    /// or issuing timed website approvals. Setting it again invalidates existing
+    /// timed approvals and clock samples from pending questions.
+    pub fn with_lease_clock(mut self, clock: Arc<dyn MonotonicClock + Send + Sync>) -> Self {
+        if self.lease_clock.is_some() {
+            self.state
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .websites = WebsiteLeases::default();
+        }
+        self.lease_clock = Some(clock);
         self
     }
 
-    fn lease_clock(&self) -> &(dyn MonotonicClock + Send + Sync) {
-        self.lease_clock
-            .get_or_init(|| Arc::new(SystemClock::new()))
-            .as_ref()
+    #[cfg(test)]
+    pub(crate) fn with_test_website_clock(self) -> Self {
+        self.with_lease_clock(TestWebsiteClock::new())
     }
 
     pub fn live_rows(
@@ -335,7 +343,9 @@ impl AgentGrants {
         now_ms: u64,
     ) -> Result<Vec<AgentGrant>, AgentGrantStoreError> {
         Ok(self
-            .live_grants(agent_id, now_ms)?
+            .live_grants(now_ms, |row| {
+                agent_id.is_none_or(|agent| agent == row.holder.agent_id())
+            })?
             .into_iter()
             .map(|(row, _)| row)
             .collect())
@@ -343,23 +353,32 @@ impl AgentGrants {
 
     fn live_grants(
         &self,
-        agent_id: Option<&str>,
         now_ms: u64,
+        relevant: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<LiveGrant>, AgentGrantStoreError> {
         let mut state = lock(&self.state);
-        state.websites.refresh(self, now_ms);
-        Ok(state
-            .stored
+        let GrantState { stored, websites } = &mut *state;
+        let mut refreshed = false;
+        Ok(stored
             .as_ref()
             .map_err(Clone::clone)?
             .grants
             .iter()
+            .filter(|row| {
+                self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str()) && relevant(row)
+            })
             .filter_map(|row| {
-                let issuance = state.websites.issuance(row);
-                (row.is_live(now_ms, self.machine_uuid.as_deref())
-                    && agent_id.is_none_or(|agent| agent == row.holder.agent_id())
-                    && (!row.temporary_website() || issuance.is_some()))
-                .then(|| (row.clone(), issuance.cloned()))
+                let issuance = if row.temporary_website() {
+                    websites.issuance(row)?;
+                    if !refreshed {
+                        websites.refresh(self, now_ms);
+                        refreshed = true;
+                    }
+                    Some(websites.issuance(row)?.clone())
+                } else {
+                    None
+                };
+                row.unexpired(now_ms).then(|| (row.clone(), issuance))
             })
             .collect())
     }

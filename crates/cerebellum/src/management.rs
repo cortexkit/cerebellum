@@ -3556,7 +3556,8 @@ mod tests {
     #[tokio::test]
     async fn browser_grant_question_renders_and_mints_the_exact_disclosed_scope() {
         let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
-            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into())),
+            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                .with_test_website_clock(),
         ));
         let (reply, question) = plane
             .open_browser_grant_at_tier(
@@ -3731,7 +3732,8 @@ mod tests {
     #[tokio::test]
     async fn a_requested_tier_is_told_to_the_person_and_raises_only_the_tier() {
         let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
-            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into())),
+            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                .with_test_website_clock(),
         ));
         let (reply, question) = plane
             .open_browser_grant_at_tier(
