@@ -22,6 +22,10 @@ export const popupEpochTrace = {
         || !mouse(release?.method, release?.params, "mouseReleased")) return;
     click = { state, now, start: now(), initialWindow: state.actionWindow,
       phase: "before_commands", evidence: { events: [], dispatches: [], omitted: 0 } };
+    // Keep only the timing evidence, not the command state. Successful cases
+    // show how close a real press can land to the observer's time boundary.
+    const history = globalThis.__ckFixturePopupEvidence ??= [];
+    if (history.length < limit) history.push(click.evidence);
   },
 
   phase(state, phase) {

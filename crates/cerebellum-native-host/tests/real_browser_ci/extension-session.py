@@ -317,12 +317,18 @@ def report_open_tab_error(call):
             try:
                 trace = evaluate(call, worker, "globalThis.__ckFixturePopupEpoch ?? null")
                 print(f"Fixture popup epoch refusal: {json.dumps(trace, sort_keys=True)}", flush=True)
+                report_popup_timing(evaluate(call, worker, "globalThis.__ckFixturePopupEvidence ?? []"))
             except Exception:
                 print("Fixture popup epoch diagnostic unavailable", flush=True)
         finally:
             call("Target.detachFromTarget", {"sessionId": worker})
     except Exception as error:
         print(f"Could not read the open_tab diagnostic: {error}", flush=True)
+
+
+def report_popup_timing(traces):
+    for index, trace in enumerate(traces):
+        print(f"Fixture popup timing {index}: {json.dumps(trace, sort_keys=True)}", flush=True)
 
 
 def document_peer_control(call, url):
@@ -345,6 +351,10 @@ def document_peer_control(call, url):
     tabs = []
     try:
         wait_for("document-peer extension worker", lambda: run("Boolean(globalThis.__ckFixturePeers)"), lambda: False, 5)
+        if WINDOWS:
+            traces = run("globalThis.__ckFixturePopupEvidence ?? []")
+            report_popup_timing(traces)
+            assert traces and any(t["events"] for t in traces), "no guarded click timing evidence"
         seed = run("chrome.tabs.create({url:'about:blank',active:false}).then(tab => tab.id)")
         tabs.append(seed)
         navigate(seed, url + "document-peer?seed")
