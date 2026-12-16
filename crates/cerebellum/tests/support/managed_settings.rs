@@ -75,6 +75,13 @@ pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    // A misspelled --exact filter also exits successfully, with zero tests.
+    let phases = std::fs::read_to_string(&phase_log).expect("read child phases");
+    assert_eq!(
+        phases.lines().next(),
+        Some("entered exact child test"),
+        "the fenced child did not run {test}"
+    );
     None
 }
 
