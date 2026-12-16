@@ -315,6 +315,7 @@ start_static_phase "test and script ck-* executions use ckdev names" \
   bash -c 'scripts/lib/ckdev-naming-scan.test.sh >/dev/null && python3 scripts/lib/ckdev-naming-scan.py .'
 start_static_phase "only allowlisted .cortexkit paths are tracked" \
   bash -c 'scripts/check-cortexkit-layout.test.sh >/dev/null && scripts/check-cortexkit-layout.sh'
+start_static_phase "release manifest format ceilings" bash scripts/release/verify-assets.test.sh
 # This proof builds format_versions, so it must not overlap another Cargo phase.
 run_serial_phase "format-floor gate proofs: scripts/lib/format-floor-gate.test.sh" scripts/lib/format-floor-gate.test.sh
 
@@ -428,18 +429,18 @@ else
   run_serial_phase "cargo test --locked -p cerebellum --test format_floor" "$repo_root/scripts/lib/gate-cargo-test.sh" --locked -p cerebellum --test format_floor
 fi
 
-# If cerebellum was not touched, run its schema-contract tests and the frozen
-# catalog-byte fingerprint separately. A full cerebellum --lib run above already
-# includes both when that package changed.
+# A change to the release manifest's format list need not touch a Rust file.
+# Check it against the real readers even when the full library suite is skipped.
 cerebellum_touched=0
 for package in "${packages[@]-}"; do
   [ "$package" = cerebellum ] && cerebellum_touched=1
 done
 if [ "$cerebellum_touched" -eq 1 ]; then
-  echo "==> RUN COVERAGE: mandatory flat-tools fingerprint tests are included in cerebellum --lib tests"
+  echo "==> RUN COVERAGE: mandatory tool fingerprints and release formats are included in cerebellum --lib tests"
 else
   run_serial_phase "cargo test --locked -p cerebellum --lib flat_tools" "$repo_root/scripts/lib/gate-cargo-test.sh" --locked -p cerebellum --lib flat_tools
-  run_serial_phase "cargo test --locked -p cerebellum --lib catalog_preserves_flat_definition_bytes" "$repo_root/scripts/lib/gate-cargo-test.sh" --locked -p cerebellum --lib catalog_preserves_flat_definition_bytes
+  run_serial_phase "catalog fingerprint and release formats" "$repo_root/scripts/lib/gate-cargo-test.sh" \
+    --locked -p cerebellum --lib -- catalog_preserves_flat_definition_bytes durable_formats::tests::
   echo "==> SKIP: remaining cerebellum --lib tests (the package was unchanged)"
 fi
 # If cerebellum-core was not touched, the format_floor and journal filters below
