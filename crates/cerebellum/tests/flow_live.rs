@@ -369,14 +369,13 @@ impl Fixture {
         let data = fenced_subc_env_dir(&directory, "XDG_DATA_HOME");
         let config = fenced_subc_env_dir(&directory, "XDG_CONFIG_HOME");
         let run = data.join("cortexkit/run");
-        let browser_marker = directory.join("browser-launched");
-        // An invalid executable is intentional: even the standing-grant control
-        // must never start the operator's Chrome or open a real browser profile.
+        // The standing grant reaches the launch check. Off keeps this fixture
+        // independent of whether the machine running it has Chrome installed.
         fs::create_dir_all(config.join("cortexkit")).unwrap();
         fs::write(
             config.join("cortexkit/cerebellum.jsonc"),
             serde_json::to_vec(&json!({"browser": {
-                "executable_path": browser_marker, "expected_identity":"test.browser",
+                "mode":"off",
                 "launch_handshake_deadline_ms":1000, "termination_grace_period_ms":200,
                 "browser_idle_timeout_ms":60000, "browser_exit_observation_deadline_ms":1000,
                 "navigation_settle_deadline_ms":1000
@@ -537,6 +536,17 @@ impl Fixture {
         fenced_subc_env_dir(&self.directory, "XDG_DATA_HOME")
             .join("cortexkit/cerebellum/journal/call_records.jsonl")
     }
+
+    fn launch_journal(&self) -> Option<Vec<u8>> {
+        let path = self
+            .journal()
+            .with_file_name(cerebellum::browser_launch::LAUNCH_JOURNAL_FILE_NAME);
+        match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("cannot check fixture launch journal {path:?}: {error}"),
+        }
+    }
 }
 
 async fn read_nonce(directory: &Path, id: &str) -> String {
@@ -638,6 +648,7 @@ async fn browser_flow_missing_grant_never_asks_or_launches() {
     };
     let fixture = Fixture::start(home, "basal", false).await;
     let (mut client, channel, epoch) = route(&fixture, "basal").await;
+    let before = fixture.launch_journal();
     let body = call(&mut client, channel, epoch, "browser_use", navigation()).await;
     assert_eq!(body["outcome"], "consent_unavailable", "{body}");
     assert_eq!(body["detail"]["reason"], "unattended_flow", "{body}");
@@ -645,7 +656,11 @@ async fn browser_flow_missing_grant_never_asks_or_launches() {
         fs::read_to_string(fixture.journal()).expect("call journal confined to fixture data home");
     let record: Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
     assert_eq!(record["state"], "refused", "{record}");
-    assert!(!fixture.directory.join("browser-launched").exists());
+    assert_eq!(
+        fixture.launch_journal(),
+        before,
+        "unexpected launch attempt"
+    );
 }
 
 #[tokio::test]
@@ -751,26 +766,23 @@ async fn standing_owner_grant_gets_past_consent_without_asking() {
     };
     let fixture = Fixture::start(home, "basal", true).await;
     let (mut client, channel, epoch) = route(&fixture, "basal").await;
+    let before = fixture.launch_journal();
     let body = call(&mut client, channel, epoch, "browser_use", navigation()).await;
     assert_ne!(body["outcome"], "consent_unavailable", "{body}");
-    // Cold navigation launches the browser before dispatching the navigate.
-    // The fixture configures an intentionally invalid browser executable, so a
-    // call past consent reaches launch and is refused there. `call` already
-    // proves no consent card was raised: the reply arrives as a Response with
-    // no follow-up elicitation frame.
+    // The same navigation without a grant stops at unattended_flow. Here it
+    // must reach the Off check, without asking anyone or starting Chrome.
     assert_eq!(
-        body["outcome"], "executable_missing",
-        "standing grant must get the flow's call past consent to browser launch: {body}"
+        body,
+        json!({
+            "outcome": "executable_missing",
+            "reason": "Agent browser is off. To turn it on, set Agent browser to Automatic in Settings, then restart Browser and Computer Use."
+        }),
+        "standing grant must get the flow's call past consent to the launch check"
     );
-    let expected_path = fixture
-        .directory
-        .join("browser-launched")
-        .to_string_lossy()
-        .into_owned();
     assert_eq!(
-        body["expected_path"].as_str(),
-        Some(expected_path.as_str()),
-        "launch refusal must name the fixture's configured executable path: {body}"
+        fixture.launch_journal(),
+        before,
+        "unexpected launch attempt"
     );
     assert!(
         body.get("ask_id").is_none() && body.pointer("/detail/grant_request").is_none(),
