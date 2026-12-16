@@ -48,7 +48,8 @@ pub(crate) fn is_paired_device(facts: &AcceptedBindFacts) -> bool {
 }
 
 /// A bind classified as a paired device is admitted to the management surface
-/// alone; it grants no first-party standing and no other surface.
+/// alone; it does not make the device a first-party caller and opens no other
+/// surface.
 pub(crate) fn bind_admitted(paired: PairedBind, target: &RouteTarget) -> bool {
     RouteSurface::from_target(target) == RouteSurface::Management && paired.device().is_some()
 }
