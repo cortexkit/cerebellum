@@ -130,7 +130,7 @@ async fn agent_native_multiline_enter_needs_edit() {
                     browser_target: Some(BrowserTarget::AgentProfile),
                     machine_uuid: store.machine_uuid().unwrap().into(),
                     granted_at_ms: now,
-                    expires_at_ms: Some(now + 1_800_000),
+                    expires_at_ms: None,
                     card_ref: Some("previous-answer".into()),
                     max_level: level,
                     hazards: vec![],
@@ -140,6 +140,9 @@ async fn agent_native_multiline_enter_needs_edit() {
                 now,
             )
             .unwrap();
+        let live = store.live_rows(None, now).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].max_level, level);
         let read = read_control_at(&planes, ORIGIN, "textarea", &[], None).await;
         let reply =
             decode(exchange(&planes, 9, 3, key(&read, "e1", "enter", "textarea-enter")).await);

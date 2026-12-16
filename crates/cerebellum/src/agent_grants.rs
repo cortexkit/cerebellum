@@ -24,7 +24,10 @@ pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentG
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cerebellum_core::clock::MonotonicClock;
+#[cfg(not(test))]
+use cerebellum_core::clock::SystemClock as WebsiteClock;
+#[cfg(test)]
+type WebsiteClock = dyn cerebellum_core::clock::MonotonicClock + Send + Sync;
 use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
@@ -243,6 +246,16 @@ impl std::fmt::Display for AgentGrantStoreError {
 }
 impl std::error::Error for AgentGrantStoreError {}
 
+/// A grant store can share the service's clock, but a caller cannot supply a
+/// clock of its own to keep temporary website access alive.
+///
+/// ```compile_fail
+/// use cerebellum::agent_grants::AgentGrants;
+/// use cerebellum_core::clock::FakeClock;
+/// use std::sync::Arc;
+/// let store = AgentGrants::in_memory(None);
+/// let _ = store.with_lease_clock(Arc::new(FakeClock::new()));
+/// ```
 pub struct AgentGrants {
     storage: Arc<dyn AgentGrantStorage>,
     machine_uuid: Option<String>,
@@ -251,7 +264,7 @@ pub struct AgentGrants {
     // withdrawal, and clearing an exception after a card answer.
     app_approval_exceptions: Mutex<AppApprovalExceptions>,
     clock: Arc<dyn crate::browser_standing_grants::WallClock>,
-    lease_clock: Option<Arc<dyn MonotonicClock + Send + Sync>>,
+    lease_clock: Option<Arc<WebsiteClock>>,
     changed: tokio::sync::watch::Sender<u64>,
     active: Mutex<Vec<std::sync::Weak<crate::grant_enforcement::CallGrants>>>,
     pub(crate) revoke_drain: crate::grant_revokes::FirstDrain,
@@ -318,10 +331,13 @@ impl AgentGrants {
         lock(&self.state).stored.as_ref().err().cloned()
     }
 
-    /// Use the shared clock from `Planes::lease_clock` before sharing the store
-    /// or issuing timed website approvals. Setting it again invalidates existing
-    /// timed approvals and clock samples from pending questions.
-    pub fn with_lease_clock(mut self, clock: Arc<dyn MonotonicClock + Send + Sync>) -> Self {
+    /// Attach an isolated store to its service before issuing timed approvals.
+    /// Reattaching invalidates existing leases and pending clock samples.
+    pub fn with_plane_clock(self, planes: &crate::Planes) -> Self {
+        self.with_lease_clock(planes.lease_clock.clone())
+    }
+
+    pub(crate) fn with_lease_clock(mut self, clock: Arc<WebsiteClock>) -> Self {
         if self.lease_clock.is_some() {
             self.state
                 .get_mut()

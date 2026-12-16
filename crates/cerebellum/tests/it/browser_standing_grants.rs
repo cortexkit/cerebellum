@@ -569,7 +569,7 @@ impl Fixture {
             None,
             Some(Arc::clone(&signed_in)),
         );
-        let store = Arc::new(store.with_lease_clock(planes.lease_clock.clone()));
+        let store = Arc::new(store.with_plane_clock(&planes));
         planes = permission_support::attach(planes, store.clone(), Some(signed_in.clone()));
         planes.launch_service = Some(Arc::new(browser.clone()));
         Self {

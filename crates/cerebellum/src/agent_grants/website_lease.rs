@@ -2,6 +2,8 @@
 
 use super::{AgentGrant, AgentGrants};
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
+#[cfg(not(test))]
+use cerebellum_core::clock::MonotonicClock;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 pub(crate) struct WebsiteTime {
