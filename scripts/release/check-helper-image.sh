@@ -15,11 +15,11 @@ import sys
 ROLES = ("pim", "fda")
 PIM_USAGE_MESSAGES = {
     "NSCalendarsFullAccessUsageDescription":
-        "Browser and Computer Use reads the calendars you choose for your Alfonsos.",
+        "Browser and Computer Use reads the calendars you choose for your Fonsos.",
     "NSRemindersFullAccessUsageDescription":
-        "Browser and Computer Use reads the reminder lists you choose for your Alfonsos.",
+        "Browser and Computer Use reads the reminder lists you choose for your Fonsos.",
     "NSContactsUsageDescription":
-        "Browser and Computer Use reads contacts in the groups or accounts you choose for your Alfonsos.",
+        "Browser and Computer Use reads contacts in the groups or accounts you choose for your Fonsos.",
 }
 PIM_ENTITLEMENTS = {
     "com.apple.security.personal-information.calendars",

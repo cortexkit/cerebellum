@@ -10,7 +10,7 @@ use tokio::time::Instant;
 const CHANNEL: u16 = 19;
 const EPOCH: u32 = 1;
 const CORR: u64 = 7;
-const SUMMARY: &str = "Turn on Calendar for this Alfonso";
+const SUMMARY: &str = "Turn on Calendar for this Fonso";
 
 fn vector(name: &str) -> Vec<u8> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ability-access-v1");
