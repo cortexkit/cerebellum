@@ -57,7 +57,6 @@ mod macos_tests {
     use std::{
         ffi::OsStr,
         fs,
-        future::Future,
         io::{self, Read},
         os::unix::fs::{FileExt, PermissionsExt},
         path::Path,
