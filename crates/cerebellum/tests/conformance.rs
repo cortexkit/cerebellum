@@ -897,9 +897,12 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
         return;
     };
     let (mut daemon, connection) = start_live_daemon_with_browser(false, Some(home)).await;
+    managed_settings::record_phase("connecting and authenticating the client");
     let mut client = connect_client(&connection).await;
 
+    managed_settings::record_phase("waiting for module registration in the catalog");
     let catalog = wait_for_cerebellum_catalog(&mut client).await;
+    managed_settings::record_phase("checking the registered browser controls");
     let ClientControlResponse::CatalogList { modules, .. } = catalog else {
         panic!("expected catalog.list response");
     };
@@ -1018,9 +1021,12 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
     assert!(names.contains("browser_use"), "{names:?}");
     assert!(names.contains("ability_use"), "{names:?}");
 
+    managed_settings::record_phase("opening a route that requires managed settings");
     let route = open_live_route(&mut client).await;
 
+    managed_settings::record_phase("requesting browser status through the live route");
     let denied = send_live_tool_request(&mut client, route, 3, json!({"action":"status"})).await;
+    managed_settings::record_phase("checking the browser status refusal");
     assert_eq!(
         denied.header.ty,
         FrameType::Error,
@@ -1032,8 +1038,11 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
 
     // Close the client before the daemon and module guards are dropped so the
     // daemon can release the route deterministically.
+    managed_settings::record_phase("closing the client and stopping the daemon");
     drop(client);
     daemon.stop();
+    drop(daemon);
+    managed_settings::record_phase("child finished its test body; parent still waiting for output");
 }
 
 /// Check the configuration actually loaded by the daemon, not a second call to
@@ -1254,6 +1263,30 @@ fn managed_settings_fixture_fits_daemon_capture_limit() {
     assert_fits_managed_settings_capture(&live_module_binary());
 }
 
+#[test]
+fn managed_settings_timeout_reports_only_complete_checkpoints() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-settings-phase-report");
+    let log = scratch.path().join("phases");
+    fs::write(&log, "").unwrap();
+    assert_eq!(
+        managed_settings::last_phase(&log),
+        "child did not record entry into the exact test"
+    );
+
+    fs::write(
+        &log,
+        "entered exact child test\nopening a route\nrequesting",
+    )
+    .unwrap();
+    assert_eq!(managed_settings::last_phase(&log), "opening a route");
+
+    fs::write(&log, "opening a route\nchild finished its test body\n").unwrap();
+    assert_eq!(
+        managed_settings::last_phase(&log),
+        "child finished its test body"
+    );
+}
+
 /// Start the real daemon, optionally giving the spawned module a browser
 /// configuration in its isolated home.
 ///
@@ -1280,6 +1313,7 @@ async fn start_live_daemon_with_browser(
     let connection_file_path = directory.join("subc-connection.json");
     let binary = live_module_binary();
     if managed {
+        managed_settings::record_phase("checking and staging the module executable");
         assert_fits_managed_settings_capture(&binary);
     }
     let binary = cortexkit_test_support::ckdev_binary(binary);
@@ -1294,6 +1328,9 @@ async fn start_live_daemon_with_browser(
     // a production-named image or a hard link to a concurrently rebuilt binary.
     // The module exits immediately without --subc, so this costs nothing once
     // the binary is already validated.
+    if managed {
+        managed_settings::record_phase("warming the staged module executable");
+    }
     let mut command = tokio::process::Command::new(&binary);
     command
         .envs(cortexkit_test_support::fenced_subc_daemon_env(&directory))
@@ -1305,6 +1342,9 @@ async fn start_live_daemon_with_browser(
     #[cfg(not(windows))]
     let _ = command.status().await;
 
+    if managed {
+        managed_settings::record_phase("preparing the isolated daemon configuration");
+    }
     if browser {
         let config_dir = config_home.join("cortexkit");
         fs::create_dir_all(&config_dir).expect("create isolated module config directory");
@@ -1385,6 +1425,9 @@ async fn start_live_daemon_with_browser(
     } else {
         daemon_config
     };
+    if managed {
+        managed_settings::record_phase("starting the daemon and waiting for its connection file");
+    }
     let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(daemon_config));
     let module_output = capture_logs_dir.join(format!("{MODULE_ID}.stderr.log"));
 
@@ -1604,7 +1647,8 @@ async fn open_live_route(stream: &mut TcpStream) -> (u16, u32) {
     // installed managed settings. Retry only that startup refusal.
     let response = timeout(HANG_GUARD, async {
         // Use a separate correlation-ID range from wait_for_cerebellum_catalog.
-        let mut corr = 1_u64 << 32;
+        const FIRST_BIND_CORR: u64 = 1_u64 << 32;
+        let mut corr = FIRST_BIND_CORR;
         loop {
             let response = send_control_request(
                 stream,
@@ -1628,6 +1672,9 @@ async fn open_live_route(stream: &mut TcpStream) -> (u16, u32) {
                     .is_ok_and(|error| error.code == "not_ready")
             {
                 return response;
+            }
+            if corr == FIRST_BIND_CORR {
+                managed_settings::record_phase("route bind returned not_ready; retrying");
             }
             corr += 1;
             sleep(Duration::from_millis(10)).await;

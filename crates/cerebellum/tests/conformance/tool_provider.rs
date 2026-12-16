@@ -425,8 +425,11 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
         return;
     };
     let (mut daemon, connection) = start_live_daemon_with_browser(true, Some(home)).await;
+    managed_settings::record_phase("connecting and authenticating the client");
     let mut client = connect_client(&connection).await;
+    managed_settings::record_phase("waiting for module registration in the catalog");
     let registered = wait_for_cerebellum_catalog(&mut client).await;
+    managed_settings::record_phase("finding tools in the registered catalog");
     let ClientControlResponse::CatalogList { modules, .. } = registered else {
         panic!("expected catalog");
     };
@@ -444,7 +447,9 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
             }
         })
         .unwrap();
+    managed_settings::record_phase("opening a route that requires managed settings");
     let address = open_live_route(&mut client).await;
+    managed_settings::record_phase("requesting the tool catalog through the live route");
     let mut request = frame(
         address.0,
         json!({"name":"tool.catalog","arguments":{"params":{}}}),
@@ -462,6 +467,7 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
     })
     .await
     .unwrap();
+    managed_settings::record_phase("comparing the tool catalog to the registered definitions");
     assert_eq!(response.header.ty, FrameType::Response);
     let answer: cortexkit_role_tool_provider::catalog::CatalogAnswer =
         serde_json::from_slice(&response.body).unwrap();
@@ -475,8 +481,11 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
             serde_json::to_vec(&flat.schema).unwrap()
         );
     }
+    managed_settings::record_phase("closing the client and stopping the daemon");
     drop(client);
     daemon.stop();
+    drop(daemon);
+    managed_settings::record_phase("child finished its test body; parent still waiting for output");
 }
 
 #[cfg(windows)]
