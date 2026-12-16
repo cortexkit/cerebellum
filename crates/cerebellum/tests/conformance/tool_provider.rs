@@ -424,7 +424,7 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
     else {
         return;
     };
-    let (mut daemon, connection) = start_live_daemon_with_browser(true, Some(home)).await;
+    let (mut daemon, connection) = start_live_daemon_with_browser(true, home).await;
     managed_settings::record_phase("connecting and authenticating the client");
     let mut client = connect_client(&connection).await;
     managed_settings::record_phase("waiting for module registration in the catalog");
@@ -483,7 +483,7 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
     }
     managed_settings::record_phase("closing the client and stopping the daemon");
     drop(client);
-    daemon.stop();
+    daemon.stop().await;
     drop(daemon);
     managed_settings::record_phase("child finished its test body; parent still waiting for output");
 }
@@ -499,7 +499,7 @@ async fn live_daemon_catalog_admits_the_agent_browser_only_with_the_windows_key(
     else {
         return;
     };
-    let (mut daemon, connection) = start_live_daemon_with_browser(true, Some(home)).await;
+    let (mut daemon, connection) = start_live_daemon_with_browser(true, home).await;
     let mut client = connect_client(&connection).await;
     let ClientControlResponse::CatalogList { modules, .. } =
         wait_for_cerebellum_catalog(&mut client).await
@@ -527,7 +527,7 @@ async fn live_daemon_catalog_admits_the_agent_browser_only_with_the_windows_key(
         cfg!(windows_agent_browser_reviewed)
     );
     drop(client);
-    daemon.stop();
+    daemon.stop().await;
 }
 
 #[tokio::test]
