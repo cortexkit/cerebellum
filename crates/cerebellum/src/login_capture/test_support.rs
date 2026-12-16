@@ -313,7 +313,7 @@ impl CaptureFs for FakeFs {
         expected: &ProfileIdentity,
     ) -> io::Result<()> {
         let now = self.profile_identity(root, name)?;
-        if now.root != expected.root || now.directory != expected.directory {
+        if expected.stable.is_none() || now != *expected {
             return Err(super::identity_changed_error());
         }
         self.remove_dir_all(&root.join(name))

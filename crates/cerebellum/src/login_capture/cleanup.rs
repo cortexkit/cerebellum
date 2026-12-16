@@ -201,9 +201,11 @@ pub(super) fn checked_cleanup(inputs: &Inputs, root: &Path) -> CleanupReport {
     report
 }
 
-/// Whether the root and the directory are the ones this process created.
-pub(super) fn same_directory(made: &ProfileIdentity, now: &ProfileIdentity) -> bool {
-    made.root == now.root && made.directory == now.directory
+/// Whether the root and the directory are the ones this process created:
+/// the complete identities read at creation, stable ones included. A stable
+/// identity known at creation that cannot be read now is a mismatch.
+fn same_directory(made: &ProfileIdentity, now: &ProfileIdentity) -> bool {
+    made == now
 }
 
 /// The entry as a candidate, when it is a private directory of this user's

@@ -117,7 +117,7 @@ impl CaptureModule {
     /// and the directory are still the ones it created, checked through held
     /// descriptors, and record a failure for the residue refusal. Returns
     /// whether the directory is gone. One with no creation record is left.
-    fn remove_created(&self, placement: &CapturePlacement) -> bool {
+    pub(super) fn remove_created(&self, placement: &CapturePlacement) -> bool {
         let path = &placement.profile_directory;
         let made = self
             .created_profiles

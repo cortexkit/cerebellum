@@ -662,3 +662,149 @@ fn profile_directory_creation_never_adopts_an_existing_path() {
     assert!(victim.join(MARKER).exists());
     assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 1);
 }
+
+/// Removal needs the complete identity recorded for the root and the
+/// directory. With the same device and inode but a different birth time or
+/// volume, or with the stable identity missing, nothing is removed.
+#[test]
+fn removal_requires_the_complete_recorded_identity() {
+    let tree = Tree::new();
+    let name = std::ffi::OsStr::new(STALE_PROFILE);
+    let created = HostFs.create_profile(&tree.root, name).unwrap();
+    let directory = tree.root.join(STALE_PROFILE);
+    std::fs::write(directory.join(MARKER), b"synthetic").unwrap();
+    let (root, profile) = created.stable.unwrap();
+    let mismatches = [
+        Some((
+            root,
+            StableIdentity {
+                birth_seconds: profile.birth_seconds + 1,
+                ..profile
+            },
+        )),
+        Some((
+            root,
+            StableIdentity {
+                volume_uuid: [9; 16],
+                ..profile
+            },
+        )),
+        Some((
+            StableIdentity {
+                birth_nanoseconds: root.birth_nanoseconds + 1,
+                ..root
+            },
+            profile,
+        )),
+        None,
+    ];
+    for stable in mismatches {
+        let expected = ProfileIdentity { stable, ..created };
+        let error = HostFs
+            .remove_profile(&tree.root, name, &expected)
+            .unwrap_err();
+        assert!(identity_changed(&error), "{stable:?}: {error}");
+        assert!(directory.join(MARKER).exists(), "{stable:?}");
+    }
+    HostFs.remove_profile(&tree.root, name, &created).unwrap();
+    assert!(!directory.exists());
+}
+
+/// A profile this process created whose stable identity no longer matches
+/// the one read at creation is kept, though device and inode still match,
+/// and the next sign-in starts no browser.
+#[tokio::test]
+async fn a_created_profile_with_a_different_stable_identity_is_kept() {
+    let tree = Tree::new();
+    let fixture = host_fixture(&tree);
+    let (retained, _) = retained_profile(&fixture).await;
+    {
+        let mut created = fixture.module.created_profiles.lock().unwrap();
+        let entry = created.get_mut(&retained).unwrap();
+        let (root, profile) = entry.stable.unwrap();
+        entry.stable = Some((
+            root,
+            StableIdentity {
+                birth_seconds: profile.birth_seconds + 1,
+                ..profile
+            },
+        ));
+    }
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply, residue_reply(&retained));
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 1);
+    assert!(retained.exists());
+}
+
+/// A child planted only by the test below, so its hook ignores every other
+/// removal running at the same time.
+const VANISHING: &str = "vanishing-entry-5f1c8e";
+
+/// Clears the removal hook when the test ends, even on failure.
+struct HookGuard;
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        *super::super::host_fs::BEFORE_CHILD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// Make `VANISHING` leave `directory` for `away` the next time a removal is
+/// about to open it, once.
+fn arm_vanishing(directory: &Path, away: &Path) {
+    let (from, to) = (directory.join(VANISHING), away.to_path_buf());
+    let fired = AtomicBool::new(false);
+    *super::super::host_fs::BEFORE_CHILD.lock().unwrap() = Some(Box::new(move |child| {
+        if child == VANISHING && !fired.swap(true, SeqCst) {
+            std::fs::rename(&from, &to).unwrap();
+        }
+    }));
+}
+
+/// An entry that disappears while a profile is being removed leaves the
+/// profile in place, and neither disposal nor the cleanup reports it gone:
+/// only a profile proven absent counts as removed. The next sign-in is
+/// refused without a launch; once nothing interferes, it goes ahead.
+#[tokio::test]
+async fn an_entry_vanishing_mid_removal_is_never_reported_as_removed() {
+    let _guard = HookGuard;
+    let tree = Tree::new();
+    let fixture = host_fixture(&tree);
+    let name = std::ffi::OsStr::new(STALE_PROFILE);
+    let created = HostFs.create_profile(&tree.root, name).unwrap();
+    let directory = tree.root.join(STALE_PROFILE);
+    std::fs::write(directory.join(MARKER), b"synthetic").unwrap();
+    std::fs::write(directory.join(VANISHING), b"synthetic").unwrap();
+    fixture.module.remember_created(&directory, created);
+    let away = tree.base.join(VANISHING);
+
+    arm_vanishing(&directory, &away);
+    let placement = CapturePlacement {
+        root: tree.root.clone(),
+        profile_directory: directory.clone(),
+        creation_stamp: None,
+    };
+    assert!(!fixture.module.remove_created(&placement));
+    assert!(directory.exists());
+    assert!(fixture
+        .module
+        .created_profiles
+        .lock()
+        .unwrap()
+        .contains_key(&directory));
+
+    std::fs::rename(&away, directory.join(VANISHING)).unwrap();
+    arm_vanishing(&directory, &away);
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "capture_residue_present");
+    assert_eq!(outcome.reply["path"], directory.display().to_string());
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 0);
+    assert!(directory.exists());
+
+    *super::super::host_fs::BEFORE_CHILD.lock().unwrap() = None;
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+    assert!(!directory.exists());
+}

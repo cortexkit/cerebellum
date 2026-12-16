@@ -586,9 +586,12 @@ pub trait CaptureFs: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
     /// Remove the directory `name` in `root` and everything in it, only while
-    /// both still have the identities in `expected`. A mismatch fails with an
-    /// error for which [`identity_changed`] is true. A failure part way may
-    /// leave part of the tree removed.
+    /// both still have the complete identities in `expected`, stable ones
+    /// included; without a recorded stable identity nothing is removed. A
+    /// mismatch fails with an error for which [`identity_changed`] is true.
+    /// `NotFound` means only that the checked root holds nothing under
+    /// `name`; anything that goes missing part way is another error. A
+    /// failure part way may leave part of the tree removed.
     fn remove_profile(
         &self,
         _root: &Path,

@@ -8,7 +8,8 @@
 //! does not follow symbolic links inside the profile, does not descend into
 //! another mounted file system, and stops past a fixed depth. Before it
 //! descends, and again just before it unlinks the profile directory itself,
-//! it checks that the root and the directory are still the ones expected.
+//! it checks that the root and the directory are still the ones expected,
+//! comparing their complete identities, stable ones included.
 //!
 //! What this cannot rule out, beyond what the system guarantees:
 //! - creation names the new directory relative to the held root twice (to
@@ -17,7 +18,8 @@
 //! - each removal unlinks by name relative to a held parent, so an entry
 //!   swapped in between the last check and that unlink is the one unlinked:
 //!   a file or symbolic link always, a directory only if it is empty;
-//! - a removal that fails part way leaves the part already removed gone.
+//! - a removal that fails part way leaves the part already removed gone; it
+//!   is reported as a failure, never as a finished removal.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -45,6 +47,15 @@ const WALK: OFlags = OFlags::RDONLY
 /// shallower; anything deeper is left in place and the removal fails.
 const MAX_DEPTH: usize = 64;
 
+/// Test seam: runs just before each listed entry is opened, on whichever
+/// thread removes, so a test can make one of its own entries disappear at
+/// that moment. A hook must ignore names it did not plant.
+#[cfg(test)]
+pub(super) type BeforeChild = Box<dyn FnMut(&OsStr) + Send>;
+
+#[cfg(test)]
+pub(super) static BEFORE_CHILD: std::sync::Mutex<Option<BeforeChild>> = std::sync::Mutex::new(None);
+
 /// Create `name` in `root` exclusively and read both identities from the
 /// descriptors held on them.
 pub(super) fn create_profile(root: &Path, name: &OsStr) -> io::Result<ProfileIdentity> {
@@ -68,37 +79,81 @@ pub(super) fn profile_identity(root: &Path, name: &OsStr) -> io::Result<ProfileI
 }
 
 /// Remove `name` in `root` and everything in it while both still have the
-/// identities in `expected`.
+/// complete identities in `expected`, stable identities included. Without a
+/// recorded stable identity nothing is removed.
+///
+/// `NotFound` means only one thing: the verified root holds nothing under
+/// `name`. Every other missing entry, including one that vanished part way
+/// through, is reported as another error, so it never reads as a removal.
 pub(super) fn remove_profile(
     root: &Path,
     name: &OsStr,
     expected: &ProfileIdentity,
 ) -> io::Result<()> {
     one_component(name)?;
-    let root = open_root(root)?;
-    if identity(&root)? != expected.root {
+    let Some((expected_root, expected_directory)) = expected.stable else {
         return Err(identity_changed_error());
-    }
-    let directory = open_expected(&root, name, &expected.directory)?;
-    remove_contents(&directory, expected.directory.device, 0)?;
-    // The name must still lead to the same directory right before it goes.
-    drop(open_expected(&root, name, &expected.directory)?);
-    unlinkat(&root, name, AtFlags::REMOVEDIR)?;
+    };
+    let root = open_root(root).map_err(not_absence)?;
+    check_root(&root, expected, &expected_root)?;
+    let directory = match openat(&root, name, WALK, Mode::empty()) {
+        Ok(directory) => File::from(directory),
+        // The checked root holds nothing under the name: the profile is gone.
+        Err(Errno::NOENT) => return Err(io::ErrorKind::NotFound.into()),
+        Err(Errno::LOOP | Errno::NOTDIR) => return Err(identity_changed_error()),
+        Err(error) => return Err(not_absence(error.into())),
+    };
+    check_directory(&directory, expected, &expected_directory)?;
+    remove_contents(&directory, expected.directory.device, 0).map_err(not_absence)?;
+    // Right before the last unlink: the held root is still the one checked,
+    // and the name still leads to the same directory.
+    check_root(&root, expected, &expected_root)?;
+    let again = match openat(&root, name, WALK, Mode::empty()) {
+        Ok(directory) => File::from(directory),
+        Err(Errno::LOOP | Errno::NOTDIR) => return Err(identity_changed_error()),
+        Err(error) => return Err(not_absence(error.into())),
+    };
+    check_directory(&again, expected, &expected_directory)?;
+    unlinkat(&root, name, AtFlags::REMOVEDIR).map_err(|error| not_absence(error.into()))?;
     Ok(())
 }
 
-fn open_expected(root: &File, name: &OsStr, expected: &ScratchIdentity) -> io::Result<File> {
-    let directory = match openat(root, name, WALK, Mode::empty()) {
-        Ok(directory) => File::from(directory),
-        // A symbolic link or something other than a directory now has the
-        // name.
-        Err(Errno::LOOP | Errno::NOTDIR) => return Err(identity_changed_error()),
-        Err(error) => return Err(error.into()),
-    };
-    if identity(&directory)? != *expected {
-        return Err(identity_changed_error());
+fn check_root(
+    root: &File,
+    expected: &ProfileIdentity,
+    expected_stable: &StableIdentity,
+) -> io::Result<()> {
+    let same = identity(root).map_err(not_absence)? == expected.root
+        && stable_identity(root).ok().as_ref() == Some(expected_stable);
+    if same {
+        Ok(())
+    } else {
+        Err(identity_changed_error())
     }
-    Ok(directory)
+}
+
+fn check_directory(
+    directory: &File,
+    expected: &ProfileIdentity,
+    expected_stable: &StableIdentity,
+) -> io::Result<()> {
+    let same = identity(directory).map_err(not_absence)? == expected.directory
+        && stable_identity(directory).ok().as_ref() == Some(expected_stable);
+    if same {
+        Ok(())
+    } else {
+        Err(identity_changed_error())
+    }
+}
+
+/// A `NotFound` that does not prove the profile absent, reported as another
+/// error so no caller takes it for a finished removal.
+fn not_absence(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::NotFound {
+        io::Error::other("an entry disappeared while the profile was being removed")
+    } else {
+        error
+    }
 }
 
 fn remove_contents(directory: &File, device: u64, depth: usize) -> io::Result<()> {
@@ -118,6 +173,14 @@ fn remove_contents(directory: &File, device: u64, depth: usize) -> io::Result<()
         }
     }
     for name in names {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_CHILD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            hook(&name);
+        }
         match openat(directory, &name, WALK, Mode::empty()) {
             Ok(child) => {
                 let child = File::from(child);
