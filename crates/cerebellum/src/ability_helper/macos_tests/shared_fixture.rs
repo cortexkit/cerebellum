@@ -2,12 +2,11 @@
 //! tests and the standalone `ability_helper_signing` test binary. The library
 //! mounts this file under `macos_tests`; the standalone binary mounts it at
 //! its crate root with `#[path]`. Each parent supplies the helper transport
-//! names imported from `super` below, so both compile the same code.
+//! names imported from `super` below, so both compile the same code. Only the
+//! standalone binary starts helpers directly; the library starts them only
+//! through its private session manager.
 
-use super::{
-    helper_identifier, read_frame, write_frame, AbilityHelperLauncher, ErrorCode, Launcher,
-    PermissionStatus, Process, Reply, Request, TokenStatus, REPLY_MAX, REQUEST_MAX,
-};
+use super::{helper_identifier, ErrorCode, PermissionStatus, Request, TokenStatus};
 use crate::ability_source::UnitKind;
 use cerebellum_ability::{
     helper_server::{Server, Setup, Store, SystemClock, UnixTransport},
@@ -29,10 +28,7 @@ use std::{
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    time::timeout,
-};
+use tokio::time::timeout;
 
 pub(crate) const BOUND: Duration = Duration::from_secs(10);
 pub(crate) const CHILD_COMMIT: &str = "fixture-helper-revision";
@@ -317,96 +313,46 @@ pub(crate) fn status() -> Request {
     }
 }
 
-pub(crate) async fn hello(process: &mut dyn Process) {
-    // macOS may take time to start a copy of the test binary after release.
-    // This guard bounds fixture startup, not the helper's protocol deadlines.
-    let reply: Reply = timeout(
-        crate::test_support::HANG_GUARD,
-        read_frame(process.channel(), REPLY_MAX),
-    )
-    .await
-    .expect("helper fixture did not send Hello after release")
-    .unwrap();
-    assert!(matches!(reply, Reply::Hello { build_commit } if build_commit == CHILD_COMMIT));
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Spawned {
+    target: ProcessGeneration,
+    #[cfg(feature = "desk-probe")]
+    guardian: u32,
 }
 
-/// Starts `child` from the image at `path` through the real launcher, sends
-/// one status request, and checks that the reply is the granted status only
-/// when `accepted`. It then checks that the launcher released the same process
-/// it spawned from `path`, that the helper closes with no further bytes, and
-/// that reaping ends that exact process.
-pub(crate) async fn assert_fd3_case(
-    path: &Path,
-    child: &str,
-    child_requirement: String,
-    accepted: bool,
-) {
-    let mut fixture = fixture(child);
-    fixture.requirement = Some(Ok(child_requirement));
+impl Spawned {
+    fn new(child: &BarredChild) -> Self {
+        Self {
+            target: child.generation(),
+            #[cfg(feature = "desk-probe")]
+            guardian: child.desk_probe_guardian_pid(),
+        }
+    }
+
+    pub(crate) fn reaped(self) -> bool {
+        let target_gone = process_start_time(self.target.pid) == ProcessStartTime::NoSuchProcess;
+        #[cfg(feature = "desk-probe")]
+        let target_gone =
+            target_gone && process_start_time(self.guardian) == ProcessStartTime::NoSuchProcess;
+        target_gone
+    }
+
+    pub(crate) async fn wait_until_reaped(self) {
+        timeout(BOUND, async {
+            while !self.reaped() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("fixture not reaped: {self:?}"));
+    }
+}
+
+pub(crate) fn observe_spawn(fixture: &mut Fixture) -> Arc<Mutex<Option<(PathBuf, Spawned)>>> {
     let spawned = Arc::new(Mutex::new(None));
     fixture.on_spawn = Some(Arc::new({
         let spawned = spawned.clone();
-        move |path, child| *spawned.lock().unwrap() = Some((path.to_owned(), child.generation()))
+        move |path, barred| *spawned.lock().unwrap() = Some((path.to_owned(), Spawned::new(barred)))
     }));
-    let released = Arc::new(Mutex::new(None));
-    fixture.on_release = Some(Arc::new({
-        let released = released.clone();
-        move |generation| *released.lock().unwrap() = Some(generation)
-    }));
-    let launcher = AbilityHelperLauncher { fixture };
-    let mut process = timeout(BOUND, launcher.start(UnitKind::Fda, path))
-        .await
-        .unwrap()
-        .unwrap();
-    let (spawned_path, generation) = spawned
-        .lock()
-        .unwrap()
-        .take()
-        .unwrap_or_else(|| panic!("{child}: the launcher spawned no suspended child"));
-    assert_eq!(spawned_path, path, "{child}: spawned another image");
-    assert_eq!(
-        released.lock().unwrap().take(),
-        Some(generation),
-        "{child}: released a process other than the one it spawned"
-    );
-    hello(process.as_mut()).await;
-    write_frame(process.channel(), &status(), REQUEST_MAX)
-        .await
-        .unwrap();
-    let reply: Reply = timeout(BOUND, read_frame(process.channel(), REPLY_MAX))
-        .await
-        .unwrap()
-        .unwrap();
-    if accepted {
-        assert!(
-            matches!(&reply, Reply::Status { tokens } if tokens.len() == 1 && tokens[0].token == Token::Mail && tokens[0].status == PermissionStatus::Granted),
-            "{reply:?}; {}",
-            fs::read_to_string(path.with_file_name("peer-check-error")).unwrap_or_default(),
-        );
-    } else {
-        assert!(
-            matches!(
-                reply,
-                Reply::Error {
-                    code: ErrorCode::HelperUnverified
-                }
-            ),
-            "{child}: {reply:?}"
-        );
-    }
-    process.channel().shutdown().await.unwrap();
-    assert_eq!(
-        timeout(BOUND, process.channel().read(&mut [0]))
-            .await
-            .unwrap()
-            .unwrap(),
-        0,
-        "{child}: expected EOF without another frame or dispatch marker"
-    );
-    timeout(BOUND, process.reap()).await.unwrap().unwrap();
-    assert_ne!(
-        process_start_time(generation.pid),
-        ProcessStartTime::Started(generation.start_time_micros),
-        "{child}: the released helper is still running after reap"
-    );
+    spawned
 }
