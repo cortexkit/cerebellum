@@ -7,6 +7,8 @@
 mod enforcement;
 mod legacy;
 mod storage;
+#[cfg(any(windows, test))]
+pub(crate) use enforcement::LaunchRowProof;
 pub use enforcement::{GrantDemand, GrantUse};
 #[cfg(test)]
 mod enforcement_tests;
@@ -243,6 +245,12 @@ pub struct AgentGrants {
     changed: tokio::sync::watch::Sender<u64>,
     active: Mutex<Vec<std::sync::Weak<crate::grant_enforcement::CallGrants>>>,
     pub(crate) revoke_drain: crate::grant_revokes::FirstDrain,
+    /// Counts published states. A writer holds it, after `state`, from before
+    /// the durable write until the new state is installed and the count
+    /// advanced. A launch's final admission compares the count it proved
+    /// against without waiting for `state`; ordinary readers never take it.
+    #[cfg(any(windows, test))]
+    publications: Mutex<u64>,
 }
 
 impl AgentGrants {
@@ -270,6 +278,8 @@ impl AgentGrants {
             changed: tokio::sync::watch::channel(0).0,
             active: Mutex::new(Vec::new()),
             revoke_drain: Default::default(),
+            #[cfg(any(windows, test))]
+            publications: Mutex::new(0),
         }
     }
 
@@ -457,10 +467,17 @@ impl AgentGrants {
     ) -> Result<(), AgentGrantStoreError> {
         next.grants.retain(|row| row.unexpired(now_ms));
         next.check()?;
+        #[cfg(any(windows, test))]
+        let mut publications = lock(&self.publications);
         // Publish only after the durable write succeeds, so a failed mutation
         // neither changes enforcement nor marks a legacy projection migrated.
         self.storage.save(&next)?;
         *state = Ok(next);
+        #[cfg(any(windows, test))]
+        {
+            *publications = publications.wrapping_add(1);
+            drop(publications);
+        }
         self.changed
             .send_modify(|version| *version = version.wrapping_add(1));
         Ok(())

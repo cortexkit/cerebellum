@@ -200,20 +200,73 @@ impl LaunchGrantWitness {
             .flatten()
     }
 
-    pub(crate) fn is_live(&self) -> bool {
-        self.active()
-            && self.processes.iter().all(ProcessApprovalUse::is_live)
-            && self.rows.iter().all(GrantUse::is_live)
-            && self
-                .invocation
-                .as_ref()
-                .is_none_or(|guard| guard.check().is_ok())
-            && self.active()
+    /// The full check, which can read the grant files and the process. Call it
+    /// with no lock held that another thread may wait on. `admit` later
+    /// confirms the returned proof without blocking.
+    pub(crate) fn prove(&self) -> Option<LaunchProof> {
+        // Read before the guard's full check, so a publication during that
+        // check refuses at the final step as well.
+        let invocation = match &self.invocation {
+            Some(guard) => Some(guard.launch_publication()?),
+            None => None,
+        };
+        if !self.active() || !self.processes.iter().all(ProcessApprovalUse::is_live) {
+            return None;
+        }
+        let rows = self
+            .rows
+            .iter()
+            .map(GrantUse::prove_for_launch)
+            .collect::<Option<Vec<_>>>()?;
+        let invocation_live = self
+            .invocation
+            .as_ref()
+            .is_none_or(|guard| guard.check().is_ok());
+        (invocation_live && self.active()).then_some(LaunchProof { rows, invocation })
+    }
+
+    /// The final admission step immediately before an irreversible launch
+    /// effect, which may run under a lock other threads wait on. It never
+    /// waits, reads files, asks the OS about a process, allocates or notifies:
+    /// each check is on in-memory state already selected by `prove`, and any
+    /// that cannot be made without waiting refuses. The rows' expiry is checked
+    /// last. Hold the returned value only across the decision itself; while it
+    /// is held, no grant publication can start.
+    pub(crate) fn admit(&self, proof: &LaunchProof) -> Option<impl Sized + '_> {
+        if !self.active() {
+            return None;
+        }
+        let publications = GrantUse::admit_proven(&self.rows, &proof.rows)?;
+        if !self
+            .processes
+            .iter()
+            .all(ProcessApprovalUse::still_approved)
+        {
+            return None;
+        }
+        let invocation = match (&self.invocation, proof.invocation) {
+            (Some(guard), Some(publication)) => Some(guard.hold_final(publication)?),
+            (None, None) => None,
+            _ => return None,
+        };
+        (GrantUse::proven_rows_unexpired(&self.rows, &proof.rows) && self.active())
+            .then_some((publications, invocation))
     }
 
     pub(crate) fn active(&self) -> bool {
         self.call.active.load(std::sync::atomic::Ordering::Acquire)
     }
+}
+
+/// What a launch's full check proved about each selected grant row. Only
+/// `admit` uses it, so the final step confirms those rows without selecting
+/// others.
+#[cfg(any(windows, test))]
+pub(crate) struct LaunchProof {
+    rows: Vec<crate::agent_grants::LaunchRowProof>,
+    /// The ability store's publication count, read before the invocation's
+    /// full check.
+    invocation: Option<u64>,
 }
 
 pub(crate) async fn scope<F: std::future::Future>(cancel: CancelHandle, future: F) -> F::Output {

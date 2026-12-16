@@ -1,7 +1,10 @@
 //! Admission for a suspended create request. Native resume is a separate step.
 
 use super::LaunchPermit;
-use crate::{grant_enforcement::LaunchGrantWitness, CancelHandle, TerminalArbiter};
+use crate::{
+    grant_enforcement::{LaunchGrantWitness, LaunchProof},
+    CancelHandle, TerminalArbiter,
+};
 use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -29,6 +32,10 @@ pub(crate) struct DaemonCreation {
     resolved: Arc<AtomicBool>,
     #[cfg(test)]
     clock: Option<Box<dyn Fn() -> Instant + Send + Sync>>,
+    /// Runs after the full authority check and before the final admission
+    /// check, so a test can change authority in exactly that window.
+    #[cfg(test)]
+    before_final_admission: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// Held by the call awaiting the blocking worker, not by the worker itself.
@@ -108,6 +115,8 @@ impl DaemonCreation {
                 resolved,
                 #[cfg(test)]
                 clock: None,
+                #[cfg(test)]
+                before_final_admission: None,
             },
             waiter,
         ))
@@ -127,6 +136,7 @@ impl DaemonCreation {
         let mut cleanup = CreationCleanupGuard {
             attempt: Arc::new(self),
             end: None,
+            proof: None,
         };
         cleanup.check_stop()?;
         if cleanup
@@ -138,7 +148,9 @@ impl DaemonCreation {
             return Err(CreateError::Stopped);
         }
         let prepared = reserve().ok_or(CreateError::Failed)?;
-        cleanup.check_authority()?;
+        // Signature and grant reads can block. Make them before entering the
+        // writer handoff, with neither the slot nor terminal mutex held.
+        cleanup.proof = Some(cleanup.attempt.check_authority(cleanup.deadline())?);
         let sent = send(prepared, &mut cleanup)?;
         Ok((sent, cleanup))
     }
@@ -155,18 +167,58 @@ impl DaemonCreation {
         Ok(())
     }
 
-    fn check_authority(&self, deadline: Instant) -> Result<(), CreateError> {
+    /// The full check: the terminal permit, then every selected grant, process
+    /// approval and ability invocation, which can block on store and process
+    /// reads. The returned proof is confirmed by `final_admission`.
+    fn check_authority(&self, deadline: Instant) -> Result<LaunchProof, CreateError> {
         self.check_time_and_stop(deadline)?;
-        if self
+        let proof = if self
             .terminal
             .as_ref()
             .is_some_and(|(terminal, permit)| !terminal.daemon_creation_pending(*permit))
-            || !self.grants.is_live()
         {
+            None
+        } else {
+            self.grants.prove()
+        };
+        let Some(proof) = proof else {
+            self.latch.stop();
+            return Err(CreateError::Stopped);
+        };
+        self.check_time_and_stop(deadline)?;
+        Ok(proof)
+    }
+
+    /// The last check before an irreversible step: the create frame's commit
+    /// bit, or native resume. It may run under the reply-slot lock, so it
+    /// confirms `proof` without waiting, reading files or notifying, and its
+    /// time check comes after every step that could have waited. Hold the
+    /// returned guard only across the latch transition. Also returns the time
+    /// of that last check.
+    fn final_admission(
+        &self,
+        proof: Option<&LaunchProof>,
+        deadline: Instant,
+    ) -> Result<(impl Sized + '_, Instant), CreateError> {
+        self.check_time_and_stop(deadline)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.before_final_admission {
+            hook();
+        }
+        let Some(held) = proof.and_then(|proof| self.grants.admit(proof)) else {
+            self.latch.stop();
+            return Err(CreateError::Stopped);
+        };
+        if self.cancel.is_cancelled() || self.latch.stopped() {
             self.latch.stop();
             return Err(CreateError::Stopped);
         }
-        self.check_time_and_stop(deadline)
+        let now = self.now();
+        if now >= deadline {
+            self.latch.stop();
+            return Err(CreateError::TimedOut);
+        }
+        Ok((held, now))
     }
 
     fn now(&self) -> Instant {
@@ -181,17 +233,13 @@ impl DaemonCreation {
 pub(crate) struct CreationCleanupGuard {
     attempt: Arc<DaemonCreation>,
     end: Option<Instant>,
+    /// Set by the full check before the writer handoff; taken by `commit`.
+    proof: Option<LaunchProof>,
 }
 
 impl CreationCleanupGuard {
     pub(crate) fn deadline(&self) -> Instant {
         self.end.unwrap_or(self.attempt.deadline)
-    }
-
-    /// Signature and grant reads can block. Check them before entering the
-    /// writer handoff, with neither the slot nor terminal mutex held.
-    pub(crate) fn check_authority(&self) -> Result<(), CreateError> {
-        self.attempt.check_authority(self.deadline())
     }
 
     pub(crate) fn check_stop(&self) -> Result<(), CreateError> {
@@ -200,15 +248,17 @@ impl CreationCleanupGuard {
 
     /// The slot owner calls this after checking that it can enqueue. A stop
     /// or block teardown racing the checks must still win or lose on the latch.
+    /// Authority that lapsed after the full check refuses here, without
+    /// waiting for the grant watcher to stop the latch.
     pub(crate) fn commit(&mut self) -> Result<(), CreateError> {
-        self.check_stop()?;
-        let now = self.attempt.now();
-        if now >= self.attempt.deadline {
-            self.attempt.latch.stop();
-            return Err(CreateError::TimedOut);
-        }
+        let proof = self.proof.take();
+        let (held, now) = self
+            .attempt
+            .final_admission(proof.as_ref(), self.attempt.deadline)?;
         self.end = Some(self.attempt.deadline.min(now + CREATE_CEILING));
-        if self.attempt.latch.commit_creation() {
+        let committed = self.attempt.latch.commit_creation();
+        drop(held);
+        if committed {
             Ok(())
         } else {
             Err(CreateError::Stopped)
@@ -278,20 +328,29 @@ impl ResumeAuthority {
         &self,
         native: impl FnOnce() -> Result<(), WindowsResumeFailure>,
     ) -> Result<Result<(), WindowsResumeFailure>, CreateError> {
-        self.attempt.check_authority(self.deadline)?;
+        let proof = self.attempt.check_authority(self.deadline)?;
         let mut last_check = Ok(());
-        let mut admit = || {
-            last_check = self.attempt.check_time_and_stop(self.deadline);
-            last_check.is_ok()
+        // Runs after the terminal mutex, the last step that can wait. The
+        // grant stores stay locked only until the latch has started.
+        let mut admit = || match self.attempt.final_admission(Some(&proof), self.deadline) {
+            Ok((held, _)) => Some(held),
+            Err(error) => {
+                last_check = Err(error);
+                None
+            }
         };
         let result = if let Some((terminal, permit)) = &self.attempt.terminal {
             terminal.resume_at_boundary(*permit, admit, native)
-        } else if admit() && self.attempt.latch.start() {
-            let result = native();
-            self.attempt.latch.complete();
-            Some(result)
         } else {
-            None
+            let held = admit();
+            if held.is_some() && self.attempt.latch.start() {
+                drop(held);
+                let result = native();
+                self.attempt.latch.complete();
+                Some(result)
+            } else {
+                None
+            }
         };
         last_check?;
         result.ok_or(CreateError::Stopped)

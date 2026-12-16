@@ -4,6 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+#[cfg(any(windows, test))]
+use std::sync::MutexGuard;
 
 use crate::authorization::{HazardClass, Severity};
 use crate::browser_standing_grants::{
@@ -159,6 +161,21 @@ impl GrantUse {
     }
 
     pub fn is_live(&self) -> bool {
+        self.confirmed_row(|_| ()).is_some()
+    }
+
+    /// The full check for a launch: the current row that still covers the
+    /// original demand, and the store's publication count read while that row
+    /// was confirmed. Signature checks can read the process, so call this
+    /// outside any lock whose holder must not wait.
+    #[cfg(any(windows, test))]
+    pub(crate) fn prove_for_launch(&self) -> Option<LaunchRowProof> {
+        self.confirmed_row(|store| *lock(&store.publications))
+            .map(|(row, publication)| LaunchRowProof { row, publication })
+    }
+
+    /// `under_state` runs while the confirmed row is still the stored one.
+    fn confirmed_row<T>(&self, under_state: impl Fn(&AgentGrants) -> T) -> Option<(AgentGrant, T)> {
         loop {
             let current = lock(&self.inner.store.state)
                 .as_ref()
@@ -177,23 +194,23 @@ impl GrantUse {
                         })
                         .cloned()
                 });
-            let Some(current) = current else {
-                return false;
-            };
+            let current = current?;
             // Signature verification may read the process. Do not hold the
             // store lock across that work; then confirm the row did not change.
             if !self.inner.demand.covers(&current) {
-                return false;
+                return None;
             }
             let state = lock(&self.inner.store.state);
-            let Ok(state) = state.as_ref() else {
-                return false;
-            };
-            if state.grants.iter().any(|row| row == &current) {
-                return current.is_usable(
+            let stored = state.as_ref().ok()?;
+            if stored.grants.iter().any(|row| row == &current) {
+                if !current.is_usable(
                     self.inner.store.now_ms(),
                     self.inner.store.machine_uuid.as_deref(),
-                );
+                ) {
+                    return None;
+                }
+                let extra = under_state(&self.inner.store);
+                return Some((current, extra));
             }
         }
     }
@@ -239,6 +256,71 @@ impl GrantUse {
         {
             active.push(Arc::downgrade(call));
         }
+    }
+}
+
+/// What a launch's full check proved for one selected row.
+#[cfg(any(windows, test))]
+pub(crate) struct LaunchRowProof {
+    row: AgentGrant,
+    publication: u64,
+}
+
+#[cfg(any(windows, test))]
+impl GrantUse {
+    /// The final admission step before an irreversible launch effect. The
+    /// caller may hold a lock other threads wait on, so this never waits for
+    /// the store, never reads its rows and never allocates. It refuses when a
+    /// publication is in progress or has completed since any row in `proven`
+    /// was proved, when the publication count is poisoned, or when `uses` span
+    /// more than one store. Any publication counts, even of unrelated rows. On
+    /// success no publication can start until the returned value is dropped.
+    /// Check `proven_rows_unexpired` after this and the other final checks.
+    pub(crate) fn admit_proven<'a>(
+        uses: &'a [GrantUse],
+        proven: &[LaunchRowProof],
+    ) -> Option<impl Sized + 'a> {
+        let Some(first) = uses.first() else {
+            return proven.is_empty().then_some(None::<MutexGuard<'a, u64>>);
+        };
+        let store = &first.inner.store;
+        if uses.len() != proven.len()
+            || !uses
+                .iter()
+                .all(|grant| Arc::ptr_eq(&grant.inner.store, store))
+        {
+            return None;
+        }
+        let publications = store.publications.try_lock().ok()?;
+        uses.iter()
+            .zip(proven)
+            .all(|(grant, proof)| {
+                proof.publication == *publications
+                    && proof.row.id == grant.inner.row.id
+                    && proof.row.holder == grant.inner.row.holder
+            })
+            .then_some(Some(publications))
+    }
+
+    /// Whether every proved row is still unexpired by its store's clock. The
+    /// last grant check before a launch's irreversible step.
+    pub(crate) fn proven_rows_unexpired(uses: &[GrantUse], proven: &[LaunchRowProof]) -> bool {
+        uses.len() == proven.len()
+            && uses.iter().zip(proven).all(|(grant, proof)| {
+                proof.row.is_usable(
+                    grant.inner.store.now_ms(),
+                    grant.inner.store.machine_uuid.as_deref(),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+impl AgentGrants {
+    /// Lets a test read-lock the rows, as an ordinary reader does, while a
+    /// launch makes its final check.
+    pub(crate) fn hold_state_for_test(&self) -> impl Sized + '_ {
+        lock(&self.state)
     }
 }
 

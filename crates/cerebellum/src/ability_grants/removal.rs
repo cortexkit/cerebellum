@@ -100,6 +100,7 @@ impl AbilityGrants {
         let mut stored = self.load_locked(state)?;
         let mut removal = if state.removal_owed.contains_key(&pair.ability) {
             // Retry before consulting the resolver, even if the package is back.
+            let _publishing = self.publishing();
             Some(self.finish_removal(state, &mut stored, &pair.ability)?)
         } else {
             None
@@ -114,13 +115,15 @@ impl AbilityGrants {
                 let removed = match &removal {
                     Some(removed) => removed,
                     None => {
+                        let mut pending = state.offers.remove_ability(&pair.ability);
+                        pending.extend(invalidate_offers(&pair.ability));
+                        // The offer callback runs before the publication starts.
+                        let _publishing = self.publishing();
                         let epoch = state
                             .removal_epochs
                             .entry(pair.ability.clone())
                             .or_default();
                         *epoch = epoch.wrapping_add(1);
-                        let mut pending = state.offers.remove_ability(&pair.ability);
-                        pending.extend(invalidate_offers(&pair.ability));
                         state.removal_owed.insert(pair.ability.clone(), pending);
                         state.signal_invocations(|key| key.ability == pair.ability);
                         removal.insert(self.finish_removal(state, &mut stored, &pair.ability)?)
