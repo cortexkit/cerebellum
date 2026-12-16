@@ -3,18 +3,21 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use subc_client_rs::app_launch::SuspendedApp;
+use subc_client_rs::app_launch::{suspended_body, SuspendedApp};
 use subc_client_rs::registration::{adopt_channel, RegistrationError};
 use subc_client_rs::ModuleStream;
 use subc_protocol::session::{
-    AppLaunchSuspendedReply, APP_LAUNCH_SETTLED_OP, APP_LAUNCH_SUSPENDED_CAPABILITY,
-    APP_LAUNCH_SUSPENDED_OP,
+    AppLaunchOutcome, AppLaunchSuspended, AppLaunchSuspendedReply, APP_LAUNCH_SETTLED_OP,
+    APP_LAUNCH_SUSPENDED_CAPABILITY, APP_LAUNCH_SUSPENDED_OP,
 };
-use subc_protocol::{ErrorBody, Frame, FrameType, ModuleHelloAckBody};
+use subc_protocol::{ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
 use subc_transport::{authenticate_client, read_frame, ConnectionInfo};
 use tokio::io::{ReadHalf, WriteHalf};
+use tokio::sync::mpsc::{OwnedPermit, Sender};
 
-use crate::launch_reply_slots::{self as slots, CreateAnswer, Expected, Slots, Support};
+use crate::launch_reply_slots::{
+    self as slots, CreateAnswer, Expected, Reservation, Slots, Support,
+};
 
 type Stream = Box<dyn ModuleStream>;
 const MALFORMED_REPLY: &str = "malformed registration launch reply";
@@ -47,7 +50,8 @@ impl RegistrationHandoff {
     }
 }
 
-/// Access to the state of this registration's launch reader, not to the wire.
+/// Typed launch replies from this registration. No raw reply or handle can be
+/// supplied by a caller.
 #[derive(Clone)]
 pub struct LaunchReplies(Arc<Mutex<Slots<SuspendedApp>>>);
 
@@ -60,6 +64,8 @@ pub enum LaunchSupport {
 }
 
 impl LaunchReplies {
+    pub const CORRELATIONS: std::ops::Range<u64> = slots::FIRST..slots::END;
+
     pub fn support(&self) -> LaunchSupport {
         match Slots::lock(&self.0).support() {
             Support::InJob => LaunchSupport::InJob,
@@ -68,6 +74,120 @@ impl LaunchReplies {
             Support::LostReader => LaunchSupport::LostReader,
         }
     }
+
+    /// `writer` must be the bounded egress writer for this registration.
+    pub fn reserve_create(
+        &self,
+        writer: &Sender<Frame>,
+        request: AppLaunchSuspended,
+    ) -> Option<PreparedCreate> {
+        let slots = Slots::reserve(&self.0)?;
+        let create = writer.clone().try_reserve_owned().ok()?;
+        let settle = writer.clone().try_reserve_owned().ok()?;
+        let frame = launch_frame(slots.create_corr(), suspended_body(request).ok()?)?;
+        Some(PreparedCreate {
+            slots,
+            writer: writer.clone(),
+            create,
+            settle,
+            frame,
+        })
+    }
+}
+
+pub struct PreparedCreate {
+    slots: Reservation<SuspendedApp>,
+    writer: Sender<Frame>,
+    create: OwnedPermit<Frame>,
+    settle: OwnedPermit<Frame>,
+    frame: Frame,
+}
+
+impl PreparedCreate {
+    /// The callback runs under the reply-slot lock. It must only make the
+    /// final nonblocking admission checks and commit, not read grant stores.
+    pub fn handoff<E>(
+        self,
+        commit: impl FnOnce() -> Result<(), E>,
+    ) -> Option<Result<SentCreate, E>> {
+        let Self {
+            slots,
+            writer,
+            create,
+            settle,
+            frame,
+        } = self;
+        let admitted = slots.handoff_create(
+            || {
+                if writer.is_closed() {
+                    return Err(None);
+                }
+                commit().map_err(Some)
+            },
+            || {
+                drop(create.send(frame));
+            },
+        );
+        match admitted? {
+            Ok(()) => Some(Ok(SentCreate { slots, settle })),
+            Err(Some(error)) => Some(Err(error)),
+            Err(None) => None,
+        }
+    }
+}
+
+pub struct SentCreate {
+    slots: Reservation<SuspendedApp>,
+    settle: OwnedPermit<Frame>,
+}
+
+pub struct SettlementFrame(Frame);
+
+impl SentCreate {
+    /// `Ok(None)` is a matching negative acknowledgment, not a lost response.
+    pub fn receive(
+        &self,
+        wait: Duration,
+    ) -> Result<Option<SuspendedApp>, std::sync::mpsc::RecvTimeoutError> {
+        self.slots.receive(wait).map(|answer| match answer {
+            CreateAnswer::Created(app) => Some(app),
+            CreateAnswer::Rejected => None,
+        })
+    }
+
+    pub fn prepare_settlement(
+        &self,
+        app: &SuspendedApp,
+        outcome: AppLaunchOutcome,
+    ) -> Option<SettlementFrame> {
+        launch_frame(
+            self.slots.create_corr() + 1,
+            app.settled_body(outcome).ok()?,
+        )
+        .map(SettlementFrame)
+    }
+
+    /// Settlement consumes the attempt and never waits on the reply.
+    pub fn settle(self, frame: SettlementFrame) {
+        let Self { slots, settle } = self;
+        if frame.0.header.corr == slots.create_corr() + 1 {
+            slots.handoff_settle(|| {
+                drop(settle.send(frame.0));
+            });
+        }
+    }
+}
+
+fn launch_frame(corr: u64, body: Vec<u8>) -> Option<Frame> {
+    Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Passive, false),
+        0,
+        0,
+        corr,
+        body,
+    )
+    .ok()
 }
 
 /// An authenticated, inherited reader. There is no constructor from a stream

@@ -1,5 +1,8 @@
 use super::{AppStateSource, InstalledApp, ResolvedInstalled, Value};
 use crate::computer_capability::{fronting::Fronting, target_resolution::names_in_part};
+use crate::terminal_arbiter::windows_launch::creation::{
+    CreateError, CreationCleanupGuard, DaemonCreation,
+};
 use crate::terminal_arbiter::windows_launch::LaunchPermit;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, RunningAppInstance, WindowsLaunchGate, WindowsResumeFailure,
@@ -12,6 +15,45 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const SESSION_WRITABLE_REMEDY: &str = "Can't be opened from the app list. Ask the person to start it; once it runs, it can be approved for this session.";
+
+/// The returned process and thread handles are not bound to the approved image
+/// and cannot use the destructive cleanup for a child created in the module's
+/// own job. Dropping this token only closes the handles; the guard reports
+/// unconfirmed exit until ownership of cleanup is established.
+#[allow(dead_code)] // Not called by the in-job open_app path.
+pub(super) struct DaemonCreated {
+    pub(super) app: subc_client_rs::app_launch::SuspendedApp,
+    pub(super) sent: cerebellum_windows::SentCreate,
+    pub(super) cleanup: CreationCleanupGuard,
+}
+
+#[allow(dead_code)] // Launch selection still uses the in-job path.
+pub(super) fn create_suspended_with_daemon(
+    launch: DaemonCreation,
+    connection: &crate::registration::LaunchConnection,
+    request: subc_protocol::session::AppLaunchSuspended,
+) -> Result<DaemonCreated, super::OpenAppError> {
+    let (sent, cleanup) = launch.handoff(
+        || connection.reserve_create(request),
+        |prepared, cleanup| {
+            prepared
+                .handoff(|| cleanup.commit())
+                .ok_or(CreateError::Failed)?
+        },
+    )?;
+    let (app, cleanup) = cleanup.receive(|wait| sent.receive(wait))?;
+    Ok(DaemonCreated { app, sent, cleanup })
+}
+
+impl From<CreateError> for super::OpenAppError {
+    fn from(error: CreateError) -> Self {
+        match error {
+            CreateError::Failed => Self::Failed,
+            CreateError::Stopped => Self::StoppedBeforeResume,
+            CreateError::TimedOut => Self::TimedOut,
+        }
+    }
+}
 
 pub(super) struct ResumeGate {
     terminal: Option<(Arc<crate::TerminalArbiter>, LaunchPermit)>,

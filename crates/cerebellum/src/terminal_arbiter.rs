@@ -1371,6 +1371,8 @@ pub(crate) struct TerminalState {
     #[cfg(any(windows, test))]
     creation_cleanup: windows_launch::CreationCleanup,
     #[cfg(any(windows, test))]
+    daemon_creation: bool,
+    #[cfg(any(windows, test))]
     launch_generation: u64,
     #[cfg(ability_package_host_reviewed)]
     ability_blocks: Option<ability_blocks::Blocks>,
@@ -1477,6 +1479,8 @@ impl TerminalArbiter {
                 windows_launch: windows_launch::WindowsLaunch::OtherCall,
                 #[cfg(any(windows, test))]
                 creation_cleanup: windows_launch::CreationCleanup::NotStarted,
+                #[cfg(any(windows, test))]
+                daemon_creation: false,
                 #[cfg(any(windows, test))]
                 launch_generation: 0,
                 #[cfg(ability_package_host_reviewed)]
@@ -1752,7 +1756,7 @@ impl TerminalArbiter {
         if state.chosen.is_some() {
             return false;
         }
-        let open_app_possible = state.open_app_launch.as_ref().map(|launch| launch.stop());
+        let open_app_possible = state.stop_open_app_launch();
         let dispatched = self.gate.stop();
         let committed = self.witness.committed();
         self.witness_committed
@@ -1993,6 +1997,26 @@ impl TerminalArbiter {
 }
 
 impl TerminalState {
+    fn stop_open_app_launch(&mut self) -> Option<bool> {
+        let launch = self.open_app_launch.as_ref()?;
+        let dispatched = launch.stop();
+        #[cfg(any(windows, test))]
+        if self.daemon_creation
+            && matches!(
+                self.creation_cleanup,
+                windows_launch::CreationCleanup::NotStarted
+                    | windows_launch::CreationCleanup::Pending
+            )
+            && !launch.creation_committed()
+        {
+            // Once stopped, a worker cannot commit a create. Record the proof
+            // here rather than waiting for its reservation guard to drop.
+            self.creation_cleanup =
+                windows_launch::CreationCleanup::Released(tokio::time::Instant::now());
+        }
+        Some(dispatched)
+    }
+
     fn launch_execution(&self) -> Option<crate::cingulate_client::wire::Execution> {
         #[cfg(any(windows, test))]
         {

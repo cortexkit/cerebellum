@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
 const MAX_PAIRS: usize = 8;
-const FIRST: u64 = 1 << 52;
-const END: u64 = 1 << 56;
+pub(super) const FIRST: u64 = 1 << 52;
+pub(super) const END: u64 = 1 << 56;
 
 pub(super) fn contains(corr: u64) -> bool {
     (FIRST..END).contains(&corr)
@@ -109,11 +109,7 @@ impl<T> Slots<T> {
         self.pairs.clear();
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Launch handoff is not wired yet")
-    )]
-    fn reserve(slots: &Arc<Mutex<Self>>) -> Option<Reservation<T>> {
+    pub(super) fn reserve(slots: &Arc<Mutex<Self>>) -> Option<Reservation<T>> {
         let mut state = Self::lock(slots);
         if state.support() != Support::Ready || state.pairs.len() == MAX_PAIRS || state.next == END
         {
@@ -182,50 +178,69 @@ impl<T> Slots<T> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Launch handoff is not wired yet")
-)]
-struct Reservation<T> {
+pub(super) struct Reservation<T> {
     slots: Arc<Mutex<Slots<T>>>,
     corr: u64,
     receive: mpsc::Receiver<CreateAnswer<T>>,
 }
 
 impl<T> Reservation<T> {
-    // Call these with the slot lock held through the matching writer-permit
-    // handoff, so the reader cannot consume an answer to a request not sent.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Launch handoff is not wired yet")
-    )]
-    fn activate_create(slots: &mut Slots<T>, corr: u64) -> bool {
-        let Some(pair) = slots.pairs.get_mut(&corr) else {
-            return false;
-        };
-        if !matches!(pair.create, Create::Reserved(_)) {
-            return false;
-        }
-        let Create::Reserved(waiter) = std::mem::replace(&mut pair.create, Create::Done) else {
-            unreachable!("checked reserved create");
-        };
-        pair.create = Create::Active(Some(waiter));
-        true
+    #[cfg(windows)]
+    pub(super) fn create_corr(&self) -> u64 {
+        self.corr
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Launch handoff is not wired yet")
-    )]
-    fn activate_settle(slots: &mut Slots<T>, corr: u64) -> bool {
-        let Some(pair) = slots.pairs.get_mut(&corr) else {
+    #[cfg(windows)]
+    pub(super) fn receive(
+        &self,
+        remaining: std::time::Duration,
+    ) -> Result<CreateAnswer<T>, mpsc::RecvTimeoutError> {
+        self.receive.recv_timeout(remaining)
+    }
+
+    /// Validate the slot before committing, then hold the slot lock through the
+    /// nonblocking writer handoff. The reader can only see the slot as active
+    /// after the frame is queued. `None` means the slot could not be acquired.
+    #[cfg(any(windows, test))]
+    pub(super) fn handoff_create<E>(
+        &self,
+        commit: impl FnOnce() -> Result<(), E>,
+        enqueue: impl FnOnce(),
+    ) -> Option<Result<(), E>> {
+        // The worker has just checked the call's grants. Do not let it wait
+        // behind the reader before making the final admission decision.
+        let mut slots = self.slots.try_lock().ok()?;
+        let pair = slots.pairs.get_mut(&self.corr)?;
+        let Create::Reserved(_) = pair.create else {
+            return None;
+        };
+        if let Err(error) = commit() {
+            return Some(Err(error));
+        }
+        enqueue();
+        Self::activate_create(pair);
+        Some(Ok(()))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn handoff_settle(&self, enqueue: impl FnOnce()) -> bool {
+        let mut slots = Slots::lock(&self.slots);
+        let Some(pair) = slots.pairs.get_mut(&self.corr) else {
             return false;
         };
         if pair.settle != Settle::Reserved || !matches!(pair.create, Create::Done) {
             return false;
         }
+        enqueue();
         pair.settle = Settle::Active;
         true
+    }
+
+    fn activate_create(pair: &mut Pair<T>) {
+        let Create::Reserved(waiter) = std::mem::replace(&mut pair.create, Create::Done) else {
+            unreachable!("checked reserved create");
+        };
+        pair.create = Create::Active(Some(waiter));
     }
 }
 

@@ -1,8 +1,11 @@
 use super::{rebuild_body, TerminalArbiter, TerminalCause, TerminalState};
 use crate::cingulate_client::wire::Execution;
-use cerebellum_computer::app_state::source::WindowsResumeFailure;
+use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tokio::time::Instant;
+
+pub(crate) mod creation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowsLaunch {
@@ -72,12 +75,18 @@ pub(crate) fn mark_exit_unconfirmed(body: &mut Value) {
 }
 
 pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>, inner: bool) {
+    let daemon_no_request = state.daemon_creation
+        && state
+            .open_app_launch
+            .as_ref()
+            .is_some_and(|launch| !launch.creation_committed());
     let (Some(cause), Some(reply)) = (state.cause, &mut state.chosen) else {
         return;
     };
     let acknowledged = match state.creation_cleanup {
         CreationCleanup::NotStarted => return,
         CreationCleanup::Pending => false,
+        CreationCleanup::Released(_) if daemon_no_request => true,
         CreationCleanup::Released(at) | CreationCleanup::Queued(at) => {
             deadline.is_none_or(|end| at <= end)
         }
@@ -116,18 +125,69 @@ impl TerminalArbiter {
         LaunchPermit(state.launch_generation)
     }
 
+    pub(crate) fn prepare_daemon_launch(&self) -> Option<(LaunchPermit, Arc<LaunchLatch>)> {
+        let mut state = self.state.lock().unwrap();
+        if state.chosen.is_some()
+            || self.gate.stopped()
+            || state.windows_launch != WindowsLaunch::OtherCall
+        {
+            return None;
+        }
+        state.windows_launch = WindowsLaunch::Preparing;
+        state.daemon_creation = true;
+        let latch = Arc::clone(state.open_app_launch.get_or_insert_with(Arc::default));
+        Some((LaunchPermit(state.launch_generation), latch))
+    }
+
     pub(crate) fn begin_windows_creation(&self, permit: LaunchPermit) -> bool {
+        self.begin_windows_creation_on(permit, false)
+    }
+
+    pub(crate) fn begin_daemon_creation(&self, permit: LaunchPermit) -> bool {
+        self.begin_windows_creation_on(permit, true)
+    }
+
+    fn begin_windows_creation_on(&self, permit: LaunchPermit, daemon: bool) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.launch_generation != permit.0
             || state.chosen.is_some()
             || self.gate.stopped()
             || state.windows_launch != WindowsLaunch::Preparing
+            || state.daemon_creation != daemon
             || state.creation_cleanup != CreationCleanup::NotStarted
         {
             return false;
         }
         state.creation_cleanup = CreationCleanup::Pending;
         true
+    }
+
+    pub(crate) fn daemon_creation_pending(&self, permit: LaunchPermit) -> bool {
+        let state = self.state.lock().unwrap();
+        state.launch_generation == permit.0
+            && state.chosen.is_none()
+            && !self.gate.stopped()
+            && state.windows_launch == WindowsLaunch::Preparing
+            && state.daemon_creation
+            && state.creation_cleanup == CreationCleanup::Pending
+    }
+
+    pub(crate) fn acknowledge_daemon_creation(&self, permit: LaunchPermit, exit_unconfirmed: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.launch_generation == permit.0
+            && state.daemon_creation
+            && matches!(
+                state.creation_cleanup,
+                CreationCleanup::NotStarted | CreationCleanup::Pending
+            )
+        {
+            let now = Instant::now();
+            state.creation_cleanup = if exit_unconfirmed {
+                CreationCleanup::Queued(now)
+            } else {
+                CreationCleanup::Released(now)
+            };
+        }
     }
 
     pub(crate) fn refuse_windows_launch_image(&self, permit: LaunchPermit) {
@@ -215,7 +275,7 @@ mod tests {
     use crate::{control_flags, CancelHandle, Frame, FrameType, PROTOCOL_VERSION};
     use std::sync::Arc;
 
-    fn open_app_terminal() -> Arc<TerminalArbiter> {
+    pub(super) fn open_app_terminal() -> Arc<TerminalArbiter> {
         let frame = Frame::build_with_version(
             PROTOCOL_VERSION,
             FrameType::Request,
@@ -242,7 +302,7 @@ mod tests {
         (terminal, cancel, permit)
     }
 
-    fn reply(terminal: &TerminalArbiter) -> Value {
+    pub(super) fn reply(terminal: &TerminalArbiter) -> Value {
         serde_json::from_slice(&terminal.state.lock().unwrap().chosen.as_ref().unwrap().body)
             .unwrap()
     }
