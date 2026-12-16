@@ -616,7 +616,7 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "cb16c60bee290ac6babf16eac611369d574c26b556fb39a3af21c9ced086cb03",
+                "0caf0dc208011de51fbe1c149ab22c4aac7c36ac9ac63502425bc56cdc3800ff",
                 "b4cbaccc52a7367754918b1d93f438a32692afaca9fbd94bd92e5c0b55ffa506",
                 "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
             ],
@@ -624,7 +624,7 @@ mod tests {
         (
             "computer.use/v1",
             [
-                "90a201ddf41f1fd27f8cfae7aaeeb43742ff3a6e13038d93c7509dd1e0c21fce",
+                "c8e03289d574ed5cc96599e8c9cd9bc3d4c89da2d6ea3f7c6c8d4fb063a23d40",
                 "7a1d0521b4e11d320162b23022f7ef422b29ef04b31caf5f763b5f9dd1d2aabc",
                 "0ededd64bf00f229ea8f5814df87d10fbc0a62f7c291aae0d9e80e1c859bff68",
             ],
@@ -785,7 +785,7 @@ mod tests {
                 let bytes = serde_json::to_vec(&json!({"name":definition.name,"description":definition.description,"input_schema":definition.input_schema})).unwrap();
                 let frozen = match definition.name.as_str() {
                     "browser_use" => {
-                        "f8d58149b4715807c5d93d7657382d95486fa932c70c8385af4e4d81f5fe2340"
+                        "4694cfceee9a123f0e37e3bc7a0ebcfa416ff83af7f6f26da8d1a3a2124fce28"
                     }
                     "computer_use" if !pointer_fronting => {
                         "76491f4fde457660f1697f85a3eddc3df244b6008c3ed0751afb2dad8da28b11"
