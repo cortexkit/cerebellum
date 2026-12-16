@@ -1,12 +1,14 @@
 //! The launch journal's record of which capture profiles this module made.
 //!
-//! The capture directory's checked cleanup must not take a directory's name
-//! as proof that this module made it. What it can rely on is the launch
-//! intent every capture writes before its browser starts: launch attempt,
-//! holder and profile uuid all `capture-<id>`, the capture disposition, and
-//! the profile directory's canonical path. Terminal and active records keep
-//! that intent until retention drops them. The capture launcher, and so
-//! this lookup, is built only on macOS and Linux.
+//! The capture directory's checked cleanup must not take a directory's name,
+//! or a path a record once named, as proof that this module made it. What
+//! it can rely on is the launch intent every stamped capture writes before
+//! its browser starts: launch attempt and holder `capture-<id>`, the capture
+//! disposition, the profile directory's canonical path, and as profile uuid
+//! a stamp over the stable identities the root and the directory had when
+//! the directory was created (see `login_capture::capture_stamp`). Terminal
+//! and active records keep that intent until retention drops them. The
+//! capture launcher, and so this lookup, is built only on macOS and Linux.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,14 +24,16 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
     /// The launch attempt ids, among `candidates`, that a retained capture
     /// intent names exactly. `candidates` maps each expected attempt id
     /// (`capture-<id>`) to the canonical bytes of the profile directory it
-    /// must name; the intent's holder and profile uuid must be the same id.
+    /// must name and the stamp its profile uuid must equal; the intent's
+    /// holder must be the same id. An intent whose profile uuid is not that
+    /// stamp, such as one written before stamps existed, matches nothing.
     ///
     /// One pass over the descriptors retention kept, read from memory. A
     /// pruned or undecodable record matches nothing, so its directory has no
     /// evidence of ownership.
     pub(crate) fn recorded_capture_attempts(
         &self,
-        candidates: &BTreeMap<String, Vec<u8>>,
+        candidates: &BTreeMap<String, (Vec<u8>, String)>,
     ) -> BTreeSet<String> {
         let mut recorded = BTreeSet::new();
         if candidates.is_empty() {
@@ -51,11 +55,11 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
             {
                 continue;
             }
-            let Some(path) = candidates.get(&intent.launch_attempt_id) else {
+            let Some((path, stamp)) = candidates.get(&intent.launch_attempt_id) else {
                 continue;
             };
             if intent.holder_id == intent.launch_attempt_id
-                && intent.profile.profile_uuid == intent.launch_attempt_id
+                && intent.profile.profile_uuid == *stamp
                 && intent.profile.canonical_profile_path == *path
             {
                 recorded.insert(intent.launch_attempt_id);
@@ -119,6 +123,9 @@ mod tests {
 
     const ID: &str = "capture-18f3a2b4c5d6e7f8-1a2b-3";
     const PATH: &[u8] = b"/synthetic/ck-cerebellum-capture/profile-18f3a2b4c5d6e7f8-1a2b-3";
+    /// A stamp as the capture module writes one; its value is synthetic.
+    const STAMP: &str =
+        "ck-capture-profile-v1-0000000000000000000000000000000000000000000000000000000000000001";
 
     fn journal(storage: InMemoryJournalStorage) -> DurableLaunchJournal<InMemoryJournalStorage> {
         DurableLaunchJournal::open(
@@ -144,7 +151,7 @@ mod tests {
                 session_kind: cerebellum_core::identity::SessionKind::Primary,
             },
             profile: LaunchProfileIdentity {
-                profile_uuid: ID.into(),
+                profile_uuid: STAMP.into(),
                 canonical_profile_path: PATH.to_vec(),
                 disposition: LaunchProfile::Capture,
             },
@@ -162,8 +169,8 @@ mod tests {
         request.durable_intent()
     }
 
-    fn candidates() -> BTreeMap<String, Vec<u8>> {
-        BTreeMap::from([(ID.to_string(), PATH.to_vec())])
+    fn candidates() -> BTreeMap<String, (Vec<u8>, String)> {
+        BTreeMap::from([(ID.to_string(), (PATH.to_vec(), STAMP.to_string()))])
     }
 
     /// An intent recorded before a restart, which startup recovery then
@@ -193,9 +200,12 @@ mod tests {
     /// or no record at all, proves nothing.
     #[test]
     fn only_an_exactly_matching_capture_intent_proves_a_directory() {
-        let edits: [fn(&mut AttestedLaunchRequest); 5] = [
+        let edits: [fn(&mut AttestedLaunchRequest); 6] = [
             |request| request.holder_id = "holder-1".into(),
             |request| request.profile.profile_uuid = "profile-1".into(),
+            // An intent written before stamps existed: the attempt id as
+            // profile uuid. Its path alone vouches for nothing.
+            |request| request.profile.profile_uuid = ID.into(),
             |request| {
                 request.profile.canonical_profile_path =
                     b"/synthetic/elsewhere/profile-18f3a2b4c5d6e7f8-1a2b-3".to_vec();
@@ -207,7 +217,6 @@ mod tests {
             |request| {
                 request.launch_attempt_id = "capture-18f3a2b4c5d6e7f8-1a2b-4".into();
                 request.holder_id = request.launch_attempt_id.clone();
-                request.profile.profile_uuid = request.launch_attempt_id.clone();
             },
         ];
         for (index, edit) in edits.into_iter().enumerate() {

@@ -112,10 +112,14 @@ async fn a_correctly_named_profile_without_its_intent_is_kept() {
     assert_eq!(outcome.reply, residue_reply(&stale));
     assert_eq!(fixture.launcher.launches.load(SeqCst), 0);
     assert_eq!(use_reads(&fixture), Vec::<PathBuf>::new());
-    assert_eq!(
-        *fixture.evidence.journal_queries.lock().unwrap(),
-        vec![BTreeMap::from([(STALE_ATTEMPT.to_string(), stale.clone())]); 2]
-    );
+    let queries = fixture.evidence.journal_queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 2);
+    for query in queries {
+        assert_eq!(query.keys().collect::<Vec<_>>(), vec![STALE_ATTEMPT]);
+        let candidate = &query[STALE_ATTEMPT];
+        assert_eq!(candidate.directory, stale);
+        assert!(candidate.stamp.starts_with(CAPTURE_STAMP_PREFIX));
+    }
 
     set_recorded(&fixture, &[STALE_ATTEMPT]);
     fixture.module.sweep_at_startup();
@@ -568,9 +572,13 @@ fn profile_names_follow_the_capture_id() {
 fn the_fake_journal_answers_only_named_attempts() {
     let evidence = FakeEvidence::default();
     *evidence.recorded.lock().unwrap() = Recorded::Only(BTreeSet::from([STALE_ATTEMPT.into()]));
+    let candidate = |directory: &str| CaptureCandidate {
+        directory: PathBuf::from(directory),
+        stamp: format!("{CAPTURE_STAMP_PREFIX}00"),
+    };
     let candidates = BTreeMap::from([
-        (STALE_ATTEMPT.to_string(), PathBuf::from("/a")),
-        ("capture-1-2-3".to_string(), PathBuf::from("/b")),
+        (STALE_ATTEMPT.to_string(), candidate("/a")),
+        ("capture-1-2-3".to_string(), candidate("/b")),
     ]);
     assert_eq!(
         evidence.recorded_captures(&candidates),

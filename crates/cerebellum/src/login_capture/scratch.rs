@@ -106,22 +106,50 @@ impl CaptureModule {
                 retained: true,
             };
         }
-        let deleted = delete_recording(
-            &self.env.fs,
-            &self.failed_deletions,
-            &placement.profile_directory,
-            true,
-        );
-        if deleted {
-            self.created_profiles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&placement.profile_directory);
-        }
+        let deleted = self.remove_created(placement);
         Disposal {
             deleted,
             retained: false,
         }
+    }
+
+    /// Remove a profile directory this process created, only while the root
+    /// and the directory are still the ones it created, checked through held
+    /// descriptors, and record a failure for the residue refusal. Returns
+    /// whether the directory is gone. One with no creation record is left.
+    fn remove_created(&self, placement: &CapturePlacement) -> bool {
+        let path = &placement.profile_directory;
+        let made = self
+            .created_profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .copied();
+        let result = match (made, path.file_name()) {
+            (Some(made), Some(name)) => self.env.fs.remove_profile(&placement.root, name, &made),
+            _ => Err(identity_changed_error()),
+        };
+        let mut failures = self
+            .failed_deletions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match result {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                failures.insert(
+                    path.clone(),
+                    ResidueCause::DeletionFailed(format!("{:?}", error.kind())),
+                );
+                return false;
+            }
+        }
+        failures.remove(path);
+        self.created_profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(path);
+        true
     }
 }
 
@@ -133,41 +161,6 @@ pub(super) fn capture_cleanup_remedy(
         "Close the sign-in browser window if it is still open. The leftover folder is removed automatically the next time Browser and Computer Use starts; do not delete it while that browser may still be using it.".into()
     } else {
         otherwise()
-    }
-}
-
-/// Delete one path, recording a failure for the residue refusal. Returns
-/// whether the path is gone.
-pub(super) fn delete_recording(
-    fs: &Arc<dyn CaptureFs>,
-    failures: &Mutex<BTreeMap<PathBuf, ResidueCause>>,
-    path: &Path,
-    is_dir: bool,
-) -> bool {
-    let result = if is_dir {
-        fs.remove_dir_all(path)
-    } else {
-        fs.remove_file(path)
-    };
-    let mut failures = failures
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match result {
-        Ok(()) => {
-            failures.remove(path);
-            true
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            failures.remove(path);
-            true
-        }
-        Err(error) => {
-            failures.insert(
-                path.to_path_buf(),
-                ResidueCause::DeletionFailed(format!("{:?}", error.kind())),
-            );
-            false
-        }
     }
 }
 

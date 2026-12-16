@@ -78,11 +78,16 @@ struct CaptureScratchEvidence {
 impl crate::login_capture::ScratchEvidence for CaptureScratchEvidence {
     fn recorded_captures(
         &self,
-        candidates: &std::collections::BTreeMap<String, PathBuf>,
+        candidates: &std::collections::BTreeMap<String, crate::login_capture::CaptureCandidate>,
     ) -> std::collections::BTreeSet<String> {
         let wanted = candidates
             .iter()
-            .map(|(attempt, directory)| (attempt.clone(), path_bytes(directory)))
+            .map(|(attempt, candidate)| {
+                (
+                    attempt.clone(),
+                    (path_bytes(&candidate.directory), candidate.stamp.clone()),
+                )
+            })
             .collect();
         // The lookup reads the journal's memory; nothing here touches the
         // disk or the process table while the lock is held.
@@ -191,7 +196,12 @@ impl ProductionLaunchService {
                 session_kind: accepted.identity.session_kind,
             },
             profile: LaunchProfileIdentity {
-                profile_uuid: launch_attempt_id.to_string(),
+                // A stamped capture records the identities its directory had
+                // when it was created, so the capture cleanup can tell that
+                // directory from one put at the same path later.
+                profile_uuid: placement
+                    .creation_stamp()
+                    .map_or_else(|| launch_attempt_id.to_string(), str::to_owned),
                 canonical_profile_path: path_bytes(&profile_directory),
                 disposition: LaunchProfile::Capture,
             },
@@ -579,8 +589,8 @@ mod scratch_evidence_tests {
         VerifiedExecutableIdentity,
     };
     use crate::launch_recovery::{ProcessFact, ProcessTable, ProcessUsers, Unreadable};
-    use crate::login_capture::test_support::{fixture_with, PrivateTree, MARKER};
-    use crate::login_capture::HostFs;
+    use crate::login_capture::test_support::{fixture_with, Fixture, PrivateTree, MARKER};
+    use crate::login_capture::{capture_stamp, run_approved_for_launch_test, CaptureFs, HostFs};
 
     /// A process table in which no process runs, read in full: no browser
     /// uses any directory, and Chrome's lock (absent here) names nobody.
@@ -607,13 +617,13 @@ mod scratch_evidence_tests {
         }
     }
 
-    /// The intent `launch_capture_browser` writes for `directory`.
-    fn capture_intent(directory: &std::path::Path) -> AuthorizedLaunchIntent {
-        let name = directory.file_name().unwrap().to_str().unwrap();
-        let attempt = format!("capture-{}", name.strip_prefix("profile-").unwrap());
+    /// The intent `launch_capture_browser` writes for `directory`, with
+    /// `profile_uuid` as its profile uuid.
+    fn capture_intent(directory: &std::path::Path, profile_uuid: &str) -> AuthorizedLaunchIntent {
+        let attempt = attempt_of(directory);
         AttestedLaunchRequest {
             launch_attempt_id: attempt.clone(),
-            holder_id: attempt.clone(),
+            holder_id: attempt,
             route: LaunchRouteIdentity {
                 principal: "direct:agent".into(),
                 conversation_key: "conversation-1".into(),
@@ -621,7 +631,7 @@ mod scratch_evidence_tests {
                 session_kind: cerebellum_core::identity::SessionKind::Primary,
             },
             profile: LaunchProfileIdentity {
-                profile_uuid: attempt,
+                profile_uuid: profile_uuid.into(),
                 canonical_profile_path: path_bytes(directory),
                 disposition: LaunchProfile::Capture,
             },
@@ -636,6 +646,26 @@ mod scratch_evidence_tests {
         .durable_intent()
     }
 
+    fn attempt_of(directory: &std::path::Path) -> String {
+        let name = directory.file_name().unwrap().to_str().unwrap();
+        format!("capture-{}", name.strip_prefix("profile-").unwrap())
+    }
+
+    /// Create `name` in the tree's root as a capture does, and return it with
+    /// the stamp that capture's launch records.
+    fn created_with_stamp(tree: &PrivateTree, name: &str) -> (PathBuf, String) {
+        let created = HostFs
+            .create_profile(&tree.root, std::ffi::OsStr::new(name))
+            .unwrap();
+        let directory = tree.root.join(name);
+        let (root, profile) = created
+            .stable
+            .expect("the test host reads stable identities");
+        let stamp = capture_stamp(&attempt_of(&directory), &directory, &root, &profile);
+        std::fs::write(directory.join(MARKER), b"synthetic").unwrap();
+        (directory, stamp)
+    }
+
     fn journal(storage: InMemoryJournalStorage) -> ProductionLaunchJournal {
         DurableLaunchJournal::open(
             launch_journal_config(),
@@ -644,27 +674,33 @@ mod scratch_evidence_tests {
         .unwrap()
     }
 
-    /// With clear process and lock readings, the production evidence lets
-    /// the cleanup remove only the profile whose capture intent the journal
-    /// kept after startup recovery consumed it. A private directory with a
-    /// profile name and no intent stays.
-    #[test]
-    fn only_a_profile_with_its_recovered_intent_is_removed() {
-        let tree = PrivateTree::new();
-        let recorded = tree.profile("profile-18f3a2b4c5d6e7f8-1a2b-3");
-        let unrecorded = tree.profile("profile-18f3a2b4c5d6e7f8-1a2b-4");
+    /// Record each intent as a launch before a restart, then reopen the
+    /// journal and consume each record as startup recovery does once the
+    /// browser is proven gone.
+    fn recovered_journal(intents: &[AuthorizedLaunchIntent]) -> ProductionLaunchJournal {
         let storage = InMemoryJournalStorage::new();
         let mut before_restart = journal(storage.clone());
-        let sequence = crate::browser_launch::capture_ownership::record_dispatched_for_test(
-            &mut before_restart,
-            &capture_intent(&recorded),
-        );
+        let sequences: Vec<u64> = intents
+            .iter()
+            .map(|intent| {
+                crate::browser_launch::capture_ownership::record_dispatched_for_test(
+                    &mut before_restart,
+                    intent,
+                )
+            })
+            .collect();
         drop(before_restart);
-        // After a restart, recovery consumes the record as it does one whose
-        // browser is proven gone.
         let mut recovered = journal(storage);
-        assert!(recovered.terminalize_recovered(sequence).is_some());
+        for sequence in sequences {
+            assert!(recovered.terminalize_recovered(sequence).is_some());
+        }
+        recovered
+    }
 
+    /// A module just started over `tree`: nothing in memory about earlier
+    /// captures, and the production evidence over `journal` with process
+    /// readings that show no browser.
+    fn restarted_module(tree: &PrivateTree, journal: ProductionLaunchJournal) -> Fixture {
         let root = tree.root.clone();
         let fixture = fixture_with(move |env| {
             env.fs = Arc::new(HostFs);
@@ -673,13 +709,94 @@ mod scratch_evidence_tests {
         fixture
             .module
             .set_scratch_evidence(Arc::new(CaptureScratchEvidence {
-                journal: Arc::new(Mutex::new(Some(recovered))),
+                journal: Arc::new(Mutex::new(Some(journal))),
                 configured_executable: None,
                 process_table: Arc::new(NoBrowsers),
             }));
+        fixture
+    }
+
+    fn accepted() -> AcceptedBindFacts {
+        AcceptedBindFacts::from_bind(
+            &subc_protocol::BindIdentity::new("test", "test-session".to_string()),
+            Some(subc_protocol::Principal::Direct),
+            None,
+            None,
+            &subc_protocol::RouteTarget::ManagementSurface {
+                module_id: "cerebellum".to_string(),
+            },
+        )
+    }
+
+    /// After a restart, the cleanup removes the profile whose recovered
+    /// intent carries the stamp rederived from it. A profile whose intent has
+    /// no stamp (written before stamps existed) and one with no intent stay,
+    /// and the next sign-in starts no browser.
+    #[tokio::test]
+    async fn only_a_profile_whose_recovered_intent_carries_its_stamp_is_removed() {
+        let tree = PrivateTree::new();
+        let (stamped, stamp) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-3");
+        let (legacy, _) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-4");
+        let (unrecorded, _) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-5");
+        let journal = recovered_journal(&[
+            capture_intent(&stamped, &stamp),
+            capture_intent(&legacy, &attempt_of(&legacy)),
+        ]);
+        let fixture = restarted_module(&tree, journal);
+
         fixture.module.sweep_at_startup();
-        assert!(!recorded.exists());
+        assert!(!stamped.exists());
+        assert!(legacy.join(MARKER).exists());
         assert!(unrecorded.join(MARKER).exists());
-        assert_eq!(tree.entries(), vec![unrecorded]);
+        let capture = run_approved_for_launch_test(&fixture.module, &accepted(), || false).await;
+        assert_eq!(capture.reply["outcome"], "capture_residue_present");
+        assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 0);
+        assert_eq!(tree.entries(), vec![legacy, unrecorded]);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Swapped {
+        Directory,
+        Root,
+    }
+
+    /// A directory, or the capture root holding it, replaced by another
+    /// before the restart keeps its place even though the journal kept the
+    /// original's stamped intent for the same path: the stamp rederived from
+    /// what is there now differs. Nothing is deleted, the original survives
+    /// where it was moved, and the next sign-in starts no browser.
+    #[tokio::test]
+    async fn a_directory_swapped_before_a_restart_is_kept_despite_its_intent() {
+        for swapped in [Swapped::Directory, Swapped::Root] {
+            let tree = PrivateTree::new();
+            let (directory, stamp) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-3");
+            let moved = tree.base.join("moved");
+            match swapped {
+                Swapped::Directory => std::fs::rename(&directory, &moved).unwrap(),
+                Swapped::Root => {
+                    std::fs::rename(&tree.root, &moved).unwrap();
+                    cerebellum_core::private_fs::create_dir(&tree.root).unwrap();
+                }
+            }
+            PrivateTree::directory(&directory);
+            let journal = recovered_journal(&[capture_intent(&directory, &stamp)]);
+            let fixture = restarted_module(&tree, journal);
+
+            fixture.module.sweep_at_startup();
+            assert!(directory.join(MARKER).exists(), "{swapped:?}");
+            let capture =
+                run_approved_for_launch_test(&fixture.module, &accepted(), || false).await;
+            assert_eq!(
+                capture.reply["outcome"], "capture_residue_present",
+                "{swapped:?}"
+            );
+            assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 0);
+            assert!(directory.join(MARKER).exists(), "{swapped:?}");
+            let original = match swapped {
+                Swapped::Directory => moved,
+                Swapped::Root => moved.join("profile-18f3a2b4c5d6e7f8-1a2b-3"),
+            };
+            assert!(original.join(MARKER).exists(), "{swapped:?}");
+        }
     }
 }

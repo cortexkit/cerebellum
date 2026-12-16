@@ -34,6 +34,7 @@
 //! daemon.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +42,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod cleanup;
+#[cfg(unix)]
+mod host_fs;
 mod scratch;
 use scratch::{capture_cleanup_remedy, ResidueCause, RETAINED_SCRATCH_REMEDY};
 
@@ -515,6 +518,27 @@ impl ScratchIdentity {
     }
 }
 
+/// What identifies a directory across restarts, read from a descriptor held
+/// on it: its volume's UUID, its inode and its birth time. The device number
+/// is not part of it, because macOS does not keep it stable across boots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StableIdentity {
+    pub volume_uuid: [u8; 16],
+    pub inode: u64,
+    pub birth_seconds: i64,
+    pub birth_nanoseconds: i64,
+}
+
+/// The capture root and one profile directory in it, as read from
+/// descriptors held on both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileIdentity {
+    pub root: ScratchIdentity,
+    pub directory: ScratchIdentity,
+    /// `(root, directory)`, or `None` where the host cannot read them.
+    pub stable: Option<(StableIdentity, StableIdentity)>,
+}
+
 /// Every file-system effect of a capture.
 pub trait CaptureFs: Send + Sync {
     /// The launcher creates, pins and removes the profile through its registry.
@@ -549,16 +573,109 @@ pub trait CaptureFs: Send + Sync {
             .map(|entry| entry.path)
             .collect())
     }
+    /// Create the directory `name` in `root` exclusively and read both
+    /// identities from descriptors held on them right after. Fails if
+    /// anything is already there. A file system that cannot answer refuses,
+    /// so no profile exists without a creation identity.
+    fn create_profile(&self, _root: &Path, _name: &OsStr) -> io::Result<ProfileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Read the identities of `root` and of the directory `name` in it from
+    /// descriptors held on them, without following a symbolic link.
+    fn profile_identity(&self, _root: &Path, _name: &OsStr) -> io::Result<ProfileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Remove the directory `name` in `root` and everything in it, only while
+    /// both still have the identities in `expected`. A mismatch fails with an
+    /// error for which [`identity_changed`] is true. A failure part way may
+    /// leave part of the tree removed.
+    fn remove_profile(
+        &self,
+        _root: &Path,
+        _name: &OsStr,
+        _expected: &ProfileIdentity,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// The error [`CaptureFs::remove_profile`] gives when the root or the
+/// directory is no longer the one expected.
+#[derive(Debug)]
+pub struct IdentityChanged;
+
+impl std::fmt::Display for IdentityChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the directory is no longer the one that was checked")
+    }
+}
+
+impl std::error::Error for IdentityChanged {}
+
+/// The error for a root or directory that is no longer the one expected.
+pub fn identity_changed_error() -> io::Error {
+    io::Error::other(IdentityChanged)
+}
+
+/// Whether `error` reports a root or directory that is no longer the one
+/// expected.
+pub fn identity_changed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<IdentityChanged>())
+}
+
+/// The launch profile uuid a stamped capture intent carries: this prefix and
+/// a SHA-256 over the attempt, the directory's canonical path and both
+/// stable identities read when the directory was created.
+pub const CAPTURE_STAMP_PREFIX: &str = "ck-capture-profile-v1-";
+
+/// The stamp for a capture profile directory. Every field has a fixed width
+/// or a length in front of it, so no two inputs share an encoding.
+pub fn capture_stamp(
+    attempt: &str,
+    directory: &Path,
+    root: &StableIdentity,
+    profile: &StableIdentity,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"ck-capture-profile-stamp\0v1\0");
+    for field in [attempt.as_bytes(), directory.as_os_str().as_encoded_bytes()] {
+        hasher.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(field);
+    }
+    for identity in [root, profile] {
+        hasher.update(identity.volume_uuid);
+        hasher.update(identity.inode.to_be_bytes());
+        hasher.update(identity.birth_seconds.to_be_bytes());
+        hasher.update(identity.birth_nanoseconds.to_be_bytes());
+    }
+    format!("{CAPTURE_STAMP_PREFIX}{:x}", hasher.finalize())
+}
+
+/// One leftover directory the journal is asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureCandidate {
+    /// The canonical path the intent must name.
+    pub directory: PathBuf,
+    /// The stamp rederived from the directory as it is now; the intent's
+    /// profile uuid must equal it.
+    pub stamp: String,
 }
 
 /// Read-only evidence the checked cleanup needs about leftover capture
 /// directories. An answer that is not positive keeps the directory.
 pub trait ScratchEvidence: Send + Sync {
-    /// The launch attempt ids, among `candidates` (each `capture-<id>` with
-    /// the directory its intent must name), that a retained launch intent of
-    /// this module names exactly. Reads memory only, never the disk or the
-    /// process table; an unavailable journal names none.
-    fn recorded_captures(&self, candidates: &BTreeMap<String, PathBuf>) -> BTreeSet<String>;
+    /// The launch attempt ids, among `candidates` (keyed by `capture-<id>`),
+    /// that a retained launch intent of this module names exactly: that
+    /// attempt and holder, the capture disposition, the candidate's path and
+    /// its stamp as the profile uuid. Reads memory only, never the disk or
+    /// the process table; an unavailable journal names none.
+    fn recorded_captures(
+        &self,
+        candidates: &BTreeMap<String, CaptureCandidate>,
+    ) -> BTreeSet<String>;
     /// Whether any browser uses `directory`, read from the running processes
     /// and Chrome's own lock in it, as launch recovery reads them. `None`
     /// when the readings are unavailable.
@@ -789,6 +906,10 @@ pub trait CaptureLauncher: Send + Sync {
 pub struct CapturePlacement {
     root: PathBuf,
     profile_directory: PathBuf,
+    /// The profile uuid a launch records for this directory: the stamp over
+    /// the identities read when it was created. In memory only; `None` where
+    /// the launcher's registry owns the profile.
+    creation_stamp: Option<String>,
 }
 
 impl CapturePlacement {
@@ -798,6 +919,12 @@ impl CapturePlacement {
 
     pub fn profile_directory(&self) -> &Path {
         &self.profile_directory
+    }
+
+    /// See [`capture_stamp`]. Taken at creation, so a launch never records
+    /// a fresh reading as the creation identity.
+    pub fn creation_stamp(&self) -> Option<&str> {
+        self.creation_stamp.as_deref()
     }
 }
 
@@ -1012,6 +1139,26 @@ impl CaptureFs for HostFs {
             Err(error) => Err(error),
         }
     }
+
+    #[cfg(unix)]
+    fn create_profile(&self, root: &Path, name: &OsStr) -> io::Result<ProfileIdentity> {
+        host_fs::create_profile(root, name)
+    }
+
+    #[cfg(unix)]
+    fn profile_identity(&self, root: &Path, name: &OsStr) -> io::Result<ProfileIdentity> {
+        host_fs::profile_identity(root, name)
+    }
+
+    #[cfg(unix)]
+    fn remove_profile(
+        &self,
+        root: &Path,
+        name: &OsStr,
+        expected: &ProfileIdentity,
+    ) -> io::Result<()> {
+        host_fs::remove_profile(root, name, expected)
+    }
 }
 
 /// The first `limit` items of a directory walk, pulling no further. Any
@@ -1112,7 +1259,7 @@ pub struct CaptureModule {
     /// Profile directories this process created, with their identity right
     /// after creation. Ownership evidence for this process only: a capture
     /// that stopped before its launch intent was written has no other.
-    created_profiles: Arc<Mutex<BTreeMap<PathBuf, ScratchIdentity>>>,
+    created_profiles: Arc<Mutex<BTreeMap<PathBuf, ProfileIdentity>>>,
     #[cfg(test)]
     journal_finalization: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
@@ -1269,15 +1416,14 @@ impl CaptureModule {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(evidence);
     }
 
-    /// Remember a profile directory this process just created, with its
-    /// identity, as ownership evidence for this process's own cleanup.
-    fn remember_created(&self, directory: &Path) {
-        if let Ok(identity) = self.env.fs.scratch_identity(directory) {
-            self.created_profiles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(directory.to_path_buf(), identity);
-        }
+    /// Remember a profile directory this process just created, with the
+    /// identities read from held descriptors right after, as ownership
+    /// evidence for this process's own cleanup and disposal.
+    fn remember_created(&self, directory: &Path, created: ProfileIdentity) {
+        self.created_profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(directory.to_path_buf(), created);
     }
 
     /// Everything one checked cleanup run needs, owned, so it can run on the
@@ -1693,29 +1839,44 @@ impl CaptureModule {
         }
 
         let capture_id = new_capture_id();
+        let attempt = format!("capture-{capture_id}");
         let profile_parent = if registry_manages_profile {
             root.join("profiles")
         } else {
             root.clone()
         };
-        let placement = CapturePlacement {
+        let profile_name = format!("profile-{capture_id}");
+        let mut placement = CapturePlacement {
             root: root.clone(),
-            profile_directory: profile_parent.join(format!("profile-{capture_id}")),
+            profile_directory: profile_parent.join(&profile_name),
+            creation_stamp: None,
         };
-        if !registry_manages_profile
-            && self
-                .env
-                .fs
-                .create_profile_dir(&placement.profile_directory)
-                .is_err()
-        {
-            return record.refused(
-                "capture_launch_failed",
-                json!({"stage": "profile_directory", "remedy": "check the capture directory, then retry"}),
-            );
-        }
         if !registry_manages_profile {
-            self.remember_created(&placement.profile_directory);
+            let Ok(created) = self.env.fs.create_profile(&root, OsStr::new(&profile_name)) else {
+                return record.refused(
+                    "capture_launch_failed",
+                    json!({"stage": "profile_directory", "remedy": "check the capture directory, then retry"}),
+                );
+            };
+            self.remember_created(&placement.profile_directory, created);
+            // The stamp comes from the identities read when the directory was
+            // created, never from a later reading. Without them nothing could
+            // vouch for the directory after a restart, so the capture stops.
+            let Some((stable_root, stable_directory)) = created.stable else {
+                let disposal = self
+                    .dispose(None, &placement, CaptureScratch::Dispose)
+                    .await;
+                return record.with_deletion(disposal.deleted).refused(
+                    "capture_launch_failed",
+                    json!({"stage": "profile_directory", "remedy": "check the capture directory, then retry"}),
+                );
+            };
+            placement.creation_stamp = Some(capture_stamp(
+                &attempt,
+                &placement.profile_directory,
+                &stable_root,
+                &stable_directory,
+            ));
         }
         let accepted = call.accepted.clone();
         let launch_placement = placement.clone();
@@ -1734,7 +1895,7 @@ impl CaptureModule {
             launcher
                 .launch_capture_cancellable(
                     &accepted,
-                    &format!("capture-{capture_id}"),
+                    &attempt,
                     &launch_placement,
                     &|| invocation.as_ref().is_some_and(|guard| guard.check().is_err()),
                 )

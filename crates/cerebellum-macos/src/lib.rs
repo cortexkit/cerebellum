@@ -155,6 +155,8 @@ pub use preview_schedule::{OverlayFrame, OverlayPreview, OverlayPreviewMotion, P
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use window_image::{normal_frontmost_window_for_probe, normal_window_order_for_probe};
 #[cfg(target_os = "macos")]
+mod directory_identity;
+#[cfg(target_os = "macos")]
 mod peer_attestation;
 #[cfg(target_os = "macos")]
 mod process_table;
@@ -259,6 +261,8 @@ pub use code_signing::{
     code_satisfies_requirement_blocking, code_signing_identity, current_process_leaf_sha1,
     BundleCodeReading, CodeSigningError, CodeSigningIdentity, RequirementCheck,
 };
+#[cfg(target_os = "macos")]
+pub use directory_identity::{directory_identity, DirectoryIdentity, DirectoryIdentityError};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use event_tap::{uptime_now_ns, SessionEventTap};
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]

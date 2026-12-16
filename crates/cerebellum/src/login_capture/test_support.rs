@@ -2,6 +2,7 @@
 //! module's tests and the management-dispatch tests in `lib.rs`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,10 +16,10 @@ use crate::browser_launch::BrowserProcessLiveness;
 
 use super::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
 use super::{
-    BackupExclusion, CaptureBrowser, CaptureDriveError, CaptureEnv, CaptureFs,
+    BackupExclusion, CaptureBrowser, CaptureCandidate, CaptureDriveError, CaptureEnv, CaptureFs,
     CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CapturePlacement, CapturePresentError,
-    CookieHeader, CookieHeaderError, ResidueEntry, ScratchEvidence, ScratchIdentity, ScratchKind,
-    SessionProbe, ToolError,
+    CookieHeader, CookieHeaderError, ProfileIdentity, ResidueEntry, ScratchEvidence,
+    ScratchIdentity, ScratchKind, SessionProbe, StableIdentity, ToolError,
 };
 use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
 
@@ -280,6 +281,43 @@ impl CaptureFs for FakeFs {
             inode: hasher.finish(),
         })
     }
+
+    fn create_profile(&self, root: &Path, name: &OsStr) -> io::Result<ProfileIdentity> {
+        let path = root.join(name);
+        self.create_profile_dir(&path)?;
+        self.profile_identity(root, name)
+    }
+
+    /// Fake identities: the root's and the entry's from their paths, and
+    /// stable identities derived from those.
+    fn profile_identity(&self, root: &Path, name: &OsStr) -> io::Result<ProfileIdentity> {
+        let root_identity = self.scratch_identity(root)?;
+        let directory = self.scratch_identity(&root.join(name))?;
+        let stable = |identity: &ScratchIdentity| StableIdentity {
+            volume_uuid: [1; 16],
+            inode: identity.inode,
+            birth_seconds: 0,
+            birth_nanoseconds: 0,
+        };
+        Ok(ProfileIdentity {
+            root: root_identity,
+            directory,
+            stable: Some((stable(&root_identity), stable(&directory))),
+        })
+    }
+
+    fn remove_profile(
+        &self,
+        root: &Path,
+        name: &OsStr,
+        expected: &ProfileIdentity,
+    ) -> io::Result<()> {
+        let now = self.profile_identity(root, name)?;
+        if now.root != expected.root || now.directory != expected.directory {
+            return Err(super::identity_changed_error());
+        }
+        self.remove_dir_all(&root.join(name))
+    }
 }
 
 pub(crate) struct FakeExclusion {
@@ -523,7 +561,7 @@ pub(crate) struct FakeEvidence {
     /// readings that could not be taken.
     pub(crate) profile_use: Mutex<Option<ProfileEvidence>>,
     /// Every set of candidates the journal was asked about, in order.
-    pub(crate) journal_queries: Mutex<Vec<BTreeMap<String, PathBuf>>>,
+    pub(crate) journal_queries: Mutex<Vec<BTreeMap<String, CaptureCandidate>>>,
     /// Every directory whose process and lock readings were taken, in order.
     pub(crate) use_reads: Mutex<Vec<PathBuf>>,
     /// Runs inside each process and lock reading, so a test can change the
@@ -547,7 +585,10 @@ impl Default for FakeEvidence {
 }
 
 impl ScratchEvidence for FakeEvidence {
-    fn recorded_captures(&self, candidates: &BTreeMap<String, PathBuf>) -> BTreeSet<String> {
+    fn recorded_captures(
+        &self,
+        candidates: &BTreeMap<String, CaptureCandidate>,
+    ) -> BTreeSet<String> {
         self.journal_queries
             .lock()
             .unwrap()

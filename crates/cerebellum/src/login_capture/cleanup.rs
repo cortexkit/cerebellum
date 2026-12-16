@@ -9,22 +9,29 @@
 //!   user's, and named `profile-<id>` as this module names its profiles. The
 //!   name only selects which record to look for; it proves nothing alone;
 //! - positive evidence shows this module made it: a retained launch intent
-//!   names exactly that directory for the attempt `capture-<id>` (see
-//!   [`ScratchEvidence::recorded_captures`]), or this same process created it
-//!   and its identity is unchanged since. When this process created a
-//!   directory at that path and the one there now has a different identity,
-//!   it is kept whatever the journal says;
+//!   names exactly that directory for the attempt `capture-<id>` and carries,
+//!   as its profile uuid, the stamp rederived from the root's and the
+//!   directory's stable identities as they are now (see [`capture_stamp`]
+//!   and [`ScratchEvidence::recorded_captures`]); or this same process
+//!   created it and its identity, read from held descriptors, is unchanged
+//!   since. When this process created a directory at that path and the one
+//!   there now has a different identity, it is kept whatever the journal
+//!   says. An intent without a stamp, written before stamps existed, vouches
+//!   for nothing;
 //! - positive evidence shows no browser uses it: every process of this user
 //!   was read and none names the directory, and Chrome's lock inside it does
 //!   not name a live browser. These are the readings launch recovery uses
 //!   before it releases a profile
 //!   ([`crate::launch_recovery::ProfileEvidence::permits_clear`]).
 //!
-//! Before deleting, it reads the root's and the entry's identity again and
-//! keeps the entry if either changed. Everything else is kept: something
+//! The removal itself goes through descriptors held on the root and on the
+//! directory, and checks both identities again after the evidence was read
+//! (see [`CaptureFs::remove_profile`]). Everything else is kept: something
 //! that is not ours, a symbolic link, an entry that was swapped, one that
 //! could not be read, one a browser uses, one with no record, and one whose
 //! evidence is incomplete. Whatever is kept stops the next sign-in.
+
+use std::ffi::OsString;
 
 use super::*;
 
@@ -45,8 +52,9 @@ pub(super) struct Inputs {
     pub(super) fs: Arc<dyn CaptureFs>,
     /// `None` until the launch service published its evidence.
     pub(super) evidence: Option<Arc<dyn ScratchEvidence>>,
-    /// Profile directories this process created, with their identity then.
-    pub(super) created: Arc<Mutex<BTreeMap<PathBuf, ScratchIdentity>>>,
+    /// Profile directories this process created, with their identities
+    /// read from held descriptors right after creation.
+    pub(super) created: Arc<Mutex<BTreeMap<PathBuf, ProfileIdentity>>>,
 }
 
 /// Why the checked cleanup left one entry in place.
@@ -104,8 +112,10 @@ impl CleanupReport {
 /// An entry that passed the shape checks, waiting for ownership evidence.
 struct Candidate {
     path: PathBuf,
-    identity: ScratchIdentity,
+    name: OsString,
     attempt: String,
+    /// Read from descriptors held on the root and on the entry.
+    identity: ProfileIdentity,
 }
 
 /// Run the checked cleanup over `root`. Blocking: it reads the directory and
@@ -130,41 +140,47 @@ pub(super) fn checked_cleanup(inputs: &Inputs, root: &Path) -> CleanupReport {
 
     let mut candidates = Vec::new();
     for path in entries {
-        match shaped_like_ours(fs, root, &path) {
-            Some((identity, attempt)) => candidates.push(Candidate {
-                path,
-                identity,
-                attempt,
-            }),
-            None => report.kept.push((path, Kept::NotOurs)),
+        match shaped_like_ours(fs, root, &root_identity, &path) {
+            Ok(candidate) => candidates.push(candidate),
+            Err(kept) => report.kept.push((path, kept)),
         }
     }
-    // The journal lookup reads memory only, and only when something could
-    // be a leftover profile.
-    let recorded = match (&inputs.evidence, candidates.is_empty()) {
-        (Some(evidence), false) => evidence.recorded_captures(
-            &candidates
-                .iter()
-                .map(|candidate| (candidate.attempt.clone(), candidate.path.clone()))
-                .collect(),
-        ),
+    let created = inputs
+        .created
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    // A directory this process did not create can only be vouched for by
+    // a retained intent whose profile uuid is the stamp rederived from the
+    // directory as it is now. The lookup reads memory only, and only when
+    // there is something to look up.
+    let lookups: BTreeMap<String, CaptureCandidate> = candidates
+        .iter()
+        .filter(|candidate| !created.contains_key(&candidate.path))
+        .filter_map(|candidate| {
+            let (root, directory) = candidate.identity.stable?;
+            Some((
+                candidate.attempt.clone(),
+                CaptureCandidate {
+                    directory: candidate.path.clone(),
+                    stamp: capture_stamp(&candidate.attempt, &candidate.path, &root, &directory),
+                },
+            ))
+        })
+        .collect();
+    let recorded = match (&inputs.evidence, lookups.is_empty()) {
+        (Some(evidence), false) => evidence.recorded_captures(&lookups),
         _ => BTreeSet::new(),
     };
     for candidate in candidates {
-        let created_as = inputs
-            .created
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&candidate.path)
-            .copied();
-        let outcome = match created_as {
+        let outcome = match created.get(&candidate.path) {
             // This process created a directory at this path and it is no
             // longer that one: a journal record naming the path cannot
             // vouch for whatever replaced it.
-            Some(identity) if identity != candidate.identity => Err(Kept::Changed),
-            Some(_) => remove_if_unused(inputs, root, &root_identity, &candidate),
+            Some(made) if !same_directory(made, &candidate.identity) => Err(Kept::Changed),
+            Some(_) => remove_if_unused(inputs, root, &candidate),
             None if recorded.contains(&candidate.attempt) => {
-                remove_if_unused(inputs, root, &root_identity, &candidate)
+                remove_if_unused(inputs, root, &candidate)
             }
             None => Err(Kept::Unrecorded),
         };
@@ -185,55 +201,58 @@ pub(super) fn checked_cleanup(inputs: &Inputs, root: &Path) -> CleanupReport {
     report
 }
 
-/// The entry's identity and the launch attempt id its name points to, when
-/// it is a private directory of this user's directly inside `root` with a
-/// profile directory name. The name only says which record to look for.
+/// Whether the root and the directory are the ones this process created.
+pub(super) fn same_directory(made: &ProfileIdentity, now: &ProfileIdentity) -> bool {
+    made.root == now.root && made.directory == now.directory
+}
+
+/// The entry as a candidate, when it is a private directory of this user's
+/// directly inside the root that was checked, with a profile directory
+/// name. The name only says which record to look for.
 fn shaped_like_ours(
     fs: &dyn CaptureFs,
     root: &Path,
+    root_identity: &ScratchIdentity,
     path: &Path,
-) -> Option<(ScratchIdentity, String)> {
+) -> Result<Candidate, Kept> {
     if path.parent() != Some(root) {
-        return None;
+        return Err(Kept::NotOurs);
     }
-    let id = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(capture_id_of)?;
-    let identity = fs
-        .scratch_identity(path)
-        .ok()
-        .filter(ScratchIdentity::is_private_directory)?;
-    Some((identity, format!("capture-{id}")))
+    let name = path.file_name().ok_or(Kept::NotOurs)?;
+    let id = name.to_str().and_then(capture_id_of).ok_or(Kept::NotOurs)?;
+    let identity = fs.profile_identity(root, name).map_err(|_| Kept::NotOurs)?;
+    if identity.root != *root_identity {
+        return Err(Kept::Changed);
+    }
+    if !identity.directory.is_private_directory() {
+        return Err(Kept::NotOurs);
+    }
+    Ok(Candidate {
+        path: path.to_path_buf(),
+        name: name.to_os_string(),
+        attempt: format!("capture-{id}"),
+        identity,
+    })
 }
 
-fn remove_if_unused(
-    inputs: &Inputs,
-    root: &Path,
-    root_identity: &ScratchIdentity,
-    candidate: &Candidate,
-) -> Result<(), Kept> {
-    let fs = inputs.fs.as_ref();
-    let path = candidate.path.as_path();
+fn remove_if_unused(inputs: &Inputs, root: &Path, candidate: &Candidate) -> Result<(), Kept> {
     match inputs
         .evidence
         .as_ref()
-        .and_then(|evidence| evidence.profile_use(path))
+        .and_then(|evidence| evidence.profile_use(&candidate.path))
     {
         Some(evidence) if evidence.permits_clear().is_ok() => {}
         Some(_) | None => return Err(Kept::MayBeInUse),
     }
-    // The evidence read the directory by path. Delete only if the root and
-    // the entry are still the ones that were checked.
-    let unchanged = |checked: &Path, expected: &ScratchIdentity| {
-        fs.scratch_identity(checked)
-            .is_ok_and(|now| now == *expected)
-    };
-    if !unchanged(root, root_identity) || !unchanged(path, &candidate.identity) {
-        return Err(Kept::Changed);
-    }
-    match fs.remove_dir_all(path) {
+    // The evidence read the directory by path; the removal checks again,
+    // through held descriptors, that the root and the directory are still
+    // the ones identified before it.
+    match inputs
+        .fs
+        .remove_profile(root, &candidate.name, &candidate.identity)
+    {
         Ok(()) => Ok(()),
+        Err(error) if identity_changed(&error) => Err(Kept::Changed),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(Kept::DeletionFailed(error.kind())),
     }
