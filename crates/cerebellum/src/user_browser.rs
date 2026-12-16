@@ -1090,7 +1090,7 @@ pub(crate) fn site_question_with_choices(
         .collect();
     ConsentCard {
         title: "Allow access in your Chrome".into(),
-        prompt: format!("Let the agent use {origin} in your Chrome?"),
+        prompt: format!("Allow use of {origin} in your Chrome?"),
         target: Target {
             kind: TargetKind::Site,
             label: origin.into(),

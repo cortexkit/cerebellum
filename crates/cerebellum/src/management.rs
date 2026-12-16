@@ -2376,7 +2376,7 @@ fn browser_grant_message(origins: &[String], hazards: &[String], ceiling_tier: u
     // the hazard names; describing only the form kind would ask the person to
     // approve less than the grant allows.
     let mut message = format!(
-        "Let this agent use its own browser on {}? {}",
+        "Allow use of {} in the Fonso browser? {}",
         join_words(
             &origins.iter().map(String::as_str).collect::<Vec<_>>(),
             "and"
@@ -2547,7 +2547,7 @@ pub(crate) fn browser_grant_question(
     }
     ConsentCard {
         title: "Allow browser access".into(),
-        prompt: format!("Let the agent use {} in its own browser?", hosts.join(", ")),
+        prompt: format!("Allow use of {} in the Fonso browser?", hosts.join(", ")),
         target: Target {
             kind: TargetKind::Site,
             label: hosts.join(", "),
@@ -2608,14 +2608,14 @@ fn profile_root_rebind_card(
         prompt,
         target: Target {
             kind: TargetKind::Machine,
-            label: "the agent's browser profiles".into(),
+            label: "the Fonso browser profiles".into(),
         },
         facts: vec![
             Fact::new("Location", root_path),
             Fact::new("Profiles affected", record_count.to_string()),
             Fact::new(
                 "Limit",
-                "Only the agent's own browser profiles are affected.",
+                "Only Fonso's own browser profiles are affected.",
             ),
         ],
         grants: vec![ConsentOption::grant("allow", "Use them here")],
@@ -2631,7 +2631,7 @@ fn profile_root_rebind_card(
     .render()
 }
 
-const REBIND_PROMPT: &str = "Let the agent use its browser profiles at their new location?";
+const REBIND_PROMPT: &str = "Use the Fonso browser profiles at their new location?";
 
 #[cfg(any(not(windows), test))]
 pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindReport) -> Value {
@@ -2688,11 +2688,11 @@ fn profile_root_rebind_scope(preview: &RebindReport) -> crate::consent_card::Sco
 pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
     use crate::consent_card::*;
     ConsentCard {
-        title: "Fix the agent's browser".into(),
-        prompt: "Clear the stuck record so the agent can open its browser again?".into(),
+        title: "Fix the Fonso browser".into(),
+        prompt: "Clear the stuck record so the Fonso browser can open again?".into(),
         target: Target {
             kind: TargetKind::Machine,
-            label: "the agent's browser profile".into(),
+            label: "the Fonso browser profile".into(),
         },
         facts: vec![
             Fact::new(
@@ -2705,7 +2705,7 @@ pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
             Fact::new("Checked", clearance_evidence_text(&preview.evidence)),
             Fact::new(
                 "Why",
-                "After a restart, CortexKit couldn't confirm the agent's last browser had closed.",
+                "After a restart, CortexKit couldn't confirm the last Fonso browser had closed.",
             ),
             Fact::new("Before clearing", "These checks run again."),
         ],
@@ -2740,8 +2740,8 @@ fn clearance_evidence_text(evidence: &crate::launch_recovery::ProfileEvidence) -
 
 fn clearance_process_text(reading: &str) -> &'static str {
     match reading {
-        "none_names_profile" => "No running program is using the agent's browser profile",
-        "named_by" => "A running program is using the agent's browser profile",
+        "none_names_profile" => "No running program is using the Fonso browser profile",
+        "named_by" => "A running program is using the Fonso browser profile",
         "unreadable" => "The running programs could not all be checked",
         _ => "The running programs could not be checked",
     }
@@ -3241,11 +3241,11 @@ mod tests {
         for (reading, expected) in [
             (
                 P::NoneNamesDirectory { examined: 137 },
-                "No running program is using the agent's browser profile",
+                "No running program is using the Fonso browser profile",
             ),
             (
                 P::NamedBy { pid: 12345 },
-                "A running program is using the agent's browser profile",
+                "A running program is using the Fonso browser profile",
             ),
             (
                 P::Unreadable,
@@ -3287,7 +3287,7 @@ mod tests {
             };
             assert_eq!(
                 clearance_evidence_text(&evidence),
-                format!("No running program is using the agent's browser profile; {expected}")
+                format!("No running program is using the Fonso browser profile; {expected}")
             );
         }
         assert_eq!(

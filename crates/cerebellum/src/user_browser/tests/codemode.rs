@@ -936,7 +936,7 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     let card = &script.calls()[0].1;
     assert_eq!(
         card["prompt"],
-        "Let the agent use https://example.com in your Chrome?"
+        "Allow use of https://example.com in your Chrome?"
     );
     assert_eq!(
         card["scope"],
@@ -1580,7 +1580,7 @@ mod waiting_site_card {
             panic!("{case:?}: one card: {requests:?}")
         };
         assert_eq!(
-            card["prompt"], "Let the agent use https://example.com in your Chrome?",
+            card["prompt"], "Allow use of https://example.com in your Chrome?",
             "{case:?}"
         );
         assert_eq!(

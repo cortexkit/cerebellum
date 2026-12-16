@@ -16,10 +16,10 @@ mod edit;
 
 const IDENTITY_CHANGED: &str = "browser.identity_changed";
 const APPLIED_LIMIT: u64 = 16 * 1024;
-const RESTART_TO_IDENTIFY: &str = "The agent browser's applied identity is unknown; restart Cerebellum so it can identify the browser program.";
-const PIN_NOT_IN_USE: &str = "The agent browser is pinned, not yet in use; the new pin applies after phone approval or a module restart, whichever this install needs.";
-const CHANGED: &str = "The agent browser is off: the Chrome it runs changed since it was pinned, usually by an update.";
-const UNSAFE: &str = "The agent browser's pin changed; the fix is unavailable because the image or a parent folder is not root-owned or can be changed by your account.";
+const RESTART_TO_IDENTIFY: &str = "The Fonso browser's applied identity is unknown; restart Cerebellum so it can identify the browser program.";
+const PIN_NOT_IN_USE: &str = "The Fonso browser is pinned, not yet in use; the new pin applies after phone approval or a module restart, whichever this install needs.";
+const CHANGED: &str = "The Fonso browser is off: the Chrome it runs changed since it was pinned, usually by an update.";
+const UNSAFE: &str = "The Fonso browser's pin changed; the fix is unavailable because the image or a parent folder is not root-owned or can be changed by your account.";
 
 // Diagnostic cache, not a backup source or an authority to start the browser.
 #[derive(Deserialize, Serialize)]

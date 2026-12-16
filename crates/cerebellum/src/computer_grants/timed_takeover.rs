@@ -99,7 +99,7 @@ impl Question {
         (
             format!("Allow mouse control in {} for 30 minutes", self.app),
             format!(
-                "Let the agent use your mouse in {} for 30 minutes?",
+                "Allow use of your mouse in {} for 30 minutes?",
                 self.app
             ),
             Target {
@@ -116,7 +116,7 @@ impl Question {
     pub(super) fn disclosure(&self) -> String {
         // Cingulate displays the requester separately from these card facts.
         format!(
-            "This covers the use of your mouse in {app} for the next 30 minutes. {app} may come to the front while the agent works.",
+            "This covers the use of your mouse in {app} for the next 30 minutes. {app} may come to the front during that time.",
             app = self.app,
         )
     }

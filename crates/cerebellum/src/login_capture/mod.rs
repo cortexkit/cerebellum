@@ -2174,7 +2174,7 @@ pub fn consent_question(request: &CaptureRequest) -> Value {
     let browser_fact = BROWSER_FACT;
     ConsentCard {
         title: "Save a login".into(),
-        prompt: format!("Save your {site} login for the agent?"),
+        prompt: format!("Save your {site} login for use in the Fonso browser?"),
         target: Target {
             kind: TargetKind::Site,
             label: site.clone(),

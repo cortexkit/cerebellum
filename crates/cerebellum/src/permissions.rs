@@ -324,7 +324,7 @@ fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value
     let browser = if row.browser_target == Some(BrowserTarget::UserBrowser) {
         "the person's Chrome"
     } else {
-        "the agent browser"
+        "the Fonso browser"
     };
     let (scope, subject, label) = match &row.subject {
         GrantSubject::App(bundle) => {

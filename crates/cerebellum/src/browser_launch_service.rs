@@ -4808,7 +4808,7 @@ mod orphan_recovery_tests {
             assert!(reply["params"]["facts"][1]["value"]
                 .as_str()
                 .unwrap()
-                .starts_with("No running program is using the agent's browser profile"));
+                .starts_with("No running program is using the Fonso browser profile"));
         }
 
         #[tokio::test]

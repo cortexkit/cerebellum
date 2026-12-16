@@ -8,7 +8,7 @@
     },
     {
       "label": "Privacy",
-      "value": "No cookie value is read by the agent"
+      "value": "No cookie value is read by any Fonso or worker"
     },
     {
       "label": "From",
@@ -36,7 +36,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Copy your x.com login into the agent's browser?",
+  "prompt": "Copy your x.com login into the Fonso browser?",
   "requester_ref": "pf:card-golden",
   "scope": {
     "origin": "https://x.com"

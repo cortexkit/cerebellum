@@ -897,7 +897,7 @@ async fn takeover_is_asked_separately_and_no_app_grant_satisfies_it() {
     // application for keystrokes and driving the real pointer.
     assert_eq!(
         takeover["params"]["prompt"],
-        "Let the agent control your mouse and keyboard?"
+        "Allow control of your mouse and keyboard?"
     );
     let fact = |label: &str| {
         takeover["params"]["facts"]

@@ -41,7 +41,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Let the agent control your mouse and keyboard?",
+  "prompt": "Allow control of your mouse and keyboard?",
   "requester_ref": "pf:card-golden",
   "scope": {
     "takeover": "machine"

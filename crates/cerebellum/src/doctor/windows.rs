@@ -152,7 +152,7 @@ fn unavailable_supervisor_is_not_reported_as_pending() {
     assert_eq!(finding.severity(), cortexkit_doctor::Severity::Info);
     assert_eq!(
         finding.summary(),
-        "Couldn't tell whether a Chrome window started for your agents is still in use."
+        "Couldn't tell whether a Chrome window started for your Fonsos is still in use."
     );
     assert!(finding.evidence().is_empty());
     assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::None);
@@ -166,7 +166,7 @@ fn bypassed_machine_install_is_a_warning_with_the_reviewed_summary() {
     assert_eq!(finding.severity(), cortexkit_doctor::Severity::Warning);
     assert_eq!(
         finding.summary(),
-        "The Chrome set for your agents is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
+        "The Chrome set for your Fonsos is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
     );
     assert_eq!(
         finding.summary(),
