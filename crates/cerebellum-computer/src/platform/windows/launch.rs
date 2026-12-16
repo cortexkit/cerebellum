@@ -2,6 +2,7 @@
 //! to select a classic executable and verify the window it opens.
 //! The job check accepts any job; the supervisor's job forbids breakaway.
 
+mod daemon;
 mod inventory;
 mod reap;
 mod windows;

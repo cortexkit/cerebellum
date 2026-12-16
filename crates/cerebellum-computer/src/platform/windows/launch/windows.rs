@@ -10,7 +10,9 @@ use super::script_host;
 use crate::app_state::source::{
     InstalledApp, OpenAppBounds, OpenAppError, OpenedApp, WindowsLaunchGate, WindowsResumeFailure,
 };
-use crate::app_state::suspended_launch::{verify_child, SuspendedChild, SuspendedLaunch};
+use crate::app_state::suspended_launch::{
+    verify_child, ExitCleanup, SuspendedChild, SuspendedLaunch,
+};
 use crate::platform::ProcessGrant;
 use cerebellum_windows::{
     current_process_in_job, desk_note, desk_step, desktop_window_numbers, file_identity,
@@ -31,7 +33,7 @@ fn launch_error(error: std::io::Error) -> OpenAppError {
     }
 }
 
-fn may_start() -> bool {
+pub(super) fn may_start() -> bool {
     if !is_default_desktop() {
         desk_note!("launch.pre_create", "default desktop guard refused");
         return false;
@@ -54,7 +56,7 @@ fn may_start() -> bool {
     }
 }
 
-fn may_target(process: &RetainedProcessHandle) -> bool {
+pub(super) fn may_target(process: &RetainedProcessHandle) -> bool {
     process
         .token_facts()
         .is_some_and(|token| !token.elevated && token.integrity_rid <= 0x2000)
@@ -142,7 +144,9 @@ impl SuspendedChild for SuspendedProcess {
             _ => WindowsResumeFailure::NotResumed,
         })
     }
+}
 
+impl ExitCleanup for SuspendedProcess {
     fn terminate(&self) -> std::io::Result<()> {
         // Cleanup can run during unwind, so it must not enter the trace or probe.
         #[cfg(all(test, feature = "desk-probe", debug_assertions))]

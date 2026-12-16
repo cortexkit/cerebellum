@@ -1,5 +1,8 @@
-use crate::app_state::suspended_launch::{terminate_and_wait, EXIT_WAIT_MS};
+use super::daemon::SdkChild;
+use crate::app_state::daemon_launch::{DaemonReap, Reap};
+use crate::app_state::suspended_launch::{terminate_and_wait, ExitCleanup, EXIT_WAIT_MS};
 use cerebellum_windows::SuspendedProcess;
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,10 +18,40 @@ pub fn pending_reap_count() -> usize {
 #[derive(Default)]
 pub(super) struct ReapQueue(Mutex<State>);
 
-#[derive(Default)]
 struct State {
-    pending: Vec<SuspendedProcess>,
+    pending: Vec<Entry>,
     reserved: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            pending: Vec::with_capacity(MAX_PENDING),
+            reserved: 0,
+        }
+    }
+}
+
+enum Entry {
+    InJob(SuspendedProcess),
+    #[allow(dead_code)] // Not yet reachable from open_app.
+    Daemon(DaemonReap<SdkChild>),
+}
+
+impl ExitCleanup for Entry {
+    fn terminate(&self) -> io::Result<()> {
+        match self {
+            Self::InJob(child) => child.terminate(),
+            Self::Daemon(child) => child.terminate(),
+        }
+    }
+
+    fn wait_for_exit(&mut self, timeout_ms: u32) -> io::Result<bool> {
+        match self {
+            Self::InJob(child) => ExitCleanup::wait_for_exit(child, timeout_ms),
+            Self::Daemon(child) => child.wait_for_exit(timeout_ms),
+        }
+    }
 }
 
 impl ReapQueue {
@@ -31,7 +64,7 @@ impl ReapQueue {
         self.state()
             .pending
             .iter()
-            .any(|child| child.process().pid() == pid)
+            .any(|entry| matches!(entry, Entry::InJob(child) if child.process().pid() == pid))
     }
 
     pub(super) fn reserve(&self) -> Option<ReapSlot<'_>> {
@@ -70,12 +103,22 @@ impl Drop for ReapQueue {
 pub(super) struct ReapSlot<'a>(Option<&'a ReapQueue>);
 
 impl ReapSlot<'_> {
-    pub(super) fn retain(mut self, child: SuspendedProcess) {
+    pub(super) fn retain(self, child: SuspendedProcess) {
+        self.push(Entry::InJob(child));
+    }
+
+    fn push(mut self, entry: Entry) {
         let mut state = self.0.unwrap().state();
-        state.pending.push(child);
+        state.pending.push(entry);
         state.reserved -= 1;
         self.0 = None;
         PENDING.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Reap<SdkChild> for ReapSlot<'_> {
+    fn retain(self, child: DaemonReap<SdkChild>) {
+        self.push(Entry::Daemon(child));
     }
 }
 
