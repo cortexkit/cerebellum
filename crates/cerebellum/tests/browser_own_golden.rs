@@ -136,7 +136,7 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
                 &facts.identity.conversation_key,
                 facts.identity.profile_disposition,
                 &config,
-                planes.lease_clock.as_ref(),
+                planes.lease_clock().as_ref(),
                 Box::new(Process),
                 Box::new(Cleanup),
             )
@@ -144,7 +144,7 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
         planes.browser = Arc::new(
             cerebellum::browser::BrowserPlane::with_session_gate(
                 planes.sessions.clone(),
-                planes.lease_clock.clone(),
+                planes.lease_clock().clone(),
                 1000,
             )
             .with_grants_installed(cerebellum::authorization::GrantStore::new([

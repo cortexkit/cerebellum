@@ -1544,7 +1544,7 @@ async fn wire_click_without_a_covering_grant_dispatches_no_input() {
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config().navigation_settle_deadline_ms,
         )
         .with_grants_installed(GrantStore::new([ActionGrant::new(
@@ -1870,7 +1870,7 @@ fn planes_with_installed_grants(
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config().navigation_settle_deadline_ms,
         )
         .with_grants_installed(GrantStore::new(grants)),
@@ -2051,7 +2051,7 @@ async fn wire_click_names_an_undisclosed_target_hazard_before_input() {
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config().navigation_settle_deadline_ms,
         )
         .with_grants_installed(GrantStore::new([ActionGrant::new(
@@ -2285,7 +2285,7 @@ async fn operation_authority_refusal_precedes_parameter_validation_and_effects()
     assert_eq!(
         planes.sessions.status(
             "test-session",
-            planes.lease_clock.as_ref(),
+            planes.lease_clock().as_ref(),
             std::time::SystemTime::UNIX_EPOCH,
         )["outcome"],
         "no_session"
@@ -2722,7 +2722,7 @@ async fn absent_browser_config_uses_the_route_level_unknown_method_envelope() {
     assert_eq!(
         planes.sessions.status(
             "test-session",
-            planes.lease_clock.as_ref(),
+            planes.lease_clock().as_ref(),
             std::time::SystemTime::UNIX_EPOCH,
         )["outcome"],
         "no_session"
@@ -3223,7 +3223,7 @@ async fn present_that_cannot_front_is_refused_not_presented() {
             .sessions
             .human_in_control(
                 &route_identity().conversation_key,
-                planes.lease_clock.as_ref()
+                planes.lease_clock().as_ref()
             )
             .is_none(),
         "a failed front must not hand control away"
@@ -4598,7 +4598,7 @@ async fn click_link(scenario: ClickScenario, granted_origins: &[&str]) -> (Plane
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config.navigation_settle_deadline_ms,
         )
         .with_grants_installed(GrantStore::new([ActionGrant::new(
@@ -5262,7 +5262,7 @@ async fn actuation_planes() -> (Planes, CommittedPage, Arc<Mutex<Vec<String>>>) 
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config.navigation_settle_deadline_ms,
         )
         .with_result_schema_enforcement(
@@ -8683,7 +8683,7 @@ mod resource_busy_wire {
         planes.browser = Arc::new(
             BrowserPlane::with_session_gate(
                 planes.sessions.clone(),
-                Arc::clone(&planes.lease_clock),
+                Arc::clone(planes.lease_clock()),
                 100,
             )
             .with_result_schema_enforcement(
@@ -10029,8 +10029,9 @@ async fn type_fixture(page: TypePage) -> (Planes, CommittedPage, Arc<Mutex<Vec<S
         commands: commands.clone(),
         typing: Some(page),
     }));
+    let clock = planes.lease_clock().clone();
     planes.browser = Arc::new(
-        BrowserPlane::with_session_gate(planes.sessions.clone(), planes.lease_clock.clone(), 3_000)
+        BrowserPlane::with_session_gate(planes.sessions.clone(), clock, 3_000)
             .with_result_schema_enforcement(
                 cerebellum::computer_capability::ResultSchemaEnforcement::Withhold,
             )
@@ -10554,7 +10555,7 @@ async fn navigate_unanswered(method: &'static str, code: &str, sent: bool) {
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            planes.lease_clock.clone(),
+            planes.lease_clock().clone(),
             cfg.navigation_settle_deadline_ms,
         )
         .with_result_schema_enforcement(

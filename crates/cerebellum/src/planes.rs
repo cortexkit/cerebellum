@@ -1,6 +1,11 @@
 use super::*;
 
 impl Planes {
+    /// Share the clock used by existing leases without replacing its epoch.
+    pub fn lease_clock(&self) -> &Arc<cerebellum_core::clock::SystemClock> {
+        &self.lease_clock
+    }
+
     pub(crate) fn approval_settings(&self) -> settings::ApprovalSettings {
         *self
             .approvals
