@@ -135,6 +135,8 @@ pub(crate) struct ConstructionHooks {
     pub(crate) open_windows_launch: Option<OpenWindowsForTest>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) automatic: Option<crate::browser_launch_service::AutomaticHooks>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) capture_env: Option<login_capture::CaptureEnv>,
 }
 
 pub(crate) struct BrowserConstruction {
@@ -149,6 +151,8 @@ pub(crate) struct BrowserConstruction {
     service: Option<Arc<ProductionLaunchService>>,
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     automatic_hooks: Option<crate::browser_launch_service::AutomaticHooks>,
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    capture_env: Option<login_capture::CaptureEnv>,
 }
 
 pub(crate) fn construct(
@@ -248,6 +252,11 @@ pub(crate) fn construct(
         })
     });
 
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    let ConstructionHooks {
+        automatic,
+        capture_env,
+    } = hooks.unwrap_or_default();
     BrowserConstruction {
         choice,
         config,
@@ -260,12 +269,18 @@ pub(crate) fn construct(
         ))]
         service,
         #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-        automatic_hooks: hooks.and_then(|hooks| hooks.automatic),
+        automatic_hooks: automatic,
+        #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+        capture_env,
     }
 }
 
 impl BrowserConstruction {
     pub(crate) fn capture(&self) -> Arc<login_capture::CaptureModule> {
+        #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+        if let Some(env) = &self.capture_env {
+            return Arc::new(login_capture::CaptureModule::new(env.clone()));
+        }
         let deadline = self
             .config
             .as_ref()
@@ -288,13 +303,14 @@ impl BrowserConstruction {
     ) -> Option<Arc<dyn BrowserSessionLauncher>> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         return self.service.as_ref().map(|service| {
-            capture.set_launcher(service.clone());
-            Arc::new(crate::browser_launch_service::ChosenLaunchService {
+            let chosen = Arc::new(crate::browser_launch_service::ChosenLaunchService {
                 service: service.clone(),
                 choice: self.choice.clone(),
                 #[cfg(test)]
                 hooks: self.automatic_hooks.clone(),
-            }) as Arc<dyn BrowserSessionLauncher>
+            });
+            capture.set_launcher(chosen.clone());
+            chosen as Arc<dyn BrowserSessionLauncher>
         });
         #[cfg(all(windows, windows_agent_browser_reviewed))]
         return self.service.as_ref().map(|service| {

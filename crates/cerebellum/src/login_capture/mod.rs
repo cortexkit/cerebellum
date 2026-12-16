@@ -40,6 +40,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "../browser_launch_service/capture_scratch.rs"]
+mod scratch;
+use scratch::{capture_cleanup_remedy, delete_recording, ResidueCause, RETAINED_SCRATCH_REMEDY};
+
 use cerebellum_core::identity::AcceptedBindFacts;
 use serde_json::{json, Map, Value};
 
@@ -657,6 +661,14 @@ pub struct CaptureLaunchRefusal {
     pub stage: String,
 }
 
+/// Internal disposal decision; the refusal's stage is only for reporting.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CaptureScratch {
+    Dispose,
+    Retain,
+}
+
 /// Launches a capture browser into a proven placement.
 #[cfg_attr(
     all(windows, windows_agent_browser_reviewed),
@@ -690,6 +702,23 @@ pub trait CaptureLauncher: Send + Sync {
         launch_attempt_id: &str,
         placement: &CapturePlacement,
     ) -> Result<Box<dyn CaptureBrowser>, CaptureLaunchRefusal>;
+
+    #[doc(hidden)]
+    fn launch_capture_cancellable(
+        &self,
+        accepted: &AcceptedBindFacts,
+        launch_attempt_id: &str,
+        placement: &CapturePlacement,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn CaptureBrowser>, (CaptureLaunchRefusal, CaptureScratch)> {
+        self.launch_capture(accepted, launch_attempt_id, placement)
+            .map_err(|refusal| (refusal, CaptureScratch::Dispose))
+    }
+
+    #[doc(hidden)]
+    fn scratch_on_unproven_cleanup(&self) -> CaptureScratch {
+        CaptureScratch::Dispose
+    }
 }
 
 /// Where one capture's throwaway profile lives, constructed only here and only
@@ -911,6 +940,7 @@ fn set_private_dir_permissions(_path: &Path) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Host facts and seams a capture runs against.
+#[cfg_attr(test, derive(Clone))]
 pub struct CaptureEnv {
     /// Whether this platform's placement proof exists. macOS only today.
     pub platform_supported: bool,
@@ -970,7 +1000,7 @@ pub struct CaptureModule {
     in_progress: Arc<Mutex<bool>>,
     /// Paths whose deletion failed, with the error kind. The residue refusal
     /// names the path from disk; this adds why the module could not remove it.
-    failed_deletions: Arc<Mutex<BTreeMap<PathBuf, String>>>,
+    failed_deletions: Mutex<BTreeMap<PathBuf, ResidueCause>>,
     #[cfg(test)]
     journal_finalization: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
@@ -1058,11 +1088,6 @@ impl Drop for InProgress {
     }
 }
 
-/// What the throwaway profile's disposal found.
-struct Disposal {
-    deleted: bool,
-}
-
 impl CaptureModule {
     pub fn new(env: CaptureEnv) -> Self {
         Self {
@@ -1070,7 +1095,7 @@ impl CaptureModule {
             launcher: Mutex::new(None),
             vault: Mutex::new(None),
             in_progress: Arc::new(Mutex::new(false)),
-            failed_deletions: Arc::new(Mutex::new(BTreeMap::new())),
+            failed_deletions: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             journal_finalization: Mutex::new(None),
             #[cfg(test)]
@@ -1497,46 +1522,50 @@ impl CaptureModule {
         let accepted = call.accepted.clone();
         let launch_placement = placement.clone();
         if consent_desk.begin_execution(&consent_ref).is_err() {
-            let disposal = self.dispose(None, &placement).await;
+            let disposal = self
+                .dispose(None, &placement, CaptureScratch::Dispose)
+                .await;
             return record.with_deletion(disposal.deleted).refused("consent_unavailable", json!({"reason":"grant_store_unavailable", "remedy":"The consent registry could not be saved; retry when storage is available."}));
         }
+        let invocation = crate::grant_enforcement::current_invocation();
+        let unproven_cleanup = launcher.scratch_on_unproven_cleanup();
         let launched = tokio::task::spawn_blocking(move || {
             // The Windows session can change while the person answers the card.
             #[cfg(all(windows, windows_agent_browser_reviewed))]
-            launcher.preflight_capture()?;
+            launcher.preflight_capture().map_err(|refusal| (refusal, CaptureScratch::Dispose))?;
             launcher
-                .launch_capture(
+                .launch_capture_cancellable(
                     &accepted,
                     &format!("capture-{capture_id}"),
                     &launch_placement,
+                    &|| invocation.as_ref().is_some_and(|guard| guard.check().is_err()),
                 )
-                .map_err(|refusal| json!({"stage": refusal.stage, "remedy": "fix the browser launch named by stage, then retry"}))
+                .map_err(|(refusal, scratch)| (json!({"stage": refusal.stage, "remedy": "fix the browser launch named by stage, then retry"}), scratch))
         })
-        .await;
+        .await
+        .unwrap_or_else(|_| {
+            Err((
+                json!({"stage": "launch_task", "remedy": "retry the capture"}),
+                unproven_cleanup,
+            ))
+        });
         let browser = match launched {
-            Ok(Ok(browser)) => browser,
-            Ok(Err(refusal)) => {
-                let disposal = self.dispose(None, &placement).await;
+            Ok(browser) => browser,
+            Err((mut refusal, scratch)) => {
+                let disposal = self.dispose(None, &placement, scratch).await;
+                if disposal.retained {
+                    refusal["remedy"] = json!(RETAINED_SCRATCH_REMEDY);
+                }
                 return record
                     .with_deletion(disposal.deleted)
                     .refused("capture_launch_failed", refusal);
             }
-            Err(_) => {
-                let disposal = self.dispose(None, &placement).await;
-                return record.with_deletion(disposal.deleted).refused(
-                    "capture_launch_failed",
-                    json!({"stage": "launch_task", "remedy": "retry the capture"}),
-                );
-            }
         };
-        // The launch runs on the blocking pool and cannot see a Cancel that
-        // arrives while it starts the browser. Nothing has been shown to the
-        // person yet, so a call cancelled meanwhile ends here.
+        let dispose = |browser| self.dispose(browser, &placement, unproven_cleanup);
+        // A caller can cancel after the launcher has already returned a ready
+        // browser. Close it before showing anything to the person.
         if (call.cancelled)() {
-            let disposal = self.dispose(Some(browser), &placement).await;
-            return record
-                .with_deletion(disposal.deleted)
-                .ended("cancelled", None);
+            return record.after_capture_cancellation(dispose(Some(browser)).await);
         }
 
         let (browser, end) = self
@@ -1545,7 +1574,7 @@ impl CaptureModule {
         let end = match end {
             Ok(end) => end,
             Err(error) => {
-                let disposal = self.dispose(browser, &placement).await;
+                let disposal = dispose(browser).await;
                 return record
                     .with_deletion(disposal.deleted)
                     .refused("capture_launch_failed", error.refusal());
@@ -1558,7 +1587,10 @@ impl CaptureModule {
             HandoffEnd::Cancelled => Some(("cancelled", None)),
         };
         if let Some((word, unverified)) = outcome_word {
-            let disposal = self.dispose(browser, &placement).await;
+            let disposal = dispose(browser).await;
+            if word == "cancelled" {
+                return record.after_capture_cancellation(disposal);
+            }
             let record = record.with_deletion(disposal.deleted);
             return match unverified {
                 None => record.ended(word, None),
@@ -1567,7 +1599,7 @@ impl CaptureModule {
         }
 
         let Some(browser) = browser else {
-            let disposal = self.dispose(None, &placement).await;
+            let disposal = dispose(None).await;
             return record.with_deletion(disposal.deleted).refused(
                 "capture_launch_failed",
                 json!({"stage": "handoff_poll", "remedy": "retry the capture"}),
@@ -1583,21 +1615,21 @@ impl CaptureModule {
         let header = match header {
             Some(Ok(Ok(header))) => header,
             Some(Ok(Err(CookieHeaderError::Empty))) => {
-                let disposal = self.dispose(browser, &placement).await;
+                let disposal = dispose(browser).await;
                 return record.with_deletion(disposal.deleted).refused(
                     "capture_no_cookies_for_url",
                     json!({"url": request.fetch_url, "remedy": "check fetch_url is the URL the holder requests after login, then capture again"}),
                 );
             }
             Some(Ok(Err(CookieHeaderError::Unusable))) => {
-                let disposal = self.dispose(browser, &placement).await;
+                let disposal = dispose(browser).await;
                 return record.with_deletion(disposal.deleted).refused(
                     "capture_header_unusable",
                     json!({"url": request.fetch_url, "remedy": "this site's cookies cannot be carried as one request header"}),
                 );
             }
             Some(Err(CaptureDriveError)) | None => {
-                let disposal = self.dispose(browser, &placement).await;
+                let disposal = dispose(browser).await;
                 return record.with_deletion(disposal.deleted).refused(
                     "capture_launch_failed",
                     json!({"stage": "cookie_read", "remedy": "retry the capture"}),
@@ -1606,10 +1638,7 @@ impl CaptureModule {
         };
         if (call.cancelled)() {
             drop(header);
-            let disposal = self.dispose(browser, &placement).await;
-            return record
-                .with_deletion(disposal.deleted)
-                .ended("cancelled", None);
+            return record.after_capture_cancellation(dispose(browser).await);
         }
 
         // The header moves into the request bytes and is wiped there as soon
@@ -1626,7 +1655,7 @@ impl CaptureModule {
         // second copy of the session may exist. Ordinary request cancellation
         // from here changes nothing; exact scope end is checked at the deposit
         // boundary below, and the deposit has its own deadline.
-        let disposal = self.dispose(browser, &placement).await;
+        let disposal = dispose(browser).await;
         let record = record.with_deletion(disposal.deleted);
         let deposit_request = match deposit_request {
             Ok(deposit_request) => deposit_request,
@@ -1653,7 +1682,7 @@ impl CaptureModule {
                 "capture_profile_not_deleted",
                 json!({
                     "path": placement.profile_directory.display().to_string(),
-                    "remedy": capture_cleanup_remedy(registry_manages_profile, || format!("remove {}, then capture again", placement.profile_directory.display())),
+                    "remedy": if disposal.retained { RETAINED_SCRATCH_REMEDY.to_owned() } else { capture_cleanup_remedy(registry_manages_profile, || format!("remove {}, then capture again", placement.profile_directory.display())) },
                 }),
             );
         }
@@ -1673,38 +1702,6 @@ impl CaptureModule {
         )
         .await;
         record.deposited(bytes, end, self.env.deposit_deadline)
-    }
-
-    fn residue_refusal(&self, root: &Path) -> Option<Value> {
-        let residue = match self.env.fs.residue(root) {
-            Ok(residue) => residue,
-            Err(_) => {
-                return Some(json!({
-                    "path": root.display().to_string(),
-                    "reason": "capture_directory_unreadable",
-                    "remedy": capture_cleanup_remedy(self.env.fs.registry_manages_profile(), || format!("make {} readable or remove it, then retry", root.display())),
-                }))
-            }
-        };
-        let first = residue.into_iter().next()?;
-        let path = first.path.display().to_string();
-        let failure = self
-            .failed_deletions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&first.path)
-            .cloned();
-        let mut refusal = json!({
-            "path": path,
-            "remedy": capture_cleanup_remedy(self.env.fs.registry_manages_profile(), || format!("remove {path}, then retry the capture")),
-        });
-        if let (Some(failure), Some(object)) = (failure, refusal.as_object_mut()) {
-            object.insert(
-                "reason".into(),
-                Value::String(format!("deletion_failed:{failure}")),
-            );
-        }
-        Some(refusal)
     }
 
     /// Hand the window to the person and observe it until their session works.
@@ -1935,48 +1932,6 @@ impl CaptureModule {
             }
         }
     }
-
-    /// Close the browser and delete the throwaway profile. Runs on every exit
-    /// path that created the profile directory; a failed delete is recorded
-    /// and surfaces exactly like a failed file delete, as residue.
-    async fn dispose(
-        &self,
-        browser: Option<Box<dyn CaptureBrowser>>,
-        placement: &CapturePlacement,
-    ) -> Disposal {
-        if self.env.fs.registry_manages_profile() {
-            let deleted = match browser {
-                Some(browser) => matches!(
-                    on_browser(browser, |browser| browser.close()).await.1,
-                    Some(Ok(()))
-                ),
-                None => std::fs::symlink_metadata(&placement.profile_directory)
-                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
-            };
-            return Disposal { deleted };
-        }
-        if let Some(browser) = browser {
-            let _ = on_browser(browser, |browser| browser.close()).await;
-        }
-        let deleted = delete_recording(
-            &self.env.fs,
-            &self.failed_deletions,
-            &placement.profile_directory,
-            true,
-        );
-        Disposal { deleted }
-    }
-}
-
-fn capture_cleanup_remedy(
-    registry_manages_profile: bool,
-    otherwise: impl FnOnce() -> String,
-) -> String {
-    if registry_manages_profile {
-        "Close the sign-in browser window if it is still open. The leftover folder is removed automatically the next time Browser and Computer Use starts; do not delete it while that browser may still be using it.".into()
-    } else {
-        otherwise()
-    }
 }
 
 enum Poll {
@@ -2089,38 +2044,6 @@ where
     {
         Ok((browser, result)) => (Some(browser), Some(result)),
         Err(_) => (None, None),
-    }
-}
-
-/// Delete one path, recording a failure for the residue refusal. Returns
-/// whether the path is gone.
-fn delete_recording(
-    fs: &Arc<dyn CaptureFs>,
-    failures: &Arc<Mutex<BTreeMap<PathBuf, String>>>,
-    path: &Path,
-    is_dir: bool,
-) -> bool {
-    let result = if is_dir {
-        fs.remove_dir_all(path)
-    } else {
-        fs.remove_file(path)
-    };
-    let mut failures = failures
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match result {
-        Ok(()) => {
-            failures.remove(path);
-            true
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            failures.remove(path);
-            true
-        }
-        Err(error) => {
-            failures.insert(path.to_path_buf(), format!("{:?}", error.kind()));
-            false
-        }
     }
 }
 
@@ -2438,3 +2361,6 @@ pub mod test_support;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) use tests::run_approved_for_launch_test;

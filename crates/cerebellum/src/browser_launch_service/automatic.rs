@@ -1,9 +1,6 @@
 //! Own the Automatic deadline from discovery through the DevTools pipe handshake.
 
-use super::{
-    cleanup_before_spawn, map_readiness_error, PlatformReleasedChild, ProductionLaunchJournal,
-    SharedRollback,
-};
+use super::{map_readiness_error, PlatformReleasedChild, ProductionLaunchJournal, SharedRollback};
 use crate::browser_choice::{
     resolution::{ResolutionBudget, ResolutionFailure, ResolutionWorkers},
     BrowserProduct,
@@ -16,10 +13,10 @@ use crate::browser_launch::{
     LaunchJournalPort, PlatformLaunchError, ReleasedAttestedBrowser, VerifiedExecutableIdentity,
 };
 use crate::browser_launch_readiness::{
-    complete_pipe_handshake_until, AttestedReadinessError, HandshakeClock, LaunchReadinessError,
-    ReadinessCleanupStage, ReadyAttestedBrowser, UnixCdpPipe,
+    complete_pipe_handshake_until, AttestedReadinessError, FailedLaunchRollback, HandshakeClock,
+    LaunchReadinessError, ReadinessCleanupStage, ReadyAttestedBrowser, UnixCdpPipe,
 };
-use crate::browser_session::BrowserSessionTerminalOutcome;
+use crate::browser_session::{BrowserSessionTerminalOutcome, CleanupStage};
 use crate::BrowserConfig;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -110,6 +107,8 @@ pub(crate) struct Hooks {
     acquired: Option<std::sync::Arc<TestProfileObserver>>,
     #[cfg(target_os = "macos")]
     backup_query: Option<std::sync::Arc<ScriptedQuery>>,
+    #[cfg(target_os = "macos")]
+    before_backup_query: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     pub(crate) journal: Option<cerebellum_core::journal::InMemoryJournalStorage>,
 }
 
@@ -186,6 +185,13 @@ impl<'a> Attempt<'a> {
             .and_then(|hooks| hooks.backup_query.as_deref())
             .map_or(query, |scripted| scripted);
 
+        #[cfg(test)]
+        if let Some(before_query) = self
+            .hooks
+            .and_then(|hooks| hooks.before_backup_query.as_ref())
+        {
+            before_query();
+        }
         self.check()?;
         let directory = CrashReportDirectory::create_bounded(
             query,
@@ -268,6 +274,16 @@ impl<'a> Attempt<'a> {
     }
 }
 
+pub(super) trait LaunchRollback: FailedLaunchRollback {
+    fn after_reap(&mut self) -> Result<(), CleanupStage>;
+}
+
+impl LaunchRollback for SharedRollback {
+    fn after_reap(&mut self) -> Result<(), CleanupStage> {
+        SharedRollback::after_reap(self)
+    }
+}
+
 impl Attempt<'_> {
     pub(super) fn start(
         &self,
@@ -276,7 +292,7 @@ impl Attempt<'_> {
         request: &AttestedLaunchRequest,
         fds: ChildFds,
         pipe: UnixCdpPipe,
-        rollback: &mut SharedRollback,
+        rollback: &mut impl LaunchRollback,
     ) -> Result<ReadyAttestedBrowser<PlatformReleasedChild, UnixCdpPipe>, Value> {
         let refusal = Cell::new(None);
         let spawn_failure = Cell::new(None);
@@ -386,21 +402,22 @@ fn journal_failure() -> Value {
 fn settle_cancelled_or_unreleased(
     journal: &mut ProductionLaunchJournal,
     request: &AttestedLaunchRequest,
-    rollback: &mut SharedRollback,
+    rollback: &mut impl LaunchRollback,
     refusal: Refusal,
 ) -> Value {
-    let reply = cleanup_before_spawn(rollback.clone(), refusal.as_json());
-    if reply["outcome"] != "cleanup_failure"
-        && journal
-            .finalize_session(
-                &request.launch_attempt_id,
-                BrowserSessionTerminalOutcome::StartupIndeterminate,
-            )
-            .is_err()
+    if let Err(stage) = rollback.after_reap() {
+        return json!({"outcome": "cleanup_failure", "stage": stage.as_str()});
+    }
+    if journal
+        .finalize_session(
+            &request.launch_attempt_id,
+            BrowserSessionTerminalOutcome::StartupIndeterminate,
+        )
+        .is_err()
     {
         return journal_failure();
     }
-    reply
+    refusal.as_json()
 }
 
 struct AttemptClock<'a>(&'a Attempt<'a>);

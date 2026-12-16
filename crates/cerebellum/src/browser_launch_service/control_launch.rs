@@ -149,10 +149,7 @@ impl ProductionLaunchService {
         let (environment, crash_reports) = match prepare_launch_environment(
             &profile_directory,
             #[cfg(target_os = "macos")]
-            match &executable {
-                Executable::Explicit { .. } => None,
-                Executable::Automatic { attempt, .. } => Some(attempt),
-            },
+            executable.attempt(),
         ) {
             Ok(prepared) => prepared,
             Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
@@ -310,7 +307,7 @@ pub(super) fn prepare_launch_environment(
     Ok((browser_launch_environment(profile_directory), None))
 }
 
-enum Executable<'a> {
+pub(super) enum Executable<'a> {
     Explicit {
         path: &'a Path,
         expected_identity: crate::browser_launch::VerifiedExecutableIdentity,
@@ -323,7 +320,15 @@ enum Executable<'a> {
 }
 
 impl Executable<'_> {
-    fn evidence(
+    #[cfg(target_os = "macos")]
+    pub(super) fn attempt(&self) -> Option<&automatic::Attempt<'_>> {
+        match self {
+            Self::Explicit { .. } => None,
+            Self::Automatic { attempt, .. } => Some(attempt),
+        }
+    }
+
+    pub(super) fn evidence(
         &self,
     ) -> (
         &Path,

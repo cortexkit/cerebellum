@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 mod boundaries;
+mod capture_and_navigate;
 
 // Resolution permits are process-wide. These tests deliberately leave one
 // reader blocked, so do not compete for its second permit with each other.
@@ -47,6 +48,7 @@ struct FixtureExecutable {
     identity: VerifiedExecutableIdentity,
     expire_on_release: Option<Arc<AtomicU64>>,
     dropped: Option<tokio::sync::oneshot::Sender<()>>,
+    fixture_with_navigation: bool,
 }
 
 impl FixtureExecutable {
@@ -65,6 +67,7 @@ impl FixtureExecutable {
             identity,
             expire_on_release: None,
             dropped: None,
+            fixture_with_navigation: false,
         }
     }
 }
@@ -84,7 +87,11 @@ type FixtureChild = cerebellum_macos::BarredChild;
 
 impl VerifiedLauncher for FixtureExecutable {
     fn path(&self) -> &Path {
-        Path::new("/bin/sh")
+        Path::new(if self.fixture_with_navigation {
+            crate::test_browser::CDP_FIXTURE_PATH
+        } else {
+            "/bin/sh"
+        })
     }
 
     fn identity(&self) -> &VerifiedExecutableIdentity {
@@ -102,6 +109,7 @@ impl VerifiedLauncher for FixtureExecutable {
         _: ResolutionBudget,
     ) -> Result<Box<dyn VerifiedChild + '_>, AttestedLaunchError> {
         assert_eq!(request.executable, self.path());
+        assert_eq!(&request.verified_executable_identity, self.identity());
         assert_eq!(
             request.pre_spawn_identity_verification,
             crate::browser_launch::PreSpawnIdentityVerification::Established
@@ -116,17 +124,27 @@ impl VerifiedLauncher for FixtureExecutable {
         ];
         // A shell with only builtins answers the DevTools handshake. Keep the
         // platform's suspended spawn, generation, release and reap unchanged.
-        #[cfg(target_os = "linux")]
-        let child = cerebellum_linux::spawn_barred(
-            Path::new("/bin/sh"),
-            &args,
-            &[],
-            fds.command,
-            fds.response,
-        );
-        #[cfg(target_os = "macos")]
-        let child =
-            crate::test_browser::spawn_for_test(self.path(), &args, &[], fds.command, fds.response);
+        let child = if self.fixture_with_navigation {
+            crate::test_browser::spawn_cdp_fixture(fds.command, fds.response)
+        } else {
+            #[cfg(target_os = "linux")]
+            let child = cerebellum_linux::spawn_barred(
+                Path::new("/bin/sh"),
+                &args,
+                &[],
+                fds.command,
+                fds.response,
+            );
+            #[cfg(target_os = "macos")]
+            let child = crate::test_browser::spawn_for_test(
+                Path::new("/bin/sh"),
+                &args,
+                &[],
+                fds.command,
+                fds.response,
+            );
+            child
+        };
         let child =
             child.unwrap_or_else(|error| panic!("start suspended shell fixture: {error:?}"));
         Ok(Box::new(FixtureBarred {
@@ -189,6 +207,13 @@ impl VerifiedChild for FixtureBarred<'_> {
 }
 
 fn plane(hooks: Hooks) -> Planes {
+    plane_with_hooks(ConstructionHooks {
+        automatic: Some(hooks),
+        ..ConstructionHooks::default()
+    })
+}
+
+fn plane_with_hooks(hooks: ConstructionHooks) -> Planes {
     Planes::with_browser_state_impl(
         Arc::new(HealthState::new()),
         JournalPersistence::Isolated,
@@ -199,9 +224,7 @@ fn plane(hooks: Hooks) -> Planes {
             choice: BrowserChoice::Automatic {
                 product: BrowserProduct::ChromeStable,
             },
-            hooks: Some(ConstructionHooks {
-                automatic: Some(hooks),
-            }),
+            hooks: Some(hooks),
         },
     )
 }

@@ -126,6 +126,7 @@ pub(crate) struct FakeFs {
     pub(crate) undeletable: Mutex<BTreeSet<PathBuf>>,
     /// Every directory removal fails.
     pub(crate) directories_undeletable: AtomicBool,
+    pub(crate) profile_delete_attempts: AtomicUsize,
     /// Held inside each directory removal, so a test can see whether anything
     /// raced past it.
     pub(crate) removal_delay: Mutex<Duration>,
@@ -138,6 +139,7 @@ impl FakeFs {
             events,
             undeletable: Mutex::new(BTreeSet::new()),
             directories_undeletable: AtomicBool::new(false),
+            profile_delete_attempts: AtomicUsize::new(0),
             removal_delay: Mutex::new(Duration::ZERO),
         }
     }
@@ -229,6 +231,7 @@ impl CaptureFs for FakeFs {
     }
 
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.profile_delete_attempts.fetch_add(1, Ordering::SeqCst);
         let delay = *self.removal_delay.lock().unwrap();
         if !delay.is_zero() {
             std::thread::sleep(delay);

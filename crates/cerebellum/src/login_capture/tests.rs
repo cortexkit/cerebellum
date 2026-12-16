@@ -179,6 +179,32 @@ async fn capture_cancelling(
     capture_with(fixture, request, &answer.script(), true, cancelled).await
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn run_approved_for_launch_test(
+    module: &CaptureModule,
+    accepted: &AcceptedBindFacts,
+    cancelled: impl Fn() -> bool,
+) -> CaptureOutcome {
+    let request = CaptureRequest {
+        credential_domain: "example.test".into(),
+        account: "fixture".into(),
+        fetch_url: "https://example.test/fixture".into(),
+        login_url: "https://example.test/fixture".into(),
+    };
+    let grants = Arc::new(ComputerGrants::in_memory());
+    module
+        .run(
+            &request,
+            CaptureCall {
+                accepted,
+                grants: &grants,
+                consent: consent(&allow().script(), &request, true),
+                cancelled,
+            },
+        )
+        .await
+}
+
 async fn capture_with(
     fixture: &Fixture,
     request: &CaptureRequest,
@@ -953,11 +979,15 @@ async fn a_call_without_consent_admission_is_refused_without_asking() {
     let fixture = fixture();
     let script = allow().script();
     let (outcome, question) = capture_with(&fixture, &ollama(), &script, false, || false).await;
-    assert_eq!(outcome.reply["outcome"], "consent_unavailable");
-    assert_eq!(outcome.reply["detail"]["reason"], "no_agent_session");
     assert_eq!(
-        outcome.reply["detail"]["remedy"],
-        "call from the agent session that needs the permission; it can raise the card"
+        outcome.reply,
+        json!({
+            "outcome": "consent_unavailable",
+            "detail": {
+                "reason": "no_agent_session",
+                "remedy": "call from the agent session that needs the permission; it can raise the card",
+            },
+        })
     );
     crate::browser::validate_browser_result(crate::management::CAPTURE_LOGIN, &outcome.reply)
         .unwrap();
@@ -2164,7 +2194,15 @@ async fn a_refused_launch_deletes_the_profile_directory() {
 async fn an_unsupported_platform_refuses_before_touching_anything() {
     let fixture = fixture_with(|env| env.platform_supported = false);
     let (outcome, question) = capture(&fixture, &ollama(), allow()).await;
-    assert_eq!(outcome.reply["outcome"], "capture_unsupported_on_platform");
+    assert_eq!(
+        outcome.reply,
+        json!({
+            "outcome": "capture_unsupported_on_platform",
+            "remedy": "run the capture on macOS, the only platform whose backup exclusion this module can prove",
+        })
+    );
+    crate::browser::validate_browser_result(crate::management::CAPTURE_LOGIN, &outcome.reply)
+        .unwrap();
     assert!(question.is_none());
     assert!(fixture.fs.contents().is_empty());
     assert!(!fixture.events.contains_prefix("tmutil"));
