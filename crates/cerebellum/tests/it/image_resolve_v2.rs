@@ -950,12 +950,24 @@ async fn a_linked_run_can_resolve_its_heads_capture_but_not_the_reverse() {
         "op":"scope.describe", "status":"not_live",
         "daemon_incarnation":"test", "owner_synced":false, "owner_configured":true,
     });
+    // A configured owner that has not synced yet is asked about again; an
+    // owner reported as not configured is not, and its absence refuses this
+    // read without retiring the head's epoch, so the next resolve still
+    // succeeds.
+    let unconfigured_head = json!({
+        "op":"scope.describe", "status":"not_live",
+        "daemon_incarnation":"test", "owner_synced":false, "owner_configured":false,
+    });
     assert_unavailable(
         &wire
             .resolve(
                 33,
                 linked(&head_handle),
-                &[proofs[0].clone(), (head_scope.clone(), unsynced_head)],
+                &[
+                    proofs[0].clone(),
+                    (head_scope.clone(), unsynced_head),
+                    (head_scope.clone(), unconfigured_head),
+                ],
             )
             .await,
     );
