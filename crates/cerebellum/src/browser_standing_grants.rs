@@ -964,10 +964,19 @@ pub fn standing_browser_grant_covers(
 
 /// The registrable domain offered by a standing answer, only for public DNS
 /// names on HTTPS's default port. Conversation answers do not use this scope.
+///
+/// A fully qualified host with a trailing dot gets no domain: canonical
+/// origins keep the dot, the domain matcher compares hosts literally, and a
+/// dotless registrable domain would not cover the page that asked. Such an
+/// origin falls back to an exact-origin Always answer instead.
 pub fn domain_scope(origin: &str) -> Option<String> {
     let canonical = canonical_grant_origin(origin)?;
     let host = canonical.strip_prefix("https://")?;
-    if host.contains(':') || host.parse::<IpAddr>().is_ok() || !origin_is_public(&canonical) {
+    if host.contains(':')
+        || host.ends_with('.')
+        || host.parse::<IpAddr>().is_ok()
+        || !origin_is_public(&canonical)
+    {
         return None;
     }
     crate::public_suffix::registrable_domain(host)
@@ -1064,6 +1073,27 @@ mod tests {
             domain_scope("https://b.github.io"),
             Some("b.github.io".into())
         );
+    }
+
+    #[test]
+    fn trailing_dot_hosts_get_an_exact_origin_not_the_dotless_domain() {
+        let dotted = "https://shop.example.co.uk.";
+        assert_eq!(domain_scope(dotted), None);
+        assert_eq!(
+            always_subject(dotted.into()),
+            StandingSubject::Origin(dotted.into())
+        );
+        assert_eq!(
+            domain_scope("https://shop.example.co.uk"),
+            Some("example.co.uk".into())
+        );
+        assert!(!domain_covers("example.co.uk", dotted));
+        for unchanged in [
+            "https://shop.example.co.uk:8443",
+            "http://shop.example.co.uk",
+        ] {
+            assert_eq!(domain_scope(unchanged), None, "{unchanged}");
+        }
     }
 
     #[test]
