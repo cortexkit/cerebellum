@@ -1152,7 +1152,15 @@ fn module_output_report(path: &Path, wait: Duration) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured() {
-    let (mut daemon, connection) = start_live_daemon_with_browser(true, None).await;
+    let Some(home) = managed_settings::fenced_home(
+        "live_daemon_registers_the_browser_surface_when_a_browser_is_configured",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let (mut daemon, connection) = start_live_daemon_with_browser(true, Some(home)).await;
     let mut client = connect_client(&connection).await;
 
     let catalog = wait_for_cerebellum_catalog(&mut client).await;
@@ -1205,6 +1213,11 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
         12,
         "expected ten browser tools, the flat browser_use adapter, and ability_use: {registered:?}"
     );
+
+    // The catalog is static. A bind also requires the service to have
+    // accepted the managed settings, without starting Chrome.
+    managed_settings::record_phase("binding the browser route with a configured browser");
+    let _route = open_live_route(&mut client).await;
 
     // Close the client before the daemon and module guards are dropped so the
     // daemon can release the route deterministically.

@@ -270,6 +270,14 @@ mod macos_tests {
         // executable or in the per-user $TMPDIR can stall on the macOS runner.
         harden_test_image(&helper);
         harden_test_image(&launcher);
+        // Verify the new signature before timing the launcher's independent
+        // check. A cold validation on macOS can take longer than the launch.
+        let staged = bundle_code_signing_identity(&helper, crate::test_support::HANG_GUARD)
+            .expect("verify the newly signed helper before running the launcher");
+        assert!(staged.signed && staged.ad_hoc);
+        let staged_requirement = staged
+            .designated_requirement
+            .expect("signed helper requirement");
         // Preserve the nested libtest's panic if the launcher exits unsuccessfully.
         let diagnostics = image.0.join("launcher-output");
         let arguments = [
@@ -304,6 +312,11 @@ mod macos_tests {
             "hardened launcher fixture did not finish every case; launcher output: {}",
             fs::read_to_string(&diagnostics).unwrap_or_default(),
         );
+        assert_eq!(
+            fs::read_to_string(image.0.join("checked-helper")).unwrap(),
+            staged_requirement,
+            "the launcher must verify the same helper that staging signed"
+        );
     }
 
     #[tokio::test]
@@ -329,6 +342,7 @@ mod macos_tests {
             assert_fd3_case(&path, child, requirement.clone(), accepted).await;
             served.push(child);
         }
+        fs::write(directory.join("checked-helper"), requirement).unwrap();
         fs::write(directory.join(CASES_SERVED), served.join("\n")).unwrap();
     }
 
