@@ -72,11 +72,17 @@ fn text<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 }
 
 /// What happened, for outcomes that say more than "it worked". `None` for a
-/// plain success, which needs no line at all.
+/// plain success, which needs no line at all, and for a refusal whose remedy
+/// already says what was observed.
 fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
     use crate::browser_choice::launch::{OFF_MESSAGE, STABLE_ABSENT_MESSAGE, UNVERIFIED_MESSAGE};
 
     let target = text(object, "target");
+    let reason = text(object, "reason").or_else(|| {
+        object
+            .get("detail")
+            .and_then(|detail| text_of(detail, "reason"))
+    });
     Some(match code {
         "ok" | "completed" | "ready" => return None,
         "identity_unverifiable" | "executable_identity_mismatch" => UNVERIFIED_MESSAGE.into(),
@@ -84,6 +90,22 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
             Some(reason @ (OFF_MESSAGE | STABLE_ABSENT_MESSAGE | UNVERIFIED_MESSAGE)) => reason.into(),
             _ => "Executable missing.".into(),
         },
+        // Keep the code for programs. A failed focus check doesn't tell us
+        // whether the field is secure.
+        "secure_field_refused" if reason == Some("focus_unreadable") => {
+            "Could not check the focused field.".into()
+        }
+        // These person checks saw a focus, window or value change, or input
+        // while the app was in front, none of which shows who caused it. The
+        // remedy names what was seen, so no line blames the person.
+        "state_changed_by_person"
+            if matches!(
+                reason,
+                Some("focus_changed" | "window_changed" | "input_seen" | "readback_mismatch")
+            ) && text(object, "remedy").is_some_and(|remedy| !remedy.trim().is_empty()) =>
+        {
+            return None
+        }
         "consent_pending" => match text(object, "ask_id") {
             Some(ask) => format!("Waiting for the person to answer a consent question (ask_id {ask})."),
             None => "Waiting for the person to answer a consent question.".into(),
@@ -742,10 +764,15 @@ pub(super) fn facts(
     if let Some(unavailable) = object.get("image_unavailable") {
         if let Some(reason) = text_of(unavailable, "reason") {
             let detail = unavailable.get("detail");
-            let bound_ms = detail.and_then(|detail| detail["bound_ms"].as_u64());
-            lines.push(image_unavailable_line(reason, bound_ms));
+            lines.push(image_unavailable_line(reason, detail));
             if let Some(detail) = detail {
-                if let Some(stage) = text_of(detail, "stage") {
+                // The before- and after-capture stages are already in the line
+                // above. Their codes say `covered` even when visibility was
+                // only unreadable, so they are left to the structured copy.
+                let stage = text_of(detail, "stage").filter(|stage| {
+                    !matches!(*stage, "covered_before_capture" | "covered_after_capture")
+                });
+                if let Some(stage) = stage {
                     lines.push(match text_of(detail, "prepare_error") {
                         Some(kind) => format!("Image withholding stage: {stage} ({kind})."),
                         None => format!("Image withholding stage: {stage}."),
@@ -952,10 +979,42 @@ fn refusal_lines(object: &Map<String, Value>, code: &str, lines: &mut Vec<String
     }
 }
 
-/// The fronting limit is per call, not a quota. Name it only when the read
-/// reports the limit it used.
-fn image_unavailable_line(reason: &str, bound_ms: Option<u64>) -> String {
+/// Why the picture is missing, in words. The fronting limit is per call, not
+/// a quota, and is named only when the read reports the limit it used.
+///
+/// `window_covered_may_be_stale` is the code for every picture that could not
+/// be shown to match the window as it is now. A cover is only one way that
+/// happens (the check can also be unreadable, or fail to prepare), so the
+/// line names the check that failed, and when it ran, never a cover.
+fn image_unavailable_line(reason: &str, detail: Option<&Value>) -> String {
+    let stage = detail.and_then(|detail| text_of(detail, "stage"));
+    if reason == "window_covered_may_be_stale" {
+        return match stage {
+            Some("covered_before_capture") => {
+                "No image: the check before capture could not confirm that the whole window was \
+                 visible, so no picture was taken."
+            }
+            Some("covered_after_capture") => {
+                "No image: the check after capture could not confirm that the whole window was \
+                 visible, so the picture was withheld."
+            }
+            Some("dock_witness") => {
+                "No image: the Dock check before capture failed, and the whole window could not \
+                 be confirmed visible, so no picture was taken."
+            }
+            Some("prepare_failed") => {
+                "No image: the visibility check could not be prepared before the app was brought \
+                 forward, so no picture was taken."
+            }
+            _ => {
+                "No image: the picture could not be confirmed to show the window as it is now, so \
+                 it was withheld."
+            }
+        }
+        .into();
+    }
     if reason == "fronting_bound_exceeded" {
+        let bound_ms = detail.and_then(|detail| detail["bound_ms"].as_u64());
         return match bound_ms {
             Some(bound) => format!(
                 "No image: the app took longer than {bound} ms to come to the front and be \
@@ -1064,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_image_explanation_preserves_reason_and_names_the_withholding_stage() {
+    fn stale_image_explanation_names_the_failed_check_and_the_withholding_stage() {
         let lines = fact_lines(json!({
             "outcome": "completed",
             "image_unavailable": {
@@ -1072,7 +1131,14 @@ mod tests {
                 "detail": {"stage": "prepare_failed", "prepare_error": "dock_capture_lookup"}
             }
         }));
-        assert!(lines.contains(&"No image: window covered may be stale.".into()));
+        assert!(
+            lines.contains(
+                &"No image: the visibility check could not be prepared before the app was \
+                  brought forward, so no picture was taken."
+                    .into()
+            ),
+            "{lines:#?}"
+        );
         assert!(lines
             .contains(&"Image withholding stage: prepare_failed (dock_capture_lookup).".into()));
     }
