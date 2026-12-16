@@ -29,7 +29,7 @@ Other modules it works with:
 
 ### Let an agent browse in its own browser
 
-1. Set the browser program in Settings (see `/browser/executable_path` below). On Windows it finds Chrome in the standard install locations by itself.
+1. In Settings, choose **Automatic** under **Agent browser** and restart Browser and Computer Use if you changed the setting. Install Google Chrome Stable if it isn't already installed.
 2. Ask the agent to do something on a site. When it needs your approval for that site, an approval card appears in the CortexKit apps.
 3. Choose how long the approval lasts, or decline.
 
@@ -106,13 +106,13 @@ Platform availability:
 | | Agent's own browser | Your Chrome | Desktop apps |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Windows | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
+| Windows | Available in builds that record a completed review for the agent browser | Available in builds that record a completed review for personal Chrome tabs | Available in builds that record a completed review for Windows desktop apps |
 | Linux (X11) | Yes | Built; enabled when its security review key is bound | Partly; see below |
 | Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Partly; see below |
 
 Where the platforms differ:
 
-- **Agent's own browser.** On macOS and Linux you name the browser program and its expected identity in Settings. On macOS the identity is the program's code-signing identifier; on Linux it is the SHA-256 digest of the browser program file, so a Chrome update changes it. On Windows, Chrome is found in the standard install locations and must be signed by Google LLC.
+- **Agent's own browser.** On supported builds, Automatic finds and verifies Google Chrome Stable when the agent needs it.
 - **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Windows agent browser is enabled. It isn't available on Linux.
 - **Copying a sign-in from another browser on this computer** into the agent's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
@@ -237,7 +237,7 @@ An action starts posting when the dispatch worker begins its input sequence, aft
 
 ### `/browser/mode`
 
-**Agent browser.** Find and verify the stable version of Google Chrome when an agent needs a browser. Choose Automatic or Off. The default is Off, and changes apply after the module restarts.
+**Agent browser.** Choose **Automatic** to find and verify Google Chrome Stable when an agent needs a browser, or **Off** to disable the agent's own browser. Changes apply after the module restarts. The default is Off: existing installations without an explicit mode become Off at the first restart after upgrade. New installations are set to Automatic by setup. Off doesn't affect tabs you hand over from your own Chrome.
 
 ### `/browser/website_approval`
 
@@ -253,15 +253,15 @@ An action starts posting when the dispatch worker begins its input sequence, aft
 
 ### `/browser/executable_path`
 
-**Browser program.** The full path to the browser program the agent's own browser uses. Default empty. On macOS and Linux, leaving it empty turns the agent's own browser off, and a path also needs `/browser/expected_identity`. On Windows, leave it empty to search the standard Chrome install locations. Applies after a module restart. Setting a path turns the agent's own browser on, so it widens what agents can do.
+Hidden compatibility key. It is still validated in existing settings files but does not choose or enable the agent browser.
 
 ### `/browser/expected_identity`
 
-**Expected browser identity.** The identity the browser program must have before the agent starts it. On macOS it is the program's code-signing identifier; on Linux it is the SHA-256 digest of the browser program file, which changes when Chrome updates. Default empty; leave it empty when no browser program is set. Applies after a module restart. Changing it changes which program is trusted to run as the agent's browser, so treat a change as widening what agents can do.
+Hidden compatibility key. It is still validated in existing settings files but does not determine which browser is trusted.
 
 ### `/browser/expected_identity/windows_publisher`
 
-**Browser publisher.** On Windows, the publisher that must sign the browser program before the agent starts it. Default and only accepted value: `Google LLC`. Applies after a module restart. It can't widen what agents can do.
+Hidden compatibility key in Windows builds that record a completed security review for the agent browser. It is retained for settings validation only.
 
 ### `/browser/launch_handshake_deadline_ms`
 
@@ -296,21 +296,13 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 
 ### `ck doctor`
 
-`ck doctor` checks the browser settings and reports:
+On Windows builds that record a completed security review for the agent browser, `ck doctor` checks for leftover agent browser sessions regardless of mode. It checks installation permissions only when the user settings file says Automatic, even if an edit is still waiting for a restart. It doesn't start Chrome, report a missing installation, or edit settings. Possible findings:
 
-- On every platform: "The configured browser program is missing; reinstall Chrome or clear the browser program setting."
-- On Linux:
-  - "browser.expected_identity: required when browser.executable_path is set"
-  - "The agent browser is off: the Chrome it runs changed since it was pinned, usually by an update." `ck doctor` can fix this by trusting the Chrome program now installed, after you confirm, because that widens what is trusted.
-  - "The agent browser's pin changed; the fix is unavailable because the image or a parent folder is not root-owned or can be changed by your account."
-  - "The agent browser is pinned, not yet in use; the new pin applies after phone approval or a module restart, whichever this install needs."
-  - "The agent browser's applied identity is unknown; restart Cerebellum so it can identify the browser program."
-- On Windows:
-  - "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
-  - "Couldn't check whether programs running as you can change your Chrome install."
-  - "The Chrome set for your agents is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
-  - "A Chrome window started for your agents may still be open. Close it, or restart Browser and Computer Use."
-  - "Couldn't tell whether a Chrome window started for your agents is still in use."
+- "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
+- "Couldn't check whether programs running as you can change your Chrome install."
+- "The Chrome set for your agents is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
+- "A Chrome window started for your agents may still be open. Close it, or restart Browser and Computer Use."
+- "Couldn't tell whether a Chrome window started for your agents is still in use."
 
 `ck doctor` also checks that its program is installed and that it runs healthy.
 
@@ -328,7 +320,8 @@ When Cerebellum refuses to stage a catalog ability, the module's health report s
 - **No usable desktop session on Linux.** Desktop actions need an active desktop session that can be checked; use one.
 - **Typing, shortcuts or mouse takeover refused on Wayland.** Wayland doesn't allow them; the agent can still read, press and write into fields.
 - **Windows isn't signed in.** On Windows, the agent's browser can't start unless CortexKit runs in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.
-- **Chrome not found, or the agent's browser is off.** On macOS and Linux, set `/browser/executable_path` and `/browser/expected_identity`, then restart the module. If the program at that path is gone, reinstall Chrome or correct the path. On Linux, if Chrome updated, run `ck doctor` to trust the new version.
+- **The agent's browser is off.** Choose **Automatic** under **Agent browser** and restart Browser and Computer Use. Until the restart, browser status and agent actions use the earlier mode.
+- **Chrome not found or not verified.** Only Google Chrome Stable is supported. If only Beta or Unstable is installed, browser status is `not_installed` only when every Stable source was checked and confirmed absent. An unreadable Stable source gives `unverified` even if Beta or Unstable is present. `unsupported` means the build doesn't support the agent browser, not that Chrome is missing. Checking browser status does not start Chrome.
 - **The extension isn't connected.** Load the CortexKit Chrome extension, run `ck-cerebellum-native-host --register`, and make sure Chrome is running.
 - **The extension is out of date, or newer than the module.** Install the extension copy that came with your installed version, then click its reload button in `chrome://extensions`. If the extension is newer, you can update CortexKit instead.
 - **A shortcut was refused for an app in the background.** Apps in the background don't reliably receive shortcut keys. The agent can use the equivalent button or menu item, or ask for a mouse-and-keyboard takeover.

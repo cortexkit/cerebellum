@@ -51,11 +51,13 @@ impl Drop for Homes {
 }
 
 #[test]
-fn doctor_checks_legacy_settings_without_starting_module() {
+fn doctor_ignores_legacy_browser_path_without_starting_module() {
     let home = Homes::new();
     let config = home.0.join("config");
     let data = home.0.join("data");
     seed_missing(&config).unwrap();
+    let user_file = config.join("cortexkit/cerebellum.jsonc");
+    let before = fs::read(&user_file).unwrap();
     let output = runner::check(
         program(),
         Mode::Quick,
@@ -64,20 +66,12 @@ fn doctor_checks_legacy_settings_without_starting_module() {
             .with_data_home(&data),
     )
     .unwrap();
-    let findings = output.findings();
-    #[cfg(target_os = "linux")]
     assert!(
-        findings.is_empty(),
-        "Linux doctor has no legacy browser findings"
+        output.findings().is_empty(),
+        "doctor must not report a legacy browser path"
     );
-    #[cfg(target_os = "macos")]
-    {
-        assert_eq!(findings.len(), 1);
-        let found = &findings[0];
-        assert_eq!(found.id().as_str(), "browser.executable_missing");
-        assert_eq!(found.severity(), cortexkit_doctor::Severity::Warning);
-        assert_eq!(found.fix().class(), cortexkit_doctor::FixClass::None);
-    }
+    assert_eq!(fs::read(user_file).unwrap(), before);
+    assert!(!config.join("missing-chrome").exists());
     assert!(!data.exists(), "doctor created a module data directory");
 }
 
