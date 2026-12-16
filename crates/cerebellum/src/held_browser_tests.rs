@@ -16,6 +16,9 @@ use std::sync::{atomic::AtomicUsize, Mutex};
 #[path = "held_browser_press_key_tests.rs"]
 mod press_key;
 
+#[path = "held_browser_website_pending_tests.rs"]
+mod website_pending;
+
 const PAGE_TEXT: &str = "held-page-text-must-never-reach-call-records-8d741";
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -223,13 +226,25 @@ async fn fixture_with_consent(
     } else {
         consent.raises("browser-card");
     }
+    let (planes, page, storage) = fixture_service(&consent, config).await;
+    (planes, consent, page, storage)
+}
+
+async fn fixture_service(
+    consent: &tests::ScriptedConsent,
+    config: BrowserConfig,
+) -> (
+    Planes,
+    Arc<Page>,
+    journal::call_records::InMemoryCallRecordStorage,
+) {
     let mut planes = attach_consent(
         Planes::with_browser_config_journaling(
             Arc::new(HealthState::new()),
             Some(config),
             JournalPersistence::Isolated,
         ),
-        &consent,
+        consent,
     );
     let storage = journal::call_records::InMemoryCallRecordStorage::new();
     planes.calls = Arc::new(journal::call_records::CallRecords::open(
@@ -262,7 +277,7 @@ async fn fixture_with_consent(
         .unwrap();
     let identity = &planes.routes.get(8, 3).unwrap().identity;
     planes.browser.open_context(identity.clone()).await.unwrap();
-    (planes, consent, page, storage)
+    (planes, page, storage)
 }
 
 fn navigate_request() -> Value {

@@ -1164,7 +1164,7 @@ pub(super) async fn handle_management_request_observed(
         }
         .await;
         match raised {
-            Ok((ask_id, _)) => reply["ask_id"] = json!(ask_id),
+            Ok((ask_id, _)) => question.note_pending(&ask_id, &mut reply),
             Err(ending) => {
                 browser_consent::settle_failed(&planes.management, settlement, &question, &ending);
                 browser_consent::unavailable(
