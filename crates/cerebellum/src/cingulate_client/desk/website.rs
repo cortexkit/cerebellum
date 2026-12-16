@@ -11,7 +11,7 @@ use crate::agent_grants::{
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 use crate::management::BrowserGrantChoice;
 use crate::permission_cards::website_subject::{
-    answer_terms, WebsiteAnswerTerms, WebsiteGrantTerms,
+    answer_terms_under, WebsiteAnswerTerms, WebsiteGrantTerms,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -51,6 +51,27 @@ struct Selected {
 }
 
 fn select(subject: &str, ids: &[String], intent: &UserBrowserGrant, id: &str) -> Option<Selected> {
+    select_under(
+        subject,
+        ids,
+        intent,
+        id,
+        &crate::browser_standing_grants::domain_scope,
+    )
+}
+
+/// Select an answer with `always_rule` scoping the named Always choice (see
+/// `answer_terms_under`). Only [`receipt_proves`] passes a rule other than
+/// today's: selecting an answer to grant always uses the current rule, and a
+/// frozen card whose bound named Always scope no longer matches it is refused
+/// here, before any first-insert proof is considered.
+fn select_under(
+    subject: &str,
+    ids: &[String],
+    intent: &UserBrowserGrant,
+    id: &str,
+    always_rule: &dyn Fn(&str) -> Option<String>,
+) -> Option<Selected> {
     use BrowserGrantChoice::*;
     let choice = [
         SiteThirtyMinutes,
@@ -71,7 +92,7 @@ fn select(subject: &str, ids: &[String], intent: &UserBrowserGrant, id: &str) ->
     if always && !matches!(intent.holder, GrantHolder::Head { .. }) {
         return None;
     }
-    let (terms, frozen) = match answer_terms(
+    let (terms, frozen) = match answer_terms_under(
         subject,
         ids,
         choice,
@@ -79,6 +100,7 @@ fn select(subject: &str, ids: &[String], intent: &UserBrowserGrant, id: &str) ->
             severity: intent.severity,
             hazards: intent.hazards.clone(),
         },
+        always_rule,
     )
     .ok()?
     {
@@ -119,7 +141,7 @@ fn select(subject: &str, ids: &[String], intent: &UserBrowserGrant, id: &str) ->
     let site = if choice.all_sites() {
         Site::AllPublic
     } else if always {
-        crate::browser_standing_grants::domain_scope(&intent.origin)
+        always_rule(&intent.origin)
             .map_or_else(|| Site::Origin(intent.origin.clone()), Site::Domain)
     } else {
         Site::Origin(intent.origin.clone())
@@ -154,40 +176,65 @@ fn applicable(card: &RaisedCard) -> bool {
 }
 
 fn receipt_identity(card: &RaisedCard) -> Option<Identity> {
+    receipt_selection(card, &crate::browser_standing_grants::domain_scope)
+        .map(|selection| selection.identity)
+}
+
+fn receipt_selection(
+    card: &RaisedCard,
+    always_rule: &dyn Fn(&str) -> Option<String>,
+) -> Option<Selected> {
     if card.kind != CardKind::UserBrowserSite || !card.applied || !card.lifecycle.answered {
         return None;
     }
-    select(
+    select_under(
         &card.subject,
         &card.grant_ids,
         card.lifecycle.user_browser_grant.as_ref()?,
         card.lifecycle.answer_choice.as_deref()?,
+        always_rule,
     )
-    .map(|selection| selection.identity)
 }
 
-fn receipts(cards: &HashMap<String, RaisedCard>) -> HashMap<Identity, &RaisedCard> {
-    let mut latest = HashMap::new();
-    for card in cards.values() {
-        if let Some(identity) = receipt_identity(card) {
-            // New settlements retire the preceding intent for this identity.
-            // Older registries may have more than one receipt. Prefer evidence
-            // without a trustworthy time, which cannot admit an ordered insert.
-            let rank = |card: &RaisedCard| {
-                (
-                    card.lifecycle.settled_at_ms.is_none(),
-                    card.lifecycle.settled_at_ms,
-                    card.lifecycle.raised_at_ms,
-                    card.elicitation_id.clone(),
-                )
-            };
-            let entry = latest.entry(identity).or_insert(card);
-            if rank(card) > rank(entry) {
-                *entry = card;
-            }
-        }
+/// Whether a consumed answer is evidence about `identity`. A frozen named
+/// Always answer whose bound scope no longer matches today's domain rule is
+/// still evidence for the scope its card did bind, which the digest proves
+/// for a candidate identity. Without that, a rule change would hide the
+/// answer and let a stale request's absence proof count as a first insert.
+/// A legacy card binds no scope, so it is only read under today's rule.
+fn receipt_proves(card: &RaisedCard, identity: &Identity) -> bool {
+    if receipt_identity(card).as_ref() == Some(identity) {
+        return true;
     }
-    latest
+    let candidate = match &identity.subject {
+        Site::Domain(domain) => Some(domain.clone()),
+        Site::Origin(_) => None,
+        Site::AllPublic => return false,
+    };
+    receipt_selection(card, &|_| candidate.clone())
+        .is_some_and(|selection| selection.frozen && selection.identity == *identity)
+}
+
+/// The consumed answer that is the latest evidence about `identity`.
+fn latest_receipt<'a>(
+    cards: &'a HashMap<String, RaisedCard>,
+    identity: &Identity,
+) -> Option<&'a RaisedCard> {
+    // New settlements retire the preceding intent for this identity. Older
+    // registries may have more than one receipt. Prefer evidence without a
+    // trustworthy time, which cannot admit an ordered insert.
+    let rank = |card: &RaisedCard| {
+        (
+            card.lifecycle.settled_at_ms.is_none(),
+            card.lifecycle.settled_at_ms,
+            card.lifecycle.raised_at_ms,
+            card.elicitation_id.clone(),
+        )
+    };
+    cards
+        .values()
+        .filter(|card| receipt_proves(card, identity))
+        .max_by_key(|card| rank(card))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -247,10 +294,10 @@ impl WebsiteState {
         for observation in self.raising.values() {
             pending.extend(observation.identities.keys().cloned());
         }
-        receipts(cards)
-            .into_iter()
-            .filter(|(identity, _)| pending.contains(identity))
-            .map(|(_, card)| card.elicitation_id.clone())
+        pending
+            .iter()
+            .filter_map(|identity| latest_receipt(cards, identity))
+            .map(|card| card.elicitation_id.clone())
             .collect()
     }
 
@@ -291,11 +338,10 @@ impl WebsiteRaise<'_> {
             return Err("the recorded site offer does not match the request".into());
         }
         let mut registry = lock(&desk.registry);
-        let latest = receipts(&registry);
         let mut unchanged = true;
         for (identity, prior) in &observed.identities {
             unchanged &= exact_row(store, identity)? == prior.row
-                && latest.get(identity).and_then(|card| Receipt::of(card)) == prior.receipt;
+                && latest_receipt(&registry, identity).and_then(Receipt::of) == prior.receipt;
         }
         let current = registry
             .get_mut(&card.elicitation_id)
@@ -562,7 +608,6 @@ impl ConsentDesk {
     ) -> Result<WebsiteRaise<'_>, String> {
         let mut website = lock(&self.website);
         let registry = lock(&self.registry);
-        let latest = receipts(&registry);
         let machine = store
             .machine_uuid()
             .ok_or("machine identity is unavailable")?
@@ -570,7 +615,7 @@ impl ConsentDesk {
         let mut identities = HashMap::new();
         for identity in alternatives(subject, grant_ids, intent) {
             let row = exact_row(store, &identity)?;
-            let receipt = latest.get(&identity).and_then(|card| Receipt::of(card));
+            let receipt = latest_receipt(&registry, &identity).and_then(Receipt::of);
             identities.insert(identity, Observed { row, receipt });
         }
         let sequence = website.next;
@@ -694,12 +739,13 @@ impl ConsentDesk {
         if registry.get(&current.elicitation_id) != Some(&current) {
             return Ok(false);
         }
-        let latest = receipts(&registry)
-            .get(&selection.identity)
-            .and_then(|card| Receipt::of(card));
+        let latest = latest_receipt(&registry, &selection.identity).and_then(Receipt::of);
         // After a restart a missing row may have been revoked or pruned, even
         // if no receipt survives. Only the original request can certify that
         // the selected identity really was absent when the card went out.
+        // `select` has already refused a named Always answer whose bound scope
+        // no longer matches today's rule, so this proof can only apply to the
+        // scope the card showed.
         if observation.is_none()
             && previous.is_none()
             && latest.is_none()
@@ -747,7 +793,7 @@ impl ConsentDesk {
         };
         let mut retired = Vec::new();
         for earlier in registry.values_mut() {
-            if receipt_identity(earlier).as_ref() == Some(&selection.identity) {
+            if receipt_proves(earlier, &selection.identity) {
                 retired.push(earlier.clone());
                 earlier.lifecycle.user_browser_grant = None;
             }
