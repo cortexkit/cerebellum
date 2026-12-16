@@ -44,10 +44,10 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
     set marker(value) { context.__ckAgentSentinel = value; },
     event(event) { for (const fn of [...(handlers.get(event.type) ?? [])]) fn(event); },
     advance(ms) { clock += ms; },
-    send(operation) {
+    send(operation, fields = {}, sender = { id: "extension-id" }) {
       let result;
       for (const fn of context.chrome.runtime.onMessage.listeners) {
-        fn({ kind: "agent-sentinel", operation }, { id: "extension-id" }, value => { result = structuredClone(value); });
+        fn({ ...fields, kind: "agent-sentinel", operation }, sender, value => { result = structuredClone(value); });
       }
       return result;
     },
