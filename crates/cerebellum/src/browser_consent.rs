@@ -650,6 +650,8 @@ mod tests {
         writes: std::sync::atomic::AtomicUsize,
         /// Refuse every write while set.
         refuse: std::sync::atomic::AtomicBool,
+        /// Advance this wall clock by 1 ms once, after the next successful save.
+        advance_on_save: std::sync::Mutex<Option<Arc<ManualWallClock>>>,
     }
     impl AgentGrantStorage for GrantStorage {
         fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
@@ -663,7 +665,11 @@ mod tests {
                     detail: "refused by the test".into(),
                 });
             }
-            self.inner.save(state)
+            self.inner.save(state)?;
+            if let Some(clock) = self.advance_on_save.lock().unwrap().take() {
+                clock.advance_ms(1);
+            }
+            Ok(())
         }
     }
     impl LegacyGrantSource for GrantStorage {
