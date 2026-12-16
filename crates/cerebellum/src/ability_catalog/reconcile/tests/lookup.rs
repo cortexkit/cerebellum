@@ -1,4 +1,5 @@
 use super::{
+    fixture_io::catalog_io,
     grant_effects::{invoke, reply, row, seed, settings},
     *,
 };
@@ -89,7 +90,7 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
     let (root, pin) = publish_fixture(calendar_fixture(), FIRST_PARTY, "3.0.0", "root", true);
     let (dep, dep_pin) = packages(DEP, "1.0.0", "dep", false);
     let (removed, removed_pin) = packages(REMOVED, "1.0.0", "old", true);
-    run(
+    catalog_io!(run(
         &install,
         &active(
             1,
@@ -98,20 +99,20 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
             vec![root, dep, removed],
         ),
         "1",
-    )
+    ))
     .await
     .unwrap();
     let current_pins = [pin.clone(), dep_pin];
     let mut current = active(2, "current", &current_pins, vec![]);
     current.generation["active"]["consumers"] = json!(["cerebellum"]);
-    run(&install, &current, "2").await.unwrap();
+    catalog_io!(run(&install, &current, "2")).await.unwrap();
 
     let (staged, staged_pin) = packages(STAGED, "1.0.0", "staged", true);
     let mut next_pins = current_pins.to_vec();
     next_pins.push(staged_pin.clone());
     let mut route = next(3, &next_pins, vec![staged]);
     route.ack = Err(CallError::Transport);
-    run(&install, &route, "3").await.unwrap_err();
+    catalog_io!(run(&install, &route, "3")).await.unwrap_err();
     assert!(home
         .records()
         .load()
@@ -124,7 +125,7 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
     assert!(home.copy(&staged_pin).is_dir());
 
     let (unapplied, unapplied_pin) = packages(PREFETCHED, "1.0.0", "only-copy", true);
-    prefetch(&install, unapplied, &unapplied_pin).await;
+    catalog_io!(prefetch(&install, unapplied, &unapplied_pin)).await;
     assert!(home.copy(&unapplied_pin).is_dir());
     fs::write(home.copy(&pin).join("module.wasm"), b"corrupt").unwrap();
 
@@ -191,7 +192,7 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
 async fn unknown_keeps_a_legacy_applied_entry_without_inventing_operation_names() {
     let home = Home::new();
     let install = home.load();
-    apply_card_version(&install, 1, "1.0.0", "legacy", false).await;
+    catalog_io!(apply_card_version(&install, 1, "1.0.0", "legacy", false)).await;
     let mut applied = (*install.applied_snapshot()).clone();
     applied.packages.get_mut(ROOT).unwrap().operations = None;
     install.records.write_applied(&applied).unwrap();
@@ -210,7 +211,7 @@ async fn unknown_keeps_a_legacy_applied_entry_without_inventing_operation_names(
 async fn unknown_off_platform_builtin_still_suggests_applied_roots() {
     let home = Home::new();
     let install = home.load();
-    apply_card_version(&install, 1, "1.0.0", "inc", false).await;
+    catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
     let mut planes = planes(&home, &install);
     Arc::get_mut(&mut planes.management)
         .unwrap()
@@ -228,7 +229,13 @@ async fn prefetched_copy_is_neither_selectable_nor_listed() {
     let install = home.load();
     install.set_host_reviewed(true);
     let (bytes, pin) = publish_fixture(calendar_fixture(), FIRST_PARTY, "1.0.0", "waiting", true);
-    prefetch(&install, bytes, &pin).await;
+    // Hold a stand-in for the shared slot without stalling any other test.
+    static BUSY_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let busy = BUSY_SLOT.try_acquire().unwrap();
+    crate::ability_catalog::module_load::TEST_COMPILE_SLOT
+        .scope(&BUSY_SLOT, catalog_io!(prefetch(&install, bytes, &pin)))
+        .await;
+    drop(busy);
     assert!(home.copy(&pin).is_dir());
     let planes = planes(&home, &install);
     assert!(!names(&unknown(&planes, FIRST_PARTY).await).contains(&FIRST_PARTY));
@@ -401,10 +408,10 @@ async fn offline_alteration_refuses_use_and_turn_on_but_allows_turn_off() {
 async fn publisher_revocation_keeps_the_row_until_turn_off_publishes_the_clear() {
     let home = Home::new();
     let install = home.load();
-    apply_card_version(&install, 1, "1.0.0", "inc", false).await;
+    catalog_io!(apply_card_version(&install, 1, "1.0.0", "inc", false)).await;
     seed(&install, row(&install, AGENT).0);
     seed(&install, row(&install, "other").0);
-    apply_card_version(&install, 2, "1.0.0", "inc", true).await;
+    catalog_io!(apply_card_version(&install, 2, "1.0.0", "inc", true)).await;
     let planes = planes(&home, &install);
     let before = install.grants.snapshot(AGENT, ROOT).unwrap();
     let reads = install.copies.applied_loads.load(Relaxed);

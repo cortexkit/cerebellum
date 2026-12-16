@@ -2,6 +2,7 @@ use std::{fs, path::PathBuf, time::Duration};
 
 use cortexkit_test_support::ScratchDir;
 
+pub(crate) mod fixture_io;
 mod grant_effects;
 #[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
 mod lifecycle;
