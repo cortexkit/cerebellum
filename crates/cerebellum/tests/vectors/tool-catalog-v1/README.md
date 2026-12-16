@@ -60,7 +60,7 @@ digest pins, ask the provider that will serve the call.
 
 ## Check or regenerate
 
-`SHA256SUMS` covers the four complete JSON files and this README, including their final newline. Verify a copied corpus with `shasum -a 256 -c SHA256SUMS` from this directory.
+`SHA256SUMS` covers the five JSON files and this README, including their final newline. Verify a copied corpus with `shasum -a 256 -c SHA256SUMS` from this directory.
 
 Run the drift test on macOS with release keys unset. It captures the current replies again and compares the sample files byte for byte. On other platforms it verifies the checksum list and file inventory without comparing different platform catalogs to these samples.
 
