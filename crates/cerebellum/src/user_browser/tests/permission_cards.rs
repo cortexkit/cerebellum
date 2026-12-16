@@ -329,14 +329,14 @@ async fn prefrontal_head_offers_thirty_minutes_on_loopback_and_public_origins() 
         );
     }
     assert_eq!(rows(&fixture).len(), 2);
+    // The answers were saved, but temporary website rows stay only in memory.
     assert_eq!(
         FilesystemAgentGrantStorage::new(&path)
             .load()
             .unwrap()
             .unwrap()
-            .grants
-            .len(),
-        2
+            .grants,
+        Vec::new()
     );
     let restarted = open();
     assert!(restarted

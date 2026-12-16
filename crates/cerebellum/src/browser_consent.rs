@@ -649,8 +649,8 @@ mod tests {
     struct GrantStorage {
         inner: InMemoryAgentGrantStorage,
         writes: std::sync::atomic::AtomicUsize,
-        /// Refuse any write that would store a row for this subject.
-        refuse: std::sync::Mutex<Option<GrantSubject>>,
+        /// Refuse every write while set.
+        refuse: std::sync::atomic::AtomicBool,
     }
     impl AgentGrantStorage for GrantStorage {
         fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
@@ -659,9 +659,7 @@ mod tests {
         fn save(&self, state: &AgentGrantStoreState) -> Result<(), AgentGrantStoreError> {
             self.writes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let refused = self.refuse.lock().unwrap().clone();
-            if refused.is_some_and(|subject| state.grants.iter().any(|row| row.subject == subject))
-            {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(AgentGrantStoreError::WriteFailed {
                     detail: "refused by the test".into(),
                 });
@@ -1231,15 +1229,18 @@ mod tests {
     }
 
     /// One answer covering several sites changes all of their grants or none:
-    /// a failed write of the second site's row leaves the first unwritten too.
+    /// the answer's single durable write fails, so neither site is granted.
+    /// Temporary rows are never saved, so the write that succeeds leaves the
+    /// file without them while both sites are live in memory.
     #[tokio::test]
     async fn a_multi_site_answer_grants_every_site_or_none() {
         for refuse in [true, false] {
             let fixture = Fixture::new(false);
             let second = GrantSubject::Origin("https://second.example.net".into());
-            if refuse {
-                *fixture.grant_storage.refuse.lock().unwrap() = Some(second.clone());
-            }
+            fixture
+                .grant_storage
+                .refuse
+                .store(refuse, std::sync::atomic::Ordering::SeqCst);
             fixture.raised("el_two_sites");
             let reply = fixture
                 .call(
@@ -1260,20 +1261,20 @@ mod tests {
                 .then("consent.ack", Reply::Result(json!({"cursor":1})));
             fixture.call("test.drain", json!({})).await;
             let store = fixture.planes.management.agent_grants();
-            let mut visible: Vec<_> = store
-                .live_rows(None, store.now_ms())
-                .unwrap()
-                .into_iter()
-                .map(|row| row.subject)
-                .collect();
-            visible.sort_by_key(|subject| format!("{subject:?}"));
-            let durable: Vec<_> = AgentGrantStorage::load(&fixture.grant_storage.inner)
-                .unwrap()
-                .map(|state| state.grants)
-                .unwrap_or_default();
+            let mut live = store.live_rows(None, store.now_ms()).unwrap();
+            live.sort_by_key(|row| format!("{:?}", row.subject));
+            let visible: Vec<_> = live.iter().map(|row| row.subject.clone()).collect();
+            let durable = AgentGrantStorage::load(&fixture.grant_storage.inner).unwrap();
+            assert_eq!(
+                fixture
+                    .grant_storage
+                    .writes
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
             if refuse {
                 assert!(visible.is_empty(), "{visible:?}");
-                assert!(durable.is_empty(), "{durable:?}");
+                assert!(durable.is_none(), "{durable:?}");
             } else {
                 assert_eq!(
                     visible,
@@ -1282,10 +1283,10 @@ mod tests {
                         second
                     ]
                 );
-                assert_eq!(durable.len(), 2);
-                assert!(durable
+                assert!(live
                     .iter()
                     .all(|row| row.granted_at_ms == 100 && row.expires_at_ms == Some(1_800_100)));
+                assert_eq!(durable.map(|state| state.grants), Some(Vec::new()));
             }
         }
     }
