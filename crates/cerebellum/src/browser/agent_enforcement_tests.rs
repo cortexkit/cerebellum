@@ -11,7 +11,7 @@ async fn browser_dispatch_commit_refuses_a_row_revoked_after_authorization() {
     };
     let now = store.now_ms();
     let id = store
-        .upsert(
+        .seed_grant(
             AgentGrant {
                 id: String::new(),
                 holder: holder.clone(),

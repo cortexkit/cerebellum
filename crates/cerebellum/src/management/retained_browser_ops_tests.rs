@@ -33,7 +33,7 @@ fn retained_browser_inventory_and_revokes_preserve_holder_target_and_wire_shape(
         // the expiry can cross a millisecond and make the fixture invalid.
         let now = store.now_ms();
         store
-            .upsert(
+            .seed_grant(
                 AgentGrant {
                     id: String::new(),
                     holder,

@@ -799,7 +799,7 @@ mod tests {
                 team_id: None,
                 designated_requirement: None,
             };
-            row.id = store.upsert(row.clone(), store.now_ms()).unwrap();
+            row.id = store.seed_grant(row.clone(), store.now_ms()).unwrap();
             row
         }
         fn writes(&self) -> usize {

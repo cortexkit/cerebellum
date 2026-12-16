@@ -1527,7 +1527,7 @@ mod tests {
             team_id: None,
             designated_requirement: None,
         };
-        rows.upsert(row.clone(), rows.now_ms()).unwrap();
+        rows.seed_grant(row.clone(), rows.now_ms()).unwrap();
         let grants = GrantStore::default().with_agent_grants(rows.clone());
         let classification = classify_click(&NonTypeClassificationInput::new(
             1,
@@ -1555,7 +1555,7 @@ mod tests {
                 Err(AuthorizationError::NoGrantForAction { required, .. }) if required.tier == MUTATE_REVERSIBLE));
             row.max_level = MUTATE_REVERSIBLE;
             row.card_ref = Some("edit".into());
-            rows.upsert(row, rows.now_ms()).unwrap();
+            rows.seed_grant(row, rows.now_ms()).unwrap();
             let selected = grants.authorize_document(interaction(&option), ORIGIN, false).unwrap();
             assert!(grants.commit(&selected).is_ok());
         }).await;

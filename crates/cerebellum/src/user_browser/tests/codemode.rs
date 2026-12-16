@@ -1061,7 +1061,7 @@ fn granted_fixture() -> Fixture {
     )));
     let now = store.now_ms();
     store
-        .upsert(
+        .seed_grant(
             crate::agent_grants::AgentGrant {
                 id: String::new(),
                 holder: crate::agent_grants::GrantHolder::Head {

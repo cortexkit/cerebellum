@@ -288,7 +288,7 @@ async fn bind_probe_head(fixture: &Fixture) {
 
 #[tokio::test]
 async fn prefrontal_head_offers_thirty_minutes_on_loopback_and_public_origins() {
-    use crate::agent_grants::{FilesystemAgentGrantStorage, LegacyGrantStores};
+    use crate::agent_grants::{AgentGrantStorage, FilesystemAgentGrantStorage, LegacyGrantStores};
     let mut fixture = Fixture::new();
     // Keep the installation's filesystem-backed unified grant path, but place
     // every file under the fixture instead of the operator's data home.
@@ -328,7 +328,20 @@ async fn prefrontal_head_offers_thirty_minutes_on_loopback_and_public_origins() 
         );
     }
     assert_eq!(rows(&fixture).len(), 2);
-    assert_eq!(open().live_rows(None, 0).unwrap().len(), 2);
+    assert_eq!(
+        FilesystemAgentGrantStorage::new(&path)
+            .load()
+            .unwrap()
+            .unwrap()
+            .grants
+            .len(),
+        2
+    );
+    let restarted = open();
+    assert!(restarted
+        .live_rows(None, restarted.now_ms())
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -434,7 +447,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clo
         .planes
         .management
         .agent_grants()
-        .upsert(replacement, 1000)
+        .seed_grant(replacement, 1000)
         .unwrap();
     clock.advance_ms(1_800_000);
     let (reply, cards) = fixture
@@ -1399,7 +1412,7 @@ fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
         // worker grant one millisecond longer than its thirty-minute ceiling.
         let now = store.now_ms();
         store
-            .upsert(
+            .seed_grant(
                 AgentGrant {
                     id: String::new(),
                     holder,
@@ -1433,7 +1446,9 @@ fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
 
 #[tokio::test]
 async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
-    use super::website_reader::{answer, recovered, saved_card, store_at, ORIGIN, T};
+    use super::website_reader::{
+        answer, detach_offers, recovered, saved_card, store_at, ORIGIN, T,
+    };
     use crate::agent_grants::AgentGrant;
     use crate::website_access::WebsiteAccessOffer;
 
@@ -1486,9 +1501,18 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
         // offered choice and holder rules can deny these cases.
         intent.first_insert_choices = vec![choice.into()];
         card.lifecycle.user_browser_detached = true;
-        let fixture = recovered(&store, std::slice::from_ref(&card));
+        let timed_positive = expected
+            .as_ref()
+            .is_some_and(|(_, expiry)| expiry.is_some());
+        let fixture = if timed_positive {
+            detach_offers(&store, std::slice::from_ref(&card), None).await
+        } else {
+            recovered(&store, std::slice::from_ref(&card))
+        };
         let recovered = fixture.planes.consent.raised(&card.elicitation_id).unwrap();
-        assert_eq!(recovered, card);
+        if !timed_positive {
+            assert_eq!(recovered, card);
+        }
         let record = Record::parse(answer("el_card", choice, Some(T))).unwrap();
         let lock = fixture.planes.consent.settlement_lock(&card.session);
         let _settlement = lock.lock().await;

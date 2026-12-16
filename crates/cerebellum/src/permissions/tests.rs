@@ -152,7 +152,7 @@ fn fixture(
     let backend = Arc::new(InMemoryAgentGrantStorage::default());
     backend
         .save(&AgentGrantStoreState {
-            grants: rows,
+            grants: rows.clone(),
             ..AgentGrantStoreState::default()
         })
         .unwrap();
@@ -160,6 +160,14 @@ fn fixture(
     let store = Arc::new(
         AgentGrants::open(backend.clone(), &Empty, Some(MACHINE.into())).with_clock(clock.clone()),
     );
+    // The listing and revoke tests exercise permissions issued by the running
+    // service. Issue the temporary website fixtures here with their fixed IDs.
+    for row in rows.into_iter().filter(|row| {
+        row.browser_target.is_some() && row.expires_at_ms.is_some() && row.machine_uuid == MACHINE
+    }) {
+        let id = row.id.clone();
+        assert_eq!(store.seed_grant(row, NOW).unwrap(), id);
+    }
     let mut planes = Planes::with_browser_config_journaling(
         Arc::new(crate::HealthState::default()),
         None,
@@ -648,7 +656,14 @@ async fn provider_reports_unreadable_and_write_failed_stores_as_errors() {
     let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":"grt_01"})).await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(reply["code"], "permissions_unavailable");
-    assert_eq!(store.live_rows(None, NOW).unwrap(), corpus_rows());
+    let mut unchanged = corpus_rows();
+    let timed = unchanged.remove(3);
+    assert_eq!(timed.id, "grt_04");
+    assert_eq!(store.live_rows(None, NOW).unwrap(), unchanged);
+    assert_eq!(
+        store.browser_answer_row(&timed.holder, &timed.subject, BrowserTarget::AgentProfile),
+        Ok(Some(timed)),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

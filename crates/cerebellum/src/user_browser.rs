@@ -2404,7 +2404,11 @@ impl Context<'_> {
             hazards: grant.hazards.clone(),
             first_insert_choices: Vec::new(),
         };
-        let expected = match self.planes.consent.open_card_for(live.session(), &subject) {
+        let expected = match self
+            .planes
+            .consent
+            .open_website_offer(live.session(), &subject)
+        {
             Some(existing)
                 if existing.kind == card.kind
                     && existing.grant_ids == grant_ids

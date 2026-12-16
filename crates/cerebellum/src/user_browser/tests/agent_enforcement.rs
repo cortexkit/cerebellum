@@ -17,7 +17,7 @@ pub(super) fn seed_level(
 ) -> String {
     let now = store.now_ms();
     store
-        .upsert(
+        .seed_grant(
             AgentGrant {
                 id: String::new(),
                 holder: GrantHolder::Head {

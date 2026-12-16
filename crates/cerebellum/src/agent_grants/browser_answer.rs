@@ -2,7 +2,7 @@
 
 use super::{
     lock, upsert_row, AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder,
-    GrantSubject,
+    GrantSubject, WebsiteDeadline,
 };
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 
@@ -41,6 +41,7 @@ impl AgentGrants {
     ) -> Result<Option<AgentGrant>, AgentGrantStoreError> {
         let state = lock(&self.state);
         Ok(state
+            .stored
             .as_ref()
             .map_err(Clone::clone)?
             .grants
@@ -63,11 +64,12 @@ impl AgentGrants {
         candidates: Vec<(AgentGrant, BrowserAnswerAdmission<'_>)>,
         answered_at_ms: Option<u64>,
         now_ms: u64,
+        deadline: Option<&WebsiteDeadline>,
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
         let Some(answered_at_ms) = answered_at_ms else {
             return Ok(BrowserAnswerWrite::NotApplied);
         };
-        self.publish_browser_answer(candidates, answered_at_ms, now_ms)
+        self.publish_browser_answer(candidates, answered_at_ms, now_ms, deadline)
     }
 
     /// Old cards without an answer timestamp can still make an isolated first
@@ -76,9 +78,15 @@ impl AgentGrants {
         &self,
         row: AgentGrant,
         now_ms: u64,
+        deadline: Option<&WebsiteDeadline>,
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
         let start = row.granted_at_ms;
-        self.publish_browser_answer(vec![(row, BrowserAnswerAdmission::Insert)], start, now_ms)
+        self.publish_browser_answer(
+            vec![(row, BrowserAnswerAdmission::Insert)],
+            start,
+            now_ms,
+            deadline,
+        )
     }
 
     /// An isolated legacy multi-site answer uses one conservative start for
@@ -88,6 +96,7 @@ impl AgentGrants {
         rows: Vec<AgentGrant>,
         raised_at_ms: u64,
         now_ms: u64,
+        deadline: Option<&WebsiteDeadline>,
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
         if rows.iter().any(|row| row.granted_at_ms != raised_at_ms) {
             return Ok(BrowserAnswerWrite::NotApplied);
@@ -98,6 +107,7 @@ impl AgentGrants {
                 .collect(),
             raised_at_ms,
             now_ms,
+            deadline,
         )
     }
 
@@ -106,6 +116,7 @@ impl AgentGrants {
         candidates: Vec<(AgentGrant, BrowserAnswerAdmission<'_>)>,
         answered_at_ms: u64,
         now_ms: u64,
+        deadline: Option<&WebsiteDeadline>,
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
         if answered_at_ms > now_ms {
             return Ok(BrowserAnswerWrite::NotApplied);
@@ -120,9 +131,12 @@ impl AgentGrants {
                     || row.holder != first.holder
                     || row.card_ref != first.card_ref
                     || row.machine_uuid != first.machine_uuid
+                    || row.expires_at_ms != deadline.map(|deadline| deadline.wall_ms)
                     || row.expires_at_ms.is_some_and(|expires| {
                         expires <= now_ms
-                            || expires > answered_at_ms.saturating_add(THIRTY_MINUTES_MS)
+                            || answered_at_ms
+                                .checked_add(THIRTY_MINUTES_MS)
+                                .is_none_or(|max| expires > max)
                     })
                     || candidates[..index]
                         .iter()
@@ -136,7 +150,7 @@ impl AgentGrants {
         }
 
         let mut state = lock(&self.state);
-        let current = state.as_ref().map_err(Clone::clone)?;
+        let current = state.stored.as_ref().map_err(Clone::clone)?;
         let mut already_applied = 0;
         for (row, admission) in &candidates {
             let existing = current.grants.iter().find(|old| old.same_identity(row));
@@ -167,14 +181,17 @@ impl AgentGrants {
         }
 
         let mut next = current.clone();
-        let ids = candidates
+        let ids: Vec<_> = candidates
             .into_iter()
             .map(|(mut row, _)| {
                 row.granted_at_ms = answered_at_ms;
                 upsert_row(&mut next, row)
             })
             .collect::<Result<_, _>>()?;
-        self.publish(&mut state, next, now_ms)?;
+        if deadline.is_some_and(|deadline| !state.websites.permits_write(self, deadline)) {
+            return Ok(BrowserAnswerWrite::NotApplied);
+        }
+        self.publish(&mut state, next, now_ms, &ids, deadline)?;
         Ok(BrowserAnswerWrite::Applied(ids))
     }
 }

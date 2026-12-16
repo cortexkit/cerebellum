@@ -10,6 +10,7 @@ pub(super) struct SiteCingulate {
     state: Arc<Mutex<DoubleState>>,
     pub(super) decision: Mutex<String>,
     pub(super) cards: Mutex<Vec<Value>>,
+    pub(super) next_id: Mutex<Option<String>>,
     pub(super) answers: Mutex<Vec<Value>>,
     pub(super) clock: Mutex<Option<Arc<ManualWallClock>>>,
     pub(super) features: Mutex<CingulateFeatures>,
@@ -21,6 +22,7 @@ impl SiteCingulate {
             state,
             decision: Mutex::default(),
             cards: Mutex::default(),
+            next_id: Mutex::default(),
             answers: Mutex::default(),
             clock: Mutex::default(),
             features: Mutex::default(),
@@ -67,7 +69,14 @@ impl CingulateRoute for SiteCingulateRoute {
                         state.remove_group_on_card = false;
                         state.tabs.get_mut("handed").unwrap().group = false;
                     }
-                    Ok(json!({"elicitation_id": format!("el_site_{}", cards.len())}))
+                    let id = self
+                        .0
+                        .next_id
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| format!("el_site_{}", cards.len()));
+                    Ok(json!({"elicitation_id": id}))
                 }
                 wire::CONSENT_AWAIT => {
                     let delay = self.0.state.lock().unwrap().consent_delay;
@@ -95,6 +104,9 @@ impl CingulateRoute for SiteCingulateRoute {
                     Ok(params)
                 }
                 wire::CONSENT_WITHDRAW => Ok(json!({"elicitation_id":id,"state":"withdrawn"})),
+                wire::CONSENT_DETACH => {
+                    Ok(json!({"elicitation_id":id,"state":"pending","detached":true}))
+                }
                 wire::CONSENT_REPORT_EXECUTION => Ok(
                     json!({"elicitation_id":id,"state":"answered","execution":params["execution"]}),
                 ),

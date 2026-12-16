@@ -222,7 +222,7 @@ struct ObservedSite {
 }
 
 pub(crate) struct WebsiteObservation {
-    before_request: u64,
+    before_request: crate::agent_grants::WebsiteTime,
     conversation: String,
     session: SessionKey,
     subject: String,
@@ -337,7 +337,7 @@ impl ManagementPlane {
             }
         }
         Ok(Some(WebsiteObservation {
-            before_request: store.now_ms(),
+            before_request: store.observe_website_time(),
             conversation: pending.conversation_key.clone(),
             session: session.clone(),
             subject: subject.into(),
@@ -426,7 +426,8 @@ impl ManagementPlane {
             return BrowserGrantSettlement::UnknownAsk;
         };
         let record = answer.record;
-        let now = store.now_ms();
+        let settled = store.observe_website_time();
+        let now = settled.wall_ms;
         let raw_time = record.raw.get("answered_at_ms");
         let answered_at = raw_time.and_then(serde_json::Value::as_u64);
         if current.applied
@@ -461,8 +462,8 @@ impl ManagementPlane {
             (WebsiteAnswerTerms::Frozen(terms) | WebsiteAnswerTerms::Legacy(terms), Some(at)) => {
                 (terms, at)
             }
-            (WebsiteAnswerTerms::Legacy(terms), None) if observed.before_request <= now => {
-                (terms, observed.before_request)
+            (WebsiteAnswerTerms::Legacy(terms), None) if observed.before_request.wall_ms <= now => {
+                (terms, observed.before_request.wall_ms)
             }
             _ => return BrowserGrantSettlement::NotGranted,
         };
@@ -474,6 +475,11 @@ impl ManagementPlane {
         if !always && expiry.is_none() {
             return BrowserGrantSettlement::NotGranted;
         }
+        let deadline = if always {
+            None
+        } else {
+            observed.before_request.deadline(&settled, start)
+        };
         let mut selected = Vec::new();
         for site in sites(pending, choice) {
             let Some(prior) = observed.sites.get(&site) else {
@@ -491,7 +497,7 @@ impl ManagementPlane {
                 card_ref,
                 choice,
                 answered_at,
-                observed.before_request,
+                observed.before_request.wall_ms,
                 prior,
                 row.as_ref(),
                 latest.as_ref(),
@@ -520,16 +526,18 @@ impl ManagementPlane {
             batch.push((row, admission));
         }
         let publish_now = store.now_ms();
-        let expired = expiry.is_some_and(|end| end <= publish_now);
+        let expired =
+            !always && (deadline.is_none() || expiry.is_some_and(|end| end <= publish_now));
         let result = if expired {
             Ok(BrowserAnswerWrite::NotApplied)
         } else if answered_at.is_some() {
-            store.apply_browser_answer(batch, answered_at, publish_now)
+            store.apply_browser_answer(batch, answered_at, publish_now, deadline.as_ref())
         } else {
             store.insert_legacy_browser_answers(
                 batch.into_iter().map(|(row, _)| row).collect(),
                 start,
                 publish_now,
+                deadline.as_ref(),
             )
         };
         if (expired && answered_at.is_some())
