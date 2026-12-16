@@ -169,9 +169,15 @@ fn a_timeout_cleanup_can_terminate_the_child_a_deliberate_wait_is_blocked_on() {
     let signalled = Mutex::new(None);
     let mut wait = ScriptedWait::new(&lock, &[Ok(None), Ok(Some(9))], &[ExitNotice::Exited]);
     wait.during_wait = Some(Box::new(|| {
+        // Fail rather than hang if the wait still holds the guard: the
+        // termination below would block on it forever. The temporary guard
+        // from `try_lock` is dropped at the end of this statement.
+        assert!(
+            lock.try_lock().is_ok(),
+            "the guard is held while the wait is blocked"
+        );
         // Another thread's timeout terminates the child while the wait is
-        // blocked. Were the guard held here, this thread would never finish
-        // and the join would not return.
+        // blocked.
         std::thread::scope(|scope| {
             let outcome = scope
                 .spawn(|| {

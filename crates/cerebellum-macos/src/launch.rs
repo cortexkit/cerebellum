@@ -510,24 +510,25 @@ impl ChildExitWatch {
             seconds: isize::try_from(timeout.as_secs()).unwrap_or(isize::MAX),
             nanoseconds: timeout.subsec_nanos() as isize,
         };
-        self.wait_until(&timeout)
+        self.wait_until(Some(&timeout))
     }
 
     /// Wait with no deadline, for a caller that has nothing else to do until
     /// the child exits and must not wake while it runs.
     fn wait_without_deadline(&self) -> io::Result<bool> {
-        self.wait_until(std::ptr::null())
+        self.wait_until(None)
     }
 
-    /// `timeout` is null for no deadline.
-    fn wait_until(&self, timeout: *const crate::kqueue::Timespec) -> io::Result<bool> {
+    /// `None` waits with no deadline.
+    fn wait_until(&self, timeout: Option<&crate::kqueue::Timespec>) -> io::Result<bool> {
         use crate::kqueue::{kevent, KernelEvent, EVFILT_PROC, NOTE_EXIT};
         let Some(queue) = &self.0 else {
             return Ok(true);
         };
         let mut event = std::mem::MaybeUninit::<KernelEvent>::uninit();
+        let timeout = timeout.map_or(std::ptr::null(), std::ptr::from_ref);
         // SAFETY: no changes; the event slot is valid for the call, and the
-        // timeout is null or points at a Timespec the caller keeps alive.
+        // timeout is null or points at a Timespec borrowed for the call.
         match unsafe {
             kevent(
                 queue.as_raw_fd(),
