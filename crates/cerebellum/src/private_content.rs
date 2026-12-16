@@ -398,6 +398,8 @@ pub(crate) struct PrivateContent {
     #[cfg(test)]
     pub(crate) before_parent_fence: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
+    delivery_clock: Option<Arc<AtomicU64>>,
+    #[cfg(test)]
     pub(crate) after_write_snapshot: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -414,8 +416,23 @@ impl PrivateContent {
             #[cfg(test)]
             before_parent_fence: Mutex::new(None),
             #[cfg(test)]
+            delivery_clock: None,
+            #[cfg(test)]
             after_write_snapshot: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_delivery_clock(&mut self, clock: Arc<AtomicU64>) {
+        self.delivery_clock = Some(clock);
+    }
+
+    fn delivery_now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.delivery_clock {
+            return clock.load(Ordering::Relaxed);
+        }
+        crate::wall_clock_ms()
     }
 
     pub(crate) fn production() -> Self {
@@ -1074,7 +1091,7 @@ pub(crate) async fn write_delivery_marks(
     if sources.is_empty() {
         return;
     }
-    let now = crate::wall_clock_ms();
+    let now = planes.private_content.delivery_now();
     if let Some(failures) = delivery::record(planes, facts, sources, now) {
         planes.private_content.write(failures, now).await;
     }

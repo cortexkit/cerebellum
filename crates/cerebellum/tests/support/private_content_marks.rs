@@ -849,6 +849,11 @@ async fn a_routeless_run_marks_its_verified_parent() {
             expected
         );
         assert_eq!(
+            planes.private_content.answer_exact_at(&child, later)["sources"],
+            json!([]),
+            "the original run has expired; its sibling can now read only the head"
+        );
+        assert_eq!(
             query_scopes(&planes, &sibling, Some(&head)).await["sources"],
             expected
         );

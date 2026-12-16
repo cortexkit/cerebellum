@@ -1,6 +1,7 @@
 use super::*;
 use scope_watch::ScopeKey;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 const OTHER: &str = "other-agent";
@@ -38,11 +39,37 @@ async fn desktop(planes: &Planes, facts: &AcceptedBindFacts) {
 
 fn child_facts(head: &ScopeStamp) -> AcceptedBindFacts {
     let child = program_stamp("child", FIXTURE_AGENT, head);
-    assert_eq!(child.parent.as_ref(), Some(&exact_scope(head)));
-    assert_eq!(child.parent_state, Some(ParentState::Linked));
-    assert_eq!(child.owner, head.owner);
-    assert_ne!(child.scope_ref, head.scope_ref);
+    assert_link(&child, head);
     bind_tool_scope(&child)
+}
+
+fn assert_link(child: &ScopeStamp, head: &ScopeStamp) {
+    assert_ne!(child.kind, ScopeKind::Head);
+    assert!(child.attributes.flow_id.is_none());
+    assert_eq!(child.parent_state, Some(ParentState::Linked));
+    assert_eq!(child.parent.as_ref(), Some(&exact_scope(head)));
+    assert!(matches!(&head.owner, Principal::Reserved { module_id } if !module_id.is_empty()));
+    assert_eq!(child.owner, head.owner);
+    assert!(!head.scope_ref.is_empty());
+    assert_ne!(child.scope_ref, head.scope_ref);
+}
+
+fn captured_run_after_routes_close(planes: &Planes) -> (ScopeStamp, AcceptedBindFacts) {
+    let child = run(planes, "child", 2);
+    let captured = capture_and_close_run(planes);
+    assert_eq!(captured, child);
+    let retained = captured.codemode_head.as_ref().unwrap();
+    assert!(codemode::admitted_head_scope(retained).is_some());
+    let head = retained.scope.clone().unwrap();
+    assert_link(captured.scope.as_ref().unwrap(), &head);
+    (head, captured)
+}
+
+fn capture_and_close_run(planes: &Planes) -> AcceptedBindFacts {
+    let captured = planes.routes.get(2, 1).unwrap();
+    assert!(planes.routes.remove(2, 1).is_some());
+    assert!(planes.routes.remove(1, 1).is_some());
+    captured
 }
 
 fn bind_live(planes: &Planes, channel: u16, facts: AcceptedBindFacts) {
@@ -57,6 +84,7 @@ enum HeadRecord<'a> {
     Empty,
     Desktop,
     Veto(Option<&'a str>),
+    ExistingSignedInSite(&'a Value),
 }
 
 async fn inspect_delivery(
@@ -70,6 +98,7 @@ async fn inspect_delivery(
         HeadRecord::Empty => json!([]),
         HeadRecord::Desktop => json!(["desktop_app"]),
         HeadRecord::Veto(_) => json!(ALL_SOURCES),
+        HeadRecord::ExistingSignedInSite(_) => json!(["signed_in_site"]),
     };
     // A forged self-link still records the child. Probing that identical key
     // can see the run row until it expires, but no head row may be added.
@@ -104,8 +133,10 @@ async fn inspect_delivery(
             .filter(|id| !id.is_empty()))
     );
     assert_eq!(child_row["vetoes"], json!([]));
-    match (expected, row(&document, head, "head")) {
+    let saved_head = row(&document, head, "head");
+    match (expected, saved_head) {
         (HeadRecord::Empty, None) => {}
+        (HeadRecord::ExistingSignedInSite(original), Some(row)) => assert_eq!(row, original),
         (HeadRecord::Desktop, Some(row)) => {
             assert_eq!(
                 row["marks"],
@@ -127,6 +158,17 @@ async fn inspect_delivery(
     }
     assert_eq!(document["heads"], json!({}));
     assert_eq!(document["runs"], json!({}));
+    if let HeadRecord::Veto(agent) = expected {
+        assert_veto_exports(&reader.private_content, agent, delivered_at, true);
+        if agent.is_some() {
+            let mut other_agent = head.clone();
+            other_agent.attributes.agent_id = Some(OUTSIDER.into());
+            assert_eq!(
+                query_scopes(&reader, &other_agent, None).await,
+                json!({"private_content":true,"sources":ALL_SOURCES})
+            );
+        }
+    }
     let at = delivered_at + 1;
     for now in [at, at + DAY] {
         reader.private_content.shut_down_cleanly_at(now);
@@ -139,45 +181,114 @@ async fn inspect_delivery(
                 &expected_sources
             }
         );
+        assert_eq!(row(&scratch.document(), head, "head"), saved_head);
         if let HeadRecord::Veto(agent) = expected {
-            for id in [FIXTURE_AGENT, OTHER, OUTSIDER] {
-                let mut flags = BTreeSet::new();
-                if agent.is_none_or(|owner| owner == id) {
-                    flags.insert(Source::Unattributed);
-                }
-                if now == at && agent == Some(id) {
-                    flags.insert(Source::DesktopApp);
-                }
-                assert_eq!(
-                    reader.private_content.export_agent(id),
-                    flags,
-                    "{id} at {now}"
-                );
-            }
+            assert_veto_exports(&reader.private_content, agent, now, now == at);
         }
+    }
+    // A later save must also retain the parent when it prunes the child run.
+    reader.private_content.set_write_deadline(HANG_GUARD);
+    reader
+        .private_content
+        .mark_exact_at(
+            &head_stamp("unrelated", OUTSIDER),
+            Retention::Head,
+            Source::PersonBrowser,
+            at + DAY,
+        )
+        .await;
+    let pruned = scratch.document();
+    assert!(row(&pruned, child, "run").is_none());
+    assert_eq!(row(&pruned, head, "head"), saved_head);
+}
+
+fn assert_veto_exports(store: &PrivateContent, agent: Option<&str>, now: u64, run_live: bool) {
+    for id in [FIXTURE_AGENT, OTHER, OUTSIDER] {
+        let mut flags = BTreeSet::new();
+        if agent.is_none_or(|owner| owner == id) {
+            flags.insert(Source::Unattributed);
+        }
+        if run_live && agent == Some(id) {
+            flags.insert(Source::DesktopApp);
+        }
+        assert_eq!(store.export_agent_at(id, now), flags, "{id} at {now}");
     }
 }
 
 #[tokio::test]
 async fn ended_or_advanced_parent_is_not_mutated() {
-    for ended in [false, true] {
+    for (ended, preexisting) in [(false, false), (false, true), (true, false), (true, true)] {
         let (scratch, planes) = seeded();
         let head = head_stamp("parent", FIXTURE_AGENT);
         let valid = bind_tool_scope(&head);
         assert!(codemode::admitted_head_scope(&valid).is_some());
         bind_live(&planes, 1, valid);
+        if preexisting {
+            planes
+                .private_content
+                .mark_exact_at(
+                    &head,
+                    Retention::Head,
+                    Source::SignedInSite,
+                    wall_clock_ms(),
+                )
+                .await;
+        }
+        let before = scratch.document();
+        let original_row = row(&before, &head, "head");
+        assert_eq!(original_row.is_some(), preexisting);
         let child = child_facts(&head);
+        let child_stamp = child.scope.clone().unwrap();
+        let store = Arc::downgrade(&planes.private_content);
         let scopes = Arc::clone(&planes.scopes);
+        let routes = planes.routes.clone();
         let original = head.clone();
         *planes.private_content.before_parent_fence.lock().unwrap() = Some(Arc::new(move || {
+            assert_eq!(
+                store
+                    .upgrade()
+                    .unwrap()
+                    .answer_exact_at(&child_stamp, wall_clock_ms())["sources"],
+                json!(["desktop_app"]),
+                "the child mark must be visible before entering the parent fence"
+            );
             if ended {
                 scopes.record_capture_end(&ScopeKey::from_stamp(&original));
             } else {
                 let mut newer = original.clone();
                 newer.scope_epoch += 1;
                 scopes.note_capture_epoch(&newer);
+                routes.insert(2, 1, bind_tool_scope(&newer));
             }
         }));
+        desktop(&planes, &child).await;
+        inspect_delivery(
+            &scratch,
+            &planes,
+            child.scope.as_ref().unwrap(),
+            &head,
+            original_row.map_or(HeadRecord::Empty, HeadRecord::ExistingSignedInSite),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn sole_live_non_head_evidence_is_not_a_recipient() {
+    for unknown_child in [false, true] {
+        let (scratch, planes) = seeded();
+        let head = head_stamp("parent", FIXTURE_AGENT);
+        let mut non_head = head.clone();
+        non_head.kind = ScopeKind::Worker;
+        let evidence = bind_tool_scope(&non_head);
+        assert!(codemode::admitted_head_scope(&evidence).is_none());
+        bind_live(&planes, 1, evidence.clone());
+        let mut child = child_facts(&head);
+        if unknown_child {
+            // Sole non-head evidence is decisive even if the child has no agent.
+            child = child.with_codemode_head(&evidence);
+            child.scope.as_mut().unwrap().attributes.agent_id = None;
+        }
         desktop(&planes, &child).await;
         inspect_delivery(
             &scratch,
@@ -188,25 +299,6 @@ async fn ended_or_advanced_parent_is_not_mutated() {
         )
         .await;
     }
-}
-
-#[tokio::test]
-async fn sole_live_non_head_evidence_is_not_a_recipient() {
-    let (scratch, planes) = seeded();
-    let head = head_stamp("parent", FIXTURE_AGENT);
-    let mut non_head = head.clone();
-    non_head.kind = ScopeKind::Worker;
-    bind_live(&planes, 1, bind_tool_scope(&non_head));
-    let child = child_facts(&head);
-    desktop(&planes, &child).await;
-    inspect_delivery(
-        &scratch,
-        &planes,
-        child.scope.as_ref().unwrap(),
-        &head,
-        HeadRecord::Empty,
-    )
-    .await;
 }
 
 #[tokio::test]
@@ -253,16 +345,7 @@ async fn independently_confirmed_same_agent_receives_real_delivery_before_any_qu
     for route_closed in [false, true] {
         let (scratch, planes) = seeded();
         let (head, child) = if route_closed {
-            // Use the originally captured route after removing both bindings.
-            let child = run(&planes, "child", 2);
-            let captured = planes.routes.get(2, 1).unwrap();
-            assert_eq!(captured, child);
-            let retained = captured.codemode_head.as_ref().unwrap();
-            assert!(codemode::admitted_head_scope(retained).is_some());
-            let head = retained.scope.clone().unwrap();
-            planes.routes.remove(2, 1);
-            planes.routes.remove(1, 1);
-            (head, captured)
+            captured_run_after_routes_close(&planes)
         } else {
             let head = head_stamp("parent", FIXTURE_AGENT);
             let valid = bind_tool_scope(&head);
@@ -285,7 +368,7 @@ async fn independently_confirmed_same_agent_receives_real_delivery_before_any_qu
 
 #[tokio::test]
 async fn disputed_evidence_gives_only_a_delivering_agent_veto() {
-    for disagreement in [true, false] {
+    for (disagreement, retained_head) in [(true, true), (false, true), (false, false)] {
         let (scratch, planes) = seeded();
         let head = head_stamp("parent", FIXTURE_AGENT);
         let retained = bind_tool_scope(&head);
@@ -297,7 +380,12 @@ async fn disputed_evidence_gives_only_a_delivering_agent_veto() {
         let live = bind_tool_scope(&live_stamp);
         assert_eq!(codemode::admitted_head_scope(&live).is_some(), disagreement);
         bind_live(&planes, 1, live);
-        let child = child_facts(&head).with_codemode_head(&retained);
+        let mut child = child_facts(&head);
+        if retained_head {
+            child = child.with_codemode_head(&retained);
+        } else {
+            bind_live(&planes, 2, retained);
+        }
         desktop(&planes, &child).await;
         inspect_delivery(
             &scratch,
@@ -338,45 +426,60 @@ async fn unproven_heads_are_not_attribution_evidence_live_or_retained() {
     for rejected in [
         "authorization",
         "owner",
-        "attestation",
+        "caller",
+        "session attestation",
+        "agent attestation",
         "missing agent",
         "empty agent",
+        "mismatched agent",
     ] {
         for live in [false, true] {
             let (scratch, planes) = seeded();
             let mut head = head_stamp("parent", FIXTURE_AGENT);
-            let mut child = child_facts(&head);
             let mut facts = bind_tool_scope(&head);
             assert!(codemode::admitted_head_scope(&facts).is_some());
+            // Change the evidence only after binding a valid Prefrontal caller
+            // with the independent identity and session attestations in place.
             match rejected {
                 "authorization" => facts.scope.as_mut().unwrap().owner_authorized = false,
                 "owner" => {
-                    let owner = principal("other-reserved-module").unwrap();
-                    head.owner = owner.clone();
-                    facts.scope.as_mut().unwrap().owner = owner.clone();
-                    let stamp = child.scope.as_mut().unwrap();
-                    stamp.owner = owner;
-                    stamp.parent = Some(exact_scope(&head));
-                    assert_eq!(stamp.owner, head.owner);
+                    head.owner = principal("other-reserved-module").unwrap();
+                    facts.scope.as_mut().unwrap().owner = head.owner.clone();
                 }
-                "attestation" => facts.session_kind_attested = false,
+                "caller" => facts.principal = principal("other-reserved-module"),
+                "session attestation" => facts.session_kind_attested = false,
+                "agent attestation" => facts.agent_project_id_attested = false,
                 "missing agent" => facts.scope.as_mut().unwrap().attributes.agent_id = None,
                 "empty agent" => {
                     facts.scope.as_mut().unwrap().attributes.agent_id = Some(String::new());
                     facts.identity.agent_project_id.clear();
                 }
+                "mismatched agent" => facts.identity.agent_project_id = OTHER.into(),
                 _ => unreachable!(),
             }
             assert_eq!(
                 codemode::admitted_head_scope(&facts).is_some(),
                 rejected == "empty agent"
             );
-            if live && rejected == "empty agent" {
-                assert_eq!(
-                    facts.scope.as_ref().unwrap().attributes.agent_id.as_deref(),
-                    Some("")
-                );
-            }
+            let mut child = if rejected == "owner" {
+                let stamp = ScopeStamp::new(head.owner.clone(), "child", 1, ScopeKind::Ephemeral)
+                    .with_owner_authorized(true)
+                    .with_attributes(
+                        ScopeAttributes::new()
+                            .with_agent_id(Some(FIXTURE_AGENT.into()))
+                            .with_run_id(Some("child".into())),
+                    )
+                    .with_parent(Some(exact_scope(&head)))
+                    .with_parent_state(Some(ParentState::Linked));
+                bind_tool_scope(&stamp)
+            } else {
+                child_facts(&head)
+            };
+            assert_link(child.scope.as_ref().unwrap(), &head);
+            assert_eq!(
+                exact_scope(facts.scope.as_ref().unwrap()),
+                exact_scope(&head)
+            );
             if live {
                 bind_live(&planes, 1, facts);
             } else {
@@ -396,55 +499,86 @@ async fn unproven_heads_are_not_attribution_evidence_live_or_retained() {
 }
 
 #[tokio::test]
-async fn an_expired_or_parent_bearing_retained_head_alone_is_missing_evidence() {
-    for reason in ["expiry", "parent", "parent state", "valid"] {
+async fn a_parent_bearing_or_non_head_retained_route_alone_is_missing_evidence() {
+    for reason in ["parent", "parent state", "worker", "run", "flow"] {
         let (scratch, planes) = seeded();
-        let head = head_stamp("parent", FIXTURE_AGENT);
-        let mut retained = head.clone();
+        let (head, mut child) = captured_run_after_routes_close(&planes);
+        let mut bound = child.codemode_head.as_deref().unwrap().clone();
+        let retained = bound.scope.as_mut().unwrap();
         match reason {
-            "expiry" => retained.expires_at_ms = Some(wall_clock_ms() + 100),
             "parent" => retained.parent = Some(exact_scope(&head_stamp("ancestor", FIXTURE_AGENT))),
             "parent state" => retained.parent_state = Some(ParentState::Linked),
-            "valid" => retained.expires_at_ms = Some(wall_clock_ms() + DAY),
+            "worker" => retained.kind = ScopeKind::Worker,
+            "run" => retained.attributes.run_id = Some("run".into()),
+            "flow" => retained.attributes.flow_id = Some("flow".into()),
             _ => unreachable!(),
         }
-        let bound = bind_tool_scope(&retained);
-        assert!(codemode::admitted_head_scope(&bound).is_some());
-        let child = child_facts(&head).with_codemode_head(&bound);
-        let expiry = retained.expires_at_ms.unwrap_or_default();
-        if reason == "expiry" {
-            *planes.private_content.before_parent_fence.lock().unwrap() =
-                Some(Arc::new(move || {
-                    assert!(
-                        wall_clock_ms() < expiry,
-                        "the evidence was valid at delivery"
-                    );
-                    while wall_clock_ms() < expiry {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }));
-        }
+        // Parent-bearing heads still pass the general head admission checks.
+        assert_eq!(
+            codemode::admitted_head_scope(&bound).is_some(),
+            matches!(reason, "parent" | "parent state"),
+        );
+        child = child.with_codemode_head(&bound);
         desktop(&planes, &child).await;
-        if reason == "expiry" {
-            assert!(
-                row(&scratch.document(), child.scope.as_ref().unwrap(), "run").unwrap()["marks"]
-                    ["desktop_app"]["at_ms"]
-                    .as_u64()
-                    .unwrap()
-                    < expiry
-            );
-        }
-        let expected = if reason == "valid" {
-            HeadRecord::Desktop
-        } else {
-            HeadRecord::Veto(Some(FIXTURE_AGENT))
-        };
         inspect_delivery(
             &scratch,
             &planes,
             child.scope.as_ref().unwrap(),
             &head,
-            expected,
+            HeadRecord::Veto(Some(FIXTURE_AGENT)),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn retained_head_expiry_is_checked_at_the_fenced_decision_not_at_delivery() {
+    for expires_inside_fence in [true, false] {
+        let (scratch, mut planes) = seeded();
+        let delivered_at = wall_clock_ms();
+        let decision_at = delivered_at + 1;
+        let clock = Arc::new(AtomicU64::new(delivered_at));
+        Arc::get_mut(&mut planes.private_content)
+            .unwrap()
+            .set_delivery_clock(Arc::clone(&clock));
+        let head = head_stamp("parent", FIXTURE_AGENT);
+        let expiry = if expires_inside_fence {
+            decision_at
+        } else {
+            delivered_at + DAY
+        };
+        let mut retained = head.clone();
+        retained.expires_at_ms = Some(expiry);
+        assert!(retained.parent.is_none() && retained.parent_state.is_none());
+        let bound = bind_tool_scope(&retained);
+        assert!(codemode::admitted_head_scope(&bound).is_some());
+        let child = child_facts(&head);
+        bind_live(&planes, 1, bound.clone());
+        let child = child.with_codemode_head(&bound);
+        bind_live(&planes, 2, child);
+        let captured = capture_and_close_run(&planes);
+        assert_eq!(captured.codemode_head.as_deref(), Some(&bound));
+        *planes.private_content.before_parent_fence.lock().unwrap() = Some(Arc::new(move || {
+            assert_eq!(clock.swap(decision_at, Relaxed), delivered_at);
+            assert!(delivered_at < expiry, "the evidence was valid at delivery");
+        }));
+
+        desktop(&planes, &captured).await;
+        let stamp = captured.scope.as_ref().unwrap();
+        assert_eq!(
+            row(&scratch.document(), stamp, "run").unwrap()["marks"]["desktop_app"]["at_ms"],
+            delivered_at,
+        );
+        inspect_delivery(
+            &scratch,
+            &planes,
+            stamp,
+            &head,
+            if expires_inside_fence {
+                HeadRecord::Veto(Some(FIXTURE_AGENT))
+            } else {
+                HeadRecord::Desktop
+            },
         )
         .await;
     }
@@ -467,12 +601,14 @@ async fn a_head_bound_just_before_fencing_is_seen_and_an_advance_after_cannot_er
             routes.insert(1, 1, facts.clone());
         }));
         let scopes = Arc::clone(&planes.scopes);
+        let routes = planes.routes.clone();
         let (old_epoch, new_epoch) = (head.clone(), newer.clone());
         *planes.private_content.after_write_snapshot.lock().unwrap() = Some(Arc::new(move || {
             if ended {
                 scopes.record_capture_end(&ScopeKey::from_stamp(&old_epoch));
             } else {
                 scopes.note_capture_epoch(&new_epoch);
+                routes.insert(3, 1, bind_tool_scope(&new_epoch));
             }
         }));
         desktop(&planes, &child).await;
@@ -489,6 +625,7 @@ async fn a_head_bound_just_before_fencing_is_seen_and_an_advance_after_cannot_er
             HeadRecord::Desktop,
         )
         .await;
+        assert!(row(&scratch.document(), &newer, "head").is_none());
     }
 }
 
@@ -500,6 +637,7 @@ async fn invalid_links_and_linked_flows_never_record_a_parent() {
         "same ref",
         "identical",
         "head child",
+        "pending link",
         "flow",
     ] {
         let (scratch, planes) = seeded();
@@ -520,6 +658,7 @@ async fn invalid_links_and_linked_flows_never_record_a_parent() {
                 stamp.scope_ref.clone_from(&head.scope_ref);
             }
             "head child" => stamp.kind = ScopeKind::Head,
+            "pending link" => stamp.parent_state = Some(ParentState::Pending),
             "flow" => {
                 stamp.attributes.flow_id = Some("flow".into());
                 stamp.attributes.run_id = None;
@@ -531,14 +670,52 @@ async fn invalid_links_and_linked_flows_never_record_a_parent() {
         inspect_delivery(&scratch, &planes, stamp, &head, HeadRecord::Empty).await;
         let child_tuple = exact_scope(stamp);
         let head_tuple = exact_scope(&head);
+        let before = scratch.document();
         let answer = Supervisor::connect(&planes)
             .run(
                 &[(child_tuple.clone(), Some(stamp))],
                 query_wire(&planes, &child_tuple, Some(&head_tuple)),
             )
             .await;
-        assert_eq!(answer["sources"], json!(ALL_SOURCES));
+        assert_eq!(
+            answer,
+            json!({"private_content":true,"sources":ALL_SOURCES})
+        );
+        planes.private_content.wait_for_writer().await;
+        let after = scratch.document();
+        assert_eq!(row(&after, &head, "head"), row(&before, &head, "head"));
     }
+}
+
+#[tokio::test]
+async fn a_supervisor_refusal_of_the_named_parent_does_not_propagate() {
+    let (scratch, planes) = seeded();
+    let head = head_stamp("parent", FIXTURE_AGENT);
+    let child = program_stamp("child", FIXTURE_AGENT, &head);
+    assert_link(&child, &head);
+    let now = wall_clock_ms();
+    planes
+        .private_content
+        .mark_exact_at(&child, Retention::Run, Source::DesktopApp, now)
+        .await;
+    let child_tuple = exact_scope(&child);
+    let parent_tuple = exact_scope(&head);
+    let reply = Supervisor::connect(&planes)
+        .run(
+            &[
+                (child_tuple.clone(), Some(&child)),
+                (parent_tuple.clone(), None),
+            ],
+            query_wire(&planes, &child_tuple, Some(&parent_tuple)),
+        )
+        .await;
+    assert_eq!(reply, json!({"private_content":true,"sources":ALL_SOURCES}));
+    planes.private_content.wait_for_writer().await;
+    assert!(row(&scratch.document(), &head, "head").is_none());
+    assert_eq!(
+        planes.private_content.answer_exact_at(&head, now),
+        json!({"private_content":false,"sources":[]})
+    );
 }
 
 #[tokio::test]
@@ -778,21 +955,55 @@ async fn two_agents_vetoes_export_individually_until_a_legacy_projection_reloads
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
         planes.private_content = Arc::new(durable_store(scratch.path()));
         let head = head_stamp("parent", FIXTURE_AGENT);
-        // Both children have a valid link, but no independently confirmed head.
-        for (name, agent) in [("child-a", FIXTURE_AGENT), ("child-b", OTHER)] {
-            desktop(
+        if version == 4 {
+            reply(
                 &planes,
-                &bind_tool_scope(&program_stamp(name, agent, &head)),
+                &bind_tool_scope(&head),
+                ReplyPlane::PersonBrowser,
+                json!({"state_text":"not stored"}),
             )
             .await;
         }
-        for agent in [FIXTURE_AGENT, OTHER] {
-            assert_eq!(
-                planes.private_content.export_agent(agent),
-                BTreeSet::from([Source::DesktopApp, Source::Unattributed])
-            );
+        // Both children have a valid link, but no independently confirmed head.
+        for (name, agent, plane) in [
+            ("child-a", FIXTURE_AGENT, ReplyPlane::DesktopApp),
+            ("child-b", OTHER, ReplyPlane::OwnBrowserReplay),
+        ] {
+            let child = program_stamp(name, agent, &head);
+            assert_link(&child, &head);
+            reply(
+                &planes,
+                &bind_tool_scope(&child),
+                plane,
+                json!({"state_text":"not stored"}),
+            )
+            .await;
         }
-        assert!(planes.private_content.export_agent(OUTSIDER).is_empty());
+        let expected = |expired: bool, projected: bool| {
+            let mut agent_a = BTreeSet::from([Source::Unattributed]);
+            let mut agent_b = agent_a.clone();
+            if version == 4 {
+                agent_a.insert(Source::PersonBrowser);
+            }
+            if !expired {
+                agent_a.insert(Source::DesktopApp);
+                agent_b.insert(Source::SignedInSite);
+            }
+            let outsider = if projected {
+                BTreeSet::from([Source::Unattributed])
+            } else {
+                BTreeSet::new()
+            };
+            [
+                (FIXTURE_AGENT, agent_a),
+                (OTHER, agent_b),
+                (OUTSIDER, outsider),
+            ]
+        };
+        let now = wall_clock_ms();
+        for (agent, flags) in expected(false, false) {
+            assert_eq!(planes.private_content.export_agent_at(agent, now), flags);
+        }
         let document = scratch.document();
         if version == 3 {
             assert_eq!(document["heads"]["parent"].as_object().unwrap().len(), 1);
@@ -802,31 +1013,28 @@ async fn two_agents_vetoes_export_individually_until_a_legacy_projection_reloads
             );
         } else {
             let parent = row(&document, &head, "head").unwrap();
-            assert_eq!(parent["marks"], json!({}));
+            assert_eq!(parent["marks"].as_object().unwrap().len(), 1);
+            assert_eq!(parent["marks"]["person_browser"]["agent_id"], FIXTURE_AGENT);
+            assert_eq!(parent["vetoes"].as_array().unwrap().len(), 2);
             assert_eq!(parent["vetoes"][0]["agent_id"], FIXTURE_AGENT);
             assert_eq!(parent["vetoes"][1]["agent_id"], OTHER);
         }
-        planes.private_content.shut_down_cleanly();
-        let now = wall_clock_ms() + DAY;
-        planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), now));
-        for agent in [FIXTURE_AGENT, OTHER] {
+        let later = now + DAY;
+        for (agent, flags) in expected(true, false) {
+            assert_eq!(planes.private_content.export_agent_at(agent, later), flags);
+        }
+        for (at, expired) in [(now, false), (later, true)] {
+            planes.private_content.shut_down_cleanly_at(at);
+            planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), at));
+            for (agent, flags) in expected(expired, version == 3) {
+                assert_eq!(planes.private_content.export_agent_at(agent, at), flags);
+            }
             assert_eq!(
-                planes.private_content.export_agent(agent),
-                BTreeSet::from([Source::Unattributed])
+                planes.private_content.answer_exact_at(&head, at)["sources"],
+                json!(ALL_SOURCES)
             );
         }
-        assert_eq!(
-            planes.private_content.export_agent(OUTSIDER),
-            if version == 3 {
-                BTreeSet::from([Source::Unattributed])
-            } else {
-                BTreeSet::new()
-            }
-        );
-        assert_eq!(
-            planes.private_content.answer_exact_at(&head, now)["sources"],
-            json!(ALL_SOURCES)
-        );
+        assert_eq!(scratch.document(), document);
     }
 }
 
@@ -1234,6 +1442,23 @@ async fn retry_merge_keeps_distinct_vetoes_and_the_heads_genuine_category() {
     assert_eq!(parent["vetoes"].as_array().unwrap().len(), 2);
     assert_eq!(parent["vetoes"][0]["agent_id"], FIXTURE_AGENT);
     assert_eq!(parent["vetoes"][1]["agent_id"], OTHER);
+    for (agent, sources) in [
+        (
+            FIXTURE_AGENT,
+            BTreeSet::from([
+                Source::PersonBrowser,
+                Source::DesktopApp,
+                Source::Unattributed,
+            ]),
+        ),
+        (
+            OTHER,
+            BTreeSet::from([Source::DesktopApp, Source::Unattributed]),
+        ),
+        (OUTSIDER, BTreeSet::new()),
+    ] {
+        assert_eq!(planes.private_content.export_agent(agent), sources);
+    }
     assert_eq!(
         query_scopes(&planes, &head, None).await["sources"],
         json!(ALL_SOURCES)
@@ -1255,6 +1480,15 @@ async fn retry_merge_keeps_distinct_vetoes_and_the_heads_genuine_category() {
     let start = wall_clock_ms() + DAY;
     let reloaded = PrivateContent::open_at(scratch.path(), start);
     let independent = start + DAY;
+    assert_eq!(reloaded.health(), "unclean_shutdown");
+    assert_eq!(
+        reloaded.answer_exact_at(&head, independent)["sources"],
+        json!(ALL_SOURCES)
+    );
+    assert_eq!(
+        row(&scratch.document(), &head, "head"),
+        row(&after, &head, "head")
+    );
     assert_eq!(
         reloaded.export_agent_at(FIXTURE_AGENT, independent),
         BTreeSet::from([
