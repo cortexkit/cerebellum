@@ -1,4 +1,7 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -15,8 +18,17 @@ use crate::{
 
 const PRIVATE_MARKER: &str = "corpus-private-marker";
 
+mod drafts;
+mod inventory;
+mod joins;
+
 fn corpus() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/app-commands-v1")
+}
+
+fn read_json(path: &Path) -> Value {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
 #[test]
@@ -146,31 +158,21 @@ fn manifest_acceptance(reviewed: &ReviewedManifest) -> Value {
 
 #[test]
 fn manifest_vectors_match_review_and_keep_loaders_closed() {
-    let mut cases: Vec<_> = fs::read_dir(corpus())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            let case = path.file_name().unwrap().to_str().unwrap();
-            case.starts_with("valid-manifest-") || case.starts_with("invalid-manifest-")
-        })
-        .collect();
-    cases.sort_unstable();
+    let cases = inventory::cases("manifest");
     let mut accepted = Vec::new();
     let mut review_only_reasons = Vec::new();
-    for path in cases {
-        let case = path.file_name().unwrap().to_str().unwrap();
+    for case in cases.keys().map(String::as_str) {
+        let path = corpus().join(case);
         let raw = fs::read(path.join("input.json")).unwrap();
-        let catalog: Value =
-            serde_json::from_slice(&fs::read(path.join("ck.json")).unwrap()).unwrap();
-        let expected: Value =
-            serde_json::from_slice(&fs::read(path.join("expected.json")).unwrap()).unwrap();
+        let catalog = read_json(&path.join("ck.json"));
+        let expected = read_json(&path.join("expected.json"));
         check_manifest_pair(case, &raw, &catalog);
         check_catalog_example(case, &catalog);
         match review_manifest(&raw) {
             Ok(reviewed) => {
                 assert!(case.starts_with("valid-"), "{case}");
                 assert_eq!(manifest_acceptance(&reviewed), expected, "{case}");
-                accepted.push(case.to_owned());
+                accepted.push(case);
                 if reviewed.commands().is_empty() {
                     let loaded = load_bytes(&raw, Vec::new()).unwrap();
                     assert_eq!(reviewed.reach_digest(), loaded.reach_digest(), "{case}");
@@ -198,6 +200,7 @@ fn manifest_vectors_match_review_and_keep_loaders_closed() {
             }
         }
     }
+    inventory::check_controls(&cases, &accepted);
     assert_eq!(
         accepted,
         [
