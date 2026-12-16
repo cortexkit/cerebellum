@@ -37,7 +37,7 @@ fn connection_test_config() -> ModuleConfig {
             in_flight_age_stale_ms: 30_000,
         },
         agent_cursor: false,
-        browser: BrowserSurface::NotConfigured,
+        browser: crate::browser_choice::BrowserSettings::default(),
     }
 }
 

@@ -142,15 +142,7 @@ pub(super) async fn run(
                 .insert(tokio::task::spawn_blocking(move || {
                     let mut config = config;
                     let mut live = LiveSettings::default();
-                    #[cfg(target_os = "linux")]
-                    let mut applied_browser = None;
                     if let Some(startup) = startup {
-                        #[cfg(target_os = "linux")]
-                        let startup = {
-                            let mut startup = startup;
-                            applied_browser = Some(startup.validate_browser());
-                            startup
-                        };
                         let StartupSettings {
                             health,
                             agent_cursor,
@@ -168,10 +160,6 @@ pub(super) async fn run(
                     prepared.planes.egress_deadlines = deadlines;
                     if real_module {
                         apply_live(&prepared.planes, live);
-                        #[cfg(target_os = "linux")]
-                        if let Some(applied) = applied_browser {
-                            applied.record();
-                        }
                     }
                     (config, prepared, report)
                 }))

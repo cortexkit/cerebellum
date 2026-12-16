@@ -20,8 +20,8 @@ use crate::{
     browser_config::BrowserConfig,
     browser_launch::{
         windows_recovery::{open_windows_startup, open_windows_startup_with_control},
-        AuthorizedLaunchIntent, BrowserLaunchRecoveryFailure as Failure, DurableLaunchJournal,
-        LAUNCH_JOURNAL_FILE_NAME,
+        AuthorizedLaunchIntent, BrowserLaunchRecoveryFailure as Failure, BrowserProcessGeneration,
+        DurableLaunchJournal, LAUNCH_JOURNAL_FILE_NAME,
     },
     browser_launch_shared::launch_journal_config,
     profile::{HeldManagedRoot, ProfileLifecycle},
@@ -78,6 +78,29 @@ impl LaunchState {
         config: &BrowserConfig,
         capture_root: Option<&Path>,
     ) -> Result<Self, Failure> {
+        let control = WindowsOrphanProcessControl {
+            reap_deadline: Duration::from_millis(config.browser_exit_observation_deadline_ms),
+        };
+        Self::durable_recovering(home, capture_root, |locks, intent, generation| match intent
+            .profile
+            .disposition
+        {
+            crate::browser_launch::LaunchProfile::Capture => {
+                super::capture::recover_process(capture_root, intent, generation, &control)
+            }
+            _ => prove_orphan_gone(locks, intent, generation, &control),
+        })
+    }
+
+    pub(super) fn durable_recovering(
+        home: &Path,
+        capture_root: Option<&Path>,
+        recover_process: impl FnMut(
+            &mut CustodyLocks,
+            &AuthorizedLaunchIntent,
+            BrowserProcessGeneration,
+        ) -> bool,
+    ) -> Result<Self, Failure> {
         #[cfg(test)]
         super::STARTUP_RECOVERIES.with(|count| count.set(count.get() + 1));
         let (profile_root, lifecycle) = open_profile_root(home)?;
@@ -87,9 +110,6 @@ impl LaunchState {
                 .map_err(|_| Failure::JournalOpen)?,
         };
         let guard = writer.lock(&profile_root)?;
-        let control = WindowsOrphanProcessControl {
-            reap_deadline: Duration::from_millis(config.browser_exit_observation_deadline_ms),
-        };
         let startup = open_windows_startup_with_control(
             || writer.open(),
             || {
@@ -102,12 +122,7 @@ impl LaunchState {
                 }
                 _ => release_exact(locks, intent, &lifecycle),
             },
-            |locks, intent, generation| match intent.profile.disposition {
-                crate::browser_launch::LaunchProfile::Capture => {
-                    super::capture::recover_process(capture_root, intent, generation, &control)
-                }
-                _ => prove_orphan_gone(locks, intent, generation, &control),
-            },
+            recover_process,
         )?
         .ok_or(Failure::JournalOpen)?;
         let stranded_capture_records =

@@ -18,6 +18,15 @@ pub(crate) mod macos;
 ))]
 mod native_tests;
 pub(crate) mod resolution;
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, windows_agent_browser_reviewed)
+    )
+))]
+pub(crate) mod startup_tests;
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) mod windows;
 
@@ -29,22 +38,41 @@ use crate::{
     JournalPersistence, Planes,
 };
 
-pub(super) fn publish_startup(planes: &mut Planes) {
-    if planes.launch_service.is_none() {
-        // Recovery must finish before the module can serve a fresh launch.
-        let browser = construct(
-            planes.browser_choice.clone(),
-            BrowserTiming::default(),
-            ConstructionSite::StartupPublication,
-            SessionInputs {
-                journal: JournalPersistence::Durable,
-                signed_in: None,
-                recovery: &planes.management.launch_recovery_registry(),
-            },
-            #[cfg(test)]
-            None,
+pub(super) fn publish_startup(planes: &Planes, timing: BrowserTiming, real_module: bool) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, windows_agent_browser_reviewed)
+    ))]
+    publish_startup_with(planes, timing, real_module, |config, journal, registry| {
+        ProductionLaunchService::open_publishing(config, journal, registry);
+    });
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, windows_agent_browser_reviewed)
+    )))]
+    let _ = (planes, timing, real_module);
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, windows_agent_browser_reviewed)
+))]
+pub(crate) fn publish_startup_with(
+    planes: &Planes,
+    timing: BrowserTiming,
+    real_module: bool,
+    open: impl FnOnce(BrowserConfig, JournalPersistence, &LaunchRecoveryRegistry),
+) {
+    if real_module && planes.launch_service.is_none() {
+        // Publish the launch recovery handler even when there is no launcher.
+        open(
+            timing.into_pathless_config(),
+            JournalPersistence::Durable,
+            &planes.management.launch_recovery_registry(),
         );
-        planes.launch_service = browser.attach_launcher(&planes.capture);
     }
 }
 
@@ -57,25 +85,23 @@ pub(crate) enum BrowserProduct {
     DebianChromium,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BrowserChoice {
+    #[default]
     Disabled,
-    #[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
     Automatic {
         product: BrowserProduct,
     },
     Explicit(BrowserSurface),
 }
 
-impl From<BrowserSurface> for BrowserChoice {
-    fn from(surface: BrowserSurface) -> Self {
-        match surface {
-            BrowserSurface::NotConfigured => Self::Disabled,
-            BrowserSurface::Available(_) | BrowserSurface::Refused(_) => Self::Explicit(surface),
-        }
-    }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BrowserSettings {
+    pub(crate) choice: BrowserChoice,
+    pub(crate) timing: BrowserTiming,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BrowserTiming {
     launch_handshake_deadline_ms: u64,
     termination_grace_period_ms: u64,
@@ -98,7 +124,17 @@ impl Default for BrowserTiming {
 }
 
 impl BrowserTiming {
-    fn into_pathless_config(self) -> BrowserConfig {
+    pub(crate) fn from_config(config: &BrowserConfig) -> Self {
+        Self {
+            launch_handshake_deadline_ms: config.launch_handshake_deadline_ms,
+            termination_grace_period_ms: config.termination_grace_period_ms,
+            browser_idle_timeout_ms: config.browser_idle_timeout_ms,
+            browser_exit_observation_deadline_ms: config.browser_exit_observation_deadline_ms,
+            navigation_settle_deadline_ms: config.navigation_settle_deadline_ms,
+        }
+    }
+
+    pub(crate) fn into_pathless_config(self) -> BrowserConfig {
         BrowserConfig {
             executable_path: None,
             expected_identity: None,
@@ -111,13 +147,9 @@ impl BrowserTiming {
     }
 }
 
-pub(crate) enum ConstructionSite {
-    Plane { real_module: bool },
-    StartupPublication,
-}
-
 pub(crate) struct PlaneInputs {
     pub(crate) choice: BrowserChoice,
+    pub(crate) timing: BrowserTiming,
     pub(crate) real_module: bool,
     #[cfg(test)]
     pub(crate) hooks: Option<ConstructionHooks>,
@@ -136,14 +168,31 @@ pub(crate) struct SessionInputs<'a> {
 ))]
 use crate::browser_launch_service::ProductionLaunchService;
 
-#[cfg(all(test, windows, windows_agent_browser_reviewed))]
-type OpenWindowsForTest = Box<dyn FnOnce(&LaunchRecoveryRegistry) -> Arc<ProductionLaunchService>>;
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, windows_agent_browser_reviewed)
+    )
+))]
+type OpenServiceForTest = Box<
+    dyn FnOnce(
+        &BrowserConfig,
+        JournalPersistence,
+        &LaunchRecoveryRegistry,
+    ) -> Arc<ProductionLaunchService>,
+>;
 
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ConstructionHooks {
-    #[cfg(all(windows, windows_agent_browser_reviewed))]
-    pub(crate) open_windows_launch: Option<OpenWindowsForTest>,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, windows_agent_browser_reviewed)
+    ))]
+    pub(crate) open_launch: Option<OpenServiceForTest>,
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) windows_automatic: Option<crate::browser_launch_service::AutomaticHooks>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -173,7 +222,7 @@ pub(crate) struct BrowserConstruction {
 pub(crate) fn construct(
     choice: BrowserChoice,
     timing: BrowserTiming,
-    site: ConstructionSite,
+    real_module: bool,
     session: SessionInputs<'_>,
     #[cfg(test)] hooks: Option<ConstructionHooks>,
 ) -> BrowserConstruction {
@@ -214,18 +263,25 @@ pub(crate) fn construct(
         .as_ref()
         .and_then(|hooks| hooks.windows_automatic.clone());
 
+    #[cfg(all(
+        test,
+        any(
+            target_os = "macos",
+            target_os = "linux",
+            all(windows, windows_agent_browser_reviewed)
+        )
+    ))]
+    let mut hooks = hooks;
+
     #[cfg(any(
         target_os = "macos",
         target_os = "linux",
         all(windows, windows_agent_browser_reviewed)
     ))]
     let service = config.as_ref().and_then(|config| {
-        let open = match (&choice, &site) {
-            (BrowserChoice::Automatic { .. }, ConstructionSite::Plane { .. }) => {
-                crate::browser_build_admits()
-            }
-            (BrowserChoice::Explicit(_), ConstructionSite::StartupPublication) => true,
-            (BrowserChoice::Explicit(_), ConstructionSite::Plane { .. }) => {
+        let open = match &choice {
+            BrowserChoice::Automatic { .. } => crate::browser_build_admits(),
+            BrowserChoice::Explicit(_) => {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
                     config
@@ -238,12 +294,12 @@ pub(crate) fn construct(
                     true
                 }
             }
-            _ => false,
+            BrowserChoice::Disabled => false,
         };
         open.then(|| {
-            #[cfg(all(test, windows, windows_agent_browser_reviewed))]
-            if let Some(open) = hooks.and_then(|hooks| hooks.open_windows_launch) {
-                return open(recovery);
+            #[cfg(test)]
+            if let Some(open) = hooks.as_mut().and_then(|hooks| hooks.open_launch.take()) {
+                return open(config, journal, recovery);
             }
             #[cfg(not(all(test, any(target_os = "macos", target_os = "linux"))))]
             let service =
@@ -275,12 +331,12 @@ pub(crate) fn construct(
     let ConstructionHooks {
         automatic,
         capture_env,
+        ..
     } = hooks.unwrap_or_default();
     BrowserConstruction {
         choice,
         config,
-        runtime_browser: matches!(site, ConstructionSite::Plane { real_module: true })
-            .then_some(surface),
+        runtime_browser: real_module.then_some(surface),
         #[cfg(any(
             target_os = "macos",
             target_os = "linux",
@@ -357,9 +413,10 @@ impl BrowserConstruction {
 }
 
 impl PlaneInputs {
-    pub(crate) fn new(choice: BrowserChoice, real_module: bool) -> Self {
+    pub(crate) fn new(settings: BrowserSettings, real_module: bool) -> Self {
         Self {
-            choice,
+            choice: settings.choice,
+            timing: settings.timing,
             real_module,
             #[cfg(test)]
             hooks: None,
@@ -369,10 +426,8 @@ impl PlaneInputs {
     pub(crate) fn build(self, session: SessionInputs<'_>) -> BrowserConstruction {
         construct(
             self.choice,
-            BrowserTiming::default(),
-            ConstructionSite::Plane {
-                real_module: self.real_module,
-            },
+            self.timing,
+            self.real_module,
             session,
             #[cfg(test)]
             self.hooks,
@@ -416,13 +471,24 @@ mod tests {
     }
 
     fn planes(choice: BrowserChoice, real_module: bool) -> Planes {
+        planes_with_settings(
+            BrowserSettings {
+                choice,
+                ..BrowserSettings::default()
+            },
+            real_module,
+        )
+    }
+
+    fn planes_with_settings(browser: BrowserSettings, real_module: bool) -> Planes {
         Planes::with_browser_state_impl(
             Arc::new(HealthState::new()),
             JournalPersistence::Isolated,
             None,
             None,
             PlaneInputs {
-                choice,
+                choice: browser.choice,
+                timing: browser.timing,
                 real_module,
                 hooks: Some(ConstructionHooks::default()),
             },
@@ -436,7 +502,10 @@ mod tests {
             module_id: "cerebellum".into(),
             health: HealthConfig::default(),
             agent_cursor: false,
-            browser: fixture,
+            browser: BrowserSettings {
+                choice: BrowserChoice::Explicit(fixture),
+                ..BrowserSettings::default()
+            },
         };
         send_hello(&writer, &config, planes.runtime_browser.is_some(), false)
             .await
@@ -470,7 +539,7 @@ mod tests {
     fn not_configured_reply() -> Value {
         json!({
             "outcome":"executable_missing",
-            "reason":"Configure browser.executable_path and browser.expected_identity in Cerebellum's settings, then restart the module.",
+            "reason":"Agent browser is off. To turn it on, set Agent browser to Automatic in Settings, then restart Browser and Computer Use.",
         })
     }
 
@@ -551,8 +620,10 @@ mod tests {
                 ),
             };
         let view = settings_view(json!({}));
-        let default_surface = settings::StartupSettings::from_view(&view).unwrap().browser;
-        let disabled = planes(default_surface.into(), true);
+        let disabled = planes_with_settings(
+            settings::StartupSettings::from_view(&view).unwrap().browser,
+            true,
+        );
         assert_eq!(disabled.browser_choice, BrowserChoice::Disabled);
         assert_eq!(
             disabled.runtime_browser,
@@ -572,11 +643,17 @@ mod tests {
             assert_eq!(reply, not_configured_reply());
         }
 
-        let automatic_choice = BrowserChoice::Automatic {
-            product: BrowserProduct::default(),
-        };
-        let automatic = planes(automatic_choice.clone(), true);
-        assert_eq!(automatic.browser_choice, automatic_choice);
+        let view = settings_view(json!({"browser":{"mode":"automatic"}}));
+        let automatic = planes_with_settings(
+            settings::StartupSettings::from_view(&view).unwrap().browser,
+            true,
+        );
+        assert_eq!(
+            automatic.browser_choice,
+            BrowserChoice::Automatic {
+                product: BrowserProduct::ChromeStable
+            }
+        );
         let config = automatic.browser_config.as_ref().unwrap();
         assert_eq!(config.executable_path, None);
         assert_eq!(config.expected_identity, None);
@@ -629,7 +706,7 @@ mod tests {
         let mut explicit_config = config.clone();
         explicit_config.executable_path = Some(std::env::current_exe().unwrap());
         let explicit_surface = BrowserSurface::Available(explicit_config.clone());
-        let explicit = planes(explicit_surface.clone().into(), true);
+        let explicit = planes(BrowserChoice::Explicit(explicit_surface.clone()), true);
         assert_eq!(
             explicit.browser_choice,
             BrowserChoice::Explicit(explicit_surface.clone())
@@ -639,7 +716,7 @@ mod tests {
         let explicit_hello = hello(&explicit, explicit_surface.clone()).await;
         assert_served(&explicit, &explicit_hello, supported, user_supported).await;
         // HELLO adds computer evidence and flat tools to the manifest builder's baseline.
-        let fixture = planes(explicit_surface.clone().into(), false);
+        let fixture = planes(BrowserChoice::Explicit(explicit_surface.clone()), false);
         assert_eq!(automatic_hello, hello(&fixture, explicit_surface).await);
         let baseline =
             serde_json::to_value(manifest::build_with_browser_config("cerebellum", supported))
@@ -724,34 +801,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn linux_startup_refusal_remains_explicit_and_precedes_missing_executable() {
-        let view = settings_view(json!({"browser": {
-            "executable_path": std::env::current_exe().unwrap(),
-            "expected_identity": "invalid-digest",
-        }}));
-        let mut startup = settings::StartupSettings::from_view(&view).unwrap();
-        // The malformed digest fails before the launch-time probe can start a process.
-        let _ = startup.validate_browser();
-        let BrowserSurface::Refused(error) = &startup.browser else {
-            panic!("expected a refusal for the configured image");
-        };
-        assert_eq!(error.reason.reason_code(), "executable_probe_failed");
-        let planes = planes(startup.browser.clone().into(), true);
-        assert_eq!(
-            planes.browser_choice,
-            BrowserChoice::Explicit(startup.browser.clone())
-        );
-        assert_eq!(planes.runtime_browser, Some(startup.browser));
-        assert!(planes.browser_config.is_none());
-        assert!(planes.launch_service.is_none());
-        let (_, reply) =
-            request(&planes, flat_tools::BROWSER_USE, json!({"action":"launch"})).await;
-        assert_eq!(reply["outcome"], "identity_unverifiable", "{reply}");
-        assert_eq!(reply["reason_code"], "executable_probe_failed", "{reply}");
-    }
-
-    #[cfg(target_os = "linux")]
     #[test]
     fn debian_chromium_builds_a_pathless_service_and_retains_the_product() {
         let choice = BrowserChoice::Automatic {
@@ -764,79 +813,5 @@ mod tests {
             None
         );
         assert!(planes.launch_service.is_some());
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn explicit_missing_path_still_publishes_at_startup() {
-        use crate::launch_recovery::ClearRefusal;
-
-        let mut config = BrowserTiming::default().into_pathless_config();
-        config.executable_path = Some(std::env::current_exe().unwrap().join("missing"));
-        let choice = BrowserSurface::Available(config.clone()).into();
-        let planes = planes(choice, true);
-        assert!(planes.launch_service.is_none());
-        let recovery = planes.management.launch_recovery_registry();
-        assert_eq!(
-            recovery.preview("project", None),
-            Err(ClearRefusal::NotReady)
-        );
-
-        let startup = construct(
-            planes.browser_choice,
-            BrowserTiming::default(),
-            ConstructionSite::StartupPublication,
-            SessionInputs {
-                journal: JournalPersistence::Isolated,
-                signed_in: None,
-                recovery: &recovery,
-            },
-            None,
-        );
-        assert_eq!(startup.config, Some(config));
-        assert!(startup.runtime_browser.is_none());
-        assert!(startup.attach_launcher(&planes.capture).is_some());
-        assert_eq!(
-            recovery.preview("project", None),
-            Err(ClearRefusal::NotRetained)
-        );
-    }
-
-    #[cfg(all(windows, windows_agent_browser_reviewed))]
-    #[tokio::test]
-    async fn windows_pathless_timing_setting_is_explicit_and_refused_at_launch() {
-        use crate::browser_launch_service::DISCOVERY_ATTEMPTS;
-
-        let discovery_before = DISCOVERY_ATTEMPTS.get();
-        let view = settings_view(json!({"browser":{"launch_handshake_deadline_ms": 12_345}}));
-        let surface = settings::StartupSettings::from_view(&view).unwrap().browser;
-        let BrowserSurface::Available(config) = &surface else {
-            panic!("timing-only settings should yield an available browser");
-        };
-        assert_eq!(config.executable_path, None);
-        assert_eq!(config.launch_handshake_deadline_ms, 12_345);
-        let planes = planes(surface.clone().into(), true);
-        assert_eq!(planes.browser_config.as_ref(), Some(config));
-        assert_eq!(
-            planes.browser_choice,
-            BrowserChoice::Explicit(surface.clone())
-        );
-        assert_eq!(planes.runtime_browser, Some(surface));
-        assert!(planes.launch_service.is_some());
-        assert_eq!(
-            launch::browser_launch_prerequisite(
-                &planes.browser_choice,
-                planes.runtime_browser.as_ref(),
-            ),
-            Some(not_configured_reply()),
-        );
-        assert_eq!(DISCOVERY_ATTEMPTS.get(), discovery_before);
-        let (_, reply) =
-            request(&planes, flat_tools::BROWSER_USE, json!({"action":"launch"})).await;
-        if crate::browser_build_admits() {
-            assert_eq!(reply, not_configured_reply());
-        } else {
-            assert_eq!(reply["code"], "tool_disabled", "{reply}");
-        }
     }
 }

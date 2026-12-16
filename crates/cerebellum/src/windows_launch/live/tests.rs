@@ -305,6 +305,9 @@ async fn windows_automatic_journal_image_is_reaped_on_startup() {
             assert!(journal.active_launch_record(sequence).unwrap().is_none());
         })
         .unwrap();
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 fn block_deletion(path: &Path) -> fs::File {
@@ -313,6 +316,143 @@ fn block_deletion(path: &Path) -> fs::File {
         .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE, not FILE_SHARE_DELETE
         .open(path)
         .unwrap()
+}
+
+#[tokio::test]
+async fn windows_recovery_without_a_launcher_reconciles_old_records_and_refuses_clear() {
+    use crate::browser_choice::{
+        publish_startup_with,
+        startup_tests::{startup, startup_planes},
+    };
+    use crate::browser_launch_service::{DISCOVERY_ATTEMPTS, STARTUP_RECOVERIES};
+    use crate::windows_launch::discovery::DiscoveryRoots;
+
+    let mut modes = vec![None];
+    if !crate::browser_build_admits() {
+        modes.push(Some("automatic"));
+    }
+    for mode in modes {
+        let home = cortexkit_test_support::ScratchDir::new("windows-startup-recovery");
+        let settings = startup(mode, 700);
+        let config = settings.timing.into_pathless_config();
+        let state = Arc::new(LaunchState::durable(&home, &config, None).unwrap());
+        let project = "windows-startup-test";
+        let (cleanup, sequence) = stage_finished_process(
+            &state,
+            state.lifecycle().unwrap(),
+            &accepted(project),
+            "before-upgrade",
+        );
+        let profile = cleanup.profile.directory().to_owned();
+        let supervisor = cleanup.profile.supervisor;
+        let recorded_generation =
+            BrowserProcessGeneration::from_windows_filetime(supervisor.pid, supervisor.start_time);
+        state
+            .with_journal(|journal| {
+                assert!(journal.active_launch_record(sequence).unwrap().is_some())
+            })
+            .unwrap();
+        drop(cleanup);
+        drop(state);
+
+        let planes = startup_planes(settings.clone(), true);
+        let before = STARTUP_RECOVERIES.get();
+        let discovery = DISCOVERY_ATTEMPTS.get();
+        let mut orphan_alive = true;
+        publish_startup_with(
+            &planes,
+            settings.timing,
+            true,
+            |config, journal, registry| {
+                assert!(journal.is_durable());
+                assert_eq!(config.launch_handshake_deadline_ms, 700);
+                assert!(config.executable_path.is_none() && config.expected_identity.is_none());
+                // Stand in for a live orphan at the process boundary. Journal
+                // reconciliation and profile custody still run on the fixture root.
+                let recovered =
+                    LaunchState::durable_recovering(&home, None, |_, intent, generation| {
+                        assert_eq!(intent.launch_attempt_id, "before-upgrade");
+                        assert_eq!(generation, recorded_generation);
+                        assert!(std::mem::replace(&mut orphan_alive, false));
+                        true
+                    });
+                let service = ProductionLaunchService::new_publishing(
+                    config,
+                    registry,
+                    DiscoveryRoots::new(None, None, None),
+                    vec![],
+                    None,
+                    recovered,
+                );
+                let recovered = service.startup.as_ref().unwrap();
+                assert!(recovered.pending.is_empty());
+                recovered
+                    .with_journal(|journal| {
+                        assert!(journal.active_launch_record(sequence).unwrap().is_none())
+                    })
+                    .unwrap();
+            },
+        );
+        assert!(
+            !orphan_alive,
+            "the service must reap the recorded generation"
+        );
+        assert_eq!(STARTUP_RECOVERIES.get(), before + 1);
+        assert_eq!(DISCOVERY_ATTEMPTS.get(), discovery);
+        assert!(profile.is_dir());
+        assert!(planes.launch_service.is_none());
+        let (reply, question) = planes
+            .management
+            .open_launch_recovery_clear(project, None, true)
+            .await;
+        assert!(question.is_none());
+        assert_eq!(reply["reason"], "process_table_unreadable");
+    }
+}
+
+#[test]
+fn windows_off_start_publishes_the_automatic_equivalent_journal_failure() {
+    use crate::browser_choice::{
+        publish_startup_with,
+        startup_tests::{startup, startup_planes},
+    };
+    use crate::browser_launch::BrowserLaunchRecoveryFailure;
+    use crate::launch_recovery::{ClearRefusal, LaunchRecoveryRegistry};
+    use crate::windows_launch::discovery::DiscoveryRoots;
+
+    let open = |config, registry: &LaunchRecoveryRegistry| {
+        let service = ProductionLaunchService::open_durable_at(
+            config,
+            registry,
+            DiscoveryRoots::new(None, None, None),
+            vec![],
+            None,
+        );
+        service
+            .startup
+            .err()
+            .expect("missing data home must fail recovery")
+    };
+    let automatic = startup(Some("automatic"), 700);
+    let failure = open(
+        automatic.timing.into_pathless_config(),
+        &LaunchRecoveryRegistry::new(),
+    );
+    assert_eq!(failure, BrowserLaunchRecoveryFailure::JournalOpen);
+    let off = startup(None, 700);
+    let planes = startup_planes(off.clone(), true);
+    publish_startup_with(&planes, off.timing, true, |config, journal, registry| {
+        assert!(journal.is_durable());
+        assert_eq!(open(config, registry), failure);
+    });
+    assert!(planes.launch_service.is_none());
+    assert_eq!(
+        planes
+            .management
+            .launch_recovery_registry()
+            .preview("windows-startup-test", None),
+        Err(ClearRefusal::ProcessTableUnreadable)
+    );
 }
 
 #[test]

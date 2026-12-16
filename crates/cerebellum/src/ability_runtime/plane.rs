@@ -291,7 +291,19 @@ impl<'a> PlaneCall<'a> {
             None => handle_browser_control(name, arguments, self.facts, self.planes).await,
         };
         SeamOutcome::from_plane(
-            self.planes.browser.finish_reply(name, result),
+            self.planes
+                .browser
+                .finish_reply(name, result)
+                .map(|result| {
+                    if name == crate::browser_session::BROWSER_LAUNCH {
+                        crate::browser_choice::launch::explain_refusal(
+                            result,
+                            &self.planes.browser_choice,
+                        )
+                    } else {
+                        result
+                    }
+                }),
             None,
             browser::RESULT_SCHEMA_VIOLATION_CODE,
         )

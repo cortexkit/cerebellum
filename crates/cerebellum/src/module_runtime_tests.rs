@@ -168,13 +168,7 @@ async fn browser_controls_check_the_executable_only_for_own_launch() {
             assert_eq!(value["tabs"], json!([]));
         }
         if corr == 4 {
-            assert!(
-                value["reason"]
-                    .as_str()
-                    .unwrap()
-                    .contains("browser.executable_path"),
-                "{value}"
-            );
+            assert_eq!(value["reason"], "Agent browser is off. To turn it on, set Agent browser to Automatic in Settings, then restart Browser and Computer Use.");
         }
     }
 }
@@ -812,23 +806,27 @@ async fn settings_live_drops_an_unanswered_report_on_reconnect() {
 #[tokio::test]
 #[cfg(unix)]
 async fn settings_hello_manifest_matches_old_configured_hello_except_for_review_opt_in() {
+    use browser_choice::{BrowserChoice, BrowserSettings, BrowserTiming};
+
     let contents = include_str!("../tests/fixtures/legacy-macos-settings.jsonc");
+    let browser = browser_config::parse_browser_config(contents)
+        .unwrap()
+        .unwrap();
     let mut config = ModuleConfig {
         connection_file_path: PathBuf::from("fixture"),
         module_id: "cerebellum".into(),
         health: parse_config(contents).unwrap().health,
         agent_cursor: true,
-        browser: BrowserSurface::Available(
-            browser_config::parse_browser_config(contents)
-                .unwrap()
-                .unwrap(),
-        ),
+        browser: BrowserSettings {
+            timing: BrowserTiming::from_config(&browser),
+            choice: BrowserChoice::Explicit(BrowserSurface::Available(browser)),
+        },
     };
     let (writer, mut sent) = mpsc::channel(2);
     send_hello(&writer, &config, false, false).await.unwrap();
     let previous = sent.recv().await.unwrap();
-    for surface in [config.browser.clone(), BrowserSurface::NotConfigured] {
-        config.browser = surface;
+    for browser in [config.browser.clone(), BrowserSettings::default()] {
+        config.browser = browser;
         send_hello(&writer, &config, true, true).await.unwrap();
         let new = sent.recv().await.unwrap();
         let mut new = body(&new);

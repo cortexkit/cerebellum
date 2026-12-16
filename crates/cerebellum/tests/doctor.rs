@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use cortexkit_doctor::{runner, FixClass, Mode, Severity};
+use cortexkit_doctor::{runner, Mode};
 use cortexkit_doctor_conformance::{Adapter, Outcome};
 
 #[allow(dead_code)]
@@ -51,7 +51,7 @@ impl Drop for Homes {
 }
 
 #[test]
-fn doctor_reports_missing_executable_without_starting_module() {
+fn doctor_checks_legacy_settings_without_starting_module() {
     let home = Homes::new();
     let config = home.0.join("config");
     let data = home.0.join("data");
@@ -65,11 +65,19 @@ fn doctor_reports_missing_executable_without_starting_module() {
     )
     .unwrap();
     let findings = output.findings();
-    assert_eq!(findings.len(), 1);
-    let found = &findings[0];
-    assert_eq!(found.id().as_str(), "browser.executable_missing");
-    assert_eq!(found.severity(), Severity::Warning);
-    assert_eq!(found.fix().class(), FixClass::None);
+    #[cfg(target_os = "linux")]
+    assert!(
+        findings.is_empty(),
+        "Linux doctor has no legacy browser findings"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(findings.len(), 1);
+        let found = &findings[0];
+        assert_eq!(found.id().as_str(), "browser.executable_missing");
+        assert_eq!(found.severity(), cortexkit_doctor::Severity::Warning);
+        assert_eq!(found.fix().class(), cortexkit_doctor::FixClass::None);
+    }
     assert!(!data.exists(), "doctor created a module data directory");
 }
 
@@ -136,11 +144,7 @@ fn production_doctor_passes_read_only_conformance() {
             "output.valid"
         ]
     );
-    // The kit's fix rules can't run against the production binary: a fix asks
-    // the person to confirm, and the only Chrome a test can create is a temp
-    // file owned by the test user, which the ownership guard rightly refuses
-    // to re-pin. The fix path is covered by unit tests in `doctor/linux/tests.rs`
-    // with a test-only trust seam.
+    // Cerebellum offers no automatic doctor fixes.
     assert_eq!(
         skipped,
         [

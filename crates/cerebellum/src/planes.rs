@@ -1,5 +1,7 @@
 use super::*;
-use crate::browser_choice::{BrowserChoice, PlaneInputs, SessionInputs};
+use crate::browser_choice::{
+    BrowserChoice, BrowserSettings, BrowserTiming, PlaneInputs, SessionInputs,
+};
 
 impl Planes {
     /// Share the clock used by existing leases without replacing its epoch.
@@ -80,9 +82,7 @@ impl Planes {
             .with_cingulate(opener, store)
     }
 
-    /// A browser config with every deadline short and no executable, for
-    /// tests. A running module builds through `with_browser_config` with the
-    /// config it loaded, `None` when the file names no browser.
+    /// Isolated test planes with short browser deadlines and no executable.
     pub fn new(health: Arc<HealthState>) -> Self {
         Self::with_browser_config_journaling(
             health,
@@ -118,7 +118,7 @@ impl Planes {
         }
     }
 
-    /// Build with a durable journal. What a running module uses.
+    /// Build explicitly configured fixture planes with a durable journal.
     pub fn with_browser_config(
         health: Arc<HealthState>,
         browser_config: Option<BrowserConfig>,
@@ -182,8 +182,9 @@ impl Planes {
             standing,
             signed_in,
             PlaneInputs::new(
-                browser_config.map_or(BrowserChoice::Disabled, |config| {
-                    BrowserSurface::Available(config).into()
+                browser_config.map_or_else(BrowserSettings::default, |config| BrowserSettings {
+                    timing: BrowserTiming::from_config(&config),
+                    choice: BrowserChoice::Explicit(BrowserSurface::Available(config)),
                 }),
                 false,
             ),
@@ -246,7 +247,7 @@ impl Planes {
         .with_isolated_storage(journal == JournalPersistence::Isolated)
         .with_standing_browser_grants(standing)
         .with_signed_in_domains(Arc::clone(&signed_in));
-        if journal == JournalPersistence::Durable {
+        if journal.is_durable() {
             management.ability_grants = crate::ability_grants::AbilityGrants::production()
                 .ok()
                 .map(Arc::new);
@@ -616,12 +617,13 @@ impl Planes {
             None,
             None,
             PlaneInputs {
-                choice: BrowserSurface::Available(config).into(),
+                timing: BrowserTiming::from_config(&config),
+                choice: BrowserChoice::Explicit(BrowserSurface::Available(config)),
                 real_module: false,
                 hooks: Some(crate::browser_choice::ConstructionHooks {
-                    open_windows_launch: Some(Box::new({
+                    open_launch: Some(Box::new({
                         let service = Arc::clone(&service);
-                        move |registry| {
+                        move |_, _, registry| {
                             service.publish_recovery(registry);
                             service
                         }

@@ -1107,7 +1107,7 @@ fn release_orphan_profile_custody_at<P: SupervisorLivenessProbe>(
 
 /// [`retake_orphan_profile_custody_at`] for tests that only need to know it
 /// succeeded.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 fn retain_orphan_profile_custody_at<P: SupervisorLivenessProbe>(
     root: &Path,
     intent: &crate::browser_launch::AuthorizedLaunchIntent,
@@ -3081,7 +3081,7 @@ mod profile_persistence_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod orphan_recovery_tests {
     use super::*;
     use crate::browser_launch::{
@@ -3591,10 +3591,148 @@ mod orphan_recovery_tests {
         );
     }
 
+    #[test]
+    fn off_start_publishes_the_same_journal_open_failure_as_automatic() {
+        use crate::browser_choice::{
+            publish_startup_with,
+            startup_tests::{startup, startup_planes},
+        };
+        use crate::launch_recovery::{ClearRefusal, LaunchRecoveryRegistry};
+        use cerebellum_core::journal::FilesystemJournalStorage;
+
+        let invalid_journal = TestRoot::new("journal-is-a-directory");
+        let open = |config, registry: &LaunchRecoveryRegistry| {
+            let service = ProductionLaunchService::open_publishing_with_journal(
+                config,
+                crate::JournalPersistence::Isolated,
+                registry,
+                || {
+                    DurableLaunchJournal::open(
+                        launch_journal_config(),
+                        crate::PlaneJournalStorage::Filesystem(FilesystemJournalStorage::new(
+                            &invalid_journal.0,
+                        )),
+                    )
+                },
+            );
+            assert_eq!(
+                service.startup_failure,
+                Some(BrowserLaunchRecoveryFailure::JournalOpen)
+            );
+            service.require_recovered_startup()
+        };
+        let automatic = startup(Some("automatic"), 700);
+        let automatic_failure = open(
+            automatic.timing.into_pathless_config(),
+            &LaunchRecoveryRegistry::new(),
+        );
+        let disabled = startup(None, 700);
+        let planes = startup_planes(disabled.clone(), true);
+        publish_startup_with(
+            &planes,
+            disabled.timing,
+            true,
+            |config, persistence, registry| {
+                assert!(persistence.is_durable());
+                assert_eq!(open(config, registry), automatic_failure);
+            },
+        );
+        assert_eq!(
+            planes
+                .management
+                .launch_recovery_registry()
+                .preview("project-1", None),
+            Err(ClearRefusal::NotRetained)
+        );
+        assert!(planes.launch_service.is_none());
+    }
+
+    #[tokio::test]
+    async fn off_start_reaps_a_recorded_orphan_and_publishes_clear_state() {
+        use crate::browser_choice::{
+            publish_startup_with,
+            startup_tests::{startup, startup_planes},
+        };
+        use crate::launch_recovery::ClearRefusal;
+
+        let disabled = startup(None, 700);
+        let planes = startup_planes(disabled.clone(), true);
+        assert_eq!(
+            planes
+                .management
+                .launch_recovery_registry()
+                .preview("project-1", None),
+            Err(ClearRefusal::NotReady)
+        );
+        let mut reaped = false;
+        struct TrackReap<'a>(&'a mut bool);
+        impl OrphanBrowserProcessControl for TrackReap<'_> {
+            fn observed_start_time_micros(
+                &mut self,
+                pid: u32,
+            ) -> Result<Option<u64>, OrphanProcessControlFailure> {
+                assert_eq!(pid, 4242);
+                Ok(Some(ORPHAN_START_TIME))
+            }
+            fn terminate_and_reap(
+                &mut self,
+                generation: BrowserProcessGeneration,
+            ) -> Result<(), OrphanProcessControlFailure> {
+                assert_eq!(
+                    (generation.pid, generation.start_time_micros),
+                    (4242, ORPHAN_START_TIME)
+                );
+                *self.0 = true;
+                Ok(())
+            }
+        }
+        publish_startup_with(
+            &planes,
+            disabled.timing,
+            true,
+            |config, persistence, registry| {
+                assert!(persistence.is_durable());
+                assert!(config.executable_path.is_none() && config.expected_identity.is_none());
+                let service = ProductionLaunchService::open_with_recovery(
+                    config,
+                    ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+                    |_, root| {
+                        let path = root.resolve().unwrap();
+                        let intent = installed_durable_claim(&path);
+                        let storage = dispatched_launch_journal(&intent);
+                        let mut journal = DurableLaunchJournal::open(
+                            launch_journal_config(),
+                            crate::PlaneJournalStorage::InMemory(storage),
+                        )
+                        .unwrap();
+                        let (failure, retained) =
+                            recover_and_retain(&mut journal, &mut TrackReap(&mut reaped), root);
+                        assert_eq!(failure, None);
+                        assert!(retained.is_empty());
+                        assert!(journal.active_launch_record(1).unwrap().is_none());
+                        assert_eq!(lock_count(&path), 0);
+                        (Some(journal), failure, retained)
+                    },
+                );
+                assert!(registry.publish(service.recovery.clone()));
+            },
+        );
+        assert!(reaped);
+        assert!(planes.launch_service.is_none());
+        let (reply, question) = planes
+            .management
+            .open_launch_recovery_clear("project-1", None, true)
+            .await;
+        assert!(question.is_none());
+        assert_eq!(reply["reason"], "not_retained");
+    }
+
     /// An operator's clear of a launch record startup recovery kept, driven
     /// through the launch service's own recovery, launch path and custody, and
     /// the management plane's question and answer.
     mod launch_recovery_clear {
+        mod pathless;
+
         use super::*;
         use crate::browser_launch::{
             ExecutableIdentityChain, ExecutableIdentityCheckpoints, ExecutableIdentityClaim,

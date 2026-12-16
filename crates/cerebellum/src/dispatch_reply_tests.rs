@@ -82,7 +82,7 @@ async fn a_bind_awaiting_a_control_answer_gets_it_while_a_later_request_waits_it
         module_id: "cerebellum".into(),
         health: HealthConfig::DEFAULT,
         agent_cursor: false,
-        browser: BrowserSurface::NotConfigured,
+        browser: crate::browser_choice::BrowserSettings::default(),
     };
     let (module_side, mut peer) = tokio::io::duplex(1 << 20);
     let (mut reader, writer) = tokio::io::split(module_side);
@@ -165,7 +165,7 @@ async fn an_answer_nobody_awaits_waits_its_turn_and_is_dropped() {
         module_id: "cerebellum".into(),
         health: HealthConfig::DEFAULT,
         agent_cursor: false,
-        browser: BrowserSurface::NotConfigured,
+        browser: crate::browser_choice::BrowserSettings::default(),
     };
     let (module_side, mut peer) = tokio::io::duplex(1 << 20);
     let (mut reader, writer) = tokio::io::split(module_side);

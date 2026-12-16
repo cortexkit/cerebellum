@@ -378,6 +378,9 @@ async fn update_during_launch(after_first_image: bool, byte_identical: bool) {
 async fn swap_before_spawn_is_refused_at_the_first_image_then_retry_accepts_b() {
     let _serial = TESTS.lock().await;
     update_during_launch(false, false).await;
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[cfg(target_os = "linux")]
@@ -385,12 +388,18 @@ async fn swap_before_spawn_is_refused_at_the_first_image_then_retry_accepts_b() 
 async fn byte_identical_replacement_is_refused_at_the_first_image() {
     let _serial = TESTS.lock().await;
     update_during_launch(false, true).await;
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[tokio::test]
 async fn swap_after_first_image_is_refused_by_continuity_then_retry_accepts_b() {
     let _serial = TESTS.lock().await;
     update_during_launch(true, false).await;
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[cfg(target_os = "linux")]
@@ -423,6 +432,9 @@ async fn package_record_change_refuses_even_while_the_verified_image_is_unchange
     assert_eq!(*fixture.stopped.first_images.lock().unwrap(), [true]);
     fixture.assert_barred_and_gone();
     assert_rolled_back(&fixture.effects);
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 async fn cancel_when_native_verifier_returns(cleanup: Cleanup) {
@@ -496,18 +508,27 @@ async fn cancel_when_native_verifier_returns(cleanup: Cleanup) {
 async fn cancellation_when_the_first_image_verifier_returns_reaps_without_release() {
     let _serial = TESTS.lock().await;
     cancel_when_native_verifier_returns(Cleanup::Normal).await;
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[tokio::test]
 async fn unproven_reap_retains_custody_even_when_cancellation_is_pending() {
     let _serial = TESTS.lock().await;
     cancel_when_native_verifier_returns(Cleanup::UnprovenReap).await;
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[tokio::test]
 async fn unproven_spawn_cleanup_retains_custody_even_when_cancellation_is_pending() {
     let _serial = TESTS.lock().await;
     cancel_when_native_verifier_returns(Cleanup::UnprovenSpawn).await;
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[tokio::test]
@@ -538,4 +559,7 @@ async fn expiry_when_the_first_image_verifier_returns_reaps_without_release() {
         .active_launch_record(1)
         .unwrap()
         .is_none());
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }

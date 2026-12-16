@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) static SERVICE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) use super::super::resolution::TEST_LOCK as SERVICE_TESTS;
 
 pub(crate) struct Fixture(pub(crate) PathBuf);
 
@@ -256,10 +256,11 @@ pub(crate) fn service_fixture(
         None,
         PlaneInputs {
             choice,
+            timing: BrowserTiming::default(),
             real_module: true,
             hooks: Some(ConstructionHooks {
                 windows_automatic: Some(hooks),
-                open_windows_launch: Some(Box::new(move |registry| {
+                open_launch: Some(Box::new(move |_, _, registry| {
                     fixture.publish_recovery(registry);
                     fixture
                 })),
@@ -381,6 +382,49 @@ async fn windows_automatic_checks_deadline_and_cancellation_before_creation() {
             .unwrap()
             .is_none());
     }
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
+}
+
+#[tokio::test]
+async fn windows_explicit_fixture_uses_its_path_without_automatic_resolution() {
+    let _serial = SERVICE_TESTS.lock().await;
+    let home = Fixture::new();
+    let mut config = BrowserTiming::default().into_pathless_config();
+    let missing = home.0.join("no-fixture-browser.exe");
+    config.executable_path = Some(missing.clone());
+    config.expected_identity = Some(CHROME_PUBLISHER.into());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let hooks = AutomaticHooks {
+        before_discovery: Some(Arc::new({
+            let reads = reads.clone();
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
+        })),
+        ..AutomaticHooks::default()
+    };
+    let (planes, _, _) = service_fixture(
+        &home.0,
+        home.roots(),
+        BrowserChoice::Explicit(crate::BrowserSurface::Available(config)),
+        hooks,
+        Some(true),
+    );
+    let refusal = planes
+        .launch_service
+        .as_ref()
+        .unwrap()
+        .launch(&accepted(), "missing-fixture")
+        .err()
+        .expect("there is no fixture image");
+    assert_eq!(
+        refusal,
+        json!({"outcome":"executable_missing", "expected_path":missing})
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    ResolutionWorkers::shared().wait_until_idle().await;
 }
 
 #[tokio::test]
@@ -462,6 +506,9 @@ async fn windows_automatic_control_and_capture_each_resolve_pathless_once() {
         0
     );
     assert!(open_journal(&fixture.0).read_attempt(1).is_err());
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 fn copy_application(source: &Path, destination: &Path) {
@@ -477,7 +524,8 @@ fn copy_application(source: &Path, destination: &Path) {
     }
 }
 
-fn windows_automatic_completes_with_held_file(swap_before_creation: bool) {
+async fn windows_automatic_completes_with_held_file(swap_before_creation: bool) {
+    let _serial = SERVICE_TESTS.lock().await;
     let provisioned = PathBuf::from(
         std::env::var_os("CK_WINDOWS_BROWSER_CHROME").expect("provisioned Chrome Stable"),
     );
@@ -569,16 +617,17 @@ fn windows_automatic_completes_with_held_file(swap_before_creation: bool) {
             fs::rename(&replacement, &selected).unwrap();
         }
     }
+    ResolutionWorkers::shared().wait_until_idle().await;
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires provisioned native Chrome Stable on Windows"]
-fn windows_browser_real_automatic_holds_verified_image_before_creation() {
-    windows_automatic_completes_with_held_file(true);
+async fn windows_browser_real_automatic_holds_verified_image_before_creation() {
+    windows_automatic_completes_with_held_file(true).await;
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires provisioned native Chrome Stable on Windows"]
-fn windows_browser_real_automatic_holds_verified_image_until_resume() {
-    windows_automatic_completes_with_held_file(false);
+async fn windows_browser_real_automatic_holds_verified_image_until_resume() {
+    windows_automatic_completes_with_held_file(false).await;
 }

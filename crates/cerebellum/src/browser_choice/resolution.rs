@@ -48,6 +48,9 @@ pub(crate) enum ResolutionFailure {
 
 pub(crate) struct ResolutionWorkers(Semaphore);
 
+#[cfg(test)]
+pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl ResolutionWorkers {
     pub(super) const fn new() -> Self {
         Self(Semaphore::const_new(MAX_ACTIVE_READERS))
@@ -59,7 +62,7 @@ impl ResolutionWorkers {
     }
 
     #[cfg(test)]
-    pub(super) async fn wait_until_idle(&self) {
+    pub(crate) async fn wait_until_idle(&self) {
         let _all = self
             .0
             .acquire_many(MAX_ACTIVE_READERS as u32)

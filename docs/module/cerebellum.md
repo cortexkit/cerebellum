@@ -235,6 +235,10 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 Withdrawing an approval stops every action that hasn't started posting input; an action already posting can finish.
 An action starts posting when the dispatch worker begins its input sequence, after any wait for the fronting or input lock. That sequence may prepare the app before sending its first event.
 
+### `/browser/mode`
+
+**Agent browser.** Find and verify the stable version of Google Chrome when an agent needs a browser. Choose Automatic or Off. The default is Off, and changes apply after the module restarts.
+
 ### `/browser/website_approval`
 
 **Website approval.** With `each_site` (the default), the website card leads with approvals for the requested site. With `all_sites`, permission for all public sites comes first when eligible. Sign-in and payment forms, local addresses, and lasting changes still need site-specific approval. Applies to the next call.

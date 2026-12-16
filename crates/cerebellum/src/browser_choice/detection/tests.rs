@@ -28,8 +28,9 @@ fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
 }
 
 #[cfg(windows)]
-#[test]
-fn windows_disabled_is_off_and_unadmitted_automatic_is_unsupported() {
+#[tokio::test]
+async fn windows_disabled_is_off_and_unadmitted_automatic_is_unsupported() {
+    let _serial = crate::browser_choice::resolution::TEST_LOCK.lock().await;
     let config = BrowserTiming::default().into_pathless_config();
     assert_eq!(
         poll_once(detect_windows(DetectionChoice::Disabled, &config)),
@@ -40,6 +41,7 @@ fn windows_disabled_is_off_and_unadmitted_automatic_is_unsupported() {
         poll_once(detect_windows(automatic(), &config)),
         Poll::Ready(Detection::Unsupported)
     );
+    ResolutionWorkers::shared().wait_until_idle().await;
 }
 
 #[tokio::test]

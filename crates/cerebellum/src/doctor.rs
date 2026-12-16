@@ -2,50 +2,48 @@
 //! `XDG_CONFIG_HOME` and `XDG_DATA_HOME`, never from the user's home directory.
 
 use std::ffi::OsStr;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use std::fs::File;
+#[cfg(any(target_os = "macos", windows))]
 use std::io;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use std::io::Read;
+#[cfg(any(target_os = "macos", windows))]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, PreflightError};
+#[cfg(any(target_os = "macos", windows))]
 use cortexkit_doctor::{Evidence, Finding, FindingId, Fix, Severity};
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use rustix::fs::{open, Mode, OFlags};
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use serde::Deserialize;
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::AppliedBrowser;
 #[cfg(windows)]
 mod windows;
 
 const MANIFEST: &str = include_str!("../doctor-manifest.json");
+#[cfg(any(target_os = "macos", windows))]
 const CONFIG_LIMIT: u64 = 1024 * 1024;
 
 /// Handle `doctor` before the runtime, registration, or stores are opened.
 pub fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
     module::run(
         args,
-        |_| with_doctor(|doctor| doctor.check()),
-        |finding| {
-            let Some(doctor) = Doctor::from_env() else {
-                return Err(PreflightError::Failed);
-            };
-            doctor.preflight(finding)
+        |_| {
+            #[cfg(any(target_os = "macos", windows))]
+            return with_doctor(|doctor| doctor.check());
+            #[cfg(not(any(target_os = "macos", windows)))]
+            Ok::<_, CheckError>(vec![])
         },
-        |finding| match Doctor::from_env() {
-            Some(doctor) => doctor.fix(finding),
-            None => fix_failed(),
-        },
+        |_| Err(PreflightError::Failed),
+        |_| FixOutcome::refused(FixRefusal::PlanChanged),
         MANIFEST,
     )
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn with_doctor(
     check: impl FnOnce(Doctor) -> io::Result<Vec<Finding>>,
 ) -> Result<Vec<Finding>, CheckError> {
@@ -53,14 +51,14 @@ fn with_doctor(
     check(doctor).map_err(|_| CheckError)
 }
 
+#[cfg(any(target_os = "macos", windows))]
 struct Doctor {
     config_path: PathBuf,
-    #[cfg(target_os = "linux")]
-    applied_path: PathBuf,
     #[cfg(windows)]
     data_home: PathBuf,
 }
 
+#[cfg(any(target_os = "macos", windows))]
 impl Doctor {
     fn from_env() -> Option<Self> {
         fn home(name: &str) -> Option<PathBuf> {
@@ -74,18 +72,16 @@ impl Doctor {
     }
 
     fn new(config_home: &Path, data_home: &Path) -> Self {
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(windows))]
         let _ = data_home;
         Self {
             config_path: config_home.join("cortexkit/cerebellum.jsonc"),
-            #[cfg(target_os = "linux")]
-            applied_path: linux::applied_path(data_home),
             #[cfg(windows)]
             data_home: data_home.to_owned(),
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     fn check(&self) -> io::Result<Vec<Finding>> {
         let text = match read_text(&self.config_path, CONFIG_LIMIT) {
             Ok(text) => text,
@@ -99,49 +95,17 @@ impl Doctor {
         if !path.is_file() {
             return Ok(vec![missing_executable()]);
         }
-        #[cfg(target_os = "linux")]
-        return Ok(linux::identity_finding(
-            &settings,
-            self.applied().as_ref(),
-            linux::ImageTrust::System,
-        )
-        .into_iter()
-        .map(|identity| identity.finding)
-        .collect());
-        #[cfg(not(target_os = "linux"))]
         Ok(vec![])
-    }
-
-    fn preflight(&self, finding: &Finding) -> Result<(), PreflightError> {
-        #[cfg(target_os = "linux")]
-        return self.check_edit_lock(finding);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = finding;
-            Err(PreflightError::Failed)
-        }
-    }
-
-    fn fix(&self, finding: Finding) -> FixOutcome {
-        #[cfg(target_os = "linux")]
-        return self.apply(finding, linux::ImageTrust::System);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = finding;
-            FixOutcome::refused(FixRefusal::PlanChanged)
-        }
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[derive(Default, Deserialize)]
 struct BrowserSettings {
     executable_path: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
-    expected_identity: Option<String>,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 impl BrowserSettings {
     fn parse(text: &str) -> io::Result<Self> {
         #[derive(Deserialize)]
@@ -165,7 +129,7 @@ impl BrowserSettings {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn open_regular(path: &Path) -> io::Result<File> {
     // Reject special files, and don't block on open if a FIFO races that check.
     if !std::fs::symlink_metadata(path)?.is_file() {
@@ -182,12 +146,12 @@ fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn read_text(path: &Path, limit: u64) -> io::Result<String> {
     read_open_text(&open_regular(path)?, limit)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn read_open_text(file: &File, limit: u64) -> io::Result<String> {
     let mut text = String::new();
     file.take(limit + 1).read_to_string(&mut text)?;
@@ -197,6 +161,7 @@ fn read_open_text(file: &File, limit: u64) -> io::Result<String> {
     Ok(text)
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn finding(id: &str, level: Severity, summary: &str, evidence: Vec<Evidence>, fix: Fix) -> Finding {
     Finding::new(
         FindingId::new(id).expect("fixed doctor id"),
@@ -208,6 +173,7 @@ fn finding(id: &str, level: Severity, summary: &str, evidence: Vec<Evidence>, fi
     .expect("valid doctor finding")
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn missing_executable() -> Finding {
     finding(
         "browser.executable_missing",
@@ -216,17 +182,4 @@ fn missing_executable() -> Finding {
         vec![],
         Fix::none(false),
     )
-}
-
-fn fix_failed() -> FixOutcome {
-    FixOutcome::failed("settings_write_failed", vec![]).expect("valid fix failure code")
-}
-
-#[cfg(target_os = "linux")]
-fn code(name: &str, value: &str) -> Evidence {
-    Evidence::new(
-        name,
-        cortexkit_doctor::EvidenceValue::Code(value.to_owned()),
-    )
-    .expect("valid doctor code")
 }

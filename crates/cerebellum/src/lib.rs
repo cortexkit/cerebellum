@@ -1234,10 +1234,7 @@ impl CapabilityWithheld {
     pub const fn remedy(self) -> &'static str {
         match self {
             Self::Unknown => "this module does not provide that capability",
-            Self::BrowserNotConfigured => {
-                "configure browser.executable_path and browser.expected_identity in \
-                 cerebellum.jsonc, then restart this module"
-            }
+            Self::BrowserNotConfigured => browser_choice::launch::OFF_MESSAGE,
             Self::NotAdmitted => {
                 "this capability exists but is not served in this version; do not retry"
             }
@@ -2053,7 +2050,10 @@ pub async fn run_entry_prepared_for_test(
         module_id: DEFAULT_MODULE_ID.into(),
         health: HealthConfig::default(),
         agent_cursor: false,
-        browser: BrowserSurface::Available(browser),
+        browser: browser_choice::BrowserSettings {
+            timing: browser_choice::BrowserTiming::from_config(&browser),
+            choice: browser_choice::BrowserChoice::Explicit(BrowserSurface::Available(browser)),
+        },
     };
     conclude(module_runtime::run(config, prepare, false, registration).await)
 }
@@ -2208,7 +2208,7 @@ struct ModuleConfig {
     module_id: String,
     health: HealthConfig,
     agent_cursor: bool,
-    browser: BrowserSurface,
+    browser: browser_choice::BrowserSettings,
 }
 
 impl ModuleConfig {
@@ -2223,7 +2223,7 @@ impl ModuleConfig {
             module_id,
             health: HealthConfig::default(),
             agent_cursor: true,
-            browser: BrowserSurface::NotConfigured,
+            browser: browser_choice::BrowserSettings::default(),
         })
     }
 }
@@ -2239,10 +2239,10 @@ fn prepare_module(
     let registry = consent_drain::production_registry(real_module);
     let mut planes = Planes::with_browser_state_impl(
         health_state,
-        JournalPersistence::Durable,
+        JournalPersistence::for_module(real_module),
         None,
         None,
-        browser_choice::PlaneInputs::new(config.browser.clone().into(), real_module),
+        browser_choice::PlaneInputs::new(config.browser.clone(), real_module),
     )
     .with_cingulate(
         Arc::new(cingulate_client::route::DaemonCingulate::supervised(
@@ -2313,11 +2313,13 @@ fn prepare_module(
         ));
         cursor.enable(config.agent_cursor);
     }
-    browser_choice::publish_startup(&mut planes);
+    browser_choice::publish_startup(&planes, config.browser.timing, real_module);
     // After launch recovery has terminated any capture browser a previous
     // module process left running, remove the profiles it left.
     #[cfg(not(windows))]
-    planes.capture.sweep_at_startup();
+    if real_module {
+        planes.capture.sweep_at_startup();
+    }
     let idle_enforcer = browser_config.clone().map(|browser| {
         let sessions = planes.sessions.clone();
         let clock = Arc::clone(&planes.lease_clock);
@@ -3022,7 +3024,11 @@ async fn send_hello(
     body["manifest"] = compose_hello_manifest(
         &config.module_id,
         &default_computer_context(),
-        (!production).then_some(&config.browser),
+        match (&config.browser.choice, production) {
+            (browser_choice::BrowserChoice::Explicit(surface), false) => Some(surface),
+            (_, false) => Some(&BrowserSurface::NotConfigured),
+            (_, true) => None,
+        },
         manifest::build_provenance(),
     );
     let body = serde_json::to_vec(&body).map_err(ModuleError::Json)?;
@@ -3275,6 +3281,20 @@ pub enum JournalPersistence {
     Durable,
     /// Held in memory and discarded with the plane. For tests.
     Isolated,
+}
+
+impl JournalPersistence {
+    fn for_module(real_module: bool) -> Self {
+        if real_module {
+            Self::Durable
+        } else {
+            Self::Isolated
+        }
+    }
+
+    fn is_durable(&self) -> bool {
+        *self == Self::Durable
+    }
 }
 
 /// Where a journal that honours [`JournalPersistence`] keeps its state.

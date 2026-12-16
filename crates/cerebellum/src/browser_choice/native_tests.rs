@@ -1,4 +1,4 @@
-use super::{BrowserChoice, BrowserProduct, PlaneInputs};
+use super::{BrowserChoice, BrowserProduct, BrowserSettings, PlaneInputs};
 use crate::{
     browser_launch::ExecutableIdentityCheckpoints,
     browser_session::{BrowserSessionTerminalOutcome, LaunchedBrowser, SessionCleanupOutcome},
@@ -8,7 +8,10 @@ use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition, SessionKi
 use std::sync::Arc;
 use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
-fn assert_verified_launch(product: BrowserProduct) {
+async fn assert_verified_launch(product: BrowserProduct) {
+    use super::resolution::{ResolutionWorkers, TEST_LOCK};
+
+    let _serial = TEST_LOCK.lock().await;
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     assert_eq!(
         std::env::var("RUNNER_ENVIRONMENT").as_deref(),
@@ -21,8 +24,11 @@ fn assert_verified_launch(product: BrowserProduct) {
         None,
         None,
         PlaneInputs::new(
-            BrowserChoice::Automatic {
-                product: product.clone(),
+            BrowserSettings {
+                choice: BrowserChoice::Automatic {
+                    product: product.clone(),
+                },
+                ..BrowserSettings::default()
             },
             true,
         ),
@@ -84,25 +90,26 @@ fn assert_verified_launch(product: BrowserProduct) {
         crate::windows_launch::launcher::spawn_attempts_for_test(),
         spawns + 1
     );
+    ResolutionWorkers::shared().wait_until_idle().await;
 }
 
 #[cfg(target_os = "linux")]
-#[test]
+#[tokio::test]
 #[ignore = "requires the hosted Ubuntu Chrome Stable package and private Xvfb display"]
-fn linux_browser_real_automatic_launches_ubuntu_chrome() {
-    assert_verified_launch(BrowserProduct::ChromeStable);
+async fn linux_browser_real_automatic_launches_ubuntu_chrome() {
+    assert_verified_launch(BrowserProduct::ChromeStable).await;
 }
 
 #[cfg(target_os = "linux")]
-#[test]
+#[tokio::test]
 #[ignore = "requires the hosted Debian Chromium package and private Xvfb display"]
-fn linux_browser_real_automatic_launches_debian_chromium() {
-    assert_verified_launch(BrowserProduct::DebianChromium);
+async fn linux_browser_real_automatic_launches_debian_chromium() {
+    assert_verified_launch(BrowserProduct::DebianChromium).await;
 }
 
 #[cfg(windows)]
-#[test]
+#[tokio::test]
 #[ignore = "requires hosted native Chrome Stable in a standard Windows install location"]
-fn windows_browser_real_automatic_launches_installed_chrome() {
-    assert_verified_launch(BrowserProduct::ChromeStable);
+async fn windows_browser_real_automatic_launches_installed_chrome() {
+    assert_verified_launch(BrowserProduct::ChromeStable).await;
 }

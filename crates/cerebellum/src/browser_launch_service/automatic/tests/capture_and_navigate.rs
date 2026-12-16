@@ -21,6 +21,7 @@ fn capture_plane(hooks: Hooks, fixture: &test_support::Fixture) -> Planes {
     let plane = plane_with_hooks(ConstructionHooks {
         automatic: Some(hooks),
         capture_env: Some(capture_env(fixture)),
+        ..ConstructionHooks::default()
     });
     plane
         .capture
@@ -194,7 +195,17 @@ async fn one_service_rediscovers_through_each_entry_without_disturbing_an_attach
                         Entry::Navigate => navigate(&plane, 5, serial).await,
                         Entry::Capture => unreachable!(),
                     };
-                    if let Some(expected) = expected {
+                    if let Some(mut expected) = expected {
+                        if matches!(entry, Entry::Navigate) {
+                            use crate::browser_choice::launch::{
+                                STABLE_ABSENT_MESSAGE, UNVERIFIED_MESSAGE,
+                            };
+                            expected["reason"] = json!(if version == 0 {
+                                STABLE_ABSENT_MESSAGE
+                            } else {
+                                UNVERIFIED_MESSAGE
+                            });
+                        }
                         assert_eq!(reply_b, expected, "{entry:?}, install {version}");
                     } else {
                         assert_eq!(
@@ -248,6 +259,9 @@ async fn one_service_rediscovers_through_each_entry_without_disturbing_an_attach
         }
     }
     close(&plane, &a, id_a).await;
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 async fn assert_no_inquiry_probes(plane: &Planes, facts: &AcceptedBindFacts, effects: &Effects) {
@@ -296,8 +310,9 @@ async fn assert_no_inquiry_probes(plane: &Planes, facts: &AcceptedBindFacts, eff
     assert!(matches!(
         crate::settings::StartupSettings::from_view(&view)
             .unwrap()
-            .browser,
-        crate::BrowserSurface::NotConfigured
+            .browser
+            .choice,
+        crate::browser_choice::BrowserChoice::Disabled
     ));
     assert_eq!(effects.resolves.load(SeqCst), 0);
 }
@@ -332,6 +347,9 @@ async fn capture_passes_the_current_invocation_into_the_blocking_launch() {
         .active_launch_record(1)
         .unwrap()
         .is_none());
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[cfg(target_os = "macos")]
@@ -393,6 +411,9 @@ async fn check_capture_backup_expiry(before_query: bool) {
         .active_launch_record(1)
         .unwrap()
         .is_none());
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[derive(Clone, Copy)]

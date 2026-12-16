@@ -16,7 +16,7 @@ mod capture_and_navigate;
 
 // Resolution permits are process-wide. These tests deliberately leave one
 // reader blocked, so do not compete for its second permit with each other.
-static TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+use crate::browser_choice::resolution::TEST_LOCK as TESTS;
 
 const UNVERIFIED: &str = "executable_probe_failed";
 
@@ -221,6 +221,7 @@ fn plane_with_hooks(hooks: ConstructionHooks) -> Planes {
         None,
         PlaneInputs {
             real_module: true,
+            timing: crate::browser_choice::BrowserTiming::default(),
             choice: BrowserChoice::Automatic {
                 product: BrowserProduct::ChromeStable,
             },
@@ -333,6 +334,9 @@ async fn automatic_pathless_construction_installs_a_real_service_without_a_probe
     );
     assert_eq!(effects.resolves.load(SeqCst), 0);
     effects.assert_no_custody_or_child();
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[tokio::test]
@@ -362,6 +366,91 @@ async fn automatic_service_resolves_a_pathless_launch_before_profile_work() {
         );
         effects.assert_no_custody_or_child();
     }
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
+}
+
+#[tokio::test]
+async fn explicit_fixture_uses_its_path_and_never_resolves_automatic() {
+    use crate::browser_choice::{BrowserSettings, BrowserTiming};
+
+    let _serial = TESTS.lock().await;
+    let effects = Arc::new(Effects::default());
+    let path = std::env::current_exe().unwrap();
+    let mut config = BrowserTiming::default().into_pathless_config();
+    config.executable_path = Some(path.clone());
+    let settings = BrowserSettings {
+        timing: BrowserTiming::from_config(&config),
+        choice: BrowserChoice::Explicit(crate::BrowserSurface::Available(config.clone())),
+    };
+    let mut input = PlaneInputs::new(settings, false);
+    input.hooks = Some(ConstructionHooks {
+        automatic: Some(fake_hooks(&effects, || {
+            panic!("Explicit entered Automatic resolution")
+        })),
+        ..ConstructionHooks::default()
+    });
+    let planes = Planes::with_browser_state_impl(
+        Arc::new(HealthState::new()),
+        JournalPersistence::Isolated,
+        None,
+        None,
+        input,
+    );
+    assert_eq!(
+        planes
+            .browser_config
+            .as_ref()
+            .unwrap()
+            .executable_path
+            .as_ref(),
+        Some(&path)
+    );
+    assert!(
+        planes.launch_service.is_some(),
+        "fixture executable satisfies the file check"
+    );
+    // The supplied fixture has no identity so launch refuses before starting a process.
+    assert_eq!(
+        launch(&planes).await,
+        json!({"outcome":"internal_failure", "stage":"expected_identity"})
+    );
+    assert_eq!(effects.resolves.load(SeqCst), 0);
+    ResolutionWorkers::shared().wait_until_idle().await;
+}
+
+#[tokio::test]
+async fn browser_launch_wire_distinguishes_confirmed_absence_from_unverified() {
+    use crate::{control_flags, handle_tool_request_for_test_with_planes, Frame, FrameType};
+
+    let _serial = TESTS.lock().await;
+    for (failure, outcome, expected_reason) in [
+        (ResolutionFailure::NotInstalled, "executable_missing", "The stable version of Google Chrome wasn’t found on this computer. Install it, then try again."),
+        (ResolutionFailure::Unverified, "identity_unverifiable", "Couldn’t verify Google Chrome on this computer. Check the Chrome installation before trying again."),
+    ] {
+        let effects = Arc::new(Effects::default());
+        let planes = plane(fake_hooks(&effects, move || Err(failure)));
+        for (corr, request) in [
+            (1, json!({"name":"browser_use","arguments":{"action":"launch"}})),
+            (2, json!({"name":"browser.launch","arguments":{}})),
+        ] {
+            let frame = Frame::build(FrameType::Request, control_flags(), 4, 1, corr, serde_json::to_vec(&request).unwrap()).unwrap();
+            let (writer, mut replies) = tokio::sync::mpsc::channel(8);
+            handle_tool_request_for_test_with_planes(frame, &writer, &planes).await.unwrap();
+            let response = replies.try_recv().unwrap();
+            assert_eq!(response.header.ty, FrameType::Response);
+            let reply: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(reply["outcome"], outcome, "{reply}");
+            assert_eq!(reply["reason"], expected_reason, "{reply}");
+            if outcome == "identity_unverifiable" {
+                assert_eq!(reply["reason_code"], UNVERIFIED, "{reply}");
+            }
+        }
+        assert_eq!(effects.resolves.load(SeqCst), 2);
+        effects.assert_no_custody_or_child();
+    }
+    ResolutionWorkers::shared().wait_until_idle().await;
 }
 
 #[tokio::test]
@@ -420,6 +509,9 @@ async fn stalled_resolution_times_out_without_blocking_a_following_attempt() {
         .unwrap()
         .unwrap();
     effects.assert_no_custody_or_child();
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 fn reopened(storage: &InMemoryJournalStorage) -> ProductionLaunchJournal {
@@ -488,6 +580,9 @@ async fn zero_budget_after_intent_rolls_back_without_creating_a_child() {
             .acquire_launch_slot_for_profile("route", None),
         crate::browser_session::LaunchSlot::Acquired { .. }
     ));
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[tokio::test]
@@ -533,6 +628,9 @@ async fn cancellation_at_creation_returns_the_bare_refusal_and_rolls_back() {
             .acquire_launch_slot_for_profile("route", None),
         crate::browser_session::LaunchSlot::Acquired { .. }
     ));
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[cfg(target_os = "macos")]
@@ -613,6 +711,9 @@ async fn check_backup_expiry(before_query: bool) {
             .acquire_launch_slot_for_profile("route", None),
         crate::browser_session::LaunchSlot::Acquired { .. }
     ));
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[cfg(target_os = "macos")]
@@ -651,6 +752,9 @@ async fn automatic_fake_launch_refuses_a_backed_up_crash_reports_directory_and_r
             .acquire_launch_slot_for_profile("route", None),
         crate::browser_session::LaunchSlot::Acquired { .. }
     ));
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 fn invocation_guard(cancelled: crate::CancelHandle) -> Arc<crate::ability_grants::InvocationGuard> {
@@ -730,6 +834,9 @@ async fn handshake_does_not_restart_the_budget_after_release() {
     assert_eq!(effects.spawns.load(SeqCst), 1);
     assert_eq!(effects.releases.load(SeqCst), 1);
     assert_rolled_back(&effects);
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 struct RecordedCustody(Option<String>);
@@ -800,4 +907,7 @@ async fn successful_automatic_launch_reports_both_checkpoints_and_is_recoverable
         &plane,
     )
     .await;
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
