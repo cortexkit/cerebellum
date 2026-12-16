@@ -40,26 +40,23 @@ impl CaptureLauncher for ChosenLaunchService {
                 #[cfg(test)]
                 self.hooks.as_ref(),
             )
-            .map_err(|refusal| capture_launch_refusal(&refusal, self.scratch_on_unproven_cleanup()))
+            .map_err(|refusal| capture_launch_refusal(&refusal))
     }
 
     fn scratch_on_unproven_cleanup(&self) -> CaptureScratch {
-        // A cleanup that failed leaves a started browser possibly running, so
-        // it never proves the capture profile unused, whichever browser was
-        // chosen.
-        CaptureScratch::Retain
+        UNPROVEN_CAPTURE_SCRATCH
     }
 }
 
-/// The capture refusal for a launch refusal, and what becomes of the capture
-/// scratch. Only a cleanup failure keeps the scratch, as `unproven_cleanup`
-/// says: every other refusal means no browser is left that could still use it.
-fn capture_launch_refusal(
-    refusal: &Value,
-    unproven_cleanup: CaptureScratch,
-) -> (CaptureLaunchRefusal, CaptureScratch) {
+// A cleanup failure leaves a browser possibly running, regardless of which
+// browser was chosen.
+const UNPROVEN_CAPTURE_SCRATCH: CaptureScratch = CaptureScratch::Retain;
+
+/// Translate the launch refusal and decide whether the capture scratch can be
+/// removed. Only a cleanup failure leaves open the possibility of a live browser.
+fn capture_launch_refusal(refusal: &Value) -> (CaptureLaunchRefusal, CaptureScratch) {
     let scratch = if refusal["outcome"] == "cleanup_failure" {
-        unproven_cleanup
+        UNPROVEN_CAPTURE_SCRATCH
     } else {
         CaptureScratch::Dispose
     };
@@ -533,7 +530,7 @@ mod launch_refusal_tests {
 
     fn capture_refusal(error: AttestedLaunchError) -> (String, CaptureScratch) {
         let refusal = map_readiness_error(AttestedReadinessError::AttestedLaunch(error));
-        let (refusal, scratch) = capture_launch_refusal(&refusal, CaptureScratch::Retain);
+        let (refusal, scratch) = capture_launch_refusal(&refusal);
         (refusal.stage, scratch)
     }
 
@@ -618,6 +615,9 @@ mod close_progress_tests {
 
 #[cfg(test)]
 mod scratch_evidence_tests {
+    #[cfg(target_os = "macos")]
+    mod macos_failure_tests;
+
     use std::ffi::OsString;
 
     use cerebellum_core::journal::InMemoryJournalStorage;
