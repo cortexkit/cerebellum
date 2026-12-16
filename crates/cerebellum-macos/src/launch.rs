@@ -2717,17 +2717,31 @@ mod tests {
             .release()
             .expect("release exact generation");
         let generation = released.generation();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
         let started = Instant::now();
-        // Only the hand-offs this reap makes count below.
-        let _ = take_hand_offs();
+        let reaper = std::thread::spawn(move || {
+            // Hand-offs are recorded per thread, so these are exactly the
+            // ones this reap made.
+            let _ = take_hand_offs();
+            let result = released.reap_exited();
+            let _ = sender.send((result, take_hand_offs()));
+        });
+        let outcome = receiver.recv_timeout(RELEASED_CHILD_CLEANUP_BUDGET + Duration::from_secs(3));
+        let elapsed = started.elapsed();
+        if outcome.is_err() {
+            // A reap that overran its budget may still be polling the target.
+            // Kill the target only while this fixture's exact generation still
+            // holds the PID, and never wait for the stuck thread.
+            let _ = terminate_exact_generation(generation);
+        }
+        let (result, hand_offs) = outcome.expect("the reap returned within its budget");
+        reaper.join().expect("join the reap thread");
 
         assert_eq!(
-            released.reap_exited(),
+            result,
             Err(ProcessControlError::Reap(io::ErrorKind::TimedOut))
         );
-
-        let elapsed = started.elapsed();
-        let hand_offs = take_hand_offs();
         let [(hand_off, LateChild::Alone(handed))] = hand_offs[..] else {
             panic!("expected the target alone to be handed off: {hand_offs:?}");
         };
@@ -2748,11 +2762,12 @@ mod tests {
         );
         // The collector is now the target's only waiter, so the test waits for
         // the report tied to this hand-off rather than for the target itself.
+        // That report is the proof of the reap: a later wait on the PID could
+        // meet a new process that has reused it.
         assert!(
             await_late_reap(hand_off, generation.pid as c_int, LATE_REAP_WATCHDOG),
             "the late collector did not reap the killed target"
         );
-        assert_reaped_by_launcher(generation.pid);
     }
 
     #[test]
@@ -2827,10 +2842,12 @@ mod tests {
         let elapsed = started.elapsed();
         if matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
             // A broken command can still be waiting on the stopped child.
-            // A slow sender alone isn't evidence the PID still belongs to it.
-            if process_start_time(guardian as u32) == ProcessStartTime::Started(guardian_start) {
-                let _ = send_sigkill(guardian);
-            }
+            // A slow sender alone isn't evidence the PID still belongs to it,
+            // so only the guardian's exact generation is killed.
+            let _ = terminate_exact_generation(ProcessGeneration {
+                pid: guardian as u32,
+                start_time_micros: guardian_start,
+            });
         }
         // A timed-out command may still be blocked even after the rescue
         // attempt. Never wait for its thread to prove it missed the deadline.
