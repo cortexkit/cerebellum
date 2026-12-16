@@ -868,16 +868,22 @@ async fn check_managed_settings(test: &str, queue_age_stale_ms: u64, refusal: Op
 }
 
 const UNREGISTERED_PROBE: &str = "CEREBELLUM_UNREGISTERED_PROBE";
+const UNREGISTERED_PROBE_DONE: &str = "CEREBELLUM_UNREGISTERED_PROBE_DONE";
 
-async fn check_unregistered_decisions() {
+async fn check_unregistered_decisions(directory: &Path) {
     // The daemon already staged this test executable under /tmp. Each child
     // starts with its own SDK decision cache, without editing our environment.
     let exe = std::env::current_exe().unwrap();
     for mode in ["missing", "refused"] {
+        let witness = directory.join(format!("unregistered-{mode}-{}-done", std::process::id()));
+        assert!(!witness.exists(), "{mode} probe witness must be fresh");
         let mut command = tokio::process::Command::new(&exe);
         command
             .args(["--exact", "claim_consumer_probe"])
             .env(UNREGISTERED_PROBE, mode)
+            .env(UNREGISTERED_PROBE_DONE, &witness)
+            .env_remove("CEREBELLUM_CLAIM_PROBE")
+            .env_remove("CEREBELLUM_CLAIM_PROBE_DONE")
             .env_remove(REGISTRATION_FD_ENV)
             .env_remove(DAEMON_PID_ENV)
             .kill_on_drop(true);
@@ -895,6 +901,12 @@ async fn check_unregistered_decisions() {
             "{mode} registration probe failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
+        );
+        let completed = fs::read_to_string(&witness)
+            .unwrap_or_else(|error| panic!("{mode} probe did not report completion: {error}"));
+        assert_eq!(
+            completed, mode,
+            "registration probe completed the wrong mode"
         );
     }
 }
@@ -921,14 +933,18 @@ fn claim_consumer_probe() {
             .block_on(async {
                 assert!(registration::adopt_channel().unwrap().is_none());
             });
+        let witness =
+            std::env::var_os(UNREGISTERED_PROBE_DONE).expect("parent supplies witness path");
+        fs::write(witness, mode).unwrap();
         return;
     }
     let Some(connection_path) = std::env::var_os("CEREBELLUM_CLAIM_PROBE") else {
         return;
     };
-    let done =
-        std::env::var_os("CEREBELLUM_CLAIM_PROBE_DONE").expect("parent supplies completion path");
-    let failure = PathBuf::from(&done).with_extension("failed");
+    let done = PathBuf::from(
+        std::env::var_os("CEREBELLUM_CLAIM_PROBE_DONE").expect("parent supplies completion path"),
+    );
+    let failure = done.with_extension("failed");
     std::panic::set_hook(Box::new(move |info| {
         let _ = fs::write(&failure, info.to_string());
     }));
@@ -973,7 +989,7 @@ fn claim_consumer_probe() {
         let result = consumer.call(RouteTarget::ManagementSurface { module_id:"ckbus".into() }, BindIdentity::new("probe", "claim-probe"),
             serde_json::to_vec(&json!({"method":"ckbus.credential","params":{}})).unwrap(), Default::default()).await;
         assert!(matches!(result, Err(subc_client_rs::consumer::CallError::Module(ref body)) if body.code == "test_bus_unavailable"), "fixture must receive the claimed SDK call: {result:?}");
-        check_unregistered_decisions().await;
+        check_unregistered_decisions(done.parent().unwrap()).await;
         fs::write(done, b"passed").unwrap();
     });
 }
