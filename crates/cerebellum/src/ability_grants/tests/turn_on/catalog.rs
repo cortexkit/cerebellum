@@ -1,6 +1,7 @@
 use super::*;
 use crate::ability_catalog::reconcile::tests::{
-    apply_card_version, grant_store, mark_withdrawn, reports_queued, Home, ROOT,
+    apply_card_version, fixture_io::catalog_io, grant_store, mark_withdrawn, reports_queued, Home,
+    ROOT,
 };
 
 async fn offer_then_change(version: &str, incarnation: &str, revoked: bool) {
@@ -114,17 +115,17 @@ async fn offer_then_change(version: &str, incarnation: &str, revoked: bool) {
 
 #[tokio::test]
 async fn catalog_card_cannot_grant_after_same_version_reinstall() {
-    offer_then_change("1.0.0", "second", false).await;
+    catalog_io!(offer_then_change("1.0.0", "second", false)).await;
 }
 
 #[tokio::test]
 async fn catalog_v2_card_cannot_join_v1_and_only_the_current_card_can_grant() {
-    offer_then_change("2.0.0", "first", false).await;
+    catalog_io!(offer_then_change("2.0.0", "first", false)).await;
 }
 
 #[tokio::test]
 async fn catalog_card_cannot_grant_after_publisher_revocation() {
-    offer_then_change("1.0.0", "first", true).await;
+    catalog_io!(offer_then_change("1.0.0", "first", true)).await;
 }
 
 #[tokio::test]
@@ -132,7 +133,7 @@ async fn catalog_card_cannot_grant_after_copy_alteration() {
     let home = Home::new();
     let catalog = home.load();
     let store = grant_store(&catalog);
-    apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
+    catalog_io!(apply_card_version(&catalog, 1, "1.0.0", "first", false)).await;
     let selected = catalog.select(ROOT).unwrap().unwrap();
     let package = &selected.copy.package;
     let service = cingulate();
