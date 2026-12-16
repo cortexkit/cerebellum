@@ -117,6 +117,7 @@ impl Driver {
                 call_mode: subc_protocol::call_mode::CallMode::Classic,
                 codemode_head: None,
                 flow_id: None,
+                paired_device: None,
             },
         }
     }

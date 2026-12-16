@@ -3798,7 +3798,7 @@ async fn handle_route_request(
         return Box::pin(agent_data::handle(&frame, writer, &facts, planes)).await;
     }
     if facts.surface == RouteSurface::Management
-        && !management_dispatch::ability_access::is_phone(facts.principal.as_ref())
+        && !management_dispatch::ability_access::is_paired_device(&facts)
     {
         let body = serde_json::from_slice::<Value>(&frame.body).ok();
         if body

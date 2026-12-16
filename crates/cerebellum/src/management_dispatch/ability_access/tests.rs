@@ -1,6 +1,7 @@
 use super::*;
 
 mod grant;
+mod paired_devices;
 mod samples;
 
 use std::{
@@ -56,6 +57,24 @@ fn facts(principal: Principal) -> AcceptedBindFacts {
 fn desktop() -> AcceptedBindFacts {
     let mut facts = facts(Principal::Direct);
     facts.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
+    facts
+}
+
+/// Synthetic paired-device harnesses in the shape Callosum stamps.
+const PHONE_HARNESS: &str = "fed-phone:0123456789abcdef0123456789abcdef";
+const APP_HARNESS: &str = "fed-app:fedcba9876543210fedcba9876543210";
+
+fn callosum() -> Principal {
+    principal(cerebellum_core::identity::PAIRED_DEVICE_CARRIER)
+}
+
+/// Facts as a Callosum bind classified as `device` retains them.
+fn paired(device: PairedDevice) -> AcceptedBindFacts {
+    let mut facts = facts(callosum());
+    facts.paired_device = Some(device);
+    if device == PairedDevice::ProductionPhone {
+        facts.peer_build = Some("production".into());
+    }
     facts
 }
 
@@ -198,10 +217,16 @@ impl Fixture {
 async fn admission_matrix_is_applied_before_params_or_store_reads() {
     let fixture = Fixture::new();
     fixture.set_bytes(b"not JSON");
-    let mut production_phone = facts(principal("fed-phone:test"));
-    production_phone.peer_build = Some("production".into());
-    let mut development_phone = production_phone.clone();
+    let production_phone = paired(PairedDevice::ProductionPhone);
+    let mut development_phone = paired(PairedDevice::UnprovenPhone);
     development_phone.peer_build = Some("development".into());
+    // The retired test-only principals, now refused at bind, admit nothing
+    // even when facts carrying them reach the dispatcher.
+    let mut legacy_phone = facts(principal("fed-phone:test"));
+    legacy_phone.peer_build = Some("production".into());
+    // A paired kind on a route Callosum did not open admits nothing either.
+    let mut foreign_device = facts(principal("prefrontal"));
+    foreign_device.paired_device = Some(PairedDevice::App);
     let mut acting = desktop();
     acting.acts_as_agent = true;
     let mut attested = facts(principal("prefrontal"));
@@ -223,11 +248,19 @@ async fn admission_matrix_is_applied_before_params_or_store_reads() {
     for (facts, admitted) in [
         (desktop(), &METHODS[..]),
         (production_phone, &[CHOICES, GRANT, REVOKE, LIST][..]),
+        (
+            paired(PairedDevice::App),
+            &[CHOICES, GRANT, REVOKE, LIST][..],
+        ),
         (development_phone, &[LIST][..]),
-        (facts(principal("fed-phone:unstamped")), &[LIST][..]),
+        (paired(PairedDevice::UnprovenPhone), &[LIST][..]),
         (facts(principal("prefrontal")), &[REVOKE, GET, LIST][..]),
+        (legacy_phone, &[][..]),
+        (facts(principal("fed-phone:unstamped")), &[][..]),
         (facts(principal("fed-app:test")), &[][..]),
         (facts(principal("fed-computer:test")), &[][..]),
+        (facts(callosum()), &[][..]),
+        (foreign_device, &[REVOKE, GET, LIST][..]),
         (facts(Principal::Direct), &[][..]),
         (acting, &[][..]),
         (attested, &[][..]),
@@ -534,15 +567,29 @@ async fn bind(
     target: RouteTarget,
     stamps: RouteBindPeer,
 ) -> (FrameType, Value) {
+    let identity = BindIdentity::new("test", "settings");
+    bind_as(planes, Some(principal), identity, target, stamps, None).await
+}
+
+/// A `route.bind` for channel 19, epoch 1 through the control path, encoded as
+/// the daemon encodes one, with its peer stamps after the bind's own keys.
+async fn bind_as(
+    planes: &Planes,
+    principal: Option<Principal>,
+    identity: BindIdentity,
+    target: RouteTarget,
+    stamps: RouteBindPeer,
+    scope: Option<ScopeStamp>,
+) -> (FrameType, Value) {
     let bind = ModuleControlRequest::RouteBind {
-        principal: Some(principal),
+        principal,
         target,
         route_channel: 19,
         epoch: 1,
-        identity: BindIdentity::new("test", "settings"),
+        identity,
         admission_facts: None,
         consumer_capabilities: None,
-        scope: None,
+        scope,
         role_versions: None,
         call_mode: None,
     };
@@ -558,26 +605,28 @@ async fn bind(
 async fn daemon_stamps_survive_bind_without_giving_phones_other_authority() {
     let fixture = Fixture::new();
     let planes = &fixture.planes;
-    let phone = principal("fed-phone:test");
+    let phone = Some(callosum());
+    let identity = BindIdentity::new(PHONE_HARNESS, "settings");
     let stamp = RouteBindPeer::new().with_peer_build(Some("production".into()));
-    let (ty, reply) = bind(
+    let (ty, reply) = bind_as(
         planes,
         phone.clone(),
+        identity.clone(),
         RouteTarget::ToolProvider {
             module_id: "cerebellum".into(),
         },
         stamp.clone(),
+        None,
     )
     .await;
     assert_eq!(ty, FrameType::Error, "{reply}");
     assert_eq!(reply["code"], "principal_denied");
 
-    let (ty, reply) = bind(planes, phone, target(), stamp).await;
+    let (ty, reply) = bind_as(planes, phone, identity, target(), stamp, None).await;
     assert_eq!(ty, FrameType::Response, "{reply}");
-    assert_eq!(
-        planes.routes.get(19, 1).unwrap().peer_build.as_deref(),
-        Some("production")
-    );
+    let route = planes.routes.get(19, 1).unwrap();
+    assert_eq!(route.peer_build.as_deref(), Some("production"));
+    assert_eq!(route.paired_device, Some(PairedDevice::ProductionPhone));
     let reply = call(planes, CHOICES, params(CHOICES)).await;
     assert!(reply["result"]["sections"].is_array(), "{reply}");
     for tool in ["browser_use", "computer_use"] {

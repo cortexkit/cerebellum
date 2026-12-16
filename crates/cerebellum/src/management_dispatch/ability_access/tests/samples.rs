@@ -200,9 +200,9 @@ async fn choices_source_refusals_match_the_wire_samples() {
     let mut f = Fixture::new();
     Arc::get_mut(&mut f.planes.management).unwrap().abilities =
         crate::ability::AbilityPlane::for_access_setup_tests(false);
-    let mut phone = facts(principal("fed-phone:test"));
-    phone.peer_build = Some("production".into());
-    f.planes.routes.insert(CHANNEL, EPOCH, phone);
+    f.planes
+        .routes
+        .insert(CHANNEL, EPOCH, paired(PairedDevice::ProductionPhone));
     sample(&f, "choices", "ability_store_unavailable.setup_needed").await;
 
     f.planes.routes.insert(CHANNEL, EPOCH, desktop());

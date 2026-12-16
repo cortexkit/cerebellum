@@ -373,6 +373,93 @@ pub struct AcceptedBindFacts {
     /// as a configured scope authority (`owner_authorized`). The **carrier** is
     /// the module that opened the route; for a flow it must be `reserved:basal`.
     pub flow_id: Option<String>,
+    /// The Connected Devices peer behind this route, classified once at bind by
+    /// [`PairedBind::classify`]. Only the kind is kept, never the device's
+    /// fingerprint. `None` on every route Callosum did not open for a paired
+    /// device, including any route whose harness merely resembles one.
+    pub paired_device: Option<PairedDevice>,
+}
+
+/// The module the daemon names as the opener of every Connected Devices route.
+pub const PAIRED_DEVICE_CARRIER: &str = "callosum";
+
+/// A paired device that Callosum relays onto this module's management surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairedDevice {
+    /// A phone whose production build the daemon attested with `peer_build`.
+    ProductionPhone,
+    /// A phone without that attestation, such as a development build.
+    UnprovenPhone,
+    /// A paired Alfonso app on another computer. The daemon attests builds
+    /// only for phones, so an app never carries `peer_build`.
+    App,
+}
+
+/// What a route bind says about a paired device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairedBind {
+    /// Not opened by Callosum, so no paired device; the harness is ignored.
+    NotPaired,
+    /// Opened by Callosum for this kind of paired device.
+    Device(PairedDevice),
+    /// Opened by Callosum with an identity that names no admitted device, or
+    /// alongside facts a paired-device route never carries. Refuse the bind.
+    Refused,
+}
+
+impl PairedBind {
+    /// Classify a management-surface bind from the daemon-stamped principal,
+    /// the bind identity's harness and the daemon's peer stamps.
+    ///
+    /// The harness is caller-supplied, so it counts only on a route the daemon
+    /// says Callosum opened; from any other principal it classifies nothing.
+    /// From Callosum it must be `fed-phone:` or `fed-app:` followed by exactly
+    /// 32 lowercase hex digits. A phone is a production phone only with the
+    /// daemon's exact `production` stamp, and any other stamp value counts as
+    /// absent, as the protocol specifies. An app carrying any build stamp, a
+    /// route carrying an operator app or a session scope, or a harness of any
+    /// other shape is refused rather than read as some weaker device.
+    pub fn classify(
+        principal: &Option<Principal>,
+        identity: &BindIdentity,
+        peer: &subc_protocol::peer::RouteBindPeer,
+        scope: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Self {
+        if !matches!(principal, Some(Principal::Reserved { module_id }) if module_id == PAIRED_DEVICE_CARRIER)
+        {
+            return Self::NotPaired;
+        }
+        if scope.is_some() || peer.operator_app.is_some() {
+            return Self::Refused;
+        }
+        fn fingerprint(id: &str) -> bool {
+            id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        let harness = identity.harness.as_str();
+        let peer_build = peer.peer_build.as_deref();
+        if harness.strip_prefix("fed-phone:").is_some_and(fingerprint) {
+            Self::Device(
+                if peer_build == Some(subc_protocol::BUILD_CLASS_PRODUCTION) {
+                    PairedDevice::ProductionPhone
+                } else {
+                    PairedDevice::UnprovenPhone
+                },
+            )
+        } else if harness.strip_prefix("fed-app:").is_some_and(fingerprint) && peer_build.is_none()
+        {
+            Self::Device(PairedDevice::App)
+        } else {
+            Self::Refused
+        }
+    }
+
+    /// The classified device, if the bind names one.
+    pub fn device(self) -> Option<PairedDevice> {
+        match self {
+            Self::Device(device) => Some(device),
+            Self::NotPaired | Self::Refused => None,
+        }
+    }
 }
 
 impl AcceptedBindFacts {
@@ -411,6 +498,7 @@ impl AcceptedBindFacts {
             call_mode: subc_protocol::call_mode::CallMode::Classic,
             codemode_head: None,
             flow_id: None,
+            paired_device: None,
         }
     }
 
@@ -654,6 +742,7 @@ impl AcceptedBindFacts {
             // operator's view outside any session carries none.
             scope: None,
             flow_id: None,
+            paired_device: None,
         }
     }
 
@@ -2090,5 +2179,79 @@ mod tests {
         let mut stamp = runner_head_stamp();
         stamp.attributes.run_id = Some("run".into());
         assert_runner_scope_refused("broca", stamp);
+    }
+
+    #[test]
+    fn paired_devices_are_classified_only_from_callosum_with_exact_harnesses() {
+        use subc_protocol::peer::{OperatorApp, RouteBindPeer};
+        const PHONE: &str = "fed-phone:0123456789abcdef0123456789abcdef";
+        const APP: &str = "fed-app:0123456789abcdef0123456789abcdef";
+        let callosum = Some(Principal::Reserved {
+            module_id: PAIRED_DEVICE_CARRIER.into(),
+        });
+        let production = RouteBindPeer::new().with_peer_build(Some("production".into()));
+        let development = RouteBindPeer::new().with_peer_build(Some("development".into()));
+        let bare = RouteBindPeer::new();
+        let classify = |principal: &Option<Principal>, harness: &str, peer: &RouteBindPeer| {
+            PairedBind::classify(principal, &BindIdentity::new(harness, "s"), peer, None)
+        };
+        let device = PairedBind::Device;
+        for (harness, peer, expected) in [
+            (PHONE, &production, device(PairedDevice::ProductionPhone)),
+            (PHONE, &bare, device(PairedDevice::UnprovenPhone)),
+            (PHONE, &development, device(PairedDevice::UnprovenPhone)),
+            (APP, &bare, device(PairedDevice::App)),
+            (APP, &production, PairedBind::Refused),
+            (APP, &development, PairedBind::Refused),
+            (
+                "fed-phone:0123456789ABCDEF0123456789ABCDEF",
+                &production,
+                PairedBind::Refused,
+            ),
+            (
+                "fed-phone:0123456789abcdef0123456789abcde",
+                &production,
+                PairedBind::Refused,
+            ),
+            ("fed-app:", &bare, PairedBind::Refused),
+            ("test", &bare, PairedBind::Refused),
+        ] {
+            assert_eq!(
+                classify(&callosum, harness, peer),
+                expected,
+                "{harness} {peer:?}"
+            );
+        }
+        for principal in [
+            Some(Principal::Direct),
+            Some(Principal::Unverified),
+            None,
+            Some(Principal::Reserved {
+                module_id: PHONE.into(),
+            }),
+            Some(Principal::Reserved {
+                module_id: "callosum-x".into(),
+            }),
+        ] {
+            for harness in [PHONE, APP, "test"] {
+                assert_eq!(
+                    classify(&principal, harness, &production),
+                    PairedBind::NotPaired
+                );
+            }
+        }
+        let operator = RouteBindPeer::new().with_operator_app(Some(OperatorApp::new("x", 1)));
+        assert_eq!(classify(&callosum, APP, &operator), PairedBind::Refused);
+        let scope = subc_protocol::scope::ScopeStamp::new(
+            callosum.clone().unwrap(),
+            "s",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        );
+        let identity = BindIdentity::new(PHONE, "s");
+        assert_eq!(
+            PairedBind::classify(&callosum, &identity, &production, Some(&scope)),
+            PairedBind::Refused
+        );
     }
 }
