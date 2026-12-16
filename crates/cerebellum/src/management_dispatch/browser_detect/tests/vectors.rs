@@ -1,23 +1,31 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-macro_rules! vector_bytes {
-    ($name:literal) => {
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/vectors/browser-detection-v1/",
-            $name
-        ))
-    };
-}
-
 const VECTORS: &[(&str, &[u8])] = &[
-    ("detected.json", vector_bytes!("detected.json")),
-    ("not_installed.json", vector_bytes!("not_installed.json")),
-    ("off.json", vector_bytes!("off.json")),
-    ("request.json", vector_bytes!("request.json")),
-    ("unsupported.json", vector_bytes!("unsupported.json")),
-    ("unverified.json", vector_bytes!("unverified.json")),
+    (
+        "detected.json",
+        include_bytes!("../../../../tests/vectors/browser-detection-v1/detected.json"),
+    ),
+    (
+        "not_installed.json",
+        include_bytes!("../../../../tests/vectors/browser-detection-v1/not_installed.json"),
+    ),
+    (
+        "off.json",
+        include_bytes!("../../../../tests/vectors/browser-detection-v1/off.json"),
+    ),
+    (
+        "request.json",
+        include_bytes!("../../../../tests/vectors/browser-detection-v1/request.json"),
+    ),
+    (
+        "unsupported.json",
+        include_bytes!("../../../../tests/vectors/browser-detection-v1/unsupported.json"),
+    ),
+    (
+        "unverified.json",
+        include_bytes!("../../../../tests/vectors/browser-detection-v1/unverified.json"),
+    ),
 ];
 
 fn assert_vector(name: &str, bytes: &[u8]) {
@@ -50,7 +58,10 @@ async fn browser_detection_matches_frozen_wire_vectors() {
         .iter()
         .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
         .collect();
-    assert_eq!(checksums.as_bytes(), vector_bytes!("SHA256SUMS"));
+    assert_eq!(
+        checksums.as_bytes(),
+        include_bytes!("../../../../tests/vectors/browser-detection-v1/SHA256SUMS")
+    );
     assert_vector("request.json", &query(7).body);
     let off = applied_planes("off");
     assert!(off.launch_service.is_none());
