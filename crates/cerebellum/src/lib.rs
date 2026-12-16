@@ -3218,7 +3218,7 @@ pub struct Planes {
     runtime_browser: Option<BrowserSurface>,
     pub sessions: browser_session::BrowserSessions,
     pub user_browser: user_browser_bridge::UserBrowserBridge,
-    pub lease_clock: Arc<cerebellum_core::clock::SystemClock>,
+    lease_clock: Arc<cerebellum_core::clock::SystemClock>,
     pub launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>>,
     pub management: Arc<ManagementPlane>,
     /// Cards cerebellum raised and whether their answers have been acted on;

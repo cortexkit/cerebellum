@@ -2005,7 +2005,7 @@ async fn observed_fixture_login(
     let sessions = &fixture.planes.sessions;
     // Present already read the scripted credential step at handover, so the
     // first poll can observe its disappearance and the new session cookie.
-    let closed = sessions.poll_handoff(conversation, 1, 100, fixture.planes.lease_clock.as_ref());
+    let closed = sessions.poll_handoff(conversation, 1, 100, fixture.planes.lease_clock().as_ref());
     assert!(
         matches!(closed, HandoffPollResult::Closed(ref close) if close.outcome == HandoffOutcome::LoginObserved),
         "{closed:?}"

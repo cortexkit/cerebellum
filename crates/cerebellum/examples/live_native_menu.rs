@@ -1060,7 +1060,7 @@ mod macos_probe {
 
         let row = FrozenDispatchRow::for_capability("computer.click")
             .ok_or_else(|| "frozen vocabulary has no computer.click row".to_string())?;
-        let dispatch_at_ms = planes.lease_clock.now().as_nanos() / 1_000_000;
+        let dispatch_at_ms = planes.lease_clock().now().as_nanos() / 1_000_000;
         let expires_at_ms = dispatch_at_ms.saturating_add(row.maximum_attendance_lease_age_ms);
         let lease = AttendanceLease::new(
             CONVERSATION,
