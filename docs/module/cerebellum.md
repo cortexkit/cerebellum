@@ -33,7 +33,9 @@ Other modules it works with:
 2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the CortexKit apps.
 3. Choose how long the approval lasts, or decline.
 
-Reading public pages and following ordinary links in the Fonso's own browser doesn't ask. Anything that makes a lasting change, signs in, pays, or uses a site that isn't on the public internet always asks.
+In its own browser, a Fonso can read public pages, click ordinary buttons and follow links without asking. When signed out, it can also type and edit ordinary fields on public sites. This access is independent of any site permission. It does not apply to tabs in your Chrome.
+
+Actions the browser recognizes as lasting changes, sign-in or payment submissions, and access to private sites need approval. A site can save changes automatically after a click or edit.
 
 The Fonso's browser closes automatically after a period of inactivity (see `/browser/browser_idle_timeout_ms`).
 
@@ -128,7 +130,7 @@ Where the platforms differ:
 
 - **Separate browser profiles**, one per Fonso, kept apart from your own browsing.
 - **Only the Chrome tabs you hand over**, plus tabs a Fonso opens in the **Agent** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open. Text reads mask some field values as a help, not a promise: a picture can still show them.
-- **Only the apps and sites you approve**, apart from reading public pages and following ordinary links in the Fonso's own browser. It holds no passwords or other credentials of its own: signed-in sessions it captures go straight to the Credential Vault, and saved logins come from the vault only to be filled into the Fonso's own browser.
+- **Site and app permissions** for each Fonso, separate from ordinary public browsing in its own browser. Captured sign-ins go straight to the Credential Vault. Saved logins can be filled only in the Fonso's own browser.
 
 On Linux X11, desktop connections use only the filesystem socket `/tmp/.X11-unix/X<N>`, including the X RECORD connection used to check mouse delivery. Each new connection checks that the socket and server are the ones bound to the active logind session. An X server restart requires a fresh session check. A root-owned X server is refused, including when a setuid `Xorg.wrap` starts Xorg as root.
 

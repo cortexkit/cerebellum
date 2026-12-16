@@ -39,14 +39,17 @@ and stop the moment you touch the mouse or keyboard.
 
 ## Approvals
 
-Nothing runs on its own authority. Every browser site and every desktop
-application needs your approval first, and you give it on an approval card in
-the CortexKit apps. Approvals are scoped to a site or an application and a
-level of action, and can be time-limited. Sign-in and payment forms, local
-network addresses, and actions that make lasting changes always need a specific
-approval. Cerebellum refuses to type into password and payment fields, and
-refuses key combinations that would end your session. You can revoke any
-approval from the apps.
+In its own browser, a Fonso can read public pages, click ordinary buttons
+and follow links without asking. It can also type on a public site when
+signed out. In your Chrome, even reading a shared tab needs site access.
+
+You control site and app access in Alfonso. An approval can cover one site
+or app, or a wider group, and can be temporary. Sign-in and payment forms,
+sites on `localhost` or a private network, and actions the browser recognizes
+as lasting changes need specific approval. A site can save changes even on
+an ordinary click or edit.
+Cerebellum refuses to type into password and payment fields and blocks key
+combinations that would end your session. You can revoke approvals in Alfonso.
 
 Every action is written to an audit journal before it runs, so an interrupted
 action leaves a record. The journal never stores typed text, page text or
