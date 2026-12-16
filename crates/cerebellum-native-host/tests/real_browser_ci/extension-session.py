@@ -320,6 +320,19 @@ def report_open_tab_error(call):
         print(f"Could not read the open_tab diagnostic: {error}", flush=True)
 
 
+def report_clock(call):
+    try:
+        target = fixture_target(call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
+        worker = attach_target(call, target)
+        try:
+            result = evaluate(call, worker, "globalThis.__ckFixtureTiming ?? null")
+            print(f"Observer clock counts: {json.dumps(result)}", flush=True)
+        finally:
+            call("Target.detachFromTarget", {"sessionId": worker})
+    except Exception as error:
+        print(f"Could not read the fixture clock counters: {error}", flush=True)
+
+
 def document_peer_control(call, url):
     worker = attach_target(call, fixture_target(call, "service_worker",
                                                 f"chrome-extension://{EXTENSION_ID}/service-worker.mjs"))
@@ -901,6 +914,8 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             if WINDOWS:
                 report_open_tab_error(call)
             raise
+        finally:
+            report_clock(call)
         if WINDOWS:
             assert_windows_stdio(root / "windows-stdio.json", pid)
 
@@ -917,6 +932,8 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     start = "if (globalThis.chrome?.runtime?.id) start(globalThis.chrome);"
     assert source.count(start) == 1, "extension worker entry point changed"
     fixture_start = "const fixture = start(globalThis.chrome);\nglobalThis.__ckFixturePeers = fixture.peers;"
+    shutil.copyfile(Path(__file__).with_name("fixture-clock.mjs"), extension / "fixture-clock.mjs")
+    fixture_start += '\nimport { measure } from "./fixture-clock.mjs";\nglobalThis.__ckFixtureTiming = measure(fixture.epochs);\n'
     if WINDOWS:
         # The wire reply hides unexpected Chrome errors. Keep the first one in
         # the disposable worker and stderr so CI can show it without changing replies.
