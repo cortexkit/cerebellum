@@ -988,6 +988,8 @@ async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
     }
 }
 
+mod elapsed_only;
+
 const MINUTE: u64 = 60_000;
 
 /// Whether the test holder may still read `FIRST` in the agent's profile.

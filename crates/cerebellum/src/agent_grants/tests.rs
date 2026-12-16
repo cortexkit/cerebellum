@@ -12,6 +12,7 @@ use crate::computer_grants::{
 use super::*;
 
 mod durable_projection;
+mod elapsed_only;
 
 const NOW: u64 = 1_000;
 const MACHINE: &str = "this-machine";
