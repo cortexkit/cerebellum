@@ -14,10 +14,11 @@
   let documentId = instance;
   let restores = 0;
   let sequence = 0;
+  let marker;
   let enabled = true;
   const interactions = [];
   const now = () => performance.now();
-  const observation = () => ({ documentId, sequence, enabled, observedAt: now(), interactions: interactions.slice() });
+  const observation = () => ({ documentId, sequence, enabled, observedAt: now(), interactions: interactions.slice(), marker });
   const teardown = () => {
     enabled = false;
     for (const type of types) removeEventListener(type, observe, true);
@@ -44,6 +45,7 @@
     if (!event.isTrusted || !event.persisted || !isAlive()) return;
     documentId = `${instance}:${++restores}`;
     sequence = 0;
+    marker = undefined;
     interactions.length = 0;
     notify();
   };
@@ -64,6 +66,15 @@
   addEventListener("pageshow", restore, { capture: true, passive: true });
   const receive = (message, sender, reply) => {
     if (!isAlive() || sender.id !== runtime.id || !message || message.kind !== "agent-sentinel") return;
+    if (message.operation === "mark") {
+      // Remember the last event *before* this worker message. The mark is
+      // not input; even a delayed mark must not change any event or count.
+      if (!sender.tab && message.documentId === documentId && typeof message.id === "string") {
+        marker = { id: message.id, sequence };
+      }
+      reply(true);
+      return;
+    }
     if (message.operation === "disable") teardown();
     reply(observation());
   };

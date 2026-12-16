@@ -102,7 +102,8 @@ export function fakeChrome() {
         if (options.documentId && options.documentId !== (tabData.get(tabId)?.documentId ?? `document-${tabId}`)) throw new Error("Could not establish connection. Receiving end does not exist.");
         const key = `${tabId}:${options.frameId ?? 0}`;
         if (!observations.has(key)) throw new Error("Could not establish connection. Receiving end does not exist.");
-        const observation = sentinels.get(key).send(message.operation);
+        const observation = sentinels.get(key).send(message.operation, message);
+        if (message.operation === "mark") return observation;
        if (!observation) throw new Error("Could not establish connection. Receiving end does not exist.");
         observations.set(key, observation);
         return observation;
