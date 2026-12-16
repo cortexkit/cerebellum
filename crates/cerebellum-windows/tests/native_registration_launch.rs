@@ -79,9 +79,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let parent = Path::new(r"\tmp");
-        fs::create_dir_all(parent).unwrap();
-        let parent = fs::canonicalize(parent).unwrap();
+        let parent = fs::canonicalize(std::env::temp_dir()).unwrap();
         let path = parent.join(format!(
             "ck-native-registration-{}-{}",
             std::process::id(),
@@ -195,7 +193,11 @@ fn run(case: Case) {
         pid: std::process::id(),
         daemon_ver: "native-registration-fixture".into(),
     };
-    connection_file::write_atomic(scratch.0.join("connection.json"), &connection).unwrap();
+    // A scratch directory can inherit group access on hosted Windows. Create
+    // the connection file's parent with private permissions from the start.
+    let private = scratch.0.join("private");
+    cortexkit_lease::create_private_dir(&private).unwrap();
+    connection_file::write_atomic(private.join("connection.json"), &connection).unwrap();
 
     let pipe = RegistrationPipe::new().unwrap();
     let exe = scratch.0.join("registration-client.exe");
@@ -415,7 +417,7 @@ fn registration_client() {
         .into_iter()
         .find(|case| format!("{case:?}") == name)
         .unwrap();
-    let connection = connection_file::read(dir.join("connection.json")).unwrap();
+    let connection = connection_file::read(dir.join("private").join("connection.json")).unwrap();
     assert!(
         subc_os::supervised(),
         "validate the startup pipe before starting Tokio"

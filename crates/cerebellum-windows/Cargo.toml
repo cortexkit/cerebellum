@@ -92,4 +92,5 @@ windows-sys = { version = "=0.61.2", features = [
 # The scoped UI Automation tests look up their own module handle to register a
 # disposable window class. Only tests need this binding.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+cortexkit-lease = "=0.1.3"
 windows-sys = { version = "=0.61.2", features = ["Win32_System_LibraryLoader"] }
