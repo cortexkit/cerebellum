@@ -4,8 +4,8 @@ use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, Unreadabl
 use cerebellum_windows::{
     desk_note, desk_step, desktop_window_numbers, file_change_time, file_identity, lock_image_file,
     retain_image_process, retain_process_handle_for_image, window_identity_facts, window_owner,
-    AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile, ProcessStartTime,
-    RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    window_routing_facts, AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile,
+    ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -678,11 +678,18 @@ impl FrameProof {
 }
 
 pub(crate) fn frame_target_pid(root: &WindowIdentityFacts) -> Result<u32, IdentityError> {
-    if root.class == "ApplicationFrameWindow" {
+    frame_target_pid_for_route(root.pid, &root.class)
+}
+
+pub(in crate::platform::windows) fn frame_target_pid_for_route(
+    pid: u32,
+    class: &str,
+) -> Result<u32, IdentityError> {
+    if class == "ApplicationFrameWindow" {
         // A frame class and child HWNDs do not prove who owns the content.
         Err(IdentityError::ReadingUnavailable)
     } else {
-        Ok(root.pid)
+        Ok(pid)
     }
 }
 
@@ -701,15 +708,15 @@ pub fn frame_proof(
         return Err(IdentityError::ProcessChanged);
     }
     let process_generation = current_generation(process)?;
-    let root = window_identity_facts(number).map_err(|_| IdentityError::ReadingUnavailable)?;
-    if frame_target_pid(&root)? != pid {
+    let root = window_routing_facts(number).map_err(|_| IdentityError::ReadingUnavailable)?;
+    if frame_target_pid_for_route(root.pid, &root.class)? != pid {
         return Ok(None);
     }
     if current_generation(process)? != process_generation {
         return Err(IdentityError::ProcessChanged);
     }
     Ok(Some(FrameProof {
-        root: window_key(&root),
+        root: (root.number, root.pid, root.tid),
         process_generation,
     }))
 }

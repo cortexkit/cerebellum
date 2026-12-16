@@ -1,12 +1,12 @@
 //! Windows foreground observations and HWND-bound activation.
 
 use super::app_state::windows;
-use super::identity::{frame_proof, frame_target_pid, FrameProof};
+use super::identity::{frame_proof, frame_target_pid_for_route, FrameProof};
 use super::picture::common_keys;
 use super::*;
 use cerebellum_windows::{
     foreground_window_number, last_input_tick, retain_image_process, set_foreground_window,
-    window_identity_facts, ProcessStartTime, RetainedProcessHandle,
+    window_routing_facts, ProcessStartTime, RetainedProcessHandle,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -30,6 +30,8 @@ pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub use bracket::desk_lose_coverage_on_next_read;
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+pub(super) use bracket::{native_preflight, PreflightRefusal};
 
 pub fn background_restore_admitted(
     inputs: &ImmutableReleaseInputs,
@@ -89,10 +91,13 @@ pub(super) struct Binding {
 
 impl Binding {
     fn read(number: u32, target: Option<Arc<RetainedProcessHandle>>) -> Option<Self> {
-        let root = window_identity_facts(number).ok()?;
+        let root = window_routing_facts(number).ok()?;
         let target = match target {
             Some(target) => target,
-            None => Arc::new(retain_image_process(frame_target_pid(&root).ok()?).ok()?),
+            None => Arc::new(
+                retain_image_process(frame_target_pid_for_route(root.pid, &root.class).ok()?)
+                    .ok()?,
+            ),
         };
         let owner = if root.pid == target.pid() {
             Arc::clone(&target)
@@ -117,7 +122,7 @@ impl Binding {
     fn current(&self) -> bool {
         generation(&self.owner) == Some(self.owner_start)
             && generation(&self.target) == Some(self.target_start)
-            && window_identity_facts(self.number)
+            && window_routing_facts(self.number)
                 .is_ok_and(|root| root.pid == self.owner.pid() && root.class == self.class)
             && frame_proof(&self.target, self.pid(), self.number)
                 .ok()

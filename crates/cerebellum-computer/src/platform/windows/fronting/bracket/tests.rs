@@ -441,6 +441,37 @@ fn previous_window_missing_or_a_same_pid_sibling_refuses_without_probes() {
 }
 
 #[test]
+fn native_preflight_distinguishes_refusals_and_blocks_posting() {
+    use std::cell::Cell;
+
+    for (expected, checks) in [
+        (Err(PreflightRefusal::UnsafeDesktop), 1),
+        (Err(PreflightRefusal::UnreadableForeground), 2),
+        (Err(PreflightRefusal::Elevated), 3),
+        (Err(PreflightRefusal::Changed), 4),
+        (Ok(()), 4),
+    ] {
+        let stage = Cell::new(0);
+        let check = |next, refusal| {
+            assert_eq!(stage.replace(next), next - 1);
+            expected != Err(refusal)
+        };
+        let result = foreground_preflight(
+            || check(1, PreflightRefusal::UnsafeDesktop),
+            || check(2, PreflightRefusal::UnreadableForeground).then_some(()),
+            |()| check(3, PreflightRefusal::Elevated),
+            |()| check(4, PreflightRefusal::Changed),
+        );
+        let mut posted = false;
+        // A fake post records entry past the same Result gate as native dispatch.
+        let dispatch = result.map(|()| posted = true);
+        assert_eq!(dispatch, expected);
+        assert_eq!(stage.get(), checks);
+        assert_eq!(posted, expected.is_ok());
+    }
+}
+
+#[test]
 fn non_default_desktop_or_unreadable_foreground_integrity_sends_no_probes() {
     for screen in [
         Screen {

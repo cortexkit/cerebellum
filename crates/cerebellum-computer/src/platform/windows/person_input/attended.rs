@@ -1,6 +1,7 @@
 //! Instrument the actual sink and coverage path without adding diagnostics to release builds.
 
 use super::*;
+use crate::platform::windows::fronting::{native_preflight, PreflightRefusal};
 use cerebellum_windows::{
     foreground_window_number, input_desktop_name, window_owner, InputHooks, RawInputEvent,
 };
@@ -9,6 +10,28 @@ use std::sync::atomic::AtomicBool;
 const WTS_SESSION_LOCK: usize = 7;
 const WTS_SESSION_UNLOCK: usize = 8;
 const PROBE_SPACE: u16 = 0x20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preflight {
+    UnsafeDesktop,
+    UnreadableForeground,
+    /// The binding exists but its owner or target integrity is unsafe or unreadable.
+    Elevated,
+    Changed,
+    Allowed,
+}
+
+/// Return only the initial admission result, even if the foreground is safe.
+/// This does not start an observer, post a heartbeat, or dispatch input.
+pub fn preflight() -> Preflight {
+    match native_preflight() {
+        Err(PreflightRefusal::UnsafeDesktop) => Preflight::UnsafeDesktop,
+        Err(PreflightRefusal::UnreadableForeground) => Preflight::UnreadableForeground,
+        Err(PreflightRefusal::Elevated) => Preflight::Elevated,
+        Err(PreflightRefusal::Changed) => Preflight::Changed,
+        Ok(_) => Preflight::Allowed,
+    }
+}
 
 #[derive(Default)]
 struct Readings {

@@ -19,6 +19,13 @@ pub struct WindowIdentityFacts {
     pub visible_style: bool,
 }
 
+pub struct WindowRoutingFacts {
+    pub number: u32,
+    pub pid: u32,
+    pub tid: u32,
+    pub class: String,
+}
+
 unsafe extern "system" fn window_number(hwnd: HWND, data: LPARAM) -> i32 {
     // The enumeration functions invoke this callback synchronously with a
     // pointer to the caller's live vector.
@@ -56,6 +63,35 @@ pub fn child_window_numbers(parent: u32) -> Vec<u32> {
 }
 
 pub fn window_identity_facts(number: u32) -> io::Result<WindowIdentityFacts> {
+    let (routing, (title, visible_style)) = read_window_facts(number, |hwnd| {
+        let mut title = [0; 1024];
+        // The title buffer is writable and its length includes the terminator.
+        let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) }.max(0);
+        let visible_style = unsafe { IsWindowVisible(hwnd) } != 0;
+        (
+            String::from_utf16_lossy(&title[..len as usize]),
+            visible_style,
+        )
+    })?;
+    Ok(WindowIdentityFacts {
+        number: routing.number,
+        pid: routing.pid,
+        tid: routing.tid,
+        class: routing.class,
+        title,
+        visible_style,
+    })
+}
+
+/// Read the route to a window without reading its caption or content.
+pub fn window_routing_facts(number: u32) -> io::Result<WindowRoutingFacts> {
+    read_window_facts(number, |_| ()).map(|(routing, ())| routing)
+}
+
+fn read_window_facts<T>(
+    number: u32,
+    read_extra: impl FnOnce(HWND) -> T,
+) -> io::Result<(WindowRoutingFacts, T)> {
     let hwnd = number as usize as HWND;
     let mut pid = 0;
     // The output is a writable process ID. Invalid HWNDs return zero.
@@ -64,27 +100,26 @@ pub fn window_identity_facts(number: u32) -> io::Result<WindowIdentityFacts> {
         return Err(io::Error::last_os_error());
     }
     let mut class = [0; 257];
-    let mut title = [0; 1024];
-    // The two buffers are writable UTF-16 strings, with explicit lengths.
+    // The class buffer is writable and its length includes the terminator.
     let class_len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
     if class_len == 0 {
         return Err(io::Error::last_os_error());
     }
-    let title_len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) }.max(0);
-    let visible_style = unsafe { IsWindowVisible(hwnd) } != 0;
+    let extra = read_extra(hwnd);
     let mut now_pid = 0;
     if unsafe { GetWindowThreadProcessId(hwnd, &mut now_pid) } != tid || pid != now_pid {
         return Err(io::Error::other("window owner changed"));
     }
-    Ok(WindowIdentityFacts {
-        number,
-        pid,
-        tid,
-        class: String::from_utf16(&class[..class_len as usize])
-            .map_err(|_| io::ErrorKind::InvalidData)?,
-        title: String::from_utf16_lossy(&title[..title_len as usize]),
-        visible_style,
-    })
+    Ok((
+        WindowRoutingFacts {
+            number,
+            pid,
+            tid,
+            class: String::from_utf16(&class[..class_len as usize])
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        },
+        extra,
+    ))
 }
 
 pub fn windows_system_directory() -> io::Result<PathBuf> {

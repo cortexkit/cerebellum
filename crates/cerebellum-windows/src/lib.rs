@@ -225,8 +225,8 @@ pub use token_facts::{
 };
 #[cfg(windows)]
 pub use window_identity_facts::{
-    child_window_numbers, desktop_window_numbers, window_identity_facts, windows_system_directory,
-    WindowIdentityFacts,
+    child_window_numbers, desktop_window_numbers, window_identity_facts, window_routing_facts,
+    windows_system_directory, WindowIdentityFacts, WindowRoutingFacts,
 };
 #[cfg(windows)]
 pub use window_state_facts::{
