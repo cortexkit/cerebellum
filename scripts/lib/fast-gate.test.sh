@@ -507,45 +507,127 @@ stub_workspace_checks() {
   done
 }
 
-mac_clippy_pipeline() {
-  local fixture="$scratch/mac-fixture" calls="$scratch/mac-cargo.calls" status
-  mkdir -p "$fixture/scripts/lib" "$fixture/bin" \
-    "$fixture/crates/cerebellum/src" "$fixture/crates/cerebellum/tests" \
-    "$fixture/crates/cerebellum-linux/src" "$fixture/crates/cerebellum-linux/tests"
-  cp "$repo_root/scripts/fast-gate.sh" "$fixture/scripts/"
-  cp "$repo_root/scripts/lib/fast-gate-phases.sh" \
-    "$repo_root/scripts/lib/fast-gate-plan.sh" \
-    "$repo_root/scripts/lib/desk-test-report.sh" \
-    "$repo_root/scripts/lib/gate-lock.sh" \
-    "$repo_root/scripts/lib/fail-closed-exit.sh" \
-    "$repo_root/scripts/lib/fail-closed-exit.test.sh" \
-    "$repo_root/scripts/lib/fail-closed-exit-scan.py" \
-    "$repo_root/scripts/lib/gate-cargo-test.sh" \
-    "$repo_root/scripts/lib/fast-gate-fingerprint.py" \
-    "$repo_root/scripts/lib/process-table-probe.py" "$fixture/scripts/lib/"
-  stub_workspace_checks "$fixture" || return 1
-  printf '#!/usr/bin/env bash\necho Darwin\n' >"$fixture/bin/uname"
-  cat >"$fixture/bin/cargo" <<'SH'
+mac_clippy_pipeline() (
+  local fixture="$scratch/mac-fixture" calls="$scratch/mac-cargo.calls"
+  local phase log gate_status
+  parser_writer=
+
+  release_skip_parser() {
+    if [ -n "$parser_writer" ]; then
+      kill "$parser_writer" 2>/dev/null || true
+      wait "$parser_writer" 2>/dev/null || true
+      parser_writer=
+    fi
+  }
+  trap 'fail_closed_exit release_skip_parser' EXIT
+
+  pipeline_failure() {
+    printf 'mac_clippy_pipeline: %s: %s (check status %s; gate status %s)\n' \
+      "$phase" "$2" "$1" "$gate_status" >&2
+    # Show the start and end of fixture-only files, escaping terminal controls.
+    python3 - "$calls" "$log" >&2 <<'PY'
+import sys
+
+for label, path in zip(('stub Cargo calls', 'fixture output'), sys.argv[1:]):
+    print(f'{label}:')
+    try:
+        with open(path, 'rb') as file:
+            data = file.read(1537)
+            if len(data) > 1536:
+                file.seek(-1024, 2)
+                data = data[:512] + b'\n[... truncated ...]\n' + file.read(1024)
+    except OSError as error:
+        print(f'  unavailable (errno {error.errno})')
+        continue
+    lines = data.splitlines() or [b'<empty>']
+    if len(lines) > 20:
+        lines = lines[:8] + [b'[... lines omitted ...]'] + lines[-12:]
+    for line in lines:
+        print(f'  {line!r}')
+PY
+    exit 1
+  }
+
+  prepare_fixture_phase() {
+    phase="$1" log="$scratch/$2"
+    gate_status=not-run
+    : >"$log" || pipeline_failure "$?" 'open the fixture output log'
+    : >"$calls" || pipeline_failure "$?" 'reset the Cargo call log'
+  }
+
+  run_fixture_gate() {
+    gate_status=0
+    FIXTURE_CLIPPY_STATUS="${1:-0}" ./scripts/fast-gate.sh --part mac --base HEAD >"$log" 2>&1 || gate_status=$?
+  }
+
+  expect_one_cargo_call() {
+    local count
+    count="$(wc -l <"$calls")" || pipeline_failure "$?" 'count stub Cargo calls'
+    [ "$count" -eq 1 ] || pipeline_failure 1 "expected one Cargo call (metadata), got $((count))"
+  }
+
+  prepare_fixture_phase 'fixture setup' mac-setup
+  {
+    mkdir -p "$fixture/scripts/lib" "$fixture/bin" \
+      "$fixture/crates/cerebellum/src" "$fixture/crates/cerebellum/tests" \
+      "$fixture/crates/cerebellum-linux/src" "$fixture/crates/cerebellum-linux/tests" &&
+    cp "$repo_root/scripts/fast-gate.sh" "$fixture/scripts/" &&
+    cp "$repo_root/scripts/lib/fast-gate-phases.sh" \
+      "$repo_root/scripts/lib/fast-gate-plan.sh" \
+      "$repo_root/scripts/lib/desk-test-report.sh" \
+      "$repo_root/scripts/lib/gate-lock.sh" \
+      "$repo_root/scripts/lib/fail-closed-exit.sh" \
+      "$repo_root/scripts/lib/fail-closed-exit.test.sh" \
+      "$repo_root/scripts/lib/fail-closed-exit-scan.py" \
+      "$repo_root/scripts/lib/gate-cargo-test.sh" \
+      "$repo_root/scripts/lib/fast-gate-fingerprint.py" \
+      "$repo_root/scripts/lib/process-table-probe.py" "$fixture/scripts/lib/" &&
+    stub_workspace_checks "$fixture" &&
+    printf '#!/usr/bin/env bash\necho Darwin\n' >"$fixture/bin/uname" &&
+    cat >"$fixture/bin/cargo" <<'SH' &&
 #!/usr/bin/env bash
 if [ "${1:-}" = --config ]; then shift 2; fi
 printf '%s\n' "$*" >>"$CALL_LOG"
 case "$1" in
   metadata) printf '%s\n' "$FIXTURE_METADATA" ;;
   clippy) exit "${FIXTURE_CLIPPY_STATUS:-0}" ;;
-  test) echo 'test result: ok. 1 passed; 0 failed' ;;
+  test)
+    case "$*" in
+      'test --locked -p cerebellum --lib'*) echo 'test planted_skip ... SKIPPED: fixture reason' ;;
+    esac
+    echo 'test result: ok. 1 passed; 0 failed' ;;
 esac
 SH
-  chmod +x "$fixture/bin/cargo" "$fixture/bin/uname"
-  printf 'fixture\n' >"$fixture/crates/cerebellum/src/lib.rs"
-  printf 'fixture\n' >"$fixture/crates/cerebellum-linux/src/lib.rs"
-  : >"$fixture/crates/cerebellum/tests/it.rs"
-  : >"$fixture/crates/cerebellum-linux/tests/it.rs"
-  (
-    cd "$fixture" || exit 1
-    git init -q && git config user.email fixture@example.invalid && git config user.name fixture || exit 1
-    git add . && git -c commit.gpgsign=false commit -qm fixture || exit 1
-    export CALL_LOG="$calls" PATH="$fixture/bin:$PATH" CARGO_TARGET_DIR="$scratch/mac-fixture-target"
-    FIXTURE_METADATA="$(python3 - <<'PY'
+    cat >>"$fixture/scripts/lib/desk-test-report.sh" <<'SH' &&
+
+# Wrap the real parser so its first invocation holds the process substitution
+# open after the gate sees EOF. Subsequent parser invocations run normally.
+eval "fixture_$(declare -f desk_skip_lines)"
+desk_skip_lines() {
+  fixture_desk_skip_lines "$@" || return
+  [ ! -e "$MAC_SKIP_READY" ] || return 0
+  exec 8<"$MAC_SKIP_FIFO" || return
+  : >"$MAC_SKIP_READY" || return
+  exec 1>&-
+  local status=0
+  IFS= read -r -t 60 release <&8 || status=$?
+  # A timeout bounds failures; the test must see the parser still waiting.
+  if [ "$status" -gt 128 ]; then
+    : >"${MAC_SKIP_READY}.expired"
+  fi
+}
+SH
+    chmod +x "$fixture/bin/cargo" "$fixture/bin/uname" &&
+    printf 'fixture\n' >"$fixture/crates/cerebellum/src/lib.rs" &&
+    printf 'fixture\n' >"$fixture/crates/cerebellum-linux/src/lib.rs" &&
+    : >"$fixture/crates/cerebellum/tests/it.rs" &&
+    : >"$fixture/crates/cerebellum-linux/tests/it.rs" &&
+    cd "$fixture" && git init -q && git config user.email fixture@example.invalid &&
+    git config user.name fixture && git add . && git -c commit.gpgsign=false commit -qm fixture
+  } >"$log" 2>&1 || pipeline_failure "$?" 'prepare the stub workspace'
+
+  export CALL_LOG="$calls" PATH="$fixture/bin:$PATH" CARGO_TARGET_DIR="$scratch/mac-fixture-target"
+  FIXTURE_METADATA="$(python3 - 2>>"$log" <<'PY'
 from pathlib import Path
 import json
 
@@ -559,12 +641,28 @@ def package(name):
 print(json.dumps({'packages': [
     package(name) for name in ('cerebellum', 'cerebellum-linux')]}))
 PY
-)"
-    export FIXTURE_METADATA
-    printf 'changed\n' >crates/cerebellum/src/lib.rs
-    : >"$CALL_LOG"
-    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-pipeline" 2>&1 || { cat "$scratch/mac-pipeline"; exit 1; }
-    python3 - "$CALL_LOG" <<'PY'
+)" || pipeline_failure "$?" 'generate stub Cargo metadata'
+  export FIXTURE_METADATA
+
+  prepare_fixture_phase 'Mac lint/build/test order' mac-pipeline
+  printf 'changed\n' >crates/cerebellum/src/lib.rs 2>>"$log" || pipeline_failure "$?" 'plant a shared Rust edit'
+  export MAC_SKIP_FIFO="$scratch/mac-skip-release" MAC_SKIP_READY="$scratch/mac-skip-ready"
+  mkfifo "$MAC_SKIP_FIFO" 2>>"$log" || pipeline_failure "$?" 'create the skip parser release pipe'
+  # Keep the pipe writer open until the next gate has taken the same lock.
+  python3 - "$MAC_SKIP_FIFO" >>"$log" 2>&1 <<'PY' &
+import signal
+import sys
+
+with open(sys.argv[1], 'wb'):
+    signal.pause()
+PY
+  parser_writer=$!
+  run_fixture_gate
+  [ "$gate_status" -eq 0 ] || pipeline_failure 1 'expected the gate to pass'
+  [ -f "$MAC_SKIP_READY" ] || pipeline_failure 1 'skip parser did not enter the pause'
+  grep -Fxq 'NOT VERIFIED: library tests: test planted_skip ... SKIPPED: fixture reason' "$log" ||
+    pipeline_failure "$?" 'missing planted library skip'
+  python3 - "$calls" >>"$log" 2>&1 <<'PY' || pipeline_failure "$?" 'expected Mac Clippy, probe Clippy, probe build, then library tests'
 from pathlib import Path
 import sys
 calls = Path(sys.argv[1]).read_text().splitlines()
@@ -572,34 +670,45 @@ lint = calls.index('clippy --locked -p cerebellum --all-targets -- -D warnings')
 probe = calls.index('clippy --locked -p cerebellum --example app_use_desk_probe --features desk-probe -- -D warnings')
 probe_lib = calls.index('test --locked -p cerebellum --features desk-probe --lib --no-run')
 tests = next(i for i, line in enumerate(calls) if line.startswith('test --locked -p cerebellum --lib'))
-assert lint < probe < probe_lib < tests
+if not lint < probe < probe_lib < tests:
+    sys.exit(f'Cargo call indexes: Mac Clippy={lint}, probe Clippy={probe}, probe build={probe_lib}, tests={tests}')
 PY
-    [ "$?" -eq 0 ] || exit 1
-    printf 'fixture\n' >crates/cerebellum/src/lib.rs
-    printf 'changed\n' >crates/cerebellum-linux/src/lib.rs
-    : >"$CALL_LOG"
-    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-linux-only" 2>&1 || exit 1
-    [ "$(wc -l <"$CALL_LOG" | tr -d ' ')" = 1 ] || exit 1
-    printf 'fixture\n' >crates/cerebellum-linux/src/lib.rs
-    printf '# scripts-only change\n' >scripts/new.sh
-    : >"$CALL_LOG"
-    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-script-check" 2>&1 || exit 1
-    grep -Fq 'PASS: nounset scripts fail closed on EXIT' "$scratch/mac-script-check" || exit 1
-    [ "$(wc -l <"$CALL_LOG" | tr -d ' ')" = 1 ] || exit 1
-    printf 'set -u\ntrap ":" EXIT\n' >scripts/new.sh
-    ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-script-refusal" 2>&1
-    status=$?
-    [ "$status" -ne 0 ] && grep -Fq 'scripts/new.sh:' "$scratch/mac-script-refusal" || exit 1
-    rm scripts/new.sh
-    printf 'changed\n' >crates/cerebellum/src/lib.rs
-    : >"$CALL_LOG"
-    FIXTURE_CLIPPY_STATUS=31 ./scripts/fast-gate.sh --part mac --base HEAD >"$scratch/mac-lint-failure" 2>&1
-    status=$?
-    [ "$status" -ne 0 ] && ! grep -q '^test ' "$CALL_LOG" &&
-      ! grep -q 'desk-probe' "$CALL_LOG" &&
-      grep -Fq '(macOS) (exit 31)' "$scratch/mac-lint-failure"
-  )
-}
+
+  prepare_fixture_phase 'Linux-only exclusion' mac-linux-only
+  { printf 'fixture\n' >crates/cerebellum/src/lib.rs &&
+    printf 'changed\n' >crates/cerebellum-linux/src/lib.rs; } 2>>"$log" || pipeline_failure "$?" 'plant a Linux-only Rust edit'
+  run_fixture_gate
+  [ "$gate_status" -eq 0 ] || pipeline_failure 1 'expected the gate to pass'
+  [ ! -e "${MAC_SKIP_READY}.expired" ] || pipeline_failure 1 'skip parser stopped waiting before the next gate took the lock'
+  kill -0 "$parser_writer" 2>>"$log" || pipeline_failure "$?" 'skip parser release pipe writer exited early'
+  release_skip_parser
+  expect_one_cargo_call
+
+  prepare_fixture_phase 'scripts-only EXIT scan' mac-script-check
+  { printf 'fixture\n' >crates/cerebellum-linux/src/lib.rs &&
+    printf '# scripts-only change\n' >scripts/new.sh; } 2>>"$log" || pipeline_failure "$?" 'plant a clean script edit'
+  run_fixture_gate
+  [ "$gate_status" -eq 0 ] || pipeline_failure 1 'expected the gate to pass'
+  grep -Fq 'PASS: nounset scripts fail closed on EXIT' "$log" || pipeline_failure "$?" 'missing EXIT scan pass'
+  expect_one_cargo_call
+
+  prepare_fixture_phase 'unguarded EXIT refusal' mac-script-refusal
+  printf 'set -u\ntrap ":" EXIT\n' 2>>"$log" >scripts/new.sh || pipeline_failure "$?" 'plant an unguarded EXIT trap'
+  run_fixture_gate
+  [ "$gate_status" -ne 0 ] || pipeline_failure 1 'expected the gate to refuse the script'
+  grep -Fq 'scripts/new.sh:' "$log" || pipeline_failure "$?" 'refusal did not name scripts/new.sh'
+
+  prepare_fixture_phase 'Mac lint refusal' mac-lint-failure
+  { rm scripts/new.sh &&
+    printf 'changed\n' >crates/cerebellum/src/lib.rs; } 2>>"$log" || pipeline_failure "$?" 'restore the shared Rust edit'
+  run_fixture_gate 31
+  [ "$gate_status" -ne 0 ] || pipeline_failure 1 'expected the gate to fail on Clippy'
+  local match_status=0
+  grep -q -e '^test ' -e 'desk-probe' "$calls" || match_status=$?
+  [ "$match_status" -eq 1 ] || pipeline_failure "$match_status" 'expected no Cargo test or desk-probe call after Clippy failed'
+  grep -Fq '(macOS) (exit 31)' "$log" || pipeline_failure "$?" 'Clippy exit 31 was not reported'
+  finished=1
+)
 
 mac_vm_pipeline() {
   local fixture="$scratch/mac-vm-fixture" calls="$scratch/mac-vm-calls" status

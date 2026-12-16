@@ -121,7 +121,12 @@ record_skipped_tests() {
   local log="$1" scope="$2" line
   while IFS= read -r line; do
     not_verified+=("$scope: $line")
-  done < <(desk_skip_lines < "$log")
+  done < <(
+    # The reader never uses the Cargo target. The gate can see EOF before the
+    # process substitution exits, so close its copy of the target lock fd now.
+    exec 9>&-
+    desk_skip_lines < "$log"
+  )
 }
 
 if [ "$self_test" -eq 1 ]; then
