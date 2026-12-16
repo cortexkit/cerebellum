@@ -431,6 +431,7 @@ pub(super) fn health_report(
             catalog.add_package_health_metrics(metrics);
         }
         crate::ability_runtime::add_health_metrics(metrics);
+        crate::tool_result::add_health_metrics(metrics);
         metrics.insert(
             "privateContentStore".into(),
             json!(planes.map_or("not_opened", |planes| planes.private_content.health())),
@@ -535,6 +536,8 @@ async fn send_principal_denied(
 ///   reservations because a durable transition or the writer itself failed;
 /// - `lateFrontingJournalFailures`, late focus-cleanup records that could not
 ///   be persisted;
+/// - `toolResultEncodingFallbacks`, negotiated replies that could not be encoded
+///   or validated and were replaced by the fixed outcome-unknown result;
 /// - on Linux, `desktopReaperWaitFailures`, detached desktop child waits that
 ///   failed, including failures after the launch reply was sent;
 /// - on Linux, `x11LateReleaseSeatsKept`, how often an X11 pointer release

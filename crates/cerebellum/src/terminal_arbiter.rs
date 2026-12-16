@@ -2338,6 +2338,8 @@ pub(crate) async fn run_arbitrated_route(
                 }
             }
         } else {
+            chosen =
+                crate::tool_result::finish_arbitrated_response(&planes, &terminal.request, chosen);
             let _ = tokio::time::timeout_at(connection_end, async {
                 if let Some(mut pending) = pending {
                     crate::tool_dispatch::record_reply(&chosen, &mut pending, &planes).await;

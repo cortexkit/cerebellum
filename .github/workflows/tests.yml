@@ -20,7 +20,8 @@ on:
     - cron: '17 4 * * *'
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A scheduled run cannot replace the push result the release gate requires.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -251,9 +252,11 @@ jobs:
             echo 'Skipping X11 release fixtures outside GitHub-hosted Ubuntu.'
             exit 0
           fi
+          # Only the shell started by xvfb-run knows the display number.
+          run_pointer="export CK_X11_POINTER_DISPLAY=\"\$DISPLAY\"; exec cargo test --locked -p \"\$1\" --lib \"\$2\" -- --ignored --exact --nocapture"
           prefix=computer_capability::linux::semantic_tests::pointer_tests::
           for test in native_x11_takeover_wire_matrix native_x11_unmapped_press_release_containment native_x11_without_record_does_not_complete_a_release; do
-            xvfb-run -a bash -c 'export CK_X11_POINTER_DISPLAY="$DISPLAY"; exec cargo test --locked -p cerebellum --lib "$1" -- --ignored --exact --nocapture' _ "$prefix$test"
+            xvfb-run -a bash -c "$run_pointer" _ cerebellum "$prefix$test"
           done
           replay_tests=(
             native_x11_release_waits_for_the_grab_owner_replay
@@ -268,7 +271,7 @@ jobs:
           )
           prefix=platform::linux::pointer::replay::tests::
           for test in "${replay_tests[@]}"; do
-            xvfb-run -a -s '-screen 0 1024x768x24 -noreset' bash -c 'export CK_X11_POINTER_DISPLAY="$DISPLAY"; exec cargo test --locked -p cerebellum-computer --lib "$1" -- --ignored --exact --nocapture' _ "$prefix$test"
+            xvfb-run -a -s '-screen 0 1024x768x24 -noreset' bash -c "$run_pointer" _ cerebellum-computer "$prefix$test"
           done
           xvfb-run -a -s '-screen 0 1024x768x24 -extension RECORD' cargo test --locked -p cerebellum-linux --lib x11::tests::xvfb_without_record_extension_cannot_open_recorder -- --ignored --exact
           xvfb-run -a cargo test --locked -p cerebellum-linux --lib x11::tests::xvfb_passive_key_probe_clears_activated_core_and_xi_grabs -- --ignored --exact
@@ -356,6 +359,7 @@ jobs:
         run: ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--no-fail-fast')
 
       - name: Packaged-ability library tests (test-support)
+        shell: pwsh
         run: |
           $filters = @( & python scripts/lib/test-support-filters.py )
           if ($LASTEXITCODE -ne 0) { throw 'deriving the test-support-only tests failed' }
@@ -444,7 +448,9 @@ jobs:
     container:
       image: ${{ matrix.container }}
       options: ${{ matrix.container_options }}
-    timeout-minutes: 40
+    # On a cold Windows runner, the frame privacy tests and signed process
+    # checks each need a separate optimized build of cerebellum.
+    timeout-minutes: ${{ matrix.runner == 'windows-latest' && 60 || 40 }}
     strategy:
       fail-fast: false
       matrix:
@@ -540,6 +546,13 @@ jobs:
         if: ${{ runner.os == 'Linux' && !cancelled() }}
         shell: bash
         run: bash crates/cerebellum-native-host/tests/real_browser_ci/release-linux.sh
+      - name: Keep Windows build output outside the release source tree
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        # release-cargo-config.rs watches the checkout for new .cargo/config files.
+        # An in-tree target/ forces Cargo to rebuild cerebellum's library tests
+        # between the frame privacy and signed process checks.
+        run: '"CARGO_TARGET_DIR=$env:RUNNER_TEMP\browser-build" >> $env:GITHUB_ENV'
       - name: Windows signer isolation and revocation predicates
         if: ${{ runner.os == 'Windows' }}
         shell: pwsh
@@ -552,6 +565,10 @@ jobs:
         if: ${{ runner.os == 'Windows' && !cancelled() }}
         with:
           python-version: '3.12'
+      - name: Windows Chrome frame privacy and panned touch viewport
+        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        shell: pwsh
+        run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -FramePrivacy
       - name: Windows signed release process boundaries
         if: ${{ runner.os == 'Windows' && !cancelled() }}
         shell: pwsh

@@ -308,9 +308,18 @@ fn use_frame() -> Frame {
 }
 
 async fn watching<T>(consumer: Arc<Consumer>, bus: FakeBus, work: impl Future<Output = T>) -> T {
+    watching_for(WAIT, consumer, bus, work).await
+}
+
+async fn watching_for<T>(
+    duration: Duration,
+    consumer: Arc<Consumer>,
+    bus: FakeBus,
+    work: impl Future<Output = T>,
+) -> T {
     tokio::select! {
         () = bus.run(&consumer) => panic!("the marker watch exited"),
-        result = tokio::time::timeout(WAIT, work) => result.expect("marker watch fixture timed out"),
+        result = tokio::time::timeout(duration, work) => result.expect("marker watch fixture timed out"),
     }
 }
 
@@ -452,6 +461,203 @@ async fn healthy_watch_does_one_delayed_startup_read_without_polling() {
         () = bus.run(&rig.consumer) => panic!("the marker watch exited"),
         () = work => {}
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_watch_applies_and_acks_during_absence_then_refreshes_on_silent_reopen() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(false);
+    let work = async {
+        let stream = driver.opened.recv().await.unwrap().expect("watch opened");
+        rig.saw_read().await; // initial bus connection
+        rig.saw_read().await; // delayed startup read
+        stream.put(INSTALL_KEY, "unchanged");
+        stream.put(STATUS_KEY, "unchanged");
+        rig.saw_read().await;
+        rig.saw_read().await;
+
+        driver.refuse.store(true, Relaxed);
+        stream.missing();
+        tokio::time::timeout(WAIT, stream.closed())
+            .await
+            .expect("Missing must close the original watch");
+        assert_eq!(health(&rig)["ability_install_fallback_active"], true);
+        assert!(!health(&rig).contains_key("ability_install_watch_last_refusal"));
+
+        assert_eq!(rig.methods(ACK), 0);
+        let release = Arc::new(Notify::new());
+        rig.read(Read::Hold(
+            release.clone(),
+            rig.script.route.generation.clone(),
+        ));
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(driver.opened.try_recv().is_err(), "reopen must back off");
+        assert!(matches!(driver.opened.recv().await, Some(None)));
+        assert_eq!(health(&rig)["ability_install_fallback_active"], true);
+        rig.saw_read().await;
+        // Separate the next fallback tick from the next reopen, so only the
+        // reopen can account for a read immediately after it succeeds.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        rig.ready();
+        release.notify_one();
+        while !rig.install.installed(ROOT) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        rig.assert_applied();
+        assert_eq!(health(&rig)["ability_install_fallback_active"], true);
+
+        driver.refuse.store(false, Relaxed);
+        let stream = driver.opened.recv().await.unwrap().expect("watch reopened");
+        tokio::time::timeout(Duration::from_secs(1), rig.saw_read())
+            .await
+            .expect("reopen must refresh without any marker or snapshot item");
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+        let reads = rig.methods(INSTALL);
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(rig.methods(INSTALL), reads, "a healthy watch must not poll");
+        assert!(driver.opened.try_recv().is_err());
+
+        stream.put(INSTALL_KEY, "unchanged");
+        stream.put(STATUS_KEY, "unchanged");
+        rig.saw_read().await;
+        rig.saw_read().await;
+        assert_eq!(rig.methods(INSTALL), reads + 2, "both markers must replay");
+        rig.assert_applied();
+    };
+    isolate_watch_refusal(watching_for(
+        Duration::from_secs(240),
+        rig.consumer.clone(),
+        bus,
+        work,
+    ))
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_watch_keeps_fallback_until_the_recovery_read_succeeds() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(false);
+    let work = async {
+        let stream = driver.opened.recv().await.unwrap().expect("watch opened");
+        rig.saw_read().await;
+        rig.saw_read().await;
+        rig.read(Read::Fail);
+        stream.missing();
+        let _stream = tokio::time::timeout(Duration::from_secs(31), driver.opened.recv())
+            .await
+            .expect("Missing must schedule a reopen")
+            .unwrap()
+            .expect("watch reopened");
+        rig.saw_read().await;
+        assert_eq!(health(&rig)["ability_install_fallback_active"], true);
+        assert_eq!(rig.methods(ACK), 0);
+
+        rig.ready();
+        while !rig.install.installed(ROOT) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        rig.assert_applied();
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+        let reads = rig.methods(INSTALL);
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(rig.methods(INSTALL), reads, "a healthy watch must not poll");
+        assert!(
+            driver.opened.try_recv().is_err(),
+            "keep the recovered watch"
+        );
+    };
+    watching_for(Duration::from_secs(240), rig.consumer.clone(), bus, work).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_reset_applies_without_snapshot_markers_and_accepts_identical_markers() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(false);
+    let work = async {
+        let stream = driver.opened.recv().await.unwrap().expect("watch opened");
+        rig.saw_read().await;
+        rig.saw_read().await;
+        stream.put(INSTALL_KEY, "unchanged");
+        stream.put(STATUS_KEY, "unchanged");
+        rig.saw_read().await;
+        rig.saw_read().await;
+        assert_eq!(rig.methods(ACK), 0);
+
+        rig.ready();
+        stream.reset();
+        tokio::time::timeout(WAIT, async {
+            while !rig.install.installed(ROOT) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("reset must reconcile before any replacement markers arrive");
+        rig.assert_applied();
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+        rig.saw_read().await; // reset refresh
+        let reads = rig.methods(INSTALL);
+        stream.put(INSTALL_KEY, "unchanged");
+        stream.put(STATUS_KEY, "unchanged");
+        rig.saw_read().await;
+        rig.saw_read().await;
+        assert_eq!(rig.methods(INSTALL), reads + 2, "both markers must replay");
+        assert!(driver.opened.try_recv().is_err(), "keep the reset watch");
+    };
+    watching_for(Duration::from_secs(60), rig.consumer.clone(), bus, work).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_reset_read_retries_without_markers_and_ignores_stale_refresh_success() {
+    let rig = Rig::new();
+    let (bus, mut driver) = FakeBus::new(false);
+    let work = async {
+        let stream = driver.opened.recv().await.unwrap().expect("watch opened");
+        rig.saw_read().await;
+        rig.saw_read().await;
+
+        rig.read(Read::Fail);
+        stream.reset();
+        tokio::time::timeout(WAIT, rig.saw_read())
+            .await
+            .expect("reset must attempt a read even when the replacement is empty");
+        assert_eq!(health(&rig)["ability_install_fallback_active"], true);
+
+        let release = Arc::new(Notify::new());
+        rig.read(Read::Hold(
+            release.clone(),
+            view(0, Value::Null, vec![], &[]),
+        ));
+        rig.saw_read().await; // timed retry, still in flight
+        rig.read(Read::Fail);
+        stream.reset();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        release.notify_one();
+        rig.saw_read().await; // the newer reset's immediate read failed
+        assert_eq!(
+            health(&rig)["ability_install_fallback_active"],
+            true,
+            "a read started before the newer reset cannot end its fallback"
+        );
+
+        rig.ready();
+        let reads = rig.methods(INSTALL);
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert_eq!(rig.methods(INSTALL), reads, "the retry must back off");
+        while !rig.install.installed(ROOT) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        rig.assert_applied();
+        assert_eq!(health(&rig)["ability_install_fallback_active"], false);
+        let reads = rig.methods(INSTALL);
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(rig.methods(INSTALL), reads, "a healthy watch must not poll");
+        assert!(driver.opened.try_recv().is_err(), "keep the reset watch");
+        rig.saw_read().await; // successful timed retry
+        stream.put(INSTALL_KEY, "live");
+        rig.saw_read().await;
+        assert_eq!(rig.methods(INSTALL), reads + 1);
+    };
+    watching_for(Duration::from_secs(240), rig.consumer.clone(), bus, work).await;
 }
 
 #[tokio::test]

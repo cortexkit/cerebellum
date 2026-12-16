@@ -1,11 +1,331 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+import { classifyCommand } from "../commands.mjs";
+import { BrowserEvents } from "../events.mjs";
 import { deferred } from "./fake-chrome.mjs";
 import { press, release, setup, turn } from "./harness.mjs";
 
 const focus = { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } };
 const key = type => ({ method: "Input.dispatchKeyEvent", params: { type, key: "Escape" } });
 const input = f => f.chrome.calls.filter(call => call[0] === "cdp" && call[2].startsWith("Input."));
+
+const hasFocus = { method: "Extension.hasFocus", frame_id: "root", loader_id: "loader", session_id: "root", params: { backendNodeId: 31 } };
+
+test("the focus check only accepts a backend node id in a committed frame scope", () => {
+  assert.equal(classifyCommand(hasFocus), "read");
+  for (const command of [
+    { ...hasFocus, loader_id: "" },
+    { ...hasFocus, frame_id: undefined },
+    { ...hasFocus, params: { backendNodeId: 0 } },
+    { ...hasFocus, params: { backendNodeId: 31, executionContextId: 9 } },
+    { ...hasFocus, params: { backendNodeId: 31, objectId: "node" } },
+  ]) assert.throws(() => classifyCommand(command), { reason: "invalid_command" });
+});
+
+async function focusFixture() {
+  const f = await setup();
+  const url = "https://example.com/";
+  f.chrome.tabData.get(2).url = url;
+  f.chrome.webNavigation.getAllFrames = async () => [{ frameId: 0, parentFrameId: -1, url }];
+  const epoch = (await f.fresh()).interaction_epoch;
+  const run = (command = hasFocus) => f.run({ ...f.cdp([command]), interaction_epoch: epoch });
+  return { f, run, epoch };
+}
+
+test("the keyboard focus check trusts the isolated result when the page result disagrees", async () => {
+  const { f, run } = await focusFixture();
+  const root = { activeElement: {} };
+  const field = { ownerDocument: { hasFocus: () => true }, getRootNode: () => root };
+  const send = f.chrome.debugger.sendCommand;
+  let worldCreated = false;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Page.createIsolatedWorld") {
+      assert.deepEqual(target, { tabId: 2 });
+      assert.equal(params.frameId, "root");
+      worldCreated = true;
+      return { executionContextId: 42 };
+    }
+    if (method === "DOM.resolveNode") {
+      assert.equal(params.backendNodeId, 31);
+      return { object: { objectId: worldCreated && params.executionContextId === 42 ? "isolated-field" : "page-field" } };
+    }
+    if (method === "Runtime.callFunctionOn") {
+      const readFocus = runInNewContext(`(${params.functionDeclaration})`);
+      return { result: { value: params.objectId === "isolated-field" ? readFocus.call(field) : true } };
+    }
+    return send(target, method, params);
+  };
+  assert.deepEqual((await run()).results, [{ result: { result: { value: false } } }]);
+  root.activeElement = field;
+  assert.deepEqual((await run()).results, [{ result: { result: { value: true } } }]);
+  assert.equal(input(f).length, 0);
+});
+
+test("focus from a changed frame or interaction epoch cannot authorize input", async () => {
+  for (const change of ["frame", "interaction"]) {
+    const { f, run } = await focusFixture();
+    const send = f.chrome.debugger.sendCommand;
+    let sampled = false;
+    f.chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === "DOM.resolveNode") return { object: { objectId: "isolated-field" } };
+      if (method === "Runtime.callFunctionOn") {
+        sampled = true;
+        if (change === "interaction") f.chrome.input(2, { type: "keydown" });
+        return { result: { value: true } };
+      }
+      const reply = await send(target, method, params);
+      if (sampled && change === "frame" && method === "Page.getFrameTree") reply.frameTree.frame.loaderId = "replacement";
+      return reply;
+    };
+    await assert.rejects(run(), { reason: change === "frame" ? "frame_stale" : "interaction_epoch_changed" });
+    assert.equal(sampled, true);
+    assert.equal(input(f).length, 0);
+  }
+});
+
+async function guardedKeyboard(t) {
+  const { f, run, epoch } = await focusFixture();
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  const scope = { frame_id: "root", loader_id: "loader", session_id: "root" };
+  const send = f.chrome.debugger.sendCommand;
+  const seen = [];
+  let active = true;
+  let blurOnInput = false;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    seen.push(method);
+    if (method === "DOM.resolveNode") {
+      assert.equal(params.backendNodeId, 31);
+      return Promise.resolve({ object: { objectId: "isolated-field" } });
+    }
+    if (method === "Runtime.callFunctionOn") return Promise.resolve({ result: { value: active } });
+    if (blurOnInput && method.startsWith("Input.")) active = false;
+    return send(target, method, params);
+  };
+  const insert = { method: "Input.insertText", params: { text: "42", focusBackendNodeId: 31 } };
+  const end = ["keyDown", "keyUp"].map(type => ({ method: "Input.dispatchKeyEvent", params: {
+    type, key: "End", code: "End", windowsVirtualKeyCode: 35, ...(type === "keyDown" ? { focusBackendNodeId: 31 } : {}),
+  } }));
+  const act = commands => f.run({
+    ...f.cdp([focus, ...commands].map(command => ({ ...command, ...scope }))), interaction_epoch: epoch,
+    navigation_guard: { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true, guard_popups: true },
+  });
+  return { f, run, act, insert, end, seen, blurred: () => { active = false; }, blurOnInput: () => { blurOnInput = true; } };
+}
+
+test("guarded insertion refuses if focus moves after an earlier passing probe", async t => {
+  const { f, run, act, insert, blurred } = await guardedKeyboard(t);
+  assert.equal((await run()).results[0].result.result.value, true);
+  // The live tabs.query membership check runs after the earlier focus probe and before dispatch.
+  const query = f.chrome.tabs.query;
+  f.chrome.tabs.query = options => { blurred(); return query(options); };
+  await assert.rejects(act([insert]), { reason: "type_focus_not_ready" });
+  assert.equal(input(f).length, 0);
+});
+
+test("the End caret path sends neither key event if the field is not focused", async t => {
+  const { f, act, end, blurred } = await guardedKeyboard(t);
+  blurred();
+  await assert.rejects(act(end), { reason: "type_focus_not_ready" });
+  assert.equal(input(f).length, 0);
+});
+
+test("guarded insertion reports focus loss after input, without leaking the focus parameter to CDP", async t => {
+  const { f, act, insert, seen, blurOnInput } = await guardedKeyboard(t);
+  blurOnInput();
+  await assert.rejects(act([insert]), error => error.reason === "type_focus_not_ready" && error.detail.input_dispatched === true);
+  assert.deepEqual(input(f).map(call => call[3]), [{ text: "42" }]);
+  const sent = seen.indexOf("Input.insertText");
+  assert.equal(seen[sent - 1], "Runtime.callFunctionOn", "focus is the final CDP read before input");
+  assert.ok(seen.slice(sent + 1).includes("Runtime.callFunctionOn"), "the same attachment reads focus again after sending input");
+});
+
+test("guarded key readback happens after the matching release and leaves no cleanup obligation", async t => {
+  const { f, act, end, seen, blurOnInput } = await guardedKeyboard(t);
+  blurOnInput();
+  await assert.rejects(act(end), error => error.reason === "type_focus_not_ready" && error.detail.input_dispatched === true);
+  const events = input(f).map(call => call[3]);
+  assert.deepEqual(events, ["keyDown", "keyUp"].map(type => ({ type, key: "End", code: "End", windowsVirtualKeyCode: 35 })));
+  assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn");
+  assert.ok(seen.slice(seen.lastIndexOf("Input.dispatchKeyEvent") + 1).includes("Runtime.callFunctionOn"));
+});
+
+function tabPair(shift = false) {
+  return ["keyDown", "keyUp"].map(type => ({ method: "Input.dispatchKeyEvent", params: {
+    type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, ...(shift ? { modifiers: 8 } : {}),
+    ...(type === "keyDown" ? { focusBackendNodeId: 31 } : {}),
+  } }));
+}
+
+async function tabReadback(t, afterRelease) {
+  const { f, act, insert, end, seen } = await guardedKeyboard(t);
+  const samples = [];
+  const document = { hasFocus: () => true };
+  class ShadowRoot {
+    constructor(host, activeElement) { Object.assign(this, { host, activeElement }); }
+  }
+  class Element {
+    constructor(localName) {
+      this.localName = localName;
+      this.namespaceURI = "http://www.w3.org/1999/xhtml";
+      this.ownerDocument = document;
+      this.isConnected = true;
+      this.shadowRoot = null;
+    }
+    getRootNode() { return this.root ?? this.ownerDocument; }
+    matches(selector) {
+      assert.equal(selector, ":focus");
+      return this === this.getRootNode().activeElement;
+    }
+    get value() { throw new Error("Focus readback must not read field contents"); }
+  }
+  const field = new Element("input");
+  const next = new Element("button");
+  document.activeElement = field;
+  document.body = new Element("body");
+  document.documentElement = new Element("html");
+  const observe = { document, field, next, Element, ShadowRoot };
+  const send = f.chrome.debugger.sendCommand;
+  let released = false;
+  let loaderChanged = false;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Runtime.callFunctionOn") {
+      assert.deepEqual(target, { tabId: 2 });
+      assert.equal(params.objectId, "isolated-field");
+      assert.equal(params.returnByValue, true);
+      assert.equal(params.arguments, undefined);
+      seen.push(method);
+      samples.push(released ? "after release" : "before input");
+      if (released && observe.reply) return observe.reply;
+      try {
+        const read = runInNewContext(`(${params.functionDeclaration})`, { document, Element, ShadowRoot });
+        return { result: { value: read.call(field) } };
+      } catch {
+        return { exceptionDetails: { text: "Uncaught" } };
+      }
+    }
+    const reply = await send(target, method, params);
+    if (method === "Page.getFrameTree" && loaderChanged) reply.frameTree.frame.loaderId = "replacement";
+    if (method === "Input.insertText" || method === "Input.dispatchKeyEvent" && params.type === "keyUp") {
+      released = true;
+      afterRelease?.(observe, () => { loaderChanged = true; });
+    }
+    return reply;
+  };
+  return { f, act, insert, end, seen, samples, ...observe };
+}
+
+for (const shift of [false, true]) {
+  const name = shift ? "Shift+Tab" : "Tab";
+  test(`guarded ${name} confirms a new local focus after the pair`, async t => {
+    const { f, act, seen, samples } = await tabReadback(t, ({ document, next }) => { document.activeElement = next; });
+    await act(tabPair(shift));
+    assert.deepEqual(input(f).map(call => call[3]), tabPair(shift).map(({ params: { focusBackendNodeId, ...params } }) => params));
+    assert.deepEqual(samples, ["before input", "after release"]);
+    assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn");
+  });
+
+  test(`guarded ${name} accepts the same focused element if the page consumes the key`, async t => {
+    const { f, act, samples } = await tabReadback(t);
+    await act(tabPair(shift));
+    assert.deepEqual(samples, ["before input", "after release"]);
+    assert.equal(input(f).length, 2);
+  });
+
+  test(`guarded ${name} sends neither event if the initial focus check fails`, async t => {
+    const { f, act, document, next, samples } = await tabReadback(t);
+    document.activeElement = next;
+    await assert.rejects(act(tabPair(shift)), error => error.reason === "type_focus_not_ready" && error.detail?.input_dispatched !== true);
+    assert.deepEqual(samples, ["before input"]);
+    assert.equal(input(f).length, 0);
+  });
+}
+
+function shadowFocus({ document, Element, ShadowRoot }, active, open) {
+  const host = new Element("focus-host");
+  active.root = new ShadowRoot(host, active);
+  if (open) host.shadowRoot = active.root;
+  document.activeElement = host;
+}
+
+test("guarded Tab confirms local focus inside an exposed shadow root", async t => {
+  const { f, act } = await tabReadback(t, observation => shadowFocus(observation, observation.next, true));
+  await act(tabPair());
+  assert.equal(input(f).length, 2);
+});
+
+test("guarded Tab confirms unchanged focus inside the original node's closed shadow root", async t => {
+  const observation = await tabReadback(t);
+  shadowFocus(observation, observation.field, false);
+  await observation.act(tabPair());
+  assert.equal(input(observation.f).length, 2);
+});
+
+test("guarded Tab preserves unchanged focus on an original div", async t => {
+  const { f, act, field } = await tabReadback(t);
+  field.localName = "div";
+  await act(tabPair());
+  assert.equal(input(f).length, 2);
+});
+
+const sentButUnconfirmed = error => error.reason === "type_focus_not_ready" && error.detail?.input_dispatched === true;
+
+for (const [name, change] of [
+  ["lost tab focus", ({ document }) => { document.hasFocus = () => false; }],
+  ["a frame owner", ({ document, next }) => { next.localName = "iframe"; document.activeElement = next; }],
+  ["a frame owner inside an exposed shadow root", observation => {
+    observation.next.localName = "iframe";
+    shadowFocus(observation, observation.next, true);
+  }],
+  ["a frame owner inside the original element's exposed shadow root", ({ field, next, ShadowRoot }) => {
+    field.localName = "div";
+    next.localName = "iframe";
+    next.root = field.shadowRoot = new ShadowRoot(field, next);
+  }],
+  ["an opaque focus host", observation => shadowFocus(observation, observation.next, false)],
+  ["an object owned by another document", ({ document, next }) => { next.ownerDocument = {}; document.activeElement = next; }],
+  ["the body fallback", ({ document }) => { document.activeElement = document.body; }],
+  ["the document element fallback", ({ document }) => { document.activeElement = document.documentElement; }],
+  ["a detached element", ({ document, next }) => { next.isConnected = false; document.activeElement = next; }],
+  ["a detached original node", ({ document, field, next }) => { field.isConnected = false; document.activeElement = next; }],
+  ["an absent active element", ({ document }) => { document.activeElement = null; }],
+  ["a non-element active object", ({ document }) => { document.activeElement = { ownerDocument: document, isConnected: true }; }],
+  ["an unreadable reply", observation => { observation.reply = { result: { value: "true" } }; }],
+  ["a renderer exception", observation => { observation.reply = { result: { value: true }, exceptionDetails: { text: "Uncaught" } }; }],
+  ["a replaced loader", ({ document, next }, replaceLoader) => { document.activeElement = next; replaceLoader(); }],
+]) {
+  test(`guarded Tab stays unconfirmed with ${name}`, async t => {
+    const { f, act } = await tabReadback(t, change);
+    await assert.rejects(act(tabPair()), sentButUnconfirmed);
+    assert.deepEqual(input(f).map(call => call[3].type), ["keyDown", "keyUp"]);
+  });
+}
+
+test("focus movement does not confirm other keys, insertion or a noncanonical Tab pair", async t => {
+  const actWithMove = async select => {
+    const { f, act, insert, end } = await tabReadback(t, ({ document, next }) => { document.activeElement = next; });
+    const commands = select({ insert, end });
+    await assert.rejects(act(commands), sentButUnconfirmed);
+    assert.equal(input(f).length, commands.length);
+  };
+  await actWithMove(({ insert }) => [insert]);
+  await actWithMove(({ end }) => end);
+  await actWithMove(() => tabPair().map(command => ({ ...command, params: { ...command.params, modifiers: 2 } })));
+  await actWithMove(() => {
+    const pair = tabPair();
+    pair[1].params.modifiers = 8;
+    return pair;
+  });
+});
+
+test("a guarded keyboard plan cannot omit the focus target or send a standalone key-up", async t => {
+  const { f, act, end } = await guardedKeyboard(t);
+  const start = f.chrome.calls.length;
+  await assert.rejects(act([{ method: "Input.insertText", params: { text: "42" } }]), { reason: "invalid_command" });
+  await assert.rejects(act([end[1]]), { reason: "invalid_command" });
+  assert.equal(f.chrome.calls.slice(start).some(call => call[0] === "attach"), false);
+  assert.equal(input(f).length, 0);
+});
 
 test("focus-only preparation awaits a frame and does not claim input", async () => {
   const f = await setup();
@@ -103,7 +423,7 @@ test("a paint observation from a replaced loader cannot authorize input", async 
   assert.equal(input(f).length, 0);
 });
 
-async function checkedPress({ exact = true, listener = false, row = false } = {}) {
+async function checkedPress({ exact = () => true, listener = false, row = false } = {}) {
   const f = await setup();
   f.chrome.tabData.get(2).url = "https://example.com/";
   const navigation = f.chrome.webNavigation.getAllFrames;
@@ -124,17 +444,79 @@ async function checkedPress({ exact = true, listener = false, row = false } = {}
     if (method === "DOM.resolveNode") return Promise.resolve({ object: { objectId: `node-${params.backendNodeId}` } });
     if (method === "DOM.describeNode") return Promise.resolve({ node: { backendNodeId: 7, localName: "span" } });
     if (method === "DOMDebugger.getEventListeners") return Promise.resolve({ listeners: listener && params.objectId === "node-8" ? [{ type: "click" }] : [] });
-    if (method === "Runtime.callFunctionOn") return Promise.resolve({ result: { value: exact } });
+    if (method === "Runtime.callFunctionOn") return Promise.resolve({ result: { value: exact() } });
     return send(target, method, params);
   };
-  return { f, seen, run: () => f.run({ ...f.cdp(commands), interaction_epoch: epoch }) };
+  return { f, seen, run: extra => f.run({ ...f.cdp(commands), interaction_epoch: epoch, ...extra }) };
 }
 
 test("a replacement hit at the press point refuses with no mouse event or owed release", async () => {
-  const { f, run } = await checkedPress({ exact: false });
+  const { f, run } = await checkedPress({ exact: () => false });
   await assert.rejects(run(), error => error.reason === "element_intercepted" && error.detail.input_dispatched !== true);
   assert.equal(input(f).length, 0);
 });
+
+test("a guarded press refuses if the hit changes during the live group query", async t => {
+  let replacement = false;
+  const { f, run } = await checkedPress({ exact: () => !replacement });
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  const query = f.chrome.tabs.query;
+  f.chrome.tabs.query = async options => {
+    if (options.groupId === f.tabs.group.id) {
+      await turn();
+      replacement = true;
+    }
+    return query(options);
+  };
+  await assert.rejects(run({ navigation_guard: {
+    origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 },
+    fail_closed_on_cancel: true, guard_popups: true,
+  } }), error => error.reason === "element_intercepted" && error.detail.input_dispatched !== true);
+  assert.equal(input(f).length, 0);
+});
+
+for (const membershipChange of ["joined tab", "repeated hint", "single hint"]) {
+  test(`a guarded press rechecks the group after a ${membershipChange} during the frame read`, async t => {
+    const { f, run } = await checkedPress();
+    t.after(() => f.agent.popupNavigationRules.active?.close());
+    new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+    const group = f.tabs.group;
+    const joining = { id: 3, windowId: group.windowId, groupId: -1 };
+    f.chrome.tabData.set(3, joining);
+    const query = f.chrome.tabs.query;
+    let queries = 0;
+    let hints = 0;
+    let queriesAtPress;
+    f.chrome.tabs.query = options => {
+      if (options.groupId === group.id && options.windowId === undefined) queries++;
+      return query(options);
+    };
+    const send = f.chrome.debugger.sendCommand;
+    f.chrome.debugger.sendCommand = (target, method, params) => {
+      if (method === "Page.getFrameTree" && queries === hints + 1
+          && hints < (membershipChange === "repeated hint" ? 2 : 1)) {
+        hints++;
+        if (membershipChange === "joined tab") joining.groupId = group.id;
+        f.chrome.tabs.onMoved.emit(3, { windowId: group.windowId });
+      }
+      if (method === press.method && params.type === "mousePressed") queriesAtPress = queries;
+      return send(target, method, params);
+    };
+    const pending = run({ navigation_guard: {
+      origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 },
+      fail_closed_on_cancel: true, guard_popups: true,
+    } });
+    if (membershipChange === "single hint") {
+      await pending;
+      assert.equal(queriesAtPress, 2, "the group was queried again before the press");
+    } else {
+      await assert.rejects(pending, error => error.reason === "interaction_epoch_changed" && error.detail.input_dispatched !== true);
+      assert.equal(queries, 2, "a press may repeat the live query only once after a hint");
+      assert.equal(input(f).length, 0, "no press or owed release");
+    }
+    assert.equal(hints, membershipChange === "repeated hint" ? 2 : 1);
+  });
+}
 
 test("a row fallback refuses a direct registered listener on an intermediate ancestor", async () => {
   const { f, run } = await checkedPress({ row: true, listener: true });

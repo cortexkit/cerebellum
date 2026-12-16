@@ -185,7 +185,7 @@ async fn dom_full_zoom_reads_the_named_outer_html_and_ax_still_refuses_zoom() {
             .commands
             .iter()
             .rev()
-            .flat_map(|plan| plan["commands"].as_array().unwrap().iter().rev())
+            .flat_map(|plan| plan["commands"].as_array().into_iter().flatten().rev())
             .find(|command| command["method"] == "DOM.getOuterHTML")
             .unwrap();
         assert_eq!(last_html["params"]["backendNodeId"], 3);
@@ -233,7 +233,7 @@ async fn dom_full_zoom_uses_the_child_session_and_rejects_a_changed_document() {
             .commands
             .iter()
             .rev()
-            .flat_map(|plan| plan["commands"].as_array().unwrap().iter().rev())
+            .flat_map(|plan| plan["commands"].as_array().into_iter().flatten().rev())
             .find(|command| command["method"] == "DOM.getOuterHTML")
             .unwrap();
         assert_eq!(command["frame_id"], "foreign");

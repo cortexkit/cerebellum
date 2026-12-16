@@ -768,7 +768,7 @@ fn prune(document: &mut Document, now: u64) {
 }
 
 /// Browser reply fields that never carry page or screen content. Paths name
-/// fixed diagnostics, opaque handles, counts, or the caller's requested origin.
+/// fixed diagnostics, opaque handles, counts, or origins without paths or queries.
 /// The result-schema privacy test and `carries_content` share this table so
 /// metadata classification cannot drift between testing and reply delivery.
 pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
@@ -780,6 +780,11 @@ pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
     "settled",
     "settlement_reason",
     "input_dispatched",
+    "effect_status",
+    "expires_in_ms",
+    "handoff",
+    "needs_person.kind",
+    "needs_person.site",
     "tab",
     "connected",
     "origin",
@@ -811,6 +816,7 @@ pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
     "detail.consent",
     "detail.ask_id",
     "detail.reason",
+    "detail.attempted_origin",
     "detail.method",
     "detail.code",
     "detail.message",

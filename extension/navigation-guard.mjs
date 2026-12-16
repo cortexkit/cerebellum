@@ -1,0 +1,204 @@
+import { bounded, Refusal } from "./errors.mjs";
+
+const fields = (value, names) => value && typeof value === "object" && !Array.isArray(value)
+  && Object.keys(value).every(key => names.includes(key));
+const strings = value => Array.isArray(value) && value.every(item => typeof item === "string" && item.length <= 512);
+const suffixOf = (host, suffix) => host === suffix || host.endsWith(`.${suffix}`);
+export const isNavigationBlock = reason => ["navigation_blocked", "granted_navigation_blocked"].includes(reason);
+const GRANTED_BLOCK_REMEDY = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then read the tab again.";
+const PRIVATE_BLOCK_REMEDY = "Chrome stopped a navigation. Read the tab again before retrying.";
+
+export class NavigationBlock extends Refusal {
+  #block;
+  #verified = false;
+
+  constructor(block, navigationDispatched) {
+    super("navigation_blocked", PRIVATE_BLOCK_REMEDY, { navigation_dispatched: navigationDispatched });
+    this.#block = block;
+  }
+
+  async verifyCustody() {
+    this.#verified = !!this.#block && await this.#block.custody.verify();
+  }
+
+  report() {
+    // Check the generation again after the live check, without yielding
+    // between this decision and sending the reply.
+    const block = this.#block;
+    if (!this.#verified || !block.custody.current()) {
+      const { navigation_dispatched, input_dispatched } = this.detail;
+      return new Refusal("navigation_blocked", PRIVATE_BLOCK_REMEDY, { navigation_dispatched, input_dispatched });
+    }
+    const { remedy: _privateRemedy, ...detail } = this.detail;
+    return new Refusal(block.granted ? "granted_navigation_blocked" : "navigation_blocked",
+      block.granted ? GRANTED_BLOCK_REMEDY : "read again", { ...detail, origin: block.origin });
+  }
+}
+
+export function validateNavigationPolicy(policy) {
+  const pub = policy?.public_sites;
+  const settle = policy?.settle;
+  if (!fields(policy, ["origins", "domains", "public_sites", "settle", "fail_closed_on_cancel", "guard_popups"])
+      || policy.fail_closed_on_cancel !== true || policy.guard_popups !== true
+      || !strings(policy.origins) || !strings(policy.domains)
+      || (pub !== undefined && (!fields(pub, ["rules", "excluded_suffixes"]) || typeof pub.rules !== "string"
+        || pub.rules.length > 512 * 1024 || !strings(pub.excluded_suffixes)))
+      || !fields(settle, ["ms", "quiet_ms"]) || !Number.isSafeInteger(settle.ms) || settle.ms < 0 || settle.ms > 30000
+      || !Number.isSafeInteger(settle.quiet_ms) || settle.quiet_ms < 1 || settle.quiet_ms > 2000) {
+    throw new Refusal("invalid_plan");
+  }
+}
+
+export function webOrigin(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed;
+  } catch { /* Chrome did not supply an HTTP(S) URL. */ }
+  return null;
+}
+
+export function navigationMatcher({ origins, domains, public_sites: sites }) {
+  const exact = new Set(origins);
+  const rules = sites && new Set(sites.rules.split(/\r?\n/).filter(line => line && !line.startsWith("//")));
+  return url => {
+    if (!url) return false;
+    if (exact.has(url.origin)) return true;
+    if (url.port) return false;
+    if (url.protocol === "https:" && domains.some(domain => suffixOf(url.hostname, domain))) return true;
+    if (!rules) return false;
+    const host = url.hostname.replace(/\.$/, "");
+    if (sites.excluded_suffixes.some(suffix => suffixOf(host, suffix))) return false;
+    const labels = host.split(".");
+    // Like the grant store, require a registrable DNS name under an explicit
+    // public suffix rule. This excludes every IP literal, single labels and unlisted DNS
+    // suffixes without making DNS requests from the extension.
+    if (labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) || /^(?:\d+$|0x)/.test(labels.at(-1))) return false;
+    let suffixLength = 0;
+    for (let i = 0; i < labels.length; i++) {
+      const suffix = labels.slice(i).join(".");
+      if (rules.has(`!${suffix}`)) return true;
+      if (rules.has(suffix)) suffixLength = Math.max(suffixLength, labels.length - i);
+      if (i > 0 && rules.has(`*.${suffix}`)) suffixLength = Math.max(suffixLength, labels.length - i + 1);
+    }
+    return suffixLength > 0 && labels.length > suffixLength;
+  };
+}
+
+export class NavigationGuard {
+  constructor(chrome, tabId, policy, popups, captureCustody) {
+    this.chrome = chrome;
+    this.tabId = tabId;
+    this.covered = navigationMatcher(policy);
+    this.popups = popups;
+    this.sessions = new Map();
+    this.pending = new Set();
+    this.listener = (source, method, params) => {
+      if (source.tabId !== tabId || method !== "Fetch.requestPaused" || !this.sessions.has(source.sessionId)) return;
+      const url = webOrigin(params.request?.url);
+      const custody = captureCustody(tabId);
+      // Fetch sees each redirect hop as a new request. As with the first
+      // request, a denied hop is never continued, even on a CDP error.
+      const task = (async () => {
+        const covered = this.covered(url);
+        let scopeFailed = false;
+        if (covered && !this.cancelled) {
+          // A new document can open a popup as soon as it runs. Add its host
+          // before continuing the request, not after a commit notification.
+          try { await this.popups.include(url.hostname); }
+          catch { scopeFailed = this.failed = true; }
+        }
+        const allow = !this.cancelled && covered && !scopeFailed;
+        await this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
+          requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
+        });
+        if (!allow && !scopeFailed && url) this.noteBlock(url, custody, false);
+        if (!allow && !url) this.failed = true;
+      })().catch(() => {
+        if (this.sessions.has(source.sessionId) && !this.stopping) this.failed = true;
+      }).finally(() => this.pending.delete(task));
+      this.pending.add(task);
+    };
+    const related = id => id === tabId || popups.popupTabs.has(id);
+    this.navigationTarget = ({ sourceTabId, tabId: newTabId }) => {
+      // The next input may reuse the armed rules and need to attribute a
+      // navigation in the same popup, without a new target-created event.
+      if (related(sourceTabId)) popups.popupTabs.add(newTabId);
+    };
+    this.navigationError = ({ tabId: failedTabId, url, error }) => {
+      if (!related(failedTabId) || error !== "net::ERR_BLOCKED_BY_CLIENT") return;
+      // Session rules can block a redirect before Fetch sees that hop. Keep
+      // the denied origin so an unobservable Chrome error page does not hide
+      // the block. Chrome's error does not identify which rule blocked it.
+      const destination = webOrigin(url);
+      if (destination) this.noteBlock(destination, captureCustody(failedTabId), this.covered(destination));
+    };
+    chrome.debugger.onEvent.addListener(this.listener);
+    chrome.webNavigation.onCreatedNavigationTarget.addListener(this.navigationTarget);
+    chrome.webNavigation.onErrorOccurred.addListener(this.navigationError);
+  }
+
+  noteBlock(destination, custody, granted) {
+    this.stopped = true;
+    if (!custody) return;
+    const block = { origin: destination.origin, custody, granted };
+    if (granted) this.grantedBlocked ??= block;
+    else this.blocked ??= block;
+  }
+
+  send(target, method, params = {}) {
+    return bounded(this.chrome.debugger.sendCommand(target, method, params), "cancel");
+  }
+
+  async arm(target) {
+    if (this.stopping) return;
+    if (!this.sessions.has(target.sessionId)) {
+      this.sessions.set(target.sessionId, this.send(target, "Fetch.enable", {
+        patterns: [{ resourceType: "Document", requestStage: "Request" }],
+      }));
+    }
+    try { await this.sessions.get(target.sessionId); }
+    catch {
+      if (this.sessions.has(target.sessionId)) this.failed = true;
+      this.check();
+    }
+  }
+
+  forget(sessionId) { this.sessions.delete(sessionId); }
+
+  check(navigationDispatched = false) {
+    if (this.stopped) throw new NavigationBlock(this.blocked ?? this.grantedBlocked, navigationDispatched);
+    if (this.failed) throw new Refusal("cdp_error");
+  }
+
+  async drain() {
+    await Promise.allSettled([...this.pending]);
+  }
+
+  cancel() { this.cancelled = true; }
+
+  async finish() {
+    if (this.finishing) return this.finishing;
+    this.stopping = true;
+    this.finishing = (async () => {
+      // Keep answering events until disable completes on each live session.
+      // If a disable fails, the caller still detaches the entire tab target.
+      await Promise.allSettled([...this.sessions].map(async ([sessionId, enabling]) => {
+        await enabling.catch(() => {});
+        if (!this.sessions.has(sessionId)) return;
+        try { await this.send(sessionId ? { tabId: this.tabId, sessionId } : { tabId: this.tabId }, "Fetch.disable"); }
+        catch { if (this.sessions.has(sessionId)) this.failed = true; }
+      }));
+      await this.drain();
+    })();
+    return this.finishing;
+  }
+
+  close() {
+    if (this.closing) return this.closing;
+    this.stopping = true;
+    this.chrome.debugger.onEvent.removeListener(this.listener);
+    this.chrome.webNavigation.onCreatedNavigationTarget.removeListener(this.navigationTarget);
+    this.chrome.webNavigation.onErrorOccurred.removeListener(this.navigationError);
+    return this.closing = Promise.resolve(this.popups.release());
+  }
+}

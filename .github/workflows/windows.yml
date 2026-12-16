@@ -12,7 +12,8 @@ jobs:
   windows-browser:
     name: Windows browser (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    # Leave room for the final case checks. On Arm, passing tests alone can take 75 minutes.
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
@@ -90,6 +91,8 @@ jobs:
           Remove-Item -LiteralPath $warmProfile -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Key unbound workspace tests
+        env:
+          EXPECT_CHROME_TOOL_ADMISSION: disabled
         run: |
           $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
           ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace') | Tee-Object (Join-Path $env:RUNNER_TEMP 'unbound.log')
@@ -122,6 +125,7 @@ jobs:
 
       - name: Key bound workspace tests
         env:
+          EXPECT_CHROME_TOOL_ADMISSION: agent-only
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: |
@@ -227,6 +231,43 @@ jobs:
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} --features 'cerebellum-windows/spawn-test-fixtures' -- -D clippy::disallowed_methods
+
+      # The native messaging tests use the bridge directly. Exercise the tool's
+      # own gate too, with a disposable public key and no test bridge features.
+      - name: Check Chrome handoff through browser_use
+        env:
+          CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION: windows-user-browser-review-test
+          CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY: 4c12342204a41aba4f3db1b0bed4cf61d843a6dd0888cfc406aa231e74a2f966
+        run: |
+          $case = 'windows_withheld::tests::windows_user_browser_flat_admission_matches_build_reviews_and_key'
+          function Test-Handoff([string]$expected) {
+            $env:EXPECT_CHROME_TOOL_ADMISSION = $expected
+            $lines = cargo test --locked -p cerebellum --no-default-features --lib $case -- --exact --color never
+            $lines | Write-Host
+            if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $case ... ok") {
+              throw "Missing or failed browser_use handoff check: $expected"
+            }
+          }
+          $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
+          Test-Handoff disabled
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target/windows-browser-key-bound'
+          $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = 'windows-browser-ci'
+          Test-Handoff both
+          $lines = cargo test --locked -p cerebellum --test it browser_use_fill_login_refuses_the_persons_browser -- --color never
+          $lines | Write-Host
+          if ($LASTEXITCODE -ne 0 -or -not ($lines -cmatch '^test \S+::browser_use_fill_login_refuses_the_persons_browser \.\.\. ok$')) {
+            throw 'Missing or failed own-browser-only fill check with Chrome handoff enabled'
+          }
+          $env:CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION = $null
+          Test-Handoff agent-only
+          $env:CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION = 'ci-unreviewed'
+          Test-Handoff agent-only
+          $env:CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION = 'windows-user-browser-review-test'
+          # This is the right length but does not encode an Ed25519 point.
+          $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = '0200000000000000000000000000000000000000000000000000000000000000'
+          Test-Handoff agent-only
+          $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = $null
+          Test-Handoff agent-only
 
       - name: Reject a direct spawn in the Clippy fixture
         env:

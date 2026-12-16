@@ -1,5 +1,45 @@
 use super::*;
 
+pub(super) const HAS_FOCUS_METHOD: &str = "Extension.hasFocus";
+
+pub(super) async fn confirm_focus(
+    context: &Context<'_>,
+    tab: &str,
+    snapshot: &Snapshot,
+    frame: &FrameDocument,
+    identity: &BackendNodeIdentity,
+    policy: &navigation_guard::Policy,
+) -> Result<(), Value> {
+    let focus = context
+        .cdp_with_navigation_policy(
+            tab,
+            Some(snapshot.interaction),
+            scope_commands(
+                frame,
+                vec![
+                    // Focus emulation belongs to the debugger attachment. Enable
+                    // it here so a background tab can report document focus.
+                    input::focus_emulation(),
+                    command(
+                        HAS_FOCUS_METHOD,
+                        json!({"backendNodeId":identity.backend_node_id}),
+                    ),
+                ],
+            ),
+            Some(policy),
+        )
+        .await?;
+    if focus
+        .results
+        .last()
+        .and_then(|result| result.pointer("/result/value"))
+        != Some(&json!(true))
+    {
+        return Err(refusal("type_focus_not_ready"));
+    }
+    Ok(())
+}
+
 pub(super) fn allows_focus_form_controls(
     dom: &serde_json::Map<String, Value>,
     identity: &BackendNodeIdentity,
@@ -51,6 +91,7 @@ pub(super) async fn after_focus(
     tab: &str,
     snapshot: &Snapshot,
     original: &ShownRef,
+    policy: &navigation_guard::Policy,
 ) -> Result<Option<ShownRef>, Value> {
     let frame = &original.frame;
     let observed = input_document(context, tab, snapshot, true).await?;
@@ -144,22 +185,9 @@ pub(super) async fn after_focus(
     {
         return Err(refusal("target_not_interactive"));
     }
-    let focus = context
-        .cdp_frame(
-            tab,
-            Some(snapshot.interaction),
-            frame,
-            runtime_plan(identity, functions::HAS_FOCUS),
-        )
-        .await?;
-    if focus
-        .results
-        .last()
-        .and_then(|result| result.pointer("/result/value"))
-        != Some(&json!(true))
-    {
-        return Err(refusal("type_focus_not_ready"));
-    }
+    // This sample qualifies the replacement before changing its selection.
+    // The extension still checks focus again when sending any keyboard input.
+    confirm_focus(context, tab, snapshot, frame, identity, policy).await?;
     input_document(context, tab, snapshot, true).await?;
     Ok(Some(ShownRef {
         identity: identity.clone(),

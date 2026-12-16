@@ -3,6 +3,8 @@
 
 #[path = "support/managed_settings.rs"]
 mod managed_settings;
+#[path = "bridge_peer_ci/navigation_guard.rs"]
+mod navigation_guard;
 mod support;
 
 use serde_json::json;
@@ -50,6 +52,8 @@ async fn signed_listener_round_trips_with_real_extension() {
     // A successful status request with this epoch proves the extension consumed
     // host_accepted; it ignores attach and dispatch frames until then.
     println!("host_accepted epoch={epoch}; extension status round trip completed");
+    // The guard fixture leaves rules armed after its delayed popup click. Run
+    // the unguarded downloads first: both servers use the same initiator host.
     #[cfg(target_os = "linux")]
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_DOWNLOAD_URL") {
         let mut failed = Vec::new();
@@ -69,7 +73,45 @@ async fn signed_listener_round_trips_with_real_extension() {
             failed.is_empty(),
             "download fixture cases failed: {failed:?}"
         );
+        exercise_present(&bridge, &coord, &format!("{url}present")).await;
     }
+    if let Ok(url) = std::env::var("CK_BRIDGE_CI_NAVIGATION_URL") {
+        navigation_guard::blocks_unapproved_document_requests(&bridge, &url, &coord).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_present(
+    bridge: &cerebellum::user_browser_bridge::UserBrowserBridge,
+    coord: &Path,
+    url: &str,
+) {
+    use cerebellum::user_browser_bridge::{Route, Terminal};
+    let route = Route {
+        channel: 1,
+        epoch: 1,
+    };
+    let invoke = |command| async move {
+        bridge
+            .invoke(route, command, cerebellum::CancelHandle::pending())
+            .await
+    };
+    let opened = invoke(json!({"version":2,"action":"open_tab","url":url})).await;
+    assert_eq!(opened.terminal, Terminal::Completed, "{opened:?}");
+    let tab = opened.result.unwrap()["tab"].clone();
+    fs::write(coord.join("present-ready"), []).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !coord.join("present-go").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the launcher did not arm observation for the background tab");
+    let presented = invoke(json!({"version":2,"action":"present","tab":tab})).await;
+    assert_eq!(presented.terminal, Terminal::Completed, "{presented:?}");
+    assert_eq!(presented.input_dispatched, Some(true));
+    assert_eq!(presented.result.unwrap()["tab"], tab);
+    fs::write(coord.join("present-ended"), []).unwrap();
 }
 
 #[cfg(target_os = "linux")]

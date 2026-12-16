@@ -26,6 +26,24 @@ test("sentinel never records focus or tab visibility as interaction", () => {
   assert.equal(s.send("sample").sequence, 0);
 });
 
+test("the worker's mark records order without modifying the input history", () => {
+  const s = sentinel();
+  const mark = { documentId: "document-one", id: "this-action" };
+  s.event({ type: "pointerdown", isTrusted: true });
+  const before = s.send("sample");
+  s.send("mark", mark, { id: "extension-id", tab: { id: 2 } });
+  s.send("mark", mark, { id: "another-extension" });
+  s.send("mark", { ...mark, documentId: "different" });
+  assert.equal(s.send("sample").marker, undefined);
+  s.send("mark", mark);
+  assert.deepEqual(s.send("sample"), { ...before, marker: { id: mark.id, sequence: 1 } });
+  assert.equal(s.messages.length, 2);
+  s.event({ type: "mousedown", isTrusted: true });
+  assert.deepEqual(s.messages.at(-1).marker, { id: mark.id, sequence: 1 });
+  s.event({ type: "pageshow", isTrusted: true, persisted: true });
+  assert.equal(s.send("sample").marker, undefined);
+});
+
 test("sentinel withdrawal removes all page input observers", () => {
   const s = sentinel();
   assert.ok(s.listeners > 0);

@@ -35,16 +35,18 @@ export function mapFrames(tree, navigation, sessions = new Map()) {
 }
 
 export class Frames {
-  constructor(chrome, state, guard) {
+  constructor(chrome, state, guard, peers) {
     this.chrome = chrome;
     this.state = state;
     this.guard = guard;
+    this.peers = peers;
     this.sessions = new Map();
     this.pending = new Set();
     this.failures = new Set();
     this.listener = (source, method, params) => {
       if (source.tabId !== state.tabId || source.sessionId && ![...this.sessions.values()].some(session => session.sessionId === source.sessionId)) return;
       if (method === "Target.detachedFromTarget") {
+        this.navigationGuard?.forget(params.sessionId);
         for (const [id, session] of this.sessions) if (session.sessionId === params.sessionId) this.sessions.delete(id);
         return;
       }
@@ -54,7 +56,11 @@ export class Frames {
       if (params.targetInfo.type !== "iframe") return;
       const session = { tabId: state.tabId, sessionId: params.sessionId };
       this.sessions.set(params.targetInfo.targetId, session);
-      const pending = this.autoAttach(session).catch(() => { this.failures.add(params.targetInfo.targetId); }).finally(() => this.pending.delete(pending));
+      const pending = this.configureChild(session, params.waitingForDebugger).catch(() => {
+        if (this.sessions.get(params.targetInfo.targetId) !== session) return;
+        this.failures.add(params.targetInfo.targetId);
+        if (this.navigationGuard && !this.navigationGuard.stopping) this.navigationGuard.failed = true;
+      }).finally(() => this.pending.delete(pending));
       this.pending.add(pending);
     };
     chrome.debugger.onEvent.addListener(this.listener);
@@ -68,7 +74,24 @@ export class Frames {
   async autoAttach(target) {
     // Chrome 125+ exposes flattened child sessions to extensions. This exact
     // internal method is not part of the caller's CDP command vocabulary.
-    await this.send(target, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: "iframe", exclude: false }, { exclude: true }] });
+    await this.send(target, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: !!this.navigationGuard && !this.navigationGuard.stopping, flatten: true, filter: [{ type: "iframe", exclude: false }, { exclude: true }] });
+  }
+
+  async configureChild(target, waiting) {
+    await this.navigationGuard?.arm(target);
+    await this.autoAttach(target);
+    // Arm new out-of-process frames before letting their renderer execute.
+    if (waiting) await this.send(target, "Runtime.runIfWaitingForDebugger");
+  }
+
+  async guardNavigations(guard) {
+    this.navigationGuard = guard;
+    const root = { tabId: this.state.tabId };
+    await guard.arm(root);
+    await this.autoAttach(root);
+    await Promise.all([...this.sessions.values()].map(target => this.configureChild(target, false)));
+    while (this.pending.size) await Promise.all([...this.pending]);
+    guard.check();
   }
 
   async start() { await this.autoAttach({ tabId: this.state.tabId }); }
@@ -139,7 +162,17 @@ export class Frames {
         if (parent?.unreadable_reason) frame.unreadable_reason = parent.unreadable_reason;
       }
     }
-    return { tree, mappings };
+    await this.guard();
+    for (const frame of mappings) {
+      if (frame.unreadable_reason || !frame.document_id) continue;
+      const peer = this.peers?.address(this.state.tabId, frame.web_navigation_frame_id, frame.document_id);
+      if (peer) frame.remote_ip_address = peer;
+    }
+    const complete = !treeChanged && signature(before) === signature(after) && Array.isArray(after)
+      && mappings.length === after.length && mappings.every(frame => !frame.unreadable_reason);
+    const coverageComplete = Array.isArray(after) && mappings.length === after.length
+      && mappings.every(frame => !frame.unreadable_reason && frame.document_id);
+    return { tree, mappings, complete, coverageComplete };
   }
 
   async resolve(command, rootRead = false) {
