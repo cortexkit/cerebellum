@@ -2593,3 +2593,111 @@ fn registered_intent(cards: &[RaisedCard], id: &str) -> UserBrowserGrant {
         .and_then(|card| card.lifecycle.user_browser_grant.clone())
         .unwrap()
 }
+
+/// After a restart, one answers walk delivers an earlier Always answer and
+/// then a later Always answer for the same scope, so the later one finds the
+/// earlier one's exact row and receipt and the walk proves their order. A
+/// later card from before choices were bound to their scopes (a bare or
+/// `:demand=` subject) never recorded which site its named Always choice
+/// showed: it must not replace the earlier permission, and the next request
+/// asks again. A bound card and the fixed-scope public choice still replace.
+#[tokio::test]
+async fn an_older_chrome_card_cannot_replace_a_named_always_permission_after_restart() {
+    let bare = subject::user_browser_site(ORIGIN);
+    let demand = format!("{bare}:demand=[3,[]]");
+    for (form, older, selected) in [
+        ("bare", Some(&bare), ALWAYS),
+        ("demand", Some(&demand), ALWAYS),
+        ("bound", None, ALWAYS),
+        ("bare public", Some(&bare), PUBLIC_ALWAYS),
+        ("demand public", Some(&demand), PUBLIC_ALWAYS),
+    ] {
+        let (store, clock) = store_at(T - 1);
+        let earlier = saved_card(
+            "el_earlier",
+            ORIGIN,
+            WebsiteAccessOffer::Browse,
+            &[selected],
+        );
+        let mut later = saved_card("el_later", ORIGIN, WebsiteAccessOffer::Edit, &[selected]);
+        if let Some(older) = older {
+            later.subject = older.clone();
+        }
+        let pending = persisted_after_detach(&store, &[earlier, later.clone()]).await;
+        clock.advance_ms(MINUTE);
+        let fixture = recovered(&store, &pending);
+        fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+        drain(
+            &fixture,
+            vec![
+                answer("el_earlier", selected, Some(T)),
+                answer("el_later", selected, Some(T + 1)),
+            ],
+        )
+        .await;
+        let refused = older.is_some() && selected == ALWAYS;
+        let granted = rows(&store);
+        let [row] = granted.clone().try_into().unwrap();
+        assert_eq!(
+            row.subject,
+            if selected == ALWAYS {
+                GrantSubject::Domain("example.com".into())
+            } else {
+                GrantSubject::AllSites
+            },
+            "{form}"
+        );
+        assert!(fixture.state.lock().unwrap().inputs.is_empty(), "{form}");
+        let desk = &fixture.planes.consent;
+        assert!(desk.open_card_for(&later.session, &later.subject).is_none());
+        let tab = fixture.claim(1).await;
+        let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(snapshot["outcome"], "ok", "{form}: {snapshot}");
+        assert!(cards.is_empty(), "{form}");
+        let args = type_message(&tab, &snapshot);
+        if refused {
+            assert_eq!(row.card_ref.as_deref(), Some("el_earlier"), "{form}");
+            assert_eq!(row.max_level, 2, "{form}");
+            assert!(
+                desk.raised("el_earlier")
+                    .is_some_and(|card| card.applied && card.lifecycle.user_browser_grant.is_some()),
+                "{form}: the earlier receipt must be preserved"
+            );
+            assert!(
+                desk.raised("el_later").is_none_or(
+                    |card| !card.applied || card.lifecycle.user_browser_grant.is_none()
+                ),
+                "{form}: an unbound answer must not become a receipt"
+            );
+            let (held, cards) = fixture.call(1, args.clone(), "deny").await;
+            assert_eq!(held["reason"], "consent_declined", "{form}: {held}");
+            assert_eq!(cards.len(), 1, "{form}: the next request asks again");
+            assert!(fixture.state.lock().unwrap().inputs.is_empty(), "{form}");
+            assert_eq!(rows(&store), granted, "{form}");
+
+            // A fresh request's own answer replaces the earlier permission.
+            *fixture.site.clock.lock().unwrap() = Some(clock.clone());
+            let (fresh, cards) = fixture.call(1, args, ALWAYS).await;
+            assert_eq!(fresh["outcome"], "ok", "{form}: {fresh}");
+            assert_eq!(cards.len(), 1, "{form}");
+            let [row] = rows(&store).try_into().unwrap();
+            assert_eq!(row.subject, GrantSubject::Domain("example.com".into()));
+            assert!(row.max_level >= 3, "{form}");
+            assert!(
+                !matches!(row.card_ref.as_deref(), Some("el_earlier" | "el_later")),
+                "{form}"
+            );
+        } else {
+            assert_eq!(row.card_ref.as_deref(), Some("el_later"), "{form}");
+            assert_eq!(row.max_level, 3, "{form}");
+            let (typed, cards) = fixture.call(1, args, "deny").await;
+            assert_eq!(typed["outcome"], "ok", "{form}: {typed}");
+            assert!(cards.is_empty(), "{form}");
+        }
+        assert_eq!(
+            fixture.state.lock().unwrap().inputs,
+            ["DOM.focus", "Input.insertText"],
+            "{form}"
+        );
+    }
+}
