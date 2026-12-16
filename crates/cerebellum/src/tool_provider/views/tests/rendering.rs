@@ -79,6 +79,10 @@ fn computer_samples() -> Vec<Value> {
                "completion":{"outcome":"error","reason":"consent_declined"}}),
         json!({"input":input,"record":record("error",Some("consent_declined")),
                "completion":{"outcome":"success"}}),
+        json!({"input":{"action":"press_element","app":"Report.Writer.EXE","element_id":"element-1"},
+               "record":{"plane":"computer","action":"press_element","app":"Report.Writer.EXE",
+                         "outcome":"held","reason":"consent","durationMs":20,"queuedMs":0},
+               "completion":{"outcome":"error","reason":"consent_declined"}}),
     ]
 }
 
@@ -474,6 +478,60 @@ fn a_declined_desktop_request_shows_one_sentence() {
     ] {
         assert_one_sentence(flat_tools::COMPUTER_USE, &sample, sentence, absent);
     }
+}
+
+/// A Windows executable's base name is a valid app ID, but its last dotted part
+/// is the file suffix, not an app name. A declined press there names no app.
+#[test]
+fn a_declined_press_in_a_windows_executable_names_no_app() {
+    for app in ["program.exe", "Report.Writer.EXE"] {
+        assert!(
+            cortexkit_role_tool_display::schema::validate_app_id(app),
+            "{app}"
+        );
+        let record = json!({
+            "plane":"computer", "action":"press_element", "app":app,
+            "outcome":"held", "reason":"consent", "durationMs":20, "queuedMs":0,
+        });
+        assert!(
+            cortexkit_role_tool_display::schema::validate_record(
+                record.as_object().unwrap(),
+                &tool_display::schema()
+            )
+            .is_ok(),
+            "{app}"
+        );
+        let sample = json!({
+            "input":{"action":"press_element","app":app,"element_id":"private-element"},
+            "record":record, "completion":consent_declined(),
+        });
+        assert_one_sentence(
+            flat_tools::COMPUTER_USE,
+            &sample,
+            "You declined this desktop request.",
+            &[
+                "exe",
+                "EXE",
+                "program",
+                "Report",
+                "Writer",
+                "press a control",
+            ],
+        );
+    }
+    // A bare suffix with no stem reads the same way.
+    let sample = json!({
+        "input":{"action":"press_element","element_id":"private-element"},
+        "record":{"plane":"computer","action":"press_element","app":".Exe",
+                  "outcome":"held","reason":"consent","durationMs":20},
+        "completion":consent_declined(),
+    });
+    assert_one_sentence(
+        flat_tools::COMPUTER_USE,
+        &sample,
+        "You declined this desktop request.",
+        &["Exe", "press a control"],
+    );
 }
 
 /// Every outcome other than a declined approval keeps the full card, including a

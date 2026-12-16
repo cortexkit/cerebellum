@@ -815,6 +815,7 @@ fn export_checker_inputs() {
             samples.push(json!({"input":{"action":"write_text","element_id":"elem-1","text":"Text kept only on the page","write_mode":"replace_value"},"record":{"outcome":"error","reason":"state_changed_by_person","durationMs":20,"app":"com.apple.TextEdit"}}));
             samples.push(json!({"input":{"action":"press_element","element_id":"elem-1"},"record":{"outcome":"success","durationMs":20,"app":"com.apple.TextEdit"}}));
             samples.push(json!({"input":{"action":"press_element","element_id":"elem-1"},"record":{"outcome":"held","reason":"consent","durationMs":20,"app":"com.apple.Notes"},"completion":{"outcome":"error","reason":"consent_declined"}}));
+            samples.push(json!({"input":{"action":"press_element","element_id":"elem-1"},"record":{"outcome":"held","reason":"consent","durationMs":20,"app":"program.exe"},"completion":{"outcome":"error","reason":"consent_declined"}}));
         }
         let check = json!({"input_schema":tool.input_schema,"view":view,"samples":samples});
         std::fs::write(

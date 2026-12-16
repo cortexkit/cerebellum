@@ -17,7 +17,8 @@ export const status = outcome == "success" ? "Done" : outcome == "held" ? "Appro
 export const ended = status + (outcome == "success" && duration != null ? ", after " + FormatDuration(duration ?? 0, "compact") : "")
 export const refusalTitle = screenLocked ? "Refused: the screen is locked" : reason == "consent_expired" ? "Refused: approval expired" : "Refused"
 export const declined = outcome == "error" && reason == "consent_declined"
-export const declinedText = kind == "press_element" && app != null && name != "" ? "You declined the request to press a control in " + name + "." : "You declined this desktop request."
+export const executable = EndsWith(Lower(app ?? ""), ".exe")
+export const declinedText = kind == "press_element" && app != null && name != "" && !executable ? "You declined the request to press a control in " + name + "." : "You declined this desktop request."
 
 {declined ? <TextContent text={declinedText} /> : <CardHeader title={action} subtitle={name} />}
 {outcome == "error" && !declined ? <Callout tone="danger" title={refusalTitle} description={screenLocked ? "Nothing reached the app. Desktop control acts only while the screen is unlocked." : null} /> : null}
