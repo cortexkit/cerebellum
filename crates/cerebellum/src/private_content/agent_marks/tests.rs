@@ -193,13 +193,21 @@ async fn format_floor_stays_two_until_the_first_agent_attributed_write() {
             ["private-content-marks"]
     };
     assert_eq!(floor(), 2);
+    let mut stamp = crate::private_content_marks_tests::head_stamp("still-legacy", "agent-x");
+    stamp.attributes.agent_id = None;
     store
-        .mark("still-legacy", Retention::Head, Source::DesktopApp)
+        .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, 1)
         .await;
     assert_eq!(floor(), 2);
+    assert_eq!(
+        load(&path).unwrap().unwrap().heads["still-legacy"][&Source::DesktopApp].agent(),
+        None
+    );
+    let stamp = crate::private_content_marks_tests::head_stamp("new", "agent-x");
     let failures = store
-        .record_agent(
-            &[("new".into(), Retention::Head)],
+        .record_exact(
+            &SessionKey::from_stamp(&stamp).unwrap(),
+            Retention::Head,
             &[Source::SignedInSite],
             2,
             Some("agent-x"),
@@ -234,6 +242,11 @@ async fn imported_marks_persist_add_only_without_expiry_and_refuse_failed_storag
         store
             .import_agent("agent-x", &BTreeSet::from([Source::DesktopApp]))
             .await
+    );
+    assert_eq!(load(&path).unwrap().unwrap().version, 3);
+    assert_eq!(
+        read_floors(&scratch.0.join("format-floor.json")).unwrap()[PRIVATE_CONTENT_FORMAT.name],
+        3
     );
     store.shut_down_cleanly_at(1);
     let reloaded = Arc::new(PrivateContent::open_at(path.clone(), 1 + RETENTION_MS * 5));

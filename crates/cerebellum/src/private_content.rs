@@ -14,19 +14,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
+use cerebellum_core::format_floor::{read_floors, DurableFormat, FormatFloor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
 mod agent_marks;
+mod delivery;
+mod format;
+mod recorder;
+use format::SessionKey;
+#[cfg(test)]
+mod format_tests;
 
 pub(crate) const QUERY: &str = "private_content.query";
 pub(crate) const CAPABILITY: &str = "private-content-marks/v2";
-/// Agent attribution and imported agent marks require version 3. Unattributed
-/// writes still use version 2, leaving rollback possible until attribution is used.
-pub const PRIVATE_CONTENT_FORMAT: DurableFormat = DurableFormat::new("private-content-marks", 3);
+/// Highest readable format. Writes retain the loaded version and physical floor.
+pub const PRIVATE_CONTENT_FORMAT: DurableFormat = DurableFormat::new("private-content-marks", 4);
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const REFRESH_MS: u64 = 60 * 60 * 1000;
 const FILE_NAME: &str = "private-content-marks.json";
@@ -52,7 +57,8 @@ const SOURCES: [Source; 3] = [
 ];
 
 /// How long a scope's mark is kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Retention {
     /// A head agent (or another long-lived agent scope) keeps what it read in
     /// its context for its whole life, so its marks never expire. There is
@@ -71,6 +77,16 @@ enum Mark {
 }
 
 impl Mark {
+    fn new(now: u64, agent: Option<&str>) -> Self {
+        match agent.filter(|id| !id.is_empty()) {
+            Some(agent_id) => Self::Attributed {
+                at_ms: now,
+                agent_id: agent_id.to_owned(),
+            },
+            None => Self::Legacy(now),
+        }
+    }
+
     fn time(&self) -> u64 {
         match self {
             Self::Legacy(time) => *time,
@@ -96,6 +112,8 @@ struct Document {
     runs: Marks,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     agents: BTreeMap<String, BTreeSet<Source>>,
+    #[serde(skip)]
+    sessions: format::Sessions,
 }
 
 /// The first stored shape: one map, every entry kept 24 hours.
@@ -128,23 +146,10 @@ impl Document {
         }
     }
 
-    fn sources<'a>(
-        &'a self,
-        scope: &'a str,
-        agent: Option<&'a str>,
-    ) -> impl Iterator<Item = Source> + 'a {
+    fn legacy_hit(&self, scope: &str) -> bool {
         [&self.heads, &self.runs]
             .into_iter()
-            .filter_map(move |marks| marks.get(scope))
-            .flat_map(move |marks| marks.iter().map(move |(&source, mark)| {
-                // Older files have no owner/epoch key. A retained mark can
-                // make the answer more private, never identify another agent.
-                if matches!((agent, mark.agent()), (Some(expected), Some(actual)) if expected != actual) {
-                    Source::Unattributed
-                } else {
-                    source
-                }
-            }))
+            .any(|rows| rows.get(scope).is_some_and(|marks| !marks.is_empty()))
     }
 
     /// Adds every mark of `other`, keeping the later time of a shared mark.
@@ -153,12 +158,7 @@ impl Document {
             for (scope, sources) in other.marks(retention) {
                 let mine = self.marks_mut(retention).entry(scope.clone()).or_default();
                 for (source, time) in sources {
-                    let entry = mine.entry(*source).or_insert_with(|| time.clone());
-                    if time.agent() != entry.agent() {
-                        *entry = Mark::Legacy(time.time().max(entry.time()));
-                    } else if time.time() > entry.time() {
-                        *entry = time.clone();
-                    }
+                    merge_mark(mine, *source, time);
                 }
             }
         }
@@ -168,7 +168,17 @@ impl Document {
                 .or_default()
                 .extend(sources);
         }
+        self.sessions.merge(&other.sessions);
         self.version = self.version.max(other.version);
+    }
+}
+
+fn merge_mark(marks: &mut BTreeMap<Source, Mark>, source: Source, incoming: &Mark) {
+    let existing = marks.entry(source).or_insert_with(|| incoming.clone());
+    if incoming.agent() != existing.agent() {
+        *existing = Mark::Legacy(incoming.time().max(existing.time()));
+    } else if incoming.time() > existing.time() {
+        *existing = incoming.clone();
     }
 }
 
@@ -184,6 +194,9 @@ fn load(path: &Path) -> io::Result<Option<Document>> {
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid());
+    }
+    if format::requires_v4(&bytes)? {
+        return format::read_v4(&bytes).map(Some).map_err(Into::into);
     }
     let value: Value = serde_json::from_slice(&bytes)?;
     let document = match value.get("version").and_then(Value::as_u64) {
@@ -336,6 +349,10 @@ struct State {
     /// Some mark made by this process may not be on disk, so a clean shutdown
     /// keeps the in-use marker.
     unpersisted: bool,
+    // A snapshot can clear pending writes only if no newer write came due.
+    write_generation: u64,
+    // A delivery with no key cannot be represented even after disk repair.
+    keyless: bool,
     /// A previous process left its in-use marker: answer everything marked
     /// until then.
     inherited_until_ms: u64,
@@ -352,6 +369,8 @@ impl State {
             load_failed: false,
             marker_missing: false,
             unpersisted: false,
+            write_generation: 0,
+            keyless: false,
             inherited_until_ms: 0,
             started_ms,
         }
@@ -359,6 +378,7 @@ impl State {
 
     fn fails_closed(&self, now: u64) -> bool {
         self.write_failed
+            || self.keyless
             || self.marker_missing
             || self.load_failed
             || now < self.inherited_until_ms
@@ -375,6 +395,10 @@ pub(crate) struct PrivateContent {
     write_deadline_ms: AtomicU64,
     #[cfg(test)]
     pub(crate) write_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    pub(crate) before_parent_fence: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    pub(crate) after_write_snapshot: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl PrivateContent {
@@ -387,6 +411,10 @@ impl PrivateContent {
             write_deadline_ms: AtomicU64::new(crate::budgets::PRIVATE_CONTENT_WRITE.cap_ms),
             #[cfg(test)]
             write_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_parent_fence: Mutex::new(None),
+            #[cfg(test)]
+            after_write_snapshot: Mutex::new(None),
         }
     }
 
@@ -457,7 +485,7 @@ impl PrivateContent {
     pub(crate) fn health(&self) -> &'static str {
         let state = self.state.lock().unwrap();
         let now = crate::wall_clock_ms();
-        if state.write_failed || state.marker_missing || state.load_failed {
+        if state.write_failed || state.marker_missing || state.load_failed || state.keyless {
             "unreadable"
         } else if now < state.inherited_until_ms {
             "unclean_shutdown"
@@ -482,7 +510,15 @@ impl PrivateContent {
             return;
         };
         let state = self.state.lock().unwrap();
-        if state.unpersisted || state.write_failed || state.marker_missing || state.load_failed {
+        // A missed write deadline always leaves the running marker, even if a
+        // later write repairs the store for this process's queries.
+        if state.unpersisted
+            || state.failures != 0
+            || state.write_failed
+            || state.marker_missing
+            || state.load_failed
+            || state.keyless
+        {
             return;
         }
         if now < state.inherited_until_ms {
@@ -503,14 +539,55 @@ impl PrivateContent {
     pub(crate) fn state_for_test(&self) -> (Vec<String>, Vec<String>) {
         let state = self.state.lock().unwrap();
         (
-            state.document.heads.keys().cloned().collect(),
-            state.document.runs.keys().cloned().collect(),
+            state
+                .document
+                .heads
+                .keys()
+                .cloned()
+                .chain(
+                    state
+                        .document
+                        .sessions
+                        .heads
+                        .keys()
+                        .map(|key| key.scope_ref.clone()),
+                )
+                .collect(),
+            state
+                .document
+                .runs
+                .keys()
+                .cloned()
+                .chain(
+                    state
+                        .document
+                        .sessions
+                        .runs
+                        .keys()
+                        .map(|key| key.scope_ref.clone()),
+                )
+                .collect(),
         )
     }
 
     #[cfg(test)]
     pub(crate) async fn wait_for_writer(&self) {
-        drop(self.workers.acquire().await);
+        tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+            loop {
+                drop(self.workers.acquire().await);
+                {
+                    let state = self.state.lock().unwrap();
+                    if !state.unpersisted || state.write_failed {
+                        break;
+                    }
+                }
+                // A propagation may have scheduled a write whose task has
+                // not yet taken the permit.
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("private-content writer did not finish");
     }
 
     /// A shared build server's disk can take longer than the production
@@ -525,28 +602,13 @@ impl PrivateContent {
 
     #[cfg(test)]
     pub(crate) fn answer(&self, scopes: &[&str], now: u64) -> Value {
-        self.answer_for(scopes, None, now)
-    }
-
-    fn answer_for(&self, scopes: &[&str], agent: Option<&str>, now: u64) -> Value {
         let mut state = self.state.lock().unwrap();
         prune(&mut state.document, now);
-        let mut sources: BTreeSet<_> = if state.fails_closed(now) {
-            SOURCES.into_iter().collect()
+        if state.fails_closed(now) || scopes.iter().any(|scope| state.document.legacy_hit(scope)) {
+            recorder::closed_answer()
         } else {
-            scopes
-                .iter()
-                .flat_map(|scope| state.document.sources(scope, agent))
-                .collect()
-        };
-        if let Some(marks) = agent.and_then(|id| state.document.agents.get(id)) {
-            sources.extend(marks);
+            json!({"private_content": false, "sources": []})
         }
-        // Broca's v1 decoder accepts only these three source words.
-        if sources.remove(&Source::Unattributed) {
-            sources.extend(SOURCES);
-        }
-        json!({"private_content": !sources.is_empty(), "sources": sources})
     }
 
     /// Marks one scope directly. Replies mark through `mark_delivered`.
@@ -584,6 +646,7 @@ impl PrivateContent {
         self.record_agent(targets, sources, now, None)
     }
 
+    #[cfg(test)]
     fn record_agent(
         &self,
         targets: &[(String, Retention)],
@@ -591,62 +654,10 @@ impl PrivateContent {
         now: u64,
         agent: Option<&str>,
     ) -> Option<u64> {
-        let mut state = self.state.lock().unwrap();
-        prune(&mut state.document, now);
-        let mut needed = false;
-        for (scope, retention) in targets {
-            for source in sources {
-                let previous = state
-                    .document
-                    .marks(*retention)
-                    .get(scope)
-                    .and_then(|marks| marks.get(source));
-                // An old unattributed read must not become somebody's private
-                // read by inference. Conflicting ownership also stays unknown.
-                let agent = agent
-                    .filter(|id| !id.is_empty())
-                    .filter(|id| previous.is_none_or(|mark| mark.agent() == Some(*id)));
-                state
-                    .document
-                    .marks_mut(*retention)
-                    .entry(scope.clone())
-                    .or_default()
-                    .insert(
-                        *source,
-                        match agent {
-                            Some(agent_id) => Mark::Attributed {
-                                at_ms: now,
-                                agent_id: agent_id.to_owned(),
-                            },
-                            None => Mark::Legacy(now),
-                        },
-                    );
-                if agent.is_some() {
-                    state.document.version = 3;
-                }
-                // Memory always holds the newest timestamp, but the file is
-                // rewritten only for a new (scope, source) pair or, for a run,
-                // when the persisted timestamp is at least an hour old, so
-                // repeated reads do not each wait on the disk. After a crash a
-                // run's mark can therefore expire up to an hour early against
-                // its 24-hour retention. Head marks never expire, so once on
-                // disk they never need rewriting.
-                let saved = state
-                    .persisted
-                    .marks(*retention)
-                    .get(scope)
-                    .and_then(|marks| marks.get(source));
-                needed |= match (retention, saved) {
-                    (_, None) => true,
-                    (_, Some(saved)) if saved.agent() != agent => true,
-                    (Retention::Head, Some(_)) => false,
-                    (Retention::Run, Some(saved)) => now.saturating_sub(saved.time()) >= REFRESH_MS,
-                };
-            }
-        }
-        self.path.as_ref()?;
-        let repairable = state.write_failed || state.marker_missing || state.load_failed;
-        (needed || repairable).then_some(state.failures)
+        targets.iter().fold(None, |pending, (scope, retention)| {
+            self.record_legacy(scope, *retention, sources, now, agent)
+                .or(pending)
+        })
     }
 
     async fn write(self: &Arc<Self>, failures: u64, now: u64) -> bool {
@@ -671,7 +682,7 @@ impl PrivateContent {
                             hook();
                         }
                     }
-                    let written = store.persist(failures);
+                    let written = store.persist(failures, now);
                     if written.is_err() {
                         store.extend_marker(now);
                     }
@@ -714,7 +725,7 @@ impl PrivateContent {
 
     /// Writes the current document atomically. `failures` is the failure
     /// count seen when the mark that needed this write was recorded.
-    fn persist(&self, failures: u64) -> io::Result<()> {
+    fn persist(&self, failures: u64, now: u64) -> io::Result<()> {
         let path = self.path.as_ref().expect("durable marks path");
         if self.state.lock().unwrap().load_failed {
             // The file's marks were never read. Read them now, or leave the
@@ -722,7 +733,9 @@ impl PrivateContent {
             // every scope it recorded.
             let loaded = load(path)?;
             let mut state = self.state.lock().unwrap();
-            if let Some(loaded) = loaded {
+            if let Some(mut loaded) = loaded {
+                prune(&mut loaded, now);
+                prune(&mut state.document, now);
                 state.document.merge(&loaded);
                 state.persisted = loaded;
             }
@@ -743,8 +756,25 @@ impl PrivateContent {
             )?;
             self.state.lock().unwrap().marker_missing = false;
         }
-        let document = self.state.lock().unwrap().document.clone();
-        let bytes = serde_json::to_vec(&document).expect("marks serialize");
+        let floor = read_floors(self.floor.path().expect("durable floor path"))
+            .map_err(io::Error::other)?;
+        let version = floor.get(PRIVATE_CONTENT_FORMAT.name).copied().unwrap_or(0);
+        PRIVATE_CONTENT_FORMAT
+            .refuse_newer(version)
+            .map_err(io::Error::other)?;
+        let (mut document, generation) = {
+            let state = self.state.lock().unwrap();
+            (state.document.clone(), state.write_generation)
+        };
+        #[cfg(test)]
+        {
+            let hook = self.after_write_snapshot.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        document.version = document.version.max(version);
+        let bytes = format::write_document(&document)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(io::Error::other("private-content marks exceed size limit"));
         }
@@ -758,12 +788,16 @@ impl PrivateContent {
         // Recorded while still holding the writer permit, so the persisted
         // copy always matches the newest file on disk.
         let mut state = self.state.lock().unwrap();
+        state.document.version = state.document.version.max(document.version);
         state.persisted = document;
         // If another mark's write failed or timed out after this mark read the
         // failure count, this write does not clear the failed state; the next
         // write, which reads the updated count, can.
         if state.failures == failures {
             state.write_failed = false;
+            if state.write_generation == generation {
+                state.unpersisted = false;
+            }
         }
         Ok(())
     }
@@ -775,6 +809,7 @@ fn prune(document: &mut Document, now: u64) {
         sources.retain(|_, mark| now.saturating_sub(mark.time()) < RETENTION_MS);
         !sources.is_empty()
     });
+    document.sessions.prune(now);
 }
 
 /// Browser reply fields that never carry page or screen content. Paths name
@@ -981,37 +1016,6 @@ pub(crate) async fn send_reply(
     crate::send(writer, response).await
 }
 
-/// Codemode runs and flows keep their marks 24 hours; heads and other agent
-/// scopes keep theirs for life. An unstamped route counts as a head.
-fn retention(stamp: &subc_protocol::scope::ScopeStamp) -> Retention {
-    if stamp.attributes.run_id.is_some()
-        || stamp.attributes.flow_id.is_some()
-        || stamp.kind == subc_protocol::scope::ScopeKind::Ephemeral
-    {
-        Retention::Run
-    } else {
-        Retention::Head
-    }
-}
-
-/// A program's output returns to its head. Flows keep their own marks even
-/// if the supervisor links them to a parent for attribution.
-fn mark_targets(facts: &AcceptedBindFacts) -> Vec<(String, Retention)> {
-    let Some(stamp) = facts.scope.as_ref() else {
-        return vec![(facts.identity.conversation_key.clone(), Retention::Head)];
-    };
-    let mut targets = vec![(stamp.scope_ref.clone(), retention(stamp))];
-    if let Some(parent) = stamp.parent.as_ref().filter(|_| {
-        stamp.attributes.flow_id.is_none()
-            && stamp.parent_state == Some(subc_protocol::scope::ParentState::Linked)
-    }) {
-        if parent.scope_ref != stamp.scope_ref {
-            targets.push((parent.scope_ref.clone(), Retention::Head));
-        }
-    }
-    targets
-}
-
 pub(crate) async fn mark_delivered(
     planes: &Planes,
     facts: &AcceptedBindFacts,
@@ -1071,60 +1075,8 @@ pub(crate) async fn write_delivery_marks(
         return;
     }
     let now = crate::wall_clock_ms();
-    let mut pending = None;
-    for target in mark_targets(facts) {
-        let scope = facts.scope.as_ref();
-        let agent = scope.and_then(|stamp| stamp.attributes.agent_id.as_deref());
-        if let Some(stamp) = scope.filter(|stamp| stamp.scope_ref != target.0) {
-            let Some(parent) = stamp.parent.as_ref() else {
-                continue;
-            };
-            if parent.owner != stamp.owner
-                || agent.is_none_or(str::is_empty)
-                || agent_marks::bound_parent_agent(planes, parent).as_deref() != agent
-            {
-                continue;
-            }
-        }
-        if let Some(failures) = planes
-            .private_content
-            .record_agent(&[target], sources, now, agent)
-        {
-            pending = Some(failures);
-        }
-    }
-    if let Some(failures) = pending {
+    if let Some(failures) = delivery::record(planes, facts, sources, now) {
         planes.private_content.write(failures, now).await;
-    }
-}
-
-impl PrivateContent {
-    /// Copies a run's marks to the parent Broca names for it, so the parent
-    /// and its other runs answer marked too. The answer never waits for the
-    /// copy to reach the file.
-    fn propagate(self: &Arc<Self>, scope: &str, agent: &str, parent: &str, now: u64) {
-        let sources: Vec<Source> = {
-            let mut state = self.state.lock().unwrap();
-            prune(&mut state.document, now);
-            let mine: BTreeSet<_> = state.document.sources(scope, Some(agent)).collect();
-            if mine.contains(&Source::Unattributed) {
-                SOURCES.to_vec()
-            } else {
-                mine.into_iter().collect()
-            }
-        };
-        if sources.is_empty() || scope == parent {
-            return;
-        }
-        if let Some(failures) = self.record_agent(
-            &[(parent.to_owned(), Retention::Head)],
-            &sources,
-            now,
-            Some(agent),
-        ) {
-            let store = Arc::clone(self);
-            tokio::spawn(async move { store.write(failures, now).await });
-        }
     }
 }
 
@@ -1288,7 +1240,7 @@ mod marker_tests {
 #[cfg(test)]
 mod growth_tests {
     use super::*;
-    use subc_protocol::scope::{ScopeKind, ScopeParent, ScopeStamp};
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 
     struct Scratch(PathBuf);
 
@@ -1309,7 +1261,13 @@ mod growth_tests {
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         )));
         cerebellum_core::private_fs::create_dir_all(&scratch.0).unwrap();
-        let store = Arc::new(PrivateContent::open_at(scratch.0.join(FILE_NAME), 1));
+        let path = scratch.0.join(FILE_NAME);
+        fs::write(
+            &path,
+            br#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#,
+        )
+        .unwrap();
+        let store = Arc::new(PrivateContent::open_at(path.clone(), 1));
         // This test is about the size cap, not the write deadline: a loaded
         // test run can take longer than the production deadline to fsync,
         // which would fail the store closed for the wrong reason.
@@ -1317,44 +1275,41 @@ mod growth_tests {
         let principal = subc_protocol::Principal::Reserved {
             module_id: "prefrontal".into(),
         };
-        let mut facts = AcceptedBindFacts::from_bind(
-            &subc_protocol::BindIdentity::new("fixture", "conversation"),
-            Some(principal.clone()),
-            None,
-            None,
-            &subc_protocol::RouteTarget::ManagementSurface {
-                module_id: "cerebellum".into(),
-            },
-        )
-        .with_scope(Some(
-            ScopeStamp::new(principal.clone(), "worker", 1, ScopeKind::Worker)
-                .with_parent(Some(ScopeParent::new(principal, "head", 1)))
-                .with_parent_state(Some(subc_protocol::scope::ParentState::Linked)),
-        ));
+        let mut stamp = ScopeStamp::new(principal, "worker", 0, ScopeKind::Worker)
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some("agent".into())));
+        let retention = delivery::retention(&stamp);
+        assert_eq!(retention, Retention::Head);
 
-        for range in [0..100, 100..100_000] {
-            let mut targets = Vec::new();
-            for worker in range.clone() {
-                facts.scope.as_mut().unwrap().scope_ref =
-                    format!("worker:agent-0123456789abcdef:task-{worker:032x}");
-                let worker_targets = mark_targets(&facts);
-                assert!(worker_targets
-                    .iter()
-                    .all(|(_, retention)| *retention == Retention::Head));
-                targets.extend(worker_targets);
+        for by_epoch in [false, true] {
+            let count = if by_epoch { 100_000 } else { 100 };
+            let mut failures = None;
+            for worker in 0..count {
+                if by_epoch {
+                    stamp.scope_epoch = worker;
+                } else {
+                    stamp.scope_ref = format!("worker:agent-0123456789abcdef:task-{worker:032x}");
+                }
+                failures = store.record_exact(
+                    &SessionKey::from_stamp(&stamp).unwrap(),
+                    retention,
+                    &[Source::SignedInSite],
+                    1,
+                    Some("agent"),
+                );
             }
-            let failures = store.record(&targets, &[Source::SignedInSite], 1).unwrap();
-            assert_eq!(
-                store.state.lock().unwrap().document.heads.len(),
-                range.end + 1
-            );
-            if range.end == 100 {
-                store.write(failures, 1).await;
-                assert_eq!(store.answer(&["unmarked"], 1)["private_content"], false);
-            } else {
-                let error = store.persist(failures).unwrap_err();
+            let failures = failures.unwrap();
+            if by_epoch {
+                let before = fs::read(&path).unwrap();
+                let error = store.persist(failures, 1).unwrap_err();
                 assert_eq!(error.to_string(), "private-content marks exceed size limit");
-                store.write(failures, 1).await;
+                assert!(!store.write(failures, 1).await);
+                assert_eq!(fs::read(&path).unwrap(), before);
+            } else {
+                assert!(store.write(failures, 1).await);
+                assert_eq!(
+                    store.answer_exact_at(&stamp, 1)["sources"],
+                    json!(["signed_in_site"])
+                );
             }
         }
         let later = 1 + RETENTION_MS * 3;
@@ -1362,8 +1317,8 @@ mod growth_tests {
         assert_eq!(answer["private_content"], true);
         assert_eq!(answer["sources"], serde_json::to_value(SOURCES).unwrap());
         let state = store.state.lock().unwrap();
-        assert_eq!(state.document.heads.len(), 100_001);
-        assert!(state.document.runs.is_empty());
+        assert_eq!(state.document.sessions.heads.len(), 100_099);
+        assert!(state.document.sessions.runs.is_empty());
         assert!(state.write_failed);
     }
 }

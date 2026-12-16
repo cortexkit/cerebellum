@@ -386,6 +386,115 @@ async fn flags_imported_while_the_query_waits_are_in_its_answer() {
 }
 
 #[tokio::test]
+async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
+    use crate::private_content::format_tests::{Scratch, EMPTY_V4};
+    use crate::scope_watch::ScopeKey;
+
+    for action in ["different agent", "end", "advance", "flag"] {
+        let scratch = Scratch::new();
+        fs::write(scratch.marks(), EMPTY_V4).unwrap();
+        let mut planes = Planes::new(Arc::new(HealthState::new()));
+        planes.private_content = Arc::new(PrivateContent::open(scratch.marks()));
+        planes
+            .private_content
+            .set_write_deadline(crate::test_support::HANG_GUARD);
+        let parent = bind_head(&planes, 3, "parent", AGENT);
+        let child = program_stamp("run", AGENT, &parent);
+        if action != "flag" {
+            planes
+                .private_content
+                .mark_exact_at(
+                    &child,
+                    Retention::Run,
+                    Source::DesktopApp,
+                    crate::wall_clock_ms(),
+                )
+                .await;
+        }
+        let entorhinal = Entorhinal::with(Arc::new({
+            let scope = Arc::clone(&planes.scopes);
+            let routes = planes.routes.clone();
+            let store = Arc::clone(&planes.private_content);
+            let parent = parent.clone();
+            let child = child.clone();
+            move |agent: String| -> Reply {
+                let (scope, routes, store, mut parent, child) = (
+                    scope.clone(),
+                    routes.clone(),
+                    store.clone(),
+                    parent.clone(),
+                    child.clone(),
+                );
+                Box::pin(async move {
+                    match action {
+                        "different agent" => {
+                            parent.attributes.agent_id = Some(OTHER.into());
+                            scope.note_capture_epoch(&parent);
+                            routes.insert(4, 1, bind_tool_scope(&parent));
+                        }
+                        "end" => scope.record_capture_end(&ScopeKey::from_stamp(&parent)),
+                        "advance" => {
+                            parent.scope_epoch += 1;
+                            scope.note_capture_epoch(&parent);
+                            routes.insert(4, 1, bind_tool_scope(&parent));
+                        }
+                        "flag" => {
+                            store
+                                .mark_exact_at(
+                                    &child,
+                                    Retention::Run,
+                                    Source::DesktopApp,
+                                    crate::wall_clock_ms(),
+                                )
+                                .await
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(settled(&agent))
+                })
+            }
+        }));
+        planes.agent_data.set_waiting_route(entorhinal.clone());
+        let tuple = exact_scope(&child);
+        let head_tuple = exact_scope(&parent);
+        let reply = Supervisor::connect(&planes)
+            .run(
+                &[
+                    (tuple.clone(), Some(&child)),
+                    (head_tuple.clone(), Some(&parent)),
+                ],
+                query_wire(&planes, &tuple, Some(&head_tuple)),
+            )
+            .await;
+        planes.private_content.wait_for_writer().await;
+        let disk = load(&scratch.marks()).unwrap().unwrap();
+        if action == "flag" {
+            assert_eq!(
+                text(&reply),
+                r#"{"private_content":true,"sources":["desktop_app"]}"#
+            );
+            assert_eq!(
+                disk.sessions.heads[&SessionKey::from_stamp(&parent).unwrap()].marks
+                    [&Source::DesktopApp]
+                    .agent(),
+                Some(AGENT)
+            );
+        } else {
+            assert_eq!(text(&reply), ALL_SOURCES);
+            assert!(disk.sessions.heads.is_empty());
+            assert_eq!(
+                text(
+                    &planes
+                        .private_content
+                        .answer_exact_at(&parent, crate::wall_clock_ms())
+                ),
+                UNMARKED
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_link_to_another_fonso_neither_reads_nor_transfers_marks() {
     let entorhinal = Entorhinal::answering(|agent| Ok(settled(agent)));
     let planes = wired(&entorhinal);
