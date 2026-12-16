@@ -365,7 +365,33 @@ impl Serialize for VetoRows<'_> {
 
 pub(super) fn write_document(document: &Document) -> serde_json::Result<Vec<u8>> {
     if document.version < PRIVATE_CONTENT_FORMAT.version {
-        return serde_json::to_vec(document);
+        if document.sessions.heads.is_empty() && document.sessions.runs.is_empty() {
+            return serde_json::to_vec(document);
+        }
+        // Only the bytes project to bare refs. Both the live records and the
+        // saved timestamps used to skip repeat writes keep their exact keys.
+        let mut projection = Document {
+            version: document.version,
+            heads: document.heads.clone(),
+            runs: document.runs.clone(),
+            agents: document.agents.clone(),
+            ..Document::default()
+        };
+        for (legacy, exact) in [
+            (&mut projection.heads, &document.sessions.heads),
+            (&mut projection.runs, &document.sessions.runs),
+        ] {
+            for (key, row) in exact {
+                let marks = legacy.entry(key.scope_ref.clone()).or_default();
+                for (&source, mark) in &row.marks {
+                    merge_mark(marks, source, mark);
+                }
+                for veto in row.vetoes.values() {
+                    merge_mark(marks, Source::Unattributed, veto);
+                }
+            }
+        }
+        return serde_json::to_vec(&projection);
     }
     serde_json::to_vec(&V4Output {
         version: document.version,

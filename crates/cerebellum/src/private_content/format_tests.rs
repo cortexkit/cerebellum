@@ -3,13 +3,13 @@ use cerebellum_core::format_floor::read_floors;
 
 const NOW: u64 = 20;
 const V3: &str = r#"{"version":3,"heads":{"legacy":{"desktop_app":{"at_ms":5,"agent_id":"a"}}},"runs":{},"agents":{"a":["signed_in_site"]}}"#;
-const EMPTY_V4: &str = r#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#;
+pub(super) const EMPTY_V4: &str = r#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#;
 const HEAD: &str = r#"{"owner":"prefrontal","ref":"exact","scope_epoch":0,"retention":"head","marks":{"person_browser":{"at_ms":5,"agent_id":"a"}},"vetoes":[]}"#;
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../target/scratch/private-content-format-{}-{}",
             std::process::id(),
@@ -19,7 +19,7 @@ impl Scratch {
         Self(path)
     }
 
-    fn marks(&self) -> PathBuf {
+    pub(super) fn marks(&self) -> PathBuf {
         self.0.join(FILE_NAME)
     }
 
@@ -142,7 +142,7 @@ async fn v4_retains_both_retentions_and_escaped_refs_across_canonical_writes() {
     store.shut_down_cleanly_at(NOW);
     let reopened = scratch.open();
     assert_eq!(reopened.health(), "loaded");
-    reopened.persist(0).unwrap();
+    reopened.persist(0, NOW).unwrap();
     assert_eq!(fs::read(scratch.marks()).unwrap(), canonical);
 }
 

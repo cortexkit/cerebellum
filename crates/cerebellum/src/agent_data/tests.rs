@@ -690,6 +690,66 @@ async fn round_trip_through_engram_preserves_marks_and_release_keeps_source_copy
 }
 
 #[tokio::test]
+async fn move_back_compares_exportable_sources_not_session_keys_or_expired_runs() {
+    use crate::private_content_marks_tests::head_stamp;
+    let door = Arc::new(FakeDoor::default());
+    let source = planes(&door);
+    let receiver = planes(&door);
+    let at = crate::wall_clock_ms();
+    let stamp = head_stamp("same", AGENT);
+    source
+        .private_content
+        .mark_exact_at(&stamp, Retention::Head, Source::PersonBrowser, at)
+        .await;
+    let prepared = call(&source, "agent_data.prepare", params()).await;
+    call(&source, "agent_data.export", params()).await;
+    seal(&door, CUT, &prepared);
+    let mut next = stamp.clone();
+    next.scope_epoch += 1;
+    source
+        .private_content
+        .mark_exact_at(&next, Retention::Head, Source::PersonBrowser, at)
+        .await;
+    assert_eq!(
+        call(&source, "agent_data.diverged", params()).await["refs"][0]["state"],
+        "at_cut"
+    );
+    let expired = head_stamp("expired", AGENT);
+    source
+        .private_content
+        .mark_exact_at(
+            &expired,
+            Retention::Run,
+            Source::DesktopApp,
+            at - 24 * 60 * 60 * 1000,
+        )
+        .await;
+    assert_eq!(
+        call(&source, "agent_data.diverged", params()).await["refs"][0]["state"],
+        "at_cut"
+    );
+    source
+        .private_content
+        .mark_exact_at(&next, Retention::Run, Source::DesktopApp, at)
+        .await;
+    assert_eq!(
+        call(&source, "agent_data.diverged", params()).await["refs"][0]["state"],
+        "advanced"
+    );
+    call(&receiver, "agent_data.import", params()).await;
+    assert_eq!(
+        receiver.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::PersonBrowser])
+    );
+    assert_eq!(
+        receiver
+            .private_content
+            .answer_exact_at(&head_stamp("replacement", AGENT), at)["sources"],
+        json!(["person_browser"])
+    );
+}
+
+#[tokio::test]
 async fn unknown_agent_diverged_is_at_cut_without_any_outbound_call() {
     let door = Arc::new(FakeDoor::default());
     let planes = planes(&door);

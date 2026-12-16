@@ -230,6 +230,11 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
         std::fs::create_dir(&directory).unwrap();
         let _scratch = Scratch(directory.clone());
         let path = directory.join("marks.json");
+        std::fs::write(
+            &path,
+            br#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#,
+        )
+        .unwrap();
         let mut planes = planes();
         planes.private_content = Arc::new(PrivateContent::open(path.clone()));
         planes
@@ -243,7 +248,13 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
             }
         }));
 
-        let facts = facts(&CallObservation::new());
+        let mut facts = facts(&CallObservation::new());
+        let child = facts.scope.as_mut().unwrap();
+        child.parent_state = Some(subc_protocol::scope::ParentState::Linked);
+        let head = crate::private_content_marks_tests::head_stamp(PARENT, "fixture-ability-agent");
+        let head_facts = crate::private_content_marks_tests::bind_tool_scope(&head);
+        assert!(crate::codemode::admitted_head_scope(&head_facts).is_some());
+        planes.routes.insert(1, 1, head_facts);
         let mut browser_identity = facts.identity.clone();
         browser_identity.conversation_key = DERIVED.into();
         browser_identity.profile_disposition =
@@ -304,7 +315,10 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
             marks.delivered(&planes, &other_profile, ReplyPlane::OwnBrowser, &snapshot);
         }
         assert_eq!(writes.load(Ordering::SeqCst), 0);
-        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            br#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#
+        );
         let result = if guest_error {
             Err("guest failure")
         } else {
@@ -314,20 +328,24 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
 
         assert_eq!(writes.load(Ordering::SeqCst), 1);
         assert!(path.is_file());
-        for scope in [TARGET, PARENT] {
+        for stamp in [facts.scope.as_ref().unwrap(), &head] {
             assert_eq!(
                 planes
                     .private_content
-                    .answer(&[scope], crate::wall_clock_ms()),
+                    .answer_exact_at(stamp, crate::wall_clock_ms()),
                 json!({"private_content":true,"sources":sources})
             );
         }
-        assert_eq!(
-            planes
-                .private_content
-                .answer(&[DERIVED, OUTER], crate::wall_clock_ms())["private_content"],
-            false
-        );
+        for scope in [DERIVED, OUTER] {
+            let stamp =
+                crate::private_content_marks_tests::head_stamp(scope, "fixture-ability-agent");
+            assert_eq!(
+                planes
+                    .private_content
+                    .answer_exact_at(&stamp, crate::wall_clock_ms())["private_content"],
+                false
+            );
+        }
     }
 }
 
