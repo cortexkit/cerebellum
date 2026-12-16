@@ -937,12 +937,19 @@ async fn described_scope_settles_once(login: bool) {
             .is_empty(),
         "plain close is not scope end"
     );
-    for (status, epoch) in [
-        ("not_live", None),
-        ("live", Some(key.scope_epoch + 1)),
-        ("ended", Some(key.scope_epoch + 1)),
-        ("ended", Some(key.scope_epoch)),
-    ] {
+    for (asked, (status, epoch, synced, configured)) in [
+        // An owner reported as not configured, as right after the daemon
+        // rescans its owner configuration, retires nothing.
+        ("not_live", None, false, false),
+        ("not_live", None, true, false),
+        ("not_live", None, true, true),
+        ("live", Some(key.scope_epoch + 1), true, true),
+        ("ended", Some(key.scope_epoch + 1), true, true),
+        ("ended", Some(key.scope_epoch), true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let question = tokio::time::timeout(HANG_GUARD, rx.recv())
             .await
             .expect("closed run with a held call asks scope.describe")
@@ -958,8 +965,17 @@ async fn described_scope_settles_once(login: bool) {
                 .is_empty(),
             "only ended at the exact epoch settles a hold"
         );
+        if (1..=2).contains(&asked) {
+            assert!(
+                planes
+                    .scopes
+                    .with_current_capture_epochs([&key], || ())
+                    .is_some(),
+                "an unconfigured owner's absence retired the run's epoch"
+            );
+        }
         let answer = json!({"op":"scope.describe","status":status,"scope_epoch":epoch,
-        "daemon_incarnation":"scope-test","owner_synced":true,"owner_configured":true});
+        "daemon_incarnation":"scope-test","owner_synced":synced,"owner_configured":configured});
         let response = Frame::build_with_version(
             PROTOCOL_VERSION,
             FrameType::Response,

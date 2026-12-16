@@ -290,4 +290,69 @@ mod tests {
             }
         }
     }
+
+    /// The child and its head share one absolute end: a head whose owner has
+    /// not synced gets only what the child's lookup left of it, whether that
+    /// end is the caller's deadline or the 45 s resync limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_and_its_head_share_one_end() {
+        use std::time::Duration;
+        let owner = Principal::Reserved {
+            module_id: "prefrontal".into(),
+        };
+        let head =
+            ScopeStamp::new(owner.clone(), "head", 0, ScopeKind::Head).with_owner_authorized(true);
+        let child = ScopeStamp::new(owner.clone(), "child", 2, ScopeKind::Worker)
+            .with_owner_authorized(true)
+            .with_parent(Some(ScopeParent::new(owner.clone(), "head", 0)))
+            .with_parent_state(Some(ParentState::Linked));
+        let request = Requested {
+            scope: ScopeKey::from_stamp(&child),
+            parent: Some(ScopeKey::from_stamp(&head)),
+        };
+        let unsynced = json!({"op":"scope.describe", "status":"not_live",
+            "owner_synced":false, "owner_configured":true, "daemon_incarnation":"fixture"});
+        let live = json!({"op":"scope.describe", "status":"live", "scope_epoch":2,
+            "owner_synced":true, "owner_configured":true, "daemon_incarnation":"fixture",
+            "scope":child});
+        let ms = Duration::from_millis;
+        // (caller's deadline, when the child's owner syncs, the head's last
+        // question, when the check returns), all from the check's start.
+        for (deadline, child_syncs_at, last_head_question, returned) in [
+            (Some(ms(900)), ms(100), ms(850), ms(900)),
+            (None, ms(29_500), ms(44_950), ms(45_000)),
+        ] {
+            let scopes = ScopeRevocation::default();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            assert!(scopes.control.connect(&tx));
+            let start = Instant::now();
+            let verify = request.verify(&scopes, deadline.map(|after| start + after));
+            tokio::pin!(verify);
+            let mut head_questions = Vec::new();
+            let verified = loop {
+                tokio::select! {
+                    verified = &mut verify => break verified.is_some(),
+                    Some(frame) = rx.recv() => {
+                        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                        let at = start.elapsed();
+                        let reply = if body["ref"] == "child" && at >= child_syncs_at {
+                            live.clone()
+                        } else {
+                            unsynced.clone()
+                        };
+                        if body["ref"] == "head" {
+                            head_questions.push(at);
+                        }
+                        assert!(scopes
+                            .control
+                            .deliver(frame.header.corr, ControlAnswer::Response(reply)));
+                    }
+                }
+            };
+            assert!(!verified);
+            assert_eq!(head_questions.first(), Some(&child_syncs_at));
+            assert_eq!(head_questions.last(), Some(&last_head_question));
+            assert_eq!(start.elapsed(), returned, "{deadline:?}");
+        }
+    }
 }
