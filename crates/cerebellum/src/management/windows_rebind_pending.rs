@@ -6,10 +6,11 @@ use super::{
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{Apply, Ending, RaisedCard};
 use crate::cingulate_client::live_call::{LiveCall, SessionKey};
+use crate::durable_formats::WINDOWS_REBIND_PENDING_FORMAT as FORMAT;
 use crate::profile::windows_rebind::is_private_staging_name;
 use crate::profile::RebindRefusal;
 use crate::windows_launch::data_root::DataRootError;
-use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
+use cerebellum_core::format_floor::FormatFloor;
 use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,8 +21,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-const DIRECTORY: &str = "windows-profile-root-rebind-pending";
-pub(crate) const FORMAT: DurableFormat = DurableFormat::new(DIRECTORY, 1);
+const DIRECTORY: &str = FORMAT.name;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const NO_DEADLINE: u64 = u64::MAX;
 const PREVIEW_FILE: &str = "pending.json";
