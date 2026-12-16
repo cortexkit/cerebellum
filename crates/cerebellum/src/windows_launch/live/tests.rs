@@ -55,9 +55,21 @@ fn accepted(project: &str) -> AcceptedBindFacts {
 /// the live test process, so recovery observes both generations as gone.
 fn stage_finished_process(
     state: &Arc<LaunchState>,
+    lifecycle: ProfileLifecycle,
+    accepted: &AcceptedBindFacts,
+    attempt: &str,
+) -> (LiveCleanup, u64) {
+    stage_finished_process_with_intent(state, lifecycle, accepted, attempt, |profile| {
+        legacy_intent(profile, accepted, attempt)
+    })
+}
+
+fn stage_finished_process_with_intent(
+    state: &Arc<LaunchState>,
     mut lifecycle: ProfileLifecycle,
     accepted: &AcceptedBindFacts,
     attempt: &str,
+    intent: impl FnOnce(&ProfileCleanup) -> AuthorizedLaunchIntent,
 ) -> (LiveCleanup, u64) {
     let context = stamped_context(accepted).unwrap();
     assert_eq!(context.profile_disposition(), ProfileDisposition::Durable);
@@ -119,7 +131,7 @@ fn stage_finished_process(
         capture: capture_id.is_some(),
     };
     let (commitment, sequence) = state
-        .with_journal(|journal| record_launch(journal, &profile, accepted, attempt))
+        .with_journal(|journal| record_launch(journal, intent(&profile), supervisor))
         .unwrap();
     (
         LiveCleanup {
@@ -134,18 +146,17 @@ fn stage_finished_process(
     )
 }
 
-fn record_launch(
-    journal: &mut Journal,
+fn legacy_intent(
     profile: &ProfileCleanup,
     accepted: &AcceptedBindFacts,
     attempt: &str,
-) -> (SessionCommitment, u64) {
+) -> AuthorizedLaunchIntent {
     let template: AuthorizedLaunchIntent = serde_json::from_str(include_str!(
         "../../../tests/fixtures/launch-intent-v4.json"
     ))
     .unwrap();
     let input = profile.launch_input(accepted, attempt).unwrap();
-    let intent = AttestedLaunchRequest {
+    AttestedLaunchRequest {
         launch_attempt_id: input.attempt_id,
         holder_id: input.holder_id,
         route: input.route,
@@ -161,17 +172,34 @@ fn record_launch(
             command_line: r"C:\fixture\chrome.exe".encode_utf16().collect(),
         }),
     }
-    .durable_intent();
+    .durable_intent()
+}
+
+fn record_launch(
+    journal: &mut Journal,
+    intent: AuthorizedLaunchIntent,
+    supervisor: crate::profile_custody::SupervisorGeneration,
+) -> (SessionCommitment, u64) {
     let generation = LaunchGenerationRecord {
         intent: intent.clone(),
         process_generation: BrowserProcessGeneration::from_windows_filetime(
-            profile.supervisor.pid,
-            profile.supervisor.start_time,
+            supervisor.pid,
+            supervisor.start_time,
         ),
     };
-    let claim = ExecutableIdentityClaim::CodeSigned {
-        signing_identifier: "com.example.browser".into(),
-        unique_code_hash: "a1b2c3".into(),
+    let claim = match &intent.verified_executable_identity {
+        crate::browser_launch::VerifiedExecutableIdentity::WindowsImage(image) => {
+            ExecutableIdentityClaim::WindowsImage {
+                publisher: image.publisher.clone(),
+                image_sha256: image.image_sha256,
+                volume_serial_number: image.volume_serial_number,
+                file_id: image.file_id,
+            }
+        }
+        _ => ExecutableIdentityClaim::CodeSigned {
+            signing_identifier: "com.example.browser".into(),
+            unique_code_hash: "a1b2c3".into(),
+        },
     };
     let mut handle = journal.record_intent(&intent).unwrap();
     journal.record_generation(&mut handle, &generation).unwrap();
@@ -193,6 +221,90 @@ fn record_launch(
         journal.windows_session_commitment(&intent).unwrap(),
         handle.sequence(),
     )
+}
+
+#[tokio::test]
+async fn windows_automatic_journal_image_is_reaped_on_startup() {
+    use super::super::{AutomaticHooks, ChosenLaunchService};
+    use crate::browser_choice::windows::tests::{
+        automatic_choice, install_header, service_fixture, signature_reading, Fixture,
+        SERVICE_TESTS,
+    };
+    use crate::browser_launch::VerifiedExecutableIdentity;
+    use crate::windows_launch::discovery::CHROME_PUBLISHER;
+
+    let _serial = SERVICE_TESTS.lock().await;
+    let home = Fixture::new();
+    let expected_path = home.machine_image();
+    install_header(
+        &expected_path,
+        cerebellum_windows::identity::native_pe_machine().unwrap(),
+    );
+    let roots = home
+        .roots()
+        .with_signature_reading(|_| signature_reading(CHROME_PUBLISHER));
+    let (planes, service, _) = service_fixture(
+        &home.0,
+        roots,
+        automatic_choice(),
+        AutomaticHooks::default(),
+        Some(true),
+    );
+    let chosen = ChosenLaunchService {
+        service: service.clone(),
+        choice: planes.browser_choice.clone(),
+        hooks: None,
+    };
+    let attempt = chosen.attempt(&|| false).unwrap();
+    let image = service
+        .resolve_executable(Some(&attempt))
+        .unwrap()
+        .executable;
+    let state = service.startup.as_ref().unwrap();
+    let route = accepted("automatic-restart-project");
+    let (cleanup, sequence) = stage_finished_process_with_intent(
+        state,
+        state.lifecycle().unwrap(),
+        &route,
+        "automatic-restart",
+        |profile| {
+            let input = profile.launch_input(&route, "automatic-restart").unwrap();
+            service
+                .prepare_barred(image, input)
+                .unwrap()
+                .intent_for_test()
+        },
+    );
+    state
+        .with_journal(|journal| {
+            let audit = journal.read_attempt(sequence).unwrap();
+            assert_eq!(audit.lifecycle, LifecycleState::Dispatched);
+            let intent: AuthorizedLaunchIntent =
+                serde_json::from_slice(&audit.descriptor_bytes).unwrap();
+            let VerifiedExecutableIdentity::WindowsImage(image) =
+                intent.verified_executable_identity
+            else {
+                panic!("the pathless launch did not record a WindowsImage");
+            };
+            assert_eq!(image.canonical_image_path, expected_path);
+            assert_eq!(image.publisher, CHROME_PUBLISHER);
+        })
+        .unwrap();
+    let profile = cleanup.profile.directory().to_owned();
+    let config = planes.browser_config.clone().unwrap();
+    drop(cleanup);
+    drop(chosen);
+    drop(service);
+    drop(planes);
+
+    let restarted = LaunchState::durable(&home.0, &config, None).unwrap();
+    assert!(restarted.pending.is_empty());
+    assert!(profile.is_dir(), "startup must keep the durable profile");
+    restarted
+        .with_journal(|journal| {
+            assert!(journal.active_launch_record(sequence).unwrap().is_none());
+        })
+        .unwrap();
 }
 
 fn block_deletion(path: &Path) -> fs::File {
@@ -418,7 +530,7 @@ fn windows_durable_profile_refuses_second_holder_after_failed_terminal_write() {
                 journal.read_attempt(sequence).unwrap().lifecycle,
                 LifecycleState::Dispatched
             );
-            service.take_profile(state, journal, &route, "replacement-attempt")
+            service.take_profile(state, journal, &route, "replacement-attempt", None)
         })
         .unwrap();
     service

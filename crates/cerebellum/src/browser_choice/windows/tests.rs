@@ -2,23 +2,42 @@ use super::*;
 use crate::browser_choice::{
     detection::{self, Detection, DetectionChoice, DetectionHooks},
     resolution::ResolutionWorkers,
+    BrowserChoice, ConstructionHooks, PlaneInputs,
+};
+use crate::browser_launch::{
+    AuthorizedLaunchIntent, DurableLaunchJournal, ExecutableIdentityCheckpoints,
+    VerifiedExecutableIdentity,
+};
+use crate::browser_launch_service::{AutomaticHooks, ProductionLaunchService};
+use crate::browser_session::{BrowserSessionTerminalOutcome, LaunchedBrowser};
+use crate::windows_launch::{
+    data_root, launcher::spawn_attempts_for_test, real_browser_tests::LaunchTrace,
+};
+use crate::{HealthState, JournalPersistence, Planes};
+use cerebellum_core::{
+    identity::{AcceptedBindFacts, ProfileDisposition, SessionKind},
+    journal::FilesystemJournalStorage,
 };
 use cerebellum_windows::identity::{
     native_pe_machine, HeldExecutable, SignatureSigner, SignatureStatus,
 };
+use serde_json::json;
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
-struct Fixture(PathBuf);
+pub(crate) static SERVICE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) struct Fixture(pub(crate) PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "ck-detection-{}-{}",
@@ -32,7 +51,7 @@ impl Fixture {
         Self(fs::canonicalize(path).unwrap())
     }
 
-    fn roots(&self) -> DiscoveryRoots {
+    pub(crate) fn roots(&self) -> DiscoveryRoots {
         DiscoveryRoots::new(
             Some(self.0.join("machine")),
             Some(self.0.join("machine-x86")),
@@ -40,7 +59,7 @@ impl Fixture {
         )
     }
 
-    fn machine_image(&self) -> PathBuf {
+    pub(crate) fn machine_image(&self) -> PathBuf {
         self.0.join(r"machine\Google\Chrome\Application\chrome.exe")
     }
 
@@ -56,7 +75,7 @@ impl Drop for Fixture {
     }
 }
 
-fn install_header(path: &Path, machine: u16) {
+pub(crate) fn install_header(path: &Path, machine: u16) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut bytes = [0; 512];
     bytes[..2].copy_from_slice(b"MZ");
@@ -66,7 +85,7 @@ fn install_header(path: &Path, machine: u16) {
     fs::write(path, bytes).unwrap();
 }
 
-fn signature_reading(publisher: &str) -> SignatureStatus {
+pub(crate) fn signature_reading(publisher: &str) -> SignatureStatus {
     SignatureStatus {
         provider_status: 0,
         chain_errors: Some(0),
@@ -196,4 +215,360 @@ fn windows_exhaustion_with_incomplete_roots_or_wrong_machine_is_not_absence() {
     install_header(&user, native_pe_machine().unwrap());
     let image = resolve(&roots, BrowserProduct::ChromeStable).unwrap();
     assert_eq!(Path::new(image.held.paths().stored()), user);
+}
+
+pub(crate) fn automatic_choice() -> BrowserChoice {
+    BrowserChoice::Automatic {
+        product: BrowserProduct::ChromeStable,
+    }
+}
+
+pub(crate) fn service_fixture(
+    home: &Path,
+    roots: DiscoveryRoots,
+    choice: BrowserChoice,
+    hooks: AutomaticHooks,
+    active_override: Option<bool>,
+) -> (Planes, Arc<ProductionLaunchService>, Arc<LaunchTrace>) {
+    let config = match &choice {
+        BrowserChoice::Explicit(crate::BrowserSurface::Available(config)) => config.clone(),
+        BrowserChoice::Automatic { .. } => BrowserTiming::default().into_pathless_config(),
+        _ => panic!("choose a launchable fixture mode"),
+    };
+    let mut environment: Vec<_> = std::env::vars_os().collect();
+    environment.push((
+        "LOCALAPPDATA".into(),
+        cerebellum_windows::current_local_app_data_path()
+            .unwrap()
+            .into_os_string(),
+    ));
+    let service = Arc::new(
+        ProductionLaunchService::open_test_root(config, home, roots, environment).unwrap(),
+    );
+    *service._test_session_active.lock().unwrap() = active_override;
+    let trace = Arc::new(LaunchTrace::default());
+    *service._test_trace.lock().unwrap() = Some(trace.clone());
+    let fixture = service.clone();
+    let planes = Planes::with_browser_state_impl(
+        Arc::new(HealthState::new()),
+        JournalPersistence::Isolated,
+        None,
+        None,
+        PlaneInputs {
+            choice,
+            real_module: true,
+            hooks: Some(ConstructionHooks {
+                windows_automatic: Some(hooks),
+                open_windows_launch: Some(Box::new(move |registry| {
+                    fixture.publish_recovery(registry);
+                    fixture
+                })),
+            }),
+        },
+    );
+    (planes, service, trace)
+}
+
+fn accepted() -> AcceptedBindFacts {
+    let mut facts = AcceptedBindFacts::from_bind(
+        &subc_protocol::BindIdentity::new("windows-fixture", "windows-route"),
+        None,
+        None,
+        None,
+        &subc_protocol::RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+    );
+    facts.identity.conversation_key = "windows-route".into();
+    facts.identity.agent_project_id = "test-project".into();
+    facts.identity.profile_disposition = ProfileDisposition::Disposable;
+    facts.identity.session_kind = SessionKind::Subagent;
+    facts.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "prefrontal".into(),
+    });
+    facts.agent_project_id_attested = true;
+    facts.session_kind_attested = true;
+    facts.acts_as_agent = true;
+    facts
+}
+
+fn open_journal(home: &Path) -> DurableLaunchJournal<FilesystemJournalStorage> {
+    DurableLaunchJournal::open(
+        crate::browser_launch_service::launch_journal_config(),
+        FilesystemJournalStorage::new(
+            data_root::launch_journal_dir(home)
+                .join(crate::browser_launch::LAUNCH_JOURNAL_FILE_NAME),
+        ),
+    )
+    .unwrap()
+}
+
+fn journal_intent(home: &Path, sequence: u64) -> AuthorizedLaunchIntent {
+    let audit = open_journal(home).read_attempt(sequence).unwrap();
+    serde_json::from_slice(&audit.descriptor_bytes).unwrap()
+}
+
+#[tokio::test]
+async fn windows_automatic_checks_deadline_and_cancellation_before_creation() {
+    let _serial = SERVICE_TESTS.lock().await;
+    for (cancel_at_gate, expected) in [
+        (true, json!({"outcome":"launch_cancelled"})),
+        (
+            false,
+            json!({"outcome":"identity_unverifiable", "reason_code":"executable_probe_failed"}),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        install_header(&fixture.machine_image(), native_pe_machine().unwrap());
+        let at_creation = Arc::new(AtomicBool::new(false));
+        let start = Instant::now();
+        let hooks = AutomaticHooks {
+            before_creation: Some(Arc::new({
+                let at_creation = at_creation.clone();
+                move || at_creation.store(true, Ordering::SeqCst)
+            })),
+            now: Some(Arc::new({
+                let at_creation = at_creation.clone();
+                move || {
+                    if !cancel_at_gate && at_creation.load(Ordering::SeqCst) {
+                        start + Duration::from_secs(10)
+                    } else {
+                        start
+                    }
+                }
+            })),
+            ..AutomaticHooks::default()
+        };
+        let (planes, _, trace) = service_fixture(
+            &fixture.0,
+            fixture
+                .roots()
+                .with_signature_reading(|_| signature_reading(CHROME_PUBLISHER)),
+            automatic_choice(),
+            hooks,
+            Some(true),
+        );
+        let launch = planes.launch_service.as_ref().unwrap();
+        let before = spawn_attempts_for_test();
+        let result = launch.launch_cancellable(&accepted(), "attempt", &|| {
+            cancel_at_gate && at_creation.load(Ordering::SeqCst)
+        });
+        assert_eq!(result.err(), Some(expected));
+        assert!(at_creation.load(Ordering::SeqCst));
+        assert_eq!(spawn_attempts_for_test(), before);
+        assert_eq!(
+            *trace.events.lock().unwrap(),
+            ["discovered", "custody acquired"]
+        );
+        let intent = journal_intent(&fixture.0, 1);
+        assert!(
+            !crate::windows_launch::recovery::canonical_profile_path(&intent)
+                .unwrap()
+                .exists()
+        );
+        assert!(open_journal(&fixture.0)
+            .active_launch_record(1)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn windows_automatic_control_and_capture_each_resolve_pathless_once() {
+    use crate::login_capture::test_support::{fixture as vault_fixture, SharedFakeVault};
+    use crate::tests::{bind_identity_for_test, capture_initial_reply, ScriptedConsent};
+    let _serial = SERVICE_TESTS.lock().await;
+    let fixture = Fixture::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (planes, service, trace) = service_fixture(
+        &fixture.0,
+        fixture
+            .roots()
+            .with_signature_reading(wrong_machine_publisher),
+        automatic_choice(),
+        AutomaticHooks {
+            before_discovery: Some(Arc::new({
+                let reads = reads.clone();
+                move || {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            ..AutomaticHooks::default()
+        },
+        Some(true),
+    );
+    let launch = planes.launch_service.as_ref().unwrap();
+    assert_eq!(
+        launch.launch(&accepted(), "attempt").err(),
+        Some(json!({"outcome":"executable_missing"}))
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let native = native_pe_machine().unwrap();
+    install_header(&fixture.machine_image(), native);
+    install_header(&fixture.user_image(), native);
+    assert_eq!(
+        launch.launch(&accepted(), "attempt").err(),
+        Some(json!({"outcome":"identity_unverifiable", "reason_code":"executable_probe_failed"})),
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+    let consent = ScriptedConsent::new();
+    consent
+        .raises("el_windows_automatic_capture")
+        .answered_in_call("el_windows_automatic_capture", "allow");
+    planes.routes.insert_for_test(4, 1, AcceptedBindFacts::from_bind(
+        &bind_identity_for_test(),
+        crate::session_caller_principal_for_test(),
+        Some(&json!({"agentProjectId":"test-project", "sessionKind":"primary", "effectiveCapabilityScope":["*"], "browserControlOperations":["browser.capture_login"]})),
+        None,
+        &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
+    ));
+    let planes = consent.wire(planes, 4, 1);
+    let vault = vault_fixture().vault;
+    planes
+        .capture
+        .set_vault(Arc::new(SharedFakeVault(vault.clone())));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let reply = capture_initial_reply(
+        &planes,
+        &tx,
+        &mut rx,
+        501,
+        json!({
+            "browser":"own", "credential_domain":"127.0.0.1", "account":"synthetic",
+            "login_url":"https://127.0.0.1/login", "fetch_url":"https://127.0.0.1/fetch",
+        }),
+    )
+    .await;
+    assert_eq!(reply["outcome"], "capture_launch_failed", "{reply}");
+    assert_eq!(reply["stage"], "identity_unverifiable", "{reply}");
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert!(trace.events.lock().unwrap().is_empty());
+    assert_eq!(vault.calls(), 0);
+    assert_eq!(
+        fs::read_dir(service.capture_root().unwrap().join("profiles"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(open_journal(&fixture.0).read_attempt(1).is_err());
+}
+
+fn copy_application(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let destination = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_application(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).unwrap();
+        }
+    }
+}
+
+fn windows_automatic_completes_with_held_file(swap_before_creation: bool) {
+    let provisioned = PathBuf::from(
+        std::env::var_os("CK_WINDOWS_BROWSER_CHROME").expect("provisioned Chrome Stable"),
+    );
+    let fixture = Fixture::new();
+    let selected = fixture.machine_image();
+    copy_application(provisioned.parent().unwrap(), selected.parent().unwrap());
+    let replacement = selected.with_file_name("replacement.exe");
+    fs::copy(&provisioned, &replacement).unwrap();
+    let file_id =
+        |path: &Path| cerebellum_windows::file_identity(&fs::File::open(path).unwrap()).unwrap();
+    let original_id = file_id(&selected);
+    let replacement_id = file_id(&replacement);
+    assert_ne!(original_id, replacement_id);
+    let parked = selected.with_file_name("parked.exe");
+    let swaps = Arc::new(AtomicUsize::new(0));
+    let gate: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let (selected, parked, replacement, swaps) = (
+            selected.clone(),
+            parked.clone(),
+            replacement.clone(),
+            swaps.clone(),
+        );
+        move || {
+            if swaps.fetch_add(1, Ordering::SeqCst) == 0 {
+                fs::rename(&selected, &parked)
+                    .expect_err("the launcher must hold the original image");
+                assert_eq!(file_id(&selected), original_id);
+                assert_eq!(file_id(&replacement), replacement_id);
+            }
+        }
+    });
+    let reads = Arc::new(AtomicUsize::new(0));
+    let hooks = AutomaticHooks {
+        before_creation: swap_before_creation.then(|| gate.clone()),
+        before_resume: (!swap_before_creation).then_some(gate),
+        before_discovery: Some(Arc::new({
+            let reads = reads.clone();
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
+        })),
+        ..AutomaticHooks::default()
+    };
+    let (planes, _, trace) =
+        service_fixture(&fixture.0, fixture.roots(), automatic_choice(), hooks, None);
+    let launch = planes.launch_service.as_ref().unwrap();
+    for (sequence, expected_id) in [(1, original_id), (2, replacement_id)] {
+        let before = spawn_attempts_for_test();
+        let LaunchedBrowser {
+            mut process,
+            mut cleanup,
+            executable_identity_checkpoints,
+        } = launch
+            .launch(&accepted(), "attempt")
+            .unwrap_or_else(|refusal| panic!("launch refusal: {refusal}"));
+        assert_eq!(
+            executable_identity_checkpoints,
+            ExecutableIdentityCheckpoints::BeforeSpawnAndAfterExec
+        );
+        assert_eq!(spawn_attempts_for_test(), before + 1);
+        assert_eq!(reads.load(Ordering::SeqCst), sequence as usize);
+        assert_eq!(swaps.load(Ordering::SeqCst), sequence as usize);
+        assert_eq!(
+            trace
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&event| event == "resumed")
+                .count(),
+            sequence as usize
+        );
+        let VerifiedExecutableIdentity::WindowsImage(image) =
+            journal_intent(&fixture.0, sequence).verified_executable_identity
+        else {
+            panic!("expected a Windows image in the launch journal");
+        };
+        assert_eq!(image.file_id, expected_id.file_id());
+        assert_eq!(
+            image.volume_serial_number,
+            expected_id.volume_serial_number()
+        );
+        process.wait_until_reaped().unwrap();
+        drop(process);
+        cleanup.set_terminal_outcome(BrowserSessionTerminalOutcome::Closed);
+        cleanup.after_reap().unwrap();
+        if sequence == 1 {
+            fs::rename(&selected, &parked).unwrap();
+            fs::rename(&replacement, &selected).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires provisioned native Chrome Stable on Windows"]
+fn windows_browser_automatic_holds_verified_image_before_creation() {
+    windows_automatic_completes_with_held_file(true);
+}
+
+#[test]
+#[ignore = "requires provisioned native Chrome Stable on Windows"]
+fn windows_browser_automatic_holds_verified_image_until_resume() {
+    windows_automatic_completes_with_held_file(false);
 }

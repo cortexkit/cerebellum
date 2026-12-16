@@ -1,5 +1,6 @@
 //! Launch preparation and suspended-process attestation for Windows Chrome.
 
+use std::cell::Cell;
 #[cfg(test)]
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -13,17 +14,21 @@ use cerebellum_windows::{
     DevToolsPipeReader, OverlappedPipe, PreparedDevToolsPipe, ProcessStartTime,
 };
 
+use crate::browser_choice::attempt::Refusal;
 use crate::browser_launch::{
     self, AttestedLaunchError, AttestedLaunchRequest, BarredLaunchProcess, BarredProcessLauncher,
     BrowserProcessGeneration, ExecutableIdentityChain, ExecutableIdentityClaim,
     ExecutableIdentityRecord, LaunchAttestationRecord, LaunchJournalPort, LaunchProfileIdentity,
     LaunchRouteIdentity, PlatformLaunchError, PreSpawnIdentityVerification,
-    VerifiedExecutableIdentity, WindowsLaunchJournalInput, WindowsVerifiedExecutable,
+    ReleasedAttestedBrowser, VerifiedExecutableIdentity, WindowsLaunchJournalInput,
+    WindowsVerifiedExecutable,
 };
 use crate::browser_launch_readiness::{
-    launch_attested_to_readiness_with_pipe, AttestedReadinessError, FailedLaunchRollback,
-    HandshakeClock, ReadyAttestedBrowser,
+    complete_pipe_handshake_until, launch_attested_to_readiness_with_pipe, AttestedReadinessError,
+    FailedLaunchRollback, HandshakeClock, LaunchReadinessError, ReadinessCleanupStage,
+    ReadyAttestedBrowser,
 };
+use crate::browser_launch_service::AutomaticAttempt;
 use crate::browser_launch_shared::browser_launch_arguments;
 use crate::cdp::WindowsCdpPipe;
 use crate::profile_custody::SupervisorGeneration;
@@ -44,6 +49,11 @@ thread_local! {
     static LAST_SPAWN_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+pub(crate) fn spawn_attempts_for_test() -> usize {
+    SPAWN_ATTEMPTS.get()
+}
+
 pub(crate) struct ProfileLaunchInput {
     pub route: LaunchRouteIdentity,
     pub profile: LaunchProfileIdentity,
@@ -60,6 +70,11 @@ pub(crate) struct PreparedWindowsLaunch {
 }
 
 impl PreparedWindowsLaunch {
+    #[cfg(test)]
+    pub(crate) fn intent_for_test(&self) -> crate::browser_launch::AuthorizedLaunchIntent {
+        self.request.durable_intent()
+    }
+
     pub(crate) fn prepare(
         executable: PreparedExecutable,
         input: ProfileLaunchInput,
@@ -198,6 +213,89 @@ impl PreparedWindowsLaunch {
             clock,
             rollback,
         )?;
+        self.record_ready_writability();
+        Ok(ready)
+    }
+
+    pub(crate) fn launch_automatic(
+        mut self,
+        journal: &mut impl LaunchJournalPort,
+        attempt: &AutomaticAttempt<'_>,
+        rollback: &mut impl FailedLaunchRollback,
+        refusal: &Cell<Option<Refusal>>,
+    ) -> Result<ReadyAttestedBrowser<Released, WindowsCdpPipe>, AttestedReadinessError> {
+        let mut guarded = GuardedLauncher {
+            launcher: &mut self.launcher,
+            attempt,
+            refusal,
+        };
+        let (barred, attestation) =
+            browser_launch::commit_barred(journal, &mut guarded, &self.request)
+                .map_err(|error| rollback_failed_launch(rollback, error))?;
+
+        let policy = &attempt.policy;
+        #[cfg(test)]
+        if let Some(gate) = attempt.hooks.and_then(|hooks| hooks.before_resume.as_ref()) {
+            gate();
+        }
+        // Check the held image again after journal work, while the child is
+        // still suspended. This compares file identity, not a discovery result.
+        let verified = policy.check().and_then(|()| {
+            barred
+                .executable
+                .compare_spawn_image(barred.process.process().as_handle())
+                .map_err(|_| Refusal::LateMismatch)?;
+            policy.check()
+        });
+        if let Err(reason) = verified {
+            refusal.set(Some(reason));
+            let error = if barred.terminate_and_reap().is_ok() {
+                AttestedLaunchError::ImageAttestationFailed {
+                    expected_identity: self.request.verified_executable_identity.display_identity(),
+                }
+            } else {
+                AttestedLaunchError::TerminationOrReapFailed
+            };
+            return Err(rollback_failed_launch(rollback, error));
+        }
+        let mut process = barred.release().map_err(|_| {
+            AttestedReadinessError::AttestedLaunch(AttestedLaunchError::TerminationOrReapFailed)
+        })?;
+        let released_at = policy.now();
+        let pipe = process.pipe.take().expect("released browser owns its pipe");
+        let released = ReleasedAttestedBrowser {
+            observed_executable_identity_chain: attestation.executable_identity_chain.clone(),
+            attestation,
+            process,
+            released_at,
+        };
+        let result = complete_pipe_handshake_until(
+            released,
+            pipe,
+            policy.deadline(),
+            &mut policy.handshake_clock(),
+            rollback,
+            &|| policy.cancelled(),
+        );
+        if let Err(LaunchReadinessError::ProfileStartupIndeterminate(failure)) = &result {
+            if journal
+                .finalize_startup_failure(&self.request.launch_attempt_id, failure)
+                .is_err()
+            {
+                return Err(AttestedReadinessError::Readiness(
+                    LaunchReadinessError::CleanupFailed {
+                        primary: Some(failure.clone()),
+                        stage: ReadinessCleanupStage::JournalFinalization,
+                    },
+                ));
+            }
+        }
+        let ready = result.map_err(AttestedReadinessError::Readiness)?;
+        self.record_ready_writability();
+        Ok(ready)
+    }
+
+    fn record_ready_writability(&self) {
         if let VerifiedExecutableIdentity::WindowsImage(image) =
             &self.request.verified_executable_identity
         {
@@ -206,7 +304,22 @@ impl PreparedWindowsLaunch {
                 image.machine_install_bypassed,
             );
         }
-        Ok(ready)
+    }
+}
+
+fn rollback_failed_launch(
+    rollback: &mut impl FailedLaunchRollback,
+    primary: AttestedLaunchError,
+) -> AttestedReadinessError {
+    if !matches!(primary, AttestedLaunchError::TerminationOrReapFailed)
+        && rollback.rollback_attested(&primary).is_err()
+    {
+        AttestedReadinessError::CleanupFailed {
+            primary,
+            stage: ReadinessCleanupStage::Rollback,
+        }
+    } else {
+        AttestedReadinessError::AttestedLaunch(primary)
     }
 }
 
@@ -248,14 +361,55 @@ impl BarredProcessLauncher for WindowsLauncher {
 
     fn spawn_barred(
         &mut self,
-        _request: &AttestedLaunchRequest,
+        request: &AttestedLaunchRequest,
     ) -> Result<Self::Process, PlatformLaunchError> {
+        self.spawn(request, None)
+    }
+}
+
+struct GuardedLauncher<'a> {
+    launcher: &'a mut WindowsLauncher,
+    attempt: &'a AutomaticAttempt<'a>,
+    refusal: &'a Cell<Option<Refusal>>,
+}
+
+impl BarredProcessLauncher for GuardedLauncher<'_> {
+    type Process = WindowsBarredProcess;
+
+    fn spawn_barred(
+        &mut self,
+        request: &AttestedLaunchRequest,
+    ) -> Result<Self::Process, PlatformLaunchError> {
+        self.launcher
+            .spawn(request, Some((self.attempt, self.refusal)))
+    }
+}
+
+impl WindowsLauncher {
+    fn spawn(
+        &mut self,
+        _request: &AttestedLaunchRequest,
+        automatic: Option<(&AutomaticAttempt<'_>, &Cell<Option<Refusal>>)>,
+    ) -> Result<WindowsBarredProcess, PlatformLaunchError> {
         let Prepared {
             spawn,
             pipe,
             executable,
         } = self.prepared.take().ok_or(PlatformLaunchError::Spawn)?;
         let attempt = attempt_key()?;
+        if let Some((automatic, refusal)) = automatic {
+            #[cfg(test)]
+            if let Some(gate) = automatic
+                .hooks
+                .and_then(|hooks| hooks.before_creation.as_ref())
+            {
+                gate();
+            }
+            if let Err(reason) = automatic.policy.check() {
+                refusal.set(Some(reason));
+                return Err(PlatformLaunchError::Spawn);
+            }
+        }
         #[cfg(not(test))]
         let spawn_result = spawn.spawn(pipe, attempt);
         #[cfg(test)]
@@ -287,6 +441,15 @@ impl BarredProcessLauncher for WindowsLauncher {
         let image = executable
             .compare_spawn_image(process.process().as_handle())
             .map_err(|_| drain_failure(&process, PlatformLaunchError::WindowsImageMismatch))?;
+        if let Some((automatic, refusal)) = automatic {
+            if let Err(reason) = automatic.policy.check() {
+                refusal.set(Some(reason));
+                return Err(drain_failure(
+                    &process,
+                    PlatformLaunchError::WindowsImageMismatch,
+                ));
+            }
+        }
         let chain = ExecutableIdentityChain::NoWalkPerformed {
             attestation: ExecutableIdentityRecord {
                 claim: ExecutableIdentityClaim::WindowsImage {

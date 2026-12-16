@@ -24,7 +24,11 @@ where
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, windows_agent_browser_reviewed)
+))]
 pub(crate) fn complete_pipe_handshake_until<P, IO, C, R>(
     released: ReleasedAttestedBrowser<P>,
     pipe: IO,

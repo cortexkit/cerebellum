@@ -3,7 +3,11 @@
 #[path = "browser_launch_service/handshake_drive.rs"]
 mod handshake_drive;
 pub use handshake_drive::complete_pipe_handshake;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, windows_agent_browser_reviewed)
+))]
 pub(crate) use handshake_drive::complete_pipe_handshake_until;
 use std::io;
 // Only the unix pipe implementation below drives these traits. The readiness
