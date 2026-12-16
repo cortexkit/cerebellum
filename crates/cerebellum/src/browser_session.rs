@@ -2721,6 +2721,10 @@ impl BrowserSessions {
         let Ok(Some(cell)) = self.active_cell(route_key) else {
             return Err(UnestablishedBrowser { process, cleanup });
         };
+        // A stale completion must not wait on the replacement's driver.
+        if expected_session_id.is_some_and(|id| id != cell.browser_session_id) {
+            return Err(UnestablishedBrowser { process, cleanup });
+        }
         let killer = process.shutdown_killer();
         let exit_probe = process.exit_probe();
         // LD first, then the meta lock: the permitted order. Nothing has run
@@ -2729,9 +2733,7 @@ impl BrowserSessions {
         let Ok(mut meta) = cell.meta() else {
             return Err(UnestablishedBrowser { process, cleanup });
         };
-        if meta.lifecycle != Lifecycle::Launching
-            || expected_session_id.is_some_and(|id| id != cell.browser_session_id)
-        {
+        if meta.lifecycle != Lifecycle::Launching {
             drop(meta);
             drop(driver);
             return Err(UnestablishedBrowser { process, cleanup });
@@ -7280,28 +7282,35 @@ mod tests {
     fn an_establishment_racing_an_abandon_hands_the_browser_back() {
         let sessions = BrowserSessions::default();
         let clock = FakeClock::new();
-        let _ = sessions.acquire_launch_slot("route");
+        let LaunchSlot::Acquired { browser_session_id } = sessions.acquire_launch_slot("route")
+        else {
+            panic!("expected a launch slot");
+        };
         let events = Arc::new(Mutex::new(Vec::new()));
         let killer_gate = Arc::new(Gate::default());
         let mut browser = TestBrowser::new(&events);
         browser.killer_gate = Arc::clone(&killer_gate);
         let establishing = sessions.clone();
+        let expected = browser_session_id.clone();
         let establishment = in_thread(move || {
             establishing
-                .try_establish_ready(
+                .try_establish_matching_slot(
                     "route",
+                    Some(&expected),
                     ProfileDisposition::Durable,
                     &config(),
                     &clock,
-                    Box::new(browser),
-                    Box::new(RecordingCleanup::default()),
+                    UnestablishedBrowser {
+                        process: Box::new(browser),
+                        cleanup: Box::new(RecordingCleanup::default()),
+                    },
                 )
                 .map(|(id, _, _)| id)
         });
         // The establishment has found its session and is paused before it
         // installs the browser; the launch slot is abandoned meanwhile.
         killer_gate.wait_entered(1);
-        sessions.abandon_launch_slot("route");
+        sessions.abandon_launch_attempt("route", &browser_session_id);
         killer_gate.open();
 
         let Err(mut handed_back) = establishment.recv_timeout(HANG_GUARD).unwrap() else {

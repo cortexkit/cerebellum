@@ -1,5 +1,7 @@
 use super::*;
-use crate::browser_session::{BrowserSessionLauncher, PendingBrowser};
+use crate::browser_session::{
+    BrowserExitProbe, BrowserKiller, BrowserSessionLauncher, PendingBrowser,
+};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Mutex};
 use tokio::sync::{oneshot, Notify};
@@ -17,6 +19,14 @@ struct ExitEvidence {
 struct UnpublishedProcess(Arc<ExitEvidence>);
 
 impl OwnedBrowserProcess for UnpublishedProcess {
+    fn shutdown_killer(&self) -> Option<Arc<dyn BrowserKiller>> {
+        panic!("a stale transfer must not prepare a driver")
+    }
+
+    fn exit_probe(&self) -> Option<Arc<dyn BrowserExitProbe>> {
+        panic!("a stale transfer must not prepare a driver")
+    }
+
     fn generation_matches(&self) -> bool {
         false
     }
