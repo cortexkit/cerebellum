@@ -1,45 +1,24 @@
 use super::*;
-use crate::{private_content_marks_tests::query as wire_query, HealthState};
-use subc_protocol::{
-    scope::{ScopeAttributes, ScopeKind, ScopeStamp},
-    Principal, RouteTarget,
+use crate::{
+    private_content_marks_tests::{
+        bind_tool_scope, exact_scope, head_stamp, program_stamp, query_scopes, query_wire,
+        Supervisor,
+    },
+    HealthState,
 };
 
 fn planes() -> Planes {
     Planes::new(Arc::new(HealthState::new()))
 }
 
-fn head(scope: &str, agent: &str) -> AcceptedBindFacts {
-    AcceptedBindFacts::from_bind(
-        &subc_protocol::BindIdentity::new("test", scope),
-        Some(Principal::Reserved {
-            module_id: "prefrontal".into(),
-        }),
-        None,
-        None,
-        &RouteTarget::ToolProvider {
-            module_id: "cerebellum".into(),
-        },
-    )
-    .with_scope(Some(
-        ScopeStamp::new(
-            Principal::Reserved {
-                module_id: "prefrontal".into(),
-            },
-            scope,
-            1,
-            ScopeKind::Head,
-        )
-        .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent.into()))),
-    ))
-}
-
 #[tokio::test]
 async fn moved_agents_new_scope_is_marked_only_after_import() {
     let planes = planes();
-    planes.routes.insert(2, 1, head("new-scope", "agent-x"));
+    let moved = head_stamp("new-scope", "agent-x");
+    let other = head_stamp("other-scope", "agent-y");
+    planes.routes.insert(2, 1, bind_tool_scope(&moved));
     assert_eq!(
-        wire_query(&planes, "new-scope").await,
+        query_scopes(&planes, &moved, None).await,
         json!({"private_content":false,"sources":[]})
     );
     assert!(
@@ -49,61 +28,45 @@ async fn moved_agents_new_scope_is_marked_only_after_import() {
             .await
     );
     assert_eq!(
-        wire_query(&planes, "new-scope").await,
+        query_scopes(&planes, &moved, None).await,
         json!({"private_content":true,"sources":["signed_in_site"]})
     );
-    planes.routes.insert(3, 1, head("other-scope", "agent-y"));
+    planes.routes.insert(3, 1, bind_tool_scope(&other));
     assert_eq!(
-        wire_query(&planes, "other-scope").await["private_content"],
+        query_scopes(&planes, &other, None).await["private_content"],
         false
     );
 }
 
 #[tokio::test]
-async fn unknown_agent_fails_closed_only_when_agent_marks_exist() {
-    let mut planes = planes();
-    planes.scopes = Arc::new(crate::scope_watch::ScopeRevocation::with_intervals(
-        Duration::from_secs(1),
-        Duration::from_millis(5),
-    ));
-    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
-    assert!(planes.scopes.control.connect(&tx));
-    assert_eq!(
-        wire_query(&planes, "unknown").await["private_content"],
-        false
-    );
-    assert!(
-        rx.try_recv().is_err(),
-        "empty agent store must not ask the daemon"
-    );
-    assert!(
-        planes
-            .private_content
-            .import_agent("empty", &BTreeSet::new())
-            .await
-    );
-    assert_eq!(
-        wire_query(&planes, "unknown").await["private_content"],
-        false
-    );
-    assert!(
-        rx.try_recv().is_err(),
-        "empty imported records carry no private marks"
-    );
-    planes
-        .private_content
-        .import_agent("agent-x", &BTreeSet::from([Source::DesktopApp]))
-        .await;
-    let result = wire_query(&planes, "unknown").await;
-    assert_eq!(
-        result,
-        json!({"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]})
-    );
-    let request = serde_json::from_slice::<Value>(&rx.recv().await.unwrap().body).unwrap();
-    assert_eq!(request["op"], "scope.describe");
-    assert_eq!(request["owner"]["module_id"], "prefrontal");
-    assert!(rx.try_recv().is_err());
-    assert_eq!(planes.scopes.control.outstanding(), 0);
+async fn an_unknown_scope_needs_supervisor_proof_even_when_the_store_is_empty() {
+    let planes = planes();
+    let unknown = exact_scope(&head_stamp("unknown", "agent-x"));
+    let mut supervisor = Supervisor::connect(&planes);
+    for imported in [
+        None,
+        Some(BTreeSet::new()),
+        Some(BTreeSet::from([Source::DesktopApp])),
+    ] {
+        if let Some(sources) = imported {
+            assert!(
+                planes
+                    .private_content
+                    .import_agent("agent-x", &sources)
+                    .await
+            );
+        }
+        let result = supervisor
+            .run(
+                &[(unknown.clone(), None)],
+                query_wire(&planes, &unknown, None),
+            )
+            .await;
+        assert_eq!(
+            result,
+            json!({"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]})
+        );
+    }
 }
 
 #[tokio::test]
@@ -113,36 +76,28 @@ async fn daemon_described_agent_and_named_parent_use_imported_marks() {
         .private_content
         .import_agent("agent-x", &BTreeSet::from([Source::DesktopApp]))
         .await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
-    planes.scopes.control.connect(&tx);
-    let lookup = query(&planes, &["new-scope"]);
-    let answer = async {
-        let frame = rx.recv().await.unwrap();
-        let request: Value = serde_json::from_slice(&frame.body).unwrap();
-        assert_eq!(request["owner"]["module_id"], "prefrontal");
-        let stamp = head("new-scope", "agent-x").scope.unwrap();
-        planes.scopes.control.deliver(frame.header.corr, crate::scope_watch::ControlAnswer::Response(json!({"op":"scope.describe","status":"live","owner_synced":true,"owner_configured":true,"daemon_incarnation":"test-daemon","scope_epoch":1,"scope":stamp})));
-    };
-    let (reply, ()) = tokio::join!(lookup, answer);
+    let head = head_stamp("new-scope", "agent-x");
+    let reply = query_scopes(&planes, &head, None).await;
     assert_eq!(
         reply,
         json!({"private_content":true,"sources":["desktop_app"]})
     );
-    planes.routes.insert(2, 1, head("run", "agent-y"));
-    planes.routes.insert(3, 1, head("parent", "agent-x"));
-    let response = query(&planes, &["run", "parent"]).await;
+    let parent = head_stamp("parent", "agent-x");
+    let child = program_stamp("run", "agent-y", &parent);
+    let response = query_scopes(&planes, &child, Some(&parent)).await;
     assert_eq!(response["sources"], json!(["desktop_app"]));
 }
 
 #[tokio::test]
 async fn unattributed_import_projects_to_the_closed_query_source_set() {
     let planes = planes();
-    planes.routes.insert(2, 1, head("new", "agent-x"));
+    let scope = head_stamp("new", "agent-x");
+    planes.routes.insert(2, 1, bind_tool_scope(&scope));
     planes
         .private_content
         .import_agent("agent-x", &BTreeSet::from([Source::Unattributed]))
         .await;
-    let reply = wire_query(&planes, "new").await;
+    let reply = query_scopes(&planes, &scope, None).await;
     assert_eq!(
         serde_json::to_string(&reply).unwrap(),
         r#"{"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]}"#

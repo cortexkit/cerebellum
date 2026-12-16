@@ -2,8 +2,12 @@
 
 use crate::*;
 use private_content::{PrivateContent, ReplyPlane, Retention, Source};
+use std::future::Future;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{Principal, RouteTarget};
+use test_support::HANG_GUARD;
+
+const FIXTURE_AGENT: &str = "fixture-agent";
 
 fn principal(module: &str) -> Option<Principal> {
     Some(Principal::Reserved {
@@ -29,16 +33,37 @@ fn scoped(scope: &str, kind: ScopeKind) -> AcceptedBindFacts {
             .with_owner_authorized(true)
             .with_attributes(
                 ScopeAttributes::new()
-                    .with_agent_id(Some("fixture-agent".into()))
+                    .with_agent_id(Some(FIXTURE_AGENT.into()))
                     .with_delegates(true),
             ),
     ))
 }
 
-fn run(planes: &Planes, scope: &str, channel: u16) -> AcceptedBindFacts {
-    let head = scoped("head", ScopeKind::Head);
-    planes.routes.insert(1, 1, head.clone());
-    let stamp = ScopeStamp::new(
+pub(crate) fn exact_scope(stamp: &ScopeStamp) -> ScopeParent {
+    ScopeParent::new(stamp.owner.clone(), &stamp.scope_ref, stamp.scope_epoch)
+}
+
+pub(crate) fn bind_tool_scope(stamp: &ScopeStamp) -> AcceptedBindFacts {
+    AcceptedBindFacts::from_bind(
+        &subc_protocol::BindIdentity::new("test", &stamp.scope_ref),
+        Some(stamp.owner.clone()),
+        None,
+        None,
+        &RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+    )
+    .with_scope(Some(stamp.clone()))
+}
+
+pub(crate) fn head_stamp(scope: &str, agent: &str) -> ScopeStamp {
+    ScopeStamp::new(principal("prefrontal").unwrap(), scope, 1, ScopeKind::Head)
+        .with_owner_authorized(true)
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent.into())))
+}
+
+pub(crate) fn program_stamp(scope: &str, agent: &str, parent: &ScopeStamp) -> ScopeStamp {
+    ScopeStamp::new(
         principal("prefrontal").unwrap(),
         scope,
         1,
@@ -47,15 +72,17 @@ fn run(planes: &Planes, scope: &str, channel: u16) -> AcceptedBindFacts {
     .with_owner_authorized(true)
     .with_attributes(
         ScopeAttributes::new()
-            .with_agent_id(Some("fixture-agent".into()))
+            .with_agent_id(Some(agent.into()))
             .with_run_id(Some(scope.into())),
     )
-    .with_parent(Some(ScopeParent::new(
-        principal("prefrontal").unwrap(),
-        "head",
-        1,
-    )))
-    .with_parent_state(Some(ParentState::Linked));
+    .with_parent(Some(exact_scope(parent)))
+    .with_parent_state(Some(ParentState::Linked))
+}
+
+fn run(planes: &Planes, scope: &str, channel: u16) -> AcceptedBindFacts {
+    let head = scoped("head", ScopeKind::Head);
+    planes.routes.insert(1, 1, head.clone());
+    let stamp = program_stamp(scope, FIXTURE_AGENT, head.scope.as_ref().unwrap());
     let mut run = facts("basal")
         .with_scope(Some(stamp))
         .with_codemode_head(&head);
@@ -77,23 +104,176 @@ fn request(channel: u16, body: Value) -> Frame {
 }
 
 async fn wire(planes: &Planes, caller: AcceptedBindFacts, body: Value) -> (FrameType, Value) {
-    planes.routes.insert(8, 1, caller);
-    let (tx, mut rx) = mpsc::channel(8);
-    handle_route_request(request(8, body), &tx, planes)
-        .await
-        .unwrap();
-    let frame = rx.recv().await.unwrap();
+    let frame = wire_frame(planes, caller, body).await;
     (
         frame.header.ty,
         serde_json::from_slice(&frame.body).unwrap(),
     )
 }
 
+async fn wire_frame(planes: &Planes, caller: AcceptedBindFacts, body: Value) -> Frame {
+    planes.routes.insert(8, 1, caller);
+    let (tx, mut rx) = mpsc::channel(8);
+    tokio::time::timeout(HANG_GUARD, async {
+        handle_route_request(request(8, body), &tx, planes)
+            .await
+            .unwrap();
+        rx.recv().await.unwrap()
+    })
+    .await
+    .expect("broker route did not reply")
+}
+
+fn scope_params(scope: &ScopeParent, parent: Option<&ScopeParent>) -> Value {
+    let mut params = json!({"scope":scope});
+    if let Some(parent) = parent {
+        params["parent_scope"] = json!(parent);
+    }
+    params
+}
+
+pub(crate) struct Supervisor<'a> {
+    planes: &'a Planes,
+    _tx: mpsc::Sender<Frame>,
+    rx: mpsc::Receiver<Frame>,
+}
+
+impl<'a> Supervisor<'a> {
+    pub(crate) fn connect(planes: &'a Planes) -> Self {
+        let (tx, rx) = mpsc::channel(8);
+        assert!(planes.scopes.control.connect(&tx));
+        Self {
+            planes,
+            _tx: tx,
+            rx,
+        }
+    }
+
+    pub(crate) async fn describe(&mut self, tuple: &ScopeParent) -> u64 {
+        let frame = tokio::time::timeout(HANG_GUARD, self.rx.recv())
+            .await
+            .expect("broker did not send scope.describe")
+            .unwrap();
+        assert_eq!(
+            (frame.header.ty, frame.header.channel),
+            (FrameType::Request, 0)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap(),
+            json!({"op":"scope.describe","owner":tuple.owner,"ref":tuple.scope_ref}),
+        );
+        frame.header.corr
+    }
+
+    pub(crate) fn assert_idle(&mut self) {
+        assert!(self.rx.try_recv().is_err(), "unexpected supervisor request");
+        assert_eq!(self.planes.scopes.control.outstanding(), 0);
+    }
+
+    pub(crate) async fn run<T: std::fmt::Debug>(
+        &mut self,
+        describes: &[(ScopeParent, Option<&ScopeStamp>)],
+        call: impl Future<Output = T>,
+    ) -> T {
+        let result = tokio::time::timeout(HANG_GUARD, async {
+            let answers = async {
+                for (tuple, stamp) in describes {
+                    let corr = self.describe(tuple).await;
+                    let mut answer = json!({
+                        "op":"scope.describe", "status":"not_live", "daemon_incarnation":"test-daemon",
+                        "owner_synced":true, "owner_configured":true,
+                    });
+                    if let Some(stamp) = stamp {
+                        answer["status"] = json!("live");
+                        answer["scope_epoch"] = json!(stamp.scope_epoch);
+                        answer["scope"] = json!(stamp);
+                    }
+                    assert!(self.planes.scopes.control.deliver(
+                        corr,
+                        scope_watch::ControlAnswer::Response(answer),
+                    ));
+                }
+            };
+            tokio::pin!(answers, call);
+            tokio::select! {
+                biased;
+                () = &mut answers => call.await,
+                premature = &mut call => panic!("broker replied before describing {describes:?}: {premature:?}"),
+            }
+        })
+        .await
+        .expect("broker did not finish its scope lookup");
+        self.assert_idle();
+        result
+    }
+
+    async fn live<T: std::fmt::Debug>(
+        &mut self,
+        scope: &ScopeStamp,
+        parent: Option<&ScopeStamp>,
+        call: impl Future<Output = T>,
+    ) -> T {
+        let describes: Vec<_> = std::iter::once(scope)
+            .chain(parent)
+            .map(|stamp| (exact_scope(stamp), Some(stamp)))
+            .collect();
+        self.run(&describes, call).await
+    }
+}
+
 pub(crate) async fn query(planes: &Planes, scope: &str) -> Value {
+    // Reply fixtures sometimes bind their head. Script the supervisor with
+    // that fixture's agent and epoch rather than inventing a conflicting stamp.
+    let mut heads = planes
+        .routes
+        .scope_stamps_for_test()
+        .into_iter()
+        .filter(|stamp| {
+            stamp.scope_ref == scope
+                && stamp.owner == principal("prefrontal").unwrap()
+                && stamp.kind == ScopeKind::Head
+                && stamp.owner_authorized
+                && stamp
+                    .attributes
+                    .agent_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty())
+        });
+    let head = heads
+        .next()
+        .unwrap_or_else(|| head_stamp(scope, FIXTURE_AGENT));
+    assert!(heads.all(|stamp| exact_scope(&stamp) == exact_scope(&head)
+        && stamp.attributes.agent_id == head.attributes.agent_id));
+    query_scopes(planes, &head, None).await
+}
+
+pub(crate) async fn query_scopes(
+    planes: &Planes,
+    scope: &ScopeStamp,
+    parent: Option<&ScopeStamp>,
+) -> Value {
+    let mut planes = planes.clone();
+    planes.scopes = Arc::new(scope_watch::ScopeRevocation::default());
+    let tuple = exact_scope(scope);
+    let parent_tuple = parent.map(exact_scope);
+    Supervisor::connect(&planes)
+        .live(
+            scope,
+            parent,
+            query_wire(&planes, &tuple, parent_tuple.as_ref()),
+        )
+        .await
+}
+
+pub(crate) async fn query_wire(
+    planes: &Planes,
+    scope: &ScopeParent,
+    parent: Option<&ScopeParent>,
+) -> Value {
     let (ty, reply) = wire(
         planes,
         facts("broca"),
-        json!({"method":private_content::QUERY,"params":{"scope_ref":scope}}),
+        json!({"method":private_content::QUERY,"params":scope_params(scope, parent)}),
     )
     .await;
     assert_eq!(ty, FrameType::Response, "{reply}");
@@ -515,7 +695,7 @@ async fn unreadable_login_history_marks_own_content() {
 }
 
 #[tokio::test]
-async fn content_free_refusals_and_unknown_scopes_are_unmarked() {
+async fn content_free_refusals_do_not_mark_a_known_live_scope() {
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
     for plane in [ReplyPlane::PersonBrowser, ReplyPlane::OwnBrowser] {
         reply(
@@ -546,7 +726,6 @@ async fn content_free_refusals_and_unknown_scopes_are_unmarked() {
         query(&planes, "refused").await,
         json!({"private_content":false,"sources":[]})
     );
-    assert_eq!(query(&planes, "unknown").await["private_content"], false);
 }
 
 /// A run's output returns to its head, so a run's read marks the head too,
@@ -556,7 +735,10 @@ async fn content_free_refusals_and_unknown_scopes_are_unmarked() {
 async fn run_marks_reach_their_head_and_its_other_runs() {
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
     let first = run(&planes, "run-one", 2);
-    run(&planes, "run-two", 3);
+    let second = run(&planes, "run-two", 3);
+    let head = first.codemode_head.as_ref().unwrap().scope.as_ref();
+    let first_stamp = first.scope.as_ref().unwrap();
+    let second_stamp = second.scope.as_ref().unwrap();
     reply(
         &planes,
         &first,
@@ -565,7 +747,7 @@ async fn run_marks_reach_their_head_and_its_other_runs() {
     )
     .await;
     assert_eq!(
-        query(&planes, "run-one").await["sources"],
+        query_scopes(&planes, first_stamp, head).await["sources"],
         json!(["desktop_app"])
     );
     assert_eq!(
@@ -573,7 +755,7 @@ async fn run_marks_reach_their_head_and_its_other_runs() {
         json!(["desktop_app"])
     );
     assert_eq!(
-        query(&planes, "run-two").await["sources"],
+        query_scopes(&planes, second_stamp, head).await["sources"],
         json!(["desktop_app"])
     );
     assert_eq!(query(&planes, "unrelated").await["private_content"], false);
@@ -585,7 +767,7 @@ async fn run_marks_reach_their_head_and_its_other_runs() {
     )
     .await;
     assert_eq!(
-        query(&planes, "run-two").await["sources"],
+        query_scopes(&planes, second_stamp, head).await["sources"],
         json!(["person_browser", "desktop_app"])
     );
     // The run keeps its own marks 24 hours; its head keeps them for life.
@@ -597,54 +779,46 @@ async fn run_marks_reach_their_head_and_its_other_runs() {
     assert!(document.1.contains(&"run-one".to_owned()), "{document:?}");
 }
 
-/// Broca names a run's parent even when the run has no Cerebellum route. The
-/// run's marks then reach that parent, and the parent's other runs inherit.
+/// A supervisor-verified link lets a routeless run's marks reach its head,
+/// and the head's other runs inherit those marks.
 #[tokio::test]
-async fn a_routeless_run_marks_the_parent_broca_names() {
+async fn a_routeless_run_marks_its_verified_parent() {
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let head = head_stamp("named-head", FIXTURE_AGENT);
+    let child = program_stamp("routeless-run", FIXTURE_AGENT, &head);
+    let sibling = program_stamp("sibling-run", FIXTURE_AGENT, &head);
     planes
         .private_content
         .mark("routeless-run", Retention::Run, Source::DesktopApp)
         .await;
-    assert_eq!(query(&planes, "named-head").await["private_content"], false);
-    let ask = |scope: &str| {
-        json!({"method":private_content::QUERY,"params":{
-            "scope_ref":scope, "parent_scope_ref":"named-head"
-        }})
-    };
-    let (_, answer) = wire(&planes, facts("broca"), ask("routeless-run")).await;
+    assert_eq!(
+        query_scopes(&planes, &head, None).await["private_content"],
+        false
+    );
+    let answer = query_scopes(&planes, &child, Some(&head)).await;
     assert_eq!(answer["sources"], json!(["desktop_app"]));
     assert_eq!(
-        query(&planes, "named-head").await["sources"],
+        query_scopes(&planes, &head, None).await["sources"],
         json!(["desktop_app"])
     );
-    let (_, sibling) = wire(&planes, facts("broca"), ask("sibling-run")).await;
-    assert_eq!(sibling["sources"], json!(["desktop_app"]));
+    let answer = query_scopes(&planes, &sibling, Some(&head)).await;
+    assert_eq!(answer["sources"], json!(["desktop_app"]));
 }
 
 #[tokio::test]
 async fn linked_parent_marks_a_run_without_a_cerebellum_route() {
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let head = scoped("pasting-head", ScopeKind::Head);
+    let head_stamp = head.scope.as_ref().unwrap();
+    let child = program_stamp("broca-only-run", FIXTURE_AGENT, head_stamp);
     reply(
         &planes,
-        &scoped("pasting-head", ScopeKind::Head),
+        &head,
         ReplyPlane::PersonBrowser,
         json!({"state_text":"private text pasted into program source"}),
     )
     .await;
-    assert_eq!(
-        query(&planes, "broca-only-run").await["private_content"],
-        false
-    );
-    let (ty, answer) = wire(
-        &planes,
-        facts("broca"),
-        json!({"method":private_content::QUERY,"params":{
-            "scope_ref":"broca-only-run", "parent_scope_ref":"pasting-head"
-        }}),
-    )
-    .await;
-    assert_eq!(ty, FrameType::Response);
+    let answer = query_scopes(&planes, &child, Some(head_stamp)).await;
     assert_eq!(
         answer,
         json!({"private_content":true,"sources":["person_browser"]})
@@ -653,14 +827,7 @@ async fn linked_parent_marks_a_run_without_a_cerebellum_route() {
         .private_content
         .mark("broca-only-run", Retention::Run, Source::DesktopApp)
         .await;
-    let (_, answer) = wire(
-        &planes,
-        facts("broca"),
-        json!({"method":private_content::QUERY,"params":{
-            "scope_ref":"broca-only-run", "parent_scope_ref":"pasting-head"
-        }}),
-    )
-    .await;
+    let answer = query_scopes(&planes, &child, Some(head_stamp)).await;
     assert_eq!(answer["sources"], json!(["person_browser", "desktop_app"]));
     assert_eq!(
         query(&planes, "sibling-without-parent").await["private_content"],
@@ -669,26 +836,76 @@ async fn linked_parent_marks_a_run_without_a_cerebellum_route() {
 }
 
 #[tokio::test]
+async fn an_omitted_or_substituted_linked_parent_cannot_receive_marks() {
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let head = head_stamp("actual-head", FIXTURE_AGENT);
+    let substitute = head_stamp("substitute-head", "substitute-agent");
+    let child = program_stamp("routeless-run", FIXTURE_AGENT, &head);
+    let child_tuple = exact_scope(&child);
+    let substitute_tuple = exact_scope(&substitute);
+    let mut supervisor = Supervisor::connect(&planes);
+    planes
+        .private_content
+        .mark(&child.scope_ref, Retention::Run, Source::DesktopApp)
+        .await;
+    planes
+        .private_content
+        .mark(&substitute.scope_ref, Retention::Head, Source::SignedInSite)
+        .await;
+    for parent in [None, Some(&substitute_tuple)] {
+        let answer = supervisor
+            .run(
+                &[(child_tuple.clone(), Some(&child))],
+                query_wire(&planes, &child_tuple, parent),
+            )
+            .await;
+        assert_eq!(
+            answer,
+            json!({"private_content":true,"sources":ALL_SOURCES})
+        );
+        assert_eq!(
+            query_scopes(&planes, &head, None).await["sources"],
+            json!([])
+        );
+        assert_eq!(
+            query_scopes(&planes, &substitute, None).await["sources"],
+            json!(["signed_in_site"]),
+        );
+    }
+    assert_eq!(
+        query_scopes(&planes, &child, Some(&head)).await["sources"],
+        json!(["desktop_app"]),
+    );
+    assert_eq!(
+        query_scopes(&planes, &head, None).await["sources"],
+        json!(["desktop_app"])
+    );
+}
+
+#[tokio::test]
 async fn query_parent_is_optional_but_strictly_validated() {
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let mut supervisor = Supervisor::connect(&planes);
+    let scope = exact_scope(&head_stamp("run", FIXTURE_AGENT));
+    let parent = exact_scope(&head_stamp("head", FIXTURE_AGENT));
     for (params, field, reason) in [
         (
-            json!({"scope_ref":"run","parent_scope_ref":""}),
-            "parent_scope_ref",
+            json!({"scope":scope,"parent_scope":{"owner":parent.owner,"ref":"","scope_epoch":1}}),
+            "parent_scope.ref",
             "empty_value",
         ),
         (
-            json!({"scope_ref":"run","parent_scope_ref":null}),
-            "parent_scope_ref",
+            json!({"scope":scope,"parent_scope":null}),
+            "parent_scope",
             "wrong_type",
         ),
         (
-            json!({"scope_ref":"run","parent_scope_ref":42}),
-            "parent_scope_ref",
+            json!({"scope":scope,"parent_scope":42}),
+            "parent_scope",
             "wrong_type",
         ),
         (
-            json!({"scope_ref":"run","parent_scope_ref":"head","extra":true}),
+            json!({"scope":scope,"parent_scope":parent,"extra":true}),
             "extra",
             "unknown_field",
         ),
@@ -702,6 +919,7 @@ async fn query_parent_is_optional_but_strictly_validated() {
         assert_eq!(answer["outcome"], "invalid_request", "{answer}");
         assert_eq!(answer["detail"]["field"], field, "{answer}");
         assert_eq!(answer["detail"]["reason_code"], reason, "{answer}");
+        supervisor.assert_idle();
     }
 }
 
@@ -805,17 +1023,18 @@ async fn legacy_private_content_mark_answers_for_the_current_prefrontal_session(
         stamp.owner = principal("prefrontal").unwrap();
         let new = facts("prefrontal").with_scope(Some(stamp));
         assert!(new.agent_project_id_attested);
-        let scope_ref = new.scope.as_ref().unwrap().scope_ref.clone();
+        let stamp = new.scope.as_ref().unwrap().clone();
         planes.routes.insert(1, 1, new);
         assert_eq!(
-            query(&planes, &scope_ref).await,
+            query_scopes(&planes, &stamp, None).await,
             json!({"private_content":true,"sources":["person_browser"]})
         );
-        let (ty, answer) = wire(&planes, facts("broca"), json!({
-            "method":private_content::QUERY, "params":{"scope_ref":"new-run","parent_scope_ref":scope_ref},
-        })).await;
-        assert_eq!(ty, FrameType::Response);
-        assert_eq!(answer["private_content"], true);
+        let child = program_stamp("new-run", FIXTURE_AGENT, &stamp);
+        let answer = query_scopes(&planes, &child, Some(&stamp)).await;
+        assert_eq!(
+            answer,
+            json!({"private_content":true,"sources":["person_browser"]})
+        );
         assert_eq!(query(&planes, "different").await["private_content"], false);
         assert_eq!(std::fs::read(scratch.path()).unwrap(), bytes);
         planes.private_content.shut_down_cleanly();
@@ -991,7 +1210,7 @@ async fn a_stuck_write_releases_the_reply_at_its_deadline_and_fails_closed() {
     assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
     assert_eq!(planes.private_content.health(), "unreadable");
     assert_eq!(
-        query(&planes, "unknown").await["sources"],
+        query(&planes, "unmarked-live").await["sources"],
         json!(["person_browser", "desktop_app", "signed_in_site"])
     );
     // The first worker still holds the sole writer permit. A second reply
@@ -1019,7 +1238,10 @@ async fn a_stuck_write_releases_the_reply_at_its_deadline_and_fails_closed() {
             >= std::time::Duration::from_millis(budgets::PRIVATE_CONTENT_WRITE.cap_ms),
         "the second reply waits for the writer permit up to its deadline"
     );
-    assert_eq!(query(&planes, "unknown").await["private_content"], true);
+    assert_eq!(
+        query(&planes, "unmarked-live").await["private_content"],
+        true
+    );
     drop(release);
     tokio::time::resume();
     // Both reply deadlines have already been checked. The disk write can
@@ -1049,7 +1271,10 @@ async fn a_stuck_write_releases_the_reply_at_its_deadline_and_fails_closed() {
         .private_content
         .mark("stuck", Retention::Head, Source::PersonBrowser)
         .await;
-    assert_eq!(query(&planes, "unknown").await["private_content"], false);
+    assert_eq!(
+        query(&planes, "unmarked-live").await["private_content"],
+        false
+    );
     let document: Value = serde_json::from_slice(&std::fs::read(scratch.path()).unwrap()).unwrap();
     assert!(
         document["heads"]["second"].get("desktop_app").is_some(),
@@ -1060,7 +1285,10 @@ async fn a_stuck_write_releases_the_reply_at_its_deadline_and_fails_closed() {
     planes.private_content.shut_down_cleanly();
     let mut reloaded = isolated_test_planes(&Arc::new(HealthState::new()));
     reloaded.private_content = Arc::new(durable_store(scratch.path()));
-    assert_eq!(query(&reloaded, "unknown").await["private_content"], true);
+    assert_eq!(
+        query(&reloaded, "unmarked-live").await["private_content"],
+        true
+    );
 }
 
 const ALL_SOURCES: [&str; 3] = ["person_browser", "desktop_app", "signed_in_site"];
@@ -1084,7 +1312,7 @@ async fn a_corrupt_store_is_never_written_over_and_stays_marked() {
     std::fs::write(scratch.path(), b"not json").unwrap();
     planes.private_content = Arc::new(durable_store(scratch.path()));
     assert_eq!(
-        query(&planes, "unknown").await,
+        query(&planes, "unmarked-live").await,
         json!({"private_content":true,"sources":ALL_SOURCES})
     );
     assert_eq!(planes.private_content.health(), "unreadable");
@@ -1165,7 +1393,10 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
     )
     .await;
     assert_eq!(planes.private_content.health(), "loaded");
-    assert_eq!(query(&planes, "unknown").await["private_content"], false);
+    assert_eq!(
+        query(&planes, "unmarked-live").await["private_content"],
+        false
+    );
     assert_eq!(
         query(&planes, "earlier").await["sources"],
         json!(["person_browser"])
@@ -1259,6 +1490,8 @@ async fn a_version_one_store_is_read_and_rewritten_only_by_a_write() {
 #[tokio::test]
 async fn only_broca_can_query_and_broca_has_no_other_authority() {
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let mut supervisor = Supervisor::connect(&planes);
+    let scope = exact_scope(&head_stamp("live", FIXTURE_AGENT));
     for module in [
         "prefrontal",
         "prefrontal-core",
@@ -1266,13 +1499,15 @@ async fn only_broca_can_query_and_broca_has_no_other_authority() {
         "basal",
         "other",
     ] {
-        let (ty, _) = wire(
+        let (ty, body) = wire(
             &planes,
             facts(module),
-            json!({"method":private_content::QUERY,"params":{"scope_ref":"unknown"}}),
+            json!({"method":private_content::QUERY,"params":{"scope":scope}}),
         )
         .await;
         assert_eq!(ty, FrameType::Error, "{module}");
+        assert_eq!(body["code"], "principal_denied", "{module}: {body}");
+        supervisor.assert_idle();
     }
     let (ty, body) = wire(
         &planes,
@@ -1282,7 +1517,8 @@ async fn only_broca_can_query_and_broca_has_no_other_authority() {
     .await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(body["code"], "principal_denied");
-    assert_eq!(query(&planes, "unknown").await["private_content"], false);
+    supervisor.assert_idle();
+    assert_eq!(query(&planes, "live").await["private_content"], false);
 }
 
 #[tokio::test]
@@ -1332,7 +1568,7 @@ async fn broca_bind_is_management_only_and_queries_do_not_wait_for_browser_work(
         .arrive("conversation".into(), None)
         .acquire()
         .await;
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(2), query(&planes, "unknown"))
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(2), query(&planes, "live"))
         .await
         .unwrap();
     assert_eq!(answer["private_content"], false);
@@ -1396,10 +1632,16 @@ async fn flow_content_stays_in_the_flow_scope() {
     )
     .await;
     assert_eq!(
-        query(&planes, "flow").await["sources"],
+        query_scopes(&planes, flow.scope.as_ref().unwrap(), None).await["sources"],
         json!(["person_browser"])
     );
-    assert_eq!(query(&planes, "other-flow").await["private_content"], false);
+    let mut other = flow.scope.unwrap();
+    other.scope_ref = "other-flow".into();
+    other.attributes.flow_id = Some("other-flow-id".into());
+    assert_eq!(
+        query_scopes(&planes, &other, None).await["private_content"],
+        false
+    );
 }
 
 #[tokio::test]
@@ -1418,7 +1660,7 @@ async fn a_failed_floor_write_fails_closed_without_writing_marks() {
     assert!(!scratch.path().exists());
     assert_eq!(planes.private_content.health(), "unreadable");
     assert_eq!(
-        query(&planes, "unknown").await["sources"],
+        query(&planes, "unmarked-live").await["sources"],
         json!(["person_browser", "desktop_app", "signed_in_site"])
     );
 }
@@ -1432,6 +1674,14 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
     ] {
         let planes = isolated_test_planes(&Arc::new(HealthState::new()));
         let capture_facts = run(&planes, "withheld", 2);
+        let capture = capture_facts.scope.as_ref().unwrap();
+        let head = capture_facts
+            .codemode_head
+            .as_ref()
+            .unwrap()
+            .scope
+            .as_ref()
+            .unwrap();
         planes
             .signed_in
             .record("fixture", "default", "https://example.com")
@@ -1463,52 +1713,83 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
         let delivered: Value = serde_json::from_slice(&rx.recv().await.unwrap().body).unwrap();
         assert!(delivered["image"].get("data_b64").is_none());
         assert_eq!(delivered["image_handle"], handle);
-        assert_eq!(query(&planes, "withheld").await["sources"], json!([source]));
+        assert_eq!(
+            query_scopes(&planes, capture, Some(head)).await["sources"],
+            json!([source])
+        );
         assert_eq!(query(&planes, "head").await["sources"], json!([source]));
 
-        planes.routes.insert(8, 1, facts("broca"));
-        assert!(planes.scopes.control.connect(&tx));
-        let dispatch = handle_route_request(
-            request(
-                8,
-                json!({"method":"image.resolve", "params":{
-                    "scope_ref":"withheld", "handle":handle
-                }}),
-            ),
-            &tx,
+        let resolved = resolve_image(
             &planes,
+            &mut Supervisor::connect(&planes),
+            capture,
+            Some(head),
+            &handle,
+        )
+        .await;
+        assert_pixels(&resolved);
+        assert_eq!(
+            query_scopes(&planes, capture, Some(head)).await["sources"],
+            json!([source])
         );
-        let answer_describes = async {
-            for scope_ref in ["withheld", "head"] {
-                let query = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    (query.header.ty, query.header.channel),
-                    (FrameType::Request, 0)
-                );
-                let request: Value = serde_json::from_slice(&query.body).unwrap();
-                assert_eq!(request["ref"], scope_ref);
-                assert!(planes.scopes.control.deliver(
-                    query.header.corr,
-                    scope_watch::ControlAnswer::Response(json!({
-                        "op":"scope.describe", "status":"live", "scope_epoch":1,
-                        "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
-                        "scope": ScopeStamp::new(
-                            principal("prefrontal").unwrap(), scope_ref, 1, ScopeKind::Head,
-                        ),
-                    }))
-                ));
-            }
-        };
-        let (dispatched, ()) = tokio::join!(dispatch, answer_describes);
-        dispatched.unwrap();
-        let resolved = rx.recv().await.unwrap();
-        assert!(resolved.header.flags.is_binary());
-        assert!(resolved.body.ends_with(b"pixels"));
-        assert_eq!(query(&planes, "withheld").await["sources"], json!([source]));
     }
+}
+
+async fn resolve_image(
+    planes: &Planes,
+    supervisor: &mut Supervisor<'_>,
+    scope: &ScopeStamp,
+    parent: Option<&ScopeStamp>,
+    handle: &str,
+) -> Frame {
+    let scope_tuple = exact_scope(scope);
+    let parent_tuple = parent.map(exact_scope);
+    let mut params = scope_params(&scope_tuple, parent_tuple.as_ref());
+    params["handle"] = json!(handle);
+    supervisor
+        .live(
+            scope,
+            parent,
+            wire_frame(
+                planes,
+                facts("broca"),
+                json!({"method":"image.resolve","params":params}),
+            ),
+        )
+        .await
+}
+
+fn assert_pixels(resolved: &Frame) {
+    assert_eq!(resolved.header.ty, FrameType::Response);
+    assert!(resolved.header.flags.is_binary());
+    let head_len = u32::from_be_bytes(resolved.body[..4].try_into().unwrap()) as usize;
+    let head: Value = serde_json::from_slice(&resolved.body[4..4 + head_len]).unwrap();
+    assert_eq!(head["content_type"], "image/png");
+    assert_eq!(head["length"], 6);
+    assert_eq!(&resolved.body[4 + head_len..], b"pixels");
+}
+
+#[tokio::test]
+async fn a_linked_program_cannot_resolve_a_different_agents_image() {
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let capture = scoped("capture-head", ScopeKind::Head);
+    let head = capture.scope.as_ref().unwrap();
+    let same_agent = program_stamp("local-program", FIXTURE_AGENT, head);
+    let foreign = program_stamp("foreign-program", "other-agent", head);
+    let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
+    crate::image_handles::mint_reply(&planes, &capture, &mut image);
+    let handle = image["image_handle"].as_str().expect("minted handle");
+    let mut supervisor = Supervisor::connect(&planes);
+    assert_pixels(&resolve_image(&planes, &mut supervisor, head, None, handle).await);
+
+    let refused = resolve_image(&planes, &mut supervisor, &foreign, Some(head), handle).await;
+    assert_eq!(refused.header.ty, FrameType::Response);
+    assert!(!refused.header.flags.is_binary());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.body).unwrap(),
+        json!({"outcome":"image_unavailable","context":null,"session":null,"detail":{"field":"handle"}}),
+    );
+    assert_pixels(&resolve_image(&planes, &mut supervisor, &same_agent, Some(head), handle).await);
 }
 
 #[tokio::test]
@@ -1644,7 +1925,7 @@ async fn a_crash_after_successful_writes_still_answers_marked() {
     // No shutdown: the process died.
     planes.private_content = Arc::new(durable_store(scratch.path()));
     assert_eq!(
-        query(&planes, "unknown").await["sources"],
+        query(&planes, "unmarked-live").await["sources"],
         json!(ALL_SOURCES)
     );
     let day_later = wall_clock_ms() + 24 * 60 * 60 * 1000 + 1;
@@ -1683,7 +1964,10 @@ async fn a_clean_shutdown_removes_the_marker_and_answers_normally() {
     planes.private_content = Arc::new(durable_store(scratch.path()));
     assert!(marker(&scratch).exists(), "the new process wrote its own");
     assert_eq!(planes.private_content.health(), "loaded");
-    assert_eq!(query(&planes, "unknown").await["private_content"], false);
+    assert_eq!(
+        query(&planes, "unmarked-live").await["private_content"],
+        false
+    );
     assert_eq!(
         query(&planes, "written").await["sources"],
         json!(["person_browser"])
@@ -1700,7 +1984,7 @@ async fn a_marker_that_cannot_be_written_fails_closed() {
     planes.private_content = Arc::new(durable_store(scratch.path()));
     assert_eq!(planes.private_content.health(), "unreadable");
     assert_eq!(
-        query(&planes, "unknown").await["sources"],
+        query(&planes, "unmarked-live").await["sources"],
         json!(ALL_SOURCES)
     );
 }

@@ -13,7 +13,10 @@ use crate::{
         route::{CatalogOpener, OpenedRoute},
     },
     agent_data::waiting::{decode, Unread, Waiting},
-    private_content_marks_tests::query as wire_query,
+    private_content_marks_tests::{
+        bind_tool_scope, exact_scope, head_stamp, program_stamp, query_scopes, query_wire,
+        Supervisor,
+    },
     HealthState,
 };
 use std::{
@@ -21,10 +24,7 @@ use std::{
     pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use subc_protocol::{
-    scope::{ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp},
-    Principal, RouteTarget,
-};
+use subc_protocol::{scope::ScopeStamp, Principal};
 
 const AGENT: &str = "agent_0000000000000042";
 const OTHER: &str = "agent_0000000000000099";
@@ -130,32 +130,10 @@ impl CatalogReadRoute for Route {
     }
 }
 
-fn principal(module: &str) -> Principal {
-    Principal::Reserved {
-        module_id: module.into(),
-    }
-}
-
-fn bound(scope: &str, owner: &str, agent: Option<&str>, parent: Option<&str>) -> AcceptedBindFacts {
-    let kind = if parent.is_some() {
-        ScopeKind::Ephemeral
-    } else {
-        ScopeKind::Head
-    };
-    AcceptedBindFacts::from_bind(
-        &subc_protocol::BindIdentity::new("test", scope),
-        Some(principal(owner)),
-        None,
-        None,
-        &RouteTarget::ToolProvider {
-            module_id: "cerebellum".into(),
-        },
-    )
-    .with_scope(Some(
-        ScopeStamp::new(principal(owner), scope, 1, kind)
-            .with_attributes(ScopeAttributes::new().with_agent_id(agent.map(Into::into)))
-            .with_parent(parent.map(|parent| ScopeParent::new(principal(owner), parent, 1))),
-    ))
+fn bind_head(planes: &Planes, channel: u16, scope: &str, agent: &str) -> ScopeStamp {
+    let stamp = head_stamp(scope, agent);
+    planes.routes.insert(channel, 1, bind_tool_scope(&stamp));
+    stamp
 }
 
 fn wired(entorhinal: &Arc<Entorhinal>) -> Planes {
@@ -172,10 +150,11 @@ fn text(reply: &Value) -> String {
 async fn a_waiting_agent_is_private_even_with_no_flags_here() {
     let entorhinal = Entorhinal::answering(|agent| Ok(pending(agent)));
     let planes = wired(&entorhinal);
-    planes
-        .routes
-        .insert(2, 1, bound("moved", "prefrontal", Some(AGENT), None));
-    assert_eq!(text(&wire_query(&planes, "moved").await), ALL_SOURCES);
+    let moved = bind_head(&planes, 2, "moved", AGENT);
+    assert_eq!(
+        text(&query_scopes(&planes, &moved, None).await),
+        ALL_SOURCES
+    );
     assert_eq!(entorhinal.asked_about(), [AGENT]);
     assert_eq!(entorhinal.opens.load(Ordering::SeqCst), 1);
 }
@@ -190,13 +169,9 @@ async fn an_agent_not_waiting_is_cleared_whatever_other_agents_wait_for() {
         })
     });
     let planes = wired(&entorhinal);
-    planes
-        .routes
-        .insert(2, 1, bound("here", "prefrontal", Some(AGENT), None));
-    planes
-        .routes
-        .insert(3, 1, bound("elsewhere", "prefrontal", Some(OTHER), None));
-    assert_eq!(text(&wire_query(&planes, "here").await), UNMARKED);
+    let here = bind_head(&planes, 2, "here", AGENT);
+    bind_head(&planes, 3, "elsewhere", OTHER);
+    assert_eq!(text(&query_scopes(&planes, &here, None).await), UNMARKED);
     assert_eq!(entorhinal.asked_about(), [AGENT]);
 }
 
@@ -204,10 +179,8 @@ async fn an_agent_not_waiting_is_cleared_whatever_other_agents_wait_for() {
 async fn an_answer_for_another_agent_does_not_clear() {
     let entorhinal = Entorhinal::answering(|_| Ok(settled(OTHER)));
     let planes = wired(&entorhinal);
-    planes
-        .routes
-        .insert(2, 1, bound("here", "prefrontal", Some(AGENT), None));
-    assert_eq!(text(&wire_query(&planes, "here").await), ALL_SOURCES);
+    let here = bind_head(&planes, 2, "here", AGENT);
+    assert_eq!(text(&query_scopes(&planes, &here, None).await), ALL_SOURCES);
     assert_eq!(entorhinal.asked_about(), [AGENT]);
 }
 
@@ -231,11 +204,9 @@ async fn refusals_failures_and_malformed_answers_are_private() {
         let shown = format!("{answer:?}");
         let entorhinal = Entorhinal::answering(move |_| answer.clone());
         let planes = wired(&entorhinal);
-        planes
-            .routes
-            .insert(2, 1, bound("here", "prefrontal", Some(AGENT), None));
+        let here = bind_head(&planes, 2, "here", AGENT);
         assert_eq!(
-            text(&wire_query(&planes, "here").await),
+            text(&query_scopes(&planes, &here, None).await),
             ALL_SOURCES,
             "{shown}"
         );
@@ -247,10 +218,8 @@ async fn refusals_failures_and_malformed_answers_are_private() {
 async fn a_route_that_cannot_open_is_private() {
     let entorhinal = Entorhinal::unreachable();
     let planes = wired(&entorhinal);
-    planes
-        .routes
-        .insert(2, 1, bound("here", "prefrontal", Some(AGENT), None));
-    assert_eq!(text(&wire_query(&planes, "here").await), ALL_SOURCES);
+    let here = bind_head(&planes, 2, "here", AGENT);
+    assert_eq!(text(&query_scopes(&planes, &here, None).await), ALL_SOURCES);
     assert_eq!(entorhinal.opens.load(Ordering::SeqCst), 1);
     assert!(entorhinal.calls().is_empty());
 }
@@ -261,11 +230,15 @@ async fn a_silent_route_answers_private_within_the_query_budget() {
         Box::pin(std::future::pending::<Result<Value, CallError>>())
     }));
     let planes = wired(&entorhinal);
-    planes
-        .routes
-        .insert(2, 1, bound("here", "prefrontal", Some(AGENT), None));
+    let here = bind_head(&planes, 2, "here", AGENT);
+    let tuple = exact_scope(&here);
+    let describes = [(tuple.clone(), Some(&here))];
+    let mut supervisor = Supervisor::connect(&planes);
     let started = Instant::now();
-    assert_eq!(text(&wire_query(&planes, "here").await), ALL_SOURCES);
+    let reply = supervisor
+        .run(&describes, query_wire(&planes, &tuple, None))
+        .await;
+    assert_eq!(text(&reply), ALL_SOURCES);
     let spent = started.elapsed();
     assert!(
         spent >= Duration::from_millis(900) && spent < Duration::from_secs(1),
@@ -276,7 +249,7 @@ async fn a_silent_route_answers_private_within_the_query_budget() {
     let reply = crate::call_context::CALL_DEADLINE
         .scope(
             started + Duration::from_millis(100),
-            wire_query(&planes, "here"),
+            supervisor.run(&describes, query_wire(&planes, &tuple, None)),
         )
         .await;
     assert_eq!(text(&reply), ALL_SOURCES);
@@ -285,6 +258,7 @@ async fn a_silent_route_answers_private_within_the_query_budget() {
         spent >= Duration::from_millis(100) && spent < Duration::from_millis(150),
         "{spent:?}"
     );
+    assert_eq!(entorhinal.asked_about(), [AGENT, AGENT]);
 }
 
 #[tokio::test]
@@ -295,16 +269,16 @@ async fn an_agent_that_cannot_be_resolved_is_private_without_asking_entorhinal()
         Duration::from_secs(1),
         Duration::from_millis(5),
     ));
-    // No route names the scope's agent, and nobody answers the describe.
-    planes
-        .routes
-        .insert(2, 1, bound("stale", "prefrontal", None, None));
-    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
-    assert!(planes.scopes.control.connect(&tx));
-    assert_eq!(text(&wire_query(&planes, "stale").await), ALL_SOURCES);
-    let request = serde_json::from_slice::<Value>(&rx.recv().await.unwrap().body).unwrap();
-    assert_eq!(request["op"], "scope.describe");
-    assert_eq!(request["owner"]["module_id"], "prefrontal");
+    // A cached route names the agent, but the supervisor never answers.
+    let stale = bind_head(&planes, 2, "stale", AGENT);
+    let tuple = exact_scope(&stale);
+    let mut supervisor = Supervisor::connect(&planes);
+    let (reply, _) = tokio::join!(
+        query_wire(&planes, &tuple, None),
+        supervisor.describe(&tuple)
+    );
+    assert_eq!(text(&reply), ALL_SOURCES);
+    supervisor.assert_idle();
     assert!(entorhinal.calls().is_empty());
 }
 
@@ -312,41 +286,73 @@ async fn an_agent_that_cannot_be_resolved_is_private_without_asking_entorhinal()
 async fn a_described_scope_without_an_agent_is_private_without_asking_entorhinal() {
     let entorhinal = Entorhinal::answering(|agent| Ok(settled(agent)));
     let planes = wired(&entorhinal);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
-    assert!(planes.scopes.control.connect(&tx));
-    let lookup = wire_query(&planes, "stale");
-    let answer = async {
-        let frame = rx.recv().await.unwrap();
-        let stamp = bound("stale", "prefrontal", None, None).scope.unwrap();
-        planes.scopes.control.deliver(frame.header.corr, crate::scope_watch::ControlAnswer::Response(json!({"op":"scope.describe","status":"live","owner_synced":true,"owner_configured":true,"daemon_incarnation":"test-daemon","scope_epoch":1,"scope":stamp})));
-    };
-    let (reply, ()) = tokio::join!(lookup, answer);
+    let mut stale = head_stamp("stale", AGENT);
+    stale.attributes.agent_id = None;
+    let reply = query_scopes(&planes, &stale, None).await;
     assert_eq!(text(&reply), ALL_SOURCES);
     assert!(entorhinal.calls().is_empty());
 }
 
 #[tokio::test]
-async fn contradictory_bindings_are_private_without_asking_anyone() {
-    for second in [
-        bound("shared", "prefrontal", Some(OTHER), None),
-        bound("shared", "basal", Some(AGENT), None),
-        bound("shared", "basal", None, None),
-    ] {
-        let entorhinal = Entorhinal::answering(|agent| Ok(settled(agent)));
-        let planes = wired(&entorhinal);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
-        assert!(planes.scopes.control.connect(&tx));
-        planes
-            .routes
-            .insert(2, 1, bound("shared", "prefrontal", Some(AGENT), None));
-        planes.routes.insert(3, 1, second);
-        assert_eq!(text(&wire_query(&planes, "shared").await), ALL_SOURCES);
-        assert!(entorhinal.calls().is_empty());
-        assert!(
-            rx.try_recv().is_err(),
-            "an ambiguous binding is not described"
-        );
-    }
+async fn contradictory_bindings_for_one_exact_tuple_stay_private() {
+    let entorhinal = Entorhinal::answering(|agent| Ok(settled(agent)));
+    let planes = wired(&entorhinal);
+    let first = bind_head(&planes, 2, "shared", AGENT);
+    bind_head(&planes, 3, "shared", OTHER);
+    assert_eq!(
+        text(&query_scopes(&planes, &first, None).await),
+        ALL_SOURCES
+    );
+    assert!(entorhinal.calls().is_empty());
+}
+
+#[tokio::test]
+async fn the_same_ref_and_epoch_under_another_owner_do_not_make_a_tuple_ambiguous() {
+    let entorhinal = Entorhinal::answering(|agent| {
+        Ok(if agent == AGENT {
+            settled(agent)
+        } else {
+            pending(agent)
+        })
+    });
+    let planes = wired(&entorhinal);
+    let first = bind_head(&planes, 2, "shared", AGENT);
+    let mut second = head_stamp("shared", OTHER);
+    second.owner = Principal::Reserved {
+        module_id: "basal".into(),
+    };
+    planes.routes.insert(3, 1, bind_tool_scope(&second));
+    assert_eq!(text(&query_scopes(&planes, &first, None).await), UNMARKED);
+    assert_eq!(entorhinal.asked_about(), [AGENT]);
+}
+
+#[tokio::test]
+async fn a_new_epoch_for_the_same_ref_cannot_answer_for_the_old_session() {
+    let entorhinal = Entorhinal::answering(|agent| Ok(settled(agent)));
+    let planes = wired(&entorhinal);
+    let old = bind_head(&planes, 2, "reused", AGENT);
+    let mut current = head_stamp("reused", OTHER);
+    current.scope_epoch = 2;
+    let old_tuple = exact_scope(&old);
+    let current_tuple = exact_scope(&current);
+    let mut supervisor = Supervisor::connect(&planes);
+    let refused = supervisor
+        .run(
+            &[(old_tuple.clone(), Some(&current))],
+            query_wire(&planes, &old_tuple, None),
+        )
+        .await;
+    assert_eq!(text(&refused), ALL_SOURCES);
+    assert!(entorhinal.calls().is_empty());
+
+    let accepted = supervisor
+        .run(
+            &[(current_tuple.clone(), Some(&current))],
+            query_wire(&planes, &current_tuple, None),
+        )
+        .await;
+    assert_eq!(text(&accepted), UNMARKED);
+    assert_eq!(entorhinal.asked_about(), [OTHER]);
 }
 
 #[tokio::test]
@@ -367,11 +373,9 @@ async fn flags_imported_while_the_query_waits_are_in_its_answer() {
         })
     }));
     planes.agent_data.set_waiting_route(entorhinal.clone());
-    planes
-        .routes
-        .insert(2, 1, bound("moved", "prefrontal", Some(AGENT), None));
+    let moved = bind_head(&planes, 2, "moved", AGENT);
     assert_eq!(
-        text(&wire_query(&planes, "moved").await),
+        text(&query_scopes(&planes, &moved, None).await),
         r#"{"private_content":true,"sources":["desktop_app"]}"#
     );
     assert_eq!(entorhinal.asked_about(), [AGENT]);
@@ -387,15 +391,13 @@ async fn every_agent_in_the_parent_union_is_asked_about() {
         })
     });
     let planes = wired(&entorhinal);
-    planes.routes.insert(
-        2,
-        1,
-        bound("run", "prefrontal", Some(AGENT), Some("parent")),
+    let parent = bind_head(&planes, 3, "parent", OTHER);
+    let child = program_stamp("run", AGENT, &parent);
+    planes.routes.insert(2, 1, bind_tool_scope(&child));
+    assert_eq!(
+        text(&query_scopes(&planes, &child, Some(&parent)).await),
+        ALL_SOURCES
     );
-    planes
-        .routes
-        .insert(3, 1, bound("parent", "prefrontal", Some(OTHER), None));
-    assert_eq!(text(&wire_query(&planes, "run").await), ALL_SOURCES);
     assert_eq!(entorhinal.asked_about(), [AGENT, OTHER]);
     assert_eq!(entorhinal.opens.load(Ordering::SeqCst), 1);
 }
@@ -404,27 +406,21 @@ async fn every_agent_in_the_parent_union_is_asked_about() {
 async fn one_request_per_distinct_agent_over_one_route() {
     let entorhinal = Entorhinal::answering(|agent| Ok(settled(agent)));
     let planes = wired(&entorhinal);
-    planes.routes.insert(
-        2,
-        1,
-        bound("run", "prefrontal", Some(AGENT), Some("parent")),
+    let parent = bind_head(&planes, 3, "parent", AGENT);
+    let child = program_stamp("run", AGENT, &parent);
+    let sibling = program_stamp("sibling", OTHER, &parent);
+    planes.routes.insert(2, 1, bind_tool_scope(&child));
+    planes.routes.insert(4, 1, bind_tool_scope(&sibling));
+    planes.routes.insert(5, 1, bind_tool_scope(&sibling));
+    assert_eq!(
+        text(&query_scopes(&planes, &child, Some(&parent)).await),
+        UNMARKED
     );
-    planes
-        .routes
-        .insert(3, 1, bound("parent", "prefrontal", Some(AGENT), None));
-    planes.routes.insert(
-        4,
-        1,
-        bound("sibling", "prefrontal", Some(OTHER), Some("parent")),
-    );
-    planes.routes.insert(
-        5,
-        1,
-        bound("sibling", "prefrontal", Some(OTHER), Some("parent")),
-    );
-    assert_eq!(text(&wire_query(&planes, "run").await), UNMARKED);
     assert_eq!(entorhinal.asked_about(), [AGENT]);
-    assert_eq!(text(&wire_query(&planes, "sibling").await), UNMARKED);
+    assert_eq!(
+        text(&query_scopes(&planes, &sibling, Some(&parent)).await),
+        UNMARKED
+    );
     assert_eq!(entorhinal.asked_about(), [AGENT, OTHER, AGENT]);
     assert_eq!(entorhinal.opens.load(Ordering::SeqCst), 2);
 }
@@ -433,10 +429,8 @@ async fn one_request_per_distinct_agent_over_one_route() {
 async fn a_durable_participant_without_its_route_answers_private() {
     let mut planes = Planes::new(Arc::new(HealthState::new()));
     planes.agent_data = Arc::new(crate::agent_data::Participant::unwired_for_test());
-    planes
-        .routes
-        .insert(2, 1, bound("here", "prefrontal", Some(AGENT), None));
-    assert_eq!(text(&wire_query(&planes, "here").await), ALL_SOURCES);
+    let here = bind_head(&planes, 2, "here", AGENT);
+    assert_eq!(text(&query_scopes(&planes, &here, None).await), ALL_SOURCES);
 }
 
 #[test]
