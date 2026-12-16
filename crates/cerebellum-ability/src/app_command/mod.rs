@@ -1,4 +1,23 @@
-//! Host-owned command metadata. The registry does not grant or execute commands.
+//! Host-owned command metadata and argument decoders. Neither grants nor executes commands.
+
+mod draft;
+mod draft_error;
+
+pub use draft::MailDraft;
+pub use draft_error::{DraftError, DraftReason};
+
+/// A checked argument value selected by the host registry.
+pub enum CommandArgs {
+    MailCreateDraft(MailDraft),
+}
+
+/// Decode the original request bytes with the registry-selected argument rules.
+/// Decoding does not confer authority to execute the command.
+pub fn decode(command: AppCommand, raw: &[u8]) -> Result<CommandArgs, DraftError> {
+    match command.spec().decoder() {
+        AppCommand::MailCreateDraft => draft::decode(raw).map(CommandArgs::MailCreateDraft),
+    }
+}
 
 /// A command recognized by the host's closed registry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
