@@ -1,7 +1,9 @@
 //! Own the Automatic deadline from discovery through the DevTools pipe handshake.
 
 use super::{map_readiness_error, PlatformReleasedChild, ProductionLaunchJournal, SharedRollback};
+pub(super) use crate::browser_choice::attempt::Refusal;
 use crate::browser_choice::{
+    attempt::LaunchAttempt,
     resolution::{ResolutionBudget, ResolutionFailure, ResolutionWorkers},
     BrowserProduct,
 };
@@ -13,7 +15,7 @@ use crate::browser_launch::{
     LaunchJournalPort, PlatformLaunchError, ReleasedAttestedBrowser, VerifiedExecutableIdentity,
 };
 use crate::browser_launch_readiness::{
-    complete_pipe_handshake_until, AttestedReadinessError, FailedLaunchRollback, HandshakeClock,
+    complete_pipe_handshake_until, AttestedReadinessError, FailedLaunchRollback,
     LaunchReadinessError, ReadinessCleanupStage, ReadyAttestedBrowser, UnixCdpPipe,
 };
 use crate::browser_session::{BrowserSessionTerminalOutcome, CleanupStage};
@@ -22,47 +24,16 @@ use serde_json::{json, Value};
 use std::cell::Cell;
 use std::os::fd::RawFd;
 use std::path::Path;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 mod native;
 
 #[cfg(test)]
 mod tests;
-
-const CANCELLATION_INTERVAL: Duration = Duration::from_millis(10);
-
-#[derive(Clone, Copy)]
-pub(super) enum Refusal {
-    Cancelled,
-    NotInstalled,
-    Unverified,
-    LateMismatch,
-}
-
-impl Refusal {
-    pub(super) fn as_json(self) -> Value {
-        match self {
-            Self::Cancelled => json!({"outcome": "launch_cancelled"}),
-            Self::NotInstalled => json!({"outcome": "executable_missing"}),
-            Self::Unverified => {
-                json!({"outcome": "identity_unverifiable", "reason_code": "executable_probe_failed"})
-            }
-            Self::LateMismatch => {
-                json!({"outcome": "identity_unverifiable", "reason_code": "final_image_mismatch_undisclosed"})
-            }
-        }
-    }
-}
-
-impl From<ResolutionFailure> for Refusal {
-    fn from(error: ResolutionFailure) -> Self {
-        match error {
-            ResolutionFailure::NotInstalled => Self::NotInstalled,
-            ResolutionFailure::Unverified | ResolutionFailure::Expired => Self::Unverified,
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct ChildFds {
@@ -116,8 +87,7 @@ pub(crate) struct Hooks {
 type TestProfileObserver = dyn Fn(bool, &Path, &Path, &str) + Send + Sync;
 
 pub(super) struct Attempt<'a> {
-    deadline: Instant,
-    cancelled: &'a dyn Fn() -> bool,
+    policy: LaunchAttempt<'a>,
     #[cfg(test)]
     hooks: Option<&'a Hooks>,
 }
@@ -128,47 +98,20 @@ impl<'a> Attempt<'a> {
         cancelled: &'a dyn Fn() -> bool,
         #[cfg(test)] hooks: Option<&'a Hooks>,
     ) -> Self {
-        let duration = Duration::from_millis(
-            config
-                .launch_handshake_deadline_ms
-                .min(crate::budgets::BROWSER_LAUNCH_MS),
-        );
-        let now = Instant::now();
-        #[cfg(test)]
-        let now = hooks
-            .and_then(|hooks| hooks.now.as_ref())
-            .map_or(now, |clock| clock());
         Self {
-            deadline: now + duration,
-            cancelled,
+            policy: LaunchAttempt::new(
+                config,
+                cancelled,
+                #[cfg(test)]
+                hooks.and_then(|hooks| hooks.now.as_deref()),
+            ),
             #[cfg(test)]
             hooks,
         }
     }
 
-    fn now(&self) -> Instant {
-        #[cfg(test)]
-        if let Some(clock) = self.hooks.and_then(|hooks| hooks.now.as_ref()) {
-            return clock();
-        }
-        Instant::now()
-    }
-
-    fn budget(&self) -> ResolutionBudget {
-        ResolutionBudget::until(self.deadline)
-    }
-
-    fn remaining(&self) -> Result<Duration, Refusal> {
-        if (self.cancelled)() {
-            return Err(Refusal::Cancelled);
-        }
-        self.budget()
-            .remaining_at(self.now(), Duration::MAX)
-            .ok_or(Refusal::Unverified)
-    }
-
     pub(super) fn check(&self) -> Result<(), Value> {
-        self.remaining().map(drop).map_err(Refusal::as_json)
+        self.policy.check().map_err(Refusal::as_json)
     }
 
     #[cfg(target_os = "macos")]
@@ -196,7 +139,7 @@ impl<'a> Attempt<'a> {
         let directory = CrashReportDirectory::create_bounded(
             query,
             EXCLUSION_CHECK_DEADLINE,
-            Some(self.deadline),
+            Some(self.policy.deadline()),
         );
         // Expiry or cancellation while the tool was running has the same
         // launch outcome as at the other pre-spawn checks, even on an error.
@@ -208,40 +151,17 @@ impl<'a> Attempt<'a> {
         &self,
         product: BrowserProduct,
     ) -> Result<Box<dyn VerifiedLauncher>, Value> {
-        self.check()?;
-        let (reply, result) = mpsc::channel();
         #[cfg(test)]
         let fake = self.hooks.and_then(|hooks| hooks.resolve.clone());
-        let started = ResolutionWorkers::shared().start(
-            product,
-            self.budget(),
-            move |product, budget| {
+        self.policy
+            .resolve(move |budget| {
                 #[cfg(test)]
                 if let Some(resolve) = fake {
                     return resolve(product, budget);
                 }
                 native::resolve(product, budget)
-            },
-            move |outcome| {
-                let _ = reply.send(outcome);
-            },
-        );
-        self.check()?;
-        started.map_err(|error| Refusal::from(error).as_json())?;
-        loop {
-            let remaining = self.remaining().map_err(Refusal::as_json)?;
-            match result.recv_timeout(remaining.min(CANCELLATION_INTERVAL)) {
-                Ok(result) => {
-                    self.check()?;
-                    return result.map_err(|error| Refusal::from(error).as_json());
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.check()?;
-                    return Err(Refusal::Unverified.as_json());
-                }
-            }
-        }
+            })
+            .map_err(Refusal::as_json)
     }
 
     #[cfg(test)]
@@ -258,19 +178,19 @@ impl<'a> Attempt<'a> {
     }
 
     fn verify_install(&self, executable: &dyn VerifiedLauncher) -> Result<(), Refusal> {
-        let verified = executable.verify_install(self.budget());
-        self.remaining()?;
+        let verified = executable.verify_install(self.policy.budget());
+        self.policy.check()?;
         verified.map_err(|()| Refusal::LateMismatch)
     }
 
     fn before_creation(&self, executable: &dyn VerifiedLauncher) -> Result<(), Refusal> {
-        self.remaining()?;
+        self.policy.check()?;
         self.verify_install(executable)?;
         #[cfg(test)]
         if let Some(gate) = self.hooks.and_then(|hooks| hooks.before_creation.as_ref()) {
             gate();
         }
-        self.remaining().map(drop)
+        self.policy.check()
     }
 }
 
@@ -330,7 +250,8 @@ impl Attempt<'_> {
         // Keep the child barred through journal work and the final check of
         // the selected install. No resolver runs again after preflight.
         let pre_release = self
-            .remaining()
+            .policy
+            .check()
             .and_then(|_| self.verify_install(executable));
         if let Err(refusal) = pre_release {
             child.terminate_and_reap().map_err(|_| reap_failure())?;
@@ -343,16 +264,16 @@ impl Attempt<'_> {
             observed_executable_identity_chain: attestation.executable_identity_chain.clone(),
             attestation,
             process,
-            released_at: self.now(),
+            released_at: self.policy.now(),
         };
 
         match complete_pipe_handshake_until(
             released,
             pipe,
-            self.deadline,
-            &mut AttemptClock(self),
+            self.policy.deadline(),
+            &mut self.policy.handshake_clock(),
             rollback,
-            self.cancelled,
+            &|| self.policy.cancelled(),
         ) {
             Ok(ready) => Ok(ready),
             Err(LaunchReadinessError::Cancelled) => Err(settle_cancelled_or_unreleased(
@@ -420,18 +341,6 @@ fn settle_cancelled_or_unreleased(
     refusal.as_json()
 }
 
-struct AttemptClock<'a>(&'a Attempt<'a>);
-
-impl HandshakeClock for AttemptClock<'_> {
-    fn now(&mut self) -> Instant {
-        self.0.now()
-    }
-
-    fn sleep(&mut self, duration: Duration) {
-        std::thread::sleep(duration)
-    }
-}
-
 struct GuardedLauncher<'a> {
     executable: &'a dyn VerifiedLauncher,
     fds: ChildFds,
@@ -454,9 +363,9 @@ impl<'a> BarredProcessLauncher for GuardedLauncher<'a> {
         }
         let child = self
             .executable
-            .spawn_barred(request, self.fds, self.attempt.budget())
+            .spawn_barred(request, self.fds, self.attempt.policy.budget())
             .map_err(|error| {
-                if let Err(refusal) = self.attempt.remaining() {
+                if let Err(refusal) = self.attempt.policy.check() {
                     self.refusal.set(Some(refusal));
                 }
                 self.spawn_failure.set(Some(error));
@@ -484,9 +393,9 @@ impl BarredLaunchProcess for GuardedChild<'_> {
     }
 
     fn executed_image_identity(&self) -> Result<ExecutableIdentityChain, PlatformLaunchError> {
-        let verified = self.attempt.remaining().and_then(|_| {
-            let verified = self.child.verify_first_image(self.attempt.budget());
-            self.attempt.remaining()?;
+        let verified = self.attempt.policy.check().and_then(|_| {
+            let verified = self.child.verify_first_image(self.attempt.policy.budget());
+            self.attempt.policy.check()?;
             verified.map_err(|()| Refusal::LateMismatch)
         });
         verified.map_err(|refusal| {

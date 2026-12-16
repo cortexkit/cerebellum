@@ -1,5 +1,11 @@
 //! Select the agent browser separately from its timing and the runtime surface.
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, windows_agent_browser_reviewed)
+))]
+pub(crate) mod attempt;
 pub(crate) mod detection;
 pub(crate) mod launch;
 #[cfg(target_os = "linux")]
