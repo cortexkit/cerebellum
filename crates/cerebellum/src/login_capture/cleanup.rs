@@ -11,7 +11,9 @@
 //! - positive evidence shows this module made it: a retained launch intent
 //!   names exactly that directory for the attempt `capture-<id>` (see
 //!   [`ScratchEvidence::recorded_captures`]), or this same process created it
-//!   and its identity is unchanged since;
+//!   and its identity is unchanged since. When this process created a
+//!   directory at that path and the one there now has a different identity,
+//!   it is kept whatever the journal says;
 //! - positive evidence shows no browser uses it: every process of this user
 //!   was read and none names the directory, and Chrome's lock inside it does
 //!   not name a live browser. These are the readings launch recovery uses
@@ -149,16 +151,22 @@ pub(super) fn checked_cleanup(inputs: &Inputs, root: &Path) -> CleanupReport {
         _ => BTreeSet::new(),
     };
     for candidate in candidates {
-        let made_here = inputs
+        let created_as = inputs
             .created
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&candidate.path)
-            == Some(&candidate.identity);
-        let outcome = if recorded.contains(&candidate.attempt) || made_here {
-            remove_if_unused(inputs, root, &root_identity, &candidate)
-        } else {
-            Err(Kept::Unrecorded)
+            .copied();
+        let outcome = match created_as {
+            // This process created a directory at this path and it is no
+            // longer that one: a journal record naming the path cannot
+            // vouch for whatever replaced it.
+            Some(identity) if identity != candidate.identity => Err(Kept::Changed),
+            Some(_) => remove_if_unused(inputs, root, &root_identity, &candidate),
+            None if recorded.contains(&candidate.attempt) => {
+                remove_if_unused(inputs, root, &root_identity, &candidate)
+            }
+            None => Err(Kept::Unrecorded),
         };
         match outcome {
             Ok(()) => {

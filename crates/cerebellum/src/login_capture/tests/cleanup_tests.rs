@@ -577,3 +577,80 @@ fn the_fake_journal_answers_only_named_attempts() {
         BTreeSet::from([STALE_ATTEMPT.to_string()])
     );
 }
+
+/// Leave one profile behind with a failed close, so this process remembers
+/// the identity it created, and return it with the attempt id its intent
+/// would carry.
+async fn retained_profile(fixture: &Fixture) -> (PathBuf, String) {
+    fixture
+        .module
+        .set_launcher(Arc::new(RetainingLauncher(Arc::clone(&fixture.launcher))));
+    fixture.launcher.script.lock().unwrap().close_fails = true;
+    let (outcome, _) = capture(fixture, &ollama(), allow()).await;
+    assert_ne!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+    fixture.launcher.script.lock().unwrap().close_fails = false;
+    let retained = fixture.launcher.placements.lock().unwrap()[0]
+        .profile_directory()
+        .to_path_buf();
+    let name = retained.file_name().unwrap().to_str().unwrap();
+    let attempt = format!("capture-{}", name.strip_prefix("profile-").unwrap());
+    (retained, attempt)
+}
+
+/// A directory this process created, replaced by another before the next
+/// cleanup starts, is kept even though the journal records an intent for
+/// its path: the identity this process saw at creation no longer matches.
+/// Both the moved original and the replacement survive and no browser
+/// starts. Without the swap, the same record lets the cleanup remove it.
+#[tokio::test]
+async fn a_replaced_directory_is_kept_despite_a_matching_record() {
+    let tree = Tree::new();
+    let fixture = host_fixture(&tree);
+    let (retained, attempt) = retained_profile(&fixture).await;
+    std::fs::write(retained.join(MARKER), b"synthetic").unwrap();
+    let moved = tree.base.join("moved-original");
+    std::fs::rename(&retained, &moved).unwrap();
+    Tree::directory(&retained);
+    set_recorded(&fixture, &[&attempt]);
+
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply, residue_reply(&retained));
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 1);
+    assert!(retained.join(MARKER).exists());
+    assert!(moved.join(MARKER).exists());
+    fixture.module.sweep_at_startup();
+    assert!(retained.join(MARKER).exists());
+    assert_eq!(use_reads(&fixture), Vec::<PathBuf>::new());
+
+    let unswapped = Tree::new();
+    let fixture = host_fixture(&unswapped);
+    let (retained, attempt) = retained_profile(&fixture).await;
+    set_recorded(&fixture, &[&attempt]);
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+    assert!(!retained.exists());
+    assert_eq!(unswapped.entries(), Vec::<PathBuf>::new());
+}
+
+/// Profile directories are created exclusively: whatever is already at the
+/// path, a directory or a symbolic link, makes creation fail and is left as
+/// it was.
+#[test]
+fn profile_directory_creation_never_adopts_an_existing_path() {
+    let tree = Tree::new();
+    let existing = tree.profile(STALE_PROFILE);
+    let error = HostFs.create_profile_dir(&existing).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert!(existing.join(MARKER).exists());
+
+    let victim = Tree::directory(&tree.base.join("victim"));
+    let link = tree.root.join("profile-18f3a2b4c5d6e7f8-1a2b-4");
+    symlink(&victim, &link).unwrap();
+    assert!(HostFs.create_profile_dir(&link).is_err());
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(victim.join(MARKER).exists());
+    assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 1);
+}
