@@ -238,6 +238,10 @@ jobs:
           }
           $consumer = 'platform::windows::launch::daemon::native_policy::windows_daemon_policy_refuses_mapped_image_before_resume'
           $supervisor = 'windows_daemon_policy_fixture_supervisor'
+          $expected = @(Get-Content .github/windows-executed-cases.txt | Where-Object { $_ -cmatch '^launch-policy ' })
+          if ($expected.Count -ne 2 -or $expected -cnotcontains "launch-policy $consumer" -or $expected -cnotcontains "launch-policy $supervisor") {
+            throw 'The launch-policy inventory must name the supervisor and its exact consumer test'
+          }
           $env:CK_TEST_DAEMON_POLICY_CONSUMER_EXE = Test-Executable 'cerebellum-computer' 'lib' 'cerebellum_computer' @('--lib')
           $fixture = Test-Executable 'cerebellum-windows' 'test' 'native_daemon_policy' @('--test', 'native_daemon_policy')
           $out = @(& $fixture $supervisor --exact --ignored --show-output --format=pretty --test-threads=1)

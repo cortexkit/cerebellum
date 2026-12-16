@@ -39,11 +39,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        // Keep the copied test executable outside the build tree and do not
-        // consult the operator's settings or use their temporary directory.
-        let system = cerebellum_windows::windows_system_directory().unwrap();
-        let parent = system.ancestors().last().unwrap().join("tmp");
-        fs::create_dir_all(&parent).unwrap();
+        let parent = fs::canonicalize(env::temp_dir()).unwrap();
         let unique = u128::from_le_bytes(connection_file::generate_daemon_id().unwrap());
         let path = parent.join(format!("ck-native-daemon-policy-{unique:032x}"));
         assert!(!path.exists(), "require a fresh fixture directory");
