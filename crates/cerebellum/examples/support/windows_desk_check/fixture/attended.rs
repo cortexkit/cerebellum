@@ -6,8 +6,10 @@ use super::{
     TranslateMessage, WindowClass,
 };
 use crate::input_cues::{
-    frame_at, seconds_left, sole_frame, Cue, CLASS, FRAME_TITLES, MANUAL, MODE,
+    check_owned_window, frame_at, seconds_left, sole_frame, Cue, FRAME_FAILURE, FRAME_TITLES,
+    MANUAL, MODE,
 };
+use cerebellum_windows::{desktop_window_numbers, window_owner};
 use std::{
     cell::{Cell, RefCell},
     env, io,
@@ -19,6 +21,7 @@ use std::{
 
 const QUERY: usize = 0;
 const COUNTDOWN_TIMER: usize = 1;
+const CLASS: &str = "CerebellumAttendedInputFixture";
 
 #[derive(Clone, Copy)]
 struct Channel {
@@ -60,27 +63,22 @@ impl Window {
         )?;
         let deadline = Instant::now() + timeout;
         loop {
-            let windows = child.windows()?;
-            if let Some(number) = sole_frame(
-                windows
-                    .iter()
-                    .map(|w| (w.number, w.class.as_str(), w.title.as_str())),
-            ) {
+            if child.wait_for(Duration::ZERO)?.is_some() || Instant::now() >= deadline {
+                return Err(FRAME_FAILURE.into());
+            }
+            let candidates =
+                desktop_window_numbers().map_err(|_| io::Error::other(FRAME_FAILURE))?;
+            let owned_visible = candidates
+                .into_iter()
+                .filter(|&number| check_owned_window(number, child.pid(), raw_owner, visible));
+            if let Some(number) = sole_frame(owned_visible)? {
                 let mut window = Self {
                     child,
                     channel,
                     number,
                 };
-                window.clicked()?; // Confirm the initial cue was applied, not just the title.
+                window.clicked()?; // Require the fixture's acknowledgement of its initial cue.
                 return Ok(window);
-            }
-            if !windows.is_empty()
-                || child.wait_for(Duration::ZERO)?.is_some()
-                || Instant::now() >= deadline
-            {
-                return Err(
-                    "UI failure: the attended fixture did not display one Input test window".into(),
-                );
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -106,15 +104,12 @@ impl Window {
 
     fn request(&mut self, command: usize) -> io::Result<usize> {
         if self.child.wait_for(Duration::ZERO)?.is_some()
-            || !super::window_identity_facts(self.number).is_ok_and(|window| {
-                window.pid == self.pid()
-                    && window.class == CLASS
-                    && FRAME_TITLES == [window.title.as_str()]
-                    && window.visible_style
+            || !check_owned_window(self.number, self.pid(), raw_owner, |number| {
+                visible(number) && has_fixture_class(number)
             })
         {
             return Err(io::Error::other(
-                "UI failure: the retained fixture no longer owns the Input test window",
+                "UI failure: the retained child no longer owns the attended fixture window",
             ));
         }
         let mut result = 0;
@@ -135,10 +130,30 @@ impl Window {
             Ok(result)
         } else {
             Err(io::Error::other(
-                "UI failure: the owned Input test window could not confirm the cue",
+                "UI failure: the attended fixture did not confirm the cue",
             ))
         }
     }
+}
+
+fn raw_owner(number: u32) -> Option<(u32, u32)> {
+    window_owner(number).ok()
+}
+
+fn visible(number: u32) -> bool {
+    // SAFETY: this queries the window's visibility style, not its contents.
+    unsafe { IsWindowVisible(number as Hwnd) != 0 }
+}
+
+fn has_fixture_class(number: u32) -> bool {
+    let mut name = [0; 257];
+    // SAFETY: the UTF-16 output buffer is writable for the supplied length.
+    let len = unsafe { GetClassNameW(number as Hwnd, name.as_mut_ptr(), name.len() as i32) };
+    len > 0
+        && name[..len as usize]
+            .iter()
+            .copied()
+            .eq(CLASS.encode_utf16())
 }
 
 pub(in super::super) fn helper() -> i32 {
@@ -485,6 +500,7 @@ unsafe extern "system" {
     fn SetWindowPos(window: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn SendMessageW(window: Hwnd, message: u32, w: usize, l: isize) -> isize;
     fn IsWindowVisible(window: Hwnd) -> i32;
+    fn GetClassNameW(window: Hwnd, class: *mut u16, max: i32) -> i32;
     fn RedrawWindow(window: Hwnd, rect: *const [i32; 4], region: Handle, flags: u32) -> i32;
     fn SetTimer(
         window: Hwnd,

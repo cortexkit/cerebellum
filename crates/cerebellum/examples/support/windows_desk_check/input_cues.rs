@@ -1,15 +1,29 @@
-use std::time::Duration;
+use std::{io, time::Duration};
 
 pub(super) const MODE: &str = "--fixture-input-attended";
-pub(super) const CLASS: &str = "CerebellumAttendedInputFixture";
 pub(super) const FRAME_TITLES: &[&str] = &["Input test"];
 pub(super) const MANUAL: Duration = Duration::from_secs(12);
+pub(super) const FRAME_FAILURE: &str =
+    "UI failure: expected exactly one owned attended fixture window";
 
-pub(super) fn sole_frame<'a>(
-    mut windows: impl Iterator<Item = (u32, &'a str, &'a str)>,
-) -> Option<u32> {
-    let (number, class, title) = windows.next()?;
-    (class == CLASS && FRAME_TITLES == [title] && windows.next().is_none()).then_some(number)
+pub(super) fn sole_frame(mut owned_visible: impl Iterator<Item = u32>) -> io::Result<Option<u32>> {
+    let first = owned_visible.next();
+    if owned_visible.next().is_some() {
+        return Err(io::Error::other(FRAME_FAILURE));
+    }
+    Ok(first)
+}
+
+pub(super) fn check_owned_window(
+    number: u32,
+    pid: u32,
+    mut owner: impl FnMut(u32) -> Option<(u32, u32)>,
+    check: impl FnOnce(u32) -> bool,
+) -> bool {
+    let Some(identity) = owner(number).filter(|(candidate_pid, _)| *candidate_pid == pid) else {
+        return false;
+    };
+    check(number) && owner(number) == Some(identity)
 }
 
 pub(super) fn frame_at([left, top, right, bottom]: [i32; 4], dpi: i32) -> Option<[i32; 4]> {
@@ -111,23 +125,39 @@ mod tests {
     #[test]
     fn windows_desk_attended_requires_one_short_titled_frame() {
         // The two old captions are identical in the space available on the scaled desktop.
-        let legacy = [
-            (41, "CerebellumDeskFixture", "CK Desk Fixture A"),
-            (42, "CerebellumDeskFixture", "CK Desk Fixture B"),
-        ];
-        assert_eq!(&legacy[0].2[..11], &legacy[1].2[..11]);
-        assert_eq!(sole_frame(legacy.into_iter()), None);
+        let legacy = ["CK Desk Fixture A", "CK Desk Fixture B"];
+        assert_eq!(&legacy[0][..11], &legacy[1][..11]);
+        let created_numbers = |titles: &[&str]| 41..(41 + titles.len() as u32);
+        assert!(sole_frame(created_numbers(&legacy)).is_err());
         assert_eq!(FRAME_TITLES, &["Input test"]);
-        assert_eq!(
-            sole_frame([(41, CLASS, "Input test"), legacy[1]].into_iter()),
-            None
-        );
-        assert_eq!(
-            sole_frame([(41, CLASS, "Input test")].into_iter()),
-            Some(41)
-        );
+        assert_eq!(sole_frame(created_numbers(FRAME_TITLES)).unwrap(), Some(41));
+        assert_eq!(sole_frame(std::iter::empty()).unwrap(), None);
         assert_eq!(MODE, "--fixture-input-attended");
         assert_eq!(frame_at([0, 0, 1024, 728], 144), Some([152, 180, 720, 367]));
+    }
+
+    #[test]
+    fn windows_desk_attended_only_inspects_candidates_after_owner_check() {
+        let mut inspected = Vec::new();
+        let candidates = [41, 42, 43].into_iter().filter(|&number| {
+            let mut owners = match number {
+                41 => [Some((8, 1)), None], // Unrelated process.
+                42 => [Some((7, 2)), Some((7, 2))],
+                _ => [Some((7, 3)), Some((8, 3))], // Reused during the check.
+            }
+            .into_iter();
+            check_owned_window(
+                number,
+                7,
+                |_| owners.next().flatten(),
+                |number| {
+                    inspected.push(number);
+                    true
+                },
+            )
+        });
+        assert_eq!(sole_frame(candidates).unwrap(), Some(42));
+        assert_eq!(inspected, [42, 43]);
     }
 
     #[test]
