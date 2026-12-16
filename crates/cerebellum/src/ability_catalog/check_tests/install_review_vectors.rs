@@ -24,14 +24,15 @@ fn package(widened: bool) -> Published {
     let mut manifest = fs::read(folder.join("ck.json")).unwrap();
     let mut ck: Value = serde_json::from_slice(&manifest).unwrap();
     assert_eq!(ck["name"], NAME);
-    assert_eq!(ck["version"], "1.0.0");
+    assert_eq!(ck["version"], "1.1.0");
+    assert_eq!(ck["body"]["ability"]["namespace"], "install_check");
     let mut members = Vec::new();
     for member in ck["files"].as_array_mut().unwrap() {
         let path = member["path"].as_str().unwrap().to_owned();
         let mut bytes = fs::read(folder.join(&path)).unwrap();
         if widened && path == "ability.json" {
             let mut ability: Value = serde_json::from_slice(&bytes).unwrap();
-            ability["version"] = json!("1.0.1");
+            ability["version"] = json!("1.1.1");
             ability["reach"]["sites"]
                 .as_array_mut()
                 .unwrap()
@@ -43,10 +44,10 @@ fn package(widened: bool) -> Published {
         members.push((path, bytes));
     }
     if widened {
-        ck["version"] = json!("1.0.1");
+        ck["version"] = json!("1.1.1");
         manifest = json_file(&ck);
     }
-    // Keep the 1.0.0 manifest and members byte-for-byte; only the widened
+    // Keep the actual manifest and members byte-for-byte; only the widened
     // package needs an updated inventory.
     let mut archive = Vec::new();
     append_ustar(&mut archive, "ck.json", &manifest);
