@@ -6,7 +6,7 @@
 //! the wall clock can be set forward or back at any time, and an answer's wall
 //! stamp only orders answers and shows the person a time.
 
-use super::{AgentGrant, AgentGrantStoreError, AgentGrants, WebsiteClock};
+use super::{AgentGrant, AgentGrantStoreError, AgentGrants};
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 #[cfg(not(test))]
 use cerebellum_core::clock::MonotonicClock;
@@ -274,7 +274,7 @@ impl AgentGrants {
     /// gives the desk no access to the grants. Outside tests the planes hand
     /// their own lease clock to the desk directly.
     #[cfg(test)]
-    pub(crate) fn website_clock(&self) -> Option<Arc<WebsiteClock>> {
+    pub(crate) fn website_clock(&self) -> Option<Arc<super::WebsiteClock>> {
         self.lease_clock.clone()
     }
 
