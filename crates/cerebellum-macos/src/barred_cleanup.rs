@@ -15,11 +15,12 @@
 //! launcher reaps the target that PID cannot be reused, so a guardian still
 //! alive after that reap could signal an unrelated process that took it.
 //!
-//! A command that runs out of time is a failure. It never means the target
-//! did not start or that either child was reaped. A child it gave up on while
-//! still provably the launcher's own and unreaped is handed to the late
-//! collector in `late_reap`, which from then on is its only waiter; the
-//! command itself never waits or signals again.
+//! A command that runs out of time, or whose kill of the target is refused,
+//! is a failure. It never means the target did not start or that either child
+//! was reaped. A child it gave up on while still provably the launcher's own
+//! and unreaped is handed to the late collector in `late_reap`, which from
+//! then on is its only waiter; the command itself never waits or signals
+//! again.
 //!
 //! The decisions here make no system calls of their own, so their tests run on
 //! every host with each call scripted; `launch` supplies the real calls on
@@ -132,7 +133,8 @@ pub(crate) trait TargetCalls: Clock {
     /// Hand the target alone to the late collector, which becomes its only
     /// waiter. Made at most once per command, only once no live guardian can
     /// signal the target any more, and only after a reap attempt found the
-    /// target still unreaped.
+    /// target still unreaped: when the reap budget ran out, or right after a
+    /// refused kill.
     fn defer_target_reap(&mut self);
 }
 
@@ -298,7 +300,10 @@ fn contain_stalled_guardian(calls: &mut impl GuardedCalls, deadline: Instant) {
 /// no live guardian can signal any more.
 ///
 /// A refused signal leaves the target possibly suspended for good, so it gets
-/// one non-blocking reap and no wait, and the refusal is still reported.
+/// one non-blocking reap and no wait, and the refusal is still reported. If
+/// that reap finds the target still unreaped, it is still the launcher's own
+/// child, so it goes to the late collector rather than being left with no
+/// waiter. An interrupted or failed reap proves nothing and hands nothing off.
 fn kill_and_reap_target(
     calls: &mut impl TargetCalls,
     deadline: Instant,
@@ -306,7 +311,9 @@ fn kill_and_reap_target(
     match calls.kill_target() {
         Ok(()) => reap_target_by(calls, deadline),
         Err(kind) => {
-            let _ = calls.try_reap_target();
+            if calls.try_reap_target() == Ok(false) {
+                calls.defer_target_reap();
+            }
             Err(ProcessControlError::Signal(kind))
         }
     }

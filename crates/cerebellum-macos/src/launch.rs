@@ -835,9 +835,10 @@ fn waitpid_nohang(pid: c_int) -> Result<Option<c_int>, io::ErrorKind> {
 
 /// Give the late collector sole responsibility for reaping this launcher's own
 /// child, or pair of children, that a bounded cleanup gave up on. The cleanup
-/// has already failed and reports so whether or not the hand-off succeeds.
+/// has already failed and reports so either way. The collector was started
+/// before the launch that created the child, so the hand-off cannot fail.
 fn hand_off_late(child: LateChild) {
-    let _ = crate::late_reap::hand_off(child, try_reap_pid);
+    let _ = crate::late_reap::hand_off(child);
 }
 
 /// Spawn an executable suspended before its first user-space instruction.
@@ -1064,6 +1065,14 @@ fn spawn_barred_impl(
         .map(|entry| entry.as_ptr().cast_mut())
         .collect();
     envp.push(std::ptr::null_mut());
+
+    // Any child this launch creates may later be handed to the late collector,
+    // and that hand-off must not be able to fail. So the collector's thread is
+    // started before anything native is allocated. A launch that cannot start
+    // it creates nothing and fails as a fork the system refused would, and
+    // the next launch tries again.
+    crate::late_reap::ensure_launcher_collector(try_reap_pid)
+        .map_err(|error| SpawnError::Fork(error.kind()))?;
 
     prepare_fork_handlers();
 
@@ -1661,6 +1670,12 @@ mod tests {
 
     use super::*;
     use crate::barred_cleanup::{poll_by, BARRED_CLEANUP_BUDGET};
+    use crate::late_reap::{await_late_reap, take_hand_offs, HandOff, LATE_REAP_INTERVAL};
+
+    /// How long a test waits for the late collector to report a reap. Far
+    /// longer than a killed child takes to exit plus one collector round, so
+    /// it only ends a test whose collector is stuck.
+    const LATE_REAP_WATCHDOG: Duration = Duration::from_secs(10);
 
     /// A copy of this test binary under `/tmp`, to hand to `spawn_barred` and
     /// its variants instead of `std::env::current_exe()`.
@@ -2766,14 +2781,35 @@ mod tests {
             .release()
             .expect("release exact generation");
         let generation = released.generation();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
         let started = Instant::now();
+        let reaper = std::thread::spawn(move || {
+            // Hand-offs are recorded per thread, so these are exactly the
+            // ones this reap made.
+            let _ = take_hand_offs();
+            let result = released.reap_exited();
+            let _ = sender.send((result, take_hand_offs()));
+        });
+        let outcome = receiver.recv_timeout(RELEASED_CHILD_CLEANUP_BUDGET + Duration::from_secs(3));
+        let elapsed = started.elapsed();
+        if outcome.is_err() {
+            // A reap that overran its budget may still be polling the target.
+            // Kill the target only while this fixture's exact generation still
+            // holds the PID, and never wait for the stuck thread.
+            let _ = terminate_exact_generation(generation);
+        }
+        let (result, hand_offs) = outcome.expect("the reap returned within its budget");
+        reaper.join().expect("join the reap thread");
 
         assert_eq!(
-            released.reap_exited(),
+            result,
             Err(ProcessControlError::Reap(io::ErrorKind::TimedOut))
         );
-
-        let elapsed = started.elapsed();
+        let [(hand_off, LateChild::Alone(handed))] = hand_offs[..] else {
+            panic!("expected the target alone to be handed off: {hand_offs:?}");
+        };
+        assert_eq!(handed, generation.pid as c_int);
         assert!(
             elapsed >= RELEASED_CHILD_CLEANUP_BUDGET
                 && elapsed < RELEASED_CHILD_CLEANUP_BUDGET + Duration::from_secs(3),
@@ -2789,12 +2825,13 @@ mod tests {
             Ok(TerminationOutcome::Signalled)
         );
         // The collector is now the target's only waiter, so the test waits for
-        // its report rather than for the target itself.
+        // the report tied to this hand-off rather than for the target itself.
+        // That report is the proof of the reap: a later wait on the PID could
+        // meet a new process that has reused it.
         assert!(
-            crate::late_reap::await_late_reap(generation.pid as c_int, Duration::from_secs(10)),
+            await_late_reap(hand_off, generation.pid as c_int, LATE_REAP_WATCHDOG),
             "the late collector did not reap the killed target"
         );
-        assert_reaped_by_launcher(generation.pid);
     }
 
     #[test]
@@ -2859,20 +2896,26 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let started = Instant::now();
         let commander = std::thread::spawn(move || {
-            let _ = sender.send(command(child));
+            // Hand-offs are recorded per thread, so these are exactly the
+            // ones this command made.
+            let _ = take_hand_offs();
+            let result = command(child);
+            let _ = sender.send((result, take_hand_offs()));
         });
         let result = receiver.recv_timeout(BARRED_CLEANUP_BUDGET + Duration::from_secs(3));
         let elapsed = started.elapsed();
         if matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
             // A broken command can still be waiting on the stopped child.
-            // A slow sender alone isn't evidence the PID still belongs to it.
-            if process_start_time(guardian as u32) == ProcessStartTime::Started(guardian_start) {
-                let _ = send_sigkill(guardian);
-            }
+            // A slow sender alone isn't evidence the PID still belongs to it,
+            // so only the guardian's exact generation is killed.
+            let _ = terminate_exact_generation(ProcessGeneration {
+                pid: guardian as u32,
+                start_time_micros: guardian_start,
+            });
         }
         // A timed-out command may still be blocked even after the rescue
         // attempt. Never wait for its thread to prove it missed the deadline.
-        let result = result.expect("the command returned within its budget");
+        let (result, hand_offs) = result.expect("the command returned within its budget");
         commander.join().expect("join the command thread");
 
         assert_eq!(
@@ -2890,8 +2933,31 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotFound
         );
-        assert_reaped_by_launcher(guardian as u32);
-        assert_reaped_by_launcher(target);
+        assert_reaped_directly_or_late(&[guardian, target as c_int], &hand_offs);
+    }
+
+    /// Confirm the launcher reaped each of `pids`: either the command did so
+    /// itself, or it handed the PID to the late collector in `hand_offs` and
+    /// the collector reported reaping it.
+    ///
+    /// A handed-off PID belongs to the collector, so the test awaits the report
+    /// tied to that hand-off and never waits for the PID itself, which could
+    /// take the status the collector is waiting for. A PID nothing handed off
+    /// has no other waiter, so one non-blocking wait must find nothing left.
+    fn assert_reaped_directly_or_late(pids: &[c_int], hand_offs: &[(HandOff, LateChild)]) {
+        for &pid in pids {
+            let deferred = hand_offs.iter().find(|(_, child)| match *child {
+                LateChild::Alone(held) => held == pid,
+                LateChild::Pair { guardian, target } => guardian == pid || target == pid,
+            });
+            match deferred {
+                Some(&(hand_off, _)) => assert!(
+                    await_late_reap(hand_off, pid, LATE_REAP_WATCHDOG),
+                    "the late collector did not reap {pid} from {hand_offs:?}"
+                ),
+                None => assert_reaped_by_launcher(pid as u32),
+            }
+        }
     }
 
     #[test]
@@ -2904,6 +2970,84 @@ mod tests {
     #[test]
     fn a_stopped_guardian_cannot_hold_a_termination_past_its_budget() {
         assert_a_stopped_guardian_cannot_hold("stalled-terminate", BarredChild::terminate_and_reap);
+    }
+
+    /// A guardian and target handed off together are real, unreaped children
+    /// of the launcher, and the collector reaps each once, reporting each
+    /// against this hand-off. The test never waits for either PID itself.
+    #[test]
+    fn a_handed_off_pair_of_real_children_is_reaped_once_each_by_the_collector() {
+        let _serial = serialize_launch_fixtures();
+        let mut child = spawn_shell("exec /bin/sleep 30");
+        let guardian = child.guardian_pid;
+        let target = child.generation().pid as c_int;
+        // Takes the command pipe, so dropping the handle commands nothing.
+        let mut calls = child.guarded_calls();
+        drop(child);
+        let _ = take_hand_offs();
+
+        // Both children are still running: the guardian waits on its pipe and
+        // the target is suspended.
+        calls.defer_pair_reap();
+        let hand_offs = take_hand_offs();
+        let [(hand_off, handed)] = hand_offs[..] else {
+            panic!("expected one hand-off: {hand_offs:?}");
+        };
+        assert_eq!(handed, LateChild::Pair { guardian, target });
+
+        // With its pipe closed the guardian kills the target and exits, so
+        // both exit only after the hand-off.
+        calls.close_command();
+        drop(calls);
+
+        assert!(
+            await_late_reap(hand_off, guardian, LATE_REAP_WATCHDOG),
+            "the collector did not report reaping the guardian"
+        );
+        assert!(
+            await_late_reap(hand_off, target, LATE_REAP_WATCHDOG),
+            "the collector did not report reaping the target"
+        );
+        // Each PID was reaped once: a few more rounds bring no second report.
+        for pid in [guardian, target] {
+            assert!(
+                !await_late_reap(hand_off, pid, 3 * LATE_REAP_INTERVAL),
+                "{pid} was reported reaped twice"
+            );
+        }
+    }
+
+    /// A launch whose late collector cannot be started fails before it
+    /// allocates anything native, and the next launch starts normally.
+    #[test]
+    fn a_launch_whose_late_collector_cannot_start_creates_nothing_and_the_next_retries() {
+        let _serial = serialize_launch_fixtures();
+        // Descriptor numbers far past any process's table: a launch that got
+        // as far as duplicating them, its first native allocation, fails there.
+        let unopened = 1 << 20;
+        let attempt = || {
+            spawn_barred(
+                Path::new("/bin/sh"),
+                &[OsString::from("-c"), OsString::from("exit 0")],
+                &[],
+                unopened,
+                unopened + 1,
+            )
+            .map(drop)
+        };
+
+        crate::late_reap::refuse_collector_start_on_this_thread(true);
+        let refused = attempt();
+        crate::late_reap::refuse_collector_start_on_this_thread(false);
+        assert_eq!(refused, Err(SpawnError::Fork(io::ErrorKind::WouldBlock)));
+
+        // The same launch with the collector available reaches the descriptor
+        // duplication, so the refusal came before it.
+        assert!(matches!(attempt(), Err(SpawnError::DuplicateDescriptor(_))));
+
+        spawn_shell("exit 0")
+            .terminate_and_reap()
+            .expect("the next launch starts and is cleaned up");
     }
 
     #[test]

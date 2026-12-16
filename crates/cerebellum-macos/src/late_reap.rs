@@ -1,9 +1,10 @@
 //! The late collector: the one remaining waiter for the launcher's own
-//! children whose bounded cleanup ran out of time before it could reap them.
+//! children whose bounded cleanup ran out of time, or could not signal them,
+//! before it could reap them.
 //!
 //! A cleanup that gives up must not keep its caller waiting, but a child it
 //! leaves unreaped stays a zombie for the life of the process once it exits,
-//! because nothing else waits for it. So a cleanup that times out after seeing
+//! because nothing else waits for it. So a cleanup that gives up after seeing
 //! one of its direct children still unreaped hands that child here, and this
 //! collector becomes the only thing that waits for it. The collector never
 //! signals or resumes anything and never reports back: the cleanup has
@@ -18,11 +19,19 @@
 //! `ECHILD`, nothing proves the guardian is gone, so the pair is dropped and
 //! the target is never waited for.
 //!
-//! One thread, started on the first hand-off, serves every child through one
-//! channel. With nothing outstanding it blocks on that channel and sets no
-//! timer. Otherwise it looks at every outstanding child once per round with
-//! one `waitpid(pid, WNOHANG)` on that exact PID, so a child that never exits
-//! costs one call per round and cannot hold up the others.
+//! A hand-off must not be able to fail, or the child it carries would be left
+//! with no waiter at all. So the launcher starts the collector's thread before
+//! it creates its first child, and refuses to launch while that thread cannot
+//! start (`ensure_launcher_collector`). The thread then runs for the rest of
+//! the process, and a hand-off only appends to the collector's queue under a
+//! short lock and wakes the thread: nothing in it can fail or wait.
+//!
+//! One thread serves every child. With nothing outstanding it sleeps on the
+//! queue's condition variable and sets no timer. Otherwise it looks at every
+//! outstanding child once per round with one `waitpid(pid, WNOHANG)` on that
+//! exact PID, so a child that never exits costs one call per round and cannot
+//! hold up the others. The waits, and the report of each reap, are made with
+//! the queue unlocked.
 //!
 //! The ordering decisions make no system calls of their own, so their tests
 //! run on every host with each wait scripted; `launch` supplies the real wait
@@ -31,8 +40,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_int;
 use std::io;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The pause between two rounds over the outstanding children. A child that
@@ -66,6 +74,13 @@ impl LateChild {
     }
 }
 
+/// One accepted hand-off, numbered in the order a collector accepted them.
+///
+/// Each report of a reap names the hand-off it belongs to, so it cannot be
+/// mistaken for the reap of an earlier child that held the same PID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HandOff(u64);
+
 /// One wait for one exact PID: `waitpid(pid, WNOHANG)`. `Ok(Some(status))`
 /// when it reaped the child, `Ok(None)` while the child has not exited.
 pub(crate) trait LateWait {
@@ -78,29 +93,42 @@ impl<F: FnMut(c_int) -> Result<Option<c_int>, io::ErrorKind>> LateWait for F {
     }
 }
 
-/// The children outstanding with the collector, each held as the PIDs still
-/// to reap, in the order they must be reaped.
+/// One outstanding hand-off: the PIDs still to reap, in the order they must
+/// be reaped.
+#[derive(Debug)]
+struct Record {
+    hand_off: HandOff,
+    order: VecDeque<c_int>,
+}
+
+/// The children outstanding with the collector.
 #[derive(Debug, Default)]
 pub(crate) struct LateReaper {
-    outstanding: Vec<VecDeque<c_int>>,
+    outstanding: Vec<Record>,
 }
 
 impl LateReaper {
-    /// Take over waiting for `child`, reporting whether it was accepted.
+    /// Take over waiting for `child`, accepted as `hand_off`, reporting
+    /// whether it was admitted.
     ///
     /// Refused, and never waited for, when it does not name distinct positive
     /// PIDs or names a PID already outstanding. A PID already outstanding is
     /// waited for by its first record; a second record would be a second
     /// waiter, which could take a status that belongs to the first.
-    pub(crate) fn admit(&mut self, child: LateChild) -> bool {
+    pub(crate) fn admit(&mut self, hand_off: HandOff, child: LateChild) -> bool {
         let Some(order) = child.reap_order() else {
             return false;
         };
-        let held = |pid: &c_int| self.outstanding.iter().flatten().any(|held| held == pid);
+        let held = |pid: &c_int| {
+            self.outstanding
+                .iter()
+                .flat_map(|record| &record.order)
+                .any(|held| held == pid)
+        };
         if order.iter().any(held) {
             return false;
         }
-        self.outstanding.push(order);
+        self.outstanding.push(Record { hand_off, order });
         true
     }
 
@@ -115,16 +143,20 @@ impl LateReaper {
     /// two waits per record. A child that has not exited, or whose wait was
     /// interrupted, stays for the next round. A wait that fails outright drops
     /// the whole record unwaited, target included. `reaped` hears each PID the
-    /// round reaped.
-    pub(crate) fn sweep(&mut self, wait: &mut impl LateWait, mut reaped: impl FnMut(c_int)) {
-        self.outstanding.retain_mut(|order| loop {
-            let Some(&pid) = order.front() else {
+    /// round reaped, with the hand-off it came in.
+    pub(crate) fn sweep(
+        &mut self,
+        wait: &mut impl LateWait,
+        mut reaped: impl FnMut(HandOff, c_int),
+    ) {
+        self.outstanding.retain_mut(|record| loop {
+            let Some(&pid) = record.order.front() else {
                 return false;
             };
             match wait.try_reap(pid) {
                 Ok(Some(_status)) => {
-                    reaped(pid);
-                    order.pop_front();
+                    reaped(record.hand_off, pid);
+                    record.order.pop_front();
                 }
                 Ok(None) | Err(io::ErrorKind::Interrupted) => return true,
                 Err(_) => return false,
@@ -133,138 +165,248 @@ impl LateReaper {
     }
 }
 
-/// Start a collector on a thread of its own and return the sending end of its
-/// one channel. `wait` makes its exact-PID waits, `interval` paces its rounds
-/// and `reaped` hears each PID it reaps.
-///
-/// The thread ends once every sender is gone and nothing is outstanding.
-pub(crate) fn start(
-    wait: impl LateWait + Send + 'static,
-    interval: Duration,
-    reaped: impl FnMut(c_int) + Send + 'static,
-) -> io::Result<Sender<LateChild>> {
-    let (sender, receiver) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("cerebellum-late-reap".to_owned())
-        .spawn(move || serve(receiver, wait, interval, reaped))?;
-    Ok(sender)
+/// Hand-offs published to a collector and not yet taken up by its thread.
+#[derive(Debug)]
+struct Inbox {
+    /// The number the next accepted hand-off gets.
+    next: u64,
+    pending: VecDeque<(HandOff, LateChild)>,
 }
 
-fn serve(
-    receiver: Receiver<LateChild>,
-    mut wait: impl LateWait,
-    interval: Duration,
-    mut reaped: impl FnMut(c_int),
-) {
-    let mut reaper = LateReaper::default();
-    // When the next round is due, or `None` while nothing is outstanding, so an
-    // idle collector blocks on its channel with no timer.
-    let mut next_round: Option<Instant> = None;
-    loop {
-        let received = match next_round {
-            None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            Some(due) => receiver.recv_timeout(due.saturating_duration_since(Instant::now())),
-        };
-        match received {
-            Ok(child) => {
-                if reaper.admit(child) && next_round.is_none() {
-                    next_round = Some(Instant::now() + interval);
+/// A collector's queue and the condition its thread sleeps on.
+///
+/// Publishing holds the lock only to append one entry, so it never waits for
+/// the collector's thread and cannot fail. A queue whose lock was poisoned is
+/// still used: every change to it is a single push or drain, so a panic
+/// elsewhere cannot have left it half-changed.
+#[derive(Debug)]
+pub(crate) struct Collector {
+    inbox: Mutex<Inbox>,
+    arrived: Condvar,
+}
+
+impl Collector {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inbox: Mutex::new(Inbox {
+                next: 0,
+                pending: VecDeque::new(),
+            }),
+            arrived: Condvar::new(),
+        }
+    }
+
+    /// Publish `child` to this collector's thread and report the hand-off it
+    /// became, or `None` for a child that does not name distinct positive
+    /// PIDs, which is never waited for.
+    ///
+    /// A published child is never dropped: if no thread serves this
+    /// collector yet, the first one started takes it up. The thread still
+    /// refuses a child naming a PID it already waits for, as
+    /// `LateReaper::admit` explains.
+    pub(crate) fn publish(&self, child: LateChild) -> Option<HandOff> {
+        child.reap_order()?;
+        let mut inbox = self.lock();
+        let hand_off = HandOff(inbox.next);
+        inbox.next = inbox.next.wrapping_add(1);
+        inbox.pending.push_back((hand_off, child));
+        drop(inbox);
+        self.arrived.notify_one();
+        Some(hand_off)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inbox> {
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Serve this collector's hand-offs for the rest of the process.
+    fn serve(
+        &self,
+        mut wait: impl LateWait,
+        interval: Duration,
+        mut reaped: impl FnMut(HandOff, c_int),
+    ) {
+        let mut reaper = LateReaper::default();
+        // When the next round is due, or `None` while nothing is outstanding,
+        // so an idle collector sleeps until a hand-off arrives, with no timer.
+        let mut next_round: Option<Instant> = None;
+        loop {
+            let mut inbox = self.lock();
+            loop {
+                for (hand_off, child) in inbox.pending.drain(..) {
+                    if reaper.admit(hand_off, child) && next_round.is_none() {
+                        next_round = Some(Instant::now() + interval);
+                    }
                 }
                 // A steady stream of hand-offs must not postpone a round that
-                // is already due.
-                if next_round.is_none_or(|due| Instant::now() < due) {
-                    continue;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                // No more hand-offs can arrive: serve what is outstanding, then
-                // end.
+                // is already due, so the deadline is checked after every wake.
                 let Some(due) = next_round else {
-                    return;
+                    inbox = self
+                        .arrived
+                        .wait(inbox)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
                 };
-                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                let now = Instant::now();
+                if now >= due {
+                    break;
+                }
+                inbox = self
+                    .arrived
+                    .wait_timeout(inbox, due - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
+            // The waits and their reports run with the queue unlocked, so a
+            // slow wait or a report that hands off another child never holds
+            // up, or deadlocks with, a cleanup publishing to this queue.
+            drop(inbox);
+            reaper.sweep(&mut wait, &mut reaped);
+            next_round = (!reaper.is_empty()).then(|| Instant::now() + interval);
         }
-        reaper.sweep(&mut wait, &mut reaped);
-        next_round = (!reaper.is_empty()).then(|| Instant::now() + interval);
     }
 }
 
-/// The launcher's one collector, started by the first hand-off.
-static COLLECTOR: Mutex<Option<Sender<LateChild>>> = Mutex::new(None);
+/// Start the thread that serves `collector` for the rest of the process.
+/// `wait` makes its exact-PID waits, `interval` paces its rounds and `reaped`
+/// hears each PID it reaps, with the hand-off it came in.
+pub(crate) fn start(
+    collector: &'static Collector,
+    wait: impl LateWait + Send + 'static,
+    interval: Duration,
+    reaped: impl FnMut(HandOff, c_int) + Send + 'static,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("cerebellum-late-reap".to_owned())
+        .spawn(move || collector.serve(wait, interval, reaped))
+        .map(drop)
+}
 
-/// Hand `child` to the launcher's collector, starting it on first use with
-/// `wait` as its exact-PID wait, and report whether the hand-off was sent.
+/// Run `start` unless `started` records that an earlier call succeeded, and
+/// record its success. A failed start leaves `started` unset, so the next
+/// call tries again.
+fn start_once(started: &Mutex<bool>, start: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*started {
+        start()?;
+        *started = true;
+    }
+    Ok(())
+}
+
+/// The launcher's one collector.
+static LAUNCHER: Collector = Collector::new();
+
+/// Whether the launcher's collector has its thread. Set once that thread has
+/// started and never cleared, because the thread never ends.
+static LAUNCHER_STARTED: Mutex<bool> = Mutex::new(false);
+
+/// Make sure the launcher's collector has its thread, starting it with `wait`
+/// as its exact-PID wait if it has none yet.
 ///
-/// The caller's cleanup has already failed and reports that failure either
-/// way. So a collector that cannot be started or reached only leaves the child
-/// unreaped, as it was before the hand-off: this never panics and never waits
-/// for the collector.
-pub(crate) fn hand_off(
-    child: LateChild,
+/// The launcher calls this before it creates any child and does not launch
+/// when it fails, so every child it might later hand off has a running
+/// collector to go to. A failure is not remembered: the next launch tries
+/// again.
+pub(crate) fn ensure_launcher_collector(
     wait: fn(c_int) -> Result<Option<c_int>, io::ErrorKind>,
-) -> bool {
-    let mut collector = COLLECTOR.lock().unwrap_or_else(PoisonError::into_inner);
-    if collector.is_none() {
-        *collector = start(wait, LATE_REAP_INTERVAL, record_receipt).ok();
+) -> io::Result<()> {
+    #[cfg(test)]
+    if receipts::start_refused_on_this_thread() {
+        return Err(io::ErrorKind::WouldBlock.into());
     }
-    let Some(sender) = collector.as_ref() else {
-        return false;
-    };
-    if sender.send(child).is_ok() {
-        return true;
-    }
-    // The collector's thread has ended, which only a panic in it could cause.
-    // Forget it so a later hand-off can start another.
-    *collector = None;
-    false
+    start_once(&LAUNCHER_STARTED, || {
+        start(&LAUNCHER, wait, LATE_REAP_INTERVAL, record_receipt)
+    })
+}
+
+/// Hand `child` to the launcher's collector, which from then on is its only
+/// waiter, and report the hand-off it became.
+///
+/// Every child handed off comes from a launch that started the collector
+/// first, so this only publishes the child and wakes the collector's thread:
+/// it never starts a thread, waits or fails. `None` means the child does not
+/// name distinct positive PIDs and is left as it was.
+pub(crate) fn hand_off(child: LateChild) -> Option<HandOff> {
+    let hand_off = LAUNCHER.publish(child)?;
+    #[cfg(test)]
+    receipts::note_hand_off(hand_off, child);
+    Some(hand_off)
 }
 
 /// What the launcher's collector does with each PID it reaps: nothing in a
 /// shipped build. Tests keep a short record of them, so a test can confirm a
 /// deferred reap happened instead of waiting for the child itself and
 /// competing with the collector.
-fn record_receipt(pid: c_int) {
+fn record_receipt(hand_off: HandOff, pid: c_int) {
     #[cfg(test)]
-    receipts::record(pid);
+    receipts::record(hand_off, pid);
     #[cfg(not(test))]
-    let _ = pid;
+    let _ = (hand_off, pid);
 }
 
 /// Wait at most `timeout` for the launcher's collector to report reaping
-/// `pid`, and consume that report.
+/// `pid` as part of `hand_off`, and consume that report.
 #[cfg(test)]
-pub(crate) fn await_late_reap(pid: c_int, timeout: Duration) -> bool {
-    receipts::await_reaped(pid, timeout)
+pub(crate) fn await_late_reap(hand_off: HandOff, pid: c_int, timeout: Duration) -> bool {
+    receipts::await_reaped(hand_off, pid, timeout)
+}
+
+/// The hand-offs this thread made to the launcher's collector since it last
+/// asked, oldest first.
+#[cfg(test)]
+pub(crate) fn take_hand_offs() -> Vec<(HandOff, LateChild)> {
+    receipts::HANDED_OFF.with(|handed_off| std::mem::take(&mut *handed_off.borrow_mut()))
+}
+
+/// While `refuse` is set, `ensure_launcher_collector` fails on this thread as
+/// if the collector's thread could not be started, whether or not it is
+/// already running. Other threads are unaffected.
+#[cfg(test)]
+pub(crate) fn refuse_collector_start_on_this_thread(refuse: bool) {
+    receipts::REFUSE_START.with(|refused| refused.set(refuse));
 }
 
 #[cfg(test)]
 mod receipts {
     use super::*;
-    use std::sync::Condvar;
+    use std::cell::{Cell, RefCell};
 
     /// The most reports kept. A report nobody claims is dropped, oldest
     /// first, so the record stays bounded however many tests run.
     const KEPT: usize = 64;
 
-    static REAPED: Mutex<VecDeque<c_int>> = Mutex::new(VecDeque::new());
+    static REAPED: Mutex<VecDeque<(HandOff, c_int)>> = Mutex::new(VecDeque::new());
     static CHANGED: Condvar = Condvar::new();
 
-    pub(super) fn record(pid: c_int) {
+    thread_local! {
+        pub(super) static HANDED_OFF: RefCell<Vec<(HandOff, LateChild)>> =
+            const { RefCell::new(Vec::new()) };
+        pub(super) static REFUSE_START: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn note_hand_off(hand_off: HandOff, child: LateChild) {
+        HANDED_OFF.with(|handed_off| handed_off.borrow_mut().push((hand_off, child)));
+    }
+
+    pub(super) fn start_refused_on_this_thread() -> bool {
+        REFUSE_START.with(Cell::get)
+    }
+
+    pub(super) fn record(hand_off: HandOff, pid: c_int) {
         let mut reaped = REAPED.lock().unwrap_or_else(PoisonError::into_inner);
         if reaped.len() == KEPT {
             reaped.pop_front();
         }
-        reaped.push_back(pid);
+        reaped.push_back((hand_off, pid));
         CHANGED.notify_all();
     }
 
-    pub(super) fn await_reaped(pid: c_int, timeout: Duration) -> bool {
+    pub(super) fn await_reaped(hand_off: HandOff, pid: c_int, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut reaped = REAPED.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if let Some(index) = reaped.iter().position(|&held| held == pid) {
+            if let Some(index) = reaped.iter().position(|&held| held == (hand_off, pid)) {
                 reaped.remove(index);
                 return true;
             }
