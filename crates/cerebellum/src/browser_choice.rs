@@ -12,6 +12,11 @@ pub(crate) mod launch;
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(windows, windows_agent_browser_reviewed))
+))]
+mod native_tests;
 pub(crate) mod resolution;
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) mod windows;
@@ -477,7 +482,7 @@ mod tests {
         })
     }
 
-    async fn assert_served(planes: &Planes, hello: &Value, supported: bool) {
+    async fn assert_served(planes: &Planes, hello: &Value, supported: bool, user_supported: bool) {
         let has_browser_use = |tools: &Value| {
             tools
                 .as_array()
@@ -491,7 +496,7 @@ mod tests {
         assert_eq!(has_browser_use(&catalog["tools"]), supported);
 
         let (_, own) = request(planes, flat_tools::BROWSER_USE, json!({"action":"status"})).await;
-        let (_, user) = request(
+        let (kind, user) = request(
             planes,
             flat_tools::BROWSER_USE,
             json!({"action":"status","browser":"user"}),
@@ -499,16 +504,21 @@ mod tests {
         .await;
         if supported {
             assert_eq!(own["outcome"], "no_session", "{own}");
-            assert_eq!(user["browser"], "user", "{user}");
-            #[cfg(not(windows))]
-            {
-                assert_eq!(user["outcome"], "ok", "{user}");
-                assert_eq!(user["connected"], false, "{user}");
-            }
-            #[cfg(windows)]
-            assert_eq!(user["code"], "user_browser_not_supported", "{user}");
         } else {
             assert_eq!(own["code"], "tool_disabled", "{own}");
+        }
+        if user_supported {
+            assert_eq!(kind, FrameType::Response, "{user}");
+            assert_eq!(
+                user,
+                json!({"browser":"user", "outcome":"ok", "connected":false, "tabs":[]})
+            );
+        } else if supported {
+            assert_eq!(kind, FrameType::Error, "{user}");
+            assert_eq!(user["browser"], "user", "{user}");
+            assert_eq!(user["code"], "user_browser_not_supported", "{user}");
+        } else {
+            assert_eq!(kind, FrameType::Error, "{user}");
             assert_eq!(user["code"], "tool_disabled", "{user}");
         }
     }
@@ -519,6 +529,27 @@ mod tests {
             || (cfg!(all(windows, windows_agent_browser_reviewed))
                 && option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION")
                     .is_some_and(|revision| !revision.trim().is_empty()));
+        #[cfg(not(windows))]
+        let user_supported = supported;
+        #[cfg(windows)]
+        let (supported, user_supported) =
+            match std::env::var("EXPECT_CHROME_TOOL_ADMISSION").as_deref() {
+                Ok("disabled") => (false, false),
+                Ok("agent-only") => (true, false),
+                Ok("both") => (true, true),
+                Err(std::env::VarError::NotPresent) => (
+                    supported,
+                    supported
+                        && cerebellum_bridge_protocol::classify_bridge_gate(
+                            option_env!("CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION"),
+                            option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"),
+                        )
+                        .is_some(),
+                ),
+                other => panic!(
+                    "expected EXPECT_CHROME_TOOL_ADMISSION=both|agent-only|disabled, got {other:?}"
+                ),
+            };
         let view = settings_view(json!({}));
         let default_surface = settings::StartupSettings::from_view(&view).unwrap().browser;
         let disabled = planes(default_surface.into(), true);
@@ -530,7 +561,7 @@ mod tests {
         assert!(disabled.browser_config.is_none());
         assert!(disabled.launch_service.is_none());
         let disabled_hello = hello(&disabled, BrowserSurface::NotConfigured).await;
-        assert_served(&disabled, &disabled_hello, supported).await;
+        assert_served(&disabled, &disabled_hello, supported, user_supported).await;
         if supported {
             let (_, reply) = request(
                 &disabled,
@@ -576,7 +607,7 @@ mod tests {
             assert_eq!(view.effective["browser"][key], value, "{key}");
         }
         let automatic_hello = hello(&automatic, BrowserSurface::NotConfigured).await;
-        assert_served(&automatic, &automatic_hello, supported).await;
+        assert_served(&automatic, &automatic_hello, supported, user_supported).await;
         assert_eq!(automatic_hello, disabled_hello);
         if !supported {
             let (_, reply) = request(
@@ -606,7 +637,7 @@ mod tests {
         assert_eq!(explicit.runtime_browser, Some(explicit_surface.clone()));
         assert_eq!(explicit.browser_config, Some(explicit_config));
         let explicit_hello = hello(&explicit, explicit_surface.clone()).await;
-        assert_served(&explicit, &explicit_hello, supported).await;
+        assert_served(&explicit, &explicit_hello, supported, user_supported).await;
         // HELLO adds computer evidence and flat tools to the manifest builder's baseline.
         let fixture = planes(explicit_surface.clone().into(), false);
         assert_eq!(automatic_hello, hello(&fixture, explicit_surface).await);
@@ -689,7 +720,7 @@ mod tests {
             None,
         );
         let fixture_hello = hello(&fixture, BrowserSurface::NotConfigured).await;
-        assert_served(&fixture, &fixture_hello, false).await;
+        assert_served(&fixture, &fixture_hello, false, false).await;
     }
 
     #[cfg(target_os = "linux")]

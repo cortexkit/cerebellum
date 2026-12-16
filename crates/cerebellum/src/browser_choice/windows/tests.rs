@@ -563,12 +563,12 @@ fn windows_automatic_completes_with_held_file(swap_before_creation: bool) {
 
 #[test]
 #[ignore = "requires provisioned native Chrome Stable on Windows"]
-fn windows_browser_automatic_holds_verified_image_before_creation() {
+fn windows_browser_real_automatic_holds_verified_image_before_creation() {
     windows_automatic_completes_with_held_file(true);
 }
 
 #[test]
 #[ignore = "requires provisioned native Chrome Stable on Windows"]
-fn windows_browser_automatic_holds_verified_image_until_resume() {
+fn windows_browser_real_automatic_holds_verified_image_until_resume() {
     windows_automatic_completes_with_held_file(false);
 }

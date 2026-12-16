@@ -457,9 +457,11 @@ jobs:
         include:
           - image: Ubuntu Chrome Stable
             runner: ubuntu-24.04
+            automatic_case: linux_browser_real_automatic_launches_ubuntu_chrome
           - image: Debian Chromium
             runner: ubuntu-24.04
             container: debian:bookworm
+            automatic_case: linux_browser_real_automatic_launches_debian_chromium
             # Docker's default namespace restrictions stop Chromium's zygote.
             # Let its sandbox helper create namespaces; Chromium still runs non-root.
             container_options: --cap-add=SYS_ADMIN
@@ -542,6 +544,32 @@ jobs:
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         run: bash crates/cerebellum-native-host/tests/real_browser_ci/linux.sh
+      - name: Verify native pathless Automatic launch
+        if: ${{ runner.os == 'Linux' && !cancelled() }}
+        shell: bash
+        env:
+          AUTOMATIC_CASE: ${{ matrix.automatic_case }}
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d /tmp/ck-automatic-browser.XXXXXXXX)
+          trap 'rm -rf -- "$scratch"' EXIT
+          artifact=crates/cerebellum-native-host/tests/real_browser_ci/cargo-executable.py
+          cargo test --locked -p cerebellum --lib --no-run --message-format=json > "$scratch/cargo.json"
+          test_binary=$(python3 "$artifact" cerebellum < "$scratch/cargo.json")
+          test_case="browser_choice::native_tests::${AUTOMATIC_CASE:?missing Automatic test name}"
+          run_as=()
+          if [[ $(id -u) == 0 ]]; then
+            # Debian's container builds as root, but Chromium's sandbox needs a normal user.
+            install -m 755 "$test_binary" "$scratch/native-tests"
+            chmod 755 "$scratch"
+            test_binary="$scratch/native-tests"
+            run_as=(runuser -u ck-browser-ci --)
+          fi
+          "${run_as[@]}" xvfb-run -a "$test_binary" "$test_case" --exact --ignored --color never | tee "$scratch/native.log"
+          if ! grep -Fxq "test $test_case ... ok" "$scratch/native.log"; then
+            echo "::error title=NOT VERIFIED::Native Automatic test did not pass: $test_case"
+            exit 1
+          fi
       - name: Linux signed release process boundaries
         if: ${{ runner.os == 'Linux' && !cancelled() }}
         shell: bash
