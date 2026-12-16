@@ -132,7 +132,13 @@ impl CardService {
         }
         match outcome {
             ScriptedAnswer::Answered(body) => {
-                state.records.insert(id.into(), json!({"elicitation_id":id,"state":"answered","answered_choice_id":body["decision"]}));
+                let mut record = json!({"elicitation_id":id,"state":"answered","answered_choice_id":body["decision"]});
+                // A test that answers a timed website card names the elapsed
+                // reading at which this computer accepted the answer.
+                if let Some(accepted) = body.get("answered_uptime_ms") {
+                    record["answered_uptime_ms"] = accepted.clone();
+                }
+                state.records.insert(id.into(), record);
             }
             ScriptedAnswer::NoAnswer => {
                 state

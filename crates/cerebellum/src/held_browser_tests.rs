@@ -336,7 +336,11 @@ async fn late_held_approval_keeps_the_same_session_past_its_idle_deadline() {
     start_navigation(&planes).await;
     advance_and_sweep(&planes, idle_timeout(&planes) + Duration::from_secs(1));
 
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late_key(&planes, 9, "held-navigation").await;
     assert_eq!(reply["entries"][0]["kind"], "result", "{reply}");
     assert_eq!(
@@ -371,7 +375,11 @@ async fn explicit_close_is_not_blocked_by_held_consent() {
     assert_eq!(close["outcome"], "closed", "{close}");
     assert_eq!(session_status(&planes)["terminal_outcome"], "closed");
 
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late_key(&planes, 9, "held-navigation").await;
     assert_eq!(reply["entries"][0]["kind"], "result", "{reply}");
     assert_eq!(
@@ -402,7 +410,9 @@ async fn navigation_does_not_relaunch_after_idle_sweep_during_consent() {
             .unwrap();
         advance_and_sweep(&planes, idle_timeout(&planes));
         assert_eq!(session_status(&planes)["terminal_outcome"], "idle_expired");
-        approve.send(answered("browser-card", "allow_30m")).unwrap();
+        approve
+            .send(answered_accepted(&planes, "browser-card", "allow_30m"))
+            .unwrap();
     });
     let reply = decode(reply);
     assert_eq!(reply["outcome"], "no_session", "{reply}");
@@ -415,7 +425,7 @@ async fn navigation_does_not_relaunch_after_crash_while_queued() {
         fixture_with_consent(false, Planes::short_test_browser_config()).await;
     consent.script.then(
         cingulate_client::wire::CONSENT_AWAIT,
-        cingulate_client::Reply::Result(answered("browser-card", "allow_30m")),
+        accepted_on_await(&planes, "browser-card", "allow_30m"),
     );
     let lane = planes
         .browser_queue
@@ -503,7 +513,11 @@ async fn a_resumed_continuation_leaves_no_delivery_deadline_on_the_live_connecti
         let pull = || json!({"name":"late_results","arguments":{"since":null}});
         let reply = call(&planes, &tx, &mut received, &mut corr, navigate_request()).await;
         assert_held(&reply, "consent");
-        consent.feed(json!([answered("browser-card", "allow_30m")]));
+        consent.feed(json!([answered_accepted(
+            &planes,
+            "browser-card",
+            "allow_30m"
+        )]));
         let settled = tokio::time::timeout(HANG_GUARD, async {
             loop {
                 let reply = call(&planes, &tx, &mut received, &mut corr, pull()).await;
@@ -542,7 +556,11 @@ async fn a_resumed_continuation_leaves_no_delivery_deadline_on_the_live_connecti
 async fn a_resumed_result_is_pulled_again_until_acknowledged() {
     let (planes, consent, _page, _) = fixture().await;
     start_navigation(&planes).await;
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let first = late_key(&planes, 9, "held-navigation").await;
     let observed = &first["entries"][0]["result"];
     assert_eq!(observed["structuredContent"]["outcome"], "ok", "{first}");
@@ -574,7 +592,11 @@ async fn approval_while_held_runs_navigate_and_returns_its_page_without_persisti
     let (planes, consent, page, storage) = fixture().await;
     start_navigation(&planes).await;
     assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late_key(&planes, 9, "held-navigation").await;
     let entry = &reply["entries"][0];
     assert_eq!(entry["kind"], "result", "{reply}");
@@ -609,7 +631,11 @@ async fn call_record_shows_the_resumed_browser_result_after_reopening() {
 
     let (planes, consent, _page, storage) = fixture().await;
     start_navigation(&planes).await;
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let observed = late_key(&planes, 9, "held-navigation").await;
     assert_eq!(
         observed["entries"][0]["result"]["structuredContent"]["outcome"],
@@ -632,7 +658,11 @@ async fn held_navigation_can_use_its_own_answer_before_the_revoke_drain() {
     let bus = crate::grant_revokes::tests::offline(&planes);
     start_navigation(&planes).await;
     assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late_key(&planes, 9, "held-navigation").await;
     assert_eq!(
         reply["entries"][0]["result"]["structuredContent"]["outcome"], "ok",
@@ -681,7 +711,11 @@ async fn stale_ref_after_held_approval_names_stale_snapshot_without_input() {
         .replace_document(identity, DocumentTransition::TopLevelDocumentReplaced)
         .await
         .unwrap();
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late_key(&planes, 9, "held-ref").await;
     let entry = &reply["entries"][0];
     assert_eq!(entry["kind"], "not_started", "{reply}");
@@ -699,7 +733,11 @@ async fn refused_private_landing_after_navigation_is_not_misreported_as_not_star
     let (planes, consent, page, _) = fixture().await;
     page.private_redirect.store(true, Ordering::SeqCst);
     start_navigation(&planes).await;
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late_key(&planes, 9, "held-navigation").await;
     assert_eq!(reply["entries"][0]["kind"], "result", "{reply}");
     assert_eq!(
@@ -740,7 +778,11 @@ async fn held_click_point_never_runs_after_approval() {
     assert_eq!(planes.calls.browser_request_count(), 0);
     advance_and_sweep(&planes, idle_timeout(&planes));
     assert_eq!(session_status(&planes)["outcome"], "ready");
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late(&planes, 9).await;
     assert_eq!(reply["entries"][0]["kind"], "not_started", "{reply}");
     assert_eq!(reply["entries"][0]["detail"]["consent"], "approved");
@@ -764,7 +806,11 @@ async fn late_approval_after_explicit_withdrawal_cannot_run_the_navigation() {
     );
     assert_eq!(withdraw["answer"], "withdrawn", "{withdraw}");
     assert_eq!(planes.calls.browser_request_count(), 0);
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late(&planes, 9).await;
     assert_eq!(reply["entries"][0]["kind"], "not_started", "{reply}");
     assert_eq!(reply["entries"][0]["detail"]["consent"], "withdrawn");
@@ -786,7 +832,11 @@ async fn cancel_after_first_held_reply_removes_the_original_request() {
         .unwrap();
     assert_eq!(planes.calls.browser_request_count(), 0);
     assert_idles_after_full_timeout(&planes);
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     assert_eq!(late(&planes, 9).await["entries"][0]["kind"], "not_started");
     assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
 }
@@ -799,7 +849,11 @@ async fn an_approval_before_a_cancel_settles_cannot_run_the_cancelled_call() {
     let (planes, consent, page, _) = fixture().await;
     start_navigation(&planes).await;
     planes.calls.latch_correlation((9, 3, 3));
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     // One pull drains the approval; give a wrongly claimed call time to run.
     late(&planes, 9).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -988,7 +1042,11 @@ async fn replaced_head_bind_cannot_resume_even_when_its_facts_are_identical() {
     start_navigation(&planes).await;
     let original = planes.routes.remove(8, 3).unwrap();
     planes.routes.insert(8, 3, original);
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late(&planes, 9).await;
     assert_eq!(reply["entries"][0]["kind"], "not_started", "{reply}");
     assert_eq!(reply["entries"][0]["detail"]["consent"], "approved");
@@ -1021,7 +1079,11 @@ async fn expired_memory_hold_keeps_approval_for_a_fresh_call_without_running() {
         None,
         &planes.browser_resumes,
     );
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late(&planes, 9).await;
     assert_eq!(reply["entries"][0]["kind"], "not_started", "{reply}");
     assert_eq!(reply["entries"][0]["detail"]["consent"], "approved");
@@ -1112,7 +1174,7 @@ async fn direct_navigation_already_runs_when_approval_arrives_in_call() {
         fixture_with_consent(false, Planes::short_test_browser_config()).await;
     consent.script.then(
         cingulate_client::wire::CONSENT_AWAIT,
-        cingulate_client::Reply::Result(answered("browser-card", "allow_30m")),
+        accepted_on_await(&planes, "browser-card", "allow_30m"),
     );
     let mut request = navigate_request();
     request.as_object_mut().unwrap().remove("call_key");
@@ -1202,7 +1264,7 @@ async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain()
                 })
                 .await
                 .unwrap();
-                let mut record = answered("browser-card", "allow_30m");
+                let mut record = answered_accepted(&planes, "browser-card", "allow_30m");
                 record["answered_at_ms"] = json!(at);
                 send.send(record).unwrap();
             }
@@ -1262,7 +1324,7 @@ async fn safety_level_agent_browser_prioritizes_all_sites_and_sends_device_check
     }));
     consent.script.then(
         CONSENT_AWAIT,
-        cingulate_client::Reply::Result(answered("browser-card", "allow_all_sites_30m")),
+        accepted_on_await(&planes, "browser-card", "allow_all_sites_30m"),
     );
     let reply = decode(exchange(&planes, 8, 3, request.clone()).await);
     assert_eq!(reply["outcome"], "ok", "{reply}");
@@ -1317,7 +1379,7 @@ async fn direct_coordinate_click_does_not_run_after_waiting_for_approval() {
         fixture_with_consent(false, Planes::short_test_browser_config()).await;
     consent.script.then(
         cingulate_client::wire::CONSENT_AWAIT,
-        cingulate_client::Reply::Result(answered("browser-card", "allow_30m")),
+        accepted_on_await(&planes, "browser-card", "allow_30m"),
     );
     let identity = &planes.routes.get(8, 3).unwrap().identity;
     let view = coordinate::ViewportObservation::new(
@@ -1369,7 +1431,11 @@ async fn queued_fixture(
             "consent",
         );
     }
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let ready = tokio::time::timeout(HANG_GUARD, async {
         let _ = late(&planes, 9).await;
         page.navigation_started.notified().await;

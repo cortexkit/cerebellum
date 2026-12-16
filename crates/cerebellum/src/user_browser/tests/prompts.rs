@@ -178,9 +178,11 @@ async fn navigation_waiting_for_consent_cannot_dispatch_after_present() {
     .unwrap();
     let presented: Value = serde_json::from_slice(&replies.recv().await.unwrap().body).unwrap();
     assert_eq!(presented["outcome"], "presented", "{presented}");
-    let answered_at = f.planes.management.agent_grants().now_ms();
+    let store = f.planes.management.agent_grants();
+    let answered_at = store.now_ms();
     release
-        .send(super::website_reader::answer(
+        .send(super::website_reader::answer_accepted(
+            store,
             "el_nav",
             "allow_30m",
             Some(answered_at),

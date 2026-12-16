@@ -643,7 +643,8 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
 
     assert!(planes.consent_test.as_ref().unwrap().answer(
         question_frame.header.corr,
-        cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
+        cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m",
+            "answered_uptime_ms":planes.management.agent_grants().accepted_uptime_ms()}))
     ));
     assert_eq!(planes.browser.grant_count_for_test().await, 0);
     computer_grants::tests::drain_call(&planes, 4, 1).await;
@@ -1081,11 +1082,13 @@ async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profi
         .unwrap()
         .1;
 
+    let accepted = planes.management.agent_grants().accepted_uptime_ms();
     service
         .then(
             CONSENT_ANSWERS,
             Reply::Result(json!({"records":[{"elicitation_id":"el_checked",
-            "state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+            "state":"answered","answered_choice_id":"allow_30m",
+            "answered_uptime_ms":accepted}],"cursor":1})),
         )
         .then(CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     computer_grants::tests::drain_call(&planes, 4, 1).await;

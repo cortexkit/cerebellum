@@ -13,6 +13,12 @@ pub(super) struct SiteCingulate {
     pub(super) next_id: Mutex<Option<String>>,
     pub(super) answers: Mutex<Vec<Value>>,
     pub(super) clock: Mutex<Option<Arc<ManualWallClock>>>,
+    /// The grant store whose suspend-inclusive clock the computer reads when it
+    /// accepts an answer. When set, each answer reports that reading.
+    pub(super) uptime: Mutex<Option<Arc<crate::agent_grants::AgentGrants>>>,
+    /// A suspend-inclusive test clock that advances with `clock`, so the
+    /// millisecond an answer takes passes on both clocks.
+    pub(super) elapsed: Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
     pub(super) features: Mutex<CingulateFeatures>,
 }
 
@@ -25,6 +31,8 @@ impl SiteCingulate {
             next_id: Mutex::default(),
             answers: Mutex::default(),
             clock: Mutex::default(),
+            uptime: Mutex::default(),
+            elapsed: Mutex::default(),
             features: Mutex::default(),
         }
     }
@@ -87,12 +95,25 @@ impl CingulateRoute for SiteCingulateRoute {
                     let answered_at_ms = if let Some(clock) = self.0.clock.lock().unwrap().as_ref()
                     {
                         clock.advance_ms(1);
+                        if let Some(elapsed) = self.0.elapsed.lock().unwrap().as_ref() {
+                            elapsed.advance_ms(1);
+                        }
                         clock.now_ms()
                     } else {
                         crate::wall_clock_ms()
                     };
-                    let answer = json!({"elicitation_id":id,"state":"answered",
+                    let mut answer = json!({"elicitation_id":id,"state":"answered",
                         "answered_choice_id":choice,"answered_at_ms":answered_at_ms});
+                    if let Some(accepted) = self
+                        .0
+                        .uptime
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|store| store.accepted_uptime_ms())
+                    {
+                        answer["answered_uptime_ms"] = json!(accepted);
+                    }
                     self.0.answers.lock().unwrap().push(answer.clone());
                     Ok(answer)
                 }

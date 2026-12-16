@@ -117,6 +117,40 @@ fn answered(id: &str, choice: &str) -> Value {
     json!({"elicitation_id":id,"state":"answered","answered_choice_id":choice})
 }
 
+/// The elapsed reading at which this computer accepts an answer now: the
+/// suspend-inclusive clock that the planes' grant store reads.
+fn accepted_now(store: &crate::agent_grants::AgentGrants) -> Value {
+    json!(store.accepted_uptime_ms())
+}
+
+/// [`answered`] for a timed website choice, accepted on this computer now.
+fn answered_accepted(planes: &Planes, id: &str, choice: &str) -> Value {
+    let mut record = answered(id, choice);
+    record["answered_uptime_ms"] = accepted_now(planes.management.agent_grants());
+    record
+}
+
+/// A `consent.await` reply that answers once the card is awaited. A timed
+/// website answer reports when this computer accepted it, which can only be
+/// read after the card was raised, so the reply is built at that moment.
+fn accepted_on_await(
+    planes: &Planes,
+    id: &'static str,
+    choice: &'static str,
+) -> cingulate_client::Reply {
+    let (called, waiting) = tokio::sync::oneshot::channel();
+    let (approve, reply) = tokio::sync::oneshot::channel();
+    let store = Arc::clone(planes.management.agent_grants());
+    tokio::spawn(async move {
+        if waiting.await.is_ok() {
+            let mut record = answered(id, choice);
+            record["answered_uptime_ms"] = accepted_now(&store);
+            let _ = approve.send(record);
+        }
+    });
+    cingulate_client::Reply::Controlled { called, reply }
+}
+
 #[tokio::test]
 async fn declared_consent_is_held_immediately_without_parking() {
     let consent = tests::ScriptedConsent::new();
@@ -415,7 +449,11 @@ async fn approved_consent_resumes_basal_call_and_keeps_cached_result_until_ackno
         &decode(exchange(&planes, 9, 3, grant_request(Some("site-approval"))).await),
         "consent",
     );
-    consent.feed(json!([answered("approved-site", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "approved-site",
+        "allow_30m"
+    )]));
     let entries = late_key(&planes, 9, "site-approval").await;
     let entry = &entries["entries"][0];
     assert_eq!(entry["kind"], "result", "{entries}");
@@ -872,7 +910,11 @@ async fn closed_scope_settles_once(login: bool) {
         );
         assert!(planes.sessions.has_open_session("head-conversation"));
     } else {
-        consent.feed(json!([answered("scope-card", "allow_30m")]));
+        consent.feed(json!([answered_accepted(
+            &planes,
+            "scope-card",
+            "allow_30m"
+        )]));
         let _ = late(&planes, 9).await;
         let retry = decode(exchange(&planes, 9, 4, grant_request(Some("scope-fresh"))).await);
         assert!(
@@ -1599,7 +1641,11 @@ async fn consent_drain_cannot_overtake_the_held_custody_write() {
     tokio::time::timeout(HANG_GUARD, gate.entered.notified())
         .await
         .expect("the real custody write was reached");
-    consent.feed(json!([answered("racing-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "racing-card",
+        "allow_30m"
+    )]));
     let poll = late(&planes, 9);
     tokio::pin!(poll);
     tokio::select! {
@@ -1680,7 +1726,11 @@ async fn failed_consent_custody_settlement_does_not_ack_the_answer() {
         "consent",
     );
     fail.store(true, Ordering::SeqCst);
-    consent.feed(json!([answered("failed-custody", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "failed-custody",
+        "allow_30m"
+    )]));
     let _ = exchange(
         &planes,
         9,
