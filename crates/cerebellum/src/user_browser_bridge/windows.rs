@@ -22,17 +22,20 @@ const REVISION: Option<&str> = option_env!("CEREBELLUM_WINDOWS_USER_BROWSER_REVI
 const PUBLIC_KEY: Option<&str> = option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY");
 const PEER_LIMIT: usize = 8;
 
+pub(super) fn verified_build_key() -> Option<VerifyingKey> {
+    classify_bridge_gate(REVISION, PUBLIC_KEY)
+}
+
 pub(super) fn bind(bridge: UserBrowserBridge) -> io::Result<PipeListener> {
-    bind_with(bridge, REVISION, PUBLIC_KEY, endpoint)
+    bind_with(bridge, verified_build_key(), endpoint)
 }
 
 fn bind_with(
     bridge: UserBrowserBridge,
-    revision: Option<&str>,
-    public_key: Option<&str>,
+    key: Option<VerifyingKey>,
     endpoint: impl FnOnce() -> io::Result<PipeEndpoint>,
 ) -> io::Result<PipeListener> {
-    let key = classify_bridge_gate(revision, public_key).ok_or_else(|| {
+    let key = key.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
             "native messaging is not enabled in this build",

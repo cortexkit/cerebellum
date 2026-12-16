@@ -83,8 +83,8 @@ zeroize = "=1.9.1"
 # The tool-provider/v1 contract supplies catalog, pin and late-result types.
 # The conformance companion shares the production protocol version so catalog,
 # schema-pin and late-result checks use the same wire types.
-cortexkit-role-tool-provider = "=0.15.34"
-cortexkit-role-tool-display = "=0.1.17"
+cortexkit-role-tool-provider = "=0.15.36"
+cortexkit-role-tool-display = "=0.1.18"
 getrandom = "=0.2.17"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -116,9 +116,9 @@ cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
 cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
 async-trait = "0.1"
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
-cortexkit-role-tool-provider-conformance = "=0.15.38"
-cortexkit-role-tool-provider = { version = "=0.15.34", features = ["test-vectors"] }
-cortexkit-role-tool-display = { version = "=0.1.17", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.40"
+cortexkit-role-tool-provider = { version = "=0.15.36", features = ["test-vectors"] }
+cortexkit-role-tool-display = { version = "=0.1.18", features = ["test-vectors"] }
 occipital-lang = { package = "cortexkit-occipital-lang", version = "=0.1.20" }
 occipital-registry = { package = "cortexkit-occipital-registry", version = "=0.1.11" }
 tokio = { workspace = true, features = ["test-util"] }

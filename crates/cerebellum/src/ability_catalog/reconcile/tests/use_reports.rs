@@ -259,11 +259,15 @@ impl Rig {
     }
 
     async fn report(&mut self, method: &str) -> Value {
+        self.report_in_phase(method, "reporting uses").await
+    }
+
+    async fn report_in_phase(&mut self, method: &str, phase: &str) -> Value {
         let (actual, params) = timeout(WAIT, self.sent.recv())
             .await
-            .unwrap_or_else(|_| panic!("expected {method}, but watch sent no report"))
+            .unwrap_or_else(|_| panic!("{phase}: expected {method}, but watch sent no report"))
             .unwrap();
-        assert_eq!(actual, method, "{params}");
+        assert_eq!(actual, method, "{phase}: {params}");
         params
     }
 
@@ -285,6 +289,14 @@ fn user(n: usize) -> String {
 async fn stop(task: JoinHandle<()>) {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
+}
+
+async fn wait_for_watch_attempt(bus: &mut Driver, phase: &str) {
+    let attempt = timeout(crate::test_support::HANG_GUARD, bus.opened.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{phase}: watch did not attempt the marker subscription"))
+        .unwrap_or_else(|| panic!("{phase}: watch closed before the marker subscription"));
+    assert!(attempt.is_none(), "the fake marker subscription is refused");
 }
 
 #[tokio::test]
@@ -341,13 +353,6 @@ async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
     use crate::ability_catalog::module_load::TEST_COMPILE_SLOT;
     static COMPILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-    async fn wait_for_watch_attempt(bus: &mut Driver) {
-        let attempt = timeout(crate::test_support::HANG_GUARD, bus.opened.recv())
-            .await
-            .expect("watch did not reach the marker subscription after refreshing installations")
-            .expect("watch closed before attempting the marker subscription");
-        assert!(attempt.is_none(), "the fake marker subscription is refused");
-    }
     let mut rig = Rig::new(false, false);
     let (watch, mut bus) = rig.watching();
     // A paused clock can expire the refresh while a test on another runtime
@@ -355,7 +360,7 @@ async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
     let task = tokio::spawn(TEST_COMPILE_SLOT.scope(&COMPILE_SLOT, watch));
     // The marker subscription is attempted after the installation read, so the
     // short report guard does not also have to cover reconciliation.
-    wait_for_watch_attempt(&mut bus).await;
+    wait_for_watch_attempt(&mut bus, "initial connection").await;
     assert!(
         rig.install.installed(ROOT),
         "startup refresh did not install the reporting fixture"
@@ -378,7 +383,7 @@ async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
     rig.fault(SYNC, Fault::HoldReply(sync_reply.clone()));
     bus.replacements.send(1).unwrap();
     release.notify_one();
-    wait_for_watch_attempt(&mut bus).await;
+    wait_for_watch_attempt(&mut bus, "after connection replacement").await;
     rig.report(SYNC).await;
     let after_sync = user(3);
     rig.on(ROOT, &after_sync);
@@ -459,12 +464,32 @@ async fn missing_user_is_dropped_and_live_users_converge_without_reconnect() {
     stop(task).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stale_clear_does_not_report_blocked_ready_reinstall() {
+    use crate::ability_catalog::module_load::TEST_COMPILE_SLOT;
+    static BUSY_COMPILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
     let mut rig = Rig::new(false, true);
     rig.peer.route.ack = Err(CallError::Refused(BLOCKED.into(), None));
-    let (task, bus) = rig.watch();
-    rig.report(SYNC).await;
+    // Model another compile holding the slot past the short report deadline,
+    // without depending on work or timing in another test.
+    let busy = BUSY_COMPILE_SLOT.try_acquire().unwrap();
+    let (watch, mut bus) = rig.watching();
+    let task = tokio::spawn(TEST_COMPILE_SLOT.scope(&BUSY_COMPILE_SLOT, watch));
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(2 * WAIT).await;
+        drop(busy);
+    });
+    // The marker subscription follows the refresh, so the report wait only
+    // measures reporting, not the cold installation.
+    wait_for_watch_attempt(&mut bus, "initial connection").await;
+    assert!(
+        rig.install.installed(ROOT),
+        "startup refresh did not install the reporting fixture"
+    );
+    rig.report_in_phase(SYNC, "initial connection").await;
+    release.await.unwrap();
+    tokio::time::resume();
     let agent = user(1);
     rig.on(ROOT, &agent);
     rig.report(SET).await;
@@ -494,7 +519,9 @@ async fn stale_clear_does_not_report_blocked_ready_reinstall() {
         "inc"
     );
     bus.replacements.send(1).unwrap();
-    let sync = rig.report(SYNC).await;
+    let sync = rig
+        .report_in_phase(SYNC, "after connection replacement")
+        .await;
     assert_eq!(sync["seen"], json!([]));
     assert_eq!(sync["uses"], json!([]));
     rig.no_report().await;

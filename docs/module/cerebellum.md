@@ -41,7 +41,7 @@ The agent's browser closes by itself after a period without agent activity (see 
 
 1. Install the CortexKit Chrome extension (below).
 2. In Chrome, click the extension's toolbar button, **Hand this tab to Agent / take it back**, or right-click the page and choose **Hand tab to Agent / take it back**. The tab joins a blue tab group named **Agent**. You can also drag a tab into that group.
-3. The agent asks for permission for each site the first time it uses it in your Chrome. This approval is separate from the agent's own browser: approving a site for one doesn't approve it for the other.
+3. If an existing approval does not cover the site and action, the agent asks for permission. Approving a site in your Chrome does not approve it in the agent's own browser, or vice versa.
 
 Chrome shows a debugging bar while the agent acts. To take a tab back, click the toolbar button again, drag the tab out of the **Agent** group, or close it. Tabs outside the group are invisible to the agent. When the agent is done it releases its tabs, but it never closes your tabs or quits Chrome.
 

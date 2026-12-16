@@ -524,14 +524,24 @@ cancels active work and invalidates its handle.
 
 An isolated-world sentinel is injected only into group members. It reads no page
 text, URLs or field values, and persists between debugger attachments. Trusted
-click/key/wheel/input/touch events increment the interaction epoch only outside
-the extension's own debugger attachment for that tab. CDP input is also trusted,
-so an attached action's input cannot be distinguished from the person's by
-`isTrusted` or an event fingerprint. The action window starts when attach succeeds
-and ends when detach completes, with no grace period. Sentinel event timestamps
-and bounded sequence history attribute delayed messages to the event's actual
-side of those boundaries; missing history refuses input rather than hiding it.
-Outside the window, even a click identical to the preceding agent click counts.
+click, key, wheel, input and touch events increment the interaction epoch outside
+the tab's action windows. Inside a window, `isTrusted` and event fingerprints
+cannot distinguish the person's input from trusted CDP input.
+
+An attachment can have more than one action window. The first opens when the
+debugger attaches. The extension closes it before checking a frame's first
+paint for mouse or key input, then opens a new one immediately before dispatch.
+It also closes the current window for a focus probe, the focus preparation
+paint wait, a pending download observation or a navigation settle wait.
+Detaching closes any window still open. An event at the start is inside; one
+at the end is outside. There is no grace period. The sentinel uses event times
+and bounded sequence history, not message arrival times. Missing history stops
+input. Outside a window, even a click identical to the last agent click counts.
+
+After a press, a refusal can still require a matching release. That release can
+trigger the page's click handler. A refusal with `input_dispatched: true` does
+not mean the click had no effect. Read the page before considering another click.
+
 Focus/blur, tab activation and window focus never count as interaction.
 Cursor movement alone
 (`pointermove`/`mousemove`) is not interaction and is neither observed nor attributed.
