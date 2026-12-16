@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use subc_protocol::{FrameType, Principal, RouteTarget};
 
 mod archive;
+mod carried_streams;
 mod versions;
 
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -94,6 +95,8 @@ struct FakeDoor {
     sealed: Mutex<BTreeMap<String, Value>>,
     calls: Mutex<Vec<(String, Value)>>,
     cut_pages: Mutex<BTreeMap<usize, Result<Value, ErrorBody>>>,
+    /// Replaces the reply to a plain `session.read` (no `cutId`) at an offset.
+    plain_pages: Mutex<BTreeMap<usize, Result<Value, ErrorBody>>>,
     fail_cover: std::sync::atomic::AtomicBool,
 }
 
@@ -161,6 +164,9 @@ impl door::Door for FakeDoor {
                             item["digest"].clone(),
                         )
                     } else {
+                        if let Some(page) = self.plain_pages.lock().unwrap().get(&offset) {
+                            return page.clone();
+                        }
                         (bytes.len(), json!(door::hex(&Sha256::digest(&*bytes))))
                     };
                     let end = (offset + limit).min(stream_end);

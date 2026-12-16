@@ -1,0 +1,931 @@
+//! Carried streams (contract §7.11): the driver names this participant's
+//! stream exactly, as an earlier computer wrote it, instead of this move's cut
+//! carrying it. A source participant writes the stream under `FIRST_CUT`; the
+//! receivers below import it under other cut ids, through the wire handler.
+//!
+//! Late imports and source exports ask a synthetic Entorhinal route whether
+//! the agent is waiting. Durable receivers get an explicit `waiting: false`
+//! route rather than the isolated participant's local-only answer.
+
+use super::*;
+use crate::ability_catalog::{
+    reader::{CallError, CatalogReadReply, CatalogReadRoute},
+    route::{CatalogOpener, OpenedRoute},
+};
+use cortexkit_role_agent_data::errors::allowed_refusals;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const FIRST_CUT: &str = "dddddddddddddddddddddddddddddddd";
+const LATE_CUT: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const MOVE_CUT: &str = "ffffffffffffffffffffffffffffffff";
+const OTHER_AGENT: &str = "agent-y";
+
+/// A synthetic Entorhinal route answering `agent.waiting_for`. The answer's
+/// `agent_id` is replaced by the agent asked about.
+struct Entorhinal {
+    answer: Arc<Mutex<Result<Value, CallError>>>,
+    asked: Arc<Mutex<Vec<(String, Value)>>>,
+    opens: AtomicUsize,
+    unreachable: AtomicBool,
+}
+
+impl Entorhinal {
+    fn answering(answer: Result<Value, CallError>) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Arc::new(Mutex::new(answer)),
+            asked: Arc::default(),
+            opens: AtomicUsize::new(0),
+            unreachable: AtomicBool::new(false),
+        })
+    }
+
+    fn settled() -> Arc<Self> {
+        Self::answering(Ok(json!({"agent_id":AGENT,"waiting":false})))
+    }
+
+    fn waiting_for(cut: &str) -> Arc<Self> {
+        Self::answering(Ok(pending(cut)))
+    }
+
+    fn set(&self, answer: Result<Value, CallError>) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    fn asked(&self) -> Vec<(String, Value)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+fn pending(cut: &str) -> Value {
+    json!({"agent_id":AGENT,"waiting":true,"cut_id":cut,"since_ms":1700000000000u64})
+}
+
+struct EntorhinalRoute {
+    answer: Arc<Mutex<Result<Value, CallError>>>,
+    asked: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl CatalogOpener for Entorhinal {
+    fn open(&self) -> OpenedRoute<'_> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let route = EntorhinalRoute {
+            answer: self.answer.clone(),
+            asked: self.asked.clone(),
+        };
+        let unreachable = self.unreachable.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if unreachable {
+                return Err(CallError::Transport);
+            }
+            Ok(Box::new(route) as Box<dyn CatalogReadRoute>)
+        })
+    }
+}
+
+impl CatalogReadRoute for EntorhinalRoute {
+    fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((method.to_owned(), params.clone()));
+        let mut reply = self.answer.lock().unwrap().clone();
+        if let Ok(Value::Object(fields)) = &mut reply {
+            fields.insert("agent_id".into(), params["agent_id"].clone());
+        }
+        Box::pin(async move { reply })
+    }
+}
+
+/// A participant wired to `door` and `entorhinal`, durable when `path` is set.
+fn wired(door: &Arc<FakeDoor>, entorhinal: &Arc<Entorhinal>, path: Option<&Path>) -> Planes {
+    let mut planes = planes(door);
+    planes.agent_data = Arc::new(Participant {
+        path: path.map(Path::to_owned),
+        ..Participant::in_memory()
+    });
+    planes.agent_data.set_door(door.clone());
+    planes.agent_data.set_waiting_route(entorhinal.clone());
+    planes
+}
+
+/// Restarts the participant from its checkpoint, keeping the flags store.
+fn reopen(planes: &mut Planes, door: &Arc<FakeDoor>, entorhinal: &Arc<Entorhinal>, path: &Path) {
+    planes.agent_data = wired(door, entorhinal, Some(path)).agent_data.clone();
+}
+
+/// Flags `agent` on a fresh source, prepares `FIRST_CUT`, and returns the
+/// descriptor of the stream that prepare wrote.
+async fn written(door: &Arc<FakeDoor>, agent: &str, flags: &[Source]) -> Value {
+    let source = planes(door);
+    assert!(
+        source
+            .private_content
+            .import_agent(agent, &flags.iter().copied().collect())
+            .await
+    );
+    let prepared = call(
+        &source,
+        Op::Prepare.method(),
+        json!({"refs":[{"ref_kind":"agent","ref":agent}],"cutId":FIRST_CUT}),
+    )
+    .await;
+    let item = &prepared["items"][0];
+    door.calls.lock().unwrap().clear();
+    json!({"sessionRef":item["sessionRef"],"floor":0,"end":item["endOffset"],"digest":item["digest"]})
+}
+
+fn carried(cut: &str, kind: &str, streams: Value) -> Value {
+    json!({
+        "refs":[{"ref_kind":"agent","ref":AGENT}],
+        "cutId":cut,
+        "carried":{"kind":kind,"agent_id":AGENT,"streams":streams},
+    })
+}
+
+fn cut_params(cut: &str) -> Value {
+    json!({"refs":[{"ref_kind":"agent","ref":AGENT}],"cutId":cut})
+}
+
+/// A refusal sent through the wire handler, which must be one its op may send.
+async fn refused(planes: &Planes, method: &str, params: Value) -> ErrorBody {
+    let (ty, body) = wire(
+        planes,
+        facts("entorhinal"),
+        json!({"method":method,"params":params}),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{method}: {body}");
+    let refusal: ErrorBody = serde_json::from_value(body).unwrap();
+    let op = Op::from_method(method).unwrap();
+    assert!(
+        allowed_refusals(op).contains(&refusal.code),
+        "{method} cannot refuse with {}",
+        refusal.code,
+    );
+    refusal
+}
+
+fn door_calls(door: &FakeDoor) -> Vec<(String, Value)> {
+    std::mem::take(&mut *door.calls.lock().unwrap())
+}
+
+fn plain_read(session: &Value, from: u64, limit: u64) -> (String, Value) {
+    (
+        "session.read".into(),
+        json!({"sessionRef":session,"fromOffset":from,"limit":limit}),
+    )
+}
+
+async fn status(planes: &Planes, cut: &str) -> Value {
+    call(planes, Op::Status.method(), cut_params(cut)).await["step"].clone()
+}
+
+fn flags(planes: &Planes) -> BTreeSet<Source> {
+    planes.private_content.export_agent(AGENT)
+}
+
+fn invalid_reason(refusal: &ErrorBody, descriptor: &Value) -> String {
+    assert_eq!(
+        refusal.code,
+        RefusalCode::CarriedStreamInvalid,
+        "{refusal:?}"
+    );
+    let detail = refusal.detail.clone().unwrap();
+    assert_eq!(detail.as_object().unwrap().len(), 2, "{detail}");
+    assert_eq!(detail["sessionRef"], descriptor["sessionRef"]);
+    detail["reason"].as_str().unwrap().to_owned()
+}
+
+/// The crate's carried vectors decode for an agent ref, the participant
+/// advertises the feature they describe, and the vector imports are refused
+/// for the stream they name: it was never written here, and the second one is
+/// trimmed.
+#[tokio::test]
+async fn published_carried_vectors_decode_and_are_answered() {
+    let vectors = pinned_release_vector_file(
+        "carried-streams.json",
+        "592eec986ce7d52bfe945c3b1975dd0b81ec52578648fda15239561927054dfd",
+    );
+    let describe = vectors["replies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sample| sample["method"] == "agent_data.describe")
+        .unwrap();
+    let door = Arc::new(FakeDoor::default());
+    let entorhinal = Entorhinal::settled();
+    let receiver = wired(&door, &entorhinal, None);
+    assert_eq!(
+        call(&receiver, "agent_data.describe", json!({})).await["features"],
+        describe["result"]["features"]
+    );
+    for addition in vectors["op_additions"].as_array().unwrap() {
+        let op = Op::from_method(&format!("agent_data.{}", addition["op"].as_str().unwrap()));
+        for code in addition["codes"].as_array().unwrap() {
+            let code: RefusalCode = serde_json::from_value(code.clone()).unwrap();
+            assert!(allowed_refusals(op.unwrap()).contains(&code), "{addition}");
+        }
+    }
+    let sample = |name: &str| {
+        let mut sample = vectors["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|sample| sample["name"] == name)
+            .unwrap_or_else(|| panic!("no sample {name:?}"))
+            .clone();
+        // The published samples use another participant's ref kind and agent.
+        sample["params"]["refs"] = params()["refs"].clone();
+        sample["params"]["carried"]["agent_id"] = json!(AGENT);
+        Request::decode(sample["method"].as_str().unwrap(), &sample["params"]).unwrap();
+        sample
+    };
+    let late = sample("late import after the module arrives");
+    entorhinal.set(Ok(pending(late["params"]["cutId"].as_str().unwrap())));
+    let descriptor = &late["params"]["carried"]["streams"][0];
+    let refusal = refused(&receiver, "agent_data.import", late["params"].clone()).await;
+    // The door has no such stream: a read from 0 finds it shorter than `end`.
+    assert_eq!(invalid_reason(&refusal, descriptor), "offset_out_of_range");
+    let trimmed = sample("import a trimmed stream during the next move");
+    assert_eq!(
+        refused(&receiver, "agent_data.import", trimmed["params"].clone())
+            .await
+            .code,
+        RefusalCode::FloorUnsupported
+    );
+    let activate = sample("activate with the identical carried value");
+    assert_eq!(
+        refused(&receiver, "agent_data.activate", activate["params"].clone())
+            .await
+            .code,
+        RefusalCode::CutUnknown
+    );
+    sample("compare local data with the exact carried streams");
+    assert!(flags(&receiver).is_empty());
+    for cut in [&late, &trimmed] {
+        assert_eq!(
+            status(&receiver, cut["params"]["cutId"].as_str().unwrap()).await,
+            "none"
+        );
+    }
+}
+
+/// A carried move imports the stream an earlier cut wrote, named exactly and
+/// read whole without a cut, and a restart replays every saved reply.
+#[tokio::test]
+async fn a_carried_move_reads_the_named_stream_and_replays_after_restart() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let entorhinal = Entorhinal::settled();
+    let mut receiver = wired(&door, &entorhinal, Some(&path));
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+
+    // Nothing flagged here: at the cut without reading anything.
+    assert_eq!(
+        call(&receiver, "agent_data.diverged", request.clone()).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    assert!(door_calls(&door).is_empty());
+
+    let imported = call(&receiver, "agent_data.import", request.clone()).await;
+    let end = descriptor["end"].as_u64().unwrap();
+    assert_eq!(
+        imported,
+        json!({"items":[{"sessionRef":descriptor["sessionRef"],"endOffset":end,"digest":descriptor["digest"]}]})
+    );
+    assert_eq!(
+        door_calls(&door),
+        [plain_read(&descriptor["sessionRef"], 0, end)]
+    );
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
+
+    reopen(&mut receiver, &door, &entorhinal, &path);
+    assert_eq!(
+        call(&receiver, "agent_data.import", request.clone()).await,
+        imported
+    );
+    assert_eq!(
+        call(&receiver, "agent_data.activate", request.clone()).await,
+        json!({})
+    );
+    let saved = std::fs::read(&path).unwrap();
+    reopen(&mut receiver, &door, &entorhinal, &path);
+    assert_eq!(
+        call(&receiver, "agent_data.activate", request.clone()).await,
+        json!({})
+    );
+    assert_eq!(status(&receiver, MOVE_CUT).await, "activated");
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert!(door_calls(&door).is_empty());
+    // A move import never asks whether the agent is waiting.
+    assert!(entorhinal.asked().is_empty());
+}
+
+/// A stream longer than one page is read in 32 KiB pages up to the
+/// descriptor's end; bytes the stream gained after it are never read.
+#[tokio::test]
+async fn a_carried_stream_is_read_in_pages_and_bytes_past_its_end_are_ignored() {
+    let door = Arc::new(FakeDoor::default());
+    let mut descriptor = written(&door, AGENT, &[Source::DesktopApp]).await;
+    let session = descriptor["sessionRef"].as_str().unwrap().to_owned();
+    let end = 32 * 1024 + 17;
+    {
+        let mut streams = door.streams.lock().unwrap();
+        let bytes = streams.get_mut(&session).unwrap();
+        // Trailing JSON whitespace keeps the flags and forces a second page.
+        bytes.resize(end, b' ');
+        descriptor["end"] = json!(end);
+        descriptor["digest"] = json!(door::hex(&Sha256::digest(&bytes[..])));
+        bytes.extend_from_slice(b"appended after the cut");
+    }
+    let entorhinal = Entorhinal::settled();
+    let receiver = wired(&door, &entorhinal, None);
+    assert!(
+        receiver
+            .private_content
+            .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+            .await
+    );
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+    let pages = [
+        plain_read(&descriptor["sessionRef"], 0, 32 * 1024),
+        plain_read(&descriptor["sessionRef"], 32 * 1024, 17),
+    ];
+    // Flagged here with no record of a cut: diverged compares the stream.
+    assert_eq!(
+        call(&receiver, "agent_data.diverged", request.clone()).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    assert_eq!(door_calls(&door), pages);
+    assert_eq!(
+        call(&receiver, "agent_data.import", request).await["items"][0]["endOffset"],
+        end
+    );
+    assert_eq!(door_calls(&door), pages);
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::DesktopApp]));
+}
+
+/// `streams: []` means the agent had no flags: nothing is read, flags here
+/// stay, and import and activate still record the cut.
+#[tokio::test]
+async fn an_empty_carried_set_reads_nothing_and_still_records_the_cut() {
+    let door = Arc::new(FakeDoor::default());
+    let entorhinal = Entorhinal::waiting_for(LATE_CUT);
+    let receiver = wired(&door, &entorhinal, None);
+    assert!(
+        receiver
+            .private_content
+            .import_agent(AGENT, &BTreeSet::from([Source::SignedInSite]))
+            .await
+    );
+    let request = carried(LATE_CUT, "late", json!([]));
+    // Flags here that the carried set lacks are data it doesn't contain.
+    assert_eq!(
+        call(&receiver, "agent_data.diverged", request.clone()).await,
+        json!({"refs":[{"state":"advanced"}]})
+    );
+    assert_eq!(
+        call(&receiver, "agent_data.import", request.clone()).await,
+        json!({"items":[]})
+    );
+    assert_eq!(
+        call(&receiver, "agent_data.activate", request.clone()).await,
+        json!({})
+    );
+    assert_eq!(status(&receiver, LATE_CUT).await, "activated");
+    assert!(door_calls(&door).is_empty());
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::SignedInSite]));
+    // Diverged asked nothing; import and activate each checked the late cut.
+    assert_eq!(entorhinal.asked().len(), 2);
+    // The import recorded the flags held here, so a later move back is at the cut.
+    assert_eq!(
+        call(&receiver, "agent_data.diverged", cut_params(MOVE_CUT)).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+}
+
+/// A late import goes ahead only while Entorhinal names exactly its cut as
+/// waiting, and checks again before activate. A refusal reads no stream and
+/// changes nothing; a route that can't be reached is retried.
+#[tokio::test]
+async fn a_late_import_and_its_activate_need_the_waiting_cut() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let entorhinal = Entorhinal::waiting_for(MOVE_CUT);
+    let mut receiver = wired(&door, &entorhinal, Some(&path));
+    let request = carried(LATE_CUT, "late", json!([descriptor]));
+
+    for (answer, code) in [
+        (Ok(pending(MOVE_CUT)), RefusalCode::NotWaiting),
+        (
+            Ok(json!({"agent_id":AGENT,"waiting":false})),
+            RefusalCode::NotWaiting,
+        ),
+        (
+            Err(CallError::Refused("caller_forbidden".into(), None)),
+            RefusalCode::NotWaiting,
+        ),
+        (Err(CallError::Transport), RefusalCode::Unavailable),
+    ] {
+        entorhinal.set(answer);
+        let refusal = refused(&receiver, "agent_data.import", request.clone()).await;
+        assert_eq!(refusal.code, code);
+        assert!(door_calls(&door).is_empty());
+        assert!(flags(&receiver).is_empty());
+        assert!(!path.exists(), "a refused import saves nothing");
+    }
+
+    entorhinal.set(Ok(pending(LATE_CUT)));
+    let imported = call(&receiver, "agent_data.import", request.clone()).await;
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
+    assert_eq!(door_calls(&door).len(), 1);
+    let asked = entorhinal.asked();
+    assert_eq!(asked.len(), 5);
+    assert!(asked
+        .iter()
+        .all(|call| *call == ("agent.waiting_for".into(), json!({"agent_id":AGENT}))));
+
+    // The waiting row moved on before activate: refused, nothing changes,
+    // and activate succeeds once the row names this cut again.
+    entorhinal.set(Ok(json!({"agent_id":AGENT,"waiting":false})));
+    let saved = std::fs::read(&path).unwrap();
+    reopen(&mut receiver, &door, &entorhinal, &path);
+    assert_eq!(
+        refused(&receiver, "agent_data.activate", request.clone())
+            .await
+            .code,
+        RefusalCode::NotWaiting
+    );
+    assert_eq!(status(&receiver, LATE_CUT).await, "imported");
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    entorhinal.set(Ok(pending(LATE_CUT)));
+    assert_eq!(
+        call(&receiver, "agent_data.activate", request.clone()).await,
+        json!({})
+    );
+    assert!(door_calls(&door).is_empty());
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
+
+    // Saved outcomes replay without asking, whatever Entorhinal says now.
+    entorhinal.set(Ok(json!({"agent_id":AGENT,"waiting":false})));
+    let asked = entorhinal.asked().len();
+    reopen(&mut receiver, &door, &entorhinal, &path);
+    assert_eq!(
+        call(&receiver, "agent_data.import", request.clone()).await,
+        imported
+    );
+    assert_eq!(
+        call(&receiver, "agent_data.activate", request).await,
+        json!({})
+    );
+    assert_eq!(entorhinal.asked().len(), asked);
+}
+
+/// Every way the named stream can fail to match its descriptor refuses
+/// `carried_stream_invalid` naming the stream, on import and on diverged,
+/// with no flags, step or checkpoint change. Temporary door failures retry.
+#[tokio::test]
+async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    let door = Arc::new(FakeDoor::default());
+    let good = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let foreign = written(&door, OTHER_AGENT, &[Source::PersonBrowser]).await;
+    let entorhinal = Entorhinal::settled();
+    let receiver = wired(&door, &entorhinal, Some(&path));
+    assert!(
+        receiver
+            .private_content
+            .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+            .await
+    );
+    let end = good["end"].as_u64().unwrap();
+    let session = good["sessionRef"].clone();
+    let with = |field: &str, value: Value| {
+        let mut descriptor = good.clone();
+        descriptor[field] = value;
+        descriptor
+    };
+    let page = |fields: Value| -> Result<Value, ErrorBody> {
+        let bytes = door.streams.lock().unwrap()[session.as_str().unwrap()].clone();
+        let mut page =
+            json!({"fromOffset":0,"endOffset":end,"streamEnd":end,"bytes":door::hex(&bytes)});
+        for (field, value) in fields.as_object().unwrap() {
+            page[field] = value.clone();
+        }
+        Ok(page)
+    };
+    let not_json = b"not json at all";
+    door.streams
+        .lock()
+        .unwrap()
+        .insert("feedfacefeedfacefeedfacefeedface".into(), not_json.to_vec());
+    let unreadable = json!({"sessionRef":"feedfacefeedfacefeedfacefeedface","floor":0,
+        "end":not_json.len(),"digest":door::hex(&Sha256::digest(not_json))});
+    // (descriptor, injected first page, expected reason or code, reads)
+    type Case = (Value, Option<Result<Value, ErrorBody>>, &'static str, usize);
+    let cases: Vec<Case> = vec![
+        (
+            with("sessionRef", json!("0badc0de0badc0de0badc0de0badc0de")),
+            None,
+            "offset_out_of_range",
+            1,
+        ),
+        (with("end", json!(end + 1)), None, "offset_out_of_range", 1),
+        (with("end", json!(0)), None, "offset_out_of_range", 0),
+        (
+            with("end", json!(256 * 1024 + 1)),
+            None,
+            "offset_out_of_range",
+            0,
+        ),
+        (
+            with("digest", json!("0".repeat(64))),
+            None,
+            "digest_mismatch",
+            1,
+        ),
+        (foreign.clone(), None, "wrong_agent", 1),
+        (
+            good.clone(),
+            Some(Err(refusal("digest_unindexed"))),
+            "digest_unindexed",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(Err(refusal("below_floor"))),
+            "below_floor",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(Err(refusal("offset_out_of_range"))),
+            "offset_out_of_range",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(json!({"fromOffset":1}))),
+            "offset_out_of_range",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(json!({"endOffset":end - 1}))),
+            "offset_out_of_range",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(json!({"streamEnd":end - 1}))),
+            "offset_out_of_range",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(json!({"bytes":"00"}))),
+            "offset_out_of_range",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(json!({"bytes":"zz"}))),
+            "digest_mismatch",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(json!({"bytes":"00".repeat(end as usize)}))),
+            "digest_mismatch",
+            1,
+        ),
+        (unreadable, None, "incompatible_version", 1),
+        (
+            good.clone(),
+            Some(Err(refusal("unavailable"))),
+            "cut_not_ready",
+            1,
+        ),
+    ];
+    for (descriptor, first_page, expected, reads) in cases {
+        let request = carried(MOVE_CUT, "move", json!([descriptor]));
+        for method in ["agent_data.import", "agent_data.diverged"] {
+            if let Some(first_page) = &first_page {
+                door.plain_pages
+                    .lock()
+                    .unwrap()
+                    .insert(0, first_page.clone());
+            }
+            let refusal = refused(&receiver, method, request.clone()).await;
+            let outcome = if refusal.code == RefusalCode::CarriedStreamInvalid {
+                invalid_reason(&refusal, &descriptor)
+            } else {
+                refusal.code.as_str().to_owned()
+            };
+            assert_eq!(outcome, expected, "{method} {descriptor} {first_page:?}");
+            let calls = door_calls(&door);
+            assert_eq!(calls.len(), reads, "{method} {descriptor}");
+            assert!(calls
+                .iter()
+                .all(|(_, params)| params.get("cutId").is_none()));
+            door.plain_pages.lock().unwrap().clear();
+        }
+        assert_eq!(flags(&receiver), BTreeSet::from([Source::DesktopApp]));
+        assert!(!path.exists(), "a refused import saves nothing");
+    }
+    assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+    // The same request succeeds once the door's temporary failure clears.
+    call(
+        &receiver,
+        "agent_data.import",
+        carried(MOVE_CUT, "move", json!([good])),
+    )
+    .await;
+    assert_eq!(
+        flags(&receiver),
+        BTreeSet::from([Source::DesktopApp, Source::PersonBrowser])
+    );
+}
+
+/// The flags are one JSON document, so a trimmed stream is refused before
+/// any read: on import, and on diverged when it must compare the stream.
+#[tokio::test]
+async fn a_trimmed_carried_stream_is_floor_unsupported_without_reading() {
+    let door = Arc::new(FakeDoor::default());
+    let mut descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    descriptor["floor"] = json!(1);
+    let entorhinal = Entorhinal::settled();
+    let receiver = wired(&door, &entorhinal, None);
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+    // Nothing here to compare: diverged needs no bytes and answers at once.
+    assert_eq!(
+        call(&receiver, "agent_data.diverged", request.clone()).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    assert!(
+        receiver
+            .private_content
+            .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+            .await
+    );
+    for method in ["agent_data.import", "agent_data.diverged"] {
+        let refusal = refused(&receiver, method, request.clone()).await;
+        assert_eq!(refusal.code, RefusalCode::FloorUnsupported, "{method}");
+        assert_eq!(
+            cortexkit_role_agent_data::errors::driver_action_for(
+                Op::from_method(method).unwrap(),
+                &refusal.code
+            ),
+            cortexkit_role_agent_data::errors::DriverAction::Abort,
+        );
+    }
+    assert!(door_calls(&door).is_empty());
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::DesktopApp]));
+    assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+}
+
+/// `carried` must name this participant's one agent ref and at most one
+/// stream; anything else is refused before any read or query.
+#[tokio::test]
+async fn a_carried_value_this_participant_could_not_have_written_is_invalid() {
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let mut second = descriptor.clone();
+    second["sessionRef"] = json!("0badc0de0badc0de0badc0de0badc0de");
+    let entorhinal = Entorhinal::waiting_for(LATE_CUT);
+    let receiver = wired(&door, &entorhinal, None);
+    assert!(
+        receiver
+            .private_content
+            .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+            .await
+    );
+    let mut other_agent = carried(LATE_CUT, "late", json!([descriptor]));
+    other_agent["carried"]["agent_id"] = json!(OTHER_AGENT);
+    let mut two_refs = carried(LATE_CUT, "late", json!([descriptor]));
+    two_refs["refs"] =
+        json!([{"ref_kind":"agent","ref":AGENT},{"ref_kind":"agent","ref":OTHER_AGENT}]);
+    let mut with_source = carried(LATE_CUT, "late", json!([descriptor]));
+    with_source["sourceCutId"] = json!(FIRST_CUT);
+    for params in [
+        other_agent,
+        two_refs,
+        carried(LATE_CUT, "late", json!([descriptor, second])),
+        with_source,
+    ] {
+        for method in [
+            "agent_data.diverged",
+            "agent_data.import",
+            "agent_data.activate",
+        ] {
+            assert_eq!(
+                refused(&receiver, method, params.clone()).await.code,
+                RefusalCode::InvalidRequest,
+                "{method} {params}"
+            );
+        }
+    }
+    assert!(door_calls(&door).is_empty());
+    assert!(entorhinal.asked().is_empty());
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::DesktopApp]));
+}
+
+/// Activate must name exactly the carried streams its import read, or none
+/// when import read the cut, also after a restart. Any other change to a
+/// repeated request is still `id_reused`.
+#[tokio::test]
+async fn activate_with_a_changed_carried_value_is_refused_and_changes_nothing() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let entorhinal = Entorhinal::settled();
+    let mut receiver = wired(&door, &entorhinal, Some(&path));
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+    let imported = call(&receiver, "agent_data.import", request.clone()).await;
+    door_calls(&door);
+
+    let mut other_digest = descriptor.clone();
+    other_digest["digest"] = json!("0".repeat(64));
+    let mut late = request.clone();
+    late["carried"]["kind"] = json!("late");
+    let changed = [
+        carried(MOVE_CUT, "move", json!([other_digest])),
+        carried(MOVE_CUT, "move", json!([])),
+        late,
+        cut_params(MOVE_CUT),
+    ];
+    let saved = std::fs::read(&path).unwrap();
+    for _restart in 0..2 {
+        reopen(&mut receiver, &door, &entorhinal, &path);
+        for params in &changed {
+            assert_eq!(
+                refused(&receiver, "agent_data.activate", params.clone())
+                    .await
+                    .code,
+                RefusalCode::CarriedChanged,
+                "{params}"
+            );
+            // A repeated import with another carried value is id_reused.
+            assert_eq!(
+                refused(&receiver, "agent_data.import", params.clone())
+                    .await
+                    .code,
+                RefusalCode::IdReused,
+                "{params}"
+            );
+        }
+        assert_eq!(status(&receiver, MOVE_CUT).await, "imported");
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    reopen(&mut receiver, &door, &entorhinal, &path);
+    assert_eq!(
+        call(&receiver, "agent_data.import", request.clone()).await,
+        imported
+    );
+    assert_eq!(
+        call(&receiver, "agent_data.activate", request.clone()).await,
+        json!({})
+    );
+    // After activation a changed value is still compared with the import's.
+    assert_eq!(
+        refused(&receiver, "agent_data.activate", cut_params(MOVE_CUT))
+            .await
+            .code,
+        RefusalCode::CarriedChanged
+    );
+    assert!(door_calls(&door).is_empty());
+    assert!(entorhinal.asked().is_empty());
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
+
+    // Adding carried to an activate after an import that read the cut.
+    let prepared = {
+        let source = planes(&door);
+        call(&source, "agent_data.prepare", cut_params(LATE_CUT)).await
+    };
+    seal(&door, LATE_CUT, &prepared);
+    call(&receiver, "agent_data.import", cut_params(LATE_CUT)).await;
+    assert_eq!(
+        refused(
+            &receiver,
+            "agent_data.activate",
+            carried(LATE_CUT, "move", json!([]))
+        )
+        .await
+        .code,
+        RefusalCode::CarriedChanged
+    );
+    assert_eq!(status(&receiver, LATE_CUT).await, "imported");
+    // A restore names sourceCutId and no carried value: a different
+    // sourceCutId on a repeated activate stays id_reused.
+    let mut restore = cut_params(LATE_CUT);
+    restore["sourceCutId"] = json!(FIRST_CUT);
+    call(&receiver, "agent_data.activate", cut_params(LATE_CUT)).await;
+    assert_eq!(
+        refused(&receiver, "agent_data.activate", restore)
+            .await
+            .code,
+        RefusalCode::IdReused
+    );
+}
+
+/// A source whose agent is still waiting for a move's flags refuses to
+/// prepare or export them before any snapshot, upload or change. An answer
+/// that can't be read never lets flags leave unverified.
+#[tokio::test]
+async fn a_source_refuses_to_export_flags_while_its_agent_is_waiting() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    let door = Arc::new(FakeDoor::default());
+    let entorhinal = Entorhinal::waiting_for(LATE_CUT);
+    let mut source = wired(&door, &entorhinal, Some(&path));
+    assert!(
+        source
+            .private_content
+            .import_agent(AGENT, &BTreeSet::from([Source::PersonBrowser]))
+            .await
+    );
+    for (answer, code) in [
+        (Ok(pending(LATE_CUT)), RefusalCode::AgentDataWaiting),
+        (
+            Err(CallError::Refused("caller_forbidden".into(), None)),
+            RefusalCode::AgentDataWaiting,
+        ),
+        // Not a shape Entorhinal sends: a cut beside waiting: false.
+        (
+            Ok(json!({"waiting":false,"cut_id":LATE_CUT})),
+            RefusalCode::AgentDataWaiting,
+        ),
+        (Err(CallError::Transport), RefusalCode::Unavailable),
+    ] {
+        entorhinal.set(answer);
+        assert_eq!(
+            refused(&source, "agent_data.prepare", params()).await.code,
+            code
+        );
+        assert!(door_calls(&door).is_empty());
+        assert!(!path.exists(), "a refused prepare saves nothing");
+    }
+    entorhinal.unreachable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        refused(&source, "agent_data.prepare", params()).await.code,
+        RefusalCode::Unavailable
+    );
+    entorhinal.unreachable.store(false, Ordering::SeqCst);
+
+    // Two agents share one route and one deadline.
+    entorhinal.set(Ok(json!({"agent_id":AGENT,"waiting":false})));
+    let opens = entorhinal.opens.load(Ordering::SeqCst);
+    let asked = entorhinal.asked().len();
+    let two = json!({"refs":[{"ref_kind":"agent","ref":AGENT},{"ref_kind":"agent","ref":OTHER_AGENT}],"cutId":CUT});
+    let prepared = call(&source, "agent_data.prepare", two.clone()).await;
+    assert_eq!(entorhinal.opens.load(Ordering::SeqCst), opens + 1);
+    assert_eq!(
+        entorhinal.asked()[asked..],
+        [
+            ("agent.waiting_for".to_owned(), json!({"agent_id":AGENT})),
+            (
+                "agent.waiting_for".to_owned(),
+                json!({"agent_id":OTHER_AGENT})
+            ),
+        ]
+    );
+    door_calls(&door);
+
+    // The agent started waiting between prepare and export.
+    entorhinal.set(Ok(pending(LATE_CUT)));
+    let saved = std::fs::read(&path).unwrap();
+    reopen(&mut source, &door, &entorhinal, &path);
+    assert_eq!(
+        refused(&source, "agent_data.export", two.clone())
+            .await
+            .code,
+        RefusalCode::AgentDataWaiting
+    );
+    assert!(door_calls(&door).is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(status(&source, CUT).await, "prepared");
+    // A saved outcome replays without asking.
+    let asked = entorhinal.asked().len();
+    assert_eq!(
+        call(&source, "agent_data.prepare", two.clone()).await,
+        prepared
+    );
+    assert_eq!(entorhinal.asked().len(), asked);
+    assert_eq!(flags(&source), BTreeSet::from([Source::PersonBrowser]));
+
+    // A participant whose route was never configured exports nothing.
+    let mut unwired = planes(&door);
+    unwired.agent_data = Arc::new(Participant::unwired_for_test());
+    unwired.agent_data.set_door(door.clone());
+    assert_eq!(
+        refused(&unwired, "agent_data.prepare", params()).await.code,
+        RefusalCode::Unavailable
+    );
+    assert!(door_calls(&door).is_empty());
+}

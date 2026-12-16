@@ -10,6 +10,7 @@
 //! archive nor the ones the restore added; an extra flag only makes content
 //! more private.
 
+mod carried;
 mod checkpoint;
 pub(crate) mod door;
 mod transfer;
@@ -153,6 +154,7 @@ impl Participant {
                 "external":false,
                 "archive":true,
                 "formats":{"writes":{"agent":FLAGS_FORMAT},"reads":[FLAGS_FORMAT]},
+                "features":[cortexkit_role_agent_data::describe::CARRIED_IMPORT],
             }));
         }
         let refs = request.refs().expect("non-describe has refs");
@@ -191,6 +193,13 @@ impl Participant {
         if op == Op::Status {
             return Ok(json!({"step":current.map_or(Step::None, |c| c.step)}));
         }
+        // Streams named by exact name instead of by this cut (contract
+        // §7.11). They replace the cut read on diverged and import; activate
+        // only checks that they are the ones import read.
+        let carried = carried::of(&request);
+        if let Some(carried) = carried {
+            carried::check_shape(refs, carried)?;
+        }
         if op == Op::Diverged {
             // A ref answers from this computer's own copy where it can: the
             // contract's `at_cut` for a row store means its rows still match
@@ -204,6 +213,9 @@ impl Participant {
                     true
                 } else if let Some(last) = document.last.get(&r.r#ref) {
                     local.is_subset(last)
+                } else if let Some(carried) = carried {
+                    let (_, incoming) = self.read_carried(op, &r.r#ref, carried).await?;
+                    local.is_subset(&incoming.sources)
                 } else {
                     let (_, incoming) = self.download(op, &r.r#ref, id, id).await?;
                     local.is_subset(&incoming.sources)
@@ -214,15 +226,28 @@ impl Participant {
         }
         // Compare every decoded parameter, including the optional holderBox on release.
         let canonical = request.with_sorted_refs().params();
-        if let Some(saved) = current.and_then(|c| c.replies.get(op.method())) {
-            return if saved.request == canonical {
-                Ok(saved.reply.clone())
-            } else {
-                Err(error(
-                    RefusalCode::IdReused,
-                    "cut operation request changed",
-                ))
-            };
+        let saved = current.and_then(|c| c.replies.get(op.method()));
+        if let Some(saved) = saved.filter(|saved| saved.request == canonical) {
+            return Ok(saved.reply.clone());
+        }
+        // Activate must name exactly the carried streams its import read,
+        // or none if import read the cut. The saved import request holds
+        // them, so this holds across restarts.
+        if op == Op::Activate {
+            if let Some(import) = current.and_then(|c| c.replies.get(Op::Import.method())) {
+                if import.request.get("carried") != canonical.get("carried") {
+                    return Err(error(
+                        RefusalCode::CarriedChanged,
+                        "activate names other carried streams than import",
+                    ));
+                }
+            }
+        }
+        if saved.is_some() {
+            return Err(error(
+                RefusalCode::IdReused,
+                "cut operation request changed",
+            ));
         }
         let step = current.map_or(Step::None, |c| c.step);
         let next = step::advance(op, step).map_err(|e| match e {
@@ -244,6 +269,14 @@ impl Participant {
                 )
             },
         )?;
+        // Checked before any snapshot, stream read or change here.
+        match (op, carried) {
+            (Op::Prepare | Op::Export, _) => self.refuse_waiting_source(refs).await?,
+            (Op::Import | Op::Activate, Some(carried)) => {
+                self.require_late_cut(carried, id).await?
+            }
+            _ => {}
+        }
         let mut cut = current.cloned().unwrap_or_default();
         let reply = match op {
             Op::Prepare => {
@@ -312,7 +345,10 @@ impl Participant {
                 let mut items = Vec::new();
                 let mut payloads = BTreeMap::new();
                 for r in refs.as_slice() {
-                    let (item, payload) = self.download(op, &r.r#ref, id, stream_cut).await?;
+                    let (item, payload) = match carried {
+                        Some(carried) => self.read_carried(op, &r.r#ref, carried).await?,
+                        None => self.download(op, &r.r#ref, id, stream_cut).await?,
+                    };
                     payloads.insert(r.r#ref.clone(), payload);
                     if let Some(item) = item {
                         items.push(json!({"sessionRef":item.session_ref,"endOffset":item.end_offset,"digest":item.digest}));

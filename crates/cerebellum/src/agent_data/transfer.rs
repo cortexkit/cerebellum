@@ -4,8 +4,8 @@ use super::*;
 use cortexkit_role_agent_data::errors::{DigestMismatchDetail, ParticipantFailedDetail};
 use sha2::{Digest, Sha256};
 
-const READ_PAGE_BYTES: u64 = 32 * 1024;
-const MAX_MARKS_BYTES: u64 = 256 * 1024;
+pub(super) const READ_PAGE_BYTES: u64 = 32 * 1024;
+pub(super) const MAX_MARKS_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Serialize)]
 pub(super) struct Item {
@@ -24,11 +24,11 @@ fn session_ref(agent: &str, cut: &str) -> String {
         .into()
 }
 
-fn cut_not_ready() -> ErrorBody {
+pub(super) fn cut_not_ready() -> ErrorBody {
     error(RefusalCode::CutNotReady, "marks cut bytes are not readable")
 }
 
-fn read_refusal(op: Op, refusal: ErrorBody) -> ErrorBody {
+pub(super) fn read_refusal(op: Op, refusal: ErrorBody) -> ErrorBody {
     // Only the import operation may abort a move over an unreadable cut. The
     // agent-data contract allows the diverged check to answer cut_not_ready
     // (retry) but not participant_failed or digest_mismatch.
@@ -61,6 +61,35 @@ fn read_refusal(op: Op, refusal: ErrorBody) -> ErrorBody {
         // this list.
         _ => cut_not_ready(),
     }
+}
+
+/// The flags of an agent that has none, as an import applies them.
+pub(super) fn empty_payload(agent: &str) -> Payload {
+    Payload {
+        v: 1,
+        agent_id: agent.to_owned(),
+        sources: Default::default(),
+    }
+}
+
+/// Decodes verified marks bytes: the strict payload shape, version 1 only.
+/// The caller checks that it names the expected agent.
+pub(super) fn decode_payload(bytes: &[u8]) -> Result<Payload, ErrorBody> {
+    let payload: Payload = serde_json::from_slice(bytes).map_err(|_| {
+        detailed(
+            RefusalCode::IncompatibleVersion,
+            "unsupported marks payload",
+            json!({"found":"unknown","required":FORMAT}),
+        )
+    })?;
+    if payload.v != 1 {
+        return Err(detailed(
+            RefusalCode::IncompatibleVersion,
+            "unsupported marks payload version",
+            json!({"found":payload.v.to_string(),"required":"1"}),
+        ));
+    }
+    Ok(payload)
 }
 
 fn integrity_refusal(op: Op, message: impl Into<String>) -> ErrorBody {
@@ -137,14 +166,7 @@ impl Participant {
             // The source writes no item for an unmarked agent. Once the first
             // page has identified an item, a later missing item is a refusal.
             Err(e) if e.code.as_str() == "cut_item_missing" => {
-                return Ok((
-                    None,
-                    Payload {
-                        v: 1,
-                        agent_id: agent.to_owned(),
-                        sources: Default::default(),
-                    },
-                ));
+                return Ok((None, empty_payload(agent)));
             }
             Err(e) => return Err(read_refusal(op, e)),
         };
@@ -188,20 +210,7 @@ impl Participant {
         if door::hex(&Sha256::digest(&bytes)) != digest {
             return Err(integrity_refusal(op, "marks cut hash differs"));
         }
-        let payload: Payload = serde_json::from_slice(&bytes).map_err(|_| {
-            detailed(
-                RefusalCode::IncompatibleVersion,
-                "unsupported marks payload",
-                json!({"found":"unknown","required":FORMAT}),
-            )
-        })?;
-        if payload.v != 1 {
-            return Err(detailed(
-                RefusalCode::IncompatibleVersion,
-                "unsupported marks payload version",
-                json!({"found":payload.v.to_string(),"required":"1"}),
-            ));
-        }
+        let payload = decode_payload(&bytes)?;
         if payload.agent_id != agent {
             return Err(integrity_refusal(
                 op,

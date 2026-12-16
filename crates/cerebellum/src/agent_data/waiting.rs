@@ -37,10 +37,10 @@ pub(crate) enum Source {
 pub(crate) enum Waiting {
     /// No move is bringing this agent's data here.
     NotWaiting,
-    /// A move's cut has not been imported yet. The cut and the time it began
-    /// are kept for callers that will want to name the pending move.
+    /// A move's cut has not been imported yet. A late import goes ahead only
+    /// for this cut; the time it began is kept for callers that will want to
+    /// name the pending move.
     Pending {
-        #[cfg_attr(not(test), allow(dead_code))]
         cut_id: String,
         #[cfg_attr(not(test), allow(dead_code))]
         since_ms: Option<u64>,

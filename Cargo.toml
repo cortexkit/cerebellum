@@ -33,7 +33,7 @@ subc-control = "=0.52.2"
 subc-daemon = "=0.67.4"
 subc-jsonc = "=0.1.5"
 cortexkit-store-types = "=0.2.3"
-cortexkit-role-agent-data = "=0.4.2"
+cortexkit-role-agent-data = "=0.5.0"
 cortexkit-resource-busy = { git = "https://github.com/cortexkit/commons", rev = "067701f1ab61cd2c81aa58fb66b0cb65fbaef9e7" }
 
 serde = { version = "1", features = ["derive"] }
