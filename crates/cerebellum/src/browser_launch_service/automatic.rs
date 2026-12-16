@@ -172,9 +172,30 @@ impl<'a> Attempt<'a> {
         self.remaining().map(drop).map_err(Refusal::as_json)
     }
 
-    #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn backup_query(&self) -> Option<&ScriptedQuery> {
-        self.hooks.and_then(|hooks| hooks.backup_query.as_deref())
+    #[cfg(target_os = "macos")]
+    pub(super) fn crash_reports(&self) -> Result<super::CrashReportDirectory, Value> {
+        use crate::browser_crash_reports::{
+            BackupExclusionQuery, CrashReportDirectory, CrashReportRefusal, Tmutil,
+            EXCLUSION_CHECK_DEADLINE,
+        };
+
+        let query: &dyn BackupExclusionQuery = &Tmutil;
+        #[cfg(test)]
+        let query = self
+            .hooks
+            .and_then(|hooks| hooks.backup_query.as_deref())
+            .map_or(query, |scripted| scripted);
+
+        self.check()?;
+        let directory = CrashReportDirectory::create_bounded(
+            query,
+            EXCLUSION_CHECK_DEADLINE,
+            Some(self.deadline),
+        );
+        // Expiry or cancellation while the tool was running has the same
+        // launch outcome as at the other pre-spawn checks, even on an error.
+        self.check()?;
+        directory.map_err(CrashReportRefusal::launch_refusal)
     }
 
     pub(super) fn resolve(

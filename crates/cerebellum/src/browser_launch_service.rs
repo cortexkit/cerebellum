@@ -680,7 +680,7 @@ impl ProductionLaunchService {
         }
         let (environment, crash_reports) = control_launch::prepare_launch_environment(
             &profile_directory,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             None,
         )?;
 

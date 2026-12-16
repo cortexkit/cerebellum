@@ -148,10 +148,10 @@ impl ProductionLaunchService {
         };
         let (environment, crash_reports) = match prepare_launch_environment(
             &profile_directory,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             match &executable {
                 Executable::Explicit { .. } => None,
-                Executable::Automatic { attempt, .. } => attempt.backup_query(),
+                Executable::Automatic { attempt, .. } => Some(attempt),
             },
         ) {
             Ok(prepared) => prepared,
@@ -288,19 +288,13 @@ type PreparedLaunchEnvironment = (Vec<(OsString, OsString)>, Option<CrashReportD
 #[cfg(target_os = "macos")]
 pub(super) fn prepare_launch_environment(
     profile_directory: &Path,
-    #[cfg(test)] backup_query: Option<&crate::browser_crash_reports::test_support::ScriptedQuery>,
+    automatic: Option<&automatic::Attempt<'_>>,
 ) -> Result<PreparedLaunchEnvironment, Value> {
-    #[cfg(not(test))]
-    let crash_reports = CrashReportDirectory::create();
-    #[cfg(test)]
-    let crash_reports = backup_query.map_or_else(CrashReportDirectory::create, |query| {
-        CrashReportDirectory::create_with(
-            query,
-            crate::browser_crash_reports::EXCLUSION_CHECK_DEADLINE,
-        )
-    });
-    let crash_reports =
-        crash_reports.map_err(crate::browser_crash_reports::CrashReportRefusal::launch_refusal)?;
+    let crash_reports = match automatic {
+        Some(attempt) => attempt.crash_reports()?,
+        None => CrashReportDirectory::create()
+            .map_err(crate::browser_crash_reports::CrashReportRefusal::launch_refusal)?,
+    };
     Ok((
         browser_launch_environment(profile_directory, &crash_reports),
         Some(crash_reports),
