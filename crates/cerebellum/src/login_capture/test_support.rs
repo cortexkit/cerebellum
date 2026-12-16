@@ -503,6 +503,8 @@ pub(crate) struct BrowserScript {
     pub(crate) launch_refusal: Option<String>,
     pub(crate) present_error: Option<CapturePresentError>,
     pub(crate) close_fails: bool,
+    /// The close panics, as browser work that fails part way.
+    pub(crate) close_panics: bool,
     /// Verification results in order; the last repeats once the rest are
     /// used.
     pub(crate) verifications: Vec<ScriptedVerification>,
@@ -526,6 +528,7 @@ impl Default for BrowserScript {
             launch_refusal: None,
             present_error: None,
             close_fails: false,
+            close_panics: false,
             verifications: vec![ScriptedVerification::works()],
             cookie_names_churn: false,
         }
@@ -542,6 +545,8 @@ pub(crate) struct FakeLauncher {
     pub(crate) launch_gate: Mutex<Option<Arc<BlockingGate>>>,
     /// When set, each browser this launches waits here when it is closed.
     pub(crate) close_gate: Mutex<Option<Arc<BlockingGate>>>,
+    /// When set, each browser this launches waits here when it is dropped.
+    pub(crate) drop_gate: Mutex<Option<Arc<BlockingGate>>>,
 }
 
 /// Which candidates the fake journal says a retained capture intent names.
@@ -732,6 +737,7 @@ impl CaptureLauncher for FakeLauncher {
             verifications: self.verifications.clone(),
             verified: 0,
             close_gate: self.close_gate.lock().unwrap().clone(),
+            drop_gate: self.drop_gate.lock().unwrap().clone(),
         }))
     }
 }
@@ -746,6 +752,15 @@ struct FakeBrowser {
     verifications: Verifications,
     verified: usize,
     close_gate: Option<Arc<BlockingGate>>,
+    drop_gate: Option<Arc<BlockingGate>>,
+}
+
+impl Drop for FakeBrowser {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.drop_gate {
+            gate.pass();
+        }
+    }
 }
 
 impl CaptureBrowser for FakeBrowser {
@@ -861,6 +876,10 @@ impl CaptureBrowser for FakeBrowser {
         if let Some(gate) = &self.close_gate {
             gate.pass();
         }
+        assert!(
+            !self.script.close_panics,
+            "synthetic failure of the browser's close"
+        );
         if !self.closed {
             self.closed = true;
             self.events.push("browser_closed");
@@ -936,6 +955,7 @@ fn fixture_configuring_launcher(
         verifications: Verifications::default(),
         launch_gate: Mutex::new(None),
         close_gate: Mutex::new(None),
+        drop_gate: Mutex::new(None),
     });
     let vault = Arc::new(FakeVault {
         open_fails: Mutex::new(None),

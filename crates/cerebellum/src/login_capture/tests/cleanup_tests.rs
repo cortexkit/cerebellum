@@ -1232,3 +1232,40 @@ async fn a_dropped_capture_keeps_the_slot_until_its_close_ends() {
     *fixture.launcher.close_gate.lock().unwrap() = None;
     release_and_capture(&fixture, &gate, 1).await;
 }
+
+/// When browser work unwinds after its caller is gone, the browser is
+/// dropped before the capture slot is released: while that drop is still
+/// running, another capture is refused and the startup cleanup stays away.
+#[tokio::test]
+async fn an_unwinding_browser_task_drops_its_browser_before_the_slot() {
+    let fixture = fixture();
+    let (close, drop_gate) = (
+        Arc::new(BlockingGate::default()),
+        Arc::new(BlockingGate::default()),
+    );
+    *fixture.launcher.close_gate.lock().unwrap() = Some(Arc::clone(&close));
+    *fixture.launcher.drop_gate.lock().unwrap() = Some(Arc::clone(&drop_gate));
+    fixture.launcher.script.lock().unwrap().close_panics = true;
+    drop_capture_inside(&fixture, &close).await;
+
+    // The close now panics; the browser's drop then waits in its gate.
+    close.open();
+    let dropping = Arc::clone(&drop_gate);
+    assert!(
+        tokio::task::spawn_blocking(move || dropping.wait_entered())
+            .await
+            .unwrap(),
+        "the browser was never dropped"
+    );
+    assert!(
+        fixture.module.try_begin().is_none(),
+        "the slot was released before the browser's drop ended"
+    );
+    assert_slot_held(&fixture, 1).await;
+
+    drop_gate.open();
+    tokio::time::timeout(Duration::from_secs(30), fixture.module.slot_released())
+        .await
+        .expect("the slot was never released");
+    assert!(fixture.module.try_begin().is_some());
+}

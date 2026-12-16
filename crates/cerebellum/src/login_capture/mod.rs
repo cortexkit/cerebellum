@@ -2529,23 +2529,40 @@ fn read_cap(deadline_ms: u64, end: Instant) -> Option<u64> {
 /// been handed back or dropped, even if the caller is dropped meanwhile.
 async fn on_browser<T, F>(
     slot: &InProgress,
-    mut browser: Box<dyn CaptureBrowser>,
+    browser: Box<dyn CaptureBrowser>,
     work: F,
 ) -> (Option<Box<dyn CaptureBrowser>>, Option<T>)
 where
     T: Send + 'static,
     F: FnOnce(&mut dyn CaptureBrowser) -> T + Send + 'static,
 {
-    let slot = slot.clone();
-    match tokio::task::spawn_blocking(move || {
-        let result = work(browser.as_mut());
-        // The slot goes last, after the browser and the result.
-        (browser, result, slot)
-    })
-    .await
-    {
-        Ok((browser, result, _slot)) => (Some(browser), Some(result)),
+    let held = HeldBrowser {
+        browser,
+        _slot: slot.clone(),
+    };
+    // The closure uses `held` only through its by-value method, so it
+    // captures the whole struct, never its fields one by one.
+    match tokio::task::spawn_blocking(move || held.run(work)).await {
+        Ok((result, held)) => (Some(held.browser), Some(result)),
         Err(_) => (None, None),
+    }
+}
+
+/// A browser together with the capture slot its work holds. Fields drop in
+/// declaration order, so on every exit where this is dropped whole (a task
+/// dropped before it ran, work that panicked, a result nobody awaits) the
+/// browser, whose drop may close it, goes before the slot is released.
+struct HeldBrowser {
+    browser: Box<dyn CaptureBrowser>,
+    _slot: InProgress,
+}
+
+impl HeldBrowser {
+    /// Run `work` on the browser and hand back its result with the whole
+    /// struct; if `work` panics, the struct is dropped whole as it unwinds.
+    fn run<T>(mut self, work: impl FnOnce(&mut dyn CaptureBrowser) -> T) -> (T, Self) {
+        let result = work(self.browser.as_mut());
+        (result, self)
     }
 }
 
