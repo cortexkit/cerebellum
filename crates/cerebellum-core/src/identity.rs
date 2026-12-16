@@ -886,6 +886,18 @@ pub fn flow_carrier_admitted(
             .is_some_and(|id| subc_protocol::scope::validate_flow_id(id).is_ok())
 }
 
+/// A flow can start a tool call when it has no parent or the daemon stamped
+/// a linked parent. The link says nothing about which agent the flow can act for.
+pub fn flow_parent_not_admitted(stamp: &subc_protocol::scope::ScopeStamp) -> bool {
+    use subc_protocol::scope::ParentState;
+
+    stamp.attributes.flow_id.is_some()
+        && !matches!(
+            (&stamp.parent, stamp.parent_state),
+            (None, None) | (Some(_), Some(ParentState::Linked))
+        )
+}
+
 /// Map daemon scope kinds explicitly to the older session-kind vocabulary.
 fn session_kind_from_scope(kind: subc_protocol::scope::ScopeKind) -> SessionKind {
     match kind {
