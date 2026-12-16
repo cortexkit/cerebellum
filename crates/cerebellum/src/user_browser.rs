@@ -2124,6 +2124,7 @@ fn matches_schema(value: &Value, schema: &Value) -> bool {
 
 struct InvocationGrant {
     authorizing_row: Option<crate::agent_grants::GrantUse>,
+    classification: Option<Arc<crate::agent_grants::ClassificationUse>>,
     origin: String,
     severity: Severity,
     hazards: BTreeSet<HazardClass>,
@@ -2251,15 +2252,17 @@ impl Context<'_> {
             .await
     }
 
-    async fn authorize_with_peer(
+    async fn authorize_site(
         &self,
         origin: &str,
         severity: Severity,
         hazards: BTreeSet<HazardClass>,
         peer: PeerScope,
+        usage: agent_enforcement::SiteUse<'_>,
     ) -> Result<InvocationGrant, Value> {
         let mut grant = InvocationGrant {
             authorizing_row: None,
+            classification: None,
             origin: origin.into(),
             severity,
             hazards: site_demand_hazards(severity, hazards),
@@ -2293,8 +2296,7 @@ impl Context<'_> {
                 });
             }
             if let Some(used) = used {
-                crate::grant_enforcement::track(&used);
-                grant.authorizing_row = Some(used);
+                usage.track(&mut grant, used);
                 return Ok(grant);
             }
             if matches!(peer, PeerScope::Unknown | PeerScope::NonPublic)
@@ -2483,6 +2485,7 @@ impl Context<'_> {
             return Err(pending);
         }
         let holding = SiteCardHold::enter(&self.planes.user_browser_cards, ask_id);
+        let mut upgrade = usage.hold(self, &grant, &expected);
         drop(settlement);
         let mut drain = self.planes.drain_signal.subscribe();
         let cancel = &self.cancel;
@@ -2502,6 +2505,9 @@ impl Context<'_> {
             .await;
         drop(work_park);
         drop(parked);
+        if !matches!(&ended, InCall::Settled(Ending::Granted { .. })) {
+            drop(upgrade.take());
+        }
         let ending = match ended {
             InCall::Settled(ending) => ending,
             InCall::Cancelled if *self.planes.drain_signal.borrow() => {
@@ -2547,7 +2553,7 @@ impl Context<'_> {
                 let record = record
                     .as_ref()
                     .ok_or_else(|| refusal("unrecognized_answer"))?;
-                let grant = self.record_agent_answer(grant, &expected, record, peer)?;
+                let grant = self.record_agent_answer(grant, &expected, record, peer, usage)?;
                 if self.action == "click_point" {
                     return Err(
                         json!({"browser":"user","outcome":"not_started","detail":{"consent":"approved","ask_id":ask_id},"input_dispatched":false,"remedy":"Approved; call again to run it."}),

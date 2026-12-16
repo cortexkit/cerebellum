@@ -16,6 +16,8 @@ use super::{
     GrantHolder, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 
+pub(super) mod classification;
+
 #[derive(Clone)]
 pub enum GrantDemand {
     Browser {
@@ -220,11 +222,11 @@ impl GrantUse {
         }
     }
 
-    pub(crate) async fn invalidated(&self) {
+    pub(crate) async fn invalidated_if(&self, is_live: impl Fn() -> bool) {
         let mut changed = self.inner.store.changed.subscribe();
         let mut clock_changed = self.inner.store.clock.subscribe();
         loop {
-            if !self.is_live() {
+            if !is_live() {
                 return;
             }
             // Keep the existing recheck while an action is active. The wall

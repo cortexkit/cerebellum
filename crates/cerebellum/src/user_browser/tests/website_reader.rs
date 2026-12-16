@@ -192,6 +192,79 @@ fn type_message(tab: &str, snapshot: &Value) -> Value {
         "text":"sample","clear_first":true})
 }
 
+#[tokio::test]
+async fn held_browse_to_edit_approval_inserts_text_once_without_refreshing_the_card() {
+    let (store, clock) = store_at(T + 2);
+    let earlier = earlier_browse_receipt(&store).await;
+    let [before] = rows(&store).try_into().unwrap();
+    let fixture = recovered(&store, &earlier);
+    let tab = fixture.claim(1).await;
+    let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert!(cards.is_empty());
+    let args = type_message(&tab, &snapshot);
+    let (denied, _) = fixture.call(1, args.clone(), "deny").await;
+    assert_eq!(denied["reason"], "consent_declined", "{denied}");
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+
+    *fixture.site.clock.lock().unwrap() = Some(clock);
+    let (allowed, cards) = fixture.call(1, args, SITE).await;
+    assert_eq!(allowed["outcome"], "ok", "{allowed}");
+    assert_eq!(allowed["input_dispatched"], true, "{allowed}");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(text_posts(&fixture), 1);
+    let [after] = rows(&store).try_into().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_ne!(after.card_ref, before.card_ref);
+    assert_eq!(after.expires_at_ms, Some(after.granted_at_ms + 30 * MINUTE));
+}
+
+#[tokio::test]
+async fn choosing_a_different_duration_for_the_same_origin_upgrade_inserts_once() {
+    const PORT_ORIGIN: &str = "https://example.com:8443";
+    for (browse, edit) in [(SITE, ALWAYS), (ALWAYS, SITE)] {
+        let (store, clock) = store_at(T + 2);
+        let browse_offer = saved_card(
+            "el_read",
+            PORT_ORIGIN,
+            WebsiteAccessOffer::Browse,
+            &[browse],
+        );
+        let fixture = detach_offers(&store, &[browse_offer], None).await;
+        drain(&fixture, vec![answer("el_read", browse, Some(T))]).await;
+        let old = rows(&store).pop().unwrap();
+        assert_eq!(old.subject, GrantSubject::Origin(PORT_ORIGIN.into()));
+        assert_eq!(old.expires_at_ms.is_some(), browse == SITE);
+        let fixture = recovered(&store, &saved_registry(&fixture));
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .tabs
+            .get_mut("handed")
+            .unwrap()
+            .url = format!("{PORT_ORIGIN}/");
+        let tab = fixture.claim(1).await;
+        let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+        assert!(cards.is_empty());
+
+        *fixture.site.clock.lock().unwrap() = Some(clock);
+        let (reply, cards) = fixture.call(1, type_message(&tab, &snapshot), edit).await;
+        assert_eq!(reply["outcome"], "ok", "{browse} → {edit}: {reply}");
+        assert_eq!(reply["input_dispatched"], true, "{reply}");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(text_posts(&fixture), 1);
+        let new = rows(&store).pop().unwrap();
+        assert_eq!(new.id, old.id);
+        assert_eq!(new.subject, old.subject);
+        assert_eq!(
+            new.expires_at_ms,
+            (edit == SITE).then_some(new.granted_at_ms + 30 * MINUTE)
+        );
+    }
+}
+
 fn upgrade_args() -> Value {
     json!({"browser":"user","action":"open_grant","origins":[ORIGIN],
         "hazards":[],"severity_tier":3})
@@ -473,6 +546,245 @@ fn control_site_wait(
     let (answer, reply) = tokio::sync::oneshot::channel();
     script.then(wire::CONSENT_AWAIT, Reply::Controlled { called, reply });
     (waiting, answer)
+}
+
+fn start_classification_holder(
+    fixture: &Fixture,
+    corr: u64,
+) -> tokio::task::JoinHandle<crate::agent_grants::GrantUse> {
+    use super::super::agent_enforcement::SiteUse;
+    let planes = fixture.planes.clone();
+    let registration = planes.cancellations.register((1, 1, corr));
+    tokio::spawn(crate::computer_grants::tests::with_live(async move {
+        let facts = planes.routes.get(1, 1).unwrap();
+        let route = Route {
+            channel: 1,
+            epoch: 1,
+        };
+        let context = Context {
+            waited_for_revoke_drain: Default::default(),
+            planes: &planes,
+            facts: &facts,
+            route,
+            inbound: route,
+            cancel: registration.handle.clone(),
+            connection: planes.user_browser.connected_epoch().unwrap(),
+            action: "type",
+            key: None,
+        };
+        // The browser queue serializes input calls. Exercise the consent seam
+        // directly so both calls can hold the card before either sees its answer.
+        crate::grant_enforcement::scope(registration.handle.clone(), async {
+            let read = context
+                .authorize_site(
+                    ORIGIN,
+                    Severity::new(authorization::OBSERVE, false, false),
+                    BTreeSet::new(),
+                    PeerScope::Eligible,
+                    SiteUse::Classification,
+                )
+                .await
+                .unwrap();
+            let edit = context
+                .authorize_site(
+                    ORIGIN,
+                    Severity::new(3, false, false),
+                    BTreeSet::new(),
+                    PeerScope::Eligible,
+                    SiteUse::Upgrade(read.classification.as_ref()),
+                )
+                .await
+                .unwrap();
+            assert!(crate::grant_enforcement::commit_current());
+            edit.authorizing_row.unwrap()
+        })
+        .await
+    }))
+}
+
+#[tokio::test]
+async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_cannot_take_it() {
+    tokio::time::timeout(HANG_GUARD, async {
+        const ID: &str = "el_shared_edit";
+        let (store, clock) = store_at(T + 2);
+        let earlier = earlier_browse_receipt(&store).await;
+        let previous = rows(&store);
+        let script = ScriptedCingulate::new();
+        let fixture = Fixture::with_saved_cards(
+            Some(Arc::new(script.clone())),
+            Some(store.clone()),
+            true,
+            &earlier,
+        );
+        script.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":ID})),
+        );
+        let (first_waiting, first_answer) = control_site_wait(&script);
+        let (second_waiting, second_answer) = control_site_wait(&script);
+        let first = start_classification_holder(&fixture, 100);
+        first_waiting.await.unwrap();
+        let second = start_classification_holder(&fixture, 101);
+        second_waiting.await.unwrap();
+        let desk = &fixture.planes.consent;
+        let card = desk.raised(ID).unwrap();
+        clock.advance_ms(1);
+        let answer = answer(ID, SITE, Some(T + 3));
+        let record = Record::parse(answer.clone()).unwrap();
+        // Drain sees the granting answer but cannot take ownership while either
+        // call is held. The predecessor stays live until the first held answer.
+        assert!(SiteCardEffects {
+            holders: Arc::clone(&fixture.planes.user_browser_cards),
+            management: Arc::downgrade(&fixture.planes.management),
+            desk: Arc::downgrade(desk),
+        }
+        .apply(
+            &card,
+            &record,
+            &Ending::Granted {
+                choice_id: SITE.into()
+            }
+        )
+        .is_err());
+        assert_eq!(rows(&store), previous);
+        assert!(fixture.state.lock().unwrap().inputs.is_empty());
+
+        first_answer.send(answer.clone()).unwrap();
+        let first = first.await.unwrap();
+        assert_eq!(first.row().card_ref.as_deref(), Some(ID));
+        let published = rows(&store);
+        assert_eq!(published[0].card_ref.as_deref(), Some(ID));
+
+        second_answer.send(answer).unwrap();
+        let second = second.await.unwrap();
+        assert_eq!(first, second);
+        assert!(fixture.state.lock().unwrap().inputs.is_empty());
+        assert_eq!(
+            rows(&store),
+            published,
+            "the second holder must not rewrite the grant"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+fn text_posts(fixture: &Fixture) -> usize {
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .inputs
+        .iter()
+        .filter(|method| *method == "Input.insertText")
+        .count()
+}
+
+#[tokio::test]
+async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
+    for change in [
+        "external replacement",
+        "revocation",
+        "expiry",
+        "service restart",
+    ] {
+        tokio::time::timeout(HANG_GUARD, async {
+            const ID: &str = "el_interrupted_edit";
+            let (store, clock) = store_at(T + 2);
+            let earlier = earlier_browse_receipt(&store).await;
+            let old = rows(&store).pop().unwrap();
+            if change == "expiry" {
+                clock.set_ms_for_test(T + 30 * MINUTE - 1);
+            }
+            let script = ScriptedCingulate::new().accept_execution_reports();
+            let fixture = Fixture::with_saved_cards(
+                Some(Arc::new(script.clone())),
+                Some(store.clone()),
+                true,
+                &earlier,
+            );
+            let tab = fixture.claim(1).await;
+            let (snapshot, _) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(snapshot["outcome"], "ok", "{change}: {snapshot}");
+            script.then(
+                wire::CONSENT_REQUEST,
+                Reply::Result(json!({"elicitation_id":ID})),
+            );
+            let (waiting, approval) = control_site_wait(&script);
+            script.then(
+                wire::CONSENT_WITHDRAW,
+                Reply::Result(json!({"elicitation_id":ID,"state":"withdrawn"})),
+            );
+            let held = fixture.start(1, type_message(&tab, &snapshot), "");
+            waiting.await.unwrap();
+            match change {
+                "external replacement" => {
+                    // This is a new timed issuance for the very same row ID.
+                    let id = super::agent_enforcement::seed_level(
+                        &store,
+                        BrowserTarget::UserBrowser,
+                        GrantSubject::Origin(ORIGIN.into()),
+                        3,
+                    );
+                    assert_eq!(id, old.id);
+                }
+                "revocation" => assert!(store.revoke(&old.id, store.now_ms()).unwrap()),
+                "expiry" => clock.advance_ms(1),
+                "service restart" => {}
+                _ => unreachable!(),
+            }
+            clock.advance_ms(1);
+            let response = if change == "service restart" {
+                // The old consent route closed mid-wait, so it cannot return a
+                // record. The scripted route represents that as a lost reply.
+                Value::Null
+            } else {
+                answer(ID, SITE, Some(store.now_ms()))
+            };
+            approval.send(response).unwrap();
+            let reply = fixture.finish(held).await;
+            assert_ne!(reply["outcome"], "ok", "{change}: {reply}");
+            assert_eq!(reply["input_dispatched"], false, "{change}: {reply}");
+            assert!(fixture.state.lock().unwrap().inputs.is_empty(), "{change}");
+            if change == "service restart" {
+                assert_eq!(rows(&store), vec![old]);
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn revoking_the_approved_successor_before_dispatch_stops_all_input() {
+    let (store, clock) = store_at(T + 2);
+    let earlier = earlier_browse_receipt(&store).await;
+    let old = rows(&store).pop().unwrap();
+    let fixture = recovered(&store, &earlier);
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    *fixture.site.clock.lock().unwrap() = Some(clock);
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    fixture.state.lock().unwrap().pause_flattened_reply = Some(PauseFlattenedReply {
+        until: 2,
+        observed: observed.clone(),
+        resume: resume.clone(),
+    });
+    let held = fixture.start_arbitrated(type_message(&tab, &snapshot));
+    tokio::time::timeout(HANG_GUARD, observed.notified())
+        .await
+        .unwrap();
+    let successor = rows(&store).pop().unwrap();
+    assert_eq!(successor.id, old.id);
+    assert_ne!(successor.card_ref, old.card_ref);
+    assert!(store.revoke(&successor.id, store.now_ms()).unwrap());
+    resume.notify_one();
+    let reply = fixture.finish(held).await;
+    assert_ne!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
 
 #[tokio::test]

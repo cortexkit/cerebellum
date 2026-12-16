@@ -4,7 +4,11 @@ use super::{AgentGrant, AgentGrants};
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 #[cfg(not(test))]
 use cerebellum_core::clock::MonotonicClock;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 pub(crate) struct WebsiteTime {
     pub(crate) wall_ms: u64,
@@ -13,6 +17,10 @@ pub(crate) struct WebsiteTime {
 }
 
 impl WebsiteTime {
+    pub(super) fn continuous(&self) -> bool {
+        self.epoch.is_some()
+    }
+
     pub(crate) fn deadline(&self, settled: &Self, start_ms: u64) -> Option<WebsiteDeadline> {
         let epoch = self.epoch.as_ref()?;
         if !Arc::ptr_eq(epoch, settled.epoch.as_ref()?) || start_ms > settled.wall_ms {
@@ -51,7 +59,7 @@ pub(crate) struct WebsiteDeadline {
 }
 
 impl WebsiteDeadline {
-    fn live_at(&self, time: &WebsiteTime) -> bool {
+    pub(super) fn live_at(&self, time: &WebsiteTime) -> bool {
         time.epoch
             .as_ref()
             .is_some_and(|epoch| Arc::ptr_eq(epoch, &self.epoch))
@@ -65,6 +73,10 @@ pub(super) struct WebsiteLeases {
     epoch: Arc<()>,
     last: Option<(u64, u64)>,
     rows: HashMap<String, (AgentGrant, Arc<WebsiteDeadline>)>,
+    // Replacing an Always grant can leave the stored row byte-for-byte identical.
+    // A call checking the page holds a token for that grant. Dropping this weak
+    // reference on each rewrite lets the call detect even an identical replacement.
+    permanent: HashMap<String, Weak<()>>,
 }
 
 impl WebsiteLeases {
@@ -114,6 +126,24 @@ impl WebsiteLeases {
         (issued == row).then_some(deadline)
     }
 
+    pub(super) fn permanent_witness(&mut self, row: &AgentGrant) -> Arc<()> {
+        self.permanent
+            .retain(|_, witness| witness.strong_count() != 0);
+        if let Some(witness) = self.permanent.get(&row.id).and_then(Weak::upgrade) {
+            return witness;
+        }
+        let witness = Arc::new(());
+        self.permanent
+            .insert(row.id.clone(), Arc::downgrade(&witness));
+        witness
+    }
+
+    pub(super) fn matches_permanent_witness(&self, row: &AgentGrant, witness: &Arc<()>) -> bool {
+        self.permanent
+            .get(&row.id)
+            .is_some_and(|current| current.as_ptr() == Arc::as_ptr(witness))
+    }
+
     pub(super) fn publish(
         &mut self,
         rows: &[AgentGrant],
@@ -121,6 +151,11 @@ impl WebsiteLeases {
         deadline: Option<&WebsiteDeadline>,
         machine: Option<&str>,
     ) {
+        self.permanent.retain(|id, witness| {
+            witness.strong_count() != 0
+                && !written.contains(id)
+                && rows.iter().any(|row| row.id == *id)
+        });
         self.rows
             .retain(|id, (issued, _)| !written.contains(id) && rows.contains(issued));
         if let Some(deadline) = deadline {

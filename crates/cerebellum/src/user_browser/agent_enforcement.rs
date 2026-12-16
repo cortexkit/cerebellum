@@ -3,9 +3,53 @@
 //! the same site in the agent's browser profile.
 
 use super::{refusal, Context, InvocationGrant, PeerScope};
-use crate::agent_grants::{BrowserTarget, GrantDemand, GrantHolder};
+use crate::agent_grants::{
+    BrowserTarget, ClassificationUpgrade, ClassificationUse, GrantDemand, GrantHolder, GrantUse,
+};
+use crate::authorization::{HazardClass, Severity};
 use crate::cingulate_client::{desk::RaisedCard, wire::Record};
 use serde_json::Value;
+use std::{collections::BTreeSet, sync::Arc};
+
+pub(super) enum SiteUse<'a> {
+    Ordinary,
+    Classification,
+    Upgrade(Option<&'a Arc<ClassificationUse>>),
+}
+
+impl SiteUse<'_> {
+    pub(super) fn track(&self, grant: &mut InvocationGrant, used: GrantUse) {
+        if matches!(self, Self::Classification) {
+            grant.classification = crate::grant_enforcement::track_classification(&used);
+        } else {
+            crate::grant_enforcement::track(&used);
+        }
+        grant.authorizing_row = Some(used);
+    }
+
+    pub(super) fn hold(
+        &self,
+        context: &Context<'_>,
+        grant: &InvocationGrant,
+        expected: &RaisedCard,
+    ) -> Option<Arc<ClassificationUpgrade>> {
+        let Self::Upgrade(Some(read)) = self else {
+            return None;
+        };
+        context.planes.consent.hold_website_classification(
+            expected,
+            context.planes.management.agent_grants(),
+            read,
+            GrantDemand::Browser {
+                target: BrowserTarget::UserBrowser,
+                origin: grant.origin.clone(),
+                severity: grant.severity,
+                hazards: grant.hazards.clone(),
+            },
+            context.cancel.clone(),
+        )
+    }
+}
 
 pub(super) fn revoke_access(
     store: &crate::agent_grants::AgentGrants,
@@ -24,12 +68,24 @@ pub(super) fn revoke_access(
 }
 
 impl Context<'_> {
+    pub(super) async fn authorize_with_peer(
+        &self,
+        origin: &str,
+        severity: Severity,
+        hazards: BTreeSet<HazardClass>,
+        peer: PeerScope,
+    ) -> Result<InvocationGrant, Value> {
+        self.authorize_site(origin, severity, hazards, peer, SiteUse::Ordinary)
+            .await
+    }
+
     pub(super) fn record_agent_answer(
         &self,
         mut grant: InvocationGrant,
         expected: &RaisedCard,
         record: &Record,
         peer: PeerScope,
+        usage: SiteUse<'_>,
     ) -> Result<InvocationGrant, Value> {
         let holder = crate::permission_scope::minting_holder(self.facts)
             .ok_or_else(|| refusal("agent_not_attested"))?;
@@ -67,8 +123,7 @@ impl Context<'_> {
                 )
             })
             .ok_or_else(|| refusal("grant_not_recorded"))?;
-        crate::grant_enforcement::track(&used);
-        grant.authorizing_row = Some(used);
+        usage.track(&mut grant, used);
         Ok(grant)
     }
 }
