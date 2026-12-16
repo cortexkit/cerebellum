@@ -678,7 +678,11 @@ impl ProductionLaunchService {
         if !crate::custody::arguments_are_quarantinable(&argument_text) {
             return Err(json!({"outcome": "internal_failure", "stage": "argument_quarantine"}));
         }
-        let (environment, crash_reports) = prepare_launch_environment(&profile_directory)?;
+        let (environment, crash_reports) = control_launch::prepare_launch_environment(
+            &profile_directory,
+            #[cfg(all(test, target_os = "macos"))]
+            None,
+        )?;
 
         let request = AttestedLaunchRequest {
             launch_attempt_id: launch_attempt_id.to_string(),
@@ -974,35 +978,6 @@ pub fn browser_launch_environment(
         OsString::from(crate::browser_crash_reports::BREAKPAD_DUMP_LOCATION),
         crash_reports.path().as_os_str().to_os_string(),
     )]
-}
-
-/// A launch's environment, and the crash-report directory it names (macOS
-/// only), which the launch's session cleanup deletes.
-type PreparedLaunchEnvironment = (Vec<(OsString, OsString)>, Option<CrashReportDirectory>);
-
-/// A launch's environment, with the crash-report directory it names (macOS),
-/// or the refusal when no directory safe from backup could be made. The
-/// directory is deleted when the returned value is dropped, so a launch that
-/// fails after this does not leave it behind.
-#[cfg(target_os = "macos")]
-fn prepare_launch_environment(
-    profile_directory: &Path,
-) -> Result<PreparedLaunchEnvironment, Value> {
-    let crash_reports = CrashReportDirectory::create()
-        .map_err(crate::browser_crash_reports::CrashReportRefusal::launch_refusal)?;
-    Ok((
-        browser_launch_environment(profile_directory, &crash_reports),
-        Some(crash_reports),
-    ))
-}
-
-/// Linux needs no crash-report directory of its own; see its
-/// [`browser_launch_environment`].
-#[cfg(target_os = "linux")]
-fn prepare_launch_environment(
-    profile_directory: &Path,
-) -> Result<PreparedLaunchEnvironment, Value> {
-    Ok((browser_launch_environment(profile_directory), None))
 }
 
 #[cfg(any(target_os = "linux", test))]

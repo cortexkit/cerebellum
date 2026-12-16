@@ -8,6 +8,8 @@ use crate::browser_choice::{
     resolution::{ResolutionBudget, ResolutionFailure, ResolutionWorkers},
     BrowserProduct,
 };
+#[cfg(all(test, target_os = "macos"))]
+use crate::browser_crash_reports::test_support::ScriptedQuery;
 use crate::browser_launch::{
     commit_barred_observing_intent, AttestedLaunchError, AttestedLaunchRequest,
     BarredLaunchProcess, BarredProcessLauncher, BrowserProcessGeneration, ExecutableIdentityChain,
@@ -106,6 +108,8 @@ pub(crate) struct Hooks {
     now: Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>,
     before_creation: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     acquired: Option<std::sync::Arc<TestProfileObserver>>,
+    #[cfg(target_os = "macos")]
+    backup_query: Option<std::sync::Arc<ScriptedQuery>>,
     pub(crate) journal: Option<cerebellum_core::journal::InMemoryJournalStorage>,
 }
 
@@ -166,6 +170,11 @@ impl<'a> Attempt<'a> {
 
     pub(super) fn check(&self) -> Result<(), Value> {
         self.remaining().map(drop).map_err(Refusal::as_json)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn backup_query(&self) -> Option<&ScriptedQuery> {
+        self.hooks.and_then(|hooks| hooks.backup_query.as_deref())
     }
 
     pub(super) fn resolve(
