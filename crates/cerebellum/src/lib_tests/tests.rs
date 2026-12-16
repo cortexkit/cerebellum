@@ -525,9 +525,10 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
     let mut planes = isolated_test_planes(&Arc::new(HealthState::default()));
     planes.management = Arc::new(
         ManagementPlane::new(Arc::new(management::PlatformResolver::new())).with_agent_grants(
-            Arc::new(agent_grants::AgentGrants::in_memory(Some(
-                "machine-test".into(),
-            ))),
+            Arc::new(
+                agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                    .with_lease_clock(planes.lease_clock.clone()),
+            ),
         ),
     );
     planes.browser = Arc::new(
@@ -1029,7 +1030,8 @@ fn asked_ahead_device_check_planes(service: &Arc<cingulate_client::ScriptedCingu
     let mut planes = open_grant_planes();
     planes.management = Arc::new(
         ManagementPlane::new(Arc::new(NothingRunning)).with_agent_grants(Arc::new(
-            agent_grants::AgentGrants::in_memory(Some("machine-test".into())),
+            agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                .with_lease_clock(planes.lease_clock.clone()),
         )),
     );
     let planes = planes.with_cingulate(

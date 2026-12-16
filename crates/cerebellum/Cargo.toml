@@ -57,8 +57,9 @@ cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
 cerebellum-ability-host = { path = "../cerebellum-ability-host" }
 base64 = "0.22"
+png = "=0.17.16"
 cortexkit-bus-naming = "=0.5.22"
-cortexkit-bus-client = "=0.5.5"
+cortexkit-bus-client = "=0.6.2"
 cortexkit-bus-nats = "=0.5.10"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-resource-busy = { workspace = true }
@@ -67,7 +68,7 @@ cortexkit-paths = "=0.1.2"
 cerebellum-core = { path = "../cerebellum-core" }
 cerebellum-computer = { path = "../cerebellum-computer" }
 subc-protocol = { workspace = true }
-subc-client-rs = "=0.49.3"
+subc-client-rs = "=0.52.3"
 subc-control = { workspace = true }
 subc-transport = { workspace = true }
 subc-jsonc = { workspace = true }
@@ -82,8 +83,8 @@ zeroize = "=1.9.1"
 # The tool-provider/v1 contract supplies catalog, pin and late-result types.
 # The conformance companion shares the production protocol version so catalog,
 # schema-pin and late-result checks use the same wire types.
-cortexkit-role-tool-provider = "=0.15.34"
-cortexkit-role-tool-display = "=0.1.17"
+cortexkit-role-tool-provider = "=0.15.36"
+cortexkit-role-tool-display = "=0.1.18"
 getrandom = "=0.2.17"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -115,9 +116,9 @@ cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
 cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
 async-trait = "0.1"
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
-cortexkit-role-tool-provider-conformance = "=0.15.38"
-cortexkit-role-tool-provider = { version = "=0.15.34", features = ["test-vectors"] }
-cortexkit-role-tool-display = { version = "=0.1.17", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.40"
+cortexkit-role-tool-provider = { version = "=0.15.36", features = ["test-vectors"] }
+cortexkit-role-tool-display = { version = "=0.1.18", features = ["test-vectors"] }
 occipital-lang = { package = "cortexkit-occipital-lang", version = "=0.1.20" }
 occipital-registry = { package = "cortexkit-occipital-registry", version = "=0.1.11" }
 tokio = { workspace = true, features = ["test-util"] }
@@ -125,7 +126,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # publishable daemon package was split off; the harness follows the code.
 subc-daemon = { workspace = true, features = ["test-support"] }
 # Check settings presets and compare the schema with the module page headings.
-subc-config = "=0.2.1"
+subc-config = "=0.2.7"
 # The in-process daemon the live tests boot emits tracing events and installs
 # no subscriber of its own; without one here, every daemon-side line is
 # discarded before it exists. Both crates are already in the graph via subc-daemon.

@@ -21,14 +21,20 @@ export function fakeChrome() {
   const localStore = {};
   const observations = new Map();
   const sentinels = new Map();
+  const autoAttach = new Map();
+  const sessionRules = new Map();
+  const targetKey = target => JSON.stringify([target.tabId, target.sessionId]);
   let nextDocument = 0;
+  // The fake debugger runs in the caller's stack. Give commands and detachment
+  // separate ticks so input during a command isn't on the attach/detach edge.
+  let elapsed = 0;
   let nextTab = 10;
   // Chrome gives every new group a fresh id; the first one here is 7.
   let nextGroup = 7;
   const ports = [];
   const chrome = {
     calls, tabData, groups, observations, ports, sentinels,
-    now: () => performance.timeOrigin + performance.now(),
+    now: () => elapsed,
     input(tabId, event, frameId = 0) { sentinels.get(`${tabId}:${frameId}`)?.event({ isTrusted: true, ...event }); },
     runtime: {
       id: "test-extension", onMessage: new Event(), onStartup: new Event(), onInstalled: new Event(),
@@ -52,11 +58,24 @@ export function fakeChrome() {
     // disabled, and when the browser restarts; storage.local stays.
     clearSession() { for (const key of Object.keys(store)) delete store[key]; },
     permissions: { async contains(options) { calls.push(["hostPermission", options]); return true; } },
+    declarativeNetRequest: {
+      MAX_NUMBER_OF_REGEX_RULES: 1000,
+      async isRegexSupported({ regex }) { new RegExp(regex); return { isSupported: true }; },
+      MAX_NUMBER_OF_SESSION_RULES: 5000,
+      async getSessionRules() { return structuredClone([...sessionRules.values()]); },
+      async updateSessionRules({ removeRuleIds = [], addRules = [] }) {
+        calls.push(["sessionRules", removeRuleIds, addRules]);
+        for (const id of removeRuleIds) sessionRules.delete(id);
+        for (const rule of addRules) sessionRules.set(rule.id, structuredClone(rule));
+      },
+    },
     tabs: {
       onUpdated: new Event(), onMoved: new Event(), onRemoved: new Event(), onReplaced: new Event(), onActivated: new Event(), onCreated: new Event(),
+      onAttached: new Event(), onDetached: new Event(),
       async get(id) { calls.push(["get", id]); if (!tabData.has(id)) throw new Error("closed"); return { ...tabData.get(id) }; },
       async query(query) {
         if (query.active === true && query.lastFocusedWindow === true) return [...tabData.values()].filter(tab => tab.active).map(({ id, windowId }) => ({ id, windowId }));
+        if (Object.keys(query).length === 0) return [...tabData.values()].map(tab => ({ ...tab }));
         if (!Number.isInteger(query.groupId)) throw new Error("outside enumeration forbidden");
         calls.push(["query", query]);
         return [...tabData.values()].filter(tab => tab.groupId === query.groupId && (query.windowId === undefined || tab.windowId === query.windowId)).map(tab => ({ ...tab }));
@@ -83,7 +102,8 @@ export function fakeChrome() {
         if (options.documentId && options.documentId !== (tabData.get(tabId)?.documentId ?? `document-${tabId}`)) throw new Error("Could not establish connection. Receiving end does not exist.");
         const key = `${tabId}:${options.frameId ?? 0}`;
         if (!observations.has(key)) throw new Error("Could not establish connection. Receiving end does not exist.");
-        const observation = sentinels.get(key).send(message.operation);
+        const observation = sentinels.get(key).send(message.operation, message);
+        if (message.operation === "mark") return observation;
        if (!observation) throw new Error("Could not establish connection. Receiving end does not exist.");
         observations.set(key, observation);
         return observation;
@@ -96,7 +116,7 @@ export function fakeChrome() {
       async remove() { throw new Error("tab closing forbidden"); },
     },
     tabGroups: {
-      onRemoved: new Event(), onUpdated: new Event(),
+      onCreated: new Event(), onRemoved: new Event(), onUpdated: new Event(), onMoved: new Event(),
       async get(id) { if (!groups.has(id)) throw new Error("missing group"); return { ...groups.get(id) }; },
       async update(id, value) { Object.assign(groups.get(id), value); calls.push(["groupUpdate", id, value]); return { ...groups.get(id) }; },
     },
@@ -114,13 +134,22 @@ export function fakeChrome() {
       observations.set(key, observer.send("sample"));
       return [];
     } },
-    webNavigation: { onCreatedNavigationTarget: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), async getAllFrames({ tabId }) { return [{ tabId, frameId: 0, url: tabData.get(tabId)?.url ?? "https://example.com/", documentId: tabData.get(tabId)?.documentId ?? `document-${tabId}` }]; } },
+    webNavigation: { onCreatedNavigationTarget: new Event(), onTabReplaced: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), async getAllFrames({ tabId }) { return [{ tabId, frameId: 0, url: tabData.get(tabId)?.url ?? "https://example.com/", documentId: tabData.get(tabId)?.documentId ?? `document-${tabId}` }]; } },
+    webRequest: { onBeforeRequest: new Event(), onResponseStarted: new Event(), onCompleted: new Event(), onErrorOccurred: new Event() },
     debugger: {
       onEvent: new Event(), onDetach: new Event(),
+      attachChild(source, sessionId, targetInfo, beforeUnpaused) {
+        const options = autoAttach.get(targetKey(source));
+        const waitingForDebugger = !!options?.waitForDebuggerOnStart;
+        if (!waitingForDebugger) beforeUnpaused?.();
+        this.onEvent.emit(source, "Target.attachedToTarget", { sessionId, targetInfo, waitingForDebugger });
+      },
       async attach(target, version) { calls.push(["attach", target, version]); },
-      async detach(target) { calls.push(["detach", target]); },
+      async detach(target) { elapsed += 1; calls.push(["detach", target]); },
       async sendCommand(target, method, params) {
+        elapsed += 1;
         calls.push(["cdp", target, method, params]);
+        if (method === "Target.setAutoAttach") autoAttach.set(targetKey(target), params);
         if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", loaderId: "loader", url: tabData.get(target.tabId)?.url ?? "about:blank" } } };
         if (method === "Page.createIsolatedWorld") return { executionContextId: 55 };
         if (method === "Runtime.evaluate") return { result: { value: true } };
@@ -133,7 +162,7 @@ export function fakeChrome() {
     },
     contextMenus: { onClicked: new Event(), create(options) { calls.push(["menu", options]); }, async removeAll() {} },
     alarms: { onAlarm: new Event(), async create(name, options) { calls.push(["alarm", name, options]); } },
-    windows: { onFocusChanged: new Event(), async update(id, options) {
+    windows: { onFocusChanged: new Event(), onRemoved: new Event(), async update(id, options) {
       if (!chrome.allowPopupRecovery) throw new Error("window focus forbidden");
       calls.push(["restoreWindow", id, options]);
       return {};

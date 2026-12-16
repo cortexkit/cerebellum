@@ -1,0 +1,49 @@
+use super::*;
+
+/// Replies from the extension describe a tab in the person's Chrome, not a
+/// browser the agent launched. Validate their fields and outcomes separately
+/// so adding a user-browser reply does not change `browser:own` replies.
+pub(crate) fn validate_user_browser_result(
+    action: &str,
+    result: &Value,
+) -> Result<(), CapabilityResultValidationError> {
+    let schema = user_browser_result_schema(action);
+    let mut violations = Vec::new();
+    collect_result_violations(&schema, result, "$", &mut violations);
+    violations.sort();
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(CapabilityResultValidationError::ReplyViolations {
+            capability_id: format!("browser:user:{action}"),
+            violations,
+        })
+    }
+}
+
+pub(super) fn add_page_and_handoff(schema: &mut Value, action: &str) {
+    if !matches!(action, "revoke_access" | crate::management::REVOKE_ACCESS) {
+        schema["properties"]["needs_person"] = closed_object(
+            json!({"kind":enum_schema(&["sign_in","confirm"]),"site":string_schema()}),
+            &["kind", "site"],
+        );
+        schema["properties"]["expires_in_ms"] = integer_schema();
+    }
+    schema["properties"]["read_page"] = schema.clone();
+    if matches!(action, "present" | "resume") {
+        schema["properties"]["outcome"]["enum"]
+            .as_array_mut()
+            .expect("outcome enum")
+            .extend(
+                [
+                    "presented",
+                    "resumed",
+                    "handoff_open",
+                    "no_handoff",
+                    "present_failed",
+                ]
+                .map(|outcome| json!(outcome)),
+            );
+        schema["properties"]["handoff"] = enum_schema(&["closed_by_caller"]);
+    }
+}

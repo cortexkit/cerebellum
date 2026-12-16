@@ -64,19 +64,19 @@ impl Fixture {
 struct TestImage(PathBuf);
 
 impl TestImage {
-    fn empty(dir: PathBuf) -> Self {
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn new() -> Self {
+    fn empty() -> Self {
         let mut random = [0; 8];
         getrandom::getrandom(&mut random).unwrap();
         let dir = Path::new("/tmp").join(format!(
             "ck-ability-launch-{:016x}",
             u64::from_ne_bytes(random)
         ));
-        let image = Self::empty(dir);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn new() -> Self {
+        let image = Self::empty();
         copy_bounded(&std::env::current_exe().unwrap(), &image.path());
         write_expected_peer(&image.0);
         image
@@ -129,6 +129,24 @@ fn copy_bounded(from: &Path, to: &Path) {
             to.display()
         ),
     }
+}
+
+fn strip_test_image(path: &Path) {
+    const STRIP_LIMIT: Duration = Duration::from_secs(60);
+    let diagnostics = path.with_extension("strip-stderr");
+    let arguments = [
+        OsStr::new("-c"),
+        OsStr::new("exec /usr/bin/strip -S -x \"$1\" 2>\"$0\""),
+        diagnostics.as_os_str(),
+        path.as_os_str(),
+    ];
+    run_bounded(Path::new("/bin/sh"), &arguments, STRIP_LIMIT).unwrap_or_else(|error| {
+        panic!(
+            "strip for {} failed (deadline {STRIP_LIMIT:?}): {error:?}; stderr: {}",
+            path.display(),
+            fs::read_to_string(&diagnostics).unwrap_or_default().trim(),
+        )
+    });
 }
 
 fn harden_test_image(path: &Path) {
@@ -423,14 +441,28 @@ async fn linker_signed_fd3_peers_refuse_and_close_at_exit() {
 
 #[test]
 fn fd3_serves_only_a_verified_hardened_peer_and_closes_at_exit() {
-    let image = TestImage::new();
+    let image = TestImage::empty();
+    let original = std::env::current_exe().unwrap();
+    let staging = image.0.join("fixture-image");
     let launcher = image.0.join("ckdev-ability-service");
     let helper = image.0.join(HARDENED_HELPER);
-    copy_bounded(&image.path(), &launcher);
-    fs::rename(image.path(), &helper).unwrap();
-    // Sign and launch the copies in the owner-only /tmp directory. Signing
-    // beside the test executable can stall on the runner's build volume,
-    // and codesign can also hang in the per-user $TMPDIR on macOS.
+    // Remove debug and local symbols once, from the private staging copy.
+    // Both images still need separate signatures, but each signer has less to hash.
+    copy_bounded(&original, &staging);
+    strip_test_image(&staging);
+    copy_bounded(&staging, &launcher);
+    fs::rename(staging, &helper).unwrap();
+    let original_size = fs::metadata(original).unwrap().len();
+    for path in [&launcher, &helper] {
+        let size = fs::metadata(path).unwrap().len();
+        assert!(
+            size < original_size,
+            "{} still has the full test image ({size} bytes, original {original_size} bytes)",
+            path.display()
+        );
+    }
+    // Sign and launch in the owner-only /tmp directory. Signing beside the test
+    // executable or in the per-user $TMPDIR can stall on the macOS runner.
     harden_test_image(&helper);
     harden_test_image(&launcher);
     // Preserve the nested libtest's panic if the launcher exits unsuccessfully.
@@ -451,6 +483,13 @@ fn fd3_serves_only_a_verified_hardened_peer_and_closes_at_exit() {
             fs::read_to_string(image.0.join("peer-check-error")).unwrap_or_default(),
         )
     });
+    // Libtest can exit successfully after running zero tests. Only the nested
+    // launcher writes the peer identity in this initially empty directory.
+    assert!(
+        image.0.join("expected-peer").is_file(),
+        "hardened launcher fixture did not run; launcher output: {}",
+        fs::read_to_string(diagnostics).unwrap_or_default(),
+    );
 }
 
 #[tokio::test]

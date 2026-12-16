@@ -30,8 +30,9 @@ pub(super) async fn readback(
     before: &Document,
     once: &InvocationGrant,
     destinations: &BTreeMap<String, InvocationGrant>,
+    settled: bool,
     reply: &mut Value,
-) {
+) -> bool {
     let input_sent = reply["outcome"] == "ok" && reply["input_dispatched"] == true;
     let outline = {
         let state = context.target().state();
@@ -56,25 +57,27 @@ pub(super) async fn readback(
         if landed.interaction != before.interaction {
             return Err(read_again(false));
         }
+        let grants = frame_privacy::ReadGrants {
+            primary: once,
+            destinations: Some(destinations),
+        };
         let origin = origin(&landed.committed.url)?;
-        let grant = destinations.get(&origin).unwrap_or(once);
-        if !context.granted(
-            &origin,
-            Severity::new(1, false, false),
-            &BTreeSet::new(),
-            Some(grant),
-        ) {
+        if !grants.covers(context, &origin) {
             return Err(refusal("landing_site_not_authorized"));
         }
+        let grant = destinations.get(&origin).unwrap_or(once);
+        let peer = context.peer_scope(&origin, landed.root_network());
+        if context.restrict_frames(grant) && peer != PeerScope::Eligible {
+            return Err(peer.refusal());
+        }
         bind_observer_continuity(landed.observer_continuity);
-        Ok((landed, grant))
+        Ok((landed, grants))
     }
     .await;
-    let Ok((landed, grant)) = ready else {
+    let Ok((landed, grants)) = ready else {
         action_report::add_to_reply(reply, None, false, input_sent);
-        return;
+        return false;
     };
-    let settled = observe(context, tab, &landed).await.unwrap_or(false);
     let read = Readback {
         before: outline,
         navigated: before.committed.loader_id != landed.committed.loader_id,
@@ -84,8 +87,19 @@ pub(super) async fn readback(
     let page = READBACK
         .scope(
             read,
-            capture(context, tab, &read_args, &landed, grant, None),
+            capture(context, tab, &read_args, &landed, grants, None),
         )
         .await;
     action_report::add_to_reply(reply, page.as_ref().ok(), settled, input_sent);
+    if let Ok(page) = page {
+        prompts::add(reply, page["needs_person"].clone());
+        settled && !readback_changed(before, &landed, &page)
+    } else {
+        false
+    }
+}
+
+fn readback_changed(before: &Document, landed: &Document, page: &Value) -> bool {
+    before.committed != landed.committed
+        || page["state_text"] != state_text::action_report::NO_CHANGE
 }

@@ -508,9 +508,8 @@ impl StandingGrantStorage for FilesystemStandingGrantStorage {
 /// The clock that stamps standing rows and decides when they expire, read as
 /// wall-clock milliseconds since the Unix epoch.
 ///
-/// A wall clock rather than the module's monotonic lease clock because a row
-/// outlives the process: the lease clock's epoch is the module's start, so an
-/// expiry stamped by one run would mean nothing to the next.
+/// Durable rows use wall timestamps. Temporary unified website grants also
+/// require a separate suspend-inclusive deadline from the running service.
 pub trait WallClock: Send + Sync {
     fn now_ms(&self) -> u64;
     fn subscribe(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -552,6 +551,12 @@ impl ManualWallClock {
     pub fn advance_ms(&self, by: u64) {
         self.0.fetch_add(by, Ordering::SeqCst);
         self.1.send_replace(self.0.load(Ordering::SeqCst));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ms_for_test(&self, time: u64) {
+        self.0.store(time, Ordering::SeqCst);
+        self.1.send_replace(time);
     }
 }
 
@@ -986,7 +991,7 @@ pub(crate) fn domain_covers(domain: &str, origin: &str) -> bool {
 /// Special-use and commonly deployed private DNS suffixes, including names
 /// described by RFC 6761, RFC 8375, and RFC 6762 Appendix G. These names and their
 /// subdomains are not public websites, even when an enclosing PSL rule exists.
-const NON_PUBLIC_DNS_SUFFIXES: &[&str] = &[
+pub(crate) const NON_PUBLIC_DNS_SUFFIXES: &[&str] = &[
     "localhost",
     "local",
     "internal",

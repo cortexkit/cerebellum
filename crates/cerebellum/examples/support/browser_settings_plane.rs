@@ -236,7 +236,7 @@ pub(super) async fn exercise(pipe: Pipe, url: &str, child: Child) -> Result<(), 
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            planes.lease_clock.clone(),
+                planes.lease_clock().clone(),
             DEADLINE,
         )
         .with_result_schema_enforcement(

@@ -255,6 +255,47 @@ fn next_tag<'a>(markup: &'a str, at: &mut usize) -> Option<(usize, Tag<'a>)> {
     None
 }
 
+/// A parent's HTML can carry a child's inline document in `srcdoc` or a data
+/// URL. When a child was withheld, show only the separately authorized child
+/// captures and omission markers, not inline frame declarations.
+pub(crate) fn strip_frame_owners(markup: &str, strip: bool) -> Cow<'_, str> {
+    if !strip {
+        return Cow::Borrowed(markup);
+    }
+    let mut at = 0;
+    let mut copied = 0;
+    let mut output = String::new();
+    while let Some((start, tag)) = next_tag(markup, &mut at) {
+        if tag.closing {
+            continue;
+        }
+        if tag.name.eq_ignore_ascii_case("iframe") || tag.name.eq_ignore_ascii_case("fencedframe") {
+            output.push_str(&markup[copied..start]);
+            at = raw_end(markup, at, tag.name);
+            at = tag_at(markup, at).map_or(at, |close| close.end);
+            copied = at;
+        } else if tag.name.eq_ignore_ascii_case("frame") {
+            output.push_str(&markup[copied..start]);
+            copied = at;
+        } else if tag.name.eq_ignore_ascii_case("script") {
+            at = script_end(markup, at);
+        } else if ["style", "title", "textarea", "xmp", "noembed", "noframes"]
+            .iter()
+            .any(|name| tag.name.eq_ignore_ascii_case(name))
+        {
+            at = raw_end(markup, at, tag.name);
+        } else if tag.name.eq_ignore_ascii_case("plaintext") {
+            break;
+        }
+    }
+    if copied == 0 {
+        Cow::Borrowed(markup)
+    } else {
+        output.push_str(&markup[copied..]);
+        Cow::Owned(output)
+    }
+}
+
 fn svg_body<'a>(markup: &'a str, at: &mut usize) -> (usize, Option<&'a str>) {
     let mut depth = 0usize;
     let mut svg_depth = 0usize;

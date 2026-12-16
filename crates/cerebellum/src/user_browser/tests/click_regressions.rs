@@ -10,6 +10,108 @@ pub(super) fn focus_only(plan: &Value) -> bool {
     })
 }
 
+async fn native_field_pointer_grant(kind: &str, action: &str, level: u8, allowed: bool) {
+    use super::website_reader::{recovered, store_at, ORIGIN, T};
+    use crate::agent_grants::{BrowserTarget, GrantSubject};
+
+    let (store, _) = store_at(T);
+    let fixture = recovered(&store, &[]);
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let mut capture = dom(false, false, false, false);
+        capture["nodes"][3]["attributes"] = json!(["type", kind]);
+        state.dom_override = Some(capture);
+        // The hit test excludes browser-internal elements. A hit on the spinner
+        // or clear button returns the input's node id, not the internal control.
+        state.hit_backend = Some(4);
+    }
+    super::agent_enforcement::seed_level(
+        &store,
+        BrowserTarget::UserBrowser,
+        GrantSubject::Origin(ORIGIN.into()),
+        level,
+    );
+    let tab = fixture.claim(1).await;
+    let args = if action == "click_point" {
+        let (image, cards) = fixture
+            .call(
+                1,
+                json!({"browser":"user","action":"screenshot","tab":tab}),
+                "deny",
+            )
+            .await;
+        assert_eq!(image["outcome"], "ok", "{image}");
+        assert!(cards.is_empty());
+        json!({"browser":"user","action":"click_point","tab":tab,"snapshot_id":image["snapshot_id"],
+            "point":{"x":0,"y":0},"image_width_px":image["image_width_px"],"image_height_px":image["image_height_px"],
+            "intent":"click the field","severity":{"tier":2,"credential":false,"financial":false}})
+    } else {
+        let (read, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(read["outcome"], "ok", "{read}");
+        assert!(cards.is_empty());
+        click(&tab, &read, &reference(&read, "Message"))
+    };
+    let (reply, cards) = fixture.call(1, args, "deny").await;
+    let state = fixture.state.lock().unwrap();
+    let mouse: Vec<_> = state
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .filter(|command| command["method"] == "Input.dispatchMouseEvent")
+        .collect();
+    if allowed {
+        assert_eq!(reply["outcome"], "ok", "{kind} {action}: {reply}");
+        assert!(cards.is_empty(), "{kind} {action}: {cards:?}");
+        assert_eq!(reply["input_dispatched"], true, "{reply}");
+        assert_eq!(mouse.len(), 2, "{kind} {action}: {mouse:?}");
+        assert_eq!(mouse[0]["params"]["type"], "mousePressed");
+        assert_eq!(mouse[0]["params"]["clickTarget"]["backendNodeId"], 4);
+        assert_eq!(mouse[1]["params"]["type"], "mouseReleased");
+    } else {
+        assert!(mouse.is_empty(), "Browse posted {kind} {action}: {mouse:?}");
+        assert_eq!(reply["input_dispatched"], false, "{reply}");
+        assert_eq!(
+            reply["reason"], "consent_declined",
+            "{kind} {action}: {reply}"
+        );
+        assert_eq!(cards.len(), 1);
+    }
+}
+
+async fn native_field_pointer_requires_edit(kind: &str, action: &str) {
+    use crate::authorization::{COMPOSE, MUTATE_REVERSIBLE};
+
+    native_field_pointer_grant(kind, action, MUTATE_REVERSIBLE, true).await;
+    native_field_pointer_grant(kind, action, COMPOSE, false).await;
+}
+
+#[tokio::test]
+async fn native_number_click_requires_edit() {
+    native_field_pointer_requires_edit("number", "click").await;
+}
+
+#[tokio::test]
+async fn native_number_click_point_requires_edit() {
+    native_field_pointer_requires_edit("number", "click_point").await;
+}
+
+#[tokio::test]
+async fn native_search_click_requires_edit() {
+    native_field_pointer_requires_edit("search", "click").await;
+}
+
+#[tokio::test]
+async fn native_search_click_point_requires_edit() {
+    native_field_pointer_requires_edit("search", "click_point").await;
+}
+
+#[tokio::test]
+async fn native_field_text_focus_still_allows_browse() {
+    for action in ["click", "click_point"] {
+        native_field_pointer_grant("text", action, crate::authorization::COMPOSE, true).await;
+    }
+}
+
 #[tokio::test]
 async fn an_unpainted_tab_refuses_before_measuring_or_dispatching_click_input() {
     let fixture = Fixture::new();
@@ -59,6 +161,97 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
                     && !matches!(method, "DOM.focus" | "Emulation.setFocusEmulationEnabled")
             }));
     }
+}
+
+#[tokio::test]
+async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    for found in [
+        Some(20),
+        Some(22),
+        Some(23),
+        Some(24),
+        Some(25),
+        Some(26),
+        Some(27),
+        Some(28),
+        None,
+    ] {
+        fixture.state.lock().unwrap().extension_revision = Some(found);
+        let reply = invoke(
+            &fixture.planes.user_browser,
+            Route { channel: 1, epoch: 1 },
+            &CancelHandle::pending(),
+            "cdp",
+            json!({
+                "tab": tab,
+                "navigation_guard": {"origins":["https://example.com"],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true},
+                "commands": [{"method":"Page.navigate","params":{"url":"https://example.com/other"}}]
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            sent(&fixture, "cdp").is_empty(),
+            "the guarded plan reached Dispatch"
+        );
+        assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+        assert_eq!(
+            reply["detail"]["extension_revision"],
+            json!(found),
+            "{reply}"
+        );
+        assert_eq!(
+            reply["detail"]["required_revision"],
+            revision::NAVIGATION_GUARD_MIN_REVISION,
+            "{reply}"
+        );
+        assert_eq!(reply["input_dispatched"], false, "{reply}");
+        assert!(
+            reply["remedy"].as_str().unwrap().contains("reload"),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn revision_eighteen_refuses_a_guarded_input_plan() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    fixture.state.lock().unwrap().extension_revision = Some(Some(18));
+
+    let (reply, _) = fixture
+        .call(
+            1,
+            click(&tab, &snapshot, &reference(&snapshot, "Go")),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+    assert_eq!(reply["detail"]["extension_revision"], 18, "{reply}");
+    assert_eq!(
+        reply["detail"]["required_revision"],
+        revision::NAVIGATION_GUARD_MIN_REVISION,
+        "{reply}"
+    );
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(
+        reply["remedy"].as_str().unwrap().contains("reload"),
+        "{reply}"
+    );
+    let state = fixture.state.lock().unwrap();
+    assert!(state.inputs.is_empty());
+    assert!(
+        state
+            .commands
+            .iter()
+            .all(|plan| plan.get("navigation_guard").is_none()),
+        "no guarded plan may reach Dispatch"
+    );
+    assert_eq!(state.cancels, 1, "the refused attachment must be cancelled");
 }
 
 #[tokio::test]
@@ -206,6 +399,7 @@ pub(super) fn attach_download_reply(
 #[tokio::test]
 async fn click_only_attributes_a_download_to_the_clicked_site_under_the_grant() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().dom_override = Some(super::prompts::no_prompt_dom());
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let request = click(&tab, &snapshot, &reference(&snapshot, "Go"));
@@ -225,7 +419,7 @@ async fn click_only_attributes_a_download_to_the_clicked_site_under_the_grant() 
 async fn cross_origin_download_requires_the_exact_authorized_link_destination() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
-    let mut capture = dom(false, false, false, false);
+    let mut capture = super::prompts::no_prompt_dom();
     capture["nodes"][2] = json!({"nodeId":3,"parentId":2,"backendNodeId":3,"nodeType":1,"nodeName":"A","localName":"a","attributes":["href","https://ungranted.example/attachment?report=one#link"]});
     fixture.state.lock().unwrap().dom_override = Some(capture);
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
@@ -299,6 +493,7 @@ async fn passive_row_descendant_does_not_intercept_but_other_controls_do() {
 #[tokio::test]
 async fn point_in_child_checks_top_screenshot_viewport_and_reports_actual_resize() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().child_url_override = Some(frame_privacy::CHILD_URL.into());
     let tab = fixture.claim(1).await;
     let (image, _) = fixture
         .call(

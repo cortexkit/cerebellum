@@ -39,6 +39,11 @@ pub(super) fn runtime_result(inputs: &mut Vec<String>, reverted: bool) -> Value 
 
 fn fixture() -> Fixture {
     let fixture = Fixture::new();
+    configure_select(&fixture);
+    fixture
+}
+
+fn configure_select(fixture: &Fixture) {
     let mut state = fixture.state.lock().unwrap();
     state.top_level_only = true;
     state.dom_override = Some(json!({"nodes":[
@@ -52,8 +57,6 @@ fn fixture() -> Fixture {
         {"nodeId":"select","ignored":false,"role":{"value":"combobox"},"name":{"value":"Platform"},"backendDOMNodeId":3,"childIds":["option"]},
         {"nodeId":"option","ignored":false,"role":{"value":"option"},"name":{"value":"macOS"},"backendDOMNodeId":4}
     ]}));
-    drop(state);
-    fixture
 }
 
 async fn prepare(fixture: &Fixture) -> (String, Value, Value) {
@@ -88,6 +91,44 @@ async fn native_option_uses_pinned_runtime_and_reports_value_without_geometry() 
         .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
         .any(|command| command["method"] == "DOM.scrollIntoViewIfNeeded"
             || command["method"] == "DOM.getContentQuads"));
+}
+
+#[tokio::test]
+async fn browse_can_read_a_native_select_but_needs_edit_to_change_its_value() {
+    use super::website_reader::{recovered, store_at, ORIGIN, T};
+    use crate::agent_grants::{BrowserTarget, GrantSubject};
+
+    let (store, clock) = store_at(T);
+    let fixture = recovered(&store, &[]);
+    configure_select(&fixture);
+    let old_id = super::agent_enforcement::seed_level(
+        &store,
+        BrowserTarget::UserBrowser,
+        GrantSubject::Origin(ORIGIN.into()),
+        2,
+    );
+    let (_, _, mut args) = prepare(&fixture).await;
+    args["severity"]["tier"] = json!(2);
+    let (denied, cards) = fixture.call(1, args.clone(), "deny").await;
+    assert_eq!(denied["reason"], "consent_declined", "{denied}");
+    assert_eq!(cards.len(), 1);
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+
+    *fixture.site.clock.lock().unwrap() = Some(clock);
+    let (allowed, cards) = fixture.call(1, args, "allow_30m").await;
+    assert_eq!(allowed["outcome"], "ok", "{allowed}");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(
+        fixture.state.lock().unwrap().inputs,
+        [input::NATIVE_SELECT_METHOD]
+    );
+    let row = store
+        .live_rows(None, store.now_ms())
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(row.id, old_id);
+    assert_eq!(row.max_level, 3);
 }
 
 #[tokio::test]
@@ -201,12 +242,14 @@ async fn native_option_still_checks_snapshot_person_and_click_tier() {
 
 #[tokio::test]
 async fn revision_seven_refuses_native_selection_before_dispatch() {
-    let fixture = fixture();
-    fixture.state.lock().unwrap().extension_revision = Some(Some(7));
+    let fixture = legacy_fixture(7);
     let (_, _, args) = prepare(&fixture).await;
     let (reply, _) = fixture.call(1, args, "allow_30m").await;
     assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-    assert_eq!(reply["detail"]["required_revision"], 8);
+    assert_eq!(
+        reply["detail"]["required_revision"],
+        revision::NAVIGATION_GUARD_MIN_REVISION
+    );
     assert!(reply["remedy"].as_str().unwrap().contains("reload"));
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
@@ -214,12 +257,28 @@ async fn revision_seven_refuses_native_selection_before_dispatch() {
 #[tokio::test]
 async fn older_revisions_allow_snapshots_but_refuse_native_option_selection() {
     for revision in [4, 6] {
-        let fixture = fixture();
-        fixture.state.lock().unwrap().extension_revision = Some(Some(revision));
+        let fixture = legacy_fixture(revision);
         let (_, _, args) = prepare(&fixture).await;
         let (reply, _) = fixture.call(1, args, "allow_30m").await;
         assert_eq!(reply["reason"], "extension_outdated", "{reply}");
-        assert_eq!(reply["detail"]["required_revision"], 8);
+        assert_eq!(
+            reply["detail"]["required_revision"],
+            revision::NAVIGATION_GUARD_MIN_REVISION
+        );
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
     }
+}
+
+fn legacy_fixture(revision: u64) -> Fixture {
+    let fixture = fixture();
+    // Isolate the native-selection compatibility check from the newer
+    // connected-peer requirement, which refuses these builds even on reads.
+    fixture
+        .planes
+        .user_browser
+        .target()
+        .strict_document_peers
+        .store(false, Ordering::Relaxed);
+    fixture.state.lock().unwrap().extension_revision = Some(Some(revision));
+    fixture
 }

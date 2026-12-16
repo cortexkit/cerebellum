@@ -14,10 +14,11 @@ const READ_METHODS = new Set([
 // have changed the page, including when it times out or loses its reply.
 // Debugger enables configure only this action's debugger; frame-owner, HTML,
 // quad and hit-test queries only observe the page, so they are listed there.
-// Unlisted methods count as mutations. Runtime.callFunctionOn is exempt only
-// for the exact native focus-check function documented as HAS_FOCUS in PROTOCOL.md.
+// Unlisted methods count as mutations.
 const INPUT_METHODS = new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "DOM.focus", "DOM.scrollIntoViewIfNeeded"]);
 export const NATIVE_SELECT_METHOD = "Extension.chooseNativeOption";
+export const FRAME_RECTS_METHOD = "Extension.frameRects";
+export const HAS_FOCUS_METHOD = "Extension.hasFocus";
 
 export function classifyCommand(command) {
   if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command", "update cerebellum and the extension together");
@@ -30,9 +31,19 @@ export function classifyCommand(command) {
     if (command.frame_id || Object.keys(command.params).length !== 2 || !Number.isSafeInteger(ms) || ms < 0 || ms > 30000 || !Number.isSafeInteger(quiet_ms) || quiet_ms < 1 || quiet_ms > 2000) throw new Refusal("invalid_command");
     return "read";
   }
-  if (command.method === NATIVE_SELECT_METHOD) {
-    if (!command.frame_id || !command.loader_id || !command.session_id || Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.backendNodeId) || command.params.backendNodeId <= 0) throw new Refusal("invalid_command", "provide a native option backend node id in a verified frame");
-    return "input";
+  if (command.method === FRAME_RECTS_METHOD) {
+    const { frames, hidden } = command.params;
+    const id = value => typeof value === "string" && value.length > 0 && value.length <= 256;
+    if (command.frame_id || Object.keys(command.params).length !== 2 || !Array.isArray(frames) || !frames.length || frames.length > 256 || !Array.isArray(hidden) || hidden.length >= frames.length
+        || !frames.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(id)) || !hidden.every(id)) throw new Refusal("invalid_command");
+    return "read";
+  }
+  if ([NATIVE_SELECT_METHOD, HAS_FOCUS_METHOD].includes(command.method)) {
+    const focus = command.method === HAS_FOCUS_METHOD;
+    if (!command.frame_id || !command.loader_id || !command.session_id || Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.backendNodeId) || command.params.backendNodeId <= 0) {
+      throw new Refusal("invalid_command", focus ? "provide a backend node id in a verified frame" : "provide a native option backend node id in a verified frame");
+    }
+    return focus ? "read" : "input";
   }
   const objectId = command.params.objectId;
   const validObjectId = typeof objectId === "string" && objectId.length > 0 || objectId && typeof objectId === "object" && Number.isInteger(objectId.$result) && objectId.$result >= 0 && Array.isArray(objectId.path) && Object.keys(objectId).every(key => ["$result", "path"].includes(key));

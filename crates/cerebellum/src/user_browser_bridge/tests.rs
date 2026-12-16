@@ -7,6 +7,20 @@ const ROUTE: Route = Route {
     channel: 7,
     epoch: 9,
 };
+const ATTACHED: MessageBody = MessageBody::Attached {
+    extension_revision: Some(EXTENSION_REVISION),
+};
+
+#[test]
+fn legacy_attached_without_a_revision_still_decodes() {
+    let body: MessageBody = serde_json::from_str(r#"{"type":"attached"}"#).unwrap();
+    assert_eq!(
+        body,
+        MessageBody::Attached {
+            extension_revision: None
+        }
+    );
+}
 
 fn launch(
     bridge: &UserBrowserBridge,
@@ -71,7 +85,7 @@ async fn dispatch_deadline_never_resends_the_command() {
     bridge.receive(Message {
         id: attach.id,
         epoch,
-        body: MessageBody::Attached,
+        body: ATTACHED,
     });
     assert_eq!(outgoing.recv().await.unwrap().body, MessageBody::Dispatch);
     tokio::time::advance(DISPATCH_DEADLINE).await;
@@ -104,7 +118,7 @@ async fn chunk_deadline_stops_the_transfer_without_exposing_partial_content() {
             body,
         })
     };
-    reply(MessageBody::Attached);
+    reply(ATTACHED);
     assert_eq!(outgoing.recv().await.unwrap().body, MessageBody::Dispatch);
     reply(MessageBody::Dispatched {
         input_dispatched: false,
@@ -139,7 +153,7 @@ async fn reply_deadline_is_bounded_independently_of_dispatch() {
     bridge.receive(Message {
         id: attach.id,
         epoch,
-        body: MessageBody::Attached,
+        body: ATTACHED,
     });
     assert_eq!(outgoing.recv().await.unwrap().body, MessageBody::Dispatch);
     bridge.receive(Message {
@@ -261,7 +275,7 @@ mod wire {
             .unwrap();
     }
     async fn dispatch(stream: &mut UnixStream, attach: &Message, input: bool) {
-        reply(stream, attach, MessageBody::Attached).await;
+        reply(stream, attach, ATTACHED).await;
         let dispatch = next(stream).await;
         assert_eq!(dispatch.id, attach.id);
         assert_eq!(dispatch.epoch, attach.epoch);
@@ -516,7 +530,7 @@ mod wire {
         let (mut extension, old_epoch) = fixture.connect().await;
         let task = launch(&fixture.bridge, "click", &CancelHandle::pending());
         let old_attach = next(&mut extension).await;
-        reply(&mut extension, &old_attach, MessageBody::Attached).await;
+        reply(&mut extension, &old_attach, ATTACHED).await;
         assert_eq!(next(&mut extension).await.body, MessageBody::Dispatch);
         drop(extension);
         let result = task.await.unwrap();
@@ -536,13 +550,13 @@ mod wire {
         let stale = Message {
             id: new_attach.id,
             epoch: old_epoch,
-            body: MessageBody::Attached,
+            body: ATTACHED,
         };
         complete(&mut new_extension, &stale, true).await;
         let stale_id = Message {
             id: old_attach.id,
             epoch: new_epoch,
-            body: MessageBody::Attached,
+            body: ATTACHED,
         };
         complete(&mut new_extension, &stale_id, true).await;
         assert!(!next_task.is_finished());
@@ -907,7 +921,7 @@ async fn disconnect_after_a_no_input_yet_ack_does_not_claim_no_input_occurred() 
     bridge.receive(Message {
         id: attach.id,
         epoch,
-        body: MessageBody::Attached,
+        body: ATTACHED,
     });
     assert_eq!(outgoing.recv().await.unwrap().body, MessageBody::Dispatch);
     bridge.receive(Message {
@@ -935,7 +949,7 @@ async fn cancelled_actions_cannot_leave_attach_or_input_in_the_writer_queue() {
     bridge.receive(Message {
         id: attach.id,
         epoch,
-        body: MessageBody::Attached,
+        body: ATTACHED,
     });
     let dispatch = outgoing.recv().await.unwrap();
     assert_eq!(dispatch.body, MessageBody::Dispatch);
@@ -986,7 +1000,7 @@ async fn extension_refusals_end_once_and_preserve_the_typed_detail() {
             bridge.receive(Message {
                 id: attach.id,
                 epoch,
-                body: MessageBody::Attached,
+                body: ATTACHED,
             });
             assert_eq!(outgoing.recv().await.unwrap().body, MessageBody::Dispatch);
             bridge.receive(Message {
@@ -1035,7 +1049,7 @@ async fn a_cancel_racing_a_detached_completion_keeps_the_connection() {
             body,
         })
     };
-    reply(MessageBody::Attached);
+    reply(ATTACHED);
     assert_eq!(outgoing.recv().await.unwrap().body, MessageBody::Dispatch);
     reply(MessageBody::Dispatched {
         input_dispatched: true,
@@ -1066,7 +1080,7 @@ async fn a_cancel_racing_a_detached_completion_keeps_the_connection() {
             body,
         })
     };
-    reply(MessageBody::Attached);
+    reply(ATTACHED);
     assert_eq!(outgoing.recv().await.unwrap().body, MessageBody::Dispatch);
     reply(MessageBody::Dispatched {
         input_dispatched: false,

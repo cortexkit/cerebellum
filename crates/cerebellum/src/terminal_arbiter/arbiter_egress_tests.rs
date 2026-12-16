@@ -817,3 +817,153 @@ async fn below_floor_and_waiting_producers_fail_connection_by_deadline() {
     assert!(deadlines.pending.lock().unwrap().len() > 2 * EGRESS_BUFFER);
     assert_eq!(flushed.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+#[derive(Clone, Copy)]
+enum NegotiatedTerminal {
+    Cause(TerminalCause),
+    WorkerUnwind,
+    NoReply,
+}
+
+impl NegotiatedTerminal {
+    fn label(self) -> String {
+        match self {
+            Self::Cause(cause) => cause.name().to_string(),
+            Self::WorkerUnwind => "worker_unwind".into(),
+            Self::NoReply => "no_reply".into(),
+        }
+    }
+}
+
+fn negotiated_tool_request(tool: &str) -> Frame {
+    let arguments = match tool {
+        flat_tools::BROWSER_USE => json!({"action":"status"}),
+        flat_tools::COMPUTER_USE => json!({"action":"read_state"}),
+        flat_tools::ABILITY_USE => json!({"ability":"fixture"}),
+        _ => unreachable!(),
+    };
+    frame(
+        FrameType::Request,
+        1,
+        serde_json::to_vec(&json!({"name":tool,"arguments":arguments})).unwrap(),
+    )
+}
+
+fn negotiated_tool_planes(request: &Frame) -> Planes {
+    let planes =
+        crate::isolated_test_planes(&Arc::new(cerebellum_core::health::HealthState::new()));
+    crate::install_test_bind(&planes.routes, request);
+    let mut facts = planes.routes.get(1, 1).unwrap();
+    facts.consumer_capabilities =
+        vec![cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string()];
+    planes.routes.insert(1, 1, facts);
+    planes
+}
+
+async fn negotiated_terminal_reply(tool: &str, ending: NegotiatedTerminal) -> Option<Frame> {
+    let request = negotiated_tool_request(tool);
+    let planes = negotiated_tool_planes(&request);
+    let terminal = Arc::new(TerminalArbiter::new(request));
+    let cancellation = planes.cancellations.register((1, 1, 1));
+    let guard = Arc::new(planes.health.enter_request());
+    let (writer, mut replies) = mpsc::channel(8);
+    let (proxy, outgoing) = mpsc::channel(8);
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel();
+    let worker_terminal = Arc::clone(&terminal);
+    let worker = async move {
+        match ending {
+            NegotiatedTerminal::Cause(_) => {
+                worker_terminal.set_step(CallStep::Dispatch);
+                assert!(worker_terminal.gate.begin_mutation());
+                let _ = ready.send(());
+                let _ = finished.await;
+            }
+            NegotiatedTerminal::WorkerUnwind => {
+                send(
+                    &proxy,
+                    frame(
+                        FrameType::Response,
+                        1,
+                        br#"{"outcome":"outcome_unknown"}"#.to_vec(),
+                    ),
+                )
+                .await?;
+                panic!("terminal test worker unwind");
+            }
+            NegotiatedTerminal::NoReply => {}
+        }
+        drop(proxy);
+        Ok(())
+    };
+    let now = tokio::time::Instant::now();
+    let running = tokio::spawn(run_arbitrated_route(
+        worker,
+        outgoing,
+        writer,
+        planes.clone(),
+        cancellation,
+        guard,
+        Arc::clone(&terminal),
+        now + Duration::from_secs(30),
+        now + Duration::from_secs(30),
+    ));
+    if matches!(ending, NegotiatedTerminal::NoReply) {
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("no-reply route ends")
+            .unwrap();
+        assert!(replies.try_recv().is_err());
+        return None;
+    }
+    if let NegotiatedTerminal::Cause(cause) = ending {
+        started.await.unwrap();
+        assert!(terminal.stop(cause));
+        finish.send(()).unwrap();
+    }
+    let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{} {tool} produced no reply", ending.label()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("terminal route ends")
+        .unwrap();
+    Some(reply)
+}
+
+#[tokio::test]
+async fn every_negotiated_flat_tool_terminal_reply_decodes_and_validates() {
+    for tool in [
+        flat_tools::BROWSER_USE,
+        flat_tools::COMPUTER_USE,
+        flat_tools::ABILITY_USE,
+    ] {
+        for ending in [
+            NegotiatedTerminal::Cause(TerminalCause::Deadline),
+            NegotiatedTerminal::Cause(TerminalCause::Cancelled),
+            NegotiatedTerminal::Cause(TerminalCause::Draining),
+            NegotiatedTerminal::Cause(TerminalCause::RouteClosed),
+            NegotiatedTerminal::WorkerUnwind,
+            NegotiatedTerminal::NoReply,
+        ] {
+            let label = format!("{tool} {}", ending.label());
+            let reply = negotiated_terminal_reply(tool, ending).await;
+            if matches!(ending, NegotiatedTerminal::NoReply) {
+                assert!(reply.is_none(), "{label} unexpectedly replied");
+                continue;
+            }
+            let reply = reply.unwrap_or_else(|| panic!("{label} lost its sendable reply"));
+            assert_eq!(reply.header.ty, FrameType::Response, "{label}");
+            let result: cortexkit_role_tool_provider::result::ToolResult =
+                serde_json::from_slice(&reply.body).unwrap_or_else(|error| {
+                    panic!(
+                        "{label}: not tool-result/v1: {error}: {}",
+                        String::from_utf8_lossy(&reply.body)
+                    )
+                });
+            cortexkit_role_tool_provider::result::validate(&result)
+                .unwrap_or_else(|error| panic!("{label}: invalid tool-result/v1: {error}"));
+        }
+    }
+}

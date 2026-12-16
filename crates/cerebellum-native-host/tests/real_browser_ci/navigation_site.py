@@ -1,0 +1,118 @@
+"""Loopback servers that record which navigation requests reach the network."""
+
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
+
+
+POPUP_CASES = ("direct", "hop", "meta", "script", "earlier", "delayed")
+
+
+@contextlib.contextmanager
+def serve(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@contextlib.contextmanager
+def navigation_site(root):
+    class Denied(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path in ("/blocked-main", "/blocked-frame", "/blocked-new-tab", "/person-control",
+                              "/blocked-popup-direct", "/blocked-popup-hop", "/person-during-popup",
+                              "/blocked-popup-meta", "/blocked-popup-script", "/blocked-popup-delayed",
+                              "/blocked-popup-earlier"):
+                (root / self.path[1:]).touch()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><title>Fixture destination</title>")
+
+    with serve(Denied) as denied_port:
+        denied = f"http://127.0.0.1:{denied_port}"
+
+        class Allowed(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path in ("/ready-person", "/attempted-popup-earlier") or self.path in {f"/opened-popup-{case}" for case in POPUP_CASES}:
+                    (root / self.path[1:]).touch()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path in ("/main-redirect", "/frame-redirect", "/new-tab-redirect", "/popup-hop-redirect"):
+                    case = self.path[1:].removesuffix("-redirect")
+                    (root / f"served-{case}-redirect").touch()
+                    self.send_response(302)
+                    self.send_header("Location", f"{denied}/blocked-{case}")
+                    self.end_headers()
+                    return
+                if self.path == "/frame-trigger":
+                    child = f"http://localhost:{self.server.server_port}"
+                    # Background tabs can throttle timers past the guard's quiet period.
+                    body = f'''<!doctype html><title>Navigation guard fixture</title>
+<input aria-label="Start test" onfocus="document.querySelector('iframe').contentWindow.postMessage('go', '{child}')">
+<iframe src="{child}/frame-host"></iframe>'''
+                elif self.path == "/frame-host":
+                    body = """<!doctype html><title>Cross-site fixture frame</title>
+<script>addEventListener('message', event => { if (event.data === 'go') location.href = '/frame-redirect'; });</script>"""
+                elif self.path == "/person-before-popup":
+                    body = f'''<!doctype html><title>Person's existing tab</title>
+<script>
+const channel = new BroadcastChannel('popup-fixture');
+channel.onmessage = () => {{ location.href = '{denied}/person-during-popup'; }};
+fetch('/ready-person');
+</script>'''
+                elif self.path == "/popup-landing-meta":
+                    (root / "served-popup-meta").touch()
+                    body = f'''<!doctype html><meta http-equiv="refresh" content="0;url={denied}/blocked-popup-meta">'''
+                elif self.path == "/popup-landing-script":
+                    (root / "served-popup-script").touch()
+                    body = f"<!doctype html><script>location.replace('{denied}/blocked-popup-script')</script>"
+                elif self.path == "/popup-landing-earlier":
+                    (root / "served-popup-earlier").touch()
+                    body = "<!doctype html><title>Earlier granted popup</title>"
+                elif self.path in {f"/popup-page-{case}" for case in POPUP_CASES}:
+                    case = self.path.rsplit("-", 1)[1]
+                    popup = {
+                        "direct": f"{denied}/blocked-popup-direct",
+                        "hop": "/popup-hop-redirect",
+                        "meta": f"http://localhost:{self.server.server_port}/popup-landing-meta",
+                        "script": f"http://localhost:{self.server.server_port}/popup-landing-script",
+                        "delayed": f"{denied}/blocked-popup-delayed",
+                        "earlier": f"http://localhost:{self.server.server_port}/popup-landing-earlier",
+                    }[case]
+                    body = f'''<!doctype html><title>Popup trigger</title>
+<button style="position:fixed;left:8px;top:8px;width:144px;height:60px">Open popup</button>
+<script>
+const channel = new BroadcastChannel('popup-fixture');
+let previous;
+document.querySelector('button').onclick = () => {{
+  if ('{case}' === 'direct') channel.postMessage('go');
+  if ('{case}' === 'earlier' && previous) {{
+    previous.location = '{denied}/blocked-popup-earlier';
+    fetch('/attempted-popup-earlier', {{keepalive:true}});
+    return;
+  }}
+  const openPopup = () => {{
+    previous = window.open('{popup}');
+    if (previous) fetch('/opened-popup-{case}', {{keepalive:true}});
+  }};
+  if ('{case}' === 'delayed') setTimeout(openPopup, 1500);
+  else openPopup();
+}};
+</script>'''
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+        with serve(Allowed) as allowed_port:
+            yield f"http://127.0.0.1:{allowed_port}", denied

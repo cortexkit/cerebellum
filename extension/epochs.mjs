@@ -36,10 +36,41 @@ const frameKind = frameId => frameId === 0 ? "main" : "subframe";
 // It names an event type and a frame kind, never page text or a URL.
 const inputCause = (kind, frameId) => OBSERVED_INPUT_EVENTS.includes(kind) ? `input.${kind}.${frameKind(frameId)}` : undefined;
 
+// Chrome can round each monotonic reading by up to 100 microseconds. Allow
+// for two rounded readings and floating-point arithmetic per difference.
+// This only narrows the interval in which we can discount input.
+const DIFFERENCE_ERROR_MS = 0.201;
+
+// The frame sampled its own clock between our send and receive. Intersect
+// those bounds on frame time minus worker time for this observer only. A
+// notification is not a round trip and cannot establish a clock offset.
+function clockBounds(previous, observedAt, request) {
+  if (!request) return previous;
+  const low = Math.max(previous?.low ?? -Infinity, observedAt - request.end - DIFFERENCE_ERROR_MS);
+  const high = Math.min(previous?.high ?? Infinity, observedAt - request.start + DIFFERENCE_ERROR_MS);
+  return request.start <= request.end && low <= high ? { low, high } : undefined;
+}
+
+function insideAction(record, frameId, observation, bounds, event, receipt) {
+  if (!bounds) return false;
+  const earliest = event.at - bounds.high - DIFFERENCE_ERROR_MS;
+  const latest = event.at - bounds.low + DIFFERENCE_ERROR_MS;
+  const { marker } = observation;
+  const current = record.actions.at(-1);
+  const marked = current?.marker;
+  const afterMark = marked && marked.frameId === frameId && marked.documentId === observation.documentId
+    && marked.continuity === record.continuity && marker?.id === marked.id
+    && Number.isSafeInteger(marker.sequence) && marker.sequence >= 0 && marker.sequence < event.sequence;
+  // Both edges must be proved for the same window. A message received while
+  // that window was open predates its close, even if checking the tab took time.
+  return record.actions.some(action => (earliest >= action.start || (action === current && afterMark))
+    && (action.end === null || latest < action.end || action === receipt));
+}
+
 // Only group members are instrumented. The observer has no debugger dependency,
 // so human input while the per-action debugger is detached still invalidates refs.
 export class InteractionEpochs {
-  constructor(chrome, tabs, now = () => performance.timeOrigin + performance.now()) {
+  constructor(chrome, tabs, now = () => performance.now()) {
     this.chrome = chrome;
     this.tabs = tabs;
     this.records = new Map();
@@ -75,9 +106,22 @@ export class InteractionEpochs {
     this.records.delete(tabId);
   }
 
-  beginAction(tabId) {
+  beginAction(tabId, frameId) {
     const action = { start: this.now(), end: null };
-    this.record(tabId).actions.push(action);
+    const record = this.record(tabId);
+    record.actions.push(action);
+    const documentId = record.confirmedDocuments.get(frameId);
+    const observer = record.documents.get(frameId);
+    if (documentId && observer?.bounds && record.available) {
+      // Queue in the same turn as input, after the last target check. Chrome
+      // may deliver input first. In that case the mark cannot prove its start.
+      const id = crypto.randomUUID();
+      action.marker = { id, frameId, documentId: observer.documentId, continuity: record.continuity };
+      try {
+        this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "mark", id, documentId: observer.documentId },
+          { documentId }).catch(() => {});
+      } catch { delete action.marker; } // Without delivery only the clock can prove the start.
+    }
     return action;
   }
 
@@ -87,17 +131,19 @@ export class InteractionEpochs {
 
   async observe(message, sender) {
     if (!sender.tab || sender.id !== this.chrome.runtime.id) return;
+    const current = this.records.get(sender.tab.id)?.actions.at(-1);
+    const receipt = current?.end === null ? current : undefined;
     try { await this.tabs.eligible(sender.tab.id); } catch { return; }
     const record = this.record(sender.tab.id);
     const confirmed = record.confirmedDocuments.get(sender.frameId);
     // Chrome can deliver a message from the previous document after the new
     // document answered a read. Only a direct sample can confirm a new document.
     if (confirmed && sender.documentId && sender.documentId !== confirmed) return;
-    try { this.accept(sender.tab.id, sender.frameId, message); }
+    try { this.accept(sender.tab.id, sender.frameId, message, undefined, receipt); }
     catch (error) { markUnavailable(record, "history_gap"); throw error; }
   }
 
-  accept(tabId, frameId, observation) {
+  accept(tabId, frameId, observation, request, receipt) {
     if (!observation || ("enabled" in observation && !observation.enabled) || typeof observation.documentId !== "string" || !Number.isSafeInteger(observation.sequence) || observation.sequence < 0 || !Number.isFinite(observation.observedAt) || !Array.isArray(observation.interactions)) {
       throw new Refusal("interaction_continuity_lost");
     }
@@ -107,6 +153,8 @@ export class InteractionEpochs {
     if (sameDocument && observation.sequence < previous.sequence) {
       return; // An older asynchronous notification cannot roll the counter back.
     }
+    const prior = sameDocument ? previous.bounds : undefined;
+    const bounds = clockBounds(prior, observation.observedAt, request);
     let sequence = sameDocument ? previous.sequence : 0;
     let increments = 0;
     let cause;
@@ -115,7 +163,9 @@ export class InteractionEpochs {
       if (event.sequence <= sequence) continue;
       if (event.sequence !== sequence + 1) throw new Refusal("interaction_continuity_lost");
       sequence = event.sequence;
-      if (!record.actions.some(action => event.at >= action.start && (action.end === null || event.at < action.end))) {
+      // On replacement or contradictory clock evidence the pending history
+      // belongs to the person. Only a fresh sample can resume attribution.
+      if (!prior || !insideAction(record, frameId, observation, bounds, event, receipt)) {
         increments += 1;
         cause = inputCause(event.kind, frameId);
       }
@@ -123,10 +173,10 @@ export class InteractionEpochs {
     // A truncated history cannot prove which side of attach/detach the missing
     // input belongs to. Fail closed instead of discounting unknown events.
     if (sequence !== observation.sequence) throw new Refusal("interaction_continuity_lost");
-    if (!sameDocument) record.continuity += 1;
+    if (!sameDocument || (prior && !bounds)) record.continuity += 1;
     record.epoch += increments;
     if (increments) record.cause = cause;
-    record.documents.set(frameId, { documentId: observation.documentId, sequence, observedAt: Math.max(sameDocument ? previous.observedAt : 0, observation.observedAt) });
+    record.documents.set(frameId, { documentId: observation.documentId, sequence, bounds, observedAt: Math.max(sameDocument ? previous.observedAt : 0, observation.observedAt) });
   }
 
   async sample(tabId, stage = "sample", recover = false) {
@@ -150,9 +200,18 @@ export class InteractionEpochs {
     for (const id of record.documents.keys()) {
       if (!live.has(id)) { record.documents.delete(id); record.continuity += 1; }
     }
+    // Every successful frame sample covers at least up to this worker time.
+    // Frame clocks cannot be compared to one another or to an action end.
+    const sampledThrough = this.now();
     for (const frame of frames) {
       await this.tabs.eligible(tabId);
-      const request = timeout => bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch", timeout);
+      let bracket;
+      const request = async timeout => {
+        const start = this.now();
+        const result = await bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch", timeout);
+        bracket = { start, end: this.now() };
+        return result;
+      };
       const saved = record.documents.get(frame.frameId);
       let observation;
       try { observation = await request(); }
@@ -191,7 +250,7 @@ export class InteractionEpochs {
         }
       }
       const previous = record.documents.get(frame.frameId);
-      try { this.accept(tabId, frame.frameId, observation); }
+      try { this.accept(tabId, frame.frameId, observation, bracket); }
       catch (error) {
         markUnavailable(record, "history_gap");
         probeReadDiagnostic("sample_failed", { tabId, stage, step: "observation", frameId: frame.frameId,
@@ -211,7 +270,6 @@ export class InteractionEpochs {
     record.confirmedDocuments = new Map(frames.map(frame => [frame.frameId, frame.documentId]));
     if (recover) record.coverageLost = false;
     delete record.observerProblem;
-    const sampledThrough = Math.min(...[...record.documents.values()].map(document => document.observedAt));
     record.actions = record.actions.filter(action => action.end === null || action.end > sampledThrough);
     return record.epoch;
   }

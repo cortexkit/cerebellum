@@ -89,7 +89,7 @@ fn module_child_entry() {
                         route,
                         ProfileDisposition::Durable,
                         &browser,
-                        planes.lease_clock.as_ref(),
+                        planes.lease_clock().as_ref(),
                         Box::new(MarkerProcess {
                             route,
                             markers: markers.clone(),

@@ -60,7 +60,7 @@ pub(super) fn run(process: Box<dyn OwnedBrowserProcess>, server: &Server, fixtur
     let probe_route = Arc::new(Mutex::new(None));
     planes.launch_service = Some(Arc::new(Launcher(Mutex::new(Some(process)), probe_route.clone())));
     let local = format!("http://{}", server.address);
-    planes.browser = Arc::new(BrowserPlane::with_session_gate(planes.sessions.clone(), planes.lease_clock.clone(), DEADLINE)
+    planes.browser = Arc::new(BrowserPlane::with_session_gate(planes.sessions.clone(), planes.lease_clock().clone(), DEADLINE)
         .with_result_schema_enforcement(cerebellum::computer_capability::ResultSchemaEnforcement::Withhold)
         .with_grants_installed(GrantStore::new([ActionGrant::new("isolated-live-probe", 1, "test-session", Severity::new(4, false, false), ["https://github.com", "https://en.wikipedia.org", local.as_str()])])));
     tokio::runtime::Runtime::new().map_err(|e| e.to_string())?.block_on(async {

@@ -13,9 +13,9 @@ use std::{
     time::Duration,
 };
 
+use cortexkit_bus_client::{BucketItem, ConnectionState, Error as BusError};
 #[cfg(not(test))]
-use cortexkit_bus_client::{BucketItem, BucketWatch, BusClient};
-use cortexkit_bus_client::{ConnectionState, Error as BusError};
+use cortexkit_bus_client::{BucketWatch, BusClient};
 use serde_json::{json, Map, Value};
 #[cfg(not(test))]
 use tokio::task::JoinHandle;
@@ -83,7 +83,9 @@ pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>, consumer: Opt
     metrics.insert(WATCH_REFUSED.into(), json!(REFUSALS.load(Relaxed)));
     metrics.insert(
         "ability_install_fallback_active".into(),
-        json!(consumer.is_some_and(|consumer| *consumer.triggers.fallback_active.borrow())),
+        json!(
+            consumer.is_some_and(|consumer| *consumer.triggers.fallback.borrow() != Fallback::Off)
+        ),
     );
     let detail = with_last_refusal(|last| {
         last.as_ref()
@@ -98,7 +100,17 @@ pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>, consumer: Opt
 pub(crate) struct Triggers {
     retry_connection: Notify,
     flushed_prefetches: Semaphore,
-    fallback_active: watch::Sender<bool>,
+    fallback: watch::Sender<Fallback>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fallback {
+    Off,
+    Unwatched,
+    // The next successful open must read the authoritative view.
+    Reopening,
+    // The watch is open, but the authoritative read has not succeeded yet.
+    CatchingUp,
 }
 
 impl Default for Triggers {
@@ -106,7 +118,7 @@ impl Default for Triggers {
         Self {
             retry_connection: Notify::new(),
             flushed_prefetches: Semaphore::new(0),
-            fallback_active: watch::Sender::new(false),
+            fallback: watch::Sender::new(Fallback::Off),
         }
     }
 }
@@ -121,9 +133,17 @@ impl Triggers {
         self.wake_connection();
     }
 
-    fn set_fallback_active(&self, active: bool) {
-        self.fallback_active
-            .send_if_modified(|previous| std::mem::replace(previous, active) != active);
+    fn set_fallback(&self, next: Fallback) {
+        self.fallback
+            .send_if_modified(|current| std::mem::replace(current, next) != next);
+    }
+
+    fn unwatched(&self) {
+        let next = match *self.fallback.borrow() {
+            Fallback::Off | Fallback::Unwatched => Fallback::Unwatched,
+            Fallback::Reopening | Fallback::CatchingUp => Fallback::Reopening,
+        };
+        self.set_fallback(next);
     }
 }
 
@@ -168,26 +188,40 @@ impl Bus for Arc<BusClient> {
             let watch = bucket
                 .watch()
                 .await
-                .map_err(|error| WatchRefusal::new("bucket.watch", error))?;
+                .map_err(|error| WatchRefusal::new("bucket.watch", error))?
+                .report_missing();
             Ok(Box::new(watch) as Box<dyn Markers>)
         })
     }
 }
 
 trait Markers: Send {
-    fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, WatchRefusal>>;
+    fn next_event(&mut self) -> BoxFuture<'_, Result<WatchEvent, WatchRefusal>>;
 }
 
 #[cfg(not(test))]
 impl Markers for BucketWatch {
-    fn next_marker(&mut self) -> BoxFuture<'_, Result<Option<Marker>, WatchRefusal>> {
-        Box::pin(async {
-            match self.next().await {
-                Ok(BucketItem::Put { key, value, .. }) => Ok(Marker::new(&key, &value)),
-                Ok(_) | Err(BusError::BucketReset { .. }) => Ok(None),
-                Err(error) => Err(WatchRefusal::new("bucket_watch.next", error)),
-            }
-        })
+    fn next_event(&mut self) -> BoxFuture<'_, Result<WatchEvent, WatchRefusal>> {
+        Box::pin(async { watch_event(self.next().await) })
+    }
+}
+
+enum WatchEvent {
+    Marker(Marker),
+    Missing,
+    Reset,
+    Ignored,
+}
+
+fn watch_event(item: Result<BucketItem, BusError>) -> Result<WatchEvent, WatchRefusal> {
+    match item {
+        Ok(BucketItem::Put { key, value, .. }) => {
+            Ok(Marker::new(&key, &value).map_or(WatchEvent::Ignored, WatchEvent::Marker))
+        }
+        Ok(BucketItem::Missing) => Ok(WatchEvent::Missing),
+        Err(BusError::BucketReset { .. }) => Ok(WatchEvent::Reset),
+        Ok(_) => Ok(WatchEvent::Ignored),
+        Err(error) => Err(WatchRefusal::new("bucket_watch.next", error)),
     }
 }
 
@@ -218,7 +252,7 @@ async fn run<B: Bus, F: Future<Output = Result<B, ()>>>(
     connect: impl Fn() -> F,
 ) {
     let _fallback = FallbackStatus(&consumer.triggers);
-    consumer.triggers.set_fallback_active(true);
+    consumer.triggers.unwatched();
     // Both timed fallback and local triggers are independent of bus availability.
     tokio::join!(
         watch_bus(consumer, connect),
@@ -231,28 +265,45 @@ struct FallbackStatus<'a>(&'a Triggers);
 
 impl Drop for FallbackStatus<'_> {
     fn drop(&mut self) {
-        self.0.set_fallback_active(false);
+        self.0.set_fallback(Fallback::Off);
     }
 }
 
 async fn fallback_reads(consumer: &Consumer) {
-    let mut active = consumer.triggers.fallback_active.subscribe();
+    let mut fallback = consumer.triggers.fallback.subscribe();
     // Re-read what is active after the legacy removal grace, even with a healthy watch.
-    // After that, only downtime starts a fallback timer.
+    // After that, only downtime or watch recovery starts a fallback timer.
     sleep(LEGACY_REMOVAL_GRACE).await;
     let _ = refresh(consumer).await;
     loop {
-        if active.wait_for(|active| *active).await.is_err() {
-            return;
-        }
-        let elapsed = tokio::select! {
-            biased;
-            _ = active.wait_for(|active| !active) => false,
-            () = sleep(RETRY_DELAY) => true,
+        let mode = match fallback.wait_for(|mode| *mode != Fallback::Off).await {
+            Ok(mode) => *mode,
+            Err(_) => return,
         };
-        if elapsed {
-            let _ = refresh(consumer).await;
+        tokio::select! {
+            biased;
+            _ = fallback.changed() => continue,
+            () = sleep(RETRY_DELAY) => {}
         }
+        if refresh(consumer).await.is_ok()
+            && mode == Fallback::CatchingUp
+            && matches!(fallback.has_changed(), Ok(false))
+        {
+            // The read must have started after the current watch recovered or reset.
+            consumer.triggers.set_fallback(Fallback::Off);
+        }
+    }
+}
+
+async fn refresh_after_watch_change(consumer: &Consumer) {
+    // Publish even when already catching up so an older fallback read cannot
+    // clear the requirement to read after this watch change.
+    consumer
+        .triggers
+        .fallback
+        .send_replace(Fallback::CatchingUp);
+    if refresh(consumer).await.is_ok() {
+        consumer.triggers.set_fallback(Fallback::Off);
     }
 }
 
@@ -296,7 +347,7 @@ async fn watch_bus<B: Bus, F: Future<Output = Result<B, ()>>>(
         let mut retry = consumer.triggers.retry_connection.notified();
         if let Ok(bus) = connect().await {
             watch_connection(consumer, &bus, &mut processed).await;
-            consumer.triggers.set_fallback_active(true);
+            consumer.triggers.unwatched();
             // A trigger from before the established connection ended does not
             // authorize another dial after terminal credential failure.
             retry = consumer.triggers.retry_connection.notified();
@@ -313,7 +364,7 @@ async fn watch_connection(
     let mut state = bus.state();
     let mut replacements = bus.replacements();
     loop {
-        consumer.triggers.set_fallback_active(true);
+        consumer.triggers.unwatched();
         let connected = *state.borrow_and_update() == ConnectionState::Connected;
         replacements.borrow_and_update();
         let mut reports = connected
@@ -350,10 +401,12 @@ async fn watch_connection(
                     retry_at = watch.is_none().then(|| Instant::now() + RETRY_DELAY);
                     continue;
                 }
-                delivery = next_marker(&mut watch) => delivery,
+                delivery = next_event(&mut watch) => delivery,
             };
             match delivery {
-                Ok(Some(Marker { slot, value })) if processed[slot].as_ref() != Some(&value) => {
+                Ok(WatchEvent::Marker(Marker { slot, value }))
+                    if processed[slot].as_ref() != Some(&value) =>
+                {
                     if consumer
                         .reconcile_installations(Some(&value), Instant::now() + CHECK_READ_BUDGET)
                         .await
@@ -362,11 +415,21 @@ async fn watch_connection(
                         processed[slot] = Some(value);
                     }
                 }
+                Ok(WatchEvent::Missing) => {
+                    *processed = [None, None];
+                    watch = None;
+                    consumer.triggers.set_fallback(Fallback::Reopening);
+                    retry_at = Some(Instant::now() + RETRY_DELAY);
+                }
+                Ok(WatchEvent::Reset) => {
+                    *processed = [None, None];
+                    refresh_after_watch_change(consumer).await;
+                }
                 Ok(_) => {}
                 Err(refusal) => {
                     record_watch_refusal(&state, &replacements, refusal);
                     watch = None;
-                    consumer.triggers.set_fallback_active(true);
+                    consumer.triggers.unwatched();
                     retry_at = Some(Instant::now() + RETRY_DELAY);
                 }
             }
@@ -383,7 +446,12 @@ async fn open_watch(
     match bus.markers().await {
         Ok(watch) => {
             with_last_refusal(|last| *last = None);
-            consumer.triggers.set_fallback_active(false);
+            let reopening = *consumer.triggers.fallback.borrow() == Fallback::Reopening;
+            if reopening {
+                refresh_after_watch_change(consumer).await;
+            } else {
+                consumer.triggers.set_fallback(Fallback::Off);
+            }
             Some(watch)
         }
         Err(refusal) => {
@@ -414,9 +482,9 @@ fn record_watch_refusal(
     }
 }
 
-async fn next_marker(watch: &mut Option<Box<dyn Markers>>) -> Result<Option<Marker>, WatchRefusal> {
+async fn next_event(watch: &mut Option<Box<dyn Markers>>) -> Result<WatchEvent, WatchRefusal> {
     match watch {
-        Some(watch) => watch.next_marker().await,
+        Some(watch) => watch.next_event().await,
         None => pending().await,
     }
 }

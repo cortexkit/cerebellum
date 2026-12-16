@@ -1,0 +1,244 @@
+use cerebellum::user_browser_bridge::{ActionOutcome, Route, Terminal, UserBrowserBridge};
+use cerebellum::CancelHandle;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::time::Duration;
+
+async fn invoke(bridge: &UserBrowserBridge, command: Value) -> ActionOutcome {
+    bridge
+        .invoke(
+            Route {
+                channel: 1,
+                epoch: 1,
+            },
+            command,
+            CancelHandle::pending(),
+        )
+        .await
+}
+
+async fn open(bridge: &UserBrowserBridge) -> Value {
+    let reply = invoke(bridge, json!({"version":2,"action":"open_tab"})).await;
+    assert_eq!(reply.terminal, Terminal::Completed, "{reply:?}");
+    reply.result.unwrap()["tab"].clone()
+}
+
+fn assert_blocked(
+    case: &str,
+    reply: ActionOutcome,
+    denied_origin: &str,
+    input: bool,
+    new_popup: bool,
+) {
+    assert_eq!(reply.terminal, Terminal::Refused, "{case}: {reply:?}");
+    assert_eq!(reply.input_dispatched, Some(input), "{case}: {reply:?}");
+    let refusal: Value = serde_json::from_str(reply.extension_reason.as_deref().unwrap()).unwrap();
+    assert_eq!(refusal["reason"], "navigation_blocked", "{case}: {refusal}");
+    // A new popup can be blocked before Chrome places it in the Agent group
+    // and the route claims it. Blocks on an already-claimed tab keep the origin.
+    if !new_popup || refusal.get("origin").is_some() {
+        assert_eq!(refusal["origin"], denied_origin, "{case}: {refusal}");
+    }
+}
+
+pub(super) async fn blocks_unapproved_document_requests(
+    bridge: &UserBrowserBridge,
+    base: &str,
+    coord: &Path,
+) {
+    let denied = std::env::var("CK_BRIDGE_CI_NAVIGATION_DENIED").unwrap();
+    let child = base.replace("127.0.0.1", "localhost");
+    let guard = json!({"origins":[base,child],"domains":[],"settle":{"ms":3000,"quiet_ms":500},"fail_closed_on_cancel":true,"guard_popups":true});
+
+    let tab = open(bridge).await;
+    let hop = invoke(
+        bridge,
+        json!({
+            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+            "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/main-redirect")}}]
+        }),
+    )
+    .await;
+    assert_blocked("main frame redirect", hop, &denied, false, false);
+
+    // Rust handles an explicit _blank link as an openerless background tab,
+    // then a guarded Page.navigate. The adapter test checks that routing;
+    // this fixture checks the same sequence against a real redirect response.
+    let new_tab = open(bridge).await;
+    // Load the pinned public-site rules in real Chrome as well. A loopback
+    // destination is not covered even when all public sites are approved.
+    let mut public_guard = guard.clone();
+    public_guard["public_sites"] = json!({
+        "rules": include_str!("../../resources/public_suffix_list.dat"),
+        "excluded_suffixes": ["localhost", "local", "corp"],
+    });
+    let hop = invoke(
+        bridge,
+        json!({
+            "version":2,"action":"cdp","tab":new_tab,"navigation_guard":public_guard,
+            "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/new-tab-redirect")}}]
+        }),
+    )
+    .await;
+    assert_blocked("new tab redirect", hop, &denied, false, false);
+
+    let tab = open(bridge).await;
+    let loaded = invoke(
+        bridge,
+        json!({
+            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+            "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/frame-trigger")}}]
+        }),
+    )
+    .await;
+    assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+    // A hidden tab can accept DOM.focus without delivering the page's focus
+    // event. Present the fixture tab before taking the input baseline.
+    let presented = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
+    assert_eq!(presented.terminal, Terminal::Completed, "{presented:?}");
+    // Focus triggers a script navigation from an existing out-of-process
+    // child. No simulated Chrome events or request interception are supplied
+    // by the test. The launcher checks both HTTP servers' request markers.
+    let (fresh, backend) = read_control(bridge, &tab, "INPUT").await;
+    let focus = invoke(bridge, json!({
+        "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
+        "commands":[{"method":"DOM.enable","params":{}},{"method":"DOM.focus","params":{"backendNodeId":backend}}]
+    })).await;
+    assert_blocked("out-of-process frame redirect", focus, &denied, true, false);
+    println!(
+        "blocks_unapproved_document_requests passed for main and out-of-process frame redirects"
+    );
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !coord.join("ready-person").exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the person's pre-existing tab did not install its test listener");
+    for case in ["direct", "hop", "meta", "script", "earlier", "delayed"] {
+        let tab = open(bridge).await;
+        let loaded = invoke(
+            bridge,
+            json!({
+                "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+                "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/popup-page-{case}")}}]
+            }),
+        )
+        .await;
+        assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+        let presented = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
+        assert_eq!(presented.terminal, Terminal::Completed, "{presented:?}");
+        // A selected tab can still be unpainted. The launcher checks the
+        // actual first paint while the extension debugger is detached.
+        std::fs::write(coord.join(format!("popup-{case}-presented")), []).unwrap();
+        let painted = coord.join(format!("popup-{case}-painted"));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !painted.is_file() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the {case} popup trigger did not draw its first frame"));
+        let clicked = click_popup(bridge, &tab, &guard, case != "delayed").await;
+        if ["delayed", "earlier"].contains(&case) {
+            assert_eq!(clicked.terminal, Terminal::Completed, "{case}: {clicked:?}");
+            assert_eq!(clicked.input_dispatched, Some(true), "{case}: {clicked:?}");
+        } else {
+            assert_blocked(case, clicked, &denied, true, true);
+        }
+        let opened = coord.join(format!("opened-popup-{case}"));
+        if case == "delayed" {
+            assert!(
+                !opened.exists(),
+                "the delayed popup opened before the plan returned"
+            );
+        }
+        wait_marker(&opened).await;
+        if case == "earlier" {
+            wait_marker(&coord.join("served-popup-earlier")).await;
+            // Change the grants so the second click takes a fresh tab inventory
+            // and cannot reuse the scope in which the popup was a new tab.
+            let mut next = guard.clone();
+            next["domains"] = json!(["unused-fixture-grant.example.net"]);
+            let clicked = click_popup(bridge, &tab, &next, true).await;
+            assert_blocked(
+                "prior popup location assignment",
+                clicked,
+                &denied,
+                true,
+                false,
+            );
+            wait_marker(&coord.join("attempted-popup-earlier")).await;
+        }
+        if case == "direct" {
+            wait_marker(&coord.join("person-during-popup")).await;
+        }
+    }
+}
+
+async fn wait_marker(marker: &Path) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !marker.is_file() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the fixture did not record {}", marker.display()));
+}
+
+async fn click_popup(
+    bridge: &UserBrowserBridge,
+    tab: &Value,
+    guard: &Value,
+    wait: bool,
+) -> ActionOutcome {
+    let (fresh, _) = read_control(bridge, tab, "BUTTON").await;
+    let mut commands = vec![
+        json!({"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":40,"y":40,"button":"left","clickCount":1}}),
+        json!({"method":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":40,"y":40,"button":"left","clickCount":1}}),
+    ];
+    if wait {
+        commands.push(json!({"method":"Extension.wait","params":{"ms":2000}}));
+    }
+    invoke(bridge, json!({
+        "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
+        "commands":commands
+    })).await
+}
+
+async fn read_control(bridge: &UserBrowserBridge, tab: &Value, node_name: &str) -> (Value, u64) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let read = invoke(
+                bridge,
+                json!({"version":2,"action":"cdp","tab":tab,"commands":[
+                    {"method":"Accessibility.enable","params":{}},
+                    {"method":"Accessibility.getFullAXTree","params":{}},
+                    {"method":"DOM.enable","params":{}},
+                    {"method":"DOM.getFlattenedDocument","params":{"depth":-1,"pierce":false}}
+                ]}),
+            )
+            .await;
+            if let Some(result) = read
+                .result
+                .filter(|result| result["observer_available"] == true)
+            {
+                if let Some(backend) = result["results"][3]["result"]["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|node| node["nodeName"] == node_name)
+                    .and_then(|node| node["backendNodeId"].as_u64())
+                {
+                    break (result, backend);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the fixture control never became readable")
+}

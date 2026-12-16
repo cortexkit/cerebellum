@@ -145,7 +145,7 @@ def posix_browser(args, env, stderr, child_ends):
 
 
 @contextlib.contextmanager
-def windows_browser(args, env, stderr, child_ends):
+def windows_browser(args, env, stderr, child_ends, stdout=None):
     import msvcrt
 
     handles = [msvcrt.get_osfhandle(fd) for fd in child_ends]
@@ -154,7 +154,7 @@ def windows_browser(args, env, stderr, child_ends):
     try:
         for handle in handles:
             os.set_handle_inheritable(handle, True)
-        child = subprocess.Popen(args, env=env, stderr=stderr, startupinfo=startup, close_fds=True)
+        child = subprocess.Popen(args, env=env, stdout=stdout, stderr=stderr, startupinfo=startup, close_fds=True)
     finally:
         for handle in handles:
             os.set_handle_inheritable(handle, False)
@@ -247,7 +247,16 @@ def download_site(root):
                     body = body.replace(b"/attachment/own", b"#own-click")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-            elif self.path in ("/attachment/background", "/attachment/active"):
+            elif self.path == "/present":
+                body = b"<!doctype html><title>Present fixture</title><p>Bring this tab forward.</p>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+            elif self.path.startswith("/document-peer?"):
+                body = b"<!doctype html><title>Document peer fixture</title>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+            elif self.path in ("/attachment/background", "/attachment/active", "/attachment/guard-overlap"):
                 body = b"disposable fixture attachment\n"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -279,6 +288,14 @@ def fixture_target(call, kind, url):
     return targets[0]
 
 
+def initial_window_ready(call):
+    for target in call("Target.getTargets", {})["targetInfos"]:
+        if target["type"] == "page" and target["url"] == "about:blank":
+            window = call("Browser.getWindowForTarget", {"targetId": target["targetId"]})
+            return "windowId" in window
+    return False
+
+
 def attach_target(call, target, *, timeout=5):
     return call("Target.attachToTarget", {"targetId": target, "flatten": True}, timeout=timeout)["sessionId"]
 
@@ -290,6 +307,66 @@ def evaluate(call, session, expression, *, timeout=5):
     return evaluation["result"]["value"]
 
 
+def report_open_tab_error(call):
+    try:
+        target = fixture_target(call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
+        worker = attach_target(call, target)
+        try:
+            error = evaluate(call, worker, "globalThis.__ckFixtureOpenTabError ?? null")
+            print(f"First fixture open_tab error: {json.dumps(error)}", flush=True)
+        finally:
+            call("Target.detachFromTarget", {"sessionId": worker})
+    except Exception as error:
+        print(f"Could not read the open_tab diagnostic: {error}", flush=True)
+
+
+def document_peer_control(call, url):
+    worker = attach_target(call, fixture_target(call, "service_worker",
+                                                f"chrome-extension://{EXTENSION_ID}/service-worker.mjs"))
+    def run(expression):
+        return evaluate(call, worker, expression)
+
+    def committed(tab, destination):
+        return run(f"""chrome.webNavigation.getAllFrames({{tabId:{tab}}}).then(frames =>
+            frames?.find(frame => frame.frameId === 0 && frame.url === {json.dumps(destination)}) ?? null)""")
+
+    def navigate(tab, destination):
+        run(f"chrome.tabs.update({tab}, {{url:{json.dumps(destination)}}}).then(() => true)")
+        wait_for(f"peer fixture document {destination}", lambda: committed(tab, destination), lambda: False, 5)
+        frame = committed(tab, destination)
+        assert frame and frame.get("documentId") and not frame.get("errorOccurred"), (destination, frame)
+        return frame["documentId"]
+
+    tabs = []
+    try:
+        wait_for("document-peer extension worker", lambda: run("Boolean(globalThis.__ckFixturePeers)"), lambda: False, 5)
+        seed = run("chrome.tabs.create({url:'about:blank',active:false}).then(tab => tab.id)")
+        tabs.append(seed)
+        navigate(seed, url + "document-peer?seed")
+        grouped = run("globalThis.__ckFixturePeers.tabs.open().then(tab => tab.tabId)")
+        tabs.append(grouped)
+        for host in ("ck-peer.example.net", "127.0.0.1"):
+            known = 0
+            base = url.replace("127.0.0.1", host)
+            for attempt in range(5):
+                document_id = navigate(grouped, base + f"document-peer?sample={attempt}")
+                address = run(f"""(async () => {{
+                    const instance = globalThis.__ckFixturePeers;
+                    await instance.records.get({grouped})?.tail;
+                    return instance.address({grouped}, 0, {json.dumps(document_id)}) ?? null;
+                }})()""")
+                assert address is None or address == "127.0.0.1", (host, address)
+                known += address is not None
+            print(f"Document peer fixture {host}: {known}/5 known (server 127.0.0.1)", flush=True)
+        assert not run(f"globalThis.__ckFixturePeers.records.has({seed})"), "observed an outside fixture tab"
+    finally:
+        try:
+            if tabs:
+                run(f"chrome.tabs.remove({json.dumps(tabs)}).then(() => true)")
+        finally:
+            call("Target.detachFromTarget", {"sessionId": worker})
+
+
 def attachment_input_readback(call, download_url):
     # Attach the launcher's debugger only after the extension has finished its click.
     session = attach_target(call, fixture_target(call, "page", download_url))
@@ -299,14 +376,14 @@ def attachment_input_readback(call, download_url):
         call("Target.detachFromTarget", {"sessionId": session})
 
 
-def wait_for_active_paint(call, target):
+def wait_for_active_paint(call, target, sample_expression="window.__ckFixtureState()"):
     def painted(sample):
         return sample["visibility"] == "visible" and any(paint["name"] == "first-paint" for paint in sample["paints"])
 
     def poll(session):
         deadline = time.monotonic() + 5
         while True:
-            sample = evaluate(call, session, "window.__ckFixtureState()", timeout=1)
+            sample = evaluate(call, session, sample_expression, timeout=1)
             remaining = deadline - time.monotonic()
             if painted(sample) or remaining <= 0:
                 return sample
@@ -329,9 +406,26 @@ def wait_for_active_paint(call, target):
         if not painted(sample):
             raise RuntimeError(f"test Chrome never drew the active fixture page after {elapsed:.2f} s "
                                f"(including a fixture resize): {sample}")
-        print(f"Fixture active first paint: {path} after {elapsed:.2f} s; RAF ticks: {sample['rafTicks']}", flush=True)
+        raf = f"; RAF ticks: {sample['rafTicks']}" if "rafTicks" in sample else ""
+        print(f"Fixture active first paint: {path} after {elapsed:.2f} s{raf}", flush=True)
     finally:
         call("Target.detachFromTarget", {"sessionId": session}, timeout=1)
+
+
+POPUP_PAINT_STATE = """({visibility: document.visibilityState,
+    paints: performance.getEntriesByType('paint').map(({name}) => ({name}))})"""
+
+
+def poll_popup_paint(call, root, base):
+    from navigation_site import POPUP_CASES
+
+    for case in POPUP_CASES:
+        painted = root / f"popup-{case}-painted"
+        if not (root / f"popup-{case}-presented").is_file() or painted.exists():
+            continue
+        target = fixture_target(call, "page", f"{base}/popup-page-{case}")
+        wait_for_active_paint(call, target, POPUP_PAINT_STATE)
+        painted.touch(exist_ok=False)
 
 
 def x11_input_windows(pid):
@@ -542,6 +636,8 @@ class DownloadInputTrace:
         self.completed = set()
         self.errors = []
         self.details = {}
+        self.presented = False
+        self.guard_overlap_blocked = False
 
     def observe_windows(self, case, phase):
         windows = x11_input_windows(self.pid)
@@ -595,6 +691,75 @@ class DownloadInputTrace:
             if case not in self.completed and (self.root / f"trace-{case}-ended").is_file():
                 self.collect(case)
 
+    def poll_guard_overlap(self):
+        if self.guard_overlap_blocked or not (self.root / "opened-popup-delayed").is_file():
+            return
+        # A previous Agent tab shares the popup opener's hostname, but its
+        # attachment is on a different port that the popup plan did not grant.
+        # Start a document request from that tab while the popup rules remain armed.
+        page = self.url + "active"
+        attachment = self.url + "attachment/guard-overlap"
+        error = evaluate(self.call, self.worker, """(async (page, attachment) => {
+            const tab = (await chrome.tabs.query({})).find(tab => tab.url === page);
+            if (!tab) throw new Error("the active download fixture tab is missing");
+            const observed = new Promise(resolve => {
+                const finish = value => {
+                    clearTimeout(timer);
+                    chrome.webNavigation.onErrorOccurred.removeListener(onError);
+                    resolve(value);
+                };
+                const onError = info => {
+                    if (info.tabId === tab.id && info.frameId === 0 && info.url === attachment) finish(info.error);
+                };
+                const timer = setTimeout(() => finish(null), 2000);
+                chrome.webNavigation.onErrorOccurred.addListener(onError);
+            });
+            await chrome.scripting.executeScript({target:{tabId:tab.id}, world:"MAIN",
+                func:url => { location.assign(url); }, args:[attachment]});
+            return observed;
+        })""" + f"({json.dumps(page)}, {json.dumps(attachment)})")
+        assert error == "net::ERR_BLOCKED_BY_CLIENT", ("cross-tab attachment navigation", error)
+        assert not (self.root / "attachment-response-guard-overlap").exists()
+        self.guard_overlap_blocked = True
+
+    def poll_present(self):
+        ready = self.root / "present-ready"
+        go = self.root / "present-go"
+        if ready.is_file() and not go.exists():
+            url = self.url + "present"
+            evaluate(self.call, self.worker, """(async url => {
+                let tab;
+                const deadline = Date.now() + 2000;
+                while (!tab && Date.now() < deadline) {
+                    tab = (await chrome.tabs.query({})).find(tab => tab.url === url);
+                    if (!tab) await new Promise(resolve => setTimeout(resolve, 20));
+                }
+                if (!tab || tab.active) throw new Error("present fixture tab must start in the background");
+                const calls = [];
+                for (const [kind, api] of [["tab", chrome.tabs], ["window", chrome.windows]]) {
+                    const update = api.update.bind(api);
+                    api.update = async (id, changes) => {
+                        const result = await update(id, changes);
+                        calls.push([kind, id, changes]);
+                        return result;
+                    };
+                }
+                globalThis.__ckPresentFixture = {tab, calls};
+                return true;
+            })(""" + json.dumps(url) + ")")
+            go.touch(exist_ok=False)
+        if not self.presented and (self.root / "present-ended").is_file():
+            observed = evaluate(self.call, self.worker, """(async () => {
+                const {tab, calls} = globalThis.__ckPresentFixture;
+                return {calls, tabId:tab.id, windowId:tab.windowId, active:(await chrome.tabs.get(tab.id)).active};
+            })()""")
+            assert observed["active"] and observed["calls"] == [
+                ["tab", observed["tabId"], {"active": True}],
+                ["window", observed["windowId"], {"focused": True}],
+            ], observed
+            print(f"Fixture present activated the tab and called Chrome window focus: {observed}", flush=True)
+            self.presented = True
+
     def dump(self):
         for case, details in self.details.items():
             path = self.root / f"trace-{case}-geometry"
@@ -632,82 +797,142 @@ def own_style_control(call, url, exited):
         call("Target.closeTarget", {"targetId": target})
 
 
-def exercise(browser, method, root, env, profile, extension, listener, download_url):
-    args = [str(browser), f"--user-data-dir={profile}"]
+def exercise(browser, method, root, env, profile, extension, listener, navigation, peer_url):
+    download_url = None if WINDOWS else peer_url
+    # Serve ck-peer.example.net and 127.0.0.1 from the same disposable local fixture.
+    args = [str(browser), f"--user-data-dir={profile}", "--site-per-process",
+            "--host-resolver-rules=MAP ck-peer.example.net 127.0.0.1", "--no-proxy-server"]
+    if WINDOWS:
+        args.extend(["--enable-logging=stderr", "--no-first-run"])
     with contextlib.ExitStack() as stack:
-        child_ends = []
-        pipe = None
-        if method == "cdp" or download_url:
-            args.append("--enable-unsafe-extension-debugging")
+        args.append("--enable-unsafe-extension-debugging")
         if method != "cdp":
             args.append(f"--load-extension={extension}")
-        if method == "cdp" or download_url:
-            args.append("--remote-debugging-pipe")
-            command_read, command_write = os.pipe()
-            response_read, response_write = os.pipe()
-            child_in = stack.enter_context(os.fdopen(command_read, "rb"))
-            child_out = stack.enter_context(os.fdopen(response_write, "wb"))
-            command = stack.enter_context(os.fdopen(command_write, "wb"))
-            response = stack.enter_context(os.fdopen(response_read, "rb"))
-            child_ends = [child_in.fileno(), child_out.fileno()]
-            pipe = child_in, child_out, command, response
+        args.append("--remote-debugging-pipe")
+        if WINDOWS:
+            args.append("about:blank")
+        command_read, command_write = os.pipe()
+        response_read, response_write = os.pipe()
+        child_in = stack.enter_context(os.fdopen(command_read, "rb"))
+        child_out = stack.enter_context(os.fdopen(response_write, "wb"))
+        command = stack.enter_context(os.fdopen(command_write, "wb"))
+        response = stack.enter_context(os.fdopen(response_read, "rb"))
+        child_ends = [child_in.fileno(), child_out.fileno()]
         stderr = stack.enter_context((root / "browser.stderr").open("wb"))
         launch = windows_browser if WINDOWS else posix_browser
         pid, exited = stack.enter_context(launch(args, env, stderr, child_ends))
         print(f"Started {browser} PID {pid}; extension install method: {method}", flush=True)
-        call = None
-        if pipe is not None:
-            child_in, child_out, command, response = pipe
-            child_in.close()
-            child_out.close()
-            call = cdp_pipe(command, response)
-            try:
-                if not WINDOWS:
-                    version = call("Browser.getVersion", {}, timeout=15)
-                    print(f"Linux launcher CDP pipe ready: {version['product']}", flush=True)
-                if method == "cdp":
-                    installed = call("Extensions.loadUnpacked", {"path": str(extension)}, timeout=20)
-                    assert installed.get("id") == EXTENSION_ID, installed
-                    print(f"CDP Extensions.loadUnpacked installed {EXTENSION_ID}", flush=True)
-            except (OSError, RuntimeError, AssertionError):
-                if not WINDOWS:
-                    report_linux_pipe(pid, command, response)
-                raise
+        child_in.close()
+        child_out.close()
+        call = cdp_pipe(command, response)
+        try:
+            if not WINDOWS:
+                version = call("Browser.getVersion", {}, timeout=15)
+                print(f"Linux launcher CDP pipe ready: {version['product']}", flush=True)
+            else:
+                # The extension can connect before Windows Chrome has a normal
+                # window. Its first background tab needs an existing window.
+                wait_for("initial Chrome window", lambda: initial_window_ready(call), exited, 15)
+            if method == "cdp":
+                installed = call("Extensions.loadUnpacked", {"path": str(extension)}, timeout=20)
+                assert installed.get("id") == EXTENSION_ID, installed
+                print(f"CDP Extensions.loadUnpacked installed {EXTENSION_ID}", flush=True)
+        except (OSError, RuntimeError, AssertionError):
+            if not WINDOWS:
+                report_linux_pipe(pid, command, response)
+            raise
         # The shipped service worker opens its port when it starts, so Chrome
         # launches the host without any further calls to the debugger.
         refusal = root / "parent-refusal.json"
         trace = None
         if download_url:
-            assert call is not None, "the download fixture needs the launcher's CDP pipe"
             trace = DownloadInputTrace(call, root, download_url, pid)
+        base, denied = navigation
+        call("Target.createTarget", {"url": f"{base}/person-before-popup", "background": True})
 
         def finished():
             if refusal.exists() and refusal.stat().st_size:
                 raise RuntimeError("native host refused its real browser parent; see parent-refusal.json")
+            poll_popup_paint(call, root, base)
             if trace:
                 trace.poll()
+                trace.poll_present()
+                trace.poll_guard_overlap()
             return listener.poll() is not None
 
         try:
-            wait_for("host_accepted and extension status", finished, exited, 45)
+            # Each popup can need two paint waits and the next tab must also
+            # wait for the previous input's guard to expire.
+            wait_for("signed listener fixture", finished, exited, 120)
             if trace:
                 # The listener may leave its last marker between poll() and exit.
                 trace.poll()
+                trace.poll_present()
+                trace.poll_guard_overlap()
                 own_style_control(trace.call, trace.url, exited)
             assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
+            assert call is not None, "the navigation fixture needs the launcher's CDP pipe"
+            for case in ("main", "frame", "new-tab", "popup-hop"):
+                assert (root / f"served-{case}-redirect").exists(), f"no {case} redirect was requested"
+                assert not (root / f"blocked-{case}").exists(), f"an unapproved {case} request reached the server"
+            assert not (root / "blocked-popup-direct").exists(), "an unapproved direct popup request reached the server"
+            assert not (root / "blocked-popup-delayed").exists(), "an unapproved popup reached the server after settle"
+            assert (root / "served-popup-earlier").exists(), "the earlier popup never landed on its granted site"
+            assert (root / "attempted-popup-earlier").exists(), "the later click did not navigate the earlier popup"
+            assert not (root / "blocked-popup-earlier").exists(), "the earlier popup reached an unapproved site"
+            from navigation_site import POPUP_CASES
+
+            for case in POPUP_CASES:
+                assert (root / f"opened-popup-{case}").exists(), f"the {case} popup was never opened"
+            for case in ("meta", "script"):
+                assert (root / f"served-popup-{case}").exists(), f"the {case} popup did not reach its granted landing"
+                assert not (root / f"blocked-popup-{case}").exists(), f"the {case} popup left its granted landing"
+            target = attach_target(call, fixture_target(call, "page", f"{base}/frame-trigger"))
+            call("Page.navigate", {"url": f"{denied}/person-control"}, session_id=target)
+            wait_for("outside-plan navigation to the same origin", (root / "person-control").exists, exited, 5)
             if trace:
-                assert trace.completed == {"background", "active"} and not trace.errors, (trace.completed, trace.errors)
+                assert trace.completed == {"background", "active"} and not trace.errors and trace.presented, (trace.completed, trace.errors, trace.presented)
+                assert trace.guard_overlap_blocked, "the cross-tab attachment was not tested during the popup guard"
                 trace.dump()
+            document_peer_control(call, peer_url)
         except Exception:
             if trace:
                 trace.dump()
+            if WINDOWS:
+                report_open_tab_error(call)
             raise
         if WINDOWS:
             assert_windows_stdio(root / "windows-stdio.json", pid)
 
 
 def fixture(browser, method, signer, host_image, listener_image, extension, root):
+    from navigation_site import navigation_site
+
     check_extension_key(extension)
+    # Service workers cannot load ES modules dynamically. Expose the live store
+    # only in the disposable extension copy, to sample it over the CI CDP pipe.
+    extension = Path(shutil.copytree(extension, root / "fixture-extension"))
+    worker = extension / "service-worker.mjs"
+    source = worker.read_text(encoding="utf-8")
+    start = "if (globalThis.chrome?.runtime?.id) start(globalThis.chrome);"
+    assert source.count(start) == 1, "extension worker entry point changed"
+    fixture_start = "const fixture = start(globalThis.chrome);\nglobalThis.__ckFixturePeers = fixture.peers;"
+    if WINDOWS:
+        # The wire reply hides unexpected Chrome errors. Keep the first one in
+        # the disposable worker and stderr so CI can show it without changing replies.
+        fixture_start += """
+const refuse = fixture.bridge.refuse.bind(fixture.bridge);
+fixture.bridge.refuse = (entry, error) => {
+  if (entry.state?.plan.action === "open_tab" && !globalThis.__ckFixtureOpenTabError) {
+    globalThis.__ckFixtureOpenTabError = {
+      name: error.name, message: error.message, reason: error.reason, detail: error.detail, stack: error.stack,
+    };
+    console.error("First fixture open_tab error:", JSON.stringify(globalThis.__ckFixtureOpenTabError));
+  }
+  return refuse(entry, error);
+};
+"""
+    worker.write_text(source.replace(start, fixture_start), encoding="utf-8")
     cfg = root / "config"
     appdata = root / "local-app-data"
     home = root / "home"
@@ -744,9 +969,11 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     manifest = manifest_dir / f"{HOST_NAME}.json"
     with registration(host, env, manifest), \
             (root / "listener.log").open("wb") as log, \
-            (contextlib.nullcontext() if WINDOWS else download_site(root)) as download_url:
-        if download_url:
-            listener_env["CK_BRIDGE_CI_DOWNLOAD_URL"] = download_url
+            navigation_site(root) as navigation, \
+            download_site(root) as peer_url:
+        listener_env["CK_BRIDGE_CI_NAVIGATION_URL"], listener_env["CK_BRIDGE_CI_NAVIGATION_DENIED"] = navigation
+        if not WINDOWS:
+            listener_env["CK_BRIDGE_CI_DOWNLOAD_URL"] = peer_url
         if not WINDOWS and method == "cdp":
             # Chrome looks up the native host under the selected data directory.
             profile_manifest = profile / "NativeMessagingHosts" / manifest.name
@@ -760,10 +987,44 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
             try:
                 wait_for("signed listener to bind", (root / "listener-ready").exists,
                          lambda: child.poll() is not None, 15)
-                exercise(browser, method, root, browser_env, profile, extension, child, download_url)
+                exercise(browser, method, root, browser_env, profile, extension, child, navigation, peer_url)
             finally:
                 if child.poll() is None:
                     child.kill()
+
+
+def relay_windows_debugger_pipe(args):
+    import msvcrt
+
+    # Node can use Chrome's fd 3/4 convention on Unix. On Windows, translate
+    # the fixture's stdio to the two explicitly inherited Chrome pipe handles.
+    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+    exited = threading.Event()
+
+    def forward(source, destination):
+        try:
+            while chunk := os.read(source, 65536):
+                destination.write(chunk)
+                destination.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            exited.set()
+
+    chrome_reads, send = os.pipe()
+    receive, chrome_writes = os.pipe()
+    with contextlib.ExitStack() as stack, contextlib.ExitStack() as inherited:
+        for fd in (chrome_reads, chrome_writes):
+            inherited.callback(os.close, fd)
+        response = stack.enter_context(os.fdopen(receive, "rb", buffering=0))
+        command = stack.enter_context(os.fdopen(send, "wb"))
+        with windows_browser(args, os.environ, sys.stderr, [chrome_reads, chrome_writes], stdout=sys.stderr) as (_, stopped):
+            inherited.close()
+            for source, destination in [(sys.stdin.fileno(), command), (response.fileno(), sys.stdout.buffer)]:
+                threading.Thread(target=forward, args=(source, destination), daemon=True).start()
+            while not exited.wait(0.1) and not stopped():
+                pass
 
 
 def main(args):
@@ -772,6 +1033,9 @@ def main(args):
         return
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("run this fixture only on a disposable GitHub-hosted runner")
+    if WINDOWS and args and args[0] == "--relay-debugger-pipe":
+        relay_windows_debugger_pipe(args[1:])
+        return
     method, *paths = args
     browser, signer, host, listener, extension = map(Path, paths)
     assert method in ("cdp", "load-extension")

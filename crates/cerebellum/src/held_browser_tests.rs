@@ -165,7 +165,9 @@ impl OwnedBrowserProcess for Browser {
         self.0.inputs.fetch_add(1, Ordering::SeqCst);
         input(BrowserInputEvent::KeyPress);
         input(BrowserInputEvent::KeyRelease);
-        let navigation = if target.key.event(true)["text"] == "\r" {
+        let submits = target.expected.activation_invokes_form_submit
+            || matches!(target.expected.implicit_submit, Some(Ok(_)));
+        let navigation = if target.key == crate::browser::keys::Key::Enter && submits {
             self.0.submits.fetch_add(1, Ordering::SeqCst);
             *self.0.url.lock().unwrap() = "https://example.com/submitted".into();
             let mut tracker = browser::Tracker::default();
@@ -1139,10 +1141,20 @@ async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain()
                 now,
             )
             .unwrap();
-        consent.script.then(
-            CONSENT_AWAIT,
-            cingulate_client::Reply::Result(answered("browser-card", "allow_30m")),
-        );
+        // The offline branch asks again for the exact identity already in
+        // the store. A genuine later answer can replace it; the card's raise
+        // time alone can't establish replacement order.
+        let answer_later = if recover {
+            None
+        } else {
+            let (called, entered) = tokio::sync::oneshot::channel();
+            let (send, reply) = tokio::sync::oneshot::channel();
+            consent.script.then(
+                CONSENT_AWAIT,
+                cingulate_client::Reply::Controlled { called, reply },
+            );
+            Some((entered, send))
+        };
         let reader = if recover {
             crate::grant_revokes::tests::recovering(&planes)
         } else {
@@ -1151,7 +1163,37 @@ async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain()
         let start = tokio::time::Instant::now();
         let mut request = navigate_request();
         request.as_object_mut().unwrap().remove("call_key");
-        let reply = decode(exchange(&planes, 8, 3, request).await);
+        let answer = async {
+            if let Some((entered, send)) = answer_later {
+                tokio::time::timeout(crate::test_support::HANG_GUARD, entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let raised = planes
+                    .consent
+                    .raised("browser-card")
+                    .unwrap()
+                    .lifecycle
+                    .raised_at_ms
+                    .unwrap();
+                let at = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+                    loop {
+                        let now = store.now_ms();
+                        if now > raised {
+                            break now;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let mut record = answered("browser-card", "allow_30m");
+                record["answered_at_ms"] = json!(at);
+                send.send(record).unwrap();
+            }
+        };
+        let (reply, ()) = tokio::join!(exchange(&planes, 8, 3, request), answer);
+        let reply = decode(reply);
         assert_eq!(reply["outcome"], "ok", "{reply}");
         assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
         assert_eq!(

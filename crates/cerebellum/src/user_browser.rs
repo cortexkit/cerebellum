@@ -23,7 +23,7 @@ use crate::browser::navigation::{classify_flattened_document, snapshot_from_capt
 use crate::browser::state_text::{self, Filters, RenderInput, Zoom};
 use crate::browser_standing_grants::{always_subject, RevokeTarget, StandingBrowserGrants};
 use crate::cingulate_client::card::{consent_request, CardKind};
-use crate::cingulate_client::desk::{Apply, ApplyFailed, Ending, InCall, RaisedCard};
+use crate::cingulate_client::desk::{Apply, ApplyFailed, Detach, Ending, InCall, RaisedCard};
 use crate::cingulate_client::subject;
 use crate::cingulate_client::wire::Record;
 use crate::classification::{
@@ -81,8 +81,6 @@ fn mutating_commands(commands: &[Value]) -> bool {
     commands.iter().any(|command| {
         let method = command["method"].as_str().unwrap_or_default();
         !TERMINAL_READ_ONLY_METHODS.iter().any(|read| read == method)
-            && !(method == "Runtime.callFunctionOn"
-                && command["params"]["functionDeclaration"] == functions::HAS_FOCUS)
     })
 }
 
@@ -303,6 +301,8 @@ struct PlanReply {
     download: Option<DownloadStarted>,
     #[serde(default, rename = "download_observation")]
     _download_observation: Option<String>,
+    #[serde(default)]
+    navigation_settled: bool,
 }
 
 #[derive(Deserialize)]
@@ -321,6 +321,7 @@ struct FrameMapping {
     url: String,
     web_navigation_frame_id: Option<u64>,
     document_id: Option<String>,
+    remote_ip_address: Option<String>,
     unreadable_reason: Option<FrameReadFailure>,
 }
 
@@ -341,6 +342,10 @@ impl FrameReadFailure {
 
     fn refusal(self) -> Value {
         refusal(&format!("frame_{}", self.label()))
+    }
+
+    fn marker(self) -> String {
+        format!("[embedded frame not readable: {}]", self.label())
     }
 
     fn from_reply(reply: &Value) -> Option<Self> {
@@ -392,6 +397,7 @@ struct State {
     ended_routes: BTreeSet<Route>,
     in_flight: BTreeMap<Route, usize>,
     claims: BTreeMap<String, Route>,
+    prompts: BTreeMap<String, prompts::TabPrompts>,
     unobserved_blank: BTreeSet<String>,
     /// Tabs that have had a reply reporting `settled: false` since they were
     /// claimed. Settlement is never observed on the person's browser, so the
@@ -406,6 +412,7 @@ struct State {
 }
 
 pub(crate) struct UserBrowser {
+    strict_document_peers: std::sync::atomic::AtomicBool,
     state: Mutex<State>,
     sessions: Mutex<SessionClaims>,
     next_ref: std::sync::atomic::AtomicU64,
@@ -416,6 +423,7 @@ pub(crate) struct UserBrowser {
 impl UserBrowser {
     pub(crate) fn new(grants: Arc<StandingBrowserGrants>) -> Self {
         Self {
+            strict_document_peers: document_peers::REQUIRE_USER_BROWSER_PUBLIC_PEERS.into(),
             state: Mutex::new(State::default()),
             sessions: Mutex::new(SessionClaims::default()),
             next_ref: std::sync::atomic::AtomicU64::new(1),
@@ -436,6 +444,7 @@ impl UserBrowser {
         let mut state = self.state();
         state.claims.retain(|_, owner| *owner != route);
         let claimed: BTreeSet<_> = state.claims.keys().cloned().collect();
+        state.prompts.retain(|tab, _| claimed.contains(tab));
         state.unobserved_blank.retain(|tab| claimed.contains(tab));
         state.settlement_noted.retain(|tab| claimed.contains(tab));
         state
@@ -1164,8 +1173,8 @@ fn consent_unavailable(ending: &Ending) -> Value {
     reply
 }
 
-/// The subjects of the site cards that calls in this process are raising or
-/// holding, each with how many calls are doing so.
+/// The site cards that calls in this process are holding, with a count for
+/// calls that joined the same request.
 ///
 /// A holder applies its own answer. After detachment, the session drain stores
 /// durable answers using the authority retained with the card.
@@ -1173,11 +1182,11 @@ fn consent_unavailable(ending: &Ending) -> Value {
 pub(crate) struct SiteCardHolders(Mutex<BTreeMap<String, usize>>);
 
 impl SiteCardHolders {
-    fn holds(&self, subject: &str) -> bool {
+    fn holds(&self, id: &str) -> bool {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(subject)
+            .contains_key(id)
     }
 }
 
@@ -1185,21 +1194,30 @@ impl SiteCardHolders {
 /// until it is dropped, however the call ends.
 struct SiteCardHold<'a> {
     holders: &'a SiteCardHolders,
-    subject: String,
+    id: String,
 }
 
 impl<'a> SiteCardHold<'a> {
-    fn enter(holders: &'a SiteCardHolders, subject: &str) -> Self {
+    fn enter(holders: &'a SiteCardHolders, id: &str) -> Self {
         *holders
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(subject.to_string())
+            .entry(id.to_string())
             .or_default() += 1;
         Self {
             holders,
-            subject: subject.to_string(),
+            id: id.to_string(),
         }
+    }
+
+    fn is_last(&self) -> bool {
+        self.holders
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.id)
+            == Some(&1)
     }
 }
 
@@ -1210,10 +1228,10 @@ impl Drop for SiteCardHold<'_> {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = held.get_mut(&self.subject) {
+        if let Some(count) = held.get_mut(&self.id) {
             *count -= 1;
             if *count == 0 {
-                held.remove(&self.subject);
+                held.remove(&self.id);
             }
         }
     }
@@ -1225,55 +1243,45 @@ impl Drop for SiteCardHold<'_> {
 struct SiteCardEffects {
     holders: Arc<SiteCardHolders>,
     management: std::sync::Weak<crate::management::ManagementPlane>,
+    desk: std::sync::Weak<crate::cingulate_client::desk::ConsentDesk>,
 }
 
 impl ConsentEffects for SiteCardEffects {
     fn has_pending(&self, card: &RaisedCard) -> bool {
-        card.lifecycle.deferred_use || self.holders.holds(&card.subject)
+        card.lifecycle.deferred_use || self.holders.holds(&card.elicitation_id)
     }
 
     fn apply(
         &self,
         card: &RaisedCard,
-        _record: &Record,
+        record: &Record,
         ending: &Ending,
     ) -> Result<AppliedSettlement, ApplyFailed> {
-        if self.holders.holds(&card.subject) {
+        if self.holders.holds(&card.elicitation_id) {
             return Err(ApplyFailed(
                 "the held site call has not stored its answer yet".into(),
             ));
         }
-        if let (Some(intent), Ending::Granted { choice_id }) =
-            (&card.lifecycle.user_browser_grant, ending)
-        {
-            let choice = match choice_id.as_str() {
-                "allow_30m" => Some(crate::management::BrowserGrantChoice::SiteThirtyMinutes),
-                "allow_origin_always" => Some(crate::management::BrowserGrantChoice::OriginAlways),
-                "allow_all_sites_30m" => {
-                    Some(crate::management::BrowserGrantChoice::AllSitesThirtyMinutes)
-                }
-                "allow_all_sites_always" => {
-                    Some(crate::management::BrowserGrantChoice::AllSitesAlways)
-                }
-                _ => None,
-            };
-            if let Some(choice) = choice {
-                let management = self
-                    .management
-                    .upgrade()
-                    .ok_or_else(|| ApplyFailed("grant store is unavailable".into()))?;
-                agent_enforcement::store_answer(
-                    management.agent_grants(),
-                    intent,
-                    &card.elicitation_id,
-                    choice,
-                    card.grant_ids.iter().any(|id| id == choice_id),
-                )
-                .map_err(|_| ApplyFailed("site grant could not be recorded".into()))?;
-            }
-        }
+        let applied = if matches!(ending, Ending::Granted { .. }) {
+            let management = self
+                .management
+                .upgrade()
+                .ok_or_else(|| ApplyFailed("grant store is unavailable".into()))?;
+            let desk = self
+                .desk
+                .upgrade()
+                .ok_or_else(|| ApplyFailed("consent registry is unavailable".into()))?;
+            desk.settle_website(card, record, management.agent_grants(), true)
+                .map_err(ApplyFailed)?
+        } else {
+            false
+        };
         Ok(AppliedSettlement {
-            effect: Apply::Applied,
+            effect: if applied {
+                Apply::Applied
+            } else {
+                Apply::NoRecord
+            },
             completion: None,
         })
     }
@@ -1286,6 +1294,7 @@ pub(crate) fn register(planes: &Planes) {
         Arc::new(SiteCardEffects {
             holders: Arc::clone(&planes.user_browser_cards),
             management: Arc::downgrade(&planes.management),
+            desk: Arc::downgrade(&planes.consent),
         }),
     );
 }
@@ -1304,29 +1313,40 @@ async fn invoke(
 ) -> Result<(Value, Option<bool>), Value> {
     command["version"] = json!(2);
     command["action"] = json!(action);
+    let has_command = |method: &str| {
+        command["commands"]
+            .as_array()
+            .is_some_and(|commands| commands.iter().any(|command| command["method"] == method))
+    };
     // An outdated refusal names the revision this operation needs.
-    let (minimum_revision, required_revision) =
-        if command["commands"].as_array().is_some_and(|commands| {
-            commands
-                .iter()
-                .any(|command| command["method"] == settle::METHOD)
-        }) {
-            (revision::SETTLE_MIN_REVISION, revision::SETTLE_MIN_REVISION)
-        } else if command["commands"].as_array().is_some_and(|commands| {
-            commands
-                .iter()
-                .any(|command| command["method"] == input::NATIVE_SELECT_METHOD)
-        }) {
-            (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
-        } else {
-            (MINIMUM_EXTENSION_REVISION, EXTENSION_REVISION)
-        };
+    let (minimum_revision, required_revision) = if command.get("navigation_guard").is_some() {
+        (
+            revision::NAVIGATION_GUARD_MIN_REVISION,
+            revision::NAVIGATION_GUARD_MIN_REVISION,
+        )
+    } else if has_command(screenshot::FRAME_RECTS) {
+        (
+            revision::FRAME_RECTS_MIN_REVISION,
+            revision::FRAME_RECTS_MIN_REVISION,
+        )
+    } else if has_command(settle::METHOD) {
+        (revision::SETTLE_MIN_REVISION, revision::SETTLE_MIN_REVISION)
+    } else if has_command(input::NATIVE_SELECT_METHOD) {
+        (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
+    } else {
+        (MINIMUM_EXTENSION_REVISION, EXTENSION_REVISION)
+    };
     let compatible = |revision: Option<u64>| {
         revision.is_some_and(|revision| (minimum_revision..=EXTENSION_REVISION).contains(&revision))
     };
     let outcome = bridge
         .invoke_on_connection(route, command, cancel.clone(), connection)
         .await;
+    if let Some(found) = outcome.attachment_revision_mismatch {
+        let mut reply = extension_revision_mismatch(found, Some(false), required_revision);
+        reply["outcome"] = serde_json::to_value(outcome.terminal).expect("terminal serializes");
+        return Err(reply);
+    }
     if outcome.terminal == Terminal::Completed {
         let mut result = outcome
             .result
@@ -1393,6 +1413,9 @@ async fn invoke(
                         reply["remedy"] = observer::unavailable(Some(problem))["remedy"].clone();
                     }
                 }
+                if navigation_guard::is_blocked(&reply) {
+                    navigation_guard::blocked_reply(&mut reply, &detail)?;
+                }
             }
             _ => reply["reason"] = json!(reason),
         }
@@ -1420,6 +1443,7 @@ struct Plan {
     popup: bool,
     download: Option<DownloadStarted>,
     frame_mappings: Vec<FrameMapping>,
+    navigation_settled: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1432,6 +1456,7 @@ async fn plan(
     cancel: &CancelHandle,
     commands: Vec<Value>,
     scroll_is_input: bool,
+    navigation_policy: Option<&navigation_guard::Policy>,
 ) -> Result<Plan, Value> {
     if !crate::grant_enforcement::commit_current() {
         return Err(refusal("grant_revoked"));
@@ -1458,6 +1483,9 @@ async fn plan(
         })
         .collect();
     let mut command = json!({"tab":tab,"commands":commands});
+    if let Some(policy) = navigation_policy {
+        command["navigation_guard"] = json!(policy);
+    }
     let observer_continuity = EXECUTION
         .try_with(|execution| {
             execution
@@ -1544,11 +1572,21 @@ async fn plan(
         popup: reply.popup_activated_briefly,
         download: reply.download,
         frame_mappings: reply.frame_mappings,
+        navigation_settled: reply.navigation_settled,
     })
 }
 
 fn command(method: &str, params: Value) -> Value {
     json!({"method":method,"params":params})
+}
+
+fn scope_commands(frame: &FrameDocument, mut commands: Vec<Value>) -> Vec<Value> {
+    for command in &mut commands {
+        command["frame_id"] = json!(frame.frame_id);
+        command["loader_id"] = json!(frame.loader_id);
+        command["session_id"] = json!(frame.session_id);
+    }
+    commands
 }
 
 /// Longest Chrome error message relayed in a `cdp_error` refusal.
@@ -1591,6 +1629,7 @@ fn flattened_document() -> Vec<Value> {
 struct Document {
     committed: CommittedDocument,
     frames: Vec<FrameDocument>,
+    frame_coverage_complete: bool,
     interaction: u64,
     interaction_cause: Option<String>,
     observer_available: bool,
@@ -1629,6 +1668,7 @@ async fn document(
             command("Page.getFrameTree", json!({})),
         ],
         false,
+        None,
     )
     .await?;
     let history = plan.results[0]
@@ -1653,6 +1693,8 @@ async fn document(
     Ok(Document {
         committed,
         frames,
+        frame_coverage_complete: tree.get("frame_coverage_complete").and_then(Value::as_bool)
+            == Some(true),
         interaction: plan.interaction,
         interaction_cause: plan.interaction_cause,
         observer_available: plan.observer_available,
@@ -1713,7 +1755,7 @@ fn collect_frames(
         unreadable.insert(id.clone(), reason);
     }
     // Sandboxed documents can have an opaque origin even at an HTTPS URL.
-    // Reads belong to the top-page grant; input must use Chrome's actual origin.
+    // Reads and input both use Chrome's effective origin, not just the URL.
     let frame_origin = if let Some(security_origin) = frame["securityOrigin"].as_str() {
         origin(security_origin).unwrap_or_else(|_| "null".into())
     } else if matches!(url.as_str(), "about:blank" | "about:srcdoc") {
@@ -1726,7 +1768,13 @@ fn collect_frames(
         origin(&url).unwrap_or_else(|_| "null".into())
     };
     frames.push(FrameDocument {
-        network: Default::default(),
+        network: crate::browser::document_network::DocumentNetwork {
+            remote_ip_address: mapping
+                .filter(|mapping| reason.is_none() && mapping.document_id.is_some())
+                .and_then(|mapping| mapping.remote_ip_address.as_deref())
+                .and_then(|address| address.parse().ok()),
+            private_origin_seen: false,
+        },
         navigation_revision: 0,
         frame_id: id,
         parent_id,
@@ -1904,6 +1952,8 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
             | "type"
             | "click_point"
             | "claim_tab"
+            | "present"
+            | "resume"
     ) {
         fields.insert("tab".into(), json!({"type":"string","minLength":1}));
     }
@@ -1941,10 +1991,7 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
     }
     // Own-only management actions are refused as unsupported, not decoded into
     // own-browser login or handoff requests.
-    if matches!(
-        action,
-        "present" | "resume" | "import_login" | "capture_login"
-    ) {
+    if matches!(action, "import_login" | "capture_login") {
         return Ok(());
     }
     for (field, value) in object {
@@ -1956,7 +2003,7 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
         }
     }
     let mut required: Vec<&str> = crate::flat_tools::browser_required_fields(action).to_vec();
-    if action == "close" {
+    if matches!(action, "close" | "present") {
         required.clear();
     }
     if matches!(
@@ -1969,6 +2016,8 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
             | "press_key"
             | "type"
             | "click_point"
+            | "present"
+            | "resume"
     ) {
         required.push("tab");
     }
@@ -2075,6 +2124,7 @@ fn matches_schema(value: &Value, schema: &Value) -> bool {
 
 struct InvocationGrant {
     authorizing_row: Option<crate::agent_grants::GrantUse>,
+    classification: Option<Arc<crate::agent_grants::ClassificationUse>>,
     origin: String,
     severity: Severity,
     hazards: BTreeSet<HazardClass>,
@@ -2145,24 +2195,40 @@ impl Context<'_> {
         hazards: &BTreeSet<HazardClass>,
         once: Option<&InvocationGrant>,
     ) -> bool {
+        self.granted_with_peer(origin, severity, hazards, once, PeerScope::Eligible)
+    }
+
+    fn granted_with_peer(
+        &self,
+        origin: &str,
+        severity: Severity,
+        hazards: &BTreeSet<HazardClass>,
+        once: Option<&InvocationGrant>,
+        peer: PeerScope,
+    ) -> bool {
         let hazards = site_demand_hazards(severity, hazards.clone());
+        let demand = || crate::agent_grants::GrantDemand::Browser {
+            target: crate::agent_grants::BrowserTarget::UserBrowser,
+            origin: origin.into(),
+            severity,
+            hazards: hazards.clone(),
+        };
         if let Some(grant) = once {
-            if grant.authorizing_row.is_some() {
-                return grant.covers(origin, severity, &hazards);
+            if let Some(used) = &grant.authorizing_row {
+                return peer.permits(used.row())
+                    && (grant.covers(origin, severity, &hazards)
+                        || (self.strict_peers()
+                            && grant.is_all_sites()
+                            && used.is_live()
+                            && grant.severity.covers(severity)
+                            && hazards.is_subset(&grant.hazards)
+                            && demand().covers(used.row())));
             }
         }
         if let Some(store) = self.planes.management.unified_agent_grants() {
             return crate::permission_scope::authorizing_holder(self.facts)
                 .and_then(|holder| {
-                    store.authorize(
-                        &holder,
-                        crate::agent_grants::GrantDemand::Browser {
-                            target: crate::agent_grants::BrowserTarget::UserBrowser,
-                            origin: origin.into(),
-                            severity,
-                            hazards,
-                        },
-                    )
+                    store.authorize_filtered(&holder, demand(), |row| peer.permits(row))
                 })
                 .is_some_and(|used| {
                     crate::grant_enforcement::track(&used);
@@ -2182,8 +2248,21 @@ impl Context<'_> {
         severity: Severity,
         hazards: BTreeSet<HazardClass>,
     ) -> Result<InvocationGrant, Value> {
+        self.authorize_with_peer(origin, severity, hazards, PeerScope::Eligible)
+            .await
+    }
+
+    async fn authorize_site(
+        &self,
+        origin: &str,
+        severity: Severity,
+        hazards: BTreeSet<HazardClass>,
+        peer: PeerScope,
+        usage: agent_enforcement::SiteUse<'_>,
+    ) -> Result<InvocationGrant, Value> {
         let mut grant = InvocationGrant {
             authorizing_row: None,
+            classification: None,
             origin: origin.into(),
             severity,
             hazards: site_demand_hazards(severity, hazards),
@@ -2200,9 +2279,9 @@ impl Context<'_> {
                 severity,
                 hazards: grant.hazards.clone(),
             };
-            let mut used = holder
-                .as_ref()
-                .and_then(|holder| store.authorize(holder, demand.clone()));
+            let mut used = holder.as_ref().and_then(|holder| {
+                store.authorize_filtered(holder, demand.clone(), |row| peer.permits(row))
+            });
             if used.is_none()
                 && holder
                     .as_ref()
@@ -2212,14 +2291,22 @@ impl Context<'_> {
                     .swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 store.revoke_drain.wait().await;
-                used = holder
-                    .as_ref()
-                    .and_then(|holder| store.authorize(holder, demand));
+                used = holder.as_ref().and_then(|holder| {
+                    store.authorize_filtered(holder, demand.clone(), |row| peer.permits(row))
+                });
             }
             if let Some(used) = used {
-                crate::grant_enforcement::track(&used);
-                grant.authorizing_row = Some(used);
+                usage.track(&mut grant, used);
                 return Ok(grant);
+            }
+            if matches!(peer, PeerScope::Unknown | PeerScope::NonPublic)
+                && holder.as_ref().is_some_and(|holder| {
+                    store
+                        .authorize(holder, demand)
+                        .is_some_and(|used| !peer.permits(used.row()))
+                })
+            {
+                return Err(peer.refusal());
             }
         }
         if self.planes.management.unified_agent_grants().is_none()
@@ -2239,20 +2326,21 @@ impl Context<'_> {
         );
         let holder = crate::permission_scope::minting_holder(self.facts);
         let approvals = self.planes.approval_settings();
+        let offer_all_sites = approvals.user_browser_all_sites && peer == PeerScope::Eligible;
         let choices = crate::permission_cards::user_browser_choices(
             &[origin.into()],
             &grant.hazards,
             severity,
             holder.as_ref(),
             can_record,
-            approvals.user_browser_all_sites,
+            offer_all_sites,
         );
         let body = site_question_with_choices(
             origin,
             severity.tier,
             &grant.hazards,
             &choices,
-            approvals.user_browser_all_sites,
+            offer_all_sites,
         );
         crate::permission_cards::require_grant_choice(&body, holder.as_ref())
             .map_err(|error| refusal(error.reason()))?;
@@ -2283,6 +2371,7 @@ impl Context<'_> {
         session
             .check_device_presence(approvals.device_check)
             .map_err(|ending| consent_unavailable(&ending))?;
+        let grant_ids = session.delivered_grant_ids(&card);
         let mut subject = format!(
             "{}:demand={}",
             subject::user_browser_site(origin),
@@ -2301,64 +2390,102 @@ impl Context<'_> {
                 json!({"browser":"user", "outcome":"refused", "reason":"answer_lost", "remedy":"The answer was lost; ask again.", "input_dispatched":false}),
             );
         }
-        // Count this call as holding the card before raising it, so a drain
-        // run by another call of this session never mistakes the card for an
-        // abandoned one and withdraws it while this call raises or waits on
-        // it.
-        let _holding = SiteCardHold::enter(&self.planes.user_browser_cards, &subject);
-        // A codemode run never waits on the card: it joins a matching card that
-        // is already open, or raises a new one detached, and replies pending at
-        // once. When the route reads held replies, the call's durable
-        // obligation must exist before any other call's drain can read and
-        // acknowledge the answer, so card creation and that preparation are
-        // serialized with the session's drains.
+        // Register the exact offer and its hold before this session can drain
+        // an answer. A program that does not wait leaves its offer to the drain.
         let codemode = crate::codemode::active();
         let serialization = self.planes.consent.settlement_lock(live.session());
-        let settlement = if crate::codemode::accepts_held() {
-            Some(serialization.lock().await)
-        } else {
-            None
+        let settlement = serialization.lock().await;
+        let intent = crate::cingulate_client::desk::UserBrowserGrant {
+            holder: holder.ok_or_else(|| refusal("agent_not_attested"))?,
+            origin: grant.origin.clone(),
+            severity: Severity::new(
+                site_grant_tier(grant.severity.tier),
+                grant.severity.credential,
+                grant.severity.financial,
+            ),
+            hazards: grant.hazards.clone(),
+            first_insert_choices: Vec::new(),
         };
-        let ask_id = match self.planes.consent.open_card_for(live.session(), &subject) {
-            Some(card) => card.elicitation_id,
-            None if codemode => session
-                .raise_detached(card, &subject)
-                .await
-                .map_err(|ending| consent_unavailable(&ending))?,
-            None => session
-                .raise(card, &subject)
-                .await
-                .map_err(|ending| consent_unavailable(&ending))?,
-        };
-        self.planes
+        let expected = match self
+            .planes
             .consent
-            .retain_user_browser_grant(
-                &ask_id,
-                crate::cingulate_client::desk::UserBrowserGrant {
-                    holder: holder.ok_or_else(|| refusal("agent_not_attested"))?,
-                    origin: grant.origin.clone(),
-                    severity: Severity::new(
-                        site_grant_tier(grant.severity.tier),
-                        grant.severity.credential,
-                        grant.severity.financial,
-                    ),
-                    hazards: grant.hazards.clone(),
-                },
-            )
-            .map_err(|_| refusal("grant_storage_unavailable"))?;
+            .open_website_offer(live.session(), &subject)
+        {
+            Some(existing)
+                if existing.kind == card.kind
+                    && existing.grant_ids == grant_ids
+                    && existing.decline_id == card.decline_id
+                    && existing
+                        .lifecycle
+                        .user_browser_grant
+                        .as_ref()
+                        .is_some_and(|retained| retained.same_offer(&intent)) =>
+            {
+                if codemode {
+                    existing
+                } else {
+                    self.planes
+                        .consent
+                        .reclaim_website_hold(&existing)
+                        .map_err(|_| refusal("grant_storage_unavailable"))?
+                }
+            }
+            Some(_) => return Err(refusal("unrecognized_answer")),
+            None => {
+                let store = self.planes.management.agent_grants();
+                let raising = self
+                    .planes
+                    .consent
+                    .begin_website_raise(live.session(), &subject, &grant_ids, &intent, store)
+                    .map_err(|_| refusal("grant_storage_unavailable"))?;
+                let ask_id = session
+                    .raise(card, &subject)
+                    .await
+                    .map_err(|ending| consent_unavailable(&ending))?;
+                let raised = self
+                    .planes
+                    .consent
+                    .raised(&ask_id)
+                    .ok_or_else(|| refusal("grant_not_recorded"))?;
+                let expected = raising
+                    .register(&raised, store)
+                    .map_err(|_| refusal("grant_storage_unavailable"))?;
+                if codemode {
+                    match session
+                        .detach_or_withdraw(&ask_id)
+                        .await
+                        .map_err(|ending| consent_unavailable(&ending))?
+                    {
+                        Detach::Detached(reply) => {
+                            let _ = self.planes.consent.record_website_detach(&expected, &reply);
+                        }
+                        // The live drain can still apply the answer, but a
+                        // settled reply doesn't prove that the card detached.
+                        Detach::AlreadySettled(_) => {}
+                        Detach::NotDetached => {
+                            return Err(consent_unavailable(&Ending::DeliveryFailed))
+                        }
+                    }
+                }
+                expected
+            }
+        };
+        let ask_id = &expected.elicitation_id;
         if codemode {
             // The retained grant above is what the session drain mints when
             // the person approves, so the run's retry finds it and asks again
             // for nothing.
-            crate::codemode::prepare_consent(&ask_id, CardKind::UserBrowserSite)
+            crate::codemode::prepare_consent(ask_id, CardKind::UserBrowserSite)
                 .await
                 .map_err(|ending| consent_unavailable(&ending))?;
             crate::codemode::origin(origin);
-            let mut pending = crate::cingulate_client::desk::pending_reply(&ask_id);
+            let mut pending = crate::cingulate_client::desk::pending_reply(ask_id);
             pending["browser"] = json!("user");
             pending["input_dispatched"] = json!(false);
             return Err(pending);
         }
+        let holding = SiteCardHold::enter(&self.planes.user_browser_cards, ask_id);
+        let mut upgrade = usage.hold(self, &grant, &expected);
         drop(settlement);
         let mut drain = self.planes.drain_signal.subscribe();
         let cancel = &self.cancel;
@@ -2373,9 +2500,14 @@ impl Context<'_> {
         // A bounded call cannot hold an unanswered card forever. Detachment
         // transfers responsibility for waking the agent to the consent service.
         let work_park = EXECUTION.try_with(|execution| execution.park()).ok();
-        let ended = session.hold(&ask_id, CONSENT_DEADLINE, cancelled).await;
+        let (ended, record) = session
+            .hold_recording(ask_id, CONSENT_DEADLINE, cancelled)
+            .await;
         drop(work_park);
         drop(parked);
+        if !matches!(&ended, InCall::Settled(Ending::Granted { .. })) {
+            drop(upgrade.take());
+        }
         let ending = match ended {
             InCall::Settled(ending) => ending,
             InCall::Cancelled if *self.planes.drain_signal.borrow() => {
@@ -2388,24 +2520,40 @@ impl Context<'_> {
             }
             InCall::RouteClosed => return Err(refusal("route_closed")),
             InCall::Pending { ask_id } => {
+                let _settlement = serialization.lock().await;
+                if !session.is_held()
+                    || self.cancel.is_cancelled()
+                    || *self.planes.drain_signal.borrow()
+                {
+                    self.planes.consent.void_grant_intent(&ask_id);
+                } else if let Some(reply) = record.as_ref().filter(|_| holding.is_last()) {
+                    // A joined caller still waiting on this card can cancel it.
+                    // Save detach proof only when the last holder gives it up.
+                    let _ = self.planes.consent.record_website_detach(&expected, reply);
+                }
+                drop(holding);
                 let mut pending = crate::cingulate_client::desk::pending_reply(&ask_id);
                 pending["browser"] = json!("user");
                 pending["input_dispatched"] = json!(false);
                 return Err(pending);
             }
         };
+        let _settlement = serialization.lock().await;
+        if !session.is_held() || self.cancel.is_cancelled() {
+            self.planes.consent.void_grant_intent(ask_id);
+            return Err(refusal("consent_unavailable"));
+        }
         let decided = match &ending {
             Ending::Granted { choice_id }
                 if choices.iter().any(|choice| choice.option_id() == choice_id) =>
             {
                 if let Some(terminal) = crate::TerminalArbiter::current() {
-                    terminal.track_consent(Arc::clone(&self.planes.consent), &ask_id);
+                    terminal.track_consent(Arc::clone(&self.planes.consent), ask_id);
                 }
-                let choice = choices
-                    .iter()
-                    .find(|choice| choice.option_id() == choice_id)
-                    .unwrap();
-                let grant = self.record_agent_answer(grant, &ask_id, *choice)?;
+                let record = record
+                    .as_ref()
+                    .ok_or_else(|| refusal("unrecognized_answer"))?;
+                let grant = self.record_agent_answer(grant, &expected, record, peer, usage)?;
                 if self.action == "click_point" {
                     return Err(
                         json!({"browser":"user","outcome":"not_started","detail":{"consent":"approved","ask_id":ask_id},"input_dispatched":false,"remedy":"Approved; call again to run it."}),
@@ -2430,12 +2578,10 @@ impl Context<'_> {
             // above remains detached rather than being withdrawn here.
             ending => return Err(consent_unavailable(ending)),
         };
-        // The answer has been acted on (a standing grant is stored first), so
-        // it is marked applied: later calls of this session then need not
-        // read it from Cingulate's answers feed. The result is ignored on
-        // purpose: if the registry cannot be saved, a later drain reads the
-        // card again, finds nothing to apply, and only acknowledges it.
-        let _ = self.planes.consent.mark_applied(&ask_id);
+        if let Some(record) = &record {
+            self.planes.consent.note_website_answer(&expected, record);
+        }
+        let _ = self.planes.consent.mark_applied(ask_id);
         decided
     }
 
@@ -2445,25 +2591,41 @@ impl Context<'_> {
         interaction: Option<u64>,
         commands: Vec<Value>,
     ) -> Result<Plan, Value> {
-        // The journal's dispatch event commits the same terminal witness as
-        // input. Read plans must remain observable without claiming mutation.
-        let event = if mutating_commands(&commands) {
-            "dispatch_committed"
-        } else {
-            "read_committed"
-        };
-        self.planes
-            .browser
-            .journal_user_browser(
-                &self.facts.identity,
-                self.action,
-                None,
-                event,
-                None,
-                self.key,
-            )
+        self.cdp_with_navigation_policy(tab, interaction, commands, None)
             .await
-            .map_err(|_| refusal("journal_unavailable"))?;
+    }
+
+    async fn cdp_with_navigation_policy(
+        &self,
+        tab: &str,
+        interaction: Option<u64>,
+        commands: Vec<Value>,
+        policy: Option<&navigation_guard::Policy>,
+    ) -> Result<Plan, Value> {
+        let browser = &self.planes.browser;
+        if mutating_commands(&commands) {
+            browser
+                .journal_user_browser_dispatch(&self.facts.identity, self.action, self.key, || {
+                    prompts::guard_dispatch(self, tab)
+                })
+                .await
+                .map_err(|_| refusal("journal_unavailable"))??;
+            // A handoff can begin during the journal write itself. Do not send
+            // a mutating plan after the person takes control.
+            prompts::guard_dispatch(self, tab)?;
+        } else {
+            browser
+                .journal_user_browser(
+                    &self.facts.identity,
+                    self.action,
+                    None,
+                    "read_committed",
+                    None,
+                    self.key,
+                )
+                .await
+                .map_err(|_| refusal("journal_unavailable"))?;
+        }
         plan(
             self.bridge(),
             self.route,
@@ -2473,6 +2635,7 @@ impl Context<'_> {
             &self.cancel,
             commands,
             self.action == "scroll",
+            policy,
         )
         .await
     }
@@ -2482,19 +2645,17 @@ impl Context<'_> {
         tab: &str,
         interaction: Option<u64>,
         frame: &FrameDocument,
-        mut commands: Vec<Value>,
+        commands: Vec<Value>,
     ) -> Result<Plan, Value> {
-        // Frame scope chooses a debugger target, not a new action. Delegate to
-        // the same bridge path so dispatch policy and remaining time are shared.
-        for command in &mut commands {
-            command["frame_id"] = json!(frame.frame_id);
-            command["loader_id"] = json!(frame.loader_id);
-            command["session_id"] = json!(frame.session_id);
-        }
-        self.cdp(tab, interaction, commands).await
+        self.cdp(tab, interaction, scope_commands(frame, commands))
+            .await
     }
 
     async fn document(&self, tab: &str) -> Result<Document, Value> {
+        if self.strict_peers() {
+            self.target().owned(self.route, tab, self.connection)?;
+            revision::require_revision(self, revision::DOCUMENT_PEERS_MIN_REVISION).await?;
+        }
         for attempt in 0..3 {
             self.target().owned(self.route, tab, self.connection)?;
             let observed = document(
@@ -2548,10 +2709,7 @@ async fn serve_inner(
 ) -> Result<Value, Value> {
     let bridge = &planes.user_browser;
     let target = bridge.target();
-    if matches!(
-        action,
-        "launch" | "present" | "resume" | "import_login" | "capture_login"
-    ) {
+    if matches!(action, "launch" | "import_login" | "capture_login") {
         let mut reply = refusal("unsupported_action");
         reply["remedy"] = json!("Load the extension, then use open_tab or claim_tab; login and launch tools apply only to browser:own.");
         return Err(reply);
@@ -2805,7 +2963,7 @@ async fn serve_inner(
             .collect::<Result<BTreeSet<_>, _>>()?;
         let tier = args["severity_tier"].as_u64().unwrap_or(1) as u8;
         context
-            .authorize(
+            .authorize_with_peer(
                 &site,
                 Severity::new(
                     tier,
@@ -2813,12 +2971,22 @@ async fn serve_inner(
                     hazards.contains(&HazardClass::FinancialFormSubmit),
                 ),
                 hazards,
+                if context.strict_peers() {
+                    // This is the explicit site-approval remedy when an existing
+                    // all-sites row cannot cover a committed document.
+                    PeerScope::SiteOnly
+                } else {
+                    PeerScope::Eligible
+                },
             )
             .await?;
         // The next user-browser call is scoped to this site, so name what was authorized.
         return Ok(json!({"browser":"user","outcome":"ok","origin":site,"input_dispatched":false}));
     }
     let tab = args["tab"].as_str().expect("validated tab");
+    if matches!(action, "present" | "resume") {
+        return prompts::control(&context, tab).await;
+    }
     // A read issued just after a navigation can arrive before the new
     // document's observer is installed. Wait for it, bounded, rather than
     // refusing a read the caller cannot postpone. Input does not wait: it
@@ -2828,7 +2996,9 @@ async fn serve_inner(
     let current = if matches!(action, "snapshot" | "screenshot") {
         context.observed_document(tab).await?
     } else {
-        context.document(tab).await?
+        let current = context.document(tab).await?;
+        prompts::guard_action(&context, tab, &current).await?;
+        current
     };
     let created_blank = action == "navigate"
         && current.committed.url == "about:blank"
@@ -2848,7 +3018,14 @@ async fn serve_inner(
         } else {
             Severity::new(1, false, false)
         };
-        let once = context.authorize(&site, severity, BTreeSet::new()).await?;
+        let peer = if action == "navigate" {
+            PeerScope::Eligible
+        } else {
+            context.peer_scope(&site, current.root_network())
+        };
+        let once = context
+            .authorize_with_peer(&site, severity, BTreeSet::new(), peer)
+            .await?;
         if action == "navigate" {
             return navigate(&context, tab, args, &current, &once).await;
         }
@@ -2865,6 +3042,9 @@ async fn serve_inner(
         };
         if action == "screenshot" {
             let mut reply = screenshot::capture(&context, tab, args, &observed, &once).await?;
+            if let Some(person) = prompts::probe(&context, tab, &observed, Some(&once)).await {
+                prompts::add(&mut reply, person);
+            }
             if let Some(settled) = settlement {
                 state_text::action_report::mark_settlement(&mut reply, settled);
             }
@@ -2882,7 +3062,15 @@ async fn serve_inner(
         } else {
             None
         };
-        let mut reply = capture(&context, tab, args, &observed, &once, zoom.as_ref()).await?;
+        let mut reply = capture(
+            &context,
+            tab,
+            args,
+            &observed,
+            (&once).into(),
+            zoom.as_ref(),
+        )
+        .await?;
         if let Some(settled) = settlement {
             state_text::action_report::mark_settlement(&mut reply, settled);
         }
@@ -2905,6 +3093,18 @@ async fn navigate(
     current: &Document,
     once: &InvocationGrant,
 ) -> Result<Value, Value> {
+    let policy = context.navigation_policy(once.severity, &once.hazards, [once]);
+    navigate_with_policy(context, tab, args, current, once, policy).await
+}
+
+async fn navigate_with_policy(
+    context: &Context<'_>,
+    tab: &str,
+    args: &Value,
+    current: &Document,
+    once: &InvocationGrant,
+    policy: navigation_guard::Policy,
+) -> Result<Value, Value> {
     let observed = context.document(tab).await?;
     let created_blank = current.committed.url == "about:blank"
         && observed.committed.url == "about:blank"
@@ -2926,10 +3126,11 @@ async fn navigate(
         bind_observer_continuity(observed.observer_continuity);
     }
     let navigation = context
-        .cdp(
+        .cdp_with_navigation_policy(
             tab,
             (!created_blank).then_some(observed.interaction),
             vec![command("Page.navigate", json!({"url":args["url"]}))],
+            Some(&policy),
         )
         .await?;
     if navigation.results[0].get("errorText").is_some() {
@@ -2965,13 +3166,15 @@ async fn navigate(
         }
     };
     let landing = origin(&landed.committed.url)?;
-    if !context.granted(
+    let peer = context.peer_scope(&landing, landed.root_network());
+    if !context.granted_with_peer(
         &landing,
         Severity::new(1, false, false),
         &BTreeSet::new(),
         Some(once),
+        peer,
     ) {
-        return Err(refusal("landing_site_not_authorized"));
+        return Err(peer.refusal());
     }
     let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"connection_epoch":context.connection,"interaction_epoch":landed.interaction,"input_dispatched":false});
     // Plans carry command results, not the Page/Network event stream
@@ -2981,15 +3184,11 @@ async fn navigate(
     reply["remedy"] =
         json!("Read the page before acting; only its committed document was confirmed.");
     if args["wait"] == "settle" && landed.observer_available {
-        bind_observer_continuity(landed.observer_continuity);
-        let settled = settle::observe(context, tab, &landed)
-            .await
-            .unwrap_or(false);
         reply
             .as_object_mut()
             .expect("reply object")
             .remove("remedy");
-        state_text::action_report::mark_settlement(&mut reply, settled);
+        state_text::action_report::mark_settlement(&mut reply, navigation.navigation_settled);
     }
     if navigation.popup {
         reply["popup_activated_briefly"] = json!(true);
@@ -3009,7 +3208,10 @@ async fn navigate(
         // read that cannot be taken is reported beside the committed outcome,
         // never as a refusal of the navigation itself.
         reply["read_page"] = match read_landed_page(context, tab, args, landed, once).await {
-            Ok(read) => read,
+            Ok(read) => {
+                prompts::add(&mut reply, read["needs_person"].clone());
+                read
+            }
             Err(mut refused) => {
                 if refused.get("remedy").is_none() {
                     refused["remedy"] =
@@ -3018,6 +3220,8 @@ async fn navigate(
                 refused
             }
         };
+    } else if let Some(person) = prompts::probe(context, tab, &landed, Some(once)).await {
+        prompts::add(&mut reply, person);
     }
     Ok(reply)
 }
@@ -3035,7 +3239,7 @@ async fn read_landed_page(
     once: &InvocationGrant,
 ) -> Result<Value, Value> {
     bind_observer_continuity(landed.observer_continuity);
-    let refused = match capture(context, tab, args, &landed, once, None).await {
+    let refused = match capture(context, tab, args, &landed, once.into(), None).await {
         Err(refused) if refused["reason"] == "observer_unavailable" => refused,
         read => return read,
     };
@@ -3044,7 +3248,7 @@ async fn read_landed_page(
         return Err(refused);
     }
     bind_observer_continuity(again.observer_continuity);
-    capture(context, tab, args, &again, once, None).await
+    capture(context, tab, args, &again, once.into(), None).await
 }
 
 fn baseline(context: &Context<'_>, tab: &str, document: &Document) -> Snapshot {
@@ -3062,7 +3266,7 @@ fn baseline(context: &Context<'_>, tab: &str, document: &Document) -> Snapshot {
     }
 }
 
-async fn confirm(context: &Context<'_>, tab: &str, expected: &Document) -> Result<(), Value> {
+async fn confirm(context: &Context<'_>, tab: &str, expected: &Document) -> Result<Document, Value> {
     let observed = context.document(tab).await?;
     observed.check_observer(Some(expected.observer_continuity))?;
     if observed.committed != expected.committed
@@ -3076,7 +3280,7 @@ async fn confirm(context: &Context<'_>, tab: &str, expected: &Document) -> Resul
     {
         return Err(read_again(false));
     }
-    Ok(())
+    Ok(observed)
 }
 
 async fn capture(
@@ -3084,13 +3288,13 @@ async fn capture(
     tab: &str,
     args: &Value,
     document: &Document,
-    once: &InvocationGrant,
+    grants: frame_privacy::ReadGrants<'_>,
     zoom: Option<&Snapshot>,
 ) -> Result<Value, Value> {
     let mut retry_document = None;
     for attempt in 0..2 {
         let current = retry_document.as_ref().unwrap_or(document);
-        let result = capture_attempt(context, tab, args, current, once, zoom, attempt != 0)
+        let result = capture_attempt(context, tab, args, current, grants, zoom, attempt != 0)
             .await
             .map_err(|mut reply| {
                 if args.get("zoom").is_some() && reply["reason"] == "cdp_error" {
@@ -3125,12 +3329,12 @@ fn mark_unreadable_frame(
     facts: &mut HashMap<String, state_text::NodeFacts>,
     frame_id: &str,
     owner_index: Option<usize>,
-    reason: FrameReadFailure,
+    name: String,
 ) {
     let marker = crate::snapshot_store::AxRecord {
         depth: owner_index.map_or(1, |index| records[index].depth),
         role: "StaticText".into(),
-        name: format!("[embedded frame not readable: {}]", reason.label()),
+        name,
         value: None,
         reference: None,
     };
@@ -3161,7 +3365,7 @@ async fn capture_attempt(
     tab: &str,
     args: &Value,
     document: &Document,
-    once: &InvocationGrant,
+    grants: frame_privacy::ReadGrants<'_>,
     zoom: Option<&Snapshot>,
     allow_partial_change: bool,
 ) -> Result<Value, Value> {
@@ -3182,6 +3386,10 @@ async fn capture_attempt(
     let mut zoom_target = None;
     let mut zoom_notice = String::new();
     let mut omitted_frames = 0;
+    let top_origin = origin(&document.committed.url)?;
+    let hidden = frame_privacy::hidden(context, document, grants);
+    let mut excluded = BTreeSet::new();
+    let mut prompt_page = None;
     let zoom_ref = args["zoom"].as_str();
     let expected_zoom =
         zoom.and_then(|snapshot| zoom_ref.and_then(|reference| snapshot.refs.get(reference)));
@@ -3202,26 +3410,31 @@ async fn capture_attempt(
         return Err(refusal("frame_changed"));
     }
     for frame in &document.frames {
-        if frame.parent_id.as_ref().is_some_and(|id| {
-            document.unreadable_frames.contains_key(id)
-                && document
-                    .frames
-                    .iter()
-                    .any(|parent| &parent.frame_id == id && parent.parent_id.is_some())
-        }) {
+        if frame
+            .parent_id
+            .as_deref()
+            .is_some_and(|id| excluded.contains(id))
+        {
+            excluded.insert(frame.frame_id.as_str());
             continue;
         }
+        let frame_peer = context.peer_scope(&frame.origin, frame.network);
+        let omit_for_peer = frame.parent_id.is_some()
+            && context.restrict_frames(grants.primary)
+            && frame_peer != PeerScope::Eligible;
         if records.len() >= crate::snapshot_store::MAX_REFS {
             refs_truncated = true;
         }
-        if !context.granted(
-            &origin(&document.committed.url)?,
-            Severity::new(1, false, false),
-            &BTreeSet::new(),
-            Some(once),
-        ) {
-            continue;
+        if !grants.covers(context, &top_origin) {
+            return Err(refusal("landing_site_not_authorized"));
         }
+        if context.restrict_frames(grants.primary) {
+            let peer = context.peer_scope(&top_origin, document.root_network());
+            if peer != PeerScope::Eligible {
+                return Err(peer.refusal());
+            }
+        }
+        let denied = hidden.get(frame.frame_id.as_str()).and_then(Option::as_ref);
         let owner_index = {
             if let Some(parent_id) = &frame.parent_id {
                 let parent = document
@@ -3243,6 +3456,9 @@ async fn capture_attempt(
                 let owner = match owner {
                     Ok(owner) => owner,
                     Err(reply) if FrameReadFailure::from_reply(&reply).is_some() => {
+                        if omit_for_peer {
+                            return Err(frame_peer.refusal());
+                        }
                         mark_unreadable_frame(
                             &mut records,
                             &mut record_frames,
@@ -3250,8 +3466,11 @@ async fn capture_attempt(
                             &mut facts,
                             &frame.frame_id,
                             None,
-                            FrameReadFailure::from_reply(&reply).unwrap(),
+                            denied.cloned().unwrap_or_else(|| {
+                                FrameReadFailure::from_reply(&reply).unwrap().marker()
+                            }),
                         );
+                        excluded.insert(frame.frame_id.as_str());
                         omitted_frames += 1;
                         continue;
                     }
@@ -3285,16 +3504,37 @@ async fn capture_attempt(
                 frame_owners.insert(frame.frame_id.clone(), reference.clone());
             }
         }
+        if omit_for_peer {
+            if owner_index.is_none() {
+                // Without a verified owner we cannot remove child text that
+                // Chrome can inline in the parent's accessibility tree.
+                return Err(frame_peer.refusal());
+            }
+            mark_unreadable_frame(
+                &mut records,
+                &mut record_frames,
+                &mut snapshot,
+                &mut facts,
+                &frame.frame_id,
+                owner_index,
+                "[embedded frame not readable: site approval required]".into(),
+            );
+            excluded.insert(frame.frame_id.as_str());
+            omitted_frames += 1;
+            continue;
+        }
         if frame.parent_id.is_some() {
-            if let Some(reason) = document
-                .unreadable_frames
-                .get(&frame.frame_id)
-                .copied()
-                .or_else(|| {
-                    (owner_index.is_none() || records.len() >= crate::snapshot_store::MAX_REFS)
-                        .then_some(FrameReadFailure::Stale)
-                })
-            {
+            if let Some(marker) = denied.cloned().or_else(|| {
+                document
+                    .unreadable_frames
+                    .get(&frame.frame_id)
+                    .copied()
+                    .or_else(|| {
+                        (owner_index.is_none() || records.len() >= crate::snapshot_store::MAX_REFS)
+                            .then_some(FrameReadFailure::Stale)
+                    })
+                    .map(FrameReadFailure::marker)
+            }) {
                 mark_unreadable_frame(
                     &mut records,
                     &mut record_frames,
@@ -3302,8 +3542,9 @@ async fn capture_attempt(
                     &mut facts,
                     &frame.frame_id,
                     owner_index,
-                    reason,
+                    marker,
                 );
+                excluded.insert(frame.frame_id.as_str());
                 omitted_frames += 1;
                 continue;
             }
@@ -3313,18 +3554,7 @@ async fn capture_attempt(
                 tab,
                 Some(document.interaction),
                 frame,
-                vec![
-                    command("Accessibility.enable", json!({})),
-                    command(
-                        "Accessibility.getFullAXTree",
-                        json!({"frameId":frame.frame_id}),
-                    ),
-                    command("DOM.enable", json!({})),
-                    command(
-                        "DOM.getFlattenedDocument",
-                        json!({"depth":-1,"pierce":true}),
-                    ),
-                ],
+                prompts::commands(frame),
             )
             .await;
         let plan = match plan {
@@ -3339,8 +3569,9 @@ async fn capture_attempt(
                     &mut facts,
                     &frame.frame_id,
                     owner_index,
-                    FrameReadFailure::from_reply(&reply).unwrap(),
+                    FrameReadFailure::from_reply(&reply).unwrap().marker(),
                 );
+                excluded.insert(frame.frame_id.as_str());
                 omitted_frames += 1;
                 continue;
             }
@@ -3377,13 +3608,17 @@ async fn capture_attempt(
                     &mut facts,
                     &frame.frame_id,
                     owner_index,
-                    FrameReadFailure::Stale,
+                    FrameReadFailure::Stale.marker(),
                 );
+                excluded.insert(frame.frame_id.as_str());
                 omitted_frames += 1;
                 continue;
             }
             Err(reply) => return Err(reply),
         };
+        if frame.parent_id.is_none() {
+            prompt_page = Some(prompts::Page::from_capture(&observation, dom, frame));
+        }
         ax_truncated |= observation.ax_truncated;
         refs_truncated |= observation.refs_truncated;
         let remaining = crate::snapshot_store::MAX_REFS.saturating_sub(records.len());
@@ -3405,8 +3640,9 @@ async fn capture_attempt(
                     &mut facts,
                     &frame.frame_id,
                     Some(index),
-                    FrameReadFailure::Stale,
+                    FrameReadFailure::Stale.marker(),
                 );
+                excluded.insert(frame.frame_id.as_str());
                 omitted_frames += 1;
                 continue;
             }
@@ -3625,7 +3861,7 @@ async fn capture_attempt(
                 &mut facts,
                 &frame_id,
                 Some(index),
-                FrameReadFailure::Stale,
+                FrameReadFailure::Stale.marker(),
             );
             omitted_frames += 1;
         }
@@ -3636,14 +3872,31 @@ async fn capture_attempt(
             .unreadable_frames
             .contains_key(&reference.frame.frame_id)
             || records.iter().zip(&record_frames).any(|(record, frame)| {
-                frame == &reference.frame.frame_id
-                    && record.name.starts_with("[embedded frame not readable:")
+                frame == &reference.frame.frame_id && frame_privacy::is_marker(&record.name)
             })
+            || hidden.contains_key(reference.frame.frame_id.as_str())
     });
     let observed = context.document(tab).await?;
     observed.check_observer(Some(document.observer_continuity))?;
     if observed.committed != document.committed || observed.interaction != document.interaction {
         return Err(read_again(false));
+    }
+    if context.restrict_frames(grants.primary) {
+        let peer = context.peer_scope(&top_origin, observed.root_network());
+        if peer != PeerScope::Eligible {
+            return Err(peer.refusal());
+        }
+    }
+    if !grants.covers(context, &top_origin)
+        || !document
+            .frames
+            .iter()
+            .filter(|frame| {
+                frame.parent_id.is_some() && !excluded.contains(frame.frame_id.as_str())
+            })
+            .all(|frame| grants.covers(context, &frame.origin))
+    {
+        return Err(refusal("frame_tree_changed"));
     }
     if let Some(requested) = zoom_ref.filter(|_| zoom_target.is_none() && !omitted_zoom) {
         let text = state_text::missing_zoom(
@@ -3675,11 +3928,11 @@ async fn capture_attempt(
             .frames
             .iter()
             .find(|candidate| candidate.frame_id == frame.frame_id);
-        if before
-            .zip(after)
-            .is_none_or(|(before, after)| !before.same_document(after))
-            || document.unreadable_frames.get(&frame.frame_id)
-                != observed.unreadable_frames.get(&frame.frame_id)
+        if before.zip(after).is_none_or(|(before, after)| {
+            !before.same_document(after)
+                || (context.restrict_frames(grants.primary) && before.network != after.network)
+        }) || document.unreadable_frames.get(&frame.frame_id)
+            != observed.unreadable_frames.get(&frame.frame_id)
         {
             changed.insert(frame.frame_id.clone());
         }
@@ -3744,7 +3997,7 @@ async fn capture_attempt(
                 &mut facts,
                 &frame.frame_id,
                 owner_index,
-                reason,
+                reason.marker(),
             );
         }
         let mut markers = BTreeSet::new();
@@ -3753,8 +4006,7 @@ async fn capture_attempt(
             .zip(std::mem::take(&mut record_frames));
         for (record, owner) in pairs {
             if !changed.contains(&owner)
-                || (record.name.starts_with("[embedded frame not readable:")
-                    && markers.insert(owner.clone()))
+                || (frame_privacy::is_marker(&record.name) && markers.insert(owner.clone()))
             {
                 records.push(record);
                 record_frames.push(owner);
@@ -3834,7 +4086,7 @@ async fn capture_attempt(
         snapshot.outline = Some(outline);
     }
     let filter_matched = rendered.filter_matched;
-    let (text, text_truncated) = if args["mode"] == "dom_full" {
+    let (mut text, mut text_truncated) = if args["mode"] == "dom_full" {
         let mut seen = BTreeSet::new();
         let mut documents = Vec::new();
         for frame in document.frames.iter().chain(&observed.frames) {
@@ -3845,8 +4097,7 @@ async fn capture_attempt(
                 continue;
             }
             if let Some((marker, _)) = records.iter().zip(&record_frames).find(|(record, owner)| {
-                *owner == &frame.frame_id
-                    && record.name.starts_with("[embedded frame not readable:")
+                *owner == &frame.frame_id && frame_privacy::is_marker(&record.name)
             }) {
                 documents.push(marker.name.as_str());
             } else if let Some((_, html)) = html.iter().find(|(owner, _)| owner == &frame.frame_id)
@@ -3856,7 +4107,7 @@ async fn capture_attempt(
         }
         for (record, frame) in records.iter().zip(&record_frames) {
             if !seen.contains(frame)
-                && record.name.starts_with("[embedded frame not readable:")
+                && frame_privacy::is_marker(&record.name)
                 && expected_zoom.is_none_or(|reference| &reference.frame.frame_id == frame)
             {
                 documents.push(record.name.as_str());
@@ -3867,18 +4118,31 @@ async fn capture_attempt(
             .filter_map(|record| {
                 let reference = record.reference.as_ref()?;
                 snapshot.refs.get(reference)?;
-                Some(DomLandmark {
-                    role: &record.role,
+                Some((
+                    record,
                     reference,
-                    markup: landmark_html.get(reference)?,
-                })
+                    dom_layout::strip_frame_owners(
+                        landmark_html.get(reference)?,
+                        omitted_frames != 0,
+                    ),
+                ))
+            })
+            .collect();
+        let landmarks: Vec<_> = landmarks
+            .iter()
+            .map(|(record, reference, markup)| DomLandmark {
+                role: &record.role,
+                reference,
+                markup,
             })
             .collect();
         while zoom_notice.len() > max_bytes {
             zoom_notice.pop();
         }
         let max_bytes = max_bytes.saturating_sub(zoom_notice.len());
-        let layout = dom_layout::lay_out(&documents.join("\n"), &landmarks, max_bytes);
+        let documents = documents.join("\n");
+        let documents = dom_layout::strip_frame_owners(&documents, omitted_frames != 0);
+        let layout = dom_layout::lay_out(&documents, &landmarks, max_bytes);
         snapshot
             .refs
             .retain(|reference, _| layout.named_refs.contains(reference));
@@ -3897,6 +4161,17 @@ async fn capture_attempt(
             rendered.cut_bytes > 0 || rendered.cut_lines > 0,
         )
     };
+    let approval_markers = records
+        .iter()
+        .zip(&record_frames)
+        .filter_map(|(record, frame)| {
+            hidden
+                .get(frame.as_str())
+                .and_then(Option::as_deref)
+                .filter(|marker| *marker == record.name)
+        });
+    text_truncated |=
+        frame_privacy::disclose_missing_markers(&mut text, approval_markers, max_bytes);
     let truncated = ax_truncated || refs_truncated || text_truncated;
     context.target().retain(id.clone(), snapshot);
     let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"snapshot_id":id,"connection_epoch":context.connection,"interaction_epoch":document.interaction,"state_text":text,"input_dispatched":false,"truncated":truncated,"refs_truncated":refs_truncated});
@@ -3914,6 +4189,8 @@ async fn capture_attempt(
         reply["remedy"] = json!(state_text::capture_cut_notice(&filters));
     } else if truncated {
         reply["remedy"] = json!(state_text::BYTE_CUT_NOTICE);
+    } else if hidden.values().any(Option::is_some) {
+        reply["remedy"] = json!(frame_privacy::APPROVAL_REMEDY);
     } else if args["mode"] != "dom_full"
         && records.iter().all(|record| record.role == "RootWebArea")
     {
@@ -3921,6 +4198,11 @@ async fn capture_attempt(
     }
     if popup {
         reply["popup_activated_briefly"] = json!(true);
+    }
+    if let Some(person) =
+        prompt_page.and_then(|page| prompts::observe(context, tab, document, page))
+    {
+        prompts::add(&mut reply, person);
     }
     Ok(reply)
 }
@@ -4084,13 +4366,15 @@ async fn scroll(
         return Err(epoch_moved(false, current.interaction_cause.as_deref()));
     }
     let site = origin(&current.committed.url)?;
-    context
-        .authorize(
+    let once = context
+        .authorize_with_peer(
             &site,
             Severity::new(authorization::OBSERVE, false, false),
             BTreeSet::new(),
+            context.peer_scope(&site, current.root_network()),
         )
         .await?;
+    let policy = context.navigation_policy(once.severity, &once.hazards, [&once]);
     let interaction = Some(snapshot.interaction);
     let metrics = || command("Page.getLayoutMetrics", json!({}));
     let focus = || {
@@ -4112,8 +4396,14 @@ async fn scroll(
         if let Some(reason) = current.unreadable_frames.get(&frame.frame_id) {
             return Err(reason.refusal());
         }
-        if !current.frames.iter().any(|live| live.same_document(frame)) {
-            return Err(refusal("frame_changed"));
+        let live = current
+            .frames
+            .iter()
+            .find(|live| live.same_document(frame))
+            .ok_or_else(|| refusal("frame_changed"))?;
+        let peer = context.peer_scope(&live.origin, live.network);
+        if context.restrict_frames(&once) && peer != PeerScope::Eligible {
+            return Err(peer.refusal());
         }
         // The ref can be in an embedded frame, so only the scroll step is
         // sent to the ref's frame; the page position either side of it is
@@ -4126,10 +4416,11 @@ async fn scroll(
         step["loader_id"] = json!(frame.loader_id);
         step["session_id"] = json!(frame.session_id);
         let plan = context
-            .cdp(
+            .cdp_with_navigation_policy(
                 tab,
                 interaction,
                 vec![metrics(), focus(), step, draw(), metrics()],
+                Some(&policy),
             )
             .await?;
         let before = page_position(&plan.results[0]).map_err(scrolled)?;
@@ -4179,7 +4470,7 @@ async fn scroll(
             "height": before.height * scale,
         });
         let plan = context
-            .cdp(
+            .cdp_with_navigation_policy(
                 tab,
                 interaction,
                 vec![
@@ -4191,6 +4482,7 @@ async fn scroll(
                     draw(),
                     metrics(),
                 ],
+                Some(&policy),
             )
             .await?;
         let after = page_position(&plan.results[3]).map_err(scrolled)?;
@@ -4208,6 +4500,9 @@ async fn scroll(
     });
     if plan.popup {
         reply["popup_activated_briefly"] = json!(true);
+    }
+    if let Some(person) = prompts::probe(context, tab, current, Some(&once)).await {
+        prompts::add(&mut reply, person);
     }
     Ok(reply)
 }
@@ -4450,17 +4745,22 @@ fn declared_severity(args: &Value) -> Result<Severity, Value> {
 }
 
 mod agent_enforcement;
+mod document_peers;
+use document_peers::PeerScope;
 pub(crate) mod functions;
-pub(crate) use revision::EXTENSION_REVISION;
 use revision::{
     extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,
 };
+pub(crate) use revision::{EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION};
 mod revision;
 mod route_work;
 mod session_claims;
 use session_claims::SessionClaims;
+mod frame_privacy;
 mod input;
+mod navigation_guard;
 mod observer;
+mod prompts;
 mod screenshot;
 mod settle;
 mod typing;
@@ -4639,6 +4939,7 @@ async fn verify_click_position(
 fn prior_input(mut reply: Value, dispatched: bool) -> Value {
     if dispatched {
         reply["input_dispatched"] = json!(true);
+        navigation_guard::mark_effect(&mut reply, false);
     }
     reply
 }
@@ -4648,6 +4949,9 @@ fn dispatched_outcome(mut reply: Value) -> Value {
         // A refusal promises that nothing ran. Once input was sent, failed
         // observation cannot make that promise or safely invite a retry.
         reply["outcome"] = json!("outcome_unknown");
+        if reply["reason"] == "navigation_blocked" {
+            return reply;
+        }
         let warning = "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next.";
         let remedy = if reply["reason"] == "observer_unavailable" {
             format!("{warning} {}", reply["remedy"].as_str().unwrap_or_default())

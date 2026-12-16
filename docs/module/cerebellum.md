@@ -41,7 +41,7 @@ The agent's browser closes by itself after a period without agent activity (see 
 
 1. Install the CortexKit Chrome extension (below).
 2. In Chrome, click the extension's toolbar button, **Hand this tab to Agent / take it back**, or right-click the page and choose **Hand tab to Agent / take it back**. The tab joins a blue tab group named **Agent**. You can also drag a tab into that group.
-3. The agent asks for permission for each site the first time it uses it in your Chrome. This approval is separate from the agent's own browser: approving a site for one doesn't approve it for the other.
+3. If an existing approval does not cover the site and action, the agent asks for permission. Approving a site in your Chrome does not approve it in the agent's own browser, or vice versa.
 
 Chrome shows a debugging bar while the agent acts. To take a tab back, click the toolbar button again, drag the tab out of the **Agent** group, or close it. Tabs outside the group are invisible to the agent. When the agent is done it releases its tabs, but it never closes your tabs or quits Chrome.
 
@@ -127,7 +127,7 @@ Where the platforms differ:
 ### What it can reach
 
 - **The agent's own browser profiles**, one per agent, kept apart from your own browsing.
-- **Only the Chrome tabs you hand over**, plus tabs an agent opens in the **Agent** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open.
+- **Only the Chrome tabs you hand over**, plus tabs an agent opens in the **Agent** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open. Text reads mask some field values as a help, not a promise: a picture can still show them.
 - **Only the apps and sites you approve**, apart from reading public pages and following ordinary links in the agent's own browser. It holds no passwords or other credentials of its own: signed-in sessions it captures go straight to the Credential Vault, and saved logins come from the vault only to be filled into the agent's own browser.
 
 On Linux X11, desktop connections use only the filesystem socket `/tmp/.X11-unix/X<N>`, including the X RECORD connection used to check mouse delivery. Each new connection checks that the socket and server are the ones bound to the active logind session. An X server restart requires a fresh session check. A root-owned X server is refused, including when a setuid `Xorg.wrap` starts Xorg as root.

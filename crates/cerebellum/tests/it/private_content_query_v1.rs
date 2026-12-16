@@ -278,7 +278,7 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
             &facts.identity.conversation_key,
             facts.identity.profile_disposition,
             &config,
-            planes.lease_clock.as_ref(),
+            planes.lease_clock().as_ref(),
             Box::new(Process),
             Box::new(Cleanup),
         )
@@ -286,7 +286,7 @@ async fn private_content_query_wire_shapes_match_their_goldens() {
     planes.browser = Arc::new(
         cerebellum::browser::BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            planes.lease_clock.clone(),
+            planes.lease_clock().clone(),
             1000,
         )
         .with_grants_installed(cerebellum::authorization::GrantStore::new([
