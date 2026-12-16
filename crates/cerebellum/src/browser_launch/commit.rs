@@ -29,6 +29,9 @@ pub(crate) fn commit_barred_observing_intent<J: LaunchJournalPort, L: BarredProc
                     expected_identity: request.verified_executable_identity.display_identity(),
                 }
             }
+            PlatformLaunchError::TerminationUnproven => {
+                AttestedLaunchError::TerminationOrReapFailed
+            }
             #[cfg(all(windows, windows_agent_browser_reviewed))]
             PlatformLaunchError::WindowsDrainUnproven => {
                 AttestedLaunchError::TerminationOrReapFailed

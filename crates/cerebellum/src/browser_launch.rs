@@ -682,6 +682,10 @@ pub enum PlatformLaunchError {
     ResponsibilityDisclaimUnavailable,
     ImageIdentity,
     ProcessControl,
+    /// A barred process was started but could not be shown to have been
+    /// killed and reaped, for example because a cleanup wait ran out of time.
+    /// It may still exist, so the launch must not read as one where nothing ran.
+    TerminationUnproven,
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     WindowsImageMismatch,
     #[cfg(all(windows, windows_agent_browser_reviewed))]
@@ -730,7 +734,7 @@ impl PlatformLaunchError {
                     "inspect the signal storm after {limit} stops (last signal {last_signal}), then retry the launch"
                 ),
             ),
-            Self::Spawn | Self::ImageIdentity | Self::ProcessControl => (
+            Self::Spawn | Self::ImageIdentity | Self::ProcessControl | Self::TerminationUnproven => (
                 "platform_launch_failed",
                 "inspect the platform launch failure and retry after correcting it".to_string(),
             ),
@@ -819,6 +823,7 @@ where
         | PlatformLaunchError::GenerationUnreadable => {
             AttestedLaunchError::PlatformRefused { error }
         }
+        PlatformLaunchError::TerminationUnproven => AttestedLaunchError::TerminationOrReapFailed,
         #[cfg(all(windows, windows_agent_browser_reviewed))]
         PlatformLaunchError::WindowsDrainUnproven => AttestedLaunchError::TerminationOrReapFailed,
         _ => AttestedLaunchError::ReleaseFailed,
@@ -1704,119 +1709,9 @@ impl BarredProcessLauncher for LinuxProcessLauncher {
 }
 
 #[cfg(target_os = "macos")]
-pub struct MacOsProcessLauncher {
-    cdp_command_read_fd: std::os::fd::RawFd,
-    cdp_response_write_fd: std::os::fd::RawFd,
-}
-
+mod macos_process;
 #[cfg(target_os = "macos")]
-impl MacOsProcessLauncher {
-    pub fn new(
-        cdp_command_read_fd: std::os::fd::RawFd,
-        cdp_response_write_fd: std::os::fd::RawFd,
-    ) -> Self {
-        Self {
-            cdp_command_read_fd,
-            cdp_response_write_fd,
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub struct MacOsBarredProcess(cerebellum_macos::BarredChild, PathBuf);
-
-#[cfg(target_os = "macos")]
-impl BarredLaunchProcess for MacOsBarredProcess {
-    type Released = cerebellum_macos::ReleasedChild;
-
-    fn generation(&self) -> BrowserProcessGeneration {
-        BrowserProcessGeneration::from(self.0.generation())
-    }
-
-    fn executed_image_identity(&self) -> Result<ExecutableIdentityChain, PlatformLaunchError> {
-        let generation = self.0.generation();
-        let observed = cerebellum_macos::executed_image_identity(generation.pid)
-            .map_err(|_| PlatformLaunchError::ImageIdentity)?;
-        if cerebellum_macos::process_start_time_micros(generation.pid)
-            != Some(generation.start_time_micros)
-        {
-            return Err(PlatformLaunchError::ImageIdentity);
-        }
-        Ok(ExecutableIdentityChain::NoWalkPerformed {
-            attestation: ExecutableIdentityRecord {
-                claim: ExecutableIdentityClaim::CodeSigned {
-                    signing_identifier: observed.signing_identifier,
-                    unique_code_hash: observed.unique_code_hash,
-                },
-                path: Some(self.1.clone()),
-            },
-        })
-    }
-
-    fn terminate_and_reap(self) -> Result<(), PlatformLaunchError> {
-        self.0
-            .terminate_and_reap()
-            .map_err(|_| PlatformLaunchError::ProcessControl)
-    }
-
-    fn release(self) -> Result<Self::Released, PlatformLaunchError> {
-        self.0
-            .release()
-            .map_err(|_| PlatformLaunchError::ProcessControl)
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl HandshakeProcess for cerebellum_macos::ReleasedChild {
-    fn observe_exit(&mut self) -> Option<ChildExitStatus> {
-        let generation = self.generation();
-        let start = cerebellum_macos::process_start_time_micros(generation.pid);
-        if start == Some(generation.start_time_micros) {
-            None
-        } else {
-            Some(ChildExitStatus::Unknown)
-        }
-    }
-
-    fn wait_and_reap(self) -> Result<(), PlatformLaunchError> {
-        self.reap_exited()
-            .map_err(|_| PlatformLaunchError::ProcessControl)
-    }
-
-    fn terminate_and_reap(self) -> Result<(), PlatformLaunchError> {
-        self.terminate_and_reap()
-            .map_err(|_| PlatformLaunchError::ProcessControl)
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl BarredProcessLauncher for MacOsProcessLauncher {
-    type Process = MacOsBarredProcess;
-
-    fn spawn_barred(
-        &mut self,
-        request: &AttestedLaunchRequest,
-    ) -> Result<Self::Process, PlatformLaunchError> {
-        #[cfg(test)]
-        let spawn = crate::test_browser::spawn_for_test;
-        #[cfg(not(test))]
-        let spawn = cerebellum_macos::spawn_barred;
-        spawn(
-            &request.executable,
-            &request.arguments,
-            &request.environment,
-            self.cdp_command_read_fd,
-            self.cdp_response_write_fd,
-        )
-        .map(|child| MacOsBarredProcess(child, request.executable.clone()))
-        .map_err(|error| match error {
-            cerebellum_macos::SpawnError::ResponsibilityDisclaimUnavailable => {
-                PlatformLaunchError::ResponsibilityDisclaimUnavailable
-            }
-            _ => PlatformLaunchError::Spawn,
-        })
-    }
-}
+pub use macos_process::{MacOsBarredProcess, MacOsProcessLauncher};
 
 #[cfg(test)]
 mod tests {
@@ -2101,6 +1996,7 @@ mod tests {
     struct FakeBarredProcess {
         events: Events,
         observed: Result<ExecutableIdentityClaim, PlatformLaunchError>,
+        release: Result<(), PlatformLaunchError>,
         generation: BrowserProcessGeneration,
     }
 
@@ -2202,6 +2098,7 @@ mod tests {
 
         fn release(self) -> Result<Self::Released, PlatformLaunchError> {
             self.events.push("released");
+            self.release.clone()?;
             Ok(FakeReleasedProcess)
         }
     }
@@ -2210,6 +2107,7 @@ mod tests {
         events: Events,
         observed: Result<ExecutableIdentityClaim, PlatformLaunchError>,
         spawn: Result<(), PlatformLaunchError>,
+        release: Result<(), PlatformLaunchError>,
     }
 
     impl BarredProcessLauncher for FakeLauncher {
@@ -2224,6 +2122,7 @@ mod tests {
             Ok(FakeBarredProcess {
                 events: self.events.clone(),
                 observed: self.observed.clone(),
+                release: self.release.clone(),
                 generation: BrowserProcessGeneration {
                     pid: 42,
                     start_time_micros: 77,
@@ -2689,6 +2588,7 @@ mod tests {
                 events: events.clone(),
                 observed,
                 spawn: Ok(()),
+                release: Ok(()),
             },
             events,
         )
@@ -2730,6 +2630,45 @@ mod tests {
                 "released",
                 "barred_dropped",
             ]
+        );
+    }
+
+    /// A barred process that was started but whose termination could not be
+    /// proven, when spawning or when releasing it, is a termination failure:
+    /// it must not read as a spawn or release that left nothing running.
+    #[test]
+    fn unproven_termination_at_spawn_or_release_is_a_termination_failure() {
+        let (mut journal, mut launcher, _) = harness(FailJournalAt::Never, Ok(identity()));
+        launcher.spawn = Err(PlatformLaunchError::TerminationUnproven);
+        assert_eq!(
+            launch_attested_with(&mut journal, &mut launcher, &request()).map(|_| ()),
+            Err(AttestedLaunchError::TerminationOrReapFailed)
+        );
+
+        let (mut journal, mut launcher, _) = harness(FailJournalAt::Never, Ok(identity()));
+        launcher.release = Err(PlatformLaunchError::TerminationUnproven);
+        assert_eq!(
+            launch_attested_with(&mut journal, &mut launcher, &request()).map(|_| ()),
+            Err(AttestedLaunchError::TerminationOrReapFailed)
+        );
+    }
+
+    /// Spawn and release failures reported as plain failures keep their own
+    /// outcomes.
+    #[test]
+    fn plain_spawn_and_release_failures_keep_their_outcomes() {
+        let (mut journal, mut launcher, _) = harness(FailJournalAt::Never, Ok(identity()));
+        launcher.spawn = Err(PlatformLaunchError::Spawn);
+        assert_eq!(
+            launch_attested_with(&mut journal, &mut launcher, &request()).map(|_| ()),
+            Err(AttestedLaunchError::SpawnFailed)
+        );
+
+        let (mut journal, mut launcher, _) = harness(FailJournalAt::Never, Ok(identity()));
+        launcher.release = Err(PlatformLaunchError::ProcessControl);
+        assert_eq!(
+            launch_attested_with(&mut journal, &mut launcher, &request()).map(|_| ()),
+            Err(AttestedLaunchError::ReleaseFailed)
         );
     }
 
@@ -4964,6 +4903,7 @@ mod launch_outcome_schema_tests {
             PlatformLaunchError::ResponsibilityDisclaimUnavailable,
             PlatformLaunchError::ImageIdentity,
             PlatformLaunchError::ProcessControl,
+            PlatformLaunchError::TerminationUnproven,
             #[cfg(all(windows, windows_agent_browser_reviewed))]
             PlatformLaunchError::WindowsImageMismatch,
             #[cfg(all(windows, windows_agent_browser_reviewed))]
@@ -4987,6 +4927,7 @@ mod launch_outcome_schema_tests {
                 | PlatformLaunchError::ResponsibilityDisclaimUnavailable
                 | PlatformLaunchError::ImageIdentity
                 | PlatformLaunchError::ProcessControl
+                | PlatformLaunchError::TerminationUnproven
                 | PlatformLaunchError::PtraceUnavailable
                 | PlatformLaunchError::ExecChainUnresolved { .. }
                 | PlatformLaunchError::GenerationUnreadable

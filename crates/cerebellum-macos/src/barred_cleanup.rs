@@ -1,0 +1,293 @@
+//! Bounded release and termination of a barred target before it runs.
+//!
+//! A barred target is the launcher's suspended direct child. A second direct
+//! child, its guardian, resumes or kills it on one command byte read from a
+//! pipe whose write end only the launcher holds. Every command waits for the
+//! guardian to answer, and the caller is usually holding something until it
+//! returns, such as a capture profile slot, so a guardian that never answers
+//! (stopped, for example) must not hold it forever.
+//!
+//! Each command therefore runs against one absolute deadline. The guardian
+//! gets the first part of it to answer. If it is still running then, the rest
+//! is spent containing it: stop the guardian, kill the target without ever
+//! resuming it, confirm the guardian is gone, and only then reap the target.
+//! The order matters because the guardian holds the target's PID. Until the
+//! launcher reaps the target that PID cannot be reused, so a guardian still
+//! alive after that reap could signal an unrelated process that took it.
+//!
+//! A command that runs out of time is a failure. It never means the target
+//! did not start or that either child was reaped.
+//!
+//! The decisions here make no system calls of their own, so their tests run on
+//! every host with each call scripted; `launch` supplies the real calls on
+//! macOS.
+
+use std::ffi::c_int;
+use std::io;
+use std::time::{Duration, Instant};
+
+/// The longest one command to a barred target may take, from the command
+/// write to the last reap, including any containment of a stalled guardian.
+pub(crate) const BARRED_CLEANUP_BUDGET: Duration = Duration::from_secs(2);
+
+/// The end of the budget held back for containing a guardian that has not
+/// answered. A guardian answers within milliseconds unless something stopped
+/// it, so giving up on it this early costs nothing in the normal case.
+pub(crate) const GUARDIAN_CONTAINMENT_RESERVE: Duration = Duration::from_millis(500);
+
+/// The longest single pause between two non-blocking reap attempts.
+pub(crate) const REAP_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Failures while controlling or reaping an exact process generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessControlError {
+    AlreadyReleased,
+    GenerationChanged,
+    Signal(io::ErrorKind),
+    /// The guardian exited without releasing, carrying its reason in the code.
+    ///
+    /// See the `GUARDIAN_*` constants in the launch module: the value
+    /// distinguishes a launcher that died, a command byte that was not the
+    /// release byte, and a read that failed outright, so an intermittent
+    /// failure names its own branch rather than requiring a theory.
+    GuardianExited(c_int),
+    Reap(io::ErrorKind),
+}
+
+/// Reading the time and waiting, kept apart from the process calls so every
+/// bounded wait shares one polling loop.
+pub(crate) trait Clock {
+    fn now(&mut self) -> Instant;
+    fn pause(&mut self, duration: Duration);
+}
+
+/// Repeat `attempt` until it yields a value or `deadline` passes.
+///
+/// `Ok(None)` means "not yet" and is followed by a short pause. An interrupted
+/// attempt is retried at once, but only after checking the deadline, so a
+/// stream of interruptions cannot extend the wait. Any other error ends the
+/// wait at once. At least one attempt is made even when the deadline has
+/// already passed. Running out of time is reported as `TimedOut`, which says
+/// nothing about whether the awaited event happens later.
+pub(crate) fn poll_by<C: Clock, T>(
+    calls: &mut C,
+    deadline: Instant,
+    mut attempt: impl FnMut(&mut C) -> Result<Option<T>, io::ErrorKind>,
+) -> Result<T, io::ErrorKind> {
+    loop {
+        let interrupted = match attempt(calls) {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => false,
+            Err(io::ErrorKind::Interrupted) => true,
+            Err(kind) => return Err(kind),
+        };
+        let now = calls.now();
+        if now >= deadline {
+            return Err(io::ErrorKind::TimedOut);
+        }
+        if !interrupted {
+            calls.pause(REAP_POLL_INTERVAL.min(deadline - now));
+        }
+    }
+}
+
+/// The calls made on the barred target, the launcher's own direct child,
+/// which no one else reaps. While it is unreaped its PID cannot be reused.
+pub(crate) trait TargetCalls: Clock {
+    /// Send `SIGKILL` to the target's PID.
+    fn kill_target(&mut self) -> Result<(), io::ErrorKind>;
+    /// One `waitpid(target, WNOHANG)`: `Ok(true)` when it reaped the target,
+    /// `Ok(false)` while the target has not exited.
+    fn try_reap_target(&mut self) -> Result<bool, io::ErrorKind>;
+}
+
+/// The calls made on a barred target's guardian and its command pipe.
+pub(crate) trait GuardedCalls: TargetCalls {
+    /// Whether the launcher still holds the command pipe. A barred target is
+    /// commanded at most once, so a closed pipe means a command already ran.
+    fn holds_command(&self) -> bool;
+    /// One `write` of the command byte, reporting `Interrupted` for `EINTR`.
+    /// The guardian reads one byte from a fresh, otherwise empty pipe, so the
+    /// write itself does not wait for room.
+    fn write_command(&mut self, byte: u8) -> Result<(), io::ErrorKind>;
+    /// Close the launcher's end of the command pipe. A guardian that has not
+    /// read a command then reads end-of-file, kills the target and exits.
+    fn close_command(&mut self);
+    /// One `waitpid(guardian, WNOHANG)`: `Ok(Some(status))` with the raw wait
+    /// status when it reaped the guardian, `Ok(None)` while the guardian is
+    /// still the launcher's own unreaped, running child.
+    fn try_reap_guardian(&mut self) -> Result<Option<c_int>, io::ErrorKind>;
+    /// Send `SIGKILL` to the guardian's PID.
+    fn kill_guardian(&mut self) -> Result<(), io::ErrorKind>;
+}
+
+/// What the launcher tells the guardian to do with the suspended target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardianCommand {
+    /// Resume the target.
+    Release,
+    /// Kill the target.
+    Terminate,
+}
+
+impl GuardianCommand {
+    /// The byte the guardian reads for this command.
+    fn byte(self) -> u8 {
+        match self {
+            Self::Release => b'R',
+            Self::Terminate => b'T',
+        }
+    }
+}
+
+/// Send one command to a barred target's guardian and settle both children
+/// within `BARRED_CLEANUP_BUDGET`.
+///
+/// `Ok` means the command is known to have been carried out: for a release,
+/// the guardian resumed the target and exited, leaving the target running and
+/// unreaped for the caller; for a termination, the target was killed and both
+/// children were reaped. Every error is a failure whose cleanup may be
+/// incomplete, and a second command on the same pipe is refused at once with
+/// `AlreadyReleased`, spending no time.
+pub(crate) fn command_barred_target(
+    calls: &mut impl GuardedCalls,
+    command: GuardianCommand,
+) -> Result<(), ProcessControlError> {
+    if !calls.holds_command() {
+        return Err(ProcessControlError::AlreadyReleased);
+    }
+    let deadline = calls.now() + BARRED_CLEANUP_BUDGET;
+    let answer_by = deadline - GUARDIAN_CONTAINMENT_RESERVE;
+    let written = poll_by(calls, answer_by, |calls| {
+        calls.write_command(command.byte()).map(Some)
+    });
+    calls.close_command();
+
+    // A reap attempt that found the guardian still running is the evidence
+    // that its PID is still the launcher's own child, which is what makes
+    // signalling it safe. Interruptions alone prove nothing.
+    let mut seen_running = false;
+    let guardian = poll_by(calls, answer_by, |calls| {
+        let attempt = calls.try_reap_guardian();
+        seen_running |= attempt == Ok(None);
+        attempt
+    });
+    let status = match guardian {
+        Ok(status) => status,
+        Err(io::ErrorKind::TimedOut) if seen_running => {
+            contain_stalled_guardian(calls, deadline);
+            // Reported as a timeout even when containment succeeded: the
+            // command was not carried out as asked, and the caller must not
+            // read this as a release or as a proven clean termination.
+            return Err(ProcessControlError::Reap(io::ErrorKind::TimedOut));
+        }
+        // The guardian is missing, already reaped by someone else, or its
+        // state could not be read. Its PID, and so the target's, may no
+        // longer be this launcher's, so nothing is signalled or reaped.
+        Err(kind) => return Err(ProcessControlError::Reap(kind)),
+    };
+
+    match (command, written, status) {
+        (GuardianCommand::Release, Ok(()), 0) => Ok(()),
+        // The guardian killed the target before exiting zero, so the target
+        // is dying rather than suspended and only needs reaping.
+        (GuardianCommand::Terminate, Ok(()), 0) => reap_target_by(calls, deadline),
+        // The guardian exited without showing it carried out the command.
+        // It can no longer signal anything, so the launcher kills and reaps
+        // its own unreaped target itself.
+        (command, written, status) => {
+            let contained = kill_and_reap_target(calls, deadline);
+            match command {
+                GuardianCommand::Terminate => contained,
+                GuardianCommand::Release => {
+                    contained?;
+                    // Prefer the guardian's recorded reason over the write's
+                    // symptom: a failed write means the guardian had already
+                    // exited, and its exit code says why.
+                    Err(match written {
+                        Err(kind) if status == 0 => ProcessControlError::Signal(kind),
+                        _ => ProcessControlError::GuardianExited(exit_code(status)),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Kill and reap a suspended target that no guardian watches yet, such as
+/// after the guardian could not be created, within `BARRED_CLEANUP_BUDGET`.
+pub(crate) fn kill_and_reap_unguarded_target(
+    calls: &mut impl TargetCalls,
+) -> Result<(), ProcessControlError> {
+    let deadline = calls.now() + BARRED_CLEANUP_BUDGET;
+    kill_and_reap_target(calls, deadline)
+}
+
+/// Contain a guardian that reap attempts found still running at the end of
+/// its answer time.
+///
+/// The guardian is stopped first and the target killed without ever being
+/// resumed. The target is reaped only once the guardian's own exit has been
+/// confirmed, so its PID is never released while the guardian could still
+/// signal it. Nothing here reports success: the caller fails either way.
+fn contain_stalled_guardian(calls: &mut impl GuardedCalls, deadline: Instant) {
+    let guardian_signalled = calls.kill_guardian().is_ok();
+    // The target is still the launcher's unreaped direct child, so its PID
+    // cannot have been reused.
+    let _ = calls.kill_target();
+    if !guardian_signalled {
+        return;
+    }
+    let guardian_gone = poll_by(calls, deadline, |calls| calls.try_reap_guardian()).is_ok();
+    if guardian_gone {
+        let _ = reap_target_by(calls, deadline);
+    }
+}
+
+/// Kill the launcher's own target and reap it by `deadline`. Only for a target
+/// no live guardian can signal any more.
+///
+/// A refused signal leaves the target possibly suspended for good, so it gets
+/// one non-blocking reap and no wait, and the refusal is still reported.
+fn kill_and_reap_target(
+    calls: &mut impl TargetCalls,
+    deadline: Instant,
+) -> Result<(), ProcessControlError> {
+    match calls.kill_target() {
+        Ok(()) => reap_target_by(calls, deadline),
+        Err(kind) => {
+            let _ = calls.try_reap_target();
+            Err(ProcessControlError::Signal(kind))
+        }
+    }
+}
+
+fn reap_target_by(
+    calls: &mut impl TargetCalls,
+    deadline: Instant,
+) -> Result<(), ProcessControlError> {
+    poll_by(calls, deadline, |calls| {
+        calls.try_reap_target().map(|reaped| reaped.then_some(()))
+    })
+    .map_err(ProcessControlError::Reap)
+}
+
+/// The exit code inside a `waitpid` status.
+///
+/// A normal exit packs the code into the high byte of the low 16 bits. A status
+/// that does not describe a normal exit -- a signalled or stopped child -- has
+/// no exit code, and is reported as the raw value negated so it cannot be
+/// mistaken for one. Reporting the raw status instead would turn a guardian
+/// that exited 102 into 26112, a number that looks like corruption and hides
+/// the reason the guardian went to the trouble of recording.
+pub(crate) fn exit_code(status: c_int) -> c_int {
+    const WAIT_STATUS_MASK: c_int = 0x7f;
+    if status & WAIT_STATUS_MASK == 0 {
+        (status >> 8) & 0xff
+    } else {
+        -status
+    }
+}
+
+#[cfg(test)]
+mod tests;
