@@ -902,6 +902,8 @@ mod platform {
             // balances every successful initialization with one `CoUninitialize`.
             let result = unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) };
             if result < 0 {
+                #[cfg(test)]
+                diagnostic::hresult("CoInitializeEx", result);
                 Err(AccessibilityReadFailure::PlatformReadFailed)
             } else {
                 Ok(Self)
@@ -1023,11 +1025,17 @@ mod platform {
                 )
             };
             if result < 0 {
+                #[cfg(test)]
+                diagnostic::hresult("CoCreateInstance", result);
                 return Err(failure_for_hresult(result, TargetState::Same));
             }
             // SAFETY: a successful `CoCreateInstance` returned one owned reference.
-            let automation = unsafe { ComPtr::from_raw(raw) }
-                .ok_or(AccessibilityReadFailure::PlatformReadFailed)?;
+            let automation = unsafe { ComPtr::from_raw(raw) };
+            #[cfg(test)]
+            if automation.is_none() {
+                diagnostic::hresult("CoCreateInstance returned a null COM pointer", result);
+            }
+            let automation = automation.ok_or(AccessibilityReadFailure::PlatformReadFailed)?;
             let timeout_ms = milliseconds(timeout);
 
             // `IUIAutomation2::put_AutoSetFocus(FALSE)` must precede every element
@@ -1039,9 +1047,17 @@ mod platform {
                 .map_err(|code| failure_for_hresult(code, TargetState::Same))?;
             Self::put_uia_timeout(&automation, UIA2_PUT_TRANSACTION_TIMEOUT, timeout_ms)
                 .map_err(|code| failure_for_hresult(code, TargetState::Same))?;
-            let walker = Self::interface_out(&automation, UIA_CONTROL_VIEW_WALKER)
-                .map_err(|code| failure_for_hresult(code, TargetState::Same))?
-                .ok_or(AccessibilityReadFailure::PlatformReadFailed)?;
+            let walker =
+                Self::interface_out(&automation, UIA_CONTROL_VIEW_WALKER).map_err(|code| {
+                    #[cfg(test)]
+                    diagnostic::hresult("get_ControlViewWalker", code);
+                    failure_for_hresult(code, TargetState::Same)
+                })?;
+            #[cfg(test)]
+            if walker.is_none() {
+                diagnostic::stage("get_ControlViewWalker returned a null COM pointer");
+            }
+            let walker = walker.ok_or(AccessibilityReadFailure::PlatformReadFailed)?;
 
             Ok(Self {
                 pid,
@@ -1078,7 +1094,12 @@ mod platform {
         }
 
         fn prepare_call(&self, deadline: &Deadline) -> Result<(), AccessibilityReadFailure> {
-            let timeout = milliseconds(deadline.remaining()?);
+            let remaining = deadline.remaining();
+            #[cfg(test)]
+            let remaining = remaining.inspect_err(|_| {
+                diagnostic::stage("deadline expired before UIA call");
+            });
+            let timeout = milliseconds(remaining?);
             Self::put_uia_timeout(&self.automation, UIA2_PUT_CONNECTION_TIMEOUT, timeout)
                 .map_err(|code| self.map_hresult(code))?;
             Self::put_uia_timeout(&self.automation, UIA2_PUT_TRANSACTION_TIMEOUT, timeout)
@@ -1091,7 +1112,12 @@ mod platform {
             let method: Method = unsafe { mem::transmute(interface.slot(slot)) };
             // SAFETY: the interface is live and Win32 BOOL uses zero/one i32 values.
             let result = unsafe { method(interface.as_raw(), i32::from(value)) };
-            hresult(result)
+            let status = hresult(result);
+            #[cfg(test)]
+            let status = status.inspect_err(|&code| {
+                diagnostic::hresult("put_AutoSetFocus", code);
+            });
+            status
         }
 
         fn put_uia_timeout(interface: &ComPtr, slot: usize, timeout: u32) -> Result<(), HRESULT> {
@@ -1099,7 +1125,17 @@ mod platform {
             // SAFETY: `slot` names one DWORD timeout setter in IUIAutomation2.
             let method: Method = unsafe { mem::transmute(interface.slot(slot)) };
             // SAFETY: the interface is live and the timeout is passed by value.
-            hresult(unsafe { method(interface.as_raw(), timeout) })
+            let status = hresult(unsafe { method(interface.as_raw(), timeout) });
+            #[cfg(test)]
+            let status = status.inspect_err(|&code| {
+                let call = match slot {
+                    UIA2_PUT_CONNECTION_TIMEOUT => "put_ConnectionTimeout",
+                    UIA2_PUT_TRANSACTION_TIMEOUT => "put_TransactionTimeout",
+                    _ => "UIA timeout setter",
+                };
+                diagnostic::hresult(call, code);
+            });
+            status
         }
 
         fn interface_out(interface: &ComPtr, slot: usize) -> Result<Option<ComPtr>, HRESULT> {
@@ -1437,6 +1473,8 @@ mod platform {
 
     fn hresult(result: HRESULT) -> Result<(), HRESULT> {
         if result < 0 {
+            #[cfg(test)]
+            diagnostic::hresult("UIA COM call", result);
             Err(result)
         } else {
             Ok(())
@@ -1511,6 +1549,64 @@ mod platform {
         }
         search.handles.push(hwnd);
         1
+    }
+
+    #[cfg(test)]
+    mod diagnostic {
+        use super::HRESULT;
+        use std::{cell::Cell, fmt};
+
+        pub(super) enum Detail {
+            Stage(&'static str),
+            Hresult(&'static str, HRESULT),
+            Spawn(Option<i32>),
+            WorkerLimit { active: usize, limit: usize },
+        }
+
+        impl fmt::Display for Detail {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match *self {
+                    Self::Stage(stage) => f.write_str(stage),
+                    Self::Hresult(call, code) => {
+                        write!(f, "{call}: HRESULT 0x{:08X}", code as u32)
+                    }
+                    Self::Spawn(Some(code)) => write!(f, "worker spawn failed: OS error {code}"),
+                    Self::Spawn(None) => f.write_str("worker spawn failed: no raw OS error"),
+                    Self::WorkerLimit { active, limit } => {
+                        write!(
+                            f,
+                            "worker limit refused request ({active} active, limit {limit})"
+                        )
+                    }
+                }
+            }
+        }
+
+        // The fixture converts each failure on the thread that recorded it.
+        // Worker and caller details never share a slot, even on a timeout.
+        thread_local! {
+            static DETAIL: Cell<Option<Detail>> = const { Cell::new(None) };
+        }
+
+        pub(super) fn record(detail: Detail) {
+            DETAIL.set(Some(detail));
+        }
+
+        pub(super) fn stage(stage: &'static str) {
+            record(Detail::Stage(stage));
+        }
+
+        pub(super) fn hresult(call: &'static str, code: HRESULT) {
+            record(Detail::Hresult(call, code));
+        }
+
+        pub(super) fn take() -> Option<Detail> {
+            DETAIL.take()
+        }
+
+        pub(super) fn clear() {
+            DETAIL.set(None);
+        }
     }
 }
 
