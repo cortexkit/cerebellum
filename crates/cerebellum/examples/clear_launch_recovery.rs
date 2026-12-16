@@ -22,6 +22,23 @@
 //!
 //! Run: `cargo run -p cerebellum --example clear_launch_recovery -- <agent_project_id> <browser-config-path> [--allow]`
 
+#[cfg(any(test, target_os = "macos"))]
+fn recovery_config(
+    text: &str,
+) -> Result<Option<cerebellum::BrowserConfig>, cerebellum::BrowserConfigError> {
+    // Recovery uses the same timing limits as startup. A previously selected
+    // executable must not decide which running browser still holds the profile.
+    Ok(
+        cerebellum::browser_config::parse_browser_config(text)?.map(|config| {
+            cerebellum::BrowserConfig {
+                executable_path: None,
+                expected_identity: None,
+                ..config
+            }
+        }),
+    )
+}
+
 #[cfg(target_os = "macos")]
 mod live {
     use std::path::Path;
@@ -73,7 +90,7 @@ mod live {
                 return ExitCode::from(1);
             }
         };
-        let config = match cerebellum::browser_config::parse_browser_config(&text) {
+        let config = match super::recovery_config(&text) {
             Ok(Some(config)) => config,
             Ok(None) => {
                 eprintln!("no browser is configured, so there is no launch journal to clear");
@@ -268,4 +285,40 @@ async fn main() -> std::process::ExitCode {
 #[cfg(not(target_os = "macos"))]
 fn main() {
     eprintln!("clear_launch_recovery drives the desk launch journal and runs on macOS only");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn recovery_uses_only_the_supplied_browser_timings() {
+        let mut browser = serde_json::json!({
+            "launch_handshake_deadline_ms": 4310,
+            "termination_grace_period_ms": 900,
+            "browser_idle_timeout_ms": 12000,
+            "browser_exit_observation_deadline_ms": 2040,
+            "navigation_settle_deadline_ms": 2100
+        });
+        let parse = |browser: &serde_json::Value| {
+            super::recovery_config(&serde_json::json!({"browser": browser}).to_string())
+                .unwrap()
+                .unwrap()
+        };
+        let pathless = parse(&browser);
+        assert_eq!(pathless.launch_handshake_deadline_ms, 4310);
+        assert_eq!(pathless.termination_grace_period_ms, 900);
+        assert_eq!(pathless.browser_idle_timeout_ms, 12000);
+        assert_eq!(pathless.browser_exit_observation_deadline_ms, 2040);
+        assert_eq!(pathless.navigation_settle_deadline_ms, 2100);
+        let path = std::env::temp_dir().join("unused-browser");
+        browser["executable_path"] = serde_json::json!(path);
+        #[cfg(all(windows, windows_agent_browser_reviewed))]
+        let identity = serde_json::json!({"windows_publisher": "Google LLC"});
+        #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
+        let identity = serde_json::json!("com.example.Chrome");
+        browser["expected_identity"] = identity;
+        let supplied = parse(&browser);
+        assert!(supplied.executable_path.is_none());
+        assert!(supplied.expected_identity.is_none());
+        assert_eq!(supplied, pathless);
+    }
 }
