@@ -12,6 +12,9 @@ jobs:
   windows-browser:
     name: Windows browser (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
     # The Arm runner can take 75 minutes on a slow day with every test passing
     # (run 49577965653 was cancelled in its final case check).
     timeout-minutes: 95
@@ -35,6 +38,19 @@ jobs:
         with:
           components: clippy
           targets: ${{ matrix.target }}
+
+      - name: Read generated text with the Windows text reader in an unpackaged process
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          if (-not ((rustc -vV) -contains "host: $env:RUST_TARGET")) { throw 'Wrong native host' }
+          [Environment]::OSVersion.Version.ToString()
+          cargo metadata --format-version 1 --no-deps --locked > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = Join-Path $env:RUNNER_TEMP 'native-ocr.log'
+          cargo test --locked -p cerebellum-windows --test it native_ocr::unpackaged_windows_media_ocr -- --ignored --exact --nocapture | Tee-Object $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Quiet -SimpleMatch 'test result: ok. 1 passed; 0 failed; 0 ignored' -Path $report)) { throw 'OCR test did not run' }
 
       - name: Install and verify native Chrome Stable
         env:
