@@ -4097,6 +4097,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         roles.remove(index);
         let mut removed = 0;
         let mut removed_tools = 0;
+        let mut removed_detect = 0;
         for role in manifest["provides"].as_array_mut().unwrap() {
             if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
                 let before = tools.len();
@@ -4104,6 +4105,10 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                 removed_tools += before - tools.len();
             }
             if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
+                // The fixed digests predate browser detection; keep every other operation.
+                let before = operations.len();
+                operations.retain(|op| op["name"] != "browser.detect");
+                removed_detect += before - operations.len();
                 assert!(operations
                     .iter()
                     .all(|op| !retired.iter().any(|(name, _)| op["name"] == *name)));
@@ -4143,6 +4148,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         }
         assert_eq!(removed, 6);
         assert_eq!(removed_tools, 1);
+        assert_eq!(removed_detect, 1);
         #[cfg(target_os = "linux")]
         let manifest = {
             let mut manifest = manifest;

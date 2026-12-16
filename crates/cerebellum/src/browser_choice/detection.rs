@@ -8,9 +8,8 @@ use crate::BrowserConfig;
 use std::time::{Duration, Instant};
 use tokio::{sync::oneshot, time};
 
-const MAX_DETECTION_BUDGET: Duration = Duration::from_secs(10);
+const MAX_DETECTION_BUDGET: Duration = Duration::from_millis(crate::budgets::BROWSER_DETECT_MS);
 
-#[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
 pub(crate) enum DetectionChoice {
     Disabled,
     Automatic { product: BrowserProduct },
@@ -20,7 +19,6 @@ pub(crate) enum DetectionChoice {
 pub(crate) struct DetectedName(&'static str);
 
 impl DetectedName {
-    #[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
     pub(crate) fn as_str(&self) -> &'static str {
         self.0
     }
@@ -36,13 +34,13 @@ pub(crate) enum Detection {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy)]
 pub(crate) struct DetectionHooks {
     pub(crate) supported: bool,
     pub(crate) workers: &'static ResolutionWorkers,
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
 pub(crate) async fn detect_linux(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
     detect(
         choice,
@@ -59,7 +57,6 @@ pub(crate) async fn detect_linux(choice: DetectionChoice, config: &BrowserConfig
 }
 
 #[cfg(target_os = "macos")]
-#[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
 pub(crate) async fn detect_macos(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
     detect(
         choice,
@@ -72,7 +69,6 @@ pub(crate) async fn detect_macos(choice: DetectionChoice, config: &BrowserConfig
 }
 
 #[cfg(windows)]
-#[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
 pub(crate) async fn detect_windows(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
     #[cfg(windows_agent_browser_reviewed)]
     {
@@ -105,7 +101,7 @@ pub(crate) async fn detect_windows(choice: DetectionChoice, config: &BrowserConf
         target_os = "macos",
         all(windows, windows_agent_browser_reviewed)
     )),
-    expect(dead_code, reason = "settings cutover")
+    expect(dead_code, reason = "this build has no native Chrome resolver")
 )]
 pub(crate) async fn detect<T: Send + 'static>(
     choice: DetectionChoice,

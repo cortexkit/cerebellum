@@ -988,6 +988,7 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
             "browser.rebind_profile_root",
             "browser.capture_login",
             "browser.clear_launch_recovery",
+            "browser.detect",
             "browser.revoke_access",
             "browser.revoke_grant",
             "grants.list",

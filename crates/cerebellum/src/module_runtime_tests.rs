@@ -2,6 +2,9 @@ use super::*;
 use subc_protocol::config::{ConfigGetReply, ConfigStatus, ConfigView};
 use subc_transport::frame_io::write_frame;
 
+#[path = "module_runtime_tests/browser_startup.rs"]
+mod browser_startup;
+
 fn frame(ty: FrameType, channel: u16, epoch: u32, corr: u64, value: Value) -> Frame {
     Frame::build(
         ty,

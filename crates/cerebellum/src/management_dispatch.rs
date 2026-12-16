@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) mod ability_access;
+pub(crate) mod browser_detect;
 pub(crate) mod operator_confirmation;
 
 /// Whether the management dispatcher has an explicit arm for this operation.
@@ -10,6 +11,7 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || name == image_handles::RESOLVE
         || permissions::is_operation(name)
         || ability_access::is_operation(name)
+        || name == management::DETECT_BROWSER
         || matches!(
             name,
             management::OPEN_TARGET
@@ -304,6 +306,12 @@ pub(super) async fn handle_management_request_observed(
             "principal_denied",
             "a federated phone route may call only ability access operations",
         )
+        .await;
+    }
+    if method == management::DETECT_BROWSER {
+        return Box::pin(browser_detect::handle(
+            &frame, writer, facts, planes, object,
+        ))
         .await;
     }
     if permissions::is_operation(method) {

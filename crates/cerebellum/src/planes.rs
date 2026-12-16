@@ -256,6 +256,7 @@ impl Planes {
             Some(grants) => management.with_agent_grants(grants),
             None => management,
         });
+        let browser_timing = browser.timing;
         let construction = browser.build(SessionInputs {
             journal,
             signed_in: Some(&signed_in),
@@ -374,6 +375,7 @@ impl Planes {
             routes,
             browser,
             browser_choice: construction.choice,
+            browser_timing,
             browser_config,
             runtime_browser: construction.runtime_browser,
             sessions,
@@ -463,6 +465,8 @@ impl Planes {
             #[cfg(windows)]
             computer_admitted: Arc::default(),
             #[cfg(test)]
+            browser_detection_for_test: None,
+            #[cfg(test)]
             synthetic_browser_dispatch: false,
             #[cfg(test)]
             route_test_handler: None,
@@ -547,6 +551,9 @@ impl Clone for Planes {
             routes: Arc::clone(&self.routes),
             browser: Arc::clone(&self.browser),
             browser_choice: self.browser_choice.clone(),
+            browser_timing: self.browser_timing,
+            #[cfg(test)]
+            browser_detection_for_test: self.browser_detection_for_test.clone(),
             browser_config: self.browser_config.clone(),
             #[cfg(test)]
             synthetic_browser_dispatch: self.synthetic_browser_dispatch,

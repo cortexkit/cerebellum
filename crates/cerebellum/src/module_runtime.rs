@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 
+use subc_client_rs::config::ConfigDeclareRequest;
 use subc_protocol::config::CONFIG_GATE_CAPABILITY;
 use tokio::task::JoinHandle;
 
@@ -21,7 +22,7 @@ pub(super) struct Prepared {
     pub(super) _user_browser_listener: Option<user_browser_bridge::BridgeListener>,
 }
 
-type Preparation = (ModuleConfig, Prepared, Option<settings::ApplyReport>);
+type Preparation<T = Prepared> = (ModuleConfig, T, Option<settings::ApplyReport>);
 
 const REQUIRED_DAEMON_OPS: &[&str] = &[
     "claim.mint",
@@ -129,48 +130,22 @@ pub(super) async fn run(
         let mut incoming = Incoming::new(&mut read_half, read_one);
         let mut waiting = VecDeque::new();
         let module_id = config.module_id.clone();
-        let startup = async {
-            let (startup, report) = match (&session, declaration.filter(|_| managed)) {
-                (Some(session), Some(declaration)) => {
-                    let (settings, report) = session.initial(&writer, declaration).await;
-                    (Some(settings), report)
+        let startup = prepare_startup(
+            &writer,
+            session.as_ref(),
+            declaration.filter(|_| managed),
+            config,
+            preparing_slot,
+            move |config, live| {
+                let mut prepared = prepare_module(config, prepare, real_module);
+                deadlines.install_display(Arc::clone(&prepared.planes.routes.display));
+                prepared.planes.egress_deadlines = deadlines;
+                if real_module {
+                    apply_live(&prepared.planes, live);
                 }
-                (Some(_), None) => std::future::pending().await,
-                (None, _) => (None, None),
-            };
-            let output = preparing_slot
-                .insert(tokio::task::spawn_blocking(move || {
-                    let mut config = config;
-                    let mut live = LiveSettings::default();
-                    if let Some(startup) = startup {
-                        let StartupSettings {
-                            health,
-                            agent_cursor,
-                            browser,
-                            live: effective,
-                            ..
-                        } = startup;
-                        config.health = health;
-                        config.agent_cursor = agent_cursor;
-                        config.browser = browser;
-                        live = effective;
-                    }
-                    let mut prepared = prepare_module(&config, prepare, real_module);
-                    deadlines.install_display(Arc::clone(&prepared.planes.routes.display));
-                    prepared.planes.egress_deadlines = deadlines;
-                    if real_module {
-                        apply_live(&prepared.planes, live);
-                    }
-                    (config, prepared, report)
-                }))
-                .await;
-            preparing_slot.take();
-            let output = output.map_err(|error| ModuleError::Message(error.to_string()))?;
-            if let Some(session) = &session {
-                session.mark_applied();
-            }
-            Ok(output)
-        };
+                prepared
+            },
+        );
         let result = wait_for_startup(
             &mut incoming,
             &writer,
@@ -269,6 +244,50 @@ pub(super) async fn run(
     }
     cleanup.await;
     ending
+}
+
+async fn prepare_startup<T: Send + 'static>(
+    writer: &mpsc::Sender<Frame>,
+    session: Option<&Session>,
+    declaration: Option<ConfigDeclareRequest>,
+    mut config: ModuleConfig,
+    preparing: &mut Option<JoinHandle<Preparation<T>>>,
+    prepare: impl FnOnce(&ModuleConfig, LiveSettings) -> T + Send + 'static,
+) -> Result<Preparation<T>, ModuleError> {
+    let (startup, report) = match (session, declaration) {
+        (Some(session), Some(declaration)) => {
+            let (settings, report) = session.initial(writer, declaration).await;
+            (Some(settings), report)
+        }
+        (Some(_), None) => std::future::pending().await,
+        (None, _) => (None, None),
+    };
+    let output = preparing
+        .insert(tokio::task::spawn_blocking(move || {
+            let mut live = LiveSettings::default();
+            if let Some(StartupSettings {
+                health,
+                agent_cursor,
+                browser,
+                live: effective,
+                ..
+            }) = startup
+            {
+                config.health = health;
+                config.agent_cursor = agent_cursor;
+                config.browser = browser;
+                live = effective;
+            }
+            let prepared = prepare(&config, live);
+            (config, prepared, report)
+        }))
+        .await;
+    preparing.take();
+    let output = output.map_err(|error| ModuleError::Message(error.to_string()))?;
+    if let Some(session) = session {
+        session.mark_applied();
+    }
+    Ok(output)
 }
 
 async fn wait_for_startup<R, F, Next, T>(

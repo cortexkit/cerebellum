@@ -994,6 +994,7 @@ impl CaptureEnv {
 /// failures the residue refusal reports.
 pub struct CaptureModule {
     env: CaptureEnv,
+    browser_off: bool,
     launcher: Mutex<Option<Arc<dyn CaptureLauncher>>>,
     vault: Mutex<Option<Arc<dyn vault::CookieVault>>>,
     in_progress: Arc<Mutex<bool>>,
@@ -1091,6 +1092,7 @@ impl CaptureModule {
     pub fn new(env: CaptureEnv) -> Self {
         Self {
             env,
+            browser_off: false,
             launcher: Mutex::new(None),
             vault: Mutex::new(None),
             in_progress: Arc::new(Mutex::new(false)),
@@ -1100,6 +1102,11 @@ impl CaptureModule {
             #[cfg(test)]
             detached: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn with_browser_off(mut self, off: bool) -> Self {
+        self.browser_off = off;
+        self
     }
 
     /// Register before dispatch so even a fast detached audit cannot lose its signal.
@@ -1301,10 +1308,12 @@ impl CaptureModule {
             );
         }
         let Some(launcher) = self.launcher() else {
-            return record.refused(
-                "capture_browser_unavailable",
-                json!({"remedy": "configure a supported browser executable for this module"}),
-            );
+            let remedy = if self.browser_off {
+                crate::browser_choice::launch::OFF_MESSAGE
+            } else {
+                "configure a supported browser executable for this module"
+            };
+            return record.refused("capture_browser_unavailable", json!({"remedy": remedy}));
         };
         #[cfg(all(windows, windows_agent_browser_reviewed))]
         if let Err(refusal) = launcher.preflight_capture() {

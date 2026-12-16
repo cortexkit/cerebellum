@@ -1,9 +1,10 @@
 use super::*;
-use crate::browser_session::BROWSER_STATUS;
 use crate::login_capture::{
     run_approved_for_launch_test, test_support, CaptureBrowser, CaptureEnv, CaptureLaunchRefusal,
     CaptureLauncher, CapturePlacement, CaptureScratch,
 };
+use crate::management_dispatch::browser_detect::tests as detection;
+use crate::{browser_session::BROWSER_STATUS, settings::StartupSettings};
 use subc_protocol::{Frame, FrameType};
 
 const SITE: &str = "https://example.com/fixture";
@@ -135,7 +136,24 @@ async fn one_service_rediscovers_through_each_entry_without_disturbing_an_attach
         Ok(Box::new(executable))
     });
     let fixture = test_support::fixture();
-    let plane = capture_plane(hooks, &fixture);
+    let mut plane = capture_plane(hooks, &fixture);
+    plane
+        .routes
+        .insert(detection::CHANNEL, 1, detection::desktop());
+    let reads = Arc::new(AtomicUsize::new(0));
+    detection::inject(&mut plane, true, {
+        let install = install.clone();
+        let reads = reads.clone();
+        move |product, _| {
+            assert_eq!(product, BrowserProduct::ChromeStable);
+            reads.fetch_add(1, SeqCst);
+            match install.load(SeqCst) {
+                0 => Err(ResolutionFailure::NotInstalled),
+                3 => Err(ResolutionFailure::Unverified),
+                _ => Ok(()),
+            }
+        }
+    });
     let mut a = accepted();
     a.control_operations = crate::browser_session::CONTROL_TOOLS
         .map(str::to_owned)
@@ -158,13 +176,33 @@ async fn one_service_rediscovers_through_each_entry_without_disturbing_an_attach
 
     let mut serial = 10;
     for entry in [Entry::Control, Entry::Navigate, Entry::Capture] {
-        for version in [0, 1, 2, 3, 4] {
+        for version in [0, 1, 2, 3, 4, 5] {
             install.store(version, SeqCst);
             let resolves = effects.resolves.load(SeqCst);
             let releases = effects.releases.load(SeqCst);
             let acquisitions = effects.acquisitions.lock().unwrap().len();
             let deleted = event_count(&fixture, "profile_deleted");
-            let expected = match version {
+            let before_read = reads.load(SeqCst);
+            let expected_status = match version {
+                0 => "not_installed",
+                3 => "unverified",
+                _ => "detected",
+            };
+            let detected = detection::query_reply(&plane).await;
+            assert_eq!(
+                detection::body(&detected),
+                detection::status(expected_status)
+            );
+            assert_eq!(reads.load(SeqCst), before_read + 1);
+            assert_eq!(effects.resolves.load(SeqCst), resolves);
+            assert_eq!(effects.acquisitions.lock().unwrap().len(), acquisitions);
+            assert_eq!(effects.releases.load(SeqCst), releases);
+            // A successful read is not launch authority: remove the installed
+            // candidate between the Desktop query and each launch entry.
+            if version == 5 {
+                install.store(0, SeqCst);
+            }
+            let expected = match install.load(SeqCst) {
                 0 => Some(json!({"outcome": "executable_missing"})),
                 3 => Some(json!({"outcome": "identity_unverifiable", "reason_code": UNVERIFIED})),
                 _ => None,
@@ -200,7 +238,7 @@ async fn one_service_rediscovers_through_each_entry_without_disturbing_an_attach
                             use crate::browser_choice::launch::{
                                 STABLE_ABSENT_MESSAGE, UNVERIFIED_MESSAGE,
                             };
-                            expected["reason"] = json!(if version == 0 {
+                            expected["reason"] = json!(if install.load(SeqCst) == 0 {
                                 STABLE_ABSENT_MESSAGE
                             } else {
                                 UNVERIFIED_MESSAGE
@@ -315,6 +353,99 @@ async fn assert_no_inquiry_probes(plane: &Planes, facts: &AcceptedBindFacts, eff
         crate::browser_choice::BrowserChoice::Disabled
     ));
     assert_eq!(effects.resolves.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn off_detect_launch_navigation_and_approved_capture_do_not_resolve() {
+    let _serial = TESTS.lock().await;
+    let settings = StartupSettings::from_view(&detection::view(
+        Some("off"),
+        subc_protocol::config::ConfigStatus::Active,
+        700,
+    ))
+    .unwrap();
+    let effects = Arc::new(Effects::default());
+    let hooks = fake_hooks(&effects, || {
+        panic!("Off must never start launch resolution")
+    });
+    let fixture = test_support::fixture();
+    let mut plane = Planes::with_browser_state_impl(
+        Arc::new(HealthState::new()),
+        JournalPersistence::Isolated,
+        None,
+        None,
+        PlaneInputs {
+            hooks: Some(ConstructionHooks {
+                automatic: Some(hooks),
+                capture_env: Some(capture_env(&fixture)),
+                ..Default::default()
+            }),
+            ..PlaneInputs::new(settings.browser, true)
+        },
+    );
+    detection::inject(&mut plane, true, |_, _| {
+        panic!("Off must never start detection")
+    });
+    plane
+        .routes
+        .insert(detection::CHANNEL, 1, detection::desktop());
+    let mut facts = accepted();
+    facts.control_operations = crate::browser_session::CONTROL_TOOLS
+        .map(str::to_owned)
+        .into();
+    plane.routes.insert(4, 1, facts.clone());
+    assert_eq!(
+        detection::body(&detection::query_reply(&plane).await),
+        detection::status("off")
+    );
+    assert_eq!(
+        handle_browser_control(BROWSER_LAUNCH, &json!({}), &facts, &plane).await,
+        crate::browser_choice::launch::not_configured()
+    );
+    let navigation = navigate(&plane, 4, 4).await;
+    assert_eq!(navigation["outcome"], "executable_missing", "{navigation}");
+    assert_eq!(
+        navigation["reason"],
+        crate::browser_choice::launch::OFF_MESSAGE
+    );
+    // Send capture through the keyed tool route and its reply validator.
+    use crate::tests::{bind_identity_for_test, capture_initial_reply, ScriptedConsent};
+    plane.routes.insert(4, 1, AcceptedBindFacts::from_bind(
+        &bind_identity_for_test(),
+        crate::session_caller_principal_for_test(),
+        Some(&json!({"agentProjectId":"test-project", "sessionKind":"primary", "effectiveCapabilityScope":["*"], "browserControlOperations":["browser.capture_login"]})),
+        None,
+        &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
+    ));
+    let consent = ScriptedConsent::new();
+    let plane = consent.wire(plane, 4, 1);
+    let (writer, mut replies) = tokio::sync::mpsc::channel(8);
+    let capture = capture_initial_reply(
+        &plane,
+        &writer,
+        &mut replies,
+        501,
+        json!({
+            "browser":"own", "credential_domain":"127.0.0.1", "account":"test",
+            "login_url":"https://127.0.0.1/login", "fetch_url":"https://127.0.0.1/fetch",
+        }),
+    )
+    .await;
+    assert_eq!(
+        capture["outcome"], "capture_browser_unavailable",
+        "{capture}"
+    );
+    assert_eq!(
+        capture["remedy"],
+        crate::browser_choice::launch::OFF_MESSAGE
+    );
+    assert!(consent.methods().is_empty());
+    assert!(plane.launch_service.is_none());
+    assert_eq!(effects.resolves.load(SeqCst), 0);
+    effects.assert_no_custody_or_child();
+    crate::browser_choice::resolution::ResolutionWorkers::shared()
+        .wait_until_idle()
+        .await;
 }
 
 #[tokio::test]
