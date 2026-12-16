@@ -1272,6 +1272,8 @@ mod growth_tests {
     /// retire them without making historical privacy queries answer public.
     #[tokio::test]
     async fn audit_worker_head_growth_reaches_the_cap_and_then_fails_closed() {
+        const EIGHT_MIB: u64 = 8 * 1024 * 1024;
+        assert_eq!(MAX_BYTES, EIGHT_MIB);
         let scratch = Scratch(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../target/scratch/private-content-growth-{}-{}",
             std::process::id(),
@@ -1306,12 +1308,22 @@ mod growth_tests {
                 Some("agent"),
             )
         };
+        let worker_ref = |worker| format!("worker:agent-0123456789abcdef:task-{worker:032x}");
         let mut failures = None;
         for worker in 0..100 {
-            stamp.scope_ref = format!("worker:agent-0123456789abcdef:task-{worker:032x}");
+            stamp.scope_ref = worker_ref(worker);
             failures = record(&stamp);
         }
         assert!(store.write(failures.unwrap(), 1).await);
+        let mut probe = stamp.clone();
+        for worker in 0..100 {
+            probe.scope_ref = worker_ref(worker);
+            assert_eq!(
+                store.answer_exact_at(&probe, 1)["sources"],
+                json!(["signed_in_site"]),
+                "worker {worker}"
+            );
+        }
         let original = stamp.clone();
         let original_size = fs::metadata(&path).unwrap().len();
 
@@ -1324,7 +1336,7 @@ mod growth_tests {
         let size = fs::metadata(&path).unwrap().len();
         assert!(size > original_size);
         let row_bytes = size - original_size;
-        let remaining = (MAX_BYTES - size) / row_bytes;
+        let remaining = (EIGHT_MIB - size) / row_bytes;
         assert!(remaining > 0);
         let over_limit = first + remaining + 1;
         assert!(over_limit < 1_000_000);
@@ -1335,8 +1347,8 @@ mod growth_tests {
         assert!(store.write(failures.unwrap(), 1).await);
         let before = fs::read(&path).unwrap();
         assert_eq!(before.len() as u64, size + remaining * row_bytes);
-        assert!(before.len() as u64 <= MAX_BYTES);
-        assert!(before.len() as u64 + row_bytes > MAX_BYTES);
+        assert!(before.len() as u64 <= EIGHT_MIB);
+        assert!(before.len() as u64 + row_bytes > EIGHT_MIB);
         let later = 1 + RETENTION_MS * 3;
         for retained in [&original, &stamp] {
             assert_eq!(

@@ -1700,15 +1700,19 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
         }
         planes.private_content.shut_down_cleanly();
         let start = wall_clock_ms();
-        let reopened = PrivateContent::open_at(scratch.path(), start);
+        planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), start));
+        // The earlier failed write keeps the running marker even after repair.
+        assert_eq!(query(&planes, "later").await["sources"], json!(ALL_SOURCES));
+        let reopened = &planes.private_content;
         let after = start + DAY;
+        let later_sources = if version == 4 {
+            json!(["desktop_app"])
+        } else {
+            json!(ALL_SOURCES)
+        };
         assert_eq!(
             reopened.answer_exact_at(&head_stamp("later", FIXTURE_AGENT), after)["sources"],
-            if version == 4 {
-                json!(["desktop_app"])
-            } else {
-                json!(ALL_SOURCES)
-            }
+            later_sources
         );
         assert_eq!(
             reopened.answer_exact_at(&head_stamp("earlier", FIXTURE_AGENT), after)["sources"],
@@ -1732,6 +1736,9 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
             reopened.answer_exact_at(&head_stamp("unmarked-live", FIXTURE_AGENT), after)["sources"],
             json!([])
         );
+        reopened.shut_down_cleanly_at(after);
+        planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), after));
+        assert_eq!(query(&planes, "later").await["sources"], later_sources);
     }
 }
 
@@ -2365,11 +2372,15 @@ async fn a_failed_write_still_answers_marked_after_a_restart() {
     );
     planes.private_content.shut_down_cleanly_at(at);
     assert!(marker(&scratch).exists(), "a failed write keeps the marker");
-    drop(planes);
     // The failed mark never reached disk. Discovery, not the age of the
     // failed write, sets the successor's minimum fail-closed window.
     let start = at + 2 * DAY;
-    let restarted = PrivateContent::open_at(scratch.path(), start);
+    planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), start));
+    assert_eq!(
+        query(&planes, "delivered").await["sources"],
+        json!(ALL_SOURCES)
+    );
+    let restarted = &planes.private_content;
     assert_eq!(restarted.health(), "unclean_shutdown");
     for reference in ["delivered", "unrelated"] {
         let stamp = head_stamp(reference, FIXTURE_AGENT);
@@ -2407,9 +2418,13 @@ async fn a_crash_after_successful_writes_still_answers_marked() {
         assert_eq!(scratch.document()["version"], version);
         assert!(marker(&scratch).exists());
         // No shutdown: the process died.
-        drop(planes);
         let start = wall_clock_ms() + 2 * DAY;
-        let restarted = PrivateContent::open_at(scratch.path(), start);
+        planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), start));
+        assert_eq!(
+            query(&planes, "unmarked-live").await["sources"],
+            json!(ALL_SOURCES)
+        );
+        let restarted = &planes.private_content;
         let written = head_stamp("written", FIXTURE_AGENT);
         let unrelated = head_stamp("unmarked-live", FIXTURE_AGENT);
         for stamp in [&written, &unrelated] {
