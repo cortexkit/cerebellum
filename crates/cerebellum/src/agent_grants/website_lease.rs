@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+const NANOS_PER_MS: u64 = 1_000_000;
+
 pub(crate) struct WebsiteTime {
     pub(crate) wall_ms: u64,
     uptime_ns: u64,
@@ -21,18 +23,61 @@ impl WebsiteTime {
         self.epoch.is_some()
     }
 
-    pub(crate) fn deadline(&self, settled: &Self, start_ms: u64) -> Option<WebsiteDeadline> {
+    /// The end of a 30-minute website permission whose answer `settled` is
+    /// applying, with `self` read just before the card was requested.
+    ///
+    /// `start_ms` is the answer's wall time and `answered_uptime_ms` is the
+    /// suspend-inclusive uptime, in whole milliseconds rounded down, at which
+    /// this computer accepted the answer. Both wall projections still bound
+    /// the end, and the elapsed reading bounds it as well, so a wall clock
+    /// that ran fast when the answer was stamped can't lengthen the window.
+    /// The saved wall expiry is never later than the settlement's wall time
+    /// plus the elapsed time left. Without a usable elapsed reading nothing
+    /// may be granted: the answer time, delivery time and raise time can't
+    /// stand in for it.
+    pub(crate) fn deadline(
+        &self,
+        settled: &Self,
+        start_ms: u64,
+        answered_uptime_ms: Option<u64>,
+    ) -> Option<WebsiteDeadline> {
         let epoch = self.epoch.as_ref()?;
         if !Arc::ptr_eq(epoch, settled.epoch.as_ref()?) || start_ms > settled.wall_ms {
             return None;
         }
-        let wall_ms = start_ms.checked_add(THIRTY_MINUTES_MS)?;
-        let uptime_ns = self.project(wall_ms)?.min(settled.project(wall_ms)?);
-        (uptime_ns > settled.uptime_ns).then(|| WebsiteDeadline {
+        let wall_end_ms = start_ms.checked_add(THIRTY_MINUTES_MS)?;
+        let answered_end_ns = self.answered_end_ns(settled, answered_uptime_ms?)?;
+        let uptime_ns = self
+            .project(wall_end_ms)?
+            .min(settled.project(wall_end_ms)?)
+            .min(answered_end_ns);
+        if uptime_ns <= settled.uptime_ns {
+            return None;
+        }
+        let left_ms = (uptime_ns - settled.uptime_ns) / NANOS_PER_MS;
+        let wall_ms = wall_end_ms.min(settled.wall_ms.checked_add(left_ms)?);
+        Some(WebsiteDeadline {
             wall_ms,
             uptime_ns,
             epoch: Arc::clone(epoch),
         })
+    }
+
+    /// The uptime, in nanoseconds, 30 minutes after an answer accepted at
+    /// `answered_ms`. The reading must be positive and must lie between the
+    /// readings taken before the request (`self`) and at settlement, compared
+    /// at its own millisecond precision. A coarse clock may report the same
+    /// millisecond at either end, so equality is allowed there.
+    fn answered_end_ns(&self, settled: &Self, answered_ms: u64) -> Option<u64> {
+        if answered_ms == 0
+            || answered_ms < self.uptime_ns / NANOS_PER_MS
+            || answered_ms > settled.uptime_ns / NANOS_PER_MS
+        {
+            return None;
+        }
+        answered_ms
+            .checked_add(THIRTY_MINUTES_MS)?
+            .checked_mul(NANOS_PER_MS)
     }
 
     fn project(&self, wall_end_ms: u64) -> Option<u64> {
@@ -49,6 +94,13 @@ impl WebsiteTime {
             epoch: self.epoch.clone()?,
         })
     }
+
+    /// This reading as an answer record would report it, for an answer
+    /// accepted at the moment it was taken.
+    #[cfg(test)]
+    pub(crate) fn accepted_ms(&self) -> Option<u64> {
+        Some(self.uptime_ns / NANOS_PER_MS)
+    }
 }
 
 #[derive(Clone)]
@@ -59,6 +111,11 @@ pub(crate) struct WebsiteDeadline {
 }
 
 impl WebsiteDeadline {
+    /// The wall time at which the permission's row expires.
+    pub(crate) fn wall_ms(&self) -> u64 {
+        self.wall_ms
+    }
+
     pub(super) fn live_at(&self, time: &WebsiteTime) -> bool {
         time.epoch
             .as_ref()
@@ -183,6 +240,15 @@ impl AgentGrants {
     pub(crate) fn observe_website_time(&self) -> WebsiteTime {
         super::lock(&self.state).websites.sample(self)
     }
+
+    /// The suspend-inclusive uptime this store reads, in whole milliseconds
+    /// rounded down, as an answer accepted on this computer now reports it.
+    /// Reading it takes no website sample.
+    #[cfg(test)]
+    pub(crate) fn accepted_uptime_ms(&self) -> Option<u64> {
+        let clock = self.lease_clock.as_deref()?;
+        Some(clock.suspend_inclusive_now().as_nanos() / NANOS_PER_MS)
+    }
 }
 
 #[cfg(test)]
@@ -190,8 +256,10 @@ pub(crate) struct TestWebsiteClock(std::sync::atomic::AtomicU64);
 
 #[cfg(test)]
 impl TestWebsiteClock {
+    /// Starts one millisecond after boot: an answer accepted at once can then
+    /// report a positive uptime in whole milliseconds.
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self(std::sync::atomic::AtomicU64::new(1)))
+        Arc::new(Self(std::sync::atomic::AtomicU64::new(NANOS_PER_MS)))
     }
 
     pub(crate) fn set_ms(&self, ms: u64) {
@@ -202,6 +270,24 @@ impl TestWebsiteClock {
     pub(crate) fn suspend_ms(&self, ms: u64) {
         self.0
             .fetch_add(ms * 1_000_000, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Let `ms` pass while the computer is awake. The suspend-inclusive clock
+    /// counts it exactly as it counts a suspend.
+    pub(crate) fn advance_ms(&self, ms: u64) {
+        self.suspend_ms(ms);
+    }
+
+    /// Let a fraction of a millisecond pass, so readings are not whole
+    /// milliseconds apart.
+    pub(crate) fn advance_ns(&self, ns: u64) {
+        self.0.fetch_add(ns, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The reading in whole milliseconds, rounded down, as an answer record
+    /// reports the moment this computer accepted it.
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) / NANOS_PER_MS
     }
 }
 

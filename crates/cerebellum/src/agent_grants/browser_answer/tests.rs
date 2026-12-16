@@ -93,7 +93,7 @@ fn a_store_without_the_service_clock_refuses_timed_website_answers() {
     let observed = store.observe_website_time();
     let settled = store.observe_website_time();
     assert_eq!(settled.wall_ms, T);
-    let deadline = observed.deadline(&settled, T);
+    let deadline = observed.deadline(&settled, T, settled.accepted_ms());
     assert!(deadline.is_none());
 
     let mut temporary = row(SITE, "el-temporary");
@@ -130,7 +130,9 @@ fn attaching_a_new_clock_cannot_restore_an_existing_lease_or_reuse_an_old_sample
     let mut site = row(SITE, "el-before");
     site.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
     let observed = store.observe_website_time();
-    let deadline = observed.deadline(&observed, T).unwrap();
+    let deadline = observed
+        .deadline(&observed, T, observed.accepted_ms())
+        .unwrap();
     assert!(matches!(
         store.apply_browser_answer(
             vec![(site.clone(), BrowserAnswerAdmission::Insert)],
@@ -145,7 +147,7 @@ fn attaching_a_new_clock_cannot_restore_an_existing_lease_or_reuse_an_old_sample
     let store = store.with_test_website_clock();
     assert!(store.live_rows(None, T).unwrap().is_empty());
     let now = store.observe_website_time();
-    assert!(observed.deadline(&now, T).is_none());
+    assert!(observed.deadline(&now, T, now.accepted_ms()).is_none());
     site.subject = GrantSubject::Origin(OTHER.into());
     assert_eq!(
         store.apply_browser_answer(
@@ -166,7 +168,8 @@ fn unrelated_authorizations_do_not_sample_the_website_clock() {
     struct CountingClock(AtomicUsize);
     impl MonotonicClock for CountingClock {
         fn now(&self) -> MonoInstant {
-            MonoInstant::from_nanos(1)
+            // One millisecond, so an answer accepted now has a positive reading.
+            MonoInstant::from_nanos(1_000_000)
         }
 
         fn suspend_inclusive_now(&self) -> MonoInstant {
@@ -182,7 +185,7 @@ fn unrelated_authorizations_do_not_sample_the_website_clock() {
     site.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
     let holder = site.holder.clone();
     let time = store.observe_website_time();
-    let deadline = time.deadline(&time, T).unwrap();
+    let deadline = time.deadline(&time, T, time.accepted_ms()).unwrap();
     assert!(matches!(
         store.apply_browser_answer(
             vec![(site, BrowserAnswerAdmission::Insert)],
@@ -225,7 +228,7 @@ fn restart_drops_timed_website_rows_but_keeps_always_and_app_rows() {
     public.hazards.clear();
     for candidate in [temporary, public] {
         let time = store.observe_website_time();
-        let deadline = time.deadline(&time, T).unwrap();
+        let deadline = time.deadline(&time, T, time.accepted_ms()).unwrap();
         assert!(matches!(
             store.apply_browser_answer(
                 vec![(candidate, BrowserAnswerAdmission::Insert)],
@@ -292,8 +295,9 @@ fn a_fresh_answer_replaces_only_the_same_identity_without_extending_expiry() {
     let request = store.observe_website_time();
     let delivered = answered + 29 * 60 * 1000;
     clock.advance_ms(delivered - T);
+    let delivery = store.observe_website_time();
     let deadline = request
-        .deadline(&store.observe_website_time(), answered)
+        .deadline(&delivery, answered, delivery.accepted_ms())
         .unwrap();
     assert_eq!(
         store.apply_browser_answer(
@@ -379,7 +383,7 @@ fn a_legacy_lower_bound_and_absence_are_not_admission_proof() {
     legacy.granted_at_ms = T;
     legacy.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
     let time = store.observe_website_time();
-    let deadline = time.deadline(&time, T).unwrap();
+    let deadline = time.deadline(&time, T, time.accepted_ms()).unwrap();
     let BrowserAnswerWrite::Applied(ids) = store
         .insert_legacy_browser_answer(legacy, T + 10, Some(&deadline))
         .unwrap()
@@ -490,7 +494,7 @@ fn a_temporary_answer_cannot_write_after_expiry_or_extend_from_delivery() {
     let mut temporary = row(SITE, "el-temp");
     let expiry = T + THIRTY_MINUTES_MS;
     let time = store.observe_website_time();
-    let deadline = time.deadline(&time, T).unwrap();
+    let deadline = time.deadline(&time, T, time.accepted_ms()).unwrap();
     for (expires, delivered) in [(expiry, expiry), (expiry + 1, T + 1)] {
         temporary.expires_at_ms = Some(expires);
         assert_eq!(
@@ -521,7 +525,9 @@ fn failed_replacement_and_unrelated_save_leave_existing_website_deadlines_unchan
     let mut other = row(OTHER, "el-first");
     other.expires_at_ms = first.expires_at_ms;
     let observed = store.observe_website_time();
-    let deadline = observed.deadline(&observed, T).unwrap();
+    let deadline = observed
+        .deadline(&observed, T, observed.accepted_ms())
+        .unwrap();
     let BrowserAnswerWrite::Applied(ids) = store
         .apply_browser_answer(
             vec![
@@ -547,11 +553,15 @@ fn failed_replacement_and_unrelated_save_leave_existing_website_deadlines_unchan
     let observed = store.observe_website_time();
     uptime.suspend_ms(THIRTY_MINUTES_MS - 1);
     clock.advance_ms(1);
+    let settled = store.observe_website_time();
     let newer = observed
-        .deadline(&store.observe_website_time(), T + 1)
+        .deadline(&settled, T + 1, settled.accepted_ms())
         .unwrap();
+    // Only 2 ms of the elapsed allowance were left when the answer settled,
+    // so its wall expiry is that much after the settlement's wall time.
+    assert_eq!(newer.wall_ms, T + 3);
     first.card_ref = Some("el-failed".into());
-    first.expires_at_ms = Some(T + 1 + THIRTY_MINUTES_MS);
+    first.expires_at_ms = Some(newer.wall_ms);
     storage.fail_save.store(true, Ordering::Relaxed);
     assert!(matches!(
         store.apply_browser_answer(
@@ -611,7 +621,9 @@ fn a_replacement_keeps_the_revocation_id_but_not_the_retained_timed_use() {
     let mut candidate = row(SITE, "el-first");
     candidate.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
     let requested = store.observe_website_time();
-    let deadline = requested.deadline(&requested, T).unwrap();
+    let deadline = requested
+        .deadline(&requested, T, requested.accepted_ms())
+        .unwrap();
     assert!(matches!(
         store.apply_browser_answer(
             vec![(candidate.clone(), BrowserAnswerAdmission::Insert)],
@@ -629,8 +641,9 @@ fn a_replacement_keeps_the_revocation_id_but_not_the_retained_timed_use() {
     };
     let before = store.authorize(&candidate.holder, demand.clone()).unwrap();
     wall.advance_ms(1);
+    let settled = store.observe_website_time();
     let deadline = requested
-        .deadline(&store.observe_website_time(), T + 1)
+        .deadline(&settled, T + 1, settled.accepted_ms())
         .unwrap();
     candidate.card_ref = Some("el-second".into());
     candidate.expires_at_ms = Some(T + 1 + THIRTY_MINUTES_MS);
@@ -672,7 +685,7 @@ fn apply_edit_answer(
     edit.hazards.clear();
     let now = store.now_ms();
     let time = store.observe_website_time();
-    let deadline = timed.then(|| time.deadline(&time, now).unwrap());
+    let deadline = timed.then(|| time.deadline(&time, now, time.accepted_ms()).unwrap());
     edit.expires_at_ms = deadline.as_ref().map(|deadline| deadline.wall_ms);
     store
         .apply_browser_answer_with_classification(
@@ -691,7 +704,7 @@ fn seed_browse(store: &Arc<AgentGrants>, timed: bool, hazards: Vec<HazardClass>)
     browse.hazards = hazards;
     let now = store.now_ms();
     let time = store.observe_website_time();
-    let deadline = timed.then(|| time.deadline(&time, now).unwrap());
+    let deadline = timed.then(|| time.deadline(&time, now, time.accepted_ms()).unwrap());
     browse.expires_at_ms = deadline.as_ref().map(|deadline| deadline.wall_ms);
     assert!(matches!(
         store.apply_browser_answer(
@@ -964,7 +977,7 @@ fn a_timed_answer_that_expires_during_its_save_is_written_but_never_live() {
         wall.advance_ms(1);
         let start = store.now_ms();
         let time = store.observe_website_time();
-        let deadline = timed.then(|| time.deadline(&time, start).unwrap());
+        let deadline = timed.then(|| time.deadline(&time, start, time.accepted_ms()).unwrap());
         let mut edit = old.row().clone();
         edit.card_ref = Some("el_edit".into());
         edit.max_level = MUTATE_REVERSIBLE;

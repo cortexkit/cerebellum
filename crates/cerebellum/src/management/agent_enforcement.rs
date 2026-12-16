@@ -478,8 +478,15 @@ impl ManagementPlane {
         let deadline = if always {
             None
         } else {
-            observed.before_request.deadline(&settled, start)
+            observed
+                .before_request
+                .deadline(&settled, start, record.answered_uptime_ms())
         };
+        // The elapsed reading can end the window before 30 wall minutes after
+        // the answer. The rows show the deadline the store will enforce.
+        let expiry = deadline
+            .as_ref()
+            .map_or(expiry, |deadline| Some(deadline.wall_ms()));
         let mut selected = Vec::new();
         for site in sites(pending, choice) {
             let Some(prior) = observed.sites.get(&site) else {

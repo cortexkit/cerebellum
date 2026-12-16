@@ -311,6 +311,14 @@ impl Record {
         })
     }
 
+    /// The suspend-inclusive uptime, in whole milliseconds since boot rounded
+    /// down, at which the computer that raised the card accepted its answer.
+    /// `None` when the record carries no such reading or carries one that is
+    /// not an unsigned integer. This is the only place that reads the field.
+    pub fn answered_uptime_ms(&self) -> Option<u64> {
+        self.raw.get("answered_uptime_ms")?.as_u64()
+    }
+
     pub fn is_settled(&self) -> bool {
         !matches!(self.state, CardState::Pending)
     }
