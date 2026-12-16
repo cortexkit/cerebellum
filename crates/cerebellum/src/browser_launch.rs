@@ -1780,7 +1780,8 @@ impl HandshakeProcess for cerebellum_macos::ReleasedChild {
     }
 
     fn wait_and_reap(self) -> Result<(), PlatformLaunchError> {
-        self.wait().map_err(|_| PlatformLaunchError::ProcessControl)
+        self.reap_exited()
+            .map_err(|_| PlatformLaunchError::ProcessControl)
     }
 
     fn terminate_and_reap(self) -> Result<(), PlatformLaunchError> {
