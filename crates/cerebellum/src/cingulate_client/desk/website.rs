@@ -4,13 +4,17 @@ use super::{
     lock, CardKind, CardState, ConsentDesk, RaisedCard, Record, SessionKey, UserBrowserGrant,
 };
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
-use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
+use crate::agent_grants::{
+    AgentGrant, AgentGrants, BrowserTarget, ClassificationUpgrade, ClassificationUse, GrantDemand,
+    GrantHolder, GrantSubject,
+};
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 use crate::management::BrowserGrantChoice;
 use crate::permission_cards::website_subject::{
     answer_terms, WebsiteAnswerTerms, WebsiteGrantTerms,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 mod feed;
 pub(crate) use feed::agent_answer_precedes;
@@ -222,6 +226,7 @@ struct Observation {
     intent: UserBrowserGrant,
     machine: String,
     identities: HashMap<Identity, Observed>,
+    classification_waiters: Vec<Weak<ClassificationUpgrade>>,
 }
 
 #[derive(Default)]
@@ -438,6 +443,44 @@ fn admission<'a>(
 }
 
 impl ConsentDesk {
+    /// Called while holding the session settlement lock, before waiting for a
+    /// registered offer. Each caller must have selected its own predecessor.
+    pub(crate) fn hold_website_classification(
+        &self,
+        expected: &RaisedCard,
+        store: &AgentGrants,
+        read: &Arc<ClassificationUse>,
+        action: GrantDemand,
+        cancel: crate::CancelHandle,
+    ) -> Option<Arc<ClassificationUpgrade>> {
+        let mut website = lock(&self.website);
+        let observation = website.registered.get_mut(&expected.elicitation_id)?;
+        let current = self.raised(&expected.elicitation_id)?;
+        if current != *expected || !applicable(&current) || current.lifecycle.user_browser_detached
+        {
+            return None;
+        }
+        let row = read.row();
+        if row.holder != observation.intent.holder
+            || !matches!(&action, GrantDemand::Browser { origin, .. } if *origin == observation.intent.origin)
+            || !observation
+                .identities
+                .values()
+                .any(|prior| prior.row.as_ref() == Some(row))
+        {
+            return None;
+        }
+        let pending =
+            ClassificationUpgrade::arm(read, store, &current.elicitation_id, action, cancel)?;
+        observation
+            .classification_waiters
+            .retain(|waiter| waiter.strong_count() != 0);
+        observation
+            .classification_waiters
+            .push(Arc::downgrade(&pending));
+        Some(pending)
+    }
+
     /// Only join a card raised here. A restored card may still be drained for
     /// a permanent answer, but cannot provide timing evidence to a new call.
     pub(crate) fn open_website_offer(
@@ -545,6 +588,7 @@ impl ConsentDesk {
                 },
                 machine,
                 identities,
+                classification_waiters: Vec::new(),
             },
         );
         Ok(WebsiteRaise {
@@ -726,7 +770,7 @@ impl ConsentDesk {
             }
             return Err(error);
         }
-        website.registered.remove(&current.elicitation_id);
+        let observed = website.registered.remove(&current.elicitation_id);
         let now = store.now_ms();
         if !selection.always && (deadline.is_none() || expiry.is_some_and(|expiry| expiry <= now)) {
             return Ok(false);
@@ -734,7 +778,15 @@ impl ConsentDesk {
         let result = if answered_at.is_none() {
             store.insert_legacy_browser_answer(row, now, deadline.as_ref())
         } else {
-            store.apply_browser_answer(vec![(row, admission)], answered_at, now, deadline.as_ref())
+            store.apply_browser_answer_with_classification(
+                vec![(row, admission)],
+                answered_at,
+                now,
+                deadline.as_ref(),
+                observed
+                    .as_ref()
+                    .map_or(&[], |offer| &offer.classification_waiters),
+            )
         };
         result
             .map(|result| matches!(result, BrowserAnswerWrite::Applied(_)))

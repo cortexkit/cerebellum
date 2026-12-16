@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::ability_grants::InvocationGuard;
-use crate::agent_grants::GrantUse;
+use crate::agent_grants::{ClassificationUse, GrantUse};
 #[cfg(any(windows, test))]
 use crate::computer_grants::process_approval::ProcessApprovalUse;
 use crate::CancelHandle;
@@ -14,11 +14,26 @@ use crate::CancelHandle;
 #[derive(Default)]
 pub(crate) struct CallGrants {
     active: std::sync::atomic::AtomicBool,
-    rows: Mutex<Vec<GrantUse>>,
+    rows: Mutex<Vec<TrackedGrant>>,
     invocation: Mutex<Option<Arc<InvocationGuard>>>,
     #[cfg(any(windows, test))]
     processes: Mutex<Vec<ProcessApprovalUse>>,
     changed: tokio::sync::Notify,
+}
+
+#[derive(Clone)]
+struct TrackedGrant {
+    row: GrantUse,
+    classification: Option<Arc<ClassificationUse>>,
+}
+
+impl TrackedGrant {
+    fn is_live(&self) -> bool {
+        match &self.classification {
+            Some(read) => read.is_live(),
+            None => self.row.is_live(),
+        }
+    }
 }
 
 tokio::task_local! {
@@ -33,7 +48,7 @@ impl CallGrants {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|row| row.row().id == id)
+                .any(|grant| grant.row.row().id == id)
     }
     pub(crate) fn is_live(&self) -> bool {
         self.ordinary_grants_live() && self.invocation_live()
@@ -56,7 +71,7 @@ impl CallGrants {
             }
         }
         let rows = self.rows.lock().unwrap().clone();
-        rows.iter().all(GrantUse::is_live)
+        rows.iter().all(TrackedGrant::is_live)
     }
 
     async fn invalidated(&self) {
@@ -69,8 +84,10 @@ impl CallGrants {
             let processes = self.processes.lock().unwrap().clone();
             let checks = async {
                 let mut waiting = tokio::task::JoinSet::new();
-                for row in rows {
-                    waiting.spawn(async move { row.invalidated().await });
+                for grant in rows {
+                    waiting.spawn(async move {
+                        grant.row.invalidated_if(|| grant.is_live()).await;
+                    });
                 }
                 #[cfg(any(windows, test))]
                 for process in processes {
@@ -139,6 +156,16 @@ pub(crate) fn track_process(process: &ProcessApprovalUse) {
 }
 
 pub(crate) fn track(row: &GrantUse) {
+    track_grant(row, None);
+}
+
+pub(crate) fn track_classification(row: &GrantUse) -> Option<Arc<ClassificationUse>> {
+    let read = ClassificationUse::new(row);
+    track_grant(row, read.clone());
+    read
+}
+
+fn track_grant(row: &GrantUse, classification: Option<Arc<ClassificationUse>>) {
     if let (Some(terminal), Some(id)) = (
         crate::TerminalArbiter::current(),
         row.row().elicitation_ref(),
@@ -146,7 +173,10 @@ pub(crate) fn track(row: &GrantUse) {
         terminal.track_grant_consent(id);
     }
     let _ = CALL_GRANTS.try_with(|grants| {
-        grants.rows.lock().unwrap().push(row.clone());
+        grants.rows.lock().unwrap().push(TrackedGrant {
+            row: row.clone(),
+            classification,
+        });
         row.register(grants);
         grants.changed.notify_waiters();
         if let Some(terminal) = crate::TerminalArbiter::current() {

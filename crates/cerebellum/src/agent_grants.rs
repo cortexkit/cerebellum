@@ -9,6 +9,7 @@ mod enforcement;
 mod legacy;
 mod storage;
 mod website_lease;
+pub(crate) use enforcement::classification::{ClassificationUpgrade, ClassificationUse};
 pub use enforcement::{GrantDemand, GrantUse};
 #[cfg(test)]
 pub(crate) use website_lease::TestWebsiteClock;
@@ -540,10 +541,22 @@ impl AgentGrants {
     fn publish(
         &self,
         state: &mut GrantState,
+        next: AgentGrantStoreState,
+        now_ms: u64,
+        written: &[String],
+        deadline: Option<&WebsiteDeadline>,
+    ) -> Result<(), AgentGrantStoreError> {
+        self.publish_with_classification(state, next, now_ms, written, deadline, &[])
+    }
+
+    fn publish_with_classification(
+        &self,
+        state: &mut GrantState,
         mut next: AgentGrantStoreState,
         now_ms: u64,
         written: &[String],
         deadline: Option<&WebsiteDeadline>,
+        waiting: &[std::sync::Weak<ClassificationUpgrade>],
     ) -> Result<(), AgentGrantStoreError> {
         state.websites.expire_wall(now_ms);
         next.grants.retain(|row| row.unexpired(now_ms));
@@ -551,12 +564,21 @@ impl AgentGrants {
         // Publish only after the durable write succeeds, so a failed mutation
         // neither changes enforcement nor marks a legacy projection migrated.
         self.storage.save(&next)?;
+        let ready = enforcement::classification::prepare(
+            self,
+            state,
+            &next.grants,
+            written,
+            deadline,
+            waiting,
+        );
         state.websites.publish(
             &next.grants,
             written,
             deadline,
             self.machine_uuid.as_deref(),
         );
+        enforcement::classification::publish(&mut state.websites, &next.grants, ready);
         state.stored = Ok(next);
         self.changed
             .send_modify(|version| *version = version.wrapping_add(1));

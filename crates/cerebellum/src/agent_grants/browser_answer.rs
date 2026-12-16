@@ -1,10 +1,11 @@
 //! Apply the rows from one browser answer without ordering them by delivery.
 
 use super::{
-    lock, upsert_row, AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder,
-    GrantSubject, WebsiteDeadline,
+    lock, upsert_row, AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget,
+    ClassificationUpgrade, GrantHolder, GrantSubject, WebsiteDeadline,
 };
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
+use std::sync::Weak;
 
 /// Evidence for writing one identity. The caller must establish that an
 /// answer can mint an absent row: absence alone can't distinguish a new grant
@@ -66,10 +67,27 @@ impl AgentGrants {
         now_ms: u64,
         deadline: Option<&WebsiteDeadline>,
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
+        self.apply_browser_answer_with_classification(
+            candidates,
+            answered_at_ms,
+            now_ms,
+            deadline,
+            &[],
+        )
+    }
+
+    pub(crate) fn apply_browser_answer_with_classification(
+        &self,
+        candidates: Vec<(AgentGrant, BrowserAnswerAdmission<'_>)>,
+        answered_at_ms: Option<u64>,
+        now_ms: u64,
+        deadline: Option<&WebsiteDeadline>,
+        waiting: &[Weak<ClassificationUpgrade>],
+    ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
         let Some(answered_at_ms) = answered_at_ms else {
             return Ok(BrowserAnswerWrite::NotApplied);
         };
-        self.publish_browser_answer(candidates, answered_at_ms, now_ms, deadline)
+        self.publish_browser_answer(candidates, answered_at_ms, now_ms, deadline, waiting)
     }
 
     /// Old cards without an answer timestamp can still make an isolated first
@@ -86,6 +104,7 @@ impl AgentGrants {
             start,
             now_ms,
             deadline,
+            &[],
         )
     }
 
@@ -108,6 +127,7 @@ impl AgentGrants {
             raised_at_ms,
             now_ms,
             deadline,
+            &[],
         )
     }
 
@@ -117,6 +137,7 @@ impl AgentGrants {
         answered_at_ms: u64,
         now_ms: u64,
         deadline: Option<&WebsiteDeadline>,
+        waiting: &[Weak<ClassificationUpgrade>],
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
         if answered_at_ms > now_ms {
             return Ok(BrowserAnswerWrite::NotApplied);
@@ -191,7 +212,7 @@ impl AgentGrants {
         if deadline.is_some_and(|deadline| !state.websites.permits_write(self, deadline)) {
             return Ok(BrowserAnswerWrite::NotApplied);
         }
-        self.publish(&mut state, next, now_ms, &ids, deadline)?;
+        self.publish_with_classification(&mut state, next, now_ms, &ids, deadline, waiting)?;
         Ok(BrowserAnswerWrite::Applied(ids))
     }
 }

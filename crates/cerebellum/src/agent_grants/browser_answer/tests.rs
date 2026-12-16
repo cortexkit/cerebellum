@@ -1,9 +1,11 @@
 use super::*;
 use crate::agent_grants::{
     AgentGrantStorage, AgentGrantStoreState, BrowserTarget, GrantDemand, GrantHolder, GrantSubject,
-    InMemoryAgentGrantStorage, LegacyGrantSource,
+    GrantUse, InMemoryAgentGrantStorage, LegacyGrantSource,
 };
-use crate::authorization::{HazardClass, Severity, COMPOSE, MUTATE_DURABLE};
+use crate::authorization::{
+    HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE,
+};
 use crate::browser_standing_grants::ManualWallClock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -18,6 +20,7 @@ struct CountedStorage {
     inner: InMemoryAgentGrantStorage,
     saves: AtomicUsize,
     fail_save: AtomicBool,
+    suspend_on_save: std::sync::Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
 }
 
 impl AgentGrantStorage for CountedStorage {
@@ -32,7 +35,11 @@ impl AgentGrantStorage for CountedStorage {
                 detail: "test storage refused the write".into(),
             });
         }
-        self.inner.save(state)
+        self.inner.save(state)?;
+        if let Some(clock) = self.suspend_on_save.lock().unwrap().take() {
+            clock.suspend_ms(1);
+        }
+        Ok(())
     }
 }
 
@@ -617,4 +624,267 @@ fn a_replacement_keeps_the_revocation_id_but_not_the_retained_timed_use() {
     assert!(after.is_live());
     assert!(store.revoke(&after.row().id, T + 1).unwrap());
     assert!(!after.is_live());
+}
+
+fn browser_demand(tier: u8) -> GrantDemand {
+    GrantDemand::Browser {
+        target: BrowserTarget::UserBrowser,
+        origin: SITE.into(),
+        severity: Severity::new(tier, false, false),
+        hazards: Default::default(),
+    }
+}
+
+fn apply_edit_answer(
+    store: &AgentGrants,
+    previous: &AgentGrant,
+    card: &str,
+    timed: bool,
+    waiting: &[Weak<ClassificationUpgrade>],
+) -> BrowserAnswerWrite {
+    let mut edit = previous.clone();
+    edit.card_ref = Some(card.into());
+    edit.max_level = MUTATE_REVERSIBLE;
+    edit.hazards.clear();
+    let now = store.now_ms();
+    let time = store.observe_website_time();
+    let deadline = timed.then(|| time.deadline(&time, now).unwrap());
+    edit.expires_at_ms = deadline.as_ref().map(|deadline| deadline.wall_ms);
+    store
+        .apply_browser_answer_with_classification(
+            vec![(edit, prior(previous, now - 1))],
+            Some(now),
+            now,
+            deadline.as_ref(),
+            waiting,
+        )
+        .unwrap()
+}
+
+fn seed_browse(store: &Arc<AgentGrants>, timed: bool, hazards: Vec<HazardClass>) -> GrantUse {
+    let mut browse = row(SITE, "el_browse");
+    browse.max_level = COMPOSE;
+    browse.hazards = hazards;
+    let now = store.now_ms();
+    let time = store.observe_website_time();
+    let deadline = timed.then(|| time.deadline(&time, now).unwrap());
+    browse.expires_at_ms = deadline.as_ref().map(|deadline| deadline.wall_ms);
+    assert!(matches!(
+        store.apply_browser_answer(
+            vec![(browse.clone(), BrowserAnswerAdmission::Insert)],
+            Some(now),
+            now,
+            deadline.as_ref(),
+        ),
+        Ok(BrowserAnswerWrite::Applied(_))
+    ));
+    store
+        .authorize(&browse.holder, browser_demand(OBSERVE))
+        .unwrap()
+}
+
+#[test]
+fn only_armed_classification_follows_one_exact_timed_or_permanent_replacement() {
+    use crate::agent_grants::ClassificationUse;
+    for (old_timed, new_timed) in [(true, true), (true, false), (false, true)] {
+        let storage = Arc::new(CountedStorage::default());
+        let wall = Arc::new(ManualWallClock::at(T));
+        let store = Arc::new(open(&storage).with_clock(wall.clone()));
+        let old = seed_browse(&store, old_timed, vec![]);
+        let read = ClassificationUse::new(&old).unwrap();
+        let late = ClassificationUse::new(&old).unwrap();
+        let pending = ClassificationUpgrade::arm(
+            &read,
+            &store,
+            "el_edit",
+            browser_demand(MUTATE_REVERSIBLE),
+            crate::CancelHandle::pending(),
+        )
+        .unwrap();
+        wall.advance_ms(1);
+        assert_eq!(
+            apply_edit_answer(
+                &store,
+                old.row(),
+                "el_edit",
+                new_timed,
+                &[Arc::downgrade(&pending)]
+            ),
+            BrowserAnswerWrite::Applied(vec![old.row().id.clone()])
+        );
+        assert!(read.is_live());
+        assert!(
+            !old.is_live(),
+            "the original grant does not follow the handoff"
+        );
+        assert!(
+            !late.is_live(),
+            "the other caller did not arm before settlement"
+        );
+        assert!(ClassificationUpgrade::arm(
+            &late,
+            &store,
+            "el_edit",
+            browser_demand(MUTATE_REVERSIBLE),
+            crate::CancelHandle::pending(),
+        )
+        .is_none());
+        let used = store
+            .authorize(&old.row().holder, browser_demand(MUTATE_REVERSIBLE))
+            .unwrap();
+        assert_eq!(used.row().card_ref.as_deref(), Some("el_edit"));
+        assert_eq!(
+            used.row().expires_at_ms,
+            new_timed.then_some(T + 1 + THIRTY_MINUTES_MS)
+        );
+
+        wall.advance_ms(1);
+        if new_timed {
+            assert_eq!(
+                apply_edit_answer(
+                    &store,
+                    used.row(),
+                    "el_later",
+                    true,
+                    &[Arc::downgrade(&pending)]
+                ),
+                BrowserAnswerWrite::Applied(vec![old.row().id.clone()])
+            );
+        } else {
+            // Even rewriting identical permanent bytes replaces the issuance.
+            assert_eq!(
+                store.upsert(used.row().clone(), store.now_ms()).unwrap(),
+                old.row().id
+            );
+        }
+        assert!(!read.is_live(), "a handoff cannot follow a later rewrite");
+    }
+}
+
+#[test]
+fn a_same_id_answer_that_drops_form_permission_does_not_carry_classification() {
+    use crate::agent_grants::ClassificationUse;
+    let storage = Arc::new(CountedStorage::default());
+    let wall = Arc::new(ManualWallClock::at(T));
+    let store = Arc::new(open(&storage).with_clock(wall.clone()));
+    let old = seed_browse(&store, true, vec![HazardClass::CredentialFormSubmit]);
+    let read = ClassificationUse::new(&old).unwrap();
+    let pending = ClassificationUpgrade::arm(
+        &read,
+        &store,
+        "el_edit",
+        browser_demand(MUTATE_REVERSIBLE),
+        crate::CancelHandle::pending(),
+    )
+    .unwrap();
+    wall.advance_ms(1);
+    assert_eq!(
+        apply_edit_answer(
+            &store,
+            old.row(),
+            "el_edit",
+            true,
+            &[Arc::downgrade(&pending)]
+        ),
+        BrowserAnswerWrite::Applied(vec![old.row().id.clone()])
+    );
+    assert!(store
+        .authorize(&old.row().holder, browser_demand(MUTATE_REVERSIBLE))
+        .is_some());
+    assert!(
+        !read.is_live(),
+        "the replacement narrowed the old form permission"
+    );
+}
+
+#[test]
+fn a_predecessor_that_expires_during_the_durable_save_cannot_hand_off() {
+    use crate::agent_grants::{ClassificationUse, TestWebsiteClock};
+    let storage = Arc::new(CountedStorage::default());
+    let wall = Arc::new(ManualWallClock::at(T));
+    let uptime = TestWebsiteClock::new();
+    let store = Arc::new(
+        open(&storage)
+            .with_clock(wall.clone())
+            .with_lease_clock(uptime.clone()),
+    );
+    let old = seed_browse(&store, true, vec![]);
+    let read = ClassificationUse::new(&old).unwrap();
+    wall.advance_ms(1);
+    uptime.suspend_ms(THIRTY_MINUTES_MS - 1);
+    let pending = ClassificationUpgrade::arm(
+        &read,
+        &store,
+        "el_edit",
+        browser_demand(MUTATE_REVERSIBLE),
+        crate::CancelHandle::pending(),
+    )
+    .unwrap();
+    assert!(read.is_live());
+
+    *storage.suspend_on_save.lock().unwrap() = Some(uptime);
+    assert_eq!(
+        apply_edit_answer(
+            &store,
+            old.row(),
+            "el_edit",
+            true,
+            &[Arc::downgrade(&pending)]
+        ),
+        BrowserAnswerWrite::Applied(vec![old.row().id.clone()])
+    );
+    assert!(store
+        .authorize(&old.row().holder, browser_demand(MUTATE_REVERSIBLE))
+        .is_some());
+    assert!(
+        !read.is_live(),
+        "the predecessor's suspend-inclusive deadline elapsed before publication"
+    );
+}
+
+#[tokio::test]
+async fn revocation_after_publish_before_the_watcher_rearms_closes_the_commit_gate() {
+    use crate::grant_enforcement::{self, commit_current};
+    let storage = Arc::new(CountedStorage::default());
+    let wall = Arc::new(ManualWallClock::at(T));
+    let store = Arc::new(open(&storage).with_clock(wall.clone()));
+    let old = seed_browse(&store, true, vec![]);
+    let cancel = crate::CancelHandle::pending();
+    grant_enforcement::scope(cancel.clone(), async {
+        let read = grant_enforcement::track_classification(&old).unwrap();
+        // Let the watcher get to the old issuance first.
+        tokio::task::yield_now().await;
+        let pending = ClassificationUpgrade::arm(
+            &read,
+            &store,
+            "el_edit",
+            browser_demand(MUTATE_REVERSIBLE),
+            cancel.clone(),
+        )
+        .unwrap();
+        wall.advance_ms(1);
+        assert!(matches!(
+            apply_edit_answer(
+                &store,
+                old.row(),
+                "el_edit",
+                true,
+                &[Arc::downgrade(&pending)]
+            ),
+            BrowserAnswerWrite::Applied(_)
+        ));
+        let edit = store
+            .authorize(&old.row().holder, browser_demand(MUTATE_REVERSIBLE))
+            .unwrap();
+        grant_enforcement::track(&edit);
+        assert!(commit_current());
+        // No await since publication: the watcher cannot have re-armed yet.
+        assert!(store.revoke(&edit.row().id, store.now_ms()).unwrap());
+        assert!(!cancel.is_cancelled());
+        assert!(!commit_current());
+        tokio::time::timeout(std::time::Duration::from_secs(2), cancel.cancelled())
+            .await
+            .unwrap();
+    })
+    .await;
 }
