@@ -1949,6 +1949,22 @@ async fn fresh_desk_and_store_drop_timed_approvals_and_late_answers_but_keep_alw
         assert_eq!(always.expires_at_ms, None);
         let receipt = desk.raised("el_always").unwrap();
         assert!(receipt.applied && receipt.lifecycle.user_browser_grant.is_some());
+        // All three cards were answered. Only the late answer to the timed
+        // offer never took effect. Losing a lease does not rewrite its history.
+        use crate::cingulate_client::desk::WebsiteEffect;
+        let saved = saved_registry(&restarted);
+        let effect = |id: &str| {
+            let card = saved.iter().find(|card| card.elicitation_id == id).unwrap();
+            assert!(card.applied && card.lifecycle.answered, "{id}");
+            card.lifecycle.website_effect.clone()
+        };
+        for id in ["el_timed", "el_always"] {
+            assert!(
+                matches!(effect(id), Some(WebsiteEffect::Applied(_))),
+                "{id}"
+            );
+        }
+        assert_eq!(effect("el_late"), Some(WebsiteEffect::NotApplied));
         let (refused, cards) = restarted.snapshot(1, &tab, "deny").await;
         assert_eq!(refused["reason"], "consent_declined", "{refused}");
         assert_eq!(cards.len(), 1);
