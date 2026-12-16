@@ -67,7 +67,14 @@ pub(super) struct WebsiteLeases {
 
 impl WebsiteLeases {
     pub(super) fn sample(&mut self, store: &AgentGrants) -> WebsiteTime {
-        let uptime_ns = store.lease_clock().suspend_inclusive_now().as_nanos();
+        let Some(clock) = store.lease_clock.as_deref() else {
+            return WebsiteTime {
+                wall_ms: store.now_ms(),
+                uptime_ns: 0,
+                epoch: None,
+            };
+        };
+        let uptime_ns = clock.suspend_inclusive_now().as_nanos();
         let wall_ms = store.now_ms();
         let valid = wall_ms != 0 && uptime_ns != 0;
         let continuous = self

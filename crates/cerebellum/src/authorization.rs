@@ -1512,7 +1512,8 @@ mod tests {
         let holder = GrantHolder::Head {
             agent_id: "agent".into(),
         };
-        let rows = Arc::new(AgentGrants::in_memory(Some("device".into())));
+        let rows =
+            Arc::new(AgentGrants::in_memory(Some("device".into())).with_test_website_clock());
         let mut row = AgentGrant {
             id: String::new(),
             holder: holder.clone(),

@@ -183,7 +183,9 @@ impl GrantUse {
             let current = {
                 let mut state = lock(&store.state);
                 let now = store.now_ms();
-                state.websites.refresh(store, now);
+                if self.inner.issuance.is_some() {
+                    state.websites.refresh(store, now);
+                }
                 state.stored.as_ref().ok().and_then(|stored| {
                     stored
                         .grants
@@ -206,7 +208,9 @@ impl GrantUse {
             }
             let mut state = lock(&store.state);
             let now = store.now_ms();
-            state.websites.refresh(store, now);
+            if self.inner.issuance.is_some() {
+                state.websites.refresh(store, now);
+            }
             let Ok(stored) = state.stored.as_ref() else {
                 return false;
             };
@@ -407,13 +411,18 @@ impl AgentGrants {
         demand: &GrantDemand,
         eligible: impl Fn(&AgentGrant) -> bool,
     ) -> Option<super::LiveGrant> {
+        let target = match demand {
+            GrantDemand::Browser { target, .. } => Some(*target),
+            GrantDemand::App { .. } | GrantDemand::Takeover => None,
+        };
         let rows = self
-            .live_grants(Some(holder.agent_id()), self.now_ms())
+            .live_grants(self.now_ms(), |row| {
+                row.holder == *holder && row.browser_target == target
+            })
             .ok()?;
         rows.into_iter()
             .filter(|(row, _)| {
-                row.holder == *holder
-                    && eligible(row)
+                eligible(row)
                     && (row.temporary_website()
                         || row.is_usable(self.now_ms(), self.machine_uuid.as_deref()))
                     && demand.covers(row)

@@ -173,7 +173,11 @@ fn rows(store: &AgentGrants) -> Vec<AgentGrant> {
 pub(super) fn store_at(time: u64) -> (Arc<AgentGrants>, Arc<ManualWallClock>) {
     let clock = Arc::new(ManualWallClock::at(time));
     (
-        Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone())),
+        Arc::new(
+            AgentGrants::in_memory(Some("test-machine".into()))
+                .with_clock(clock.clone())
+                .with_test_website_clock(),
+        ),
         clock,
     )
 }
@@ -684,7 +688,8 @@ async fn fresh_desk_and_store_drop_timed_approvals_and_late_answers_but_keep_alw
         let open = || {
             Arc::new(
                 AgentGrants::open(storage.clone(), &Empty, Some("test-machine".into()))
-                    .with_clock(clock.clone()),
+                    .with_clock(clock.clone())
+                    .with_test_website_clock(),
             )
         };
         let store = open();
@@ -1345,7 +1350,8 @@ async fn a_failed_row_write_leaves_a_consumed_receipt_and_replay_cannot_dispatch
     let storage = Arc::new(FailFirstWrite::default());
     let store = Arc::new(
         AgentGrants::open(storage.clone(), &*storage, Some("test-machine".into()))
-            .with_clock(Arc::new(ManualWallClock::at(T + 1))),
+            .with_clock(Arc::new(ManualWallClock::at(T + 1)))
+            .with_test_website_clock(),
     );
     let card = saved_card("el_writer", ORIGIN, WebsiteAccessOffer::Full, &[SITE]);
     let first = detach_offers(&store, &[card], None).await;

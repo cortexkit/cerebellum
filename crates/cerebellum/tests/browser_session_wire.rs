@@ -1590,8 +1590,7 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
         ..RecordingLauncher::default()
     });
     let clock = Arc::new(ManualWallClock::at(100));
-    let grants =
-        Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone()));
+    let grants = AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone());
     let mut planes = permission_support::planes_with_grants(
         Arc::new(HealthState::new()),
         Some(config()),

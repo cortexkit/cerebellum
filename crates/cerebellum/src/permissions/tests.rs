@@ -158,7 +158,9 @@ fn fixture(
         .unwrap();
     let clock = Arc::new(Clock(AtomicU64::new(NOW)));
     let store = Arc::new(
-        AgentGrants::open(backend.clone(), &Empty, Some(MACHINE.into())).with_clock(clock.clone()),
+        AgentGrants::open(backend.clone(), &Empty, Some(MACHINE.into()))
+            .with_clock(clock.clone())
+            .with_test_website_clock(),
     );
     // The listing and revoke tests exercise permissions issued by the running
     // service. Issue the temporary website fixtures here with their fixed IDs.

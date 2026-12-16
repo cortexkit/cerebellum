@@ -21,7 +21,11 @@ fn worker(scope_ref: &str) -> GrantHolder {
 fn store() -> (Arc<AgentGrants>, Arc<ManualWallClock>) {
     let clock = Arc::new(ManualWallClock::at(100));
     (
-        Arc::new(AgentGrants::in_memory(Some("machine".into())).with_clock(clock.clone())),
+        Arc::new(
+            AgentGrants::in_memory(Some("machine".into()))
+                .with_clock(clock.clone())
+                .with_test_website_clock(),
+        ),
         clock,
     )
 }

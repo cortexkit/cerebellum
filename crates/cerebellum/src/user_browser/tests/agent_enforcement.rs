@@ -3,7 +3,7 @@ use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, G
 use crate::authorization::OBSERVE;
 
 fn store() -> Arc<AgentGrants> {
-    Arc::new(AgentGrants::in_memory(Some("test-machine".into())))
+    Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_test_website_clock())
 }
 fn seed(store: &Arc<AgentGrants>, target: BrowserTarget, subject: GrantSubject) -> String {
     seed_level(store, target, subject, 3)

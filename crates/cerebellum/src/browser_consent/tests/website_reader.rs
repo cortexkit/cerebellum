@@ -477,7 +477,8 @@ async fn rollback_asked_ahead_has_no_grant_when_the_memory_record_is_lost() {
                 fixture.grant_storage.as_ref(),
                 Some("machine-test".into()),
             )
-            .with_clock(fixture.clock.clone()),
+            .with_clock(fixture.clock.clone())
+            .with_test_website_clock(),
         );
         fixture.planes.management = Arc::new(
             ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
