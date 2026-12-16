@@ -1272,6 +1272,8 @@ mod growth_tests {
     /// retire them without making historical privacy queries answer public.
     #[tokio::test]
     async fn audit_worker_head_growth_reaches_the_cap_and_then_fails_closed() {
+        const EIGHT_MIB: u64 = 8 * 1024 * 1024;
+        assert_eq!(MAX_BYTES, EIGHT_MIB);
         let scratch = Scratch(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../target/scratch/private-content-growth-{}-{}",
             std::process::id(),
@@ -1297,44 +1299,79 @@ mod growth_tests {
         let retention = delivery::retention(&stamp);
         assert_eq!(retention, Retention::Head);
 
-        for by_epoch in [false, true] {
-            let count = if by_epoch { 100_000 } else { 100 };
-            let mut failures = None;
-            for worker in 0..count {
-                if by_epoch {
-                    stamp.scope_epoch = worker;
-                } else {
-                    stamp.scope_ref = format!("worker:agent-0123456789abcdef:task-{worker:032x}");
-                }
-                failures = store.record_exact(
-                    &SessionKey::from_stamp(&stamp).unwrap(),
-                    retention,
-                    &[Source::SignedInSite],
-                    1,
-                    Some("agent"),
-                );
-            }
-            let failures = failures.unwrap();
-            if by_epoch {
-                let before = fs::read(&path).unwrap();
-                let error = store.persist(failures, 1).unwrap_err();
-                assert_eq!(error.to_string(), "private-content marks exceed size limit");
-                assert!(!store.write(failures, 1).await);
-                assert_eq!(fs::read(&path).unwrap(), before);
-            } else {
-                assert!(store.write(failures, 1).await);
-                assert_eq!(
-                    store.answer_exact_at(&stamp, 1)["sources"],
-                    json!(["signed_in_site"])
-                );
-            }
+        let record = |stamp: &ScopeStamp| {
+            store.record_exact(
+                &SessionKey::from_stamp(stamp).unwrap(),
+                retention,
+                &[Source::SignedInSite],
+                1,
+                Some("agent"),
+            )
+        };
+        let worker_ref = |worker| format!("worker:agent-0123456789abcdef:task-{worker:032x}");
+        let mut failures = None;
+        for worker in 0..100 {
+            stamp.scope_ref = worker_ref(worker);
+            failures = record(&stamp);
         }
+        assert!(store.write(failures.unwrap(), 1).await);
+        let mut probe = stamp.clone();
+        for worker in 0..100 {
+            probe.scope_ref = worker_ref(worker);
+            assert_eq!(
+                store.answer_exact_at(&probe, 1)["sources"],
+                json!(["signed_in_site"]),
+                "worker {worker}"
+            );
+        }
+        let original = stamp.clone();
+        let original_size = fs::metadata(&path).unwrap().len();
+
+        // Reusing an opaque ref does not bound its permanent history: each
+        // epoch adds a row. Measure one row on disk, then use equally wide
+        // epoch numbers so the next row after the last fitting one overflows.
+        let first = 100_000;
+        stamp.scope_epoch = first;
+        assert!(store.write(record(&stamp).unwrap(), 1).await);
+        let size = fs::metadata(&path).unwrap().len();
+        assert!(size > original_size);
+        let row_bytes = size - original_size;
+        let remaining = (EIGHT_MIB - size) / row_bytes;
+        assert!(remaining > 0);
+        let over_limit = first + remaining + 1;
+        assert!(over_limit < 1_000_000);
+        for epoch in first + 1..over_limit {
+            stamp.scope_epoch = epoch;
+            failures = record(&stamp);
+        }
+        assert!(store.write(failures.unwrap(), 1).await);
+        let before = fs::read(&path).unwrap();
+        assert_eq!(before.len() as u64, size + remaining * row_bytes);
+        assert!(before.len() as u64 <= EIGHT_MIB);
+        assert!(before.len() as u64 + row_bytes > EIGHT_MIB);
         let later = 1 + RETENTION_MS * 3;
+        for retained in [&original, &stamp] {
+            assert_eq!(
+                store.answer_exact_at(retained, later)["sources"],
+                json!(["signed_in_site"])
+            );
+        }
+        stamp.scope_epoch = over_limit;
+        assert_eq!(store.answer_exact_at(&stamp, later)["sources"], json!([]));
+        let floor = scratch.0.join("format-floor.json");
+        let prior_floor = fs::read(&floor).unwrap();
+        let failures = record(&stamp).unwrap();
+        let error = store.persist(failures, 1).unwrap_err();
+        assert_eq!(error.to_string(), "private-content marks exceed size limit");
+        assert!(!store.write(failures, 1).await);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(floor).unwrap(), prior_floor);
+        assert_eq!(store.health(), "unreadable");
         let answer = store.answer(&["unmarked"], later);
         assert_eq!(answer["private_content"], true);
         assert_eq!(answer["sources"], serde_json::to_value(SOURCES).unwrap());
         let state = store.state.lock().unwrap();
-        assert_eq!(state.document.sessions.heads.len(), 100_099);
+        assert_eq!(state.document.sessions.heads.len() as u64, 102 + remaining);
         assert!(state.document.sessions.runs.is_empty());
         assert!(state.write_failed);
     }

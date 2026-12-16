@@ -8,6 +8,7 @@ use subc_protocol::{Principal, RouteTarget};
 use test_support::HANG_GUARD;
 
 const FIXTURE_AGENT: &str = "fixture-agent";
+const DAY: u64 = 24 * 60 * 60 * 1000;
 
 #[path = "private_content_recorder.rs"]
 mod recorder;
@@ -1370,6 +1371,14 @@ async fn repeat_marks_write_only_when_new_or_an_hour_old() {
                     .await;
                 assert_eq!(writes.load(Ordering::SeqCst), 6 + i);
             }
+            assert_eq!(scratch.document()["version"], 4);
+            assert_eq!(
+                cerebellum_core::format_floor::read_floors(
+                    &scratch.path().with_file_name("format-floor.json")
+                )
+                .unwrap()["private-content-marks"],
+                4
+            );
         }
         assert_eq!(reloaded.health(), "loaded");
     }
@@ -1631,7 +1640,7 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
         let good = std::fs::read(scratch.path()).unwrap();
         std::fs::write(scratch.path(), b"not json").unwrap();
         planes.private_content = Arc::new(durable_store(scratch.path()));
-        std::fs::write(scratch.path(), &good).unwrap();
+        assert_eq!(planes.private_content.health(), "unreadable");
         reply(
             &planes,
             &scoped("later", ScopeKind::Head),
@@ -1639,6 +1648,17 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
             json!({"state_text":"app"}),
         )
         .await;
+        assert_eq!(std::fs::read(scratch.path()).unwrap(), b"not json");
+        assert_eq!(planes.private_content.health(), "unreadable");
+        std::fs::write(scratch.path(), &good).unwrap();
+        // An unrelated write triggers recovery without delivering the pending
+        // mark again. The merge must keep both it and the recovered rows.
+        assert!(
+            planes
+                .private_content
+                .import_agent("repair-agent", &[Source::SignedInSite].into())
+                .await
+        );
         assert_eq!(planes.private_content.health(), "loaded");
         assert_eq!(
             query(&planes, "unmarked-live").await["private_content"],
@@ -1656,9 +1676,9 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
             query(&planes, "later").await["sources"],
             json!(["desktop_app"])
         );
-        assert_eq!(scratch.document()["version"], version);
+        let document = scratch.document();
+        assert_eq!(document["version"], version);
         if version == 4 {
-            let document = scratch.document();
             assert_eq!(document["heads"], json!({}));
             let later = &document["sessions"][1];
             assert_eq!(later["owner"], "prefrontal");
@@ -1671,17 +1691,54 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
                 query_scopes(&planes, &next_epoch, None).await["private_content"],
                 false
             );
+        } else {
+            assert_eq!(
+                document["heads"]["later"]["desktop_app"]["agent_id"],
+                FIXTURE_AGENT
+            );
+            assert!(document.get("sessions").is_none());
         }
         planes.private_content.shut_down_cleanly();
-        planes.private_content = Arc::new(durable_store(scratch.path()));
+        let start = wall_clock_ms();
+        planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), start));
+        // The earlier failed write keeps the running marker even after repair.
+        assert_eq!(query(&planes, "later").await["sources"], json!(ALL_SOURCES));
+        let reopened = &planes.private_content;
+        let after = start + DAY;
+        let later_sources = if version == 4 {
+            json!(["desktop_app"])
+        } else {
+            json!(ALL_SOURCES)
+        };
         assert_eq!(
-            query(&planes, "later").await["sources"],
+            reopened.answer_exact_at(&head_stamp("later", FIXTURE_AGENT), after)["sources"],
+            later_sources
+        );
+        assert_eq!(
+            reopened.answer_exact_at(&head_stamp("earlier", FIXTURE_AGENT), after)["sources"],
             if version == 4 {
-                json!(["desktop_app"])
+                json!(["person_browser"])
             } else {
                 json!(ALL_SOURCES)
             }
         );
+        let mut next_epoch = head_stamp("later", FIXTURE_AGENT);
+        next_epoch.scope_epoch += 1;
+        assert_eq!(
+            reopened.answer_exact_at(&next_epoch, after)["sources"],
+            if version == 4 {
+                json!([])
+            } else {
+                json!(ALL_SOURCES)
+            }
+        );
+        assert_eq!(
+            reopened.answer_exact_at(&head_stamp("unmarked-live", FIXTURE_AGENT), after)["sources"],
+            json!([])
+        );
+        reopened.shut_down_cleanly_at(after);
+        planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), after));
+        assert_eq!(query(&planes, "later").await["sources"], later_sources);
     }
 }
 
@@ -2303,7 +2360,11 @@ async fn a_failed_write_still_answers_marked_after_a_restart() {
     // A directory where the floor file goes makes every write fail.
     std::fs::create_dir_all(scratch.0.join("private-content/format-floor.json")).unwrap();
     let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
-    planes.private_content = Arc::new(durable_store(scratch.path()));
+    let at = wall_clock_ms();
+    let mut store = PrivateContent::open_at(scratch.path(), at);
+    store.set_write_deadline(HANG_GUARD);
+    store.set_delivery_clock(Arc::new(std::sync::atomic::AtomicU64::new(at)));
+    planes.private_content = Arc::new(store);
     reply(
         &planes,
         &scoped("delivered", ScopeKind::Head),
@@ -2312,44 +2373,89 @@ async fn a_failed_write_still_answers_marked_after_a_restart() {
     )
     .await;
     assert!(!scratch.path().exists());
-    planes.private_content.shut_down_cleanly();
+    assert_eq!(planes.private_content.health(), "unreadable");
+    assert_eq!(
+        query(&planes, "unrelated").await["sources"],
+        json!(ALL_SOURCES)
+    );
+    planes.private_content.shut_down_cleanly_at(at);
     assert!(marker(&scratch).exists(), "a failed write keeps the marker");
-    planes.private_content = Arc::new(durable_store(scratch.path()));
+    // The failed mark never reached disk. Discovery, not the age of the
+    // failed write, sets the successor's minimum fail-closed window.
+    let start = at + 2 * DAY;
+    planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), start));
     assert_eq!(
         query(&planes, "delivered").await["sources"],
         json!(ALL_SOURCES)
     );
-    assert_eq!(planes.private_content.health(), "unclean_shutdown");
+    let restarted = &planes.private_content;
+    assert_eq!(restarted.health(), "unclean_shutdown");
+    for reference in ["delivered", "unrelated"] {
+        let stamp = head_stamp(reference, FIXTURE_AGENT);
+        for now in [start, start + DAY - 1] {
+            assert_eq!(
+                restarted.answer_exact_at(&stamp, now)["sources"],
+                json!(ALL_SOURCES)
+            );
+        }
+        assert_eq!(
+            restarted.answer_exact_at(&stamp, start + DAY)["sources"],
+            json!([])
+        );
+    }
 }
 
 /// A process that ends without its shutdown teardown may have delivered marks
 /// it never wrote, so the next start answers everything marked for a day.
 #[tokio::test]
 async fn a_crash_after_successful_writes_still_answers_marked() {
-    let scratch = Scratch::new();
-    let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
-    planes.private_content = Arc::new(durable_store(scratch.path()));
-    reply(
-        &planes,
-        &scoped("written", ScopeKind::Head),
-        ReplyPlane::PersonBrowser,
-        json!({"state_text":"private page"}),
-    )
-    .await;
-    assert!(scratch.path().exists());
-    assert!(marker(&scratch).exists());
-    // No shutdown: the process died.
-    planes.private_content = Arc::new(durable_store(scratch.path()));
-    assert_eq!(
-        query(&planes, "unmarked-live").await["sources"],
-        json!(ALL_SOURCES)
-    );
-    let day_later = wall_clock_ms() + 24 * 60 * 60 * 1000 + 1;
-    assert_eq!(
-        planes.private_content.answer(&["unknown"], day_later)["private_content"],
-        false,
-        "the window ends a day after the dead process's marker was found"
-    );
+    for version in [3, 4] {
+        let scratch = Scratch::new();
+        if version == 4 {
+            scratch.seed_v4();
+        }
+        let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
+        planes.private_content = Arc::new(durable_store(scratch.path()));
+        reply(
+            &planes,
+            &scoped("written", ScopeKind::Head),
+            ReplyPlane::PersonBrowser,
+            json!({"state_text":"private page"}),
+        )
+        .await;
+        assert_eq!(scratch.document()["version"], version);
+        assert!(marker(&scratch).exists());
+        // No shutdown: the process died.
+        let start = wall_clock_ms() + 2 * DAY;
+        planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), start));
+        assert_eq!(
+            query(&planes, "unmarked-live").await["sources"],
+            json!(ALL_SOURCES)
+        );
+        let restarted = &planes.private_content;
+        let written = head_stamp("written", FIXTURE_AGENT);
+        let unrelated = head_stamp("unmarked-live", FIXTURE_AGENT);
+        for stamp in [&written, &unrelated] {
+            for now in [start, start + DAY - 1] {
+                assert_eq!(
+                    restarted.answer_exact_at(stamp, now)["sources"],
+                    json!(ALL_SOURCES)
+                );
+            }
+        }
+        assert_eq!(
+            restarted.answer_exact_at(&unrelated, start + DAY)["sources"],
+            json!([])
+        );
+        assert_eq!(
+            restarted.answer_exact_at(&written, start + DAY)["sources"],
+            if version == 4 {
+                json!(["person_browser"])
+            } else {
+                json!(ALL_SOURCES)
+            }
+        );
+    }
 }
 
 /// The module's shutdown teardown removes the marker when every mark reached
