@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
 
 /// Send `browser.open_grant` with exactly `params`, allow the question, and
-/// wait until the grant is minted. Returns the reply with the minted ceiling.
+/// wait until the grant is minted. Return the original waiting reply.
 pub(super) async fn open_grant_and_allow(planes: &Planes, corr: u64, params: Value) -> Value {
     open_grant(planes, corr, params, None).await
 }
@@ -61,12 +61,14 @@ async fn open_grant(
     .await
     .expect("the grant request and its question complete");
     assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+    let ask_id = reply["ask_id"].as_str().expect("the pending request id");
+    assert!(!ask_id.is_empty() && reply.get("severity_ceiling").is_none());
     tokio::time::timeout(HANG_GUARD, async {
         while !store
             .live_rows(None, store.now_ms())
             .unwrap()
             .iter()
-            .any(|row| row.card_ref.as_deref() == reply["ask_id"].as_str())
+            .any(|row| row.card_ref.as_deref() == Some(ask_id))
         {
             tokio::task::yield_now().await;
         }
@@ -74,4 +76,17 @@ async fn open_grant(
     .await
     .expect("the affirmative answer mints a grant");
     reply
+}
+
+/// The level of the grant minted by the answer to the question `ask_id`.
+/// The pending reply itself never states the level the person was offered.
+pub(super) fn minted_level(planes: &Planes, ask_id: &str) -> Value {
+    let store = planes.management.agent_grants();
+    let row = store
+        .live_rows(None, store.now_ms())
+        .unwrap()
+        .into_iter()
+        .find(|row| row.card_ref.as_deref() == Some(ask_id))
+        .expect("the answered question minted a grant");
+    json!(row.max_level)
 }
