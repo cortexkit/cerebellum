@@ -297,7 +297,7 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
-The guarded keyboard contract requires `extension_revision:27` on `attached`.
+Guarded input requires `extension_revision:28` on `attached`.
 A guarded `Input.insertText` or key-down includes the intended node as
 `params.focusBackendNodeId` in its verified frame scope. A key-down
 must be followed by its matching key-up in that scope. The extension strips the
@@ -533,10 +533,18 @@ debugger attaches. The extension closes it before checking a frame's first
 paint for mouse or key input, then opens a new one immediately before dispatch.
 It also closes the current window for a focus probe, the focus preparation
 paint wait, a pending download observation or a navigation settle wait.
-Detaching closes any window still open. An event at the start is inside; one
-at the end is outside. There is no grace period. The sentinel uses event times
-and bounded sequence history, not message arrival times. Missing history stops
-input. Outside a window, even a click identical to the last agent click counts.
+Detaching closes any window still open. There is no grace period. Even a click
+identical to the last agent click counts outside the window. Missing history
+stops input.
+
+Each frame and the extension worker have separate clocks. Every direct sample
+places the frame's reading between the worker's request and reply. The worker
+intersects these bounds for that observer, allowing for timer rounding. It
+discounts an event only if its entire possible time range falls within one
+action window, including the start but not the end. Ambiguous events count as
+the person's input. Notifications carry bounded event history; their arrival
+times never set the bounds. A new document, a back-forward cache restore or
+contradictory samples invalidate the previous baseline.
 
 After a press, a refusal can still require a matching release. That release can
 trigger the page's click handler. A refusal with `input_dispatched: true` does
