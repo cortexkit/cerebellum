@@ -932,6 +932,17 @@ const ALL_OPTIONS: [&str; 5] = [
 // The card and its answers
 // ---------------------------------------------------------------------------
 
+// Approval times have millisecond precision. Align the paused clock before
+// checking exact deadlines so no fractional millisecond is charged to delivery.
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+fn pause_at_millisecond(planes: &Planes) {
+    use cerebellum_core::clock::MonotonicClock;
+    let clock = planes.lease_clock();
+    clock.pause_for_test();
+    let fraction = clock.suspend_inclusive_now().as_nanos() % 1_000_000;
+    clock.advance_for_test(Duration::from_nanos(1_000_000 - fraction));
+}
+
 /// Each offered answer writes exactly its named row; an unoffered answer writes none.
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
@@ -943,6 +954,7 @@ async fn each_answered_option_mints_exactly_its_row() {
         .enumerate()
     {
         let mut fixture = Fixture::new();
+        pause_at_millisecond(&fixture.planes);
         let route = fixture
             .route(Session::primary("conversation-mapping", AGENT).asking())
             .await;
@@ -1384,6 +1396,7 @@ async fn a_standing_row_never_covers_a_hazard_it_does_not_list() {
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn the_thirty_minute_all_sites_row_expires() {
     let mut fixture = Fixture::new();
+    pause_at_millisecond(&fixture.planes);
     let asking = fixture
         .route(Session::primary("c-short", AGENT).asking())
         .await;
@@ -1398,15 +1411,25 @@ async fn the_thirty_minute_all_sites_row_expires() {
         .await;
     assert_authorized(&reply, "the answered navigation");
 
+    fixture.clock.advance_ms(ALL_SITES_SHORT_GRANT_MS - 1);
+    fixture
+        .planes
+        .lease_clock()
+        .advance_for_test(Duration::from_millis(ALL_SITES_SHORT_GRANT_MS - 1));
+    // Opening the second browser before the jump would also trigger its
+    // 30-second idle timeout, hiding the permission boundary under test.
     let route = fixture
         .route(Session::primary("c-short-later", AGENT))
         .await;
-    fixture.clock.advance_ms(ALL_SITES_SHORT_GRANT_MS - 1);
     assert_authorized(
         &fixture.navigate(&route, "https://example.org/").await,
         "one millisecond before expiry",
     );
     fixture.clock.advance_ms(1);
+    fixture
+        .planes
+        .lease_clock()
+        .advance_for_test(Duration::from_millis(1));
     assert_refused(
         &fixture.navigate(&route, "https://example.org/").await,
         "at expiry",
