@@ -325,7 +325,10 @@ async fn windows_automatic_checks_deadline_and_cancellation_before_creation() {
         let hooks = AutomaticHooks {
             before_creation: Some(Arc::new({
                 let at_creation = at_creation.clone();
-                move || at_creation.store(true, Ordering::SeqCst)
+                move || {
+                    crate::windows_launch::real_browser_tests::mark("before creation");
+                    at_creation.store(true, Ordering::SeqCst);
+                }
             })),
             now: Some(Arc::new({
                 let at_creation = at_creation.clone();
@@ -356,9 +359,16 @@ async fn windows_automatic_checks_deadline_and_cancellation_before_creation() {
         assert_eq!(result.err(), Some(expected));
         assert!(at_creation.load(Ordering::SeqCst));
         assert_eq!(spawn_attempts_for_test(), before);
+        // The journal reserves the launch before entering the platform
+        // launcher. Cancellation here must retire that reservation, not skip it.
         assert_eq!(
             *trace.events.lock().unwrap(),
-            ["discovered", "custody acquired"]
+            [
+                "discovered",
+                "custody acquired",
+                "durable intent",
+                "before creation"
+            ]
         );
         let intent = journal_intent(&fixture.0, 1);
         assert!(
