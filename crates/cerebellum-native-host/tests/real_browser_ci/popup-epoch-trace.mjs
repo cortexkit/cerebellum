@@ -15,6 +15,20 @@ const append = (trace, key, value) => {
 };
 
 export const popupEpochTrace = {
+  // The renderer reads its clock while answering a request from the worker.
+  // If both clocks agree, that timestamp must fall inside the round trip.
+  sample(tabId, before, observed, after) {
+    if (click?.state.tabId !== tabId || ![before, observed, after].every(Number.isFinite)) return;
+    const bracket = click.evidence.bracket ??= { count: 0, early: 0, late: 0, min_to_observer_ms: null, min_from_observer_ms: null };
+    const to = offset(observed, before);
+    const from = offset(after, observed);
+    bracket.count++;
+    if (to < 0) bracket.early++;
+    if (from < 0) bracket.late++;
+    bracket.min_to_observer_ms = Math.min(bracket.min_to_observer_ms ?? Infinity, to);
+    bracket.min_from_observer_ms = Math.min(bracket.min_from_observer_ms ?? Infinity, from);
+  },
+
   begin(state, now) {
     const [press, release, wait, ...rest] = state.plan.commands;
     if (!state.plan.navigation_guard || rest.length || (wait && wait.method !== "Extension.wait")

@@ -5,6 +5,26 @@ import { route, setup } from "./harness.mjs";
 
 const policy = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 1 }, fail_closed_on_cancel: true, guard_popups: true };
 
+test("the renderer's reply timestamp lies between send and receive only on a common clock", () => {
+  const state = { tabId: 7, plan: { navigation_guard: policy, commands: ["mousePressed", "mouseReleased"].map(type => ({ method: "Input.dispatchMouseEvent", params: { type } })) } };
+  popupEpochTrace.begin(state, () => 1);
+  popupEpochTrace.sample(8, 11, 0, 12);
+  popupEpochTrace.sample(7, 11, 11, 12);
+  popupEpochTrace.sample(7, 14, 14.5, 14.5);
+  popupEpochTrace.sample(7, 16, 15.75, 16.25);
+  popupEpochTrace.sample(7, 20, 21, 20.25);
+  assert.deepEqual(globalThis.__ckFixturePopupEvidence.at(-1).bracket, {
+    count: 4, early: 1, late: 1, min_to_observer_ms: -0.25, min_from_observer_ms: -0.75,
+  });
+});
+
+function withoutBracket(state) {
+  const { bracket, ...rest } = popupEpochTrace.report(state);
+  assert.ok(bracket.count > 0);
+  assert.deepEqual([bracket.early, bracket.late], [0, 0]);
+  return rest;
+}
+
 async function clickPlan(t) {
   const f = await setup();
   let now = 1000;
@@ -50,7 +70,7 @@ test("pre-release epoch refusal records a counted press and a covered cleanup cl
     reason: "interaction_epoch_changed",
     detail: { remedy: "read again", input_dispatched: true, download_observation: "not_enabled" },
   });
-  assert.deepEqual(popupEpochTrace.report(state), {
+  assert.deepEqual(withoutBracket(state), {
     refused: { phase: "release", stage: "command_sample", cause: "input.pointerdown.main", group_checks: 0, at_ms: 1 },
     dispatches: [{ code: "press", at_ms: 0 }, { code: "cleanup_release", at_ms: 1 }],
     events: [
@@ -99,7 +119,7 @@ test("membership hint churn reports its stage without inventing an interaction e
     };
   });
   await assert.rejects(f.agent.execute(state), { reason: "interaction_epoch_changed" });
-  assert.deepEqual(popupEpochTrace.report(state), {
+  assert.deepEqual(withoutBracket(state), {
     refused: { phase: "release", stage: "group_hint_recheck", cause: "membership_hint", group_checks: 2, at_ms: 0 },
     dispatches: [{ code: "press", at_ms: 0 }, { code: "cleanup_release", at_ms: 0 }],
     events: [],

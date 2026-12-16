@@ -971,6 +971,12 @@ def instrument_popup_epochs(extension):
 
     epochs = extension / "epochs.mjs"
     source = epochs.read_text(encoding="utf-8")
+    source = replace_fixture_anchor(source, 'let observation;\n      try { observation = await request(); }', '''let observation;
+      try {
+        const before = this.now();
+        observation = await request();
+        if (frame.frameId === 0) popupEpochTrace.sample(tabId, before, observation?.observedAt, this.now());
+      }''')
     outside = "if (!record.actions.some(action => event.at >= action.start && (action.end === null || event.at < action.end))) {"
     source = replace_fixture_anchor(source, outside,
         'const covered = record.actions.some(action => event.at >= action.start && (action.end === null || event.at < action.end));\n'
