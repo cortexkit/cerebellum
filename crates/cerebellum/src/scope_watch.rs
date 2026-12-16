@@ -78,6 +78,12 @@ const BROKER_RESYNC_FIRST_PAUSE: Duration = Duration::from_millis(100);
 /// synced yet.
 const BROKER_RESYNC_MAX_PAUSE: Duration = Duration::from_secs(1);
 
+/// The time kept back before the end of a broker scope check for one last
+/// question, when the next pause would leave less than this for it. The
+/// daemon answers from memory, so this is ample for an answer; without it a
+/// check could give up a whole pause before its end.
+const BROKER_RESYNC_FINAL_PROBE: Duration = Duration::from_millis(50);
+
 /// The most module control requests outstanding at once. A module that cannot
 /// get an answer should not pile up questions without bound; one past this is
 /// treated as unanswered.
@@ -792,9 +798,12 @@ impl ScopeRevocation {
     /// `not_live` until that owner syncs again. That answer alone is asked
     /// about again, after a pause that doubles from 100 ms up to 1 s, until
     /// `deadline` or [`BROKER_RESYNC_WAIT_LIMIT`] after this call began,
-    /// whichever comes first. No question starts at or after that end, and
-    /// each waits only for what remains of it. Any other answer, an error or
-    /// no answer settles the call at once.
+    /// whichever comes first. When the next pause would leave less than
+    /// [`BROKER_RESYNC_FINAL_PROBE`] before that end, one last question is
+    /// asked that long before it instead; if even that cannot fit, the call
+    /// waits out the end and refuses. No question starts at or after the end,
+    /// and each waits only for what remains of it. Any other answer, an error
+    /// or no answer settles the call at once.
     pub(crate) async fn describe_broker_scope(
         &self,
         key: &ScopeKey,
@@ -829,10 +838,18 @@ impl ScopeRevocation {
                 self.fence_broker_answer(key, answer.as_ref());
                 return live_stamp(reply, key, crate::wall_clock_ms());
             }
-            let resume = tokio::time::Instant::now() + pause;
-            if resume >= end {
+            let now = tokio::time::Instant::now();
+            let final_probe = end.checked_sub(BROKER_RESYNC_FINAL_PROBE);
+            let resume = if now + pause <= final_probe.unwrap_or(now) {
+                now + pause
+            } else if let Some(final_probe) = final_probe.filter(|at| *at > now) {
+                final_probe
+            } else {
+                // Not even a last question fits: hold the read until its end,
+                // as an owner still syncing would, then refuse it.
+                tokio::time::sleep_until(end).await;
                 return None;
-            }
+            };
             tokio::time::sleep_until(resume).await;
             pause = (pause * 2).min(BROKER_RESYNC_MAX_PAUSE);
         }
@@ -1551,11 +1568,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_owner_that_syncs_after_the_last_full_pause_is_caught_by_the_final_question() {
+        let (scopes, _writer, mut sent) = connected();
+        let key = capture_key("prefrontal", "head", 0);
+        let live = described("live", Some(0), true, true, Some(&authorized(&key)));
+        // The owner syncs at 800 ms: every question before then reads it as
+        // unsynced. The next full pause after 700 ms would end past the
+        // 900 ms budget, so the last question is asked 50 ms before it.
+        let (result, asked, returned) = broker_describe(
+            &scopes,
+            &mut sent,
+            &key,
+            Some(Duration::from_millis(900)),
+            |n| Some(if n < 4 { unsynced() } else { live.clone() }),
+        )
+        .await;
+        assert!(result.is_some());
+        assert_eq!(asked, millis(&[0, 100, 300, 700, 850]));
+        assert_eq!(returned, Duration::from_millis(850));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_owner_that_never_syncs_is_refused_within_the_resync_limit() {
-        // Pauses of 100, 200, 400 and 800 ms, then 1 s each; a question that
-        // would start at or after 45 s is never asked.
+        // Pauses of 100, 200, 400 and 800 ms, then 1 s each, and one last
+        // question 50 ms before 45 s when the next pause would not fit.
         let mut expected = millis(&[0, 100, 300, 700, 1_500]);
         expected.extend((2..45).map(|second| Duration::from_millis(second * 1_000 + 500)));
+        expected.push(Duration::from_millis(44_950));
         // An inbound deadline later than the limit does not extend it.
         for deadline in [None, Some(Duration::from_secs(60))] {
             let (scopes, _writer, mut sent) = connected();
@@ -1563,9 +1602,10 @@ mod tests {
             let (result, asked, returned) =
                 broker_describe(&scopes, &mut sent, &key, deadline, |_| Some(unsynced())).await;
             assert!(result.is_none());
-            assert_eq!(asked.len(), 48, "{deadline:?}");
+            assert_eq!(asked.len(), 49, "{deadline:?}");
             assert_eq!(asked, expected, "{deadline:?}");
-            assert_eq!(returned, Duration::from_millis(44_500), "{deadline:?}");
+            // The refusal waits out the limit rather than giving up early.
+            assert_eq!(returned, Duration::from_secs(45), "{deadline:?}");
         }
     }
 
@@ -1574,19 +1614,38 @@ mod tests {
         let (scopes, _writer, mut sent) = connected();
         let key = capture_key("prefrontal", "head", 3);
         let end = Some(Duration::from_millis(900));
-        // The next question would start at 1.5 s, past the end.
+        // After the final question at 850 ms nothing more fits: the call
+        // waits out the end, asking nothing more.
         let (result, asked, returned) =
             broker_describe(&scopes, &mut sent, &key, end, |_| Some(unsynced())).await;
         assert!(result.is_none());
-        assert_eq!(asked, millis(&[0, 100, 300, 700]));
-        assert_eq!(returned, Duration::from_millis(700));
-        // A question left unanswered waits only for what remains of the end,
-        // not a fresh describe timeout.
-        let (result, asked, returned) =
-            broker_describe(&scopes, &mut sent, &key, end, |n| (n < 3).then(unsynced)).await;
-        assert!(result.is_none());
-        assert_eq!(asked, millis(&[0, 100, 300, 700]));
+        assert_eq!(asked, millis(&[0, 100, 300, 700, 850]));
         assert_eq!(returned, Duration::from_millis(900));
+        // A question left unanswered waits only for what remains of the end,
+        // not a fresh describe timeout: a full one at 700 ms, the final one
+        // at 850 ms.
+        for answered in [3, 4] {
+            let (result, asked, returned) = broker_describe(&scopes, &mut sent, &key, end, |n| {
+                (n < answered).then(unsynced)
+            })
+            .await;
+            assert!(result.is_none());
+            assert_eq!(asked, millis(&[0, 100, 300, 700, 850][..=answered]));
+            assert_eq!(returned, Duration::from_millis(900));
+        }
+        // With too little time for even the final question, the call still
+        // holds until its end and asks nothing more.
+        let (result, asked, returned) = broker_describe(
+            &scopes,
+            &mut sent,
+            &key,
+            Some(Duration::from_millis(30)),
+            |_| Some(unsynced()),
+        )
+        .await;
+        assert!(result.is_none());
+        assert_eq!(asked, millis(&[0]));
+        assert_eq!(returned, Duration::from_millis(30));
     }
 
     #[tokio::test(start_paused = true)]
