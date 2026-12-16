@@ -103,9 +103,12 @@ pub(crate) mod website_subject {
     use crate::website_access::{all_public_offer, InvalidFrozenWebsiteOffer};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
+    use sha2::{Digest, Sha256};
 
     const OFFER: &str = ":website_access_v1=";
     const DEVICE_CHECK: &str = ":require_presence=true";
+    /// Separates the per-choice scope digests from every other SHA-256 use.
+    const CHOICE_SCOPE_CONTEXT: &[u8] = b"cerebellum website_access_v1 choice_scope\0";
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -119,6 +122,12 @@ pub(crate) mod website_subject {
     struct FrozenOffer {
         grant_ids: Vec<String>,
         site: WebsiteGrantTerms,
+        /// One digest per entry of `grant_ids`, in the same order, binding
+        /// that choice to the subjects it grants for each named origin. It is
+        /// required, so a reader that predates it refuses the whole offer, and
+        /// a reader whose domain rules have since changed cannot save a named
+        /// Always scope other than the one the card showed.
+        scopes: Vec<String>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -137,12 +146,28 @@ pub(crate) mod website_subject {
         site: WebsiteGrantTerms,
         device_check: bool,
     ) -> Result<String, InvalidFrozenWebsiteOffer> {
-        if !subject_tail(base)?.is_empty() {
+        let (origins, tail) = subject_tail(base)?;
+        if !tail.is_empty() {
             return Err(InvalidFrozenWebsiteOffer);
         }
         all_public_offer(site.severity, &site.hazards, &grant_ids)?;
-        let payload = serde_json::to_string(&FrozenOffer { grant_ids, site })
-            .map_err(|_| InvalidFrozenWebsiteOffer)?;
+        let scopes = grant_ids
+            .iter()
+            .map(|id| {
+                let choice = choice_of(id).ok_or(InvalidFrozenWebsiteOffer)?;
+                Ok(choice_scope(
+                    choice,
+                    &origins,
+                    &crate::browser_standing_grants::domain_scope,
+                ))
+            })
+            .collect::<Result<_, _>>()?;
+        let payload = serde_json::to_string(&FrozenOffer {
+            grant_ids,
+            site,
+            scopes,
+        })
+        .map_err(|_| InvalidFrozenWebsiteOffer)?;
         Ok(format!(
             "{base}{OFFER}{payload}{}",
             if device_check { DEVICE_CHECK } else { "" }
@@ -159,10 +184,32 @@ pub(crate) mod website_subject {
         choice: BrowserGrantChoice,
         retained_site: WebsiteGrantTerms,
     ) -> Result<WebsiteAnswerTerms, InvalidFrozenWebsiteOffer> {
+        answer_terms_under(
+            subject,
+            grant_ids,
+            choice,
+            retained_site,
+            &crate::browser_standing_grants::domain_scope,
+        )
+    }
+
+    /// [`answer_terms`] with the rule that scopes a named Always answer: the
+    /// registrable domain it returns for an origin, or `None` for the exact
+    /// origin. Selecting an answer uses today's rule. To ask whether an answer
+    /// that was already consumed proved one particular scope, pass a rule that
+    /// returns that scope; the bound digest decides, so a legacy subject,
+    /// which binds nothing, is never evidence for an alternative rule.
+    pub(crate) fn answer_terms_under(
+        subject: &str,
+        grant_ids: &[String],
+        choice: BrowserGrantChoice,
+        retained_site: WebsiteGrantTerms,
+        always_rule: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<WebsiteAnswerTerms, InvalidFrozenWebsiteOffer> {
         if !grant_ids.iter().any(|id| id == choice.option_id()) {
             return Err(InvalidFrozenWebsiteOffer);
         }
-        let tail = subject_tail(subject)?;
+        let (origins, tail) = subject_tail(subject)?;
         let tail = tail.strip_suffix(DEVICE_CHECK).unwrap_or(tail);
         let Some(payload) = tail.strip_prefix(OFFER) else {
             if let Some(demand) = tail.strip_prefix(":demand=") {
@@ -186,11 +233,28 @@ pub(crate) mod website_subject {
             serde_json::from_str(payload).map_err(|_| InvalidFrozenWebsiteOffer)?;
         if frozen.grant_ids != grant_ids
             || frozen.site != retained_site
+            || frozen.scopes.len() != grant_ids.len()
             || serde_json::to_string(&frozen).as_deref().ok() != Some(payload)
         {
             return Err(InvalidFrozenWebsiteOffer);
         }
         let public = all_public_offer(frozen.site.severity, &frozen.site.hazards, grant_ids)?;
+        for (id, bound) in grant_ids.iter().zip(&frozen.scopes) {
+            let offered = choice_of(id).ok_or(InvalidFrozenWebsiteOffer)?;
+            let well_formed = bound.len() == 64
+                && bound
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+            // Timed and public scopes never depend on domain rules, so they
+            // must always match. Only the named Always scope does: check it
+            // when it is the answer being read, so a changed domain rule
+            // refuses that answer (a fresh request asks again) and leaves the
+            // card's other choices usable.
+            let checked = offered != BrowserGrantChoice::OriginAlways || offered == choice;
+            if !well_formed || (checked && *bound != choice_scope(offered, &origins, always_rule)) {
+                return Err(InvalidFrozenWebsiteOffer);
+            }
+        }
         let terms = if choice.all_sites() {
             let public = public.ok_or(InvalidFrozenWebsiteOffer)?;
             WebsiteGrantTerms {
@@ -203,7 +267,93 @@ pub(crate) mod website_subject {
         Ok(WebsiteAnswerTerms::Frozen(terms))
     }
 
-    fn subject_tail(subject: &str) -> Result<&str, InvalidFrozenWebsiteOffer> {
+    fn choice_of(id: &str) -> Option<BrowserGrantChoice> {
+        use BrowserGrantChoice::*;
+        [
+            SiteThirtyMinutes,
+            OriginAlways,
+            AllSitesThirtyMinutes,
+            AllSitesAlways,
+        ]
+        .into_iter()
+        .find(|choice| choice.option_id() == id)
+    }
+
+    /// The digest binding one choice to what it grants each named origin:
+    /// the exact origin for the timed site choice, all public sites for the
+    /// public choices, and for the named Always choice the domain
+    /// `always_rule` returns or else the exact origin. Both browsers' writers
+    /// save those subjects with the same rule.
+    fn choice_scope(
+        choice: BrowserGrantChoice,
+        origins: &[String],
+        always_rule: &dyn Fn(&str) -> Option<String>,
+    ) -> String {
+        scope_digest(
+            choice,
+            origins.iter().map(|origin| {
+                let origin = origin.as_str();
+                match choice {
+                    BrowserGrantChoice::SiteThirtyMinutes => (origin, "origin", origin.to_owned()),
+                    BrowserGrantChoice::OriginAlways => match always_rule(origin) {
+                        Some(domain) => (origin, "domain", domain),
+                        None => (origin, "origin", origin.to_owned()),
+                    },
+                    BrowserGrantChoice::AllSitesThirtyMinutes
+                    | BrowserGrantChoice::AllSitesAlways => (origin, "all_sites", String::new()),
+                }
+            }),
+        )
+    }
+
+    /// SHA-256 over the choice id and the sorted, deduplicated (origin, scope
+    /// kind, scope value) triples. Every field is length-prefixed so no two
+    /// distinct bindings share an input.
+    fn scope_digest<'a>(
+        choice: BrowserGrantChoice,
+        triples: impl Iterator<Item = (&'a str, &'static str, String)>,
+    ) -> String {
+        let triples: BTreeSet<_> = triples.collect();
+        let mut hasher = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        };
+        field(CHOICE_SCOPE_CONTEXT);
+        field(choice.option_id().as_bytes());
+        field(&(triples.len() as u64).to_be_bytes());
+        for (origin, kind, value) in &triples {
+            field(origin.as_bytes());
+            field(kind.as_bytes());
+            field(value.as_bytes());
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// The digest a service would bind for `choice` if its rules gave each
+    /// origin's named Always answer the listed domain (`None`: the exact
+    /// origin). The domain is ignored for the other choices.
+    #[cfg(test)]
+    pub(crate) fn choice_scope_for(
+        choice: BrowserGrantChoice,
+        mapping: &[(&str, Option<&str>)],
+    ) -> String {
+        let origins: Vec<String> = mapping.iter().map(|(origin, _)| (*origin).into()).collect();
+        choice_scope(choice, &origins, &|origin| {
+            mapping
+                .iter()
+                .find(|(named, _)| *named == origin)
+                .and_then(|(_, domain)| domain.map(str::to_owned))
+        })
+    }
+
+    /// Split a subject into the origins named by its JSON prefix and the text
+    /// after that prefix.
+    fn subject_tail(subject: &str) -> Result<(Vec<String>, &str), InvalidFrozenWebsiteOffer> {
         // A delimiter inside a conversation key or origin is part of the JSON
         // string, not an offer suffix. Start at the end of the JSON value.
         let mut prefix = serde_json::Deserializer::from_str(subject).into_iter::<Vec<Value>>();
@@ -211,13 +361,18 @@ pub(crate) mod website_subject {
             .next()
             .and_then(Result::ok)
             .ok_or(InvalidFrozenWebsiteOffer)?;
-        match parts.as_slice() {
-            [family, Value::String(_), Value::Array(origins)]
-                if family == "website" && origins.iter().all(Value::is_string) => {}
-            [family, Value::String(_)] if family == "user_browser_site" => {}
+        let origins = match parts.as_slice() {
+            [family, Value::String(_), Value::Array(origins)] if family == "website" => origins
+                .iter()
+                .map(|origin| origin.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(InvalidFrozenWebsiteOffer)?,
+            [family, Value::String(origin)] if family == "user_browser_site" => {
+                vec![origin.clone()]
+            }
             _ => return Err(InvalidFrozenWebsiteOffer),
-        }
-        Ok(&subject[prefix.byte_offset()..])
+        };
+        Ok((origins, &subject[prefix.byte_offset()..]))
     }
 
     #[cfg(test)]
@@ -249,7 +404,9 @@ pub(crate) mod website_subject {
         fn browse_fixture_uses_the_same_ceiling_for_site_and_public() {
             let fixture = concat!(
                 r#"["user_browser_site","https://example.com"]:website_access_v1="#,
-                r#"{"grant_ids":["allow_all_sites_30m","allow_30m"],"site":{"severity":{"tier":2,"credential":false,"financial":false},"hazards":[]}}"#,
+                r#"{"grant_ids":["allow_all_sites_30m","allow_30m"],"site":{"severity":{"tier":2,"credential":false,"financial":false},"hazards":[]},"#,
+                r#""scopes":["32796cdd47e743c481045e870fab1297e155977aa19fc2265f2c4df67bfb5453","#,
+                r#""398bfbd3721251bcbb98b58d39bf25c8382858add445bd4877b0ce5eb010e285"]}"#,
                 ":require_presence=true",
             );
             let offered = ids(&[PUBLIC, SITE]);
@@ -263,6 +420,17 @@ pub(crate) mod website_subject {
                     answer_terms(fixture, &offered, choice, browse.clone()),
                     Ok(WebsiteAnswerTerms::Frozen(browse.clone())),
                 );
+            }
+            // The same offer without its scope binding, the shape a reader
+            // that predates the binding accepts: no choice is readable here,
+            // temporary ones included.
+            let unbound = concat!(
+                r#"["user_browser_site","https://example.com"]:website_access_v1="#,
+                r#"{"grant_ids":["allow_all_sites_30m","allow_30m"],"site":{"severity":{"tier":2,"credential":false,"financial":false},"hazards":[]}}"#,
+                ":require_presence=true",
+            );
+            for choice in [SITE, PUBLIC] {
+                assert!(answer_terms(unbound, &offered, choice, browse.clone()).is_err());
             }
         }
 
@@ -325,6 +493,148 @@ pub(crate) mod website_subject {
             );
             assert!(
                 answer_terms(&subject, &offered, SITE, terms(WebsiteAccessOffer::Full)).is_err()
+            );
+        }
+
+        const ALWAYS: BrowserGrantChoice = BrowserGrantChoice::OriginAlways;
+        const PUBLIC_ALWAYS: BrowserGrantChoice = BrowserGrantChoice::AllSitesAlways;
+        const EXAMPLE: &str = "https://example.com";
+
+        fn scopes(subject: &str) -> Vec<String> {
+            let (_, tail) = subject_tail(subject).unwrap();
+            let payload = tail.strip_prefix(OFFER).unwrap();
+            let payload = payload.strip_suffix(DEVICE_CHECK).unwrap_or(payload);
+            serde_json::from_str::<FrozenOffer>(payload).unwrap().scopes
+        }
+
+        #[test]
+        fn every_choice_binds_its_subjects_in_card_order() {
+            let browse = terms(WebsiteAccessOffer::Browse);
+            let offered = ids(&[PUBLIC, SITE, ALWAYS, PUBLIC_ALWAYS]);
+            for base in [CHROME, AGENT] {
+                let subject = encode(base, offered.clone(), browse.clone(), false).unwrap();
+                assert_eq!(
+                    scopes(&subject),
+                    [
+                        choice_scope_for(PUBLIC, &[(EXAMPLE, None)]),
+                        choice_scope_for(SITE, &[(EXAMPLE, None)]),
+                        choice_scope_for(ALWAYS, &[(EXAMPLE, Some("example.com"))]),
+                        choice_scope_for(PUBLIC_ALWAYS, &[(EXAMPLE, None)]),
+                    ],
+                    "{base}"
+                );
+                // A swapped, repeated, missing, extra or re-cased digest is
+                // refused for every choice, even when the selected choice's
+                // own digest is still in its place.
+                let bound = scopes(&subject);
+                let swapped = subject
+                    .replace(&bound[0], "swap")
+                    .replace(&bound[1], &bound[0])
+                    .replace("swap", &bound[1]);
+                let repeated = subject.replace(&bound[3], &bound[1]);
+                let missing = subject.replace(&format!(",\"{}\"", bound[3]), "");
+                let extra = subject.replace(&bound[3], &format!("{}\",\"{}", bound[3], bound[3]));
+                let upper = subject.replace(&bound[1], &bound[1].to_uppercase());
+                for broken in [swapped, repeated, missing, extra, upper] {
+                    assert_ne!(broken, subject);
+                    for choice in [PUBLIC, SITE, ALWAYS, PUBLIC_ALWAYS] {
+                        assert!(
+                            answer_terms(&broken, &offered, choice, browse.clone()).is_err(),
+                            "{broken} {choice:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_changed_named_scope_refuses_only_the_named_always_answer() {
+            let browse = terms(WebsiteAccessOffer::Browse);
+            let offered = ids(&[SITE, ALWAYS, PUBLIC_ALWAYS]);
+            for base in [CHROME, AGENT] {
+                let subject = encode(base, offered.clone(), browse.clone(), true).unwrap();
+                for choice in [SITE, ALWAYS, PUBLIC_ALWAYS] {
+                    assert_eq!(
+                        answer_terms(&subject, &offered, choice, browse.clone()),
+                        Ok(WebsiteAnswerTerms::Frozen(browse.clone())),
+                        "{base} {choice:?}"
+                    );
+                }
+                let bound = choice_scope_for(ALWAYS, &[(EXAMPLE, Some("example.com"))]);
+                let com = choice_scope_for(ALWAYS, &[(EXAMPLE, Some("com"))]);
+                // An earlier service whose rules gave the origin another
+                // scope: the named Always answer is refused, while the timed
+                // and the explicit public alternatives keep working.
+                for earlier in [com.clone(), choice_scope_for(ALWAYS, &[(EXAMPLE, None)])] {
+                    let changed = subject.replace(&bound, &earlier);
+                    assert_ne!(changed, subject);
+                    assert!(answer_terms(&changed, &offered, ALWAYS, browse.clone()).is_err());
+                    for choice in [SITE, PUBLIC_ALWAYS] {
+                        assert_eq!(
+                            answer_terms(&changed, &offered, choice, browse.clone()),
+                            Ok(WebsiteAnswerTerms::Frozen(browse.clone())),
+                        );
+                    }
+                    // The bound digest, not the caller's rule, decides which
+                    // earlier scope a consumed answer proves.
+                    let rule = |_: &str| Some("com".to_owned());
+                    assert_eq!(
+                        answer_terms_under(&changed, &offered, ALWAYS, browse.clone(), &rule)
+                            .is_ok(),
+                        earlier == com,
+                    );
+                }
+                // A legacy subject binds nothing. Callers must not treat its
+                // answer under another rule as evidence for that rule's scope.
+                let other = |_: &str| Some("other.example".to_owned());
+                assert_eq!(
+                    answer_terms_under(base, &offered, ALWAYS, browse.clone(), &other),
+                    Ok(WebsiteAnswerTerms::Legacy(browse.clone())),
+                );
+            }
+        }
+
+        #[test]
+        fn a_trailing_dot_origin_binds_its_exact_origin() {
+            let dotted = r#"["user_browser_site","https://shop.example.com."]"#;
+            let edit = terms(WebsiteAccessOffer::Edit);
+            let offered = ids(&[ALWAYS]);
+            let subject = encode(dotted, offered.clone(), edit.clone(), false).unwrap();
+            let exact = choice_scope_for(ALWAYS, &[("https://shop.example.com.", None)]);
+            assert_eq!(scopes(&subject), std::slice::from_ref(&exact));
+            assert!(answer_terms(&subject, &offered, ALWAYS, edit.clone()).is_ok());
+            // What a service that still derived the dotless domain would bind.
+            let dotless = choice_scope_for(
+                ALWAYS,
+                &[("https://shop.example.com.", Some("example.com"))],
+            );
+            let earlier = subject.replace(&exact, &dotless);
+            assert!(answer_terms(&earlier, &offered, ALWAYS, edit).is_err());
+        }
+
+        #[test]
+        fn the_scope_digest_is_ordered_and_separates_its_fields() {
+            let a = ("https://a.example.com", Some("example.com"));
+            let b = ("https://b.example.net", None);
+            assert_eq!(
+                choice_scope_for(ALWAYS, &[a, b]),
+                choice_scope_for(ALWAYS, &[b, a, b])
+            );
+            assert_ne!(
+                choice_scope_for(ALWAYS, &[a, b]),
+                choice_scope_for(SITE, &[a, b])
+            );
+            assert_ne!(
+                choice_scope_for(ALWAYS, &[("https://a.example.com", Some("example.com"))]),
+                choice_scope_for(ALWAYS, &[("https://a.example.co", Some("mexample.com"))]),
+            );
+            assert_ne!(
+                choice_scope_for(ALWAYS, &[(EXAMPLE, Some(EXAMPLE))]),
+                choice_scope_for(ALWAYS, &[(EXAMPLE, None)]),
+            );
+            assert_ne!(
+                choice_scope_for(PUBLIC, &[(EXAMPLE, None)]),
+                choice_scope_for(PUBLIC_ALWAYS, &[(EXAMPLE, None)]),
             );
         }
     }

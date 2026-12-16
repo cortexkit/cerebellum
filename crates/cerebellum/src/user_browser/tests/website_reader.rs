@@ -2338,3 +2338,181 @@ async fn a_failed_row_write_leaves_a_consumed_receipt_and_replay_cannot_dispatch
     assert_eq!(reply["reason"], "consent_declined", "{reply}");
     assert!(restarted.state.lock().unwrap().inputs.is_empty());
 }
+
+#[tokio::test]
+async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
+    for (origin, saved) in [
+        (
+            "https://shop.example.com.",
+            GrantSubject::Origin("https://shop.example.com.".into()),
+        ),
+        (
+            "https://shop.example.com",
+            GrantSubject::Domain("example.com".into()),
+        ),
+    ] {
+        let (store, _clock) = store_at(T + 2);
+        let offer = saved_card("el_always", origin, WebsiteAccessOffer::Browse, &[ALWAYS]);
+        let fixture = detach_offers(&store, &[offer], None).await;
+        drain(&fixture, vec![answer("el_always", ALWAYS, Some(T))]).await;
+        let [row] = rows(&store).try_into().unwrap();
+        assert_eq!(row.subject, saved, "{origin}");
+        assert_eq!(row.expires_at_ms, None);
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .tabs
+            .get_mut("handed")
+            .unwrap()
+            .url = format!("{origin}/");
+        let tab = fixture.claim(1).await;
+        // The page that produced the card is covered without asking again.
+        let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(snapshot["outcome"], "ok", "{origin}: {snapshot}");
+        assert!(cards.is_empty(), "{origin}");
+    }
+}
+
+/// The digest a service bound for the named Always choice on `origin` when
+/// its rules gave that origin `domain` (`None`: the exact origin).
+fn bound_always_scope(origin: &str, domain: Option<&str>) -> String {
+    crate::permission_cards::website_subject::choice_scope_for(
+        crate::management::BrowserGrantChoice::OriginAlways,
+        &[(origin, domain)],
+    )
+}
+
+#[tokio::test]
+async fn a_restored_always_offer_cannot_save_a_scope_its_card_did_not_show() {
+    for (changed, selected) in [(false, ALWAYS), (true, ALWAYS), (true, PUBLIC_ALWAYS)] {
+        let case = format!("changed={changed} {selected}");
+        let (store, clock) = store_at(T - 1);
+        let offer = saved_card(
+            "el_old",
+            ORIGIN,
+            WebsiteAccessOffer::Edit,
+            &[ALWAYS, PUBLIC_ALWAYS],
+        );
+        let mut registered = persisted_after_detach(&store, &[offer]).await;
+        let intent = registered[0].lifecycle.user_browser_grant.as_ref().unwrap();
+        // A genuine absence proof for both permanent choices.
+        assert_eq!(intent.first_insert_choices, [ALWAYS, PUBLIC_ALWAYS]);
+        if changed {
+            // The card was raised by a service whose rules scoped the named
+            // Always choice to the exact origin; today's rules would save the
+            // whole registrable domain instead.
+            let today = bound_always_scope(ORIGIN, Some("example.com"));
+            let shown = registered[0]
+                .subject
+                .replace(&today, &bound_always_scope(ORIGIN, None));
+            assert_ne!(shown, registered[0].subject);
+            registered[0].subject = shown;
+        }
+        clock.advance_ms(MINUTE);
+        let fixture = recovered(&store, &registered);
+        fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+        drain(&fixture, vec![answer("el_old", selected, Some(T))]).await;
+        let tab = fixture.claim(1).await;
+        let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+        if changed && selected == ALWAYS {
+            assert!(rows(&store).is_empty(), "{case}");
+            assert!(
+                fixture
+                    .planes
+                    .consent
+                    .raised("el_old")
+                    .is_none_or(|card| !card.applied
+                        || card.lifecycle.user_browser_grant.is_none()),
+                "{case}: an unproved answer must not become a receipt"
+            );
+            assert_eq!(snapshot["reason"], "consent_declined", "{snapshot}");
+            assert_eq!(cards.len(), 1);
+            {
+                let state = fixture.state.lock().unwrap();
+                assert!(state.inputs.is_empty() && state.captures.is_empty());
+            }
+            // A fresh request asks again, and only its own answer grants.
+            *fixture.site.clock.lock().unwrap() = Some(clock.clone());
+            let (fresh, cards) = fixture.snapshot(1, &tab, ALWAYS).await;
+            assert_eq!(fresh["outcome"], "ok", "{fresh}");
+            assert_eq!(cards.len(), 1);
+            let [row] = rows(&store).try_into().unwrap();
+            assert_eq!(row.subject, GrantSubject::Domain("example.com".into()));
+            assert_ne!(row.card_ref.as_deref(), Some("el_old"));
+        } else {
+            let [row] = rows(&store).try_into().unwrap();
+            assert_eq!(row.card_ref.as_deref(), Some("el_old"), "{case}");
+            assert_eq!(row.granted_at_ms, T);
+            assert_eq!(row.expires_at_ms, None);
+            assert_eq!(
+                row.subject,
+                if selected == ALWAYS {
+                    GrantSubject::Domain("example.com".into())
+                } else {
+                    GrantSubject::AllSites
+                },
+                "{case}"
+            );
+            assert_eq!(snapshot["outcome"], "ok", "{case}: {snapshot}");
+            assert!(cards.is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_consumed_answer_from_an_earlier_scope_rule_still_blocks_a_stale_first_insert() {
+    const DOTTED: &str = "https://www.example.com.";
+    for consumed in [false, true] {
+        let (store, clock) = store_at(T - 1);
+        let stale = saved_card("el_stale", ORIGIN, WebsiteAccessOffer::Edit, &[ALWAYS]);
+        let mut registry = persisted_after_detach(&store, &[stale]).await;
+        let intent = registered_intent(&registry, "el_stale");
+        assert_eq!(intent.first_insert_choices, [ALWAYS]);
+        if consumed {
+            // A later answer, consumed by a service that still gave the
+            // trailing-dot host the dotless domain. Its row is gone, but the
+            // answer proves the domain was approved after the stale card.
+            let mut answered =
+                saved_card("el_consumed", DOTTED, WebsiteAccessOffer::Edit, &[ALWAYS]);
+            let today = bound_always_scope(DOTTED, None);
+            let shown = answered
+                .subject
+                .replace(&today, &bound_always_scope(DOTTED, Some("example.com")));
+            assert_ne!(shown, answered.subject);
+            answered.subject = shown;
+            answered.applied = true;
+            answered.lifecycle.answered = true;
+            answered.lifecycle.answer_choice = Some(ALWAYS.into());
+            answered.lifecycle.settled_at_ms = Some(T + 1);
+            answered.lifecycle.raised_at_ms = Some(T);
+            answered.lifecycle.deferred_use = false;
+            registry.push(answered);
+        }
+        clock.advance_ms(MINUTE);
+        let fixture = recovered(&store, &registry);
+        drain(&fixture, vec![answer("el_stale", ALWAYS, Some(T))]).await;
+        let tab = fixture.claim(1).await;
+        let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+        if consumed {
+            assert!(rows(&store).is_empty());
+            assert_eq!(snapshot["reason"], "consent_declined", "{snapshot}");
+            assert_eq!(cards.len(), 1);
+            assert!(fixture.state.lock().unwrap().inputs.is_empty());
+        } else {
+            let [row] = rows(&store).try_into().unwrap();
+            assert_eq!(row.subject, GrantSubject::Domain("example.com".into()));
+            assert_eq!(row.card_ref.as_deref(), Some("el_stale"));
+            assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+            assert!(cards.is_empty());
+        }
+    }
+}
+
+fn registered_intent(cards: &[RaisedCard], id: &str) -> UserBrowserGrant {
+    cards
+        .iter()
+        .find(|card| card.elicitation_id == id)
+        .and_then(|card| card.lifecycle.user_browser_grant.clone())
+        .unwrap()
+}
