@@ -509,17 +509,25 @@ stub_workspace_checks() {
 
 mac_clippy_pipeline() (
   local fixture="$scratch/mac-fixture" calls="$scratch/mac-cargo.calls"
-  local phase log gate_status
-  parser_writer=
+  local phase log gate_status reply
+  parser_pipes_open=0 parser_release_sent=0
 
-  release_skip_parser() {
-    if [ -n "$parser_writer" ]; then
-      kill "$parser_writer" 2>/dev/null || true
-      wait "$parser_writer" 2>/dev/null || true
-      parser_writer=
+  close_parser_pipes() {
+    exec 6>&- 7>&-
+    parser_pipes_open=0
+  }
+
+  cleanup_skip_parser() {
+    if [ "$parser_pipes_open" -eq 1 ]; then
+      # On failure, a single line fits in the otherwise empty release pipe.
+      # Do not wait for a reply: the parser's own read also has a deadline.
+      if [ "$parser_release_sent" -eq 0 ]; then
+        printf 'abort\n' >&6 || true
+      fi
+      close_parser_pipes
     fi
   }
-  trap 'fail_closed_exit release_skip_parser' EXIT
+  trap 'fail_closed_exit cleanup_skip_parser' EXIT
 
   pipeline_failure() {
     printf 'mac_clippy_pipeline: %s: %s (check status %s; gate status %s)\n' \
@@ -560,10 +568,9 @@ PY
     FIXTURE_CLIPPY_STATUS="${1:-0}" ./scripts/fast-gate.sh --part mac --base HEAD >"$log" 2>&1 || gate_status=$?
   }
 
-  expect_one_cargo_call() {
-    local count
-    count="$(wc -l <"$calls")" || pipeline_failure "$?" 'count stub Cargo calls'
-    [ "$count" -eq 1 ] || pipeline_failure 1 "expected one Cargo call (metadata), got $((count))"
+  expect_metadata_only() {
+    cmp -s "$calls" - <<< 'metadata --locked --format-version 1 --no-deps' ||
+      pipeline_failure "$?" 'expected exactly one Cargo metadata call'
   }
 
   prepare_fixture_phase 'fixture setup' mac-setup
@@ -600,21 +607,21 @@ esac
 SH
     cat >>"$fixture/scripts/lib/desk-test-report.sh" <<'SH' &&
 
-# Wrap the real parser so its first invocation holds the process substitution
-# open after the gate sees EOF. Subsequent parser invocations run normally.
+# Keep the first parser alive after the gate sees EOF. Only this invocation
+# can acknowledge the release; subsequent calls only run the real parser.
 eval "fixture_$(declare -f desk_skip_lines)"
 desk_skip_lines() {
   fixture_desk_skip_lines "$@" || return
   [ ! -e "$MAC_SKIP_READY" ] || return 0
-  exec 8<"$MAC_SKIP_FIFO" || return
+  local request
   : >"$MAC_SKIP_READY" || return
   exec 1>&-
-  local status=0
-  IFS= read -r -t 60 release <&8 || status=$?
-  # A timeout bounds failures; the test must see the parser still waiting.
-  if [ "$status" -gt 128 ]; then
-    : >"${MAC_SKIP_READY}.expired"
-  fi
+  IFS= read -r -t 60 request <&6 || return
+  case "$request" in
+    release) printf 'released\n' >&7 ;;
+    abort) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 SH
     chmod +x "$fixture/bin/cargo" "$fixture/bin/uname" &&
@@ -646,17 +653,14 @@ PY
 
   prepare_fixture_phase 'Mac lint/build/test order' mac-pipeline
   printf 'changed\n' >crates/cerebellum/src/lib.rs 2>>"$log" || pipeline_failure "$?" 'plant a shared Rust edit'
-  export MAC_SKIP_FIFO="$scratch/mac-skip-release" MAC_SKIP_READY="$scratch/mac-skip-ready"
-  mkfifo "$MAC_SKIP_FIFO" 2>>"$log" || pipeline_failure "$?" 'create the skip parser release pipe'
-  # Keep the pipe writer open until the next gate has taken the same lock.
-  python3 - "$MAC_SKIP_FIFO" >>"$log" 2>&1 <<'PY' &
-import signal
-import sys
-
-with open(sys.argv[1], 'wb'):
-    signal.pause()
-PY
-  parser_writer=$!
+  export MAC_SKIP_READY="$scratch/mac-skip-ready"
+  mkfifo "$scratch/mac-skip-release" "$scratch/mac-skip-ack" 2>>"$log" ||
+    pipeline_failure "$?" 'create the skip parser handshake pipes'
+  # Reserve fds 6 and 7 for the mock gate and its parser. Neither gate helper
+  # uses them, and fd 9 remains exclusively the real Cargo target lock.
+  { exec 6<>"$scratch/mac-skip-release" 7<>"$scratch/mac-skip-ack"; } 2>>"$log" ||
+    pipeline_failure "$?" 'open the skip parser handshake pipes'
+  parser_pipes_open=1
   run_fixture_gate
   [ "$gate_status" -eq 0 ] || pipeline_failure 1 'expected the gate to pass'
   [ -f "$MAC_SKIP_READY" ] || pipeline_failure 1 'skip parser did not enter the pause'
@@ -679,10 +683,12 @@ PY
     printf 'changed\n' >crates/cerebellum-linux/src/lib.rs; } 2>>"$log" || pipeline_failure "$?" 'plant a Linux-only Rust edit'
   run_fixture_gate
   [ "$gate_status" -eq 0 ] || pipeline_failure 1 'expected the gate to pass'
-  [ ! -e "${MAC_SKIP_READY}.expired" ] || pipeline_failure 1 'skip parser stopped waiting before the next gate took the lock'
-  kill -0 "$parser_writer" 2>>"$log" || pipeline_failure "$?" 'skip parser release pipe writer exited early'
-  release_skip_parser
-  expect_one_cargo_call
+  expect_metadata_only
+  printf 'release\n' >&6 || pipeline_failure "$?" 'release the first skip parser'
+  parser_release_sent=1
+  IFS= read -r -t 5 reply <&7 || pipeline_failure "$?" 'did not receive the skip parser acknowledgement'
+  [ "$reply" = released ] || pipeline_failure 1 'unexpected skip parser acknowledgement'
+  close_parser_pipes
 
   prepare_fixture_phase 'scripts-only EXIT scan' mac-script-check
   { printf 'fixture\n' >crates/cerebellum-linux/src/lib.rs &&
@@ -690,7 +696,7 @@ PY
   run_fixture_gate
   [ "$gate_status" -eq 0 ] || pipeline_failure 1 'expected the gate to pass'
   grep -Fq 'PASS: nounset scripts fail closed on EXIT' "$log" || pipeline_failure "$?" 'missing EXIT scan pass'
-  expect_one_cargo_call
+  expect_metadata_only
 
   prepare_fixture_phase 'unguarded EXIT refusal' mac-script-refusal
   printf 'set -u\ntrap ":" EXIT\n' 2>>"$log" >scripts/new.sh || pipeline_failure "$?" 'plant an unguarded EXIT trap'
