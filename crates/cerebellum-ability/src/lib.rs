@@ -1,8 +1,9 @@
-//! Shared, host-independent contracts for read-only personal-data abilities.
+//! Shared, host-independent contracts for personal-data abilities.
 //!
 //! Source adapters supply data; this crate owns the wire shapes, validation,
 //! ordering and caps. It never opens a store or chooses permissions.
 
+pub mod app_command;
 pub mod canonical;
 pub mod caps;
 pub mod contacts;
