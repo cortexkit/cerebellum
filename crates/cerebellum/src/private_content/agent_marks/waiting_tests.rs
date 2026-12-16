@@ -390,7 +390,14 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
     use crate::private_content::format_tests::{Scratch, EMPTY_V4};
     use crate::scope_watch::ScopeKey;
 
-    for action in ["different agent", "end", "advance", "flag"] {
+    for action in [
+        "different parent agent",
+        "different child agent",
+        "end",
+        "advance",
+        "closed",
+        "flag",
+    ] {
         let scratch = Scratch::new();
         fs::write(scratch.marks(), EMPTY_V4).unwrap();
         let mut planes = Planes::new(Arc::new(HealthState::new()));
@@ -411,6 +418,7 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
                 )
                 .await;
         }
+        let before = fs::read(scratch.marks()).unwrap();
         let entorhinal = Entorhinal::with(Arc::new({
             let scope = Arc::clone(&planes.scopes);
             let routes = planes.routes.clone();
@@ -418,7 +426,7 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
             let parent = parent.clone();
             let child = child.clone();
             move |agent: String| -> Reply {
-                let (scope, routes, store, mut parent, child) = (
+                let (scope, routes, store, mut parent, mut child) = (
                     scope.clone(),
                     routes.clone(),
                     store.clone(),
@@ -427,10 +435,15 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
                 );
                 Box::pin(async move {
                     match action {
-                        "different agent" => {
+                        "different parent agent" => {
                             parent.attributes.agent_id = Some(OTHER.into());
                             scope.note_capture_epoch(&parent);
                             routes.insert(4, 1, bind_tool_scope(&parent));
+                        }
+                        "different child agent" => {
+                            child.attributes.agent_id = Some(OTHER.into());
+                            scope.note_capture_epoch(&child);
+                            routes.insert(4, 1, bind_tool_scope(&child));
                         }
                         "end" => scope.record_capture_end(&ScopeKey::from_stamp(&parent)),
                         "advance" => {
@@ -438,6 +451,7 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
                             scope.note_capture_epoch(&parent);
                             routes.insert(4, 1, bind_tool_scope(&parent));
                         }
+                        "closed" => assert!(routes.remove(3, 1).is_some()),
                         "flag" => {
                             store
                                 .mark_exact_at(
@@ -468,7 +482,8 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
             .await;
         planes.private_content.wait_for_writer().await;
         let disk = load(&scratch.marks()).unwrap().unwrap();
-        if action == "flag" {
+        assert_eq!(entorhinal.asked_about(), [AGENT]);
+        if matches!(action, "flag" | "closed") {
             assert_eq!(
                 text(&reply),
                 r#"{"private_content":true,"sources":["desktop_app"]}"#
@@ -482,6 +497,7 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
         } else {
             assert_eq!(text(&reply), ALL_SOURCES);
             assert!(disk.sessions.heads.is_empty());
+            assert_eq!(fs::read(scratch.marks()).unwrap(), before);
             assert_eq!(
                 text(
                     &planes

@@ -146,7 +146,7 @@ pub(super) fn record(
         .scopes
         .with_current_capture_epochs([&fence_key], || {
             let routes = planes.routes.inner.read().unwrap();
-            let decision_now = crate::wall_clock_ms();
+            let decision_now = store.delivery_now();
             let live = routes
                 .values()
                 .filter_map(|f| evidence(f, &parent, decision_now));
