@@ -103,7 +103,9 @@ impl LaunchState {
     ) -> Result<Self, Failure> {
         #[cfg(test)]
         super::STARTUP_RECOVERIES.with(|count| count.set(count.get() + 1));
-        let (profile_root, lifecycle) = open_profile_root(home)?;
+        let lifecycle =
+            data_root::open_for_startup_recovery(home).map_err(|_| Failure::JournalOpen)?;
+        let profile_root = hold_profile_root(&lifecycle)?;
         let journal_dir = data_root::launch_journal_dir(home);
         let writer = DurableWriter {
             journal_dir: HeldManagedRoot::open_windows(&journal_dir, true)
@@ -194,9 +196,13 @@ fn open_profile_root(home: &Path) -> Result<(HeldManagedRoot, ProfileLifecycle),
     let lifecycle = data_root::open_at_data_home(home)
         .map_err(|_| Failure::JournalOpen)?
         .ok_or(Failure::JournalOpen)?;
-    let held = HeldManagedRoot::open_windows(lifecycle.registry().root().canonical_path(), false)
-        .map_err(|_| Failure::JournalOpen)?;
+    let held = hold_profile_root(&lifecycle)?;
     Ok((held, lifecycle))
+}
+
+fn hold_profile_root(lifecycle: &ProfileLifecycle) -> Result<HeldManagedRoot, Failure> {
+    HeldManagedRoot::open_windows(lifecycle.registry().root().canonical_path(), false)
+        .map_err(|_| Failure::JournalOpen)
 }
 
 struct ScratchHome {

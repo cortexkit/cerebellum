@@ -320,6 +320,17 @@ fn block_deletion(path: &Path) -> fs::File {
 
 #[tokio::test]
 async fn windows_recovery_without_a_launcher_reconciles_old_records_and_refuses_clear() {
+    assert_windows_recovery_without_a_launcher(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a reviewed cfg with the launch-admission revision unset"]
+async fn windows_revisionless_automatic_startup_reconciles_old_records() {
+    assert!(!crate::browser_build_admits());
+    assert_windows_recovery_without_a_launcher(Some("automatic")).await;
+}
+
+async fn assert_windows_recovery_without_a_launcher(mode: Option<&str>) {
     use crate::browser_choice::{
         publish_startup_with,
         startup_tests::{startup, startup_planes},
@@ -327,87 +338,79 @@ async fn windows_recovery_without_a_launcher_reconciles_old_records_and_refuses_
     use crate::browser_launch_service::{DISCOVERY_ATTEMPTS, STARTUP_RECOVERIES};
     use crate::windows_launch::discovery::DiscoveryRoots;
 
-    let mut modes = vec![None];
-    if !crate::browser_build_admits() {
-        modes.push(Some("automatic"));
-    }
-    for mode in modes {
-        let home = cortexkit_test_support::ScratchDir::new("windows-startup-recovery");
-        let settings = startup(mode, 700);
-        let config = settings.timing.into_pathless_config();
-        let state = Arc::new(LaunchState::durable(&home, &config, None).unwrap());
-        let project = "windows-startup-test";
-        let (cleanup, sequence) = stage_finished_process(
-            &state,
-            state.lifecycle().unwrap(),
-            &accepted(project),
-            "before-upgrade",
-        );
-        let profile = cleanup.profile.directory().to_owned();
-        let supervisor = cleanup.profile.supervisor;
-        let recorded_generation =
-            BrowserProcessGeneration::from_windows_filetime(supervisor.pid, supervisor.start_time);
-        state
-            .with_journal(|journal| {
-                assert!(journal.active_launch_record(sequence).unwrap().is_some())
-            })
-            .unwrap();
-        drop(cleanup);
-        drop(state);
+    let home = cortexkit_test_support::ScratchDir::new("windows-startup-recovery");
+    let settings = startup(mode, 700);
+    let config = settings.timing.into_pathless_config();
+    let state = Arc::new(LaunchState::durable(&home, &config, None).unwrap());
+    let project = "windows-startup-test";
+    let (cleanup, sequence) = stage_finished_process(
+        &state,
+        state.lifecycle().unwrap(),
+        &accepted(project),
+        "before-upgrade",
+    );
+    let profile = cleanup.profile.directory().to_owned();
+    let supervisor = cleanup.profile.supervisor;
+    let recorded_generation =
+        BrowserProcessGeneration::from_windows_filetime(supervisor.pid, supervisor.start_time);
+    state
+        .with_journal(|journal| assert!(journal.active_launch_record(sequence).unwrap().is_some()))
+        .unwrap();
+    drop(cleanup);
+    drop(state);
 
-        let planes = startup_planes(settings.clone(), true);
-        let before = STARTUP_RECOVERIES.get();
-        let discovery = DISCOVERY_ATTEMPTS.get();
-        let mut orphan_alive = true;
-        publish_startup_with(
-            &planes,
-            settings.timing,
-            true,
-            |config, journal, registry| {
-                assert!(journal.is_durable());
-                assert_eq!(config.launch_handshake_deadline_ms, 700);
-                assert!(config.executable_path.is_none() && config.expected_identity.is_none());
-                // Stand in for a live orphan at the process boundary. Journal
-                // reconciliation and profile custody still run on the fixture root.
-                let recovered =
-                    LaunchState::durable_recovering(&home, None, |_, intent, generation| {
-                        assert_eq!(intent.launch_attempt_id, "before-upgrade");
-                        assert_eq!(generation, recorded_generation);
-                        assert!(std::mem::replace(&mut orphan_alive, false));
-                        true
-                    });
-                let service = ProductionLaunchService::new_publishing(
-                    config,
-                    registry,
-                    DiscoveryRoots::new(None, None, None),
-                    vec![],
-                    None,
-                    recovered,
-                );
-                let recovered = service.startup.as_ref().unwrap();
-                assert!(recovered.pending.is_empty());
-                recovered
-                    .with_journal(|journal| {
-                        assert!(journal.active_launch_record(sequence).unwrap().is_none())
-                    })
-                    .unwrap();
-            },
-        );
-        assert!(
-            !orphan_alive,
-            "the service must reap the recorded generation"
-        );
-        assert_eq!(STARTUP_RECOVERIES.get(), before + 1);
-        assert_eq!(DISCOVERY_ATTEMPTS.get(), discovery);
-        assert!(profile.is_dir());
-        assert!(planes.launch_service.is_none());
-        let (reply, question) = planes
-            .management
-            .open_launch_recovery_clear(project, None, true)
-            .await;
-        assert!(question.is_none());
-        assert_eq!(reply["reason"], "process_table_unreadable");
-    }
+    let planes = startup_planes(settings.clone(), true);
+    let before = STARTUP_RECOVERIES.get();
+    let discovery = DISCOVERY_ATTEMPTS.get();
+    let mut orphan_alive = true;
+    publish_startup_with(
+        &planes,
+        settings.timing,
+        true,
+        |config, journal, registry| {
+            assert!(journal.is_durable());
+            assert_eq!(config.launch_handshake_deadline_ms, 700);
+            assert!(config.executable_path.is_none() && config.expected_identity.is_none());
+            // Stand in for a live orphan at the process boundary. Journal
+            // reconciliation and profile custody still run on the fixture root.
+            let recovered =
+                LaunchState::durable_recovering(&home, None, |_, intent, generation| {
+                    assert_eq!(intent.launch_attempt_id, "before-upgrade");
+                    assert_eq!(generation, recorded_generation);
+                    assert!(std::mem::replace(&mut orphan_alive, false));
+                    true
+                });
+            let service = ProductionLaunchService::new_publishing(
+                config,
+                registry,
+                DiscoveryRoots::new(None, None, None),
+                vec![],
+                None,
+                recovered,
+            );
+            let recovered = service.startup.as_ref().unwrap();
+            assert!(recovered.pending.is_empty());
+            recovered
+                .with_journal(|journal| {
+                    assert!(journal.active_launch_record(sequence).unwrap().is_none())
+                })
+                .unwrap();
+        },
+    );
+    assert!(
+        !orphan_alive,
+        "the service must reap the recorded generation"
+    );
+    assert_eq!(STARTUP_RECOVERIES.get(), before + 1);
+    assert_eq!(DISCOVERY_ATTEMPTS.get(), discovery);
+    assert!(profile.is_dir());
+    assert!(planes.launch_service.is_none());
+    let (reply, question) = planes
+        .management
+        .open_launch_recovery_clear(project, None, true)
+        .await;
+    assert!(question.is_none());
+    assert_eq!(reply["reason"], "process_table_unreadable");
 }
 
 #[test]

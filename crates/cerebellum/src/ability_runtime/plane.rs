@@ -290,20 +290,13 @@ impl<'a> PlaneCall<'a> {
             Some(refusal) => refusal,
             None => handle_browser_control(name, arguments, self.facts, self.planes).await,
         };
+        let result = if name == crate::browser_session::BROWSER_LAUNCH {
+            crate::browser_choice::launch::explain_refusal(result, &self.planes.browser_choice)
+        } else {
+            result
+        };
         SeamOutcome::from_plane(
-            self.planes
-                .browser
-                .finish_reply(name, result)
-                .map(|result| {
-                    if name == crate::browser_session::BROWSER_LAUNCH {
-                        crate::browser_choice::launch::explain_refusal(
-                            result,
-                            &self.planes.browser_choice,
-                        )
-                    } else {
-                        result
-                    }
-                }),
+            self.planes.browser.finish_reply(name, result),
             None,
             browser::RESULT_SCHEMA_VIOLATION_CODE,
         )
