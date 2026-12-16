@@ -30,7 +30,10 @@ pub(crate) struct HeldExecutable {
 #[cfg(test)]
 impl HeldExecutable {
     pub(crate) fn for_fixture(bundle: PathBuf, budget: ResolutionBudget) -> Self {
-        let image = InstalledFile::open(&bundle).unwrap().unwrap();
+        let fixture_root = bundle.parent().unwrap();
+        let image = InstalledFile::open_with_trusted_fixture_root(&bundle, fixture_root)
+            .unwrap()
+            .unwrap();
         let identity = SystemEvidence.slice_identity(&image.path, budget).unwrap();
         Self {
             bundle,

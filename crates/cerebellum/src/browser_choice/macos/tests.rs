@@ -5,7 +5,7 @@ use crate::browser_choice::BrowserTiming;
 use std::{
     collections::BTreeSet,
     fs,
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
     sync::{Arc, Mutex},
     time::SystemTime,
 };
@@ -38,7 +38,7 @@ impl Fixture {
                     .unwrap()
                     .as_nanos()
             ));
-        fs::create_dir(&root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         Self(root)
     }
 
@@ -48,6 +48,10 @@ impl Fixture {
 
     fn home(&self) -> PathBuf {
         self.0.join("user")
+    }
+
+    fn open(&self, bundle: &Path) -> io::Result<Option<InstalledFile>> {
+        InstalledFile::open_with_trusted_fixture_root(bundle, &self.0)
     }
 
     fn bundle(applications: &Path) -> PathBuf {
@@ -95,7 +99,7 @@ struct FakeEvidence {
     home: PathBuf,
     console: Result<Option<u32>, io::ErrorKind>,
     effective: u32,
-    read_fixture_files: bool,
+    trusted_fixture_root: Option<PathBuf>,
     reading: Reading,
     calls: Arc<Mutex<Vec<Call>>>,
 }
@@ -131,8 +135,8 @@ impl BundleEvidence for FakeEvidence {
             .lock()
             .unwrap()
             .push(Call::Open(bundle.to_owned()));
-        if self.read_fixture_files {
-            InstalledFile::open(bundle)
+        if let Some(root) = &self.trusted_fixture_root {
+            InstalledFile::open_with_trusted_fixture_root(bundle, root)
         } else {
             Ok(None)
         }
@@ -210,7 +214,7 @@ async fn alternate_chrome_bundles_do_not_mask_an_unreadable_stable_bundle() {
             home: fixture.home(),
             console: Ok(Some(OWN_UID)),
             effective: OWN_UID,
-            read_fixture_files: true,
+            trusted_fixture_root: Some(fixture.0.clone()),
             reading: Reading::Approved(VERSION_A),
             calls: Arc::default(),
         };
@@ -238,7 +242,7 @@ async fn installed_bundle_selection_detection_and_preflight_share_the_same_evide
         home: fixture.home(),
         console: Ok(Some(OWN_UID)),
         effective: OWN_UID,
-        read_fixture_files: true,
+        trusted_fixture_root: Some(fixture.0.clone()),
         reading: Reading::Approved(VERSION_A),
         calls: Arc::default(),
     };
@@ -371,7 +375,7 @@ async fn creating_an_unrelated_sibling_during_verification_keeps_the_install_val
         .unwrap()
         .set_times(FileTimes::new().set_modified(UNIX_EPOCH))
         .unwrap();
-    let image = InstalledFile::open(&bundle).unwrap().unwrap();
+    let image = fixture.open(&bundle).unwrap().unwrap();
     image.unchanged().unwrap();
     fs::create_dir(fixture.0.join("sibling")).unwrap();
     assert_ne!(
@@ -388,7 +392,7 @@ async fn replacing_an_ancestor_during_verification_invalidates_the_install() {
     let applications = fixture.machine();
     let machine = applications.parent().unwrap();
     let bundle = Fixture::install(&applications);
-    let image = InstalledFile::open(&bundle).unwrap().unwrap();
+    let image = fixture.open(&bundle).unwrap().unwrap();
 
     let retired = fixture.0.join("retired");
     fs::rename(machine, &retired).unwrap();
@@ -406,14 +410,14 @@ async fn redirecting_an_ancestor_to_the_same_install_is_rejected() {
     let applications = fixture.machine();
     let machine = applications.parent().unwrap();
     let bundle = Fixture::install(&applications);
-    let image = InstalledFile::open(&bundle).unwrap().unwrap();
+    let image = fixture.open(&bundle).unwrap().unwrap();
 
     let retired = fixture.0.join("retired");
     fs::rename(machine, &retired).unwrap();
     symlink(&retired, machine).unwrap();
 
     assert!(image.unchanged().is_err());
-    assert!(InstalledFile::open(&bundle).is_err());
+    assert!(fixture.open(&bundle).is_err());
 }
 
 #[tokio::test]
@@ -422,7 +426,7 @@ async fn changing_an_ancestors_mode_during_verification_invalidates_the_install(
     let fixture = Fixture::new();
     let applications = fixture.machine();
     let bundle = Fixture::install(&applications);
-    let image = InstalledFile::open(&bundle).unwrap().unwrap();
+    let image = fixture.open(&bundle).unwrap().unwrap();
 
     let mode = fs::metadata(&applications).unwrap().permissions().mode();
     fs::set_permissions(&applications, fs::Permissions::from_mode(mode ^ 0o020)).unwrap();
@@ -431,20 +435,19 @@ async fn changing_an_ancestors_mode_during_verification_invalidates_the_install(
 }
 
 #[tokio::test]
-async fn changing_an_ancestors_owner_during_verification_invalidates_the_install() {
-    use std::os::unix::fs::MetadataExt;
-
+async fn changing_an_ancestors_owner_or_group_during_verification_invalidates_the_install() {
     let _exclusive = INSTALLATIONS.lock().await;
     let fixture = Fixture::new();
     let applications = fixture.machine();
     let bundle = Fixture::install(&applications);
-    let mut image = InstalledFile::open(&bundle).unwrap().unwrap();
-
-    // Record a different original owner without requiring privileges to chown.
-    let uid = fs::metadata(&applications).unwrap().uid();
-    image.set_recorded_ancestor_uid(&applications, uid ^ 1);
-
-    assert!(image.unchanged().is_err());
+    let metadata = fs::metadata(&applications).unwrap();
+    let (uid, gid) = (metadata.uid(), metadata.gid());
+    // Change one recorded value at a time without requiring chown privileges.
+    for (recorded_uid, recorded_gid) in [(uid ^ 1, gid), (uid, gid ^ 1)] {
+        let mut image = fixture.open(&bundle).unwrap().unwrap();
+        image.set_recorded_ancestor_owner(&applications, recorded_uid, recorded_gid);
+        assert!(image.unchanged().is_err());
+    }
 }
 
 #[tokio::test]
@@ -463,7 +466,7 @@ async fn creating_an_entry_inside_a_checked_bundle_directory_invalidates_the_ins
             .unwrap()
             .set_times(FileTimes::new().set_modified(UNIX_EPOCH))
             .unwrap();
-        let image = InstalledFile::open(&bundle).unwrap().unwrap();
+        let image = fixture.open(&bundle).unwrap().unwrap();
 
         fs::create_dir(directory.join("new-entry")).unwrap();
 
@@ -473,6 +476,58 @@ async fn creating_an_entry_inside_a_checked_bundle_directory_invalidates_the_ins
             directory.display()
         );
     }
+}
+
+#[test]
+fn ancestor_admission_requires_a_trusted_owner_and_restricted_writes() {
+    use super::installed_file::trusted_ancestor_owner_and_mode;
+
+    for (uid, gid, mode, accepted) in [
+        (0, 80, 0o775, true), // /Applications: root and admin
+        (0, 0, 0o775, true),
+        (0, 20, 0o775, false),
+        (0, 20, 0o755, true),
+        (0, 80, 0o777, false),
+        (0, 0, 0o1777, false),
+        (OWN_UID, 20, 0o755, true),
+        (OWN_UID, 20, 0o775, false),
+        (OWN_UID, 80, 0o775, false),
+        (OWN_UID, 0, 0o775, false),
+        (OTHER_UID, 20, 0o755, false),
+    ] {
+        assert_eq!(
+            trusted_ancestor_owner_and_mode(uid, gid, mode, OWN_UID),
+            accepted,
+            "owner {uid}, group {gid}, mode {mode:o}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_the_parents_of_an_explicit_private_fixture_root_bypass_admission() {
+    let _exclusive = INSTALLATIONS.lock().await;
+    let fixture = Fixture::new();
+    let shared = fixture.0.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    let private = shared.join("private");
+    fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+    let applications = private.join("Applications");
+    let bundle = Fixture::install(&applications);
+    assert!(InstalledFile::open(&bundle).is_err());
+
+    let open_fixture = || InstalledFile::open_with_trusted_fixture_root(&bundle, &private);
+    assert!(open_fixture().unwrap().is_some());
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(open_fixture().is_err());
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&applications, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(open_fixture().is_err());
+    fs::set_permissions(&applications, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let image = open_fixture().unwrap().unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1755)).unwrap();
+    assert!(image.unchanged().is_err());
 }
 
 #[test]
@@ -488,7 +543,7 @@ fn machine_miss_does_not_consult_an_unavailable_or_other_accounts_home() {
             home: PathBuf::from("/fixture/Users/console"),
             console,
             effective,
-            read_fixture_files: false,
+            trusted_fixture_root: None,
             reading: Reading::Approved(VERSION_A),
             calls: Arc::default(),
         };
