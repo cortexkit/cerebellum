@@ -1153,7 +1153,15 @@ fn module_output_report(path: &Path, wait: Duration) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured() {
-    let (mut daemon, connection) = start_live_daemon_with_browser(true, None).await;
+    let Some(home) = managed_settings::fenced_home(
+        "live_daemon_registers_the_browser_surface_when_a_browser_is_configured",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let (mut daemon, connection) = start_live_daemon_with_browser(true, Some(home)).await;
     let mut client = connect_client(&connection).await;
 
     let catalog = wait_for_cerebellum_catalog(&mut client).await;
@@ -1206,6 +1214,11 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
         12,
         "expected ten browser tools, the flat browser_use adapter, and ability_use: {registered:?}"
     );
+
+    // The catalog is static. A bind also requires the service to have
+    // accepted the managed settings, without starting Chrome.
+    managed_settings::record_phase("binding the browser route with Automatic selected");
+    let _route = open_live_route(&mut client).await;
 
     // Close the client before the daemon and module guards are dropped so the
     // daemon can release the route deterministically.
@@ -1349,23 +1362,11 @@ async fn start_live_daemon_with_browser(
     if browser {
         let config_dir = config_home.join("cortexkit");
         fs::create_dir_all(&config_dir).expect("create isolated module config directory");
-        // A missing executable provides a configured settings fixture without
-        // depending on the machine having a browser installed.
-        #[cfg(windows)]
-        let missing_browser = directory.join("nonexistent").join("Test Browser.exe");
-        #[cfg(not(windows))]
-        let missing_browser = Path::new("/nonexistent/Test Browser");
-        let expected_identity = if cfg!(all(windows, windows_agent_browser_reviewed)) {
-            json!({"windows_publisher": "Google LLC"})
-        } else {
-            json!("test.browser")
-        };
         fs::write(
             config_dir.join("cerebellum.jsonc"),
             serde_json::to_vec(&json!({
                 "browser": {
-                    "executable_path": missing_browser,
-                    "expected_identity": expected_identity,
+                    "mode": "automatic",
                     "launch_handshake_deadline_ms": 10_000,
                     "termination_grace_period_ms": 5_000,
                     "browser_idle_timeout_ms": 60_000,
