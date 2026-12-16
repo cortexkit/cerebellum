@@ -12,6 +12,7 @@ async function clocks(offset, outward = 0.3, back = 0.3) {
   f.chrome.now = () => time.worker + time.offset;
   const send = f.chrome.tabs.sendMessage;
   f.chrome.tabs.sendMessage = async (...args) => {
+    if (args[1].operation !== "sample") return send(...args);
     time.worker += time.outward;
     const sample = await send(...args);
     time.worker += time.back;
@@ -73,6 +74,101 @@ test("an uncertain edge belongs to the person, even with no measured offset", as
     f.time.worker += 10;
     f.epochs.endAction(action);
     assert.equal(await f.epochs.sample(2), epoch + 1);
+  }
+});
+
+test("an ordered press inside the rounded start tick reaches an ordinary release", async () => {
+  const f = await clocks(12, 0.2, 0.2);
+  new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const dispatch = f.chrome.debugger.sendCommand;
+  const sent = [];
+  f.chrome.debugger.sendCommand = async (...args) => {
+    const reply = await dispatch(...args);
+    if (args[1] !== "Input.dispatchMouseEvent") return reply;
+    const type = args[2].type;
+    sent.push(type);
+    if (type === "mousePressed") f.chrome.input(2, { type: "pointerdown" });
+    f.time.worker += 2;
+    return reply;
+  };
+  const reply = await f.run(f.input(epoch));
+  assert.deepEqual(sent, ["mousePressed", "mouseReleased"]);
+  assert.equal(reply.interaction_epoch, epoch);
+  const markers = f.chrome.calls.filter(call => call[0] === "sentinel" && call[2].operation === "mark");
+  assert.equal(markers.length, 1);
+  assert.deepEqual(markers[0][3], { documentId: "document-2" });
+});
+
+test("a notification delivered before close proves the upper edge even if membership checking finishes later", async () => {
+  for (const before of [true, false]) {
+    const f = await clocks(-12);
+    const epoch = await f.epochs.sample(2);
+    const action = f.epochs.beginAction(2);
+    f.time.worker += 10;
+    if (!before) f.epochs.endAction(action);
+    f.chrome.input(2, { type: "click" });
+    const pending = f.epochs.observe(f.chrome.observations.get("2:0"), { id: f.chrome.runtime.id, tab: { id: 2 }, frameId: 0 });
+    f.epochs.endAction(action);
+    await pending;
+    assert.equal(await f.epochs.sample(2), epoch + (before ? 0 : 1));
+  }
+});
+
+test("a delayed marker cannot claim earlier input and cannot authorize a later window", async () => {
+  for (const timing of ["late", "previous", "failed", "threw"]) {
+    const f = await clocks(0);
+    const epoch = await f.epochs.sample(2);
+    if (timing === "previous") {
+      const previous = f.epochs.beginAction(2, 0);
+      f.epochs.endAction(previous);
+      f.time.worker += 5;
+    }
+    const send = f.chrome.tabs.sendMessage;
+    let deliver;
+    f.chrome.tabs.sendMessage = (...args) => {
+      if (args[1].operation !== "mark") return send(...args);
+      if (timing === "threw") throw new Error("message unavailable");
+      if (timing === "failed") return Promise.reject(new Error("message unavailable"));
+      deliver = () => send(...args);
+      return Promise.resolve();
+    };
+    const action = f.epochs.beginAction(2, 0);
+    f.chrome.input(2, { type: "pointerdown" });
+    f.time.worker += 5;
+    if (timing === "late") await deliver();
+    f.epochs.endAction(action);
+    assert.equal(await f.epochs.sample(2), epoch + 1, timing);
+  }
+});
+
+test("a receipt during a second window cannot prove the first window's closing edge", async () => {
+  const f = await clocks(0);
+  const epoch = await f.epochs.sample(2);
+  const first = f.epochs.beginAction(2, 0);
+  f.time.worker += 10;
+  f.epochs.endAction(first);
+  f.chrome.input(2, { type: "click" });
+  const message = f.chrome.observations.get("2:0");
+  f.time.worker += 10;
+  const second = f.epochs.beginAction(2, 0);
+  await f.epochs.observe(message, { id: f.chrome.runtime.id, tab: { id: 2 }, frameId: 0 });
+  f.epochs.endAction(second);
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+});
+
+test("a mark cannot outlive lost coverage or replace contradictory clock bounds", async () => {
+  for (const changed of ["continuity", "clock", "restore"]) {
+    const f = await clocks(0);
+    const epoch = await f.epochs.sample(2);
+    const action = f.epochs.beginAction(2, 0);
+    if (changed === "continuity") f.epochs.record(2).continuity++;
+    if (changed === "clock") f.time.offset += 10;
+    if (changed === "restore") f.chrome.sentinels.get("2:0").event({ type: "pageshow", isTrusted: true, persisted: true });
+    f.chrome.input(2, { type: "pointerdown" });
+    f.time.worker += 5;
+    f.epochs.endAction(action);
+    assert.equal(await f.epochs.sample(2), epoch + 1, changed);
   }
 });
 

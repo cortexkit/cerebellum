@@ -36,6 +36,7 @@
 // Revision 26 binds that check and a focus readback to guarded keyboard input.
 // Revision 27 can also confirm same-document focus traversal after Tab or Shift+Tab.
 // Revision 28 bounds input times separately for each frame's clock.
+// Revision 29 also uses message order to distinguish events on rounded clock ticks.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 28;
+export const EXTENSION_REVISION = 29;
