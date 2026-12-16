@@ -237,7 +237,7 @@ mod macos_tests {
         const LC_UUID: u32 = 0x1b;
         let refuse = |reason: &str| format!("{}: {reason}", path.display());
         let mut file = fs::File::open(path).map_err(|error| refuse(&error.to_string()))?;
-        let mut header = [0; 32];
+        let mut header = [0u8; 32];
         file.read_exact(&mut header)
             .map_err(|error| refuse(&error.to_string()))?;
         let word = |bytes: &[u8], at: usize| {
@@ -249,7 +249,7 @@ mod macos_tests {
             return Err(refuse("not a thin 64-bit Mach-O image"));
         }
         let commands = word(&header, 16).unwrap();
-        let mut table = vec![0; word(&header, 20).unwrap() as usize];
+        let mut table = vec![0u8; word(&header, 20).unwrap() as usize];
         file.read_exact(&mut table)
             .map_err(|error| refuse(&error.to_string()))?;
         let mut at = 0;
