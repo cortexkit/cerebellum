@@ -601,7 +601,7 @@ pub(crate) mod website_subject {
             let offered = ids(&[ALWAYS]);
             let subject = encode(dotted, offered.clone(), edit.clone(), false).unwrap();
             let exact = choice_scope_for(ALWAYS, &[("https://shop.example.com.", None)]);
-            assert_eq!(scopes(&subject), [exact.clone()]);
+            assert_eq!(scopes(&subject), std::slice::from_ref(&exact));
             assert!(answer_terms(&subject, &offered, ALWAYS, edit.clone()).is_ok());
             // What a service that still derived the dotless domain would bind.
             let dotless = choice_scope_for(
