@@ -57,10 +57,10 @@ impl CaptureLauncher for ChosenLaunchService {
     }
 
     fn scratch_on_unproven_cleanup(&self) -> CaptureScratch {
-        match self.choice {
-            BrowserChoice::Automatic { .. } => CaptureScratch::Retain,
-            _ => CaptureScratch::Dispose,
-        }
+        // A cleanup that failed leaves a started browser possibly running, so
+        // it never proves the capture profile unused, whichever browser was
+        // chosen.
+        CaptureScratch::Retain
     }
 }
 

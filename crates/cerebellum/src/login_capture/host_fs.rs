@@ -32,7 +32,8 @@ use rustix::fs::{mkdirat, open, openat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::{
-    identity_changed_error, ProfileIdentity, ScratchIdentity, ScratchKind, StableIdentity,
+    identity_changed_error, ProfileIdentity, RemovalGate, ScratchIdentity, ScratchKind,
+    StableIdentity,
 };
 
 /// Directories only, never through a symbolic link, and never blocking on
@@ -82,6 +83,11 @@ pub(super) fn profile_identity(root: &Path, name: &OsStr) -> io::Result<ProfileI
 /// complete identities in `expected`, stable identities included. Without a
 /// recorded stable identity nothing is removed.
 ///
+/// `gate` passes right before the first unlink, wherever in the tree that
+/// is: after the identity checks below and after the listings that led to
+/// that entry. For an empty profile that is right before the profile itself
+/// is unlinked. A refusal leaves the whole tree as it was.
+///
 /// `NotFound` means only one thing: the verified root holds nothing under
 /// `name`. Every other missing entry, including one that vanished part way
 /// through, is reported as another error, so it never reads as a removal.
@@ -89,6 +95,7 @@ pub(super) fn remove_profile(
     root: &Path,
     name: &OsStr,
     expected: &ProfileIdentity,
+    gate: &mut RemovalGate<'_>,
 ) -> io::Result<()> {
     one_component(name)?;
     let Some((expected_root, expected_directory)) = expected.stable else {
@@ -104,7 +111,7 @@ pub(super) fn remove_profile(
         Err(error) => return Err(not_absence(error.into())),
     };
     check_directory(&directory, expected, &expected_directory)?;
-    remove_contents(&directory, expected.directory.device, 0).map_err(not_absence)?;
+    remove_contents(&directory, expected.directory.device, 0, gate).map_err(not_absence)?;
     // Right before the last unlink: the held root is still the one checked,
     // and the name still leads to the same directory.
     check_root(&root, expected, &expected_root)?;
@@ -114,6 +121,9 @@ pub(super) fn remove_profile(
         Err(error) => return Err(not_absence(error.into())),
     };
     check_directory(&again, expected, &expected_directory)?;
+    // Already passed when anything inside was removed; for an empty profile
+    // this is the first and only removal.
+    gate.pass()?;
     unlinkat(&root, name, AtFlags::REMOVEDIR).map_err(|error| not_absence(error.into()))?;
     Ok(())
 }
@@ -156,7 +166,12 @@ fn not_absence(error: io::Error) -> io::Error {
     }
 }
 
-fn remove_contents(directory: &File, device: u64, depth: usize) -> io::Result<()> {
+fn remove_contents(
+    directory: &File,
+    device: u64,
+    depth: usize,
+    gate: &mut RemovalGate<'_>,
+) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(io::Error::other(
             "the profile directory is deeper than removal descends",
@@ -189,12 +204,16 @@ fn remove_contents(directory: &File, device: u64, depth: usize) -> io::Result<()
                         "another file system is mounted inside the profile directory",
                     ));
                 }
-                remove_contents(&child, device, depth + 1)?;
+                remove_contents(&child, device, depth + 1, gate)?;
+                gate.pass()?;
                 unlinkat(directory, &name, AtFlags::REMOVEDIR)?;
             }
             // A file, a symbolic link (removed itself, never followed) or a
             // special file.
-            Err(Errno::LOOP | Errno::NOTDIR) => unlinkat(directory, &name, AtFlags::empty())?,
+            Err(Errno::LOOP | Errno::NOTDIR) => {
+                gate.pass()?;
+                unlinkat(directory, &name, AtFlags::empty())?;
+            }
             Err(error) => return Err(error.into()),
         }
     }
@@ -265,7 +284,7 @@ fn stable_identity(file: &File) -> io::Result<StableIdentity> {
     use std::os::fd::AsFd;
     let reading = cerebellum_macos::directory_identity(file.as_fd())
         .map_err(|_| io::Error::from(io::ErrorKind::Unsupported))?;
-    Ok(StableIdentity {
+    stable_from_reading(StableIdentity {
         volume_uuid: reading.volume_uuid,
         inode: reading.inode,
         birth_seconds: reading.birth_seconds,
@@ -273,18 +292,32 @@ fn stable_identity(file: &File) -> io::Result<StableIdentity> {
     })
 }
 
+/// A reading as a stable identity, or unreadable when its birth time cannot
+/// tell this directory from a later one with the same inode. A file system
+/// that keeps no birth time reports zero, and every directory on it would
+/// then share that time; a time at or before the epoch, or nanoseconds out
+/// of range, are no reading either.
+#[cfg(any(target_os = "macos", test))]
+fn stable_from_reading(reading: StableIdentity) -> io::Result<StableIdentity> {
+    if reading.birth_seconds <= 0 || !(0..1_000_000_000).contains(&reading.birth_nanoseconds) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(reading)
+}
+
 /// A host-neutral stand-in for tests on other Unix hosts: the device in
-/// place of the volume UUID and no birth time. It exists only in tests, so
-/// outside macOS no directory has a stable identity in a real build.
+/// place of the volume UUID and a fixed birth time, since none is read
+/// here. It exists only in tests, so outside macOS no directory has a
+/// stable identity in a real build.
 #[cfg(all(not(target_os = "macos"), test))]
 fn stable_identity(file: &File) -> io::Result<StableIdentity> {
     let metadata = file.metadata()?;
     let mut volume_uuid = [0_u8; 16];
     volume_uuid[..8].copy_from_slice(&metadata.dev().to_be_bytes());
-    Ok(StableIdentity {
+    stable_from_reading(StableIdentity {
         volume_uuid,
         inode: metadata.ino(),
-        birth_seconds: 0,
+        birth_seconds: 1,
         birth_nanoseconds: 0,
     })
 }
@@ -292,4 +325,33 @@ fn stable_identity(file: &File) -> io::Result<StableIdentity> {
 #[cfg(all(not(target_os = "macos"), not(test)))]
 fn stable_identity(_file: &File) -> io::Result<StableIdentity> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A zero or otherwise unreported birth time is no stable identity: it
+    /// cannot tell a directory from a later one that reuses its inode.
+    #[test]
+    fn an_unreported_birth_time_is_unreadable() {
+        let reading = |birth_seconds, birth_nanoseconds| StableIdentity {
+            volume_uuid: [7; 16],
+            inode: 42,
+            birth_seconds,
+            birth_nanoseconds,
+        };
+        for (seconds, nanoseconds) in [(0, 0), (0, 5), (-1, 0), (1, -1), (1, 1_000_000_000)] {
+            let error = stable_from_reading(reading(seconds, nanoseconds)).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::Unsupported,
+                "{seconds}.{nanoseconds}"
+            );
+        }
+        assert_eq!(
+            stable_from_reading(reading(1_700_000_000, 999_999_999)).unwrap(),
+            reading(1_700_000_000, 999_999_999)
+        );
+    }
 }

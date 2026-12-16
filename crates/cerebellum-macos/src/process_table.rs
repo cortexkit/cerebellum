@@ -56,7 +56,9 @@ const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 /// room for processes started meanwhile. A read that fills the buffer exactly
 /// may have been cut short, so it is retried larger rather than returned: a
 /// silently truncated table would read as "no process uses this", which is
-/// the answer a caller must never get by accident.
+/// the answer a caller must never get by accident. For the same reason a
+/// table that lists no process, or that lacks the process reading it, is
+/// reported unread (errno 0) rather than returned as complete.
 pub fn all_process_ids() -> Result<Vec<u32>, i32> {
     // SAFETY: a null buffer of size zero asks only for the count.
     let estimate = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
@@ -78,16 +80,24 @@ pub fn all_process_ids() -> Result<Vec<u32>, i32> {
         let count = count as usize;
         if count < capacity {
             pids.truncate(count);
-            return Ok(pids
-                .into_iter()
-                .filter(|pid| *pid > 0)
-                .map(|pid| pid as u32)
-                .collect());
+            return complete_table(&pids, std::process::id()).ok_or(0);
         }
         capacity = capacity.saturating_mul(2);
     }
     // The table kept outgrowing the buffer; report it unread.
     Err(0)
+}
+
+/// The positive pids in `listed`, only when they include `own`, the process
+/// that read the table: a table without it, empty or not, was not read in
+/// full, whatever count the kernel gave.
+fn complete_table(listed: &[c_int], own: u32) -> Option<Vec<u32>> {
+    let pids: Vec<u32> = listed
+        .iter()
+        .filter(|pid| **pid > 0)
+        .map(|pid| *pid as u32)
+        .collect();
+    pids.contains(&own).then_some(pids)
 }
 
 /// A process's argument vector, as `ps` reads it.
@@ -495,6 +505,21 @@ mod tests {
             process_owner(1),
             ProcessOwner::Running { uid: 0, .. }
         ));
+    }
+
+    /// A table that lists nothing, only pid 0, or every process but the one
+    /// reading it, is not a complete table: "no process names this" read
+    /// from it would be a guess. Only a table holding the reader is returned.
+    #[test]
+    fn a_table_without_the_reader_is_unread_not_complete() {
+        let own = 4242_u32;
+        for listed in [&[][..], &[0, 0, 0][..], &[1, 77, 501][..], &[-4242, 1][..]] {
+            assert_eq!(complete_table(listed, own), None, "{listed:?}");
+        }
+        assert_eq!(
+            complete_table(&[0, 1, 4242, 77], own),
+            Some(vec![1, 4242, 77])
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ use super::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
 use super::{
     BackupExclusion, CaptureBrowser, CaptureCandidate, CaptureDriveError, CaptureEnv, CaptureFs,
     CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CapturePlacement, CapturePresentError,
-    CookieHeader, CookieHeaderError, ProfileIdentity, ResidueEntry, ScratchEvidence,
+    CookieHeader, CookieHeaderError, ProfileIdentity, RemovalGate, ResidueEntry, ScratchEvidence,
     ScratchIdentity, ScratchKind, SessionProbe, StableIdentity, ToolError,
 };
 use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
@@ -296,7 +296,7 @@ impl CaptureFs for FakeFs {
         let stable = |identity: &ScratchIdentity| StableIdentity {
             volume_uuid: [1; 16],
             inode: identity.inode,
-            birth_seconds: 0,
+            birth_seconds: 1,
             birth_nanoseconds: 0,
         };
         Ok(ProfileIdentity {
@@ -311,11 +311,15 @@ impl CaptureFs for FakeFs {
         root: &Path,
         name: &OsStr,
         expected: &ProfileIdentity,
+        gate: &mut RemovalGate<'_>,
     ) -> io::Result<()> {
         let now = self.profile_identity(root, name)?;
         if expected.stable.is_none() || now != *expected {
             return Err(super::identity_changed_error());
         }
+        // The fake removes the whole tree in one step, so its gate comes
+        // right before that step.
+        gate.pass()?;
         self.remove_dir_all(&root.join(name))
     }
 }
@@ -536,6 +540,8 @@ pub(crate) struct FakeLauncher {
     pub(crate) verifications: Verifications,
     /// When set, each launch waits here before it returns.
     pub(crate) launch_gate: Mutex<Option<Arc<BlockingGate>>>,
+    /// When set, each browser this launches waits here when it is closed.
+    pub(crate) close_gate: Mutex<Option<Arc<BlockingGate>>>,
 }
 
 /// Which candidates the fake journal says a retained capture intent names.
@@ -552,6 +558,17 @@ pub(crate) enum Recorded {
         )
     )]
     Only(BTreeSet<String>),
+    /// Exactly these intents, as a launch records them: the attempt, the
+    /// profile directory and the stamp it carries as its profile uuid. A
+    /// candidate is recorded only when all three match.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "the tests that record intents use Unix directories"
+        )
+    )]
+    Intents(BTreeMap<String, CaptureCandidate>),
 }
 
 /// The checked cleanup's evidence, scripted.
@@ -567,6 +584,9 @@ pub(crate) struct FakeEvidence {
     /// Runs inside each process and lock reading, so a test can change the
     /// directory between the checks and the deletion, or hold the reading.
     pub(crate) during_use_read: Mutex<Option<EvidenceHook>>,
+    /// Answers for the next process and lock readings, in order, before
+    /// `profile_use` answers again.
+    pub(crate) use_script: Mutex<VecDeque<Option<ProfileEvidence>>>,
 }
 
 /// See [`FakeEvidence::during_use_read`].
@@ -580,6 +600,7 @@ impl Default for FakeEvidence {
             journal_queries: Mutex::new(Vec::new()),
             use_reads: Mutex::new(Vec::new()),
             during_use_read: Mutex::new(None),
+            use_script: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -600,6 +621,11 @@ impl ScratchEvidence for FakeEvidence {
                 .filter(|id| ids.contains(*id))
                 .cloned()
                 .collect(),
+            Recorded::Intents(intents) => candidates
+                .iter()
+                .filter(|(id, candidate)| intents.get(*id) == Some(*candidate))
+                .map(|(id, _)| id.clone())
+                .collect(),
         }
     }
 
@@ -607,6 +633,9 @@ impl ScratchEvidence for FakeEvidence {
         self.use_reads.lock().unwrap().push(directory.to_path_buf());
         if let Some(hook) = self.during_use_read.lock().unwrap().as_ref() {
             hook(directory);
+        }
+        if let Some(scripted) = self.use_script.lock().unwrap().pop_front() {
+            return scripted;
         }
         self.profile_use.lock().unwrap().clone()
     }
@@ -646,6 +675,25 @@ impl BlockingGate {
         self.state.lock().unwrap().0
     }
 
+    /// Block until a call has reached the gate, giving up after thirty
+    /// seconds; whether one did.
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "the tests that wait on it are Unix-only")
+    )]
+    pub(crate) fn wait_entered(&self) -> bool {
+        let give_up = Instant::now() + Duration::from_secs(30);
+        let mut state = self.state.lock().unwrap();
+        while !state.0 {
+            let left = give_up.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+        true
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.state.lock().unwrap().1
     }
@@ -683,6 +731,7 @@ impl CaptureLauncher for FakeLauncher {
             closed: false,
             verifications: self.verifications.clone(),
             verified: 0,
+            close_gate: self.close_gate.lock().unwrap().clone(),
         }))
     }
 }
@@ -696,6 +745,7 @@ struct FakeBrowser {
     closed: bool,
     verifications: Verifications,
     verified: usize,
+    close_gate: Option<Arc<BlockingGate>>,
 }
 
 impl CaptureBrowser for FakeBrowser {
@@ -808,6 +858,9 @@ impl CaptureBrowser for FakeBrowser {
     }
 
     fn close(&mut self) -> Result<(), CaptureDriveError> {
+        if let Some(gate) = &self.close_gate {
+            gate.pass();
+        }
         if !self.closed {
             self.closed = true;
             self.events.push("browser_closed");
@@ -882,6 +935,7 @@ fn fixture_configuring_launcher(
         placements: Mutex::new(Vec::new()),
         verifications: Verifications::default(),
         launch_gate: Mutex::new(None),
+        close_gate: Mutex::new(None),
     });
     let vault = Arc::new(FakeVault {
         open_fails: Mutex::new(None),

@@ -592,11 +592,19 @@ pub trait CaptureFs: Send + Sync {
     /// `NotFound` means only that the checked root holds nothing under
     /// `name`; anything that goes missing part way is another error. A
     /// failure part way may leave part of the tree removed.
+    ///
+    /// `gate` must pass immediately before the first thing the removal
+    /// destroys, after the identity checks and after the listing that leads
+    /// to that first removal; for an empty profile, right before the
+    /// directory itself is unlinked. When it refuses, nothing has been
+    /// removed and the call fails with an error for which
+    /// [`profile_may_be_in_use`] is true.
     fn remove_profile(
         &self,
         _root: &Path,
         _name: &OsStr,
         _expected: &ProfileIdentity,
+        _gate: &mut RemovalGate<'_>,
     ) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -626,6 +634,71 @@ pub fn identity_changed(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<IdentityChanged>())
+}
+
+/// The last check a profile removal makes before it destroys anything: a
+/// second, fresh proof that no browser uses the profile (or, for the call
+/// that created it, the proof that its browser closed or never started).
+/// The check runs at most once, the first time [`RemovalGate::pass`] is
+/// called; every later call repeats its answer.
+pub struct RemovalGate<'a> {
+    state: GateState<'a>,
+}
+
+enum GateState<'a> {
+    Unchecked(Box<dyn FnOnce() -> bool + 'a>),
+    Passed,
+    Refused,
+}
+
+impl<'a> RemovalGate<'a> {
+    /// A gate that passes when `check` answers true.
+    pub fn new(check: impl FnOnce() -> bool + 'a) -> Self {
+        Self {
+            state: GateState::Unchecked(Box::new(check)),
+        }
+    }
+
+    /// Run the check if it has not run yet. An error for which
+    /// [`profile_may_be_in_use`] is true when it refused.
+    pub fn pass(&mut self) -> io::Result<()> {
+        // Refused while the check runs, so a check that panics leaves a gate
+        // that never passes.
+        self.state = match std::mem::replace(&mut self.state, GateState::Refused) {
+            GateState::Unchecked(check) => {
+                if check() {
+                    GateState::Passed
+                } else {
+                    GateState::Refused
+                }
+            }
+            settled => settled,
+        };
+        match self.state {
+            GateState::Passed => Ok(()),
+            GateState::Unchecked(_) | GateState::Refused => Err(io::Error::other(MayBeInUse)),
+        }
+    }
+}
+
+/// The error a refused [`RemovalGate`] gives.
+#[derive(Debug)]
+struct MayBeInUse;
+
+impl std::fmt::Display for MayBeInUse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the profile may still be in use, so nothing was removed")
+    }
+}
+
+impl std::error::Error for MayBeInUse {}
+
+/// Whether `error` reports a removal its [`RemovalGate`] refused, before
+/// anything was removed.
+pub fn profile_may_be_in_use(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<MayBeInUse>())
 }
 
 /// The launch profile uuid a stamped capture intent carries: this prefix and
@@ -1159,8 +1232,9 @@ impl CaptureFs for HostFs {
         root: &Path,
         name: &OsStr,
         expected: &ProfileIdentity,
+        gate: &mut RemovalGate<'_>,
     ) -> io::Result<()> {
-        host_fs::remove_profile(root, name, expected)
+        host_fs::remove_profile(root, name, expected, gate)
     }
 }
 
@@ -1260,13 +1334,17 @@ pub struct CaptureModule {
     /// published; until then nothing left over can be proved removable.
     scratch_evidence: Mutex<Option<Arc<dyn ScratchEvidence>>>,
     /// Profile directories this process created, with their identity right
-    /// after creation. Ownership evidence for this process only: a capture
-    /// that stopped before its launch intent was written has no other.
+    /// after creation. Ownership evidence only for the call that created
+    /// one, to dispose of it (a capture that stopped before its launch intent
+    /// was written has no other); to any cleanup it is only a veto.
     created_profiles: Arc<Mutex<BTreeMap<PathBuf, ProfileIdentity>>>,
     #[cfg(test)]
     journal_finalization: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
     detached: std::sync::atomic::AtomicBool,
+    /// Told each time the capture slot is released.
+    #[cfg(test)]
+    slot_released: Arc<tokio::sync::Notify>,
 }
 
 /// Everything a capture call needs from the route that made it.
@@ -1339,14 +1417,28 @@ enum HandoffEnd {
     Cancelled,
 }
 
-struct InProgress(Arc<Mutex<bool>>);
+/// The one capture slot. Clones share it, and it is released only when the
+/// last clone is dropped. Every blocking task a capture starts (its cleanup,
+/// placement proof, launch and browser work, the close among it) holds a
+/// clone until that task has ended, so a caller that is dropped while one
+/// runs cannot free the slot for another capture early.
+#[derive(Clone)]
+struct InProgress(Arc<SlotHold>);
 
-impl Drop for InProgress {
+struct SlotHold {
+    busy: Arc<Mutex<bool>>,
+    #[cfg(test)]
+    released: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for SlotHold {
     fn drop(&mut self) {
         *self
-            .0
+            .busy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        #[cfg(test)]
+        self.released.notify_one();
     }
 }
 
@@ -1365,6 +1457,8 @@ impl CaptureModule {
             journal_finalization: Mutex::new(None),
             #[cfg(test)]
             detached: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            slot_released: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -1402,6 +1496,17 @@ impl CaptureModule {
         self.detached.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Resolves after the capture slot is next released (or at once if it
+    /// was released since the last wait).
+    #[cfg(test)]
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "the tests that wait on it are Unix-only")
+    )]
+    pub(crate) async fn slot_released(&self) {
+        self.slot_released.notified().await;
+    }
+
     /// Publish what the checked cleanup reads about leftover capture
     /// directories: the launch journal's capture intents, and the process and
     /// lock readings launch recovery uses.
@@ -1421,7 +1526,8 @@ impl CaptureModule {
 
     /// Remember a profile directory this process just created, with the
     /// identities read from held descriptors right after, as ownership
-    /// evidence for this process's own cleanup and disposal.
+    /// evidence for the creating call's own disposal and as a veto in any
+    /// cleanup.
     fn remember_created(&self, directory: &Path, created: ProfileIdentity) {
         self.created_profiles
             .lock()
@@ -1485,7 +1591,11 @@ impl CaptureModule {
             return None;
         }
         *busy = true;
-        Some(InProgress(Arc::clone(&self.in_progress)))
+        Some(InProgress(Arc::new(SlotHold {
+            busy: Arc::clone(&self.in_progress),
+            #[cfg(test)]
+            released: Arc::clone(&self.slot_released),
+        })))
     }
 
     /// Clean the capture root once at module startup.
@@ -1644,30 +1754,28 @@ impl CaptureModule {
                 json!({"remedy": "wait for the running capture to finish, then retry"}),
             );
         };
-        // The capture slot is held from here until this call returns,
-        // through the launch and the disposal.
-        let _custody = if self.env.fs.registry_manages_profile() {
+        // The capture slot is held from here until this call returns, and
+        // each blocking task below holds it too until that task has ended,
+        // even if this call is dropped meanwhile.
+        if self.env.fs.registry_manages_profile() {
             if let Some(refusal) = self.residue_refusal(&root) {
                 return record.refused("capture_residue_present", refusal);
             }
-            custody
         } else {
             // Inside the capture slot and before any browser starts, so the
             // only browsers the evidence can find are ones this capture did
             // not start. The process table read blocks, so it runs on the
-            // blocking pool. The slot moves into that work and comes back
-            // with its report: if this call is dropped while the cleanup
-            // runs, the slot stays held until the cleanup has finished.
-            let (inputs, cleanup_root) = (self.cleanup_inputs(), root.clone());
+            // blocking pool.
+            let (inputs, cleanup_root, slot) =
+                (self.cleanup_inputs(), root.clone(), custody.clone());
             let cleaned = tokio::task::spawn_blocking(move || {
-                let report = cleanup::checked_cleanup(&inputs, &cleanup_root);
-                (custody, report)
+                let _slot = slot;
+                cleanup::checked_cleanup(&inputs, &cleanup_root)
             })
             .await;
-            let (custody, refusal) = match cleaned {
-                Ok((custody, report)) => (custody, report.refusal()),
-                // A cleanup that did not finish proved nothing; the slot
-                // was released when its work ended.
+            let refusal = match cleaned {
+                Ok(report) => report.refusal(),
+                // A cleanup that did not finish proved nothing.
                 Err(_) => {
                     return record.refused(
                         "capture_residue_present",
@@ -1681,9 +1789,7 @@ impl CaptureModule {
             if let Some(refusal) = refusal {
                 return record.refused("capture_residue_present", refusal);
             }
-            custody
-        };
-
+        }
         if (call.cancelled)() {
             return record.ended("cancelled", None);
         }
@@ -1814,12 +1920,14 @@ impl CaptureModule {
             };
             // Each step below can run `tmutil` for seconds, so the sequence runs
             // on the blocking pool rather than holding an async worker.
-            let (fs, exclusion, probe_root) = (
+            let (fs, exclusion, probe_root, slot) = (
                 Arc::clone(&self.env.fs),
                 Arc::clone(&self.env.exclusion),
                 root.clone(),
+                custody.clone(),
             );
             let proved = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
                 prove_excluded(fs.as_ref(), exclusion.as_ref(), &probe_root)
             })
             .await;
@@ -1867,7 +1975,7 @@ impl CaptureModule {
             // vouch for the directory after a restart, so the capture stops.
             let Some((stable_root, stable_directory)) = created.stable else {
                 let disposal = self
-                    .dispose(None, &placement, CaptureScratch::Dispose)
+                    .dispose(&custody, None, &placement, CaptureScratch::Dispose)
                     .await;
                 return record.with_deletion(disposal.deleted).refused(
                     "capture_launch_failed",
@@ -1885,36 +1993,48 @@ impl CaptureModule {
         let launch_placement = placement.clone();
         if consent_desk.begin_execution(&consent_ref).is_err() {
             let disposal = self
-                .dispose(None, &placement, CaptureScratch::Dispose)
+                .dispose(&custody, None, &placement, CaptureScratch::Dispose)
                 .await;
             return record.with_deletion(disposal.deleted).refused("consent_unavailable", json!({"reason":"grant_store_unavailable", "remedy":"The consent registry could not be saved; retry when storage is available."}));
         }
         let invocation = crate::grant_enforcement::current_invocation();
-        let unproven_cleanup = launcher.scratch_on_unproven_cleanup();
+        let slot = custody.clone();
         let launched = tokio::task::spawn_blocking(move || {
             // The Windows session can change while the person answers the card.
             #[cfg(all(windows, windows_agent_browser_reviewed))]
-            launcher.preflight_capture().map_err(|refusal| (refusal, CaptureScratch::Dispose))?;
-            launcher
-                .launch_capture_cancellable(
-                    &accepted,
-                    &attempt,
-                    &launch_placement,
-                    &|| invocation.as_ref().is_some_and(|guard| guard.check().is_err()),
-                )
-                .map_err(|(refusal, scratch)| (json!({"stage": refusal.stage, "remedy": "fix the browser launch named by stage, then retry"}), scratch))
+            let preflight = launcher
+                .preflight_capture()
+                .map_err(|refusal| (refusal, CaptureScratch::Dispose));
+            #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
+            let preflight = Ok(());
+            let launched = preflight.and_then(|()| {
+                launcher
+                    .launch_capture_cancellable(
+                        &accepted,
+                        &attempt,
+                        &launch_placement,
+                        &|| invocation.as_ref().is_some_and(|guard| guard.check().is_err()),
+                    )
+                    .map_err(|(refusal, scratch)| (json!({"stage": refusal.stage, "remedy": "fix the browser launch named by stage, then retry"}), scratch))
+            });
+            // Returned behind the result, so a result nobody awaits any more
+            // (a started browser among it) is dropped before the slot is.
+            (launched, slot)
         })
         .await
+        .map(|(launched, _slot)| launched)
+        // The launch task failed, so whether it started a browser is
+        // unknown: nothing proves the profile unused.
         .unwrap_or_else(|_| {
             Err((
                 json!({"stage": "launch_task", "remedy": "retry the capture"}),
-                unproven_cleanup,
+                CaptureScratch::Retain,
             ))
         });
         let browser = match launched {
             Ok(browser) => browser,
             Err((mut refusal, scratch)) => {
-                let disposal = self.dispose(None, &placement, scratch).await;
+                let disposal = self.dispose(&custody, None, &placement, scratch).await;
                 if disposal.retained {
                     refusal["remedy"] = json!(RETAINED_SCRATCH_REMEDY);
                 }
@@ -1923,7 +2043,9 @@ impl CaptureModule {
                     .refused("capture_launch_failed", refusal);
             }
         };
-        let dispose = |browser| self.dispose(browser, &placement, unproven_cleanup);
+        // From here a browser was started. Its handle is lost only if a
+        // blocking task failed, and then nothing proves it gone.
+        let dispose = |browser| self.dispose(&custody, browser, &placement, CaptureScratch::Retain);
         // A caller can cancel after the launcher has already returned a ready
         // browser. Close it before showing anything to the person.
         if (call.cancelled)() {
@@ -1931,7 +2053,14 @@ impl CaptureModule {
         }
 
         let (browser, end) = self
-            .hand_off(browser, request, &origin, &call.cancelled, handoff)
+            .hand_off(
+                &custody,
+                browser,
+                request,
+                &origin,
+                &call.cancelled,
+                handoff,
+            )
             .await;
         let end = match end {
             Ok(end) => end,
@@ -1970,7 +2099,7 @@ impl CaptureModule {
         // Login verified: read the header the holder's own request would send.
         let fetch_url = request.fetch_url.clone();
         let deadline_ms = self.env.drive_deadline_ms;
-        let (browser, header) = on_browser(browser, move |browser| {
+        let (browser, header) = on_browser(&custody, browser, move |browser| {
             browser.cookie_request_header(&fetch_url, deadline_ms)
         })
         .await;
@@ -2080,6 +2209,7 @@ impl CaptureModule {
     /// for when it is tried again.
     async fn hand_off<Cancelled: Fn() -> bool>(
         &self,
+        slot: &InProgress,
         browser: Box<dyn CaptureBrowser>,
         request: &CaptureRequest,
         origin: &str,
@@ -2091,7 +2221,7 @@ impl CaptureModule {
     ) {
         let deadline_ms = self.env.drive_deadline_ms;
         let login_url = request.login_url.clone();
-        let (browser, navigated) = on_browser(browser, move |browser| {
+        let (browser, navigated) = on_browser(slot, browser, move |browser| {
             browser.navigate(&login_url, deadline_ms)
         })
         .await;
@@ -2107,7 +2237,7 @@ impl CaptureModule {
             return (Some(browser), Ok(HandoffEnd::Cancelled));
         }
         let opening_origin = origin.to_string();
-        let (browser, opened) = on_browser(browser, move |browser| {
+        let (browser, opened) = on_browser(slot, browser, move |browser| {
             browser.present(deadline_ms)?;
             let names = browser.cookie_names_for_origin(&opening_origin, deadline_ms)?;
             // Preserve the credential step even if sign-in finishes before the
@@ -2176,7 +2306,7 @@ impl CaptureModule {
             let poll_origin = origin.to_string();
             let saw = saw_credential_field;
             let opening = opening_cookie_names.clone();
-            let (returned, polled) = on_browser(browser, move |browser| {
+            let (returned, polled) = on_browser(slot, browser, move |browser| {
                 let end = Instant::now() + left;
                 // A liveness reading that failed is not evidence the person
                 // closed the window, so the handoff stays open on it and the
@@ -2274,7 +2404,7 @@ impl CaptureModule {
                 continue;
             }
             let fetch_url = request.fetch_url.clone();
-            let (returned, probed) = on_browser(browser, move |browser| {
+            let (returned, probed) = on_browser(slot, browser, move |browser| {
                 browser.verify_session(&fetch_url, budget_ms)
             })
             .await;
@@ -2390,7 +2520,11 @@ fn read_cap(deadline_ms: u64, end: Instant) -> Option<u64> {
 /// `None` for the browser means the blocking task itself failed (it
 /// panicked); the browser is then gone, and its launch record is left for
 /// crash recovery, which terminates it by exact generation.
+///
+/// The work holds the capture slot until it has ended and its browser has
+/// been handed back or dropped, even if the caller is dropped meanwhile.
 async fn on_browser<T, F>(
+    slot: &InProgress,
     mut browser: Box<dyn CaptureBrowser>,
     work: F,
 ) -> (Option<Box<dyn CaptureBrowser>>, Option<T>)
@@ -2398,13 +2532,15 @@ where
     T: Send + 'static,
     F: FnOnce(&mut dyn CaptureBrowser) -> T + Send + 'static,
 {
+    let slot = slot.clone();
     match tokio::task::spawn_blocking(move || {
         let result = work(browser.as_mut());
-        (browser, result)
+        // The slot goes last, after the browser and the result.
+        (browser, result, slot)
     })
     .await
     {
-        Ok((browser, result)) => (Some(browser), Some(result)),
+        Ok((browser, result, _slot)) => (Some(browser), Some(result)),
         Err(_) => (None, None),
     }
 }

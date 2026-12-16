@@ -26,7 +26,9 @@ const ATTR_VOL_UUID: u32 = 0x0004_0000;
 const UUID_OFFSET: usize = 4 + 5 * 4;
 const REPLY_LENGTH: usize = UUID_OFFSET + 16;
 
-/// What identifies a directory across restarts.
+/// What identifies a directory across restarts, as read. The birth time is
+/// reported exactly as fstat gave it, even when it is zero; whether a
+/// reading is usable as an identity is for the caller to decide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectoryIdentity {
     pub volume_uuid: [u8; 16],

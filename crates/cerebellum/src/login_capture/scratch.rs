@@ -66,16 +66,27 @@ impl CaptureModule {
     /// Close any browser and dispose of the throwaway profile. A failed
     /// deletion or an unproved close that requires retaining the profile is
     /// reported as residue on the next capture.
+    ///
+    /// Where this module owns the profile, only the call that created it
+    /// disposes of it here, and only on proof that no browser it started
+    /// may still use it: the browser's close succeeded, or, with no browser
+    /// handle, `without_browser` is [`CaptureScratch::Dispose`] because none
+    /// was started or the launcher proved none outstanding. A close that
+    /// failed, or a handle lost after a launch that may have started one, is
+    /// no proof: the profile is kept whatever the launcher's policy.
+    /// `slot` is held by the close until it ends, even if this call is
+    /// dropped meanwhile.
     pub(super) async fn dispose(
         &self,
+        slot: &InProgress,
         browser: Option<Box<dyn CaptureBrowser>>,
         placement: &CapturePlacement,
-        unproven_cleanup: CaptureScratch,
+        without_browser: CaptureScratch,
     ) -> Disposal {
         if self.env.fs.registry_manages_profile() {
             let deleted = match browser {
                 Some(browser) => matches!(
-                    on_browser(browser, |browser| browser.close()).await.1,
+                    on_browser(slot, browser, |browser| browser.close()).await.1,
                     Some(Ok(()))
                 ),
                 None => std::fs::symlink_metadata(&placement.profile_directory)
@@ -86,38 +97,48 @@ impl CaptureModule {
                 retained: false,
             };
         }
-        let closed = match browser {
+        let proven_unused = match browser {
             Some(browser) => matches!(
-                on_browser(browser, |browser| browser.close()).await.1,
+                on_browser(slot, browser, |browser| browser.close()).await.1,
                 Some(Ok(()))
             ),
-            None => false,
+            None => without_browser == CaptureScratch::Dispose,
         };
-        if !closed && unproven_cleanup == CaptureScratch::Retain {
-            self.failed_deletions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    placement.profile_directory.clone(),
-                    ResidueCause::UnprovenCleanup,
-                );
-            return Disposal {
+        match self.remove_created(placement, RemovalGate::new(move || proven_unused)) {
+            Removal::Removed => Disposal {
+                deleted: true,
+                retained: false,
+            },
+            Removal::Failed => Disposal {
                 deleted: false,
-                retained: true,
-            };
-        }
-        let deleted = self.remove_created(placement);
-        Disposal {
-            deleted,
-            retained: false,
+                retained: false,
+            },
+            Removal::Unproven => {
+                self.failed_deletions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        placement.profile_directory.clone(),
+                        ResidueCause::UnprovenCleanup,
+                    );
+                Disposal {
+                    deleted: false,
+                    retained: true,
+                }
+            }
         }
     }
 
     /// Remove a profile directory this process created, only while the root
     /// and the directory are still the ones it created, checked through held
-    /// descriptors, and record a failure for the residue refusal. Returns
-    /// whether the directory is gone. One with no creation record is left.
-    pub(super) fn remove_created(&self, placement: &CapturePlacement) -> bool {
+    /// descriptors, and only when `gate` passes right before the first thing
+    /// the removal destroys. A failure is recorded for the residue refusal.
+    /// One with no creation record is left.
+    pub(super) fn remove_created(
+        &self,
+        placement: &CapturePlacement,
+        mut gate: RemovalGate<'_>,
+    ) -> Removal {
         let path = &placement.profile_directory;
         let made = self
             .created_profiles
@@ -126,7 +147,11 @@ impl CaptureModule {
             .get(path)
             .copied();
         let result = match (made, path.file_name()) {
-            (Some(made), Some(name)) => self.env.fs.remove_profile(&placement.root, name, &made),
+            (Some(made), Some(name)) => {
+                self.env
+                    .fs
+                    .remove_profile(&placement.root, name, &made, &mut gate)
+            }
             _ => Err(identity_changed_error()),
         };
         let mut failures = self
@@ -136,12 +161,14 @@ impl CaptureModule {
         match result {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // Nothing was removed; the caller records why.
+            Err(error) if profile_may_be_in_use(&error) => return Removal::Unproven,
             Err(error) => {
                 failures.insert(
                     path.clone(),
                     ResidueCause::DeletionFailed(format!("{:?}", error.kind())),
                 );
-                return false;
+                return Removal::Failed;
             }
         }
         failures.remove(path);
@@ -149,8 +176,20 @@ impl CaptureModule {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(path);
-        true
+        Removal::Removed
     }
+}
+
+/// What [`CaptureModule::remove_created`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Removal {
+    /// The directory is gone.
+    Removed,
+    /// The gate refused, so nothing was removed.
+    Unproven,
+    /// The removal failed, possibly part way; recorded for the residue
+    /// refusal.
+    Failed,
 }
 
 pub(super) fn capture_cleanup_remedy(

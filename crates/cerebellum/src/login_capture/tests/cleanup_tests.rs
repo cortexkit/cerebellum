@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
 
 use super::super::cleanup::{self, Kept, MAX_CLEANUP_ENTRIES, PREVIOUS_SIGN_IN_MAY_BE_OPEN};
+use super::super::scratch::Removal;
 use super::super::test_support::{
     unused_profile_evidence, FakeEvidence, FakeLauncher, PrivateTree as Tree, Recorded, MARKER,
 };
@@ -406,7 +407,14 @@ fn one_cleanup_reads_a_bounded_number_of_entries() {
     }
     let fixture = host_fixture(&tree);
     fixture.module.sweep_at_startup();
-    assert_eq!(use_reads(&fixture).len(), MAX_CLEANUP_ENTRIES);
+    // Each removed entry is read twice: before its removal starts and at
+    // the removal's gate. No entry past the bound is read at all.
+    let reads = use_reads(&fixture);
+    assert_eq!(reads.len(), 2 * MAX_CLEANUP_ENTRIES);
+    assert_eq!(
+        reads.iter().collect::<BTreeSet<_>>().len(),
+        MAX_CLEANUP_ENTRIES
+    );
     assert_eq!(tree.entries().len(), 5);
 
     // The walk itself stops after the bound: an endless directory is read
@@ -468,9 +476,8 @@ impl CaptureLauncher for RetainingLauncher {
 
 /// A browser whose close failed keeps its profile, and the next sign-in
 /// refuses while that browser may still run. Once the evidence shows it
-/// gone, the next sign-in removes that profile and goes ahead. The fake
-/// journal records nothing here: this process made the profile, which is
-/// its evidence.
+/// gone, the next sign-in removes that profile and goes ahead: the journal
+/// holds the intent its launch recorded.
 #[tokio::test]
 async fn a_failed_close_keeps_the_profile_until_the_browser_is_shown_gone() {
     let tree = Tree::new();
@@ -487,6 +494,7 @@ async fn a_failed_close_keeps_the_profile_until_the_browser_is_shown_gone() {
         .profile_directory()
         .to_path_buf();
     assert_eq!(tree.entries(), vec![retained.clone()]);
+    record_launch_intents(&fixture);
 
     set_use(&fixture, Some(browser_uses_it()));
     let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
@@ -502,8 +510,80 @@ async fn a_failed_close_keeps_the_profile_until_the_browser_is_shown_gone() {
     assert_eq!(tree.entries(), Vec::<PathBuf>::new());
 }
 
-/// A profile this process made is its own evidence only in this process: a
-/// restarted module, with no intent in the journal, keeps it.
+/// Record in the fake journal the intent each launch so far wrote: its
+/// attempt, its profile directory and the creation stamp it carried as its
+/// profile uuid. The cleanup matches all three against the directory as it
+/// is now.
+fn record_launch_intents(fixture: &Fixture) {
+    let intents = fixture
+        .launcher
+        .placements
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|placement| {
+            let directory = placement.profile_directory().to_path_buf();
+            let name = directory.file_name().unwrap().to_str().unwrap();
+            let attempt = format!("capture-{}", name.strip_prefix("profile-").unwrap());
+            let stamp = placement.creation_stamp().unwrap().to_owned();
+            (attempt, CaptureCandidate { directory, stamp })
+        })
+        .collect();
+    *fixture.evidence.recorded.lock().unwrap() = Recorded::Intents(intents);
+}
+
+/// A profile this same process created, kept after its browser's close
+/// failed, is not removed by any later cleanup without the intent its
+/// launch recorded, even once no browser uses it: the startup cleanup keeps
+/// it, the next sign-in is refused, and no browser starts. Its process
+/// evidence is never even read.
+#[tokio::test]
+async fn a_profile_this_process_made_without_its_intent_is_kept() {
+    let tree = Tree::new();
+    let fixture = host_fixture(&tree);
+    set_recorded(&fixture, &[]);
+    let (retained, attempt) = retained_profile(&fixture).await;
+    std::fs::write(retained.join(MARKER), b"synthetic").unwrap();
+    set_use(&fixture, Some(unused_profile_evidence()));
+    fixture.module.sweep_at_startup();
+    assert!(retained.join(MARKER).exists());
+    let (outcome, question) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply, residue_reply(&retained));
+    assert!(question.is_none(), "the person was asked anyway");
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 1);
+    assert!(retained.join(MARKER).exists());
+    assert_eq!(tree.entries(), vec![retained.clone()]);
+    assert_eq!(use_reads(&fixture), Vec::<PathBuf>::new());
+    assert!(fixture
+        .module
+        .created_profiles
+        .lock()
+        .unwrap()
+        .contains_key(&retained));
+
+    // An intent for this attempt and path with another stamp vouches for
+    // nothing either.
+    *fixture.evidence.recorded.lock().unwrap() = Recorded::Intents(BTreeMap::from([(
+        attempt,
+        CaptureCandidate {
+            directory: retained.clone(),
+            stamp: format!("{CAPTURE_STAMP_PREFIX}00"),
+        },
+    )]));
+    fixture.module.sweep_at_startup();
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply, residue_reply(&retained));
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 1);
+    assert!(retained.join(MARKER).exists());
+
+    // With the intent its launch recorded, the same profile goes.
+    record_launch_intents(&fixture);
+    fixture.module.sweep_at_startup();
+    assert!(!retained.exists());
+}
+
+/// Without its intent in the journal, a restarted module keeps a profile an
+/// earlier run made.
 #[tokio::test]
 async fn a_profile_made_before_a_restart_needs_its_intent() {
     let tree = Tree::new();
@@ -701,12 +781,14 @@ fn removal_requires_the_complete_recorded_identity() {
     for stable in mismatches {
         let expected = ProfileIdentity { stable, ..created };
         let error = HostFs
-            .remove_profile(&tree.root, name, &expected)
+            .remove_profile(&tree.root, name, &expected, &mut RemovalGate::new(|| true))
             .unwrap_err();
         assert!(identity_changed(&error), "{stable:?}: {error}");
         assert!(directory.join(MARKER).exists(), "{stable:?}");
     }
-    HostFs.remove_profile(&tree.root, name, &created).unwrap();
+    HostFs
+        .remove_profile(&tree.root, name, &created, &mut RemovalGate::new(|| true))
+        .unwrap();
     assert!(!directory.exists());
 }
 
@@ -740,8 +822,23 @@ async fn a_created_profile_with_a_different_stable_identity_is_kept() {
 /// removal running at the same time.
 const VANISHING: &str = "vanishing-entry-5f1c8e";
 
-/// Clears the removal hook when the test ends, even on failure.
-struct HookGuard;
+/// Holds the removal hook for one test at a time, and clears the hook when
+/// that test ends, even on failure.
+struct HookGuard {
+    _holder: tokio::sync::MutexGuard<'static, ()>,
+}
+
+/// Only one test at a time sets the removal hook, which every removal in
+/// this test binary runs.
+static HOOK_HOLDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+impl HookGuard {
+    async fn take() -> Self {
+        Self {
+            _holder: HOOK_HOLDER.lock().await,
+        }
+    }
+}
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
@@ -769,7 +866,7 @@ fn arm_vanishing(directory: &Path, away: &Path) {
 /// refused without a launch; once nothing interferes, it goes ahead.
 #[tokio::test]
 async fn an_entry_vanishing_mid_removal_is_never_reported_as_removed() {
-    let _guard = HookGuard;
+    let _guard = HookGuard::take().await;
     let tree = Tree::new();
     let fixture = host_fixture(&tree);
     let name = std::ffi::OsStr::new(STALE_PROFILE);
@@ -786,7 +883,12 @@ async fn an_entry_vanishing_mid_removal_is_never_reported_as_removed() {
         profile_directory: directory.clone(),
         creation_stamp: None,
     };
-    assert!(!fixture.module.remove_created(&placement));
+    assert_eq!(
+        fixture
+            .module
+            .remove_created(&placement, RemovalGate::new(|| true)),
+        Removal::Failed
+    );
     assert!(directory.exists());
     assert!(fixture
         .module
@@ -807,4 +909,326 @@ async fn an_entry_vanishing_mid_removal_is_never_reported_as_removed() {
     let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
     assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
     assert!(!directory.exists());
+}
+
+/// Entries planted only by the gate-order tests below, so their removal
+/// hook ignores every other removal running at the same time.
+const GATE_FILE: &str = "gate-order-file-3b9d27";
+const GATE_DIRECTORY: &str = "gate-order-directory-3b9d27";
+
+/// A private profile directory named [`STALE_PROFILE`] holding only entries
+/// whose names [`GATE_FILE`] and [`GATE_DIRECTORY`] start with, one of them
+/// nested, so every child the removal opens is one of them.
+fn gate_order_profile(tree: &Tree) -> PathBuf {
+    let profile = tree.root.join(STALE_PROFILE);
+    cerebellum_core::private_fs::create_dir(&profile).unwrap();
+    std::fs::write(profile.join(GATE_FILE), b"synthetic").unwrap();
+    cerebellum_core::private_fs::create_dir(&profile.join(GATE_DIRECTORY)).unwrap();
+    std::fs::write(profile.join(GATE_DIRECTORY).join(GATE_FILE), b"synthetic").unwrap();
+    profile
+}
+
+/// Every entry under `profile`, itself included.
+fn tree_of(profile: &Path) -> Vec<PathBuf> {
+    let mut entries = vec![profile.to_path_buf()];
+    let mut index = 0;
+    while index < entries.len() {
+        if entries[index].is_dir() {
+            let mut children: Vec<PathBuf> = std::fs::read_dir(&entries[index])
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            children.sort();
+            entries.extend(children);
+        }
+        index += 1;
+    }
+    entries
+}
+
+/// The removal reads the process and lock evidence a second time, after it
+/// has checked the identities and listed what it removes first, and before
+/// it removes anything. When that second reading shows a browser, the
+/// whole tree stays, the next sign-in is refused and no browser starts.
+/// Once both readings prove the profile unused, it goes.
+#[tokio::test]
+async fn a_second_reading_at_the_removal_gate_keeps_the_whole_tree() {
+    let _guard = HookGuard::take().await;
+    let tree = Tree::new();
+    let profile = gate_order_profile(&tree);
+    let before = tree_of(&profile);
+    let fixture = host_fixture(&tree);
+    set_recorded(&fixture, &[STALE_ATTEMPT]);
+    // Whether the removal had begun opening the profile's entries when each
+    // reading was taken.
+    let listing = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let opened = Arc::clone(&listing);
+    *super::super::host_fs::BEFORE_CHILD.lock().unwrap() = Some(Box::new(move |child| {
+        if child == GATE_FILE || child == GATE_DIRECTORY {
+            opened.store(true, SeqCst);
+        }
+    }));
+    let (observed, record) = (Arc::clone(&listing), Arc::clone(&seen));
+    *fixture.evidence.during_use_read.lock().unwrap() = Some(Box::new(move |_| {
+        record.lock().unwrap().push(observed.swap(false, SeqCst));
+    }));
+    let script = || {
+        *fixture.evidence.use_script.lock().unwrap() =
+            [Some(unused_profile_evidence()), Some(browser_uses_it())].into();
+    };
+
+    script();
+    fixture.module.sweep_at_startup();
+    assert_eq!(*seen.lock().unwrap(), vec![false, true]);
+    assert_eq!(tree_of(&profile), before);
+
+    script();
+    let (outcome, question) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply, residue_reply(&profile));
+    assert!(question.is_none(), "the person was asked anyway");
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 0);
+    assert_eq!(tree_of(&profile), before);
+    assert_eq!(*seen.lock().unwrap(), vec![false, true, false, true]);
+
+    fixture.module.sweep_at_startup();
+    assert!(!profile.exists());
+}
+
+/// An empty profile is read a second time too, right before it is
+/// unlinked, and kept when that reading is short of proof.
+#[test]
+fn an_empty_profile_is_kept_when_the_second_reading_refuses() {
+    let tree = Tree::new();
+    let profile = tree.root.join(STALE_PROFILE);
+    cerebellum_core::private_fs::create_dir(&profile).unwrap();
+    let fixture = host_fixture(&tree);
+    set_recorded(&fixture, &[STALE_ATTEMPT]);
+    *fixture.evidence.use_script.lock().unwrap() = [Some(unused_profile_evidence()), None].into();
+    fixture.module.sweep_at_startup();
+    assert_eq!(use_reads(&fixture), vec![profile.clone(), profile.clone()]);
+    assert!(profile.is_dir());
+    fixture.module.sweep_at_startup();
+    assert!(!profile.exists());
+}
+
+/// The gate runs once, however many entries the removal unlinks, and a
+/// refusal leaves every entry, nested ones included, as it was.
+#[test]
+fn a_refused_gate_removes_nothing_and_a_gate_runs_once() {
+    let tree = Tree::new();
+    for nested in [true, false] {
+        let name = std::ffi::OsStr::new(STALE_PROFILE);
+        let created = HostFs.create_profile(&tree.root, name).unwrap();
+        let profile = tree.root.join(STALE_PROFILE);
+        if nested {
+            std::fs::write(profile.join(MARKER), b"synthetic").unwrap();
+            Tree::directory(&profile.join("nested"));
+            Tree::directory(&profile.join("nested").join("deeper"));
+        }
+        let before = tree_of(&profile);
+        let calls = AtomicUsize::new(0);
+        let error = HostFs
+            .remove_profile(
+                &tree.root,
+                name,
+                &created,
+                &mut RemovalGate::new(|| {
+                    calls.fetch_add(1, SeqCst);
+                    false
+                }),
+            )
+            .unwrap_err();
+        assert!(profile_may_be_in_use(&error), "{error}");
+        assert_eq!(calls.load(SeqCst), 1);
+        assert_eq!(tree_of(&profile), before);
+
+        let calls = AtomicUsize::new(0);
+        HostFs
+            .remove_profile(
+                &tree.root,
+                name,
+                &created,
+                &mut RemovalGate::new(|| {
+                    calls.fetch_add(1, SeqCst);
+                    true
+                }),
+            )
+            .unwrap();
+        assert_eq!(calls.load(SeqCst), 1);
+        assert!(!profile.exists());
+    }
+}
+
+/// Writes a marker into each profile it launches into, then launches as the
+/// fake does; with `panics`, its launch task then fails, as a launch that
+/// may have started a browser and lost its handle.
+struct MarkingLauncher {
+    inner: Arc<FakeLauncher>,
+    panics: bool,
+}
+
+impl CaptureLauncher for MarkingLauncher {
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    fn preflight_capture(&self) -> Result<(), Value> {
+        Ok(())
+    }
+
+    fn launch_capture(
+        &self,
+        accepted: &AcceptedBindFacts,
+        launch_attempt_id: &str,
+        placement: &CapturePlacement,
+    ) -> Result<Box<dyn CaptureBrowser>, CaptureLaunchRefusal> {
+        std::fs::write(placement.profile_directory().join(MARKER), b"synthetic").unwrap();
+        assert!(!self.panics, "synthetic failure of the capture launch task");
+        self.inner
+            .launch_capture(accepted, launch_attempt_id, placement)
+    }
+}
+
+/// The capture that created a profile disposes of it only on proof that no
+/// browser it started uses it: a successful close, or no browser started.
+/// A failed close or a launch task that failed after it may have started a
+/// browser keeps the profile with its contents, whatever the launcher's
+/// policy, and the next sign-in is refused without a launch.
+#[tokio::test]
+async fn a_creating_capture_disposes_only_on_close_or_absence_proof() {
+    for case in ["closed", "never_started", "close_failed", "handle_lost"] {
+        let tree = Tree::new();
+        let fixture = host_fixture(&tree);
+        fixture.module.set_launcher(Arc::new(MarkingLauncher {
+            inner: Arc::clone(&fixture.launcher),
+            panics: case == "handle_lost",
+        }));
+        {
+            let mut script = fixture.launcher.script.lock().unwrap();
+            script.close_fails = case == "close_failed";
+            if case == "never_started" {
+                script.launch_refusal = Some("executable".to_string());
+            }
+        }
+        let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+        match case {
+            "closed" => {
+                assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+                assert_eq!(outcome.journal.deletion_succeeded, Some(true));
+                assert_eq!(tree.entries(), Vec::<PathBuf>::new(), "{case}");
+            }
+            "never_started" => {
+                assert_eq!(outcome.reply["outcome"], "capture_launch_failed");
+                assert_eq!(outcome.reply["stage"], "executable");
+                assert_eq!(outcome.journal.deletion_succeeded, Some(true));
+                assert_eq!(tree.entries(), Vec::<PathBuf>::new(), "{case}");
+            }
+            _ => {
+                assert_ne!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+                assert_eq!(
+                    outcome.journal.deletion_succeeded,
+                    Some(false),
+                    "{case}: {}",
+                    outcome.reply
+                );
+                assert_eq!(fixture.vault.calls(), 0, "{case}");
+                let entries = tree.entries();
+                assert_eq!(entries.len(), 1, "{case}");
+                assert!(entries[0].join(MARKER).exists(), "{case}");
+
+                set_use(&fixture, None);
+                let launches = fixture.launcher.launches.load(SeqCst);
+                let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+                assert_eq!(outcome.reply, residue_reply(&entries[0]), "{case}");
+                assert_eq!(fixture.launcher.launches.load(SeqCst), launches, "{case}");
+                assert!(entries[0].join(MARKER).exists(), "{case}");
+            }
+        }
+    }
+}
+
+/// Poll one capture until a call waits in `gate`, then drop it, as a caller
+/// that goes away does.
+async fn drop_capture_inside(fixture: &Fixture, gate: &Arc<BlockingGate>) {
+    let request = ollama();
+    let first = capture(fixture, &request, allow());
+    tokio::pin!(first);
+    let waiting = Arc::clone(gate);
+    let entered = tokio::task::spawn_blocking(move || waiting.wait_entered());
+    tokio::select! {
+        (outcome, _) = &mut first => {
+            panic!("the capture ended before reaching the gate: {}", outcome.reply)
+        }
+        entered = entered => assert!(entered.unwrap(), "the capture never reached the gate"),
+    }
+}
+
+/// While the dropped capture's blocking work runs, another capture is
+/// refused and starts no cleanup and no browser, and the startup cleanup
+/// stays away.
+async fn assert_slot_held(fixture: &Fixture, launches: usize) {
+    let queries = journal_queries(fixture);
+    let (outcome, question) = tokio::time::timeout(
+        Duration::from_secs(10),
+        capture(fixture, &ollama(), allow()),
+    )
+    .await
+    .expect("a second capture waited on the first one's work");
+    assert_eq!(outcome.reply["outcome"], "capture_in_progress");
+    assert!(question.is_none());
+    fixture.module.sweep_at_startup();
+    assert_eq!(journal_queries(fixture), queries);
+    assert_eq!(use_reads(fixture), Vec::<PathBuf>::new());
+    assert_eq!(fixture.launcher.launches.load(SeqCst), launches);
+    assert_eq!(fixture.vault.calls(), 0);
+}
+
+/// Open `gate` and wait until the dropped capture's work has released the
+/// slot; then captures go on, and the next one removes the profile the
+/// dropped one left.
+async fn release_and_capture(fixture: &Fixture, gate: &BlockingGate, launches: usize) {
+    gate.open();
+    tokio::time::timeout(Duration::from_secs(30), fixture.module.slot_released())
+        .await
+        .expect("the slot was never released");
+    assert_eq!(fixture.launcher.launches.load(SeqCst), launches);
+    let (outcome, _) = capture(fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+    assert_eq!(fixture.launcher.launches.load(SeqCst), launches + 1);
+    assert!(
+        fixture.fs.contents().is_empty(),
+        "{:?}",
+        fixture.fs.contents()
+    );
+}
+
+/// A capture dropped while its browser launch runs keeps the capture slot
+/// until that launch has returned.
+#[tokio::test]
+async fn a_dropped_capture_keeps_the_slot_until_its_launch_ends() {
+    let fixture = fixture();
+    let gate = Arc::new(BlockingGate::default());
+    *fixture.launcher.launch_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    drop_capture_inside(&fixture, &gate).await;
+    assert_eq!(fixture.fs.contents().len(), 1, "the profile was created");
+    assert_slot_held(&fixture, 0).await;
+    assert_eq!(fixture.fs.contents().len(), 1);
+    *fixture.launcher.launch_gate.lock().unwrap() = None;
+    release_and_capture(&fixture, &gate, 1).await;
+}
+
+/// A capture dropped while its browser closes keeps the capture slot until
+/// that close has returned.
+#[tokio::test]
+async fn a_dropped_capture_keeps_the_slot_until_its_close_ends() {
+    let fixture = fixture();
+    let gate = Arc::new(BlockingGate::default());
+    *fixture.launcher.close_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    drop_capture_inside(&fixture, &gate).await;
+    assert_slot_held(&fixture, 1).await;
+    assert_eq!(
+        fixture.fs.contents().len(),
+        1,
+        "the profile was removed early"
+    );
+    *fixture.launcher.close_gate.lock().unwrap() = None;
+    release_and_capture(&fixture, &gate, 1).await;
 }

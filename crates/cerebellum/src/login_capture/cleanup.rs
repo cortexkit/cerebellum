@@ -12,24 +12,27 @@
 //!   names exactly that directory for the attempt `capture-<id>` and carries,
 //!   as its profile uuid, the stamp rederived from the root's and the
 //!   directory's stable identities as they are now (see [`capture_stamp`]
-//!   and [`ScratchEvidence::recorded_captures`]); or this same process
-//!   created it and its identity, read from held descriptors, is unchanged
-//!   since. When this process created a directory at that path and the one
-//!   there now has a different identity, it is kept whatever the journal
-//!   says. An intent without a stamp, written before stamps existed, vouches
-//!   for nothing;
+//!   and [`ScratchEvidence::recorded_captures`]). That holds for a directory
+//!   this same process created too: only the call that created a directory
+//!   may remove it on the evidence of having created it (see
+//!   [`CaptureModule::remove_created`]). When this process created a
+//!   directory at that path and the one there now has a different identity,
+//!   it is kept whatever the journal says. An intent without a stamp,
+//!   written before stamps existed, vouches for nothing;
 //! - positive evidence shows no browser uses it: every process of this user
 //!   was read and none names the directory, and Chrome's lock inside it does
 //!   not name a live browser. These are the readings launch recovery uses
 //!   before it releases a profile
-//!   ([`crate::launch_recovery::ProfileEvidence::permits_clear`]).
+//!   ([`crate::launch_recovery::ProfileEvidence::permits_clear`]). They are
+//!   read twice: before the removal starts, and again by its gate right
+//!   before the first thing it destroys (see [`RemovalGate`]).
 //!
 //! The removal itself goes through descriptors held on the root and on the
-//! directory, and checks both identities again after the evidence was read
-//! (see [`CaptureFs::remove_profile`]). Everything else is kept: something
-//! that is not ours, a symbolic link, an entry that was swapped, one that
-//! could not be read, one a browser uses, one with no record, and one whose
-//! evidence is incomplete. Whatever is kept stops the next sign-in.
+//! directory, and checks both identities again after the first evidence was
+//! read (see [`CaptureFs::remove_profile`]). Everything else is kept:
+//! something that is not ours, a symbolic link, an entry that was swapped,
+//! one that could not be read, one a browser uses, one with no record, and
+//! one whose evidence is incomplete. Whatever is kept stops the next sign-in.
 
 use std::ffi::OsString;
 
@@ -53,7 +56,9 @@ pub(super) struct Inputs {
     /// `None` until the launch service published its evidence.
     pub(super) evidence: Option<Arc<dyn ScratchEvidence>>,
     /// Profile directories this process created, with their identities
-    /// read from held descriptors right after creation.
+    /// read from held descriptors right after creation. In a cleanup they
+    /// only veto: a directory at one of these paths with another identity
+    /// is kept.
     pub(super) created: Arc<Mutex<BTreeMap<PathBuf, ProfileIdentity>>>,
 }
 
@@ -150,13 +155,12 @@ pub(super) fn checked_cleanup(inputs: &Inputs, root: &Path) -> CleanupReport {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    // A directory this process did not create can only be vouched for by
-    // a retained intent whose profile uuid is the stamp rederived from the
-    // directory as it is now. The lookup reads memory only, and only when
-    // there is something to look up.
+    // Every directory, whether or not this process created it, is vouched
+    // for only by a retained intent whose profile uuid is the stamp
+    // rederived from the directory as it is now. The lookup reads memory
+    // only, and only when there is something to look up.
     let lookups: BTreeMap<String, CaptureCandidate> = candidates
         .iter()
-        .filter(|candidate| !created.contains_key(&candidate.path))
         .filter_map(|candidate| {
             let (root, directory) = candidate.identity.stable?;
             Some((
@@ -178,11 +182,13 @@ pub(super) fn checked_cleanup(inputs: &Inputs, root: &Path) -> CleanupReport {
             // longer that one: a journal record naming the path cannot
             // vouch for whatever replaced it.
             Some(made) if !same_directory(made, &candidate.identity) => Err(Kept::Changed),
-            Some(_) => remove_if_unused(inputs, root, &candidate),
-            None if recorded.contains(&candidate.attempt) => {
+            // Having created it is not enough on its own: only the call
+            // that created a directory may dispose of it on that evidence
+            // alone (see `CaptureModule::remove_created`).
+            _ if recorded.contains(&candidate.attempt) => {
                 remove_if_unused(inputs, root, &candidate)
             }
-            None => Err(Kept::Unrecorded),
+            _ => Err(Kept::Unrecorded),
         };
         match outcome {
             Ok(()) => {
@@ -237,27 +243,39 @@ fn shaped_like_ours(
     })
 }
 
+/// Remove a recorded candidate when no browser uses it. The evidence is read
+/// twice: once here, and again by the removal's gate right before the first
+/// thing it destroys, after it has checked both identities and listed what
+/// it removes first. Either reading short of proof keeps the whole tree.
 fn remove_if_unused(inputs: &Inputs, root: &Path, candidate: &Candidate) -> Result<(), Kept> {
-    match inputs
-        .evidence
-        .as_ref()
-        .and_then(|evidence| evidence.profile_use(&candidate.path))
-    {
-        Some(evidence) if evidence.permits_clear().is_ok() => {}
-        Some(_) | None => return Err(Kept::MayBeInUse),
+    let Some(evidence) = inputs.evidence.as_deref() else {
+        return Err(Kept::MayBeInUse);
+    };
+    if !proves_unused(evidence, &candidate.path) {
+        return Err(Kept::MayBeInUse);
     }
+    let mut gate = RemovalGate::new(|| proves_unused(evidence, &candidate.path));
     // The evidence read the directory by path; the removal checks again,
     // through held descriptors, that the root and the directory are still
     // the ones identified before it.
     match inputs
         .fs
-        .remove_profile(root, &candidate.name, &candidate.identity)
+        .remove_profile(root, &candidate.name, &candidate.identity, &mut gate)
     {
         Ok(()) => Ok(()),
+        Err(error) if profile_may_be_in_use(&error) => Err(Kept::MayBeInUse),
         Err(error) if identity_changed(&error) => Err(Kept::Changed),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(Kept::DeletionFailed(error.kind())),
     }
+}
+
+/// Whether every process and Chrome's lock were read and none uses
+/// `directory`.
+fn proves_unused(evidence: &dyn ScratchEvidence, directory: &Path) -> bool {
+    evidence
+        .profile_use(directory)
+        .is_some_and(|evidence| evidence.permits_clear().is_ok())
 }
 
 /// The capture id in a name spelled as this module names a throwaway
