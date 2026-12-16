@@ -354,7 +354,15 @@ async fn assert_windows_recovery_without_a_launcher(mode: Option<&str>) {
     let recorded_generation =
         BrowserProcessGeneration::from_windows_filetime(supervisor.pid, supervisor.start_time);
     state
-        .with_journal(|journal| assert!(journal.active_launch_record(sequence).unwrap().is_some()))
+        .with_journal(|journal| {
+            assert!(journal
+                .windows_has_unsettled_durable_profile(project)
+                .unwrap());
+            assert_eq!(
+                journal.read_attempt(sequence).unwrap().lifecycle,
+                LifecycleState::Dispatched
+            );
+        })
         .unwrap();
     drop(cleanup);
     drop(state);
@@ -392,7 +400,12 @@ async fn assert_windows_recovery_without_a_launcher(mode: Option<&str>) {
             assert!(recovered.pending.is_empty());
             recovered
                 .with_journal(|journal| {
-                    assert!(journal.active_launch_record(sequence).unwrap().is_none())
+                    assert!(!journal
+                        .windows_has_unsettled_durable_profile(project)
+                        .unwrap());
+                    let record = journal.read_attempt(sequence).unwrap();
+                    assert_eq!(record.lifecycle, LifecycleState::Finalized);
+                    assert!(record.recovery_supplied_terminal);
                 })
                 .unwrap();
         },
