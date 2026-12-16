@@ -59,10 +59,13 @@ mount -t tmpfs -o nosuid,nodev,noexec,mode=1777 tmpfs "$root/dev/shm"
 
 # Debootstrap provides the normal character devices. Expose only the real
 # backing block node's metadata, without access to the disk or other host devices.
-install -D -m 000 /dev/null "$root$source_device"
-mount --bind "$source_device" "$root$source_device"
-mount -o remount,bind,ro,nodev,nosuid,noexec "$root$source_device"
-device_options=",$(findmnt -nro OPTIONS --mountpoint "$root$source_device"),"
+device_target="$root$source_device"
+install -D -m 000 /dev/null "$device_target"
+# A device node is ambiguous as the only argument to a remount: mount can
+# select the filesystem backed by that device instead of the bind target.
+# Name both ends and apply the restrictions only to the fixture's file mount.
+mount -o bind,ro,nodev,nosuid,noexec --source "$source_device" --target "$device_target"
+device_options=",$(findmnt -nro OPTIONS --mountpoint "$device_target"),"
 if [[ $device_options != *,ro,* || $device_options != *,nodev,* ]]; then
   echo 'NOT VERIFIED: backing disk node is not metadata-only.' >&2
   exit 1
