@@ -2,6 +2,7 @@
 
 mod contract;
 mod decode;
+mod geometry;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use contract::{read_picture_text_with, PictureTextPasses};
@@ -11,6 +12,7 @@ pub use contract::{
 #[cfg(any(test, feature = "test-support"))]
 pub use decode::check_released_jpeg;
 pub use decode::{DecodedPicture, PictureTextInput};
+pub use geometry::{PictureTextRow, PictureTextRows};
 
 /// Without a native reader, leave the picture untouched and report no facts.
 pub fn read_picture_text(
