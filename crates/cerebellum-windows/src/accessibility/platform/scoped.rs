@@ -90,12 +90,7 @@ where
             let result = (|| {
                 let _apartment = ComApartment::initialize()?;
                 let deadline = Deadline::new(end.saturating_duration_since(Instant::now()));
-                let timeout = deadline.remaining();
-                #[cfg(test)]
-                let timeout = timeout.inspect_err(|_| {
-                    diagnostic::stage("deadline expired before UIA client creation");
-                });
-                let source = UiaSource::new(pid, generation, timeout?)?;
+                let source = UiaSource::new(pid, generation, &deadline)?;
                 // Name the client so its interfaces release before CoUninitialize.
                 let client = ScopedUia { source, deadline };
                 run(&client)

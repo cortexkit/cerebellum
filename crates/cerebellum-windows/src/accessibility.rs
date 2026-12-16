@@ -690,22 +690,38 @@ fn re_find_invoke_target<Source: ElementSource>(
     Ok((target, state.unreadable_subtrees))
 }
 
+#[cfg(test)]
 fn invoke_accessibility_from<Source: InvokeSource>(
     source: &mut Source,
     pid: u32,
     element_name: &UiaElementName,
     bounds: AccessibilityInvokeBounds,
 ) -> Result<AccessibilityInvokeOutcome, AccessibilityInvokeError> {
+    invoke_before_deadline(
+        source,
+        pid,
+        element_name,
+        bounds,
+        &Deadline::new(bounds.timeout),
+    )
+}
+
+fn invoke_before_deadline<Source: InvokeSource>(
+    source: &mut Source,
+    pid: u32,
+    element_name: &UiaElementName,
+    bounds: AccessibilityInvokeBounds,
+    deadline: &Deadline,
+) -> Result<AccessibilityInvokeOutcome, AccessibilityInvokeError> {
     let bounds = AccessibilityInvokeBounds {
         max_depth: supported_depth(bounds.max_depth),
         ..bounds
     };
-    let deadline = Deadline::new(bounds.timeout);
     let (target, unreadable_subtrees) =
-        re_find_invoke_target(source, pid, element_name, bounds, &deadline)?;
+        re_find_invoke_target(source, pid, element_name, bounds, deadline)?;
 
     let pattern = source
-        .current_invoke_pattern(&target.handle, &deadline)
+        .current_invoke_pattern(&target.handle, deadline)
         .map_err(AccessibilityInvokeError::Invocation)?
         .ok_or_else(|| AccessibilityInvokeError::InvokePatternUnavailable {
             element_name: element_name.clone(),
@@ -720,7 +736,7 @@ fn invoke_accessibility_from<Source: InvokeSource>(
         .remaining()
         .map_err(AccessibilityInvokeError::Invocation)?;
     source
-        .invoke_pattern(&pattern, &deadline)
+        .invoke_pattern(&pattern, deadline)
         .map_err(AccessibilityInvokeError::Invocation)?;
     let foreground_after = source.foreground_window();
     deadline
@@ -738,6 +754,7 @@ fn invoke_accessibility_from<Source: InvokeSource>(
 #[cfg(target_os = "windows")]
 mod platform {
     pub mod scoped;
+    mod walker;
     use std::ffi::c_void;
     use std::mem;
     use std::ptr::{self, NonNull};
@@ -757,7 +774,7 @@ mod platform {
     };
 
     use super::{
-        failure_for_hresult, invoke_accessibility_from, read_tree_before_deadline,
+        failure_for_hresult, invoke_before_deadline, read_tree_before_deadline,
         AccessibilityInvokeBounds, AccessibilityInvokeError, AccessibilityInvokeOutcome,
         AccessibilityReadBounds, AccessibilityReadFailure, Deadline, ElementSnapshot,
         ElementSource, InvokeSource, RootSnapshot, TargetState, UiaAccessibilityTree,
@@ -855,8 +872,7 @@ mod platform {
         let _apartment = ComApartment::initialize()?;
         let initial_start = initial_process_start(pid)?;
         let deadline = Deadline::new(bounds.timeout);
-        let remaining = deadline.remaining()?;
-        let mut source = UiaSource::new(pid, initial_start, remaining)?;
+        let mut source = UiaSource::new(pid, initial_start, &deadline)?;
         let tree = read_tree_before_deadline(&mut source, pid, bounds, &deadline)?;
         source.confirm_target()?;
         Ok(tree)
@@ -872,12 +888,9 @@ mod platform {
         let initial_start =
             initial_process_start(pid).map_err(AccessibilityInvokeError::Resolution)?;
         let deadline = Deadline::new(bounds.timeout);
-        let remaining = deadline
-            .remaining()
+        let mut source = UiaSource::new(pid, initial_start, &deadline)
             .map_err(AccessibilityInvokeError::Resolution)?;
-        let mut source = UiaSource::new(pid, initial_start, remaining)
-            .map_err(AccessibilityInvokeError::Resolution)?;
-        invoke_accessibility_from(&mut source, pid, element_name, bounds)
+        invoke_before_deadline(&mut source, pid, element_name, bounds, &deadline)
     }
 
     fn initial_process_start(pid: u32) -> Result<u64, AccessibilityReadFailure> {
@@ -1010,8 +1023,9 @@ mod platform {
         fn new(
             pid: u32,
             initial_start: u64,
-            timeout: Duration,
+            deadline: &Deadline,
         ) -> Result<Self, AccessibilityReadFailure> {
+            deadline.remaining()?;
             let mut raw = ptr::null_mut();
             // SAFETY: the CLSID and IID identify the system UI Automation COM
             // class and IUIAutomation2; aggregation is disabled and `raw` is writable.
@@ -1036,7 +1050,7 @@ mod platform {
                 diagnostic::hresult("CoCreateInstance returned a null COM pointer", result);
             }
             let automation = automation.ok_or(AccessibilityReadFailure::PlatformReadFailed)?;
-            let timeout_ms = milliseconds(timeout);
+            let timeout_ms = milliseconds(deadline.remaining()?);
 
             // `IUIAutomation2::put_AutoSetFocus(FALSE)` must precede every element
             // access. UIA otherwise permits operations to focus a control, which
@@ -1047,18 +1061,8 @@ mod platform {
                 .map_err(|code| failure_for_hresult(code, TargetState::Same))?;
             Self::put_uia_timeout(&automation, UIA2_PUT_TRANSACTION_TIMEOUT, timeout_ms)
                 .map_err(|code| failure_for_hresult(code, TargetState::Same))?;
-            let walker =
-                Self::interface_out(&automation, UIA_CONTROL_VIEW_WALKER).map_err(|code| {
-                    #[cfg(test)]
-                    diagnostic::hresult("get_ControlViewWalker", code);
-                    failure_for_hresult(code, TargetState::Same)
-                })?;
-            #[cfg(test)]
-            if walker.is_none() {
-                diagnostic::stage("get_ControlViewWalker returned a null COM pointer");
-            }
-            let walker = walker.ok_or(AccessibilityReadFailure::PlatformReadFailed)?;
-
+            let walker = walker::control_view(&automation, deadline)?;
+            deadline.remaining()?;
             Ok(Self {
                 pid,
                 initial_start,
