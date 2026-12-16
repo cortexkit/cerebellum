@@ -7,6 +7,9 @@ use cerebellum_linux::desk_trace as read_state_desk_trace;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 use cerebellum_windows::desk_trace as read_state_desk_trace;
 
+#[cfg(test)]
+mod picture_text;
+
 fn partial_read_note(limits: ReadLimitsHit, unreadable: usize) -> String {
     fn count(number: usize) -> String {
         if number >= 1000 {

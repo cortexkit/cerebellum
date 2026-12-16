@@ -7,6 +7,11 @@ use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
+use cerebellum_computer::app_state::picture_text::PictureTextRows;
+#[cfg(test)]
+use std::sync::{Arc, OnceLock};
+
 mod plain;
 
 const GENERIC_SUCCESS_FALLBACK: &str = "Done.";
@@ -28,6 +33,9 @@ tokio::task_local! {
     pub(crate) static SETTLEMENT_NOTE_OMITTED: Cell<bool>;
     /// A background-mode explanation for this call's text, never structured content.
     pub(crate) static APP_USE_NOTE: RefCell<Option<String>>;
+    /// Optional picture rows for this result only, separate from the internal reply.
+    #[cfg(test)]
+    pub(crate) static PICTURE_TEXT: PictureTextSlot;
     /// Why this call's screenshot has no handle, for its text only: the bytes
     /// were returned, but too large for `image.resolve` to send back in one
     /// frame. The structured reply says the same through its own rule.
@@ -43,6 +51,51 @@ pub(crate) fn record_keys_posted() {
 
 pub(crate) fn app_use_note(note: String) {
     let _ = APP_USE_NOTE.try_with(|slot| *slot.borrow_mut() = Some(note));
+}
+
+/// A fresh result scope starts with no rows and an empty shared receipt.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct PictureTextSlot {
+    pub(crate) supplement: RefCell<Option<PictureTextSupplement>>,
+    pub(crate) receipt: PictureTextReceiptCell,
+}
+
+#[cfg(test)]
+pub(crate) struct PictureTextSupplement {
+    pub(crate) image_id: String,
+    pub(crate) rows: PictureTextRows,
+}
+
+#[cfg(test)]
+pub(crate) type PictureTextReceiptCell = Arc<OnceLock<PictureTextReceipt>>;
+
+/// Identifies the supplemented text and its paired picture so settlement can
+/// check the chosen reply without retaining copies of either here.
+#[cfg(test)]
+pub(crate) struct PictureTextReceipt {
+    pub(crate) original_len: usize,
+    pub(crate) image_id: String,
+    pub(crate) state_text_sha256: [u8; 32],
+    pub(crate) delivery: PictureTextDelivery,
+}
+
+#[cfg(test)]
+pub(crate) enum PictureTextDelivery {
+    Direct {
+        part_id: String,
+        data_sha256: [u8; 32],
+    },
+    Program {
+        handle_sha256: [u8; 32],
+    },
+}
+
+#[cfg(test)]
+pub(crate) fn set_picture_text(image_id: String, rows: PictureTextRows) {
+    let _ = PICTURE_TEXT.try_with(|slot| {
+        *slot.supplement.borrow_mut() = Some(PictureTextSupplement { image_id, rows });
+    });
 }
 
 /// Records, for this one call, that a reply's screenshot is too large to have
