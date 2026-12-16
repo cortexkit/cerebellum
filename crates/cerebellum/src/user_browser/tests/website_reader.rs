@@ -3079,3 +3079,227 @@ async fn an_older_chrome_card_cannot_replace_a_named_always_permission_after_res
         );
     }
 }
+
+/// A store whose wall clock reads `T` and whose suspend-inclusive clock reads
+/// one minute after boot, with both clocks kept for the test to advance.
+fn elapsed_store() -> (
+    Arc<AgentGrants>,
+    Arc<ManualWallClock>,
+    Arc<crate::agent_grants::TestWebsiteClock>,
+) {
+    let clock = Arc::new(ManualWallClock::at(T));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    uptime.set_ms(MINUTE);
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_lease_clock(uptime.clone()),
+    );
+    (store, clock, uptime)
+}
+
+fn screenshots(fixture: &Fixture) -> usize {
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .filter(|step| step["method"] == "Page.captureScreenshot")
+        .count()
+}
+
+/// A 30-minute answer ends 30 elapsed minutes after this computer accepted
+/// it, whatever its wall stamp says, and its row never shows a later expiry
+/// than the settlement's wall time plus the elapsed time left. Times are in
+/// minutes after the request, on the suspend-inclusive clock (`elapsed`) and
+/// the wall clock (`wall`).
+#[tokio::test]
+async fn a_timed_chrome_answer_ends_thirty_elapsed_minutes_after_it_was_accepted() {
+    // (case, accepted elapsed, wall stamp, settled elapsed, settled wall,
+    //  expiry elapsed, expiry wall)
+    let cases = [
+        // The wall clock ran fast when the answer was stamped and was right
+        // again by the time the answer arrived.
+        ("fast wall stamp", 10, 25, 26, 26, 40, 40),
+        // Waiting for the person is not charged to the window.
+        ("long wait before the answer", 20, 20, 21, 21, 50, 50),
+        ("delayed delivery", 10, 10, 26, 26, 40, 40),
+        // The wall clock did not count 16 minutes of sleep before delivery.
+        ("suspend before delivery", 10, 10, 26, 10, 40, 24),
+        // The wall clock read 15 minutes ahead at the request and was set
+        // back after the answer.
+        ("wall corrected back", 10, 10, 26, 11, 40, 25),
+    ];
+    for (case, accepted, stamped, settled_elapsed, settled_wall, end_elapsed, end_wall) in cases {
+        for choice in [SITE, PUBLIC] {
+            let case = format!("{case}, {choice}");
+            let (store, clock, uptime) = elapsed_store();
+            let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[choice]);
+            let fixture = detach_offers(&store, &[card], None).await;
+            fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+            let mut approved = answer("el_timed", choice, Some(T + stamped * MINUTE));
+            approved["answered_uptime_ms"] = json!(MINUTE + accepted * MINUTE);
+            uptime.advance_ms(settled_elapsed * MINUTE);
+            clock.advance_ms(settled_wall * MINUTE);
+            drain(&fixture, vec![approved]).await;
+            let [row] = rows(&store).try_into().unwrap();
+            assert_eq!(row.granted_at_ms, T + stamped * MINUTE, "{case}");
+            assert_eq!(row.expires_at_ms, Some(T + end_wall * MINUTE), "{case}");
+            let Some(WebsiteEffect::Applied(effect)) = effect(&fixture, "el_timed") else {
+                panic!("{case}: no applied effect");
+            };
+            assert_eq!(
+                effect.expires_no_later_than_ms,
+                Some(T + end_wall * MINUTE),
+                "{case}"
+            );
+
+            // Both clocks advance together from here. One millisecond before
+            // the end, reading and typing still work.
+            let tab = fixture.claim(1).await;
+            let left = (end_elapsed - settled_elapsed) * MINUTE;
+            assert_eq!(left, (end_wall - settled_wall) * MINUTE, "{case}");
+            uptime.advance_ms(left - 1);
+            clock.advance_ms(left - 1);
+            let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(snapshot["outcome"], "ok", "{case}: {snapshot}");
+            assert!(cards.is_empty(), "{case}");
+            let typed = fixture
+                .call(1, type_message(&tab, &snapshot), "deny")
+                .await
+                .0;
+            assert_eq!(typed["outcome"], "ok", "{case}: {typed}");
+            assert_eq!(rows(&store).len(), 1, "{case}");
+
+            // At the end nothing more reaches the page.
+            uptime.advance_ms(1);
+            clock.advance_ms(1);
+            let shots = screenshots(&fixture);
+            let (inputs, captures) = {
+                let state = fixture.state.lock().unwrap();
+                (state.inputs.len(), state.captures.len())
+            };
+            let (refused, _) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(refused["reason"], "consent_declined", "{case}: {refused}");
+            let (shot, _) = fixture
+                .call(
+                    1,
+                    json!({"browser":"user","action":"screenshot","tab":tab}),
+                    "deny",
+                )
+                .await;
+            assert_ne!(shot["outcome"], "ok", "{case}: {shot}");
+            let (typed, _) = fixture.call(1, type_message(&tab, &snapshot), "deny").await;
+            assert_ne!(typed["outcome"], "ok", "{case}: {typed}");
+            assert_eq!(typed["input_dispatched"], false, "{case}: {typed}");
+            let state = fixture.state.lock().unwrap();
+            assert_eq!(state.inputs.len(), inputs, "{case}");
+            assert_eq!(state.captures.len(), captures, "{case}");
+            drop(state);
+            assert_eq!(screenshots(&fixture), shots, "{case}");
+            assert!(rows(&store).is_empty(), "{case}");
+        }
+    }
+}
+
+/// Only a positive reading taken between the request and the settlement, at
+/// the reading's own millisecond precision, can start a 30-minute window.
+/// Without one the answer grants nothing, takes no action, records that it
+/// was not applied, and the next request asks again.
+#[tokio::test]
+async fn a_timed_chrome_answer_without_usable_elapsed_evidence_grants_nothing() {
+    // The request reads one minute after boot and the settlement 13 minutes.
+    let cases = [
+        ("missing", None, false),
+        ("text", Some(json!("660000")), false),
+        ("negative", Some(json!(-1)), false),
+        ("fraction", Some(json!(660_000.5)), false),
+        ("zero", Some(json!(0)), false),
+        ("before the request", Some(json!(MINUTE - 1)), false),
+        ("after the settlement", Some(json!(13 * MINUTE + 1)), false),
+        ("overflowing", Some(json!(u64::MAX)), false),
+        (
+            "overflowing in nanoseconds",
+            Some(json!(u64::MAX / 1_000_000)),
+            false,
+        ),
+        ("the request's own millisecond", Some(json!(MINUTE)), true),
+        (
+            "the settlement's own millisecond",
+            Some(json!(13 * MINUTE)),
+            true,
+        ),
+        ("accepted between", Some(json!(11 * MINUTE)), true),
+    ];
+    for (case, reading, granted) in cases {
+        let (store, clock, uptime) = elapsed_store();
+        let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
+        let fixture = detach_offers(&store, &[card], None).await;
+        let mut approved = answer("el_timed", SITE, Some(T + 10 * MINUTE));
+        if let Some(reading) = reading {
+            approved["answered_uptime_ms"] = reading;
+        }
+        uptime.advance_ms(12 * MINUTE);
+        clock.advance_ms(12 * MINUTE);
+        drain(&fixture, vec![approved]).await;
+        let tab = fixture.claim(1).await;
+        let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
+        if granted {
+            assert_eq!(reply["outcome"], "ok", "{case}: {reply}");
+            assert!(cards.is_empty(), "{case}");
+            assert_eq!(rows(&store).len(), 1, "{case}");
+            continue;
+        }
+        assert!(rows(&store).is_empty(), "{case}");
+        assert_eq!(
+            effect(&fixture, "el_timed"),
+            Some(WebsiteEffect::NotApplied),
+            "{case}"
+        );
+        // The refused read raised a new card: the next request asks again.
+        assert_eq!(reply["reason"], "consent_declined", "{case}: {reply}");
+        assert_eq!(cards.len(), 1, "{case}");
+        let state = fixture.state.lock().unwrap();
+        assert!(
+            state.inputs.is_empty() && state.captures.is_empty(),
+            "{case}"
+        );
+    }
+}
+
+/// The elapsed reading is reported in whole milliseconds rounded down, and
+/// the elapsed time left is rounded down onto the wall clock, so neither can
+/// lengthen the window. With the request read 0.4 ms past a millisecond, the
+/// row ends 1 ms before 30 minutes after the answer, and nothing more is read
+/// from that moment.
+#[tokio::test]
+async fn a_fractional_millisecond_reading_ends_the_chrome_window_at_its_floor() {
+    let (store, clock, uptime) = elapsed_store();
+    uptime.advance_ns(400_000);
+    let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
+    let fixture = detach_offers(&store, &[card], None).await;
+    // Accepted 10 minutes after the request, at 11 minutes and 0.4 ms after
+    // boot, which the record reports as 11 minutes.
+    let mut approved = answer("el_timed", SITE, Some(T + 10 * MINUTE));
+    approved["answered_uptime_ms"] = json!(11 * MINUTE);
+    uptime.advance_ms(12 * MINUTE);
+    clock.advance_ms(12 * MINUTE);
+    drain(&fixture, vec![approved]).await;
+    let [row] = rows(&store).try_into().unwrap();
+    assert_eq!(row.expires_at_ms, Some(T + 40 * MINUTE - 1));
+    let tab = fixture.claim(1).await;
+    uptime.advance_ms(28 * MINUTE - 2);
+    clock.advance_ms(28 * MINUTE - 2);
+    let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert!(cards.is_empty());
+    let captures = fixture.state.lock().unwrap().captures.len();
+    uptime.advance_ms(1);
+    clock.advance_ms(1);
+    let (refused, _) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(refused["reason"], "consent_declined", "{refused}");
+    assert_eq!(fixture.state.lock().unwrap().captures.len(), captures);
+    assert!(rows(&store).is_empty());
+}

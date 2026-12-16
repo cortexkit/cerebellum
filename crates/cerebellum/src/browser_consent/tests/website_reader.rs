@@ -985,3 +985,186 @@ async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
         .await;
     }
 }
+
+const MINUTE: u64 = 60_000;
+
+/// Whether the test holder may still read `FIRST` in the agent's profile.
+fn reads_first(fixture: &Fixture) -> bool {
+    let holder = GrantHolder::Head {
+        agent_id: "browser-tests".into(),
+    };
+    let demand = crate::agent_grants::GrantDemand::Browser {
+        target: BrowserTarget::AgentProfile,
+        origin: FIRST.into(),
+        severity: authorization::Severity::new(2, false, false),
+        hazards: Default::default(),
+    };
+    fixture
+        .planes
+        .management
+        .agent_grants()
+        .authorize(&holder, demand)
+        .is_some_and(|grant| grant.is_live())
+}
+
+/// A 30-minute answer ends 30 elapsed minutes after this computer accepted
+/// it, whatever its wall stamp says, and its rows never show a later expiry
+/// than the settlement's wall time plus the elapsed time left. Times are in
+/// minutes after the request, on the suspend-inclusive clock (`elapsed`) and
+/// the wall clock (`wall`), which reads 100 ms at the request.
+#[tokio::test]
+async fn a_timed_profile_answer_ends_thirty_elapsed_minutes_after_it_was_accepted() {
+    // (case, accepted elapsed, wall stamp, settled elapsed, settled wall,
+    //  expiry elapsed, expiry wall)
+    let cases = [
+        // The wall clock ran fast when the answer was stamped and was right
+        // again by the time the answer arrived.
+        ("fast wall stamp", 10, 25, 26, 26, 40, 40),
+        // Waiting for the person is not charged to the window.
+        ("long wait before the answer", 20, 20, 21, 21, 50, 50),
+        ("delayed delivery", 10, 10, 26, 26, 40, 40),
+        // The wall clock did not count 16 minutes of sleep before delivery.
+        ("suspend before delivery", 10, 10, 26, 10, 40, 24),
+        // The wall clock read 15 minutes ahead at the request and was set
+        // back after the answer.
+        ("wall corrected back", 10, 10, 26, 11, 40, 25),
+    ];
+    for (case, accepted, stamped, settled_elapsed, settled_wall, end_elapsed, end_wall) in cases {
+        for choice in [SiteThirtyMinutes, AllSitesThirtyMinutes] {
+            let case = format!("{case}, {choice:?}");
+            let fixture = Fixture::new(false);
+            fixture.uptime.set_ms(MINUTE);
+            fixture
+                .file(
+                    "ahead",
+                    &[FIRST],
+                    Full,
+                    &[SiteThirtyMinutes, AllSitesThirtyMinutes],
+                )
+                .await;
+            let mut record = answer("ahead", choice, 100 + stamped * MINUTE);
+            record["answered_uptime_ms"] = json!(MINUTE + accepted * MINUTE);
+            fixture.uptime.advance_ms(settled_elapsed * MINUTE);
+            fixture.clock.advance_ms(settled_wall * MINUTE);
+            fixture.feed(vec![record]).await;
+            let [row] = fixture.rows().try_into().unwrap();
+            assert_eq!(row.granted_at_ms, 100 + stamped * MINUTE, "{case}");
+            assert_eq!(row.expires_at_ms, Some(100 + end_wall * MINUTE), "{case}");
+            let Some(WebsiteEffect::Applied(effect)) = fixture.effect("ahead") else {
+                panic!("{case}: no applied effect");
+            };
+            assert_eq!(
+                effect.expires_no_later_than_ms,
+                Some(100 + end_wall * MINUTE),
+                "{case}"
+            );
+
+            // Both clocks advance together from here.
+            let left = (end_elapsed - settled_elapsed) * MINUTE;
+            assert_eq!(left, (end_wall - settled_wall) * MINUTE, "{case}");
+            fixture.advance_ms(left - 1);
+            assert!(reads_first(&fixture), "{case}: ended early");
+            assert_eq!(fixture.rows().len(), 1, "{case}");
+            fixture.advance_ms(1);
+            assert!(!reads_first(&fixture), "{case}: still usable");
+            assert!(fixture.rows().is_empty(), "{case}");
+        }
+    }
+}
+
+/// Only a positive reading taken between the request and the settlement, at
+/// the reading's own millisecond precision, can start a 30-minute window.
+/// Without one the answer grants nothing, records that it was not applied,
+/// and a new request can ask again and be granted.
+#[tokio::test]
+async fn a_timed_profile_answer_without_usable_elapsed_evidence_grants_nothing() {
+    // The request reads one minute after boot and the settlement 13 minutes.
+    let cases = [
+        ("missing", None, false),
+        ("text", Some(json!("660000")), false),
+        ("negative", Some(json!(-1)), false),
+        ("fraction", Some(json!(660_000.5)), false),
+        ("zero", Some(json!(0)), false),
+        ("before the request", Some(json!(MINUTE - 1)), false),
+        ("after the settlement", Some(json!(13 * MINUTE + 1)), false),
+        ("overflowing", Some(json!(u64::MAX)), false),
+        (
+            "overflowing in nanoseconds",
+            Some(json!(u64::MAX / 1_000_000)),
+            false,
+        ),
+        ("the request's own millisecond", Some(json!(MINUTE)), true),
+        (
+            "the settlement's own millisecond",
+            Some(json!(13 * MINUTE)),
+            true,
+        ),
+        ("accepted between", Some(json!(11 * MINUTE)), true),
+    ];
+    for (case, reading, granted) in cases {
+        let fixture = Fixture::new(false);
+        fixture.uptime.set_ms(MINUTE);
+        fixture
+            .file("ahead", &[FIRST], Browse, &[SiteThirtyMinutes])
+            .await;
+        let mut record = answer("ahead", SiteThirtyMinutes, 100 + 10 * MINUTE);
+        if let Some(reading) = reading {
+            record["answered_uptime_ms"] = reading;
+        }
+        fixture.advance_ms(12 * MINUTE);
+        fixture.feed(vec![record]).await;
+        assert_eq!(reads_first(&fixture), granted, "{case}");
+        if granted {
+            assert_eq!(fixture.rows().len(), 1, "{case}");
+            continue;
+        }
+        assert!(fixture.rows().is_empty(), "{case}");
+        assert_eq!(
+            fixture.effect("ahead"),
+            Some(WebsiteEffect::NotApplied),
+            "{case}"
+        );
+        // A new request asks again, and its answer with a reading grants.
+        fixture
+            .file("again", &[FIRST], Browse, &[SiteThirtyMinutes])
+            .await;
+        fixture.advance_ms(1);
+        fixture
+            .feed(vec![fixture.answer(
+                "again",
+                SiteThirtyMinutes,
+                100 + 12 * MINUTE + 1,
+            )])
+            .await;
+        let [row] = fixture.rows().try_into().unwrap();
+        assert_eq!(row.card_ref.as_deref(), Some("again"), "{case}");
+    }
+}
+
+/// The elapsed reading is reported in whole milliseconds rounded down, and
+/// the elapsed time left is rounded down onto the wall clock, so neither can
+/// lengthen the window. With the request read 0.4 ms past a millisecond, the
+/// row ends 1 ms before 30 minutes after the answer and can't be used from
+/// that moment.
+#[tokio::test]
+async fn a_fractional_millisecond_reading_ends_the_profile_window_at_its_floor() {
+    let fixture = Fixture::new(false);
+    fixture.uptime.set_ms(MINUTE);
+    fixture.uptime.advance_ns(400_000);
+    fixture
+        .file("ahead", &[FIRST], Browse, &[SiteThirtyMinutes])
+        .await;
+    // Accepted 10 minutes after the request, at 11 minutes and 0.4 ms after
+    // boot, which the record reports as 11 minutes.
+    let mut record = answer("ahead", SiteThirtyMinutes, 100 + 10 * MINUTE);
+    record["answered_uptime_ms"] = json!(11 * MINUTE);
+    fixture.advance_ms(12 * MINUTE);
+    fixture.feed(vec![record]).await;
+    let [row] = fixture.rows().try_into().unwrap();
+    assert_eq!(row.expires_at_ms, Some(100 + 40 * MINUTE - 1));
+    fixture.advance_ms(28 * MINUTE - 2);
+    assert!(reads_first(&fixture));
+    fixture.advance_ms(1);
+    assert!(!reads_first(&fixture));
+    assert!(fixture.rows().is_empty());
+}
