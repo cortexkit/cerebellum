@@ -3,7 +3,6 @@ use scope_watch::ScopeKey;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-const DAY: u64 = 24 * 60 * 60 * 1000;
 const OTHER: &str = "other-agent";
 const OUTSIDER: &str = "unrelated-agent";
 
@@ -1144,6 +1143,7 @@ async fn veto_only_runs_prune_each_attribution_and_keep_the_row_until_all_marks_
         )
         .await;
     let disk = scratch.document();
+    assert_eq!(disk["version"], 4);
     for name in ["veto-only", "mixed"] {
         let run = row(&disk, &head_stamp(name, OUTSIDER), "run").unwrap();
         assert_eq!(run["marks"], json!({}));
@@ -1161,6 +1161,7 @@ async fn veto_only_runs_prune_each_attribution_and_keep_the_row_until_all_marks_
         )
         .await;
     let disk = scratch.document();
+    assert_eq!(disk["version"], 4);
     for name in ["veto-only", "mixed"] {
         assert!(row(&disk, &head_stamp(name, OUTSIDER), "run").is_none());
         assert_eq!(
@@ -1198,7 +1199,29 @@ async fn missing_on_retry_selects_the_physical_floor_and_leaves_unreadable() {
                 .await
         );
         assert_eq!(planes.private_content.health(), "loaded");
-        assert_eq!(scratch.document()["version"], version);
+        let document = scratch.document();
+        assert_eq!(document["version"], version);
+        assert_eq!(
+            cerebellum_core::format_floor::read_floors(
+                &scratch.path().with_file_name("format-floor.json")
+            )
+            .unwrap()["private-content-marks"],
+            version
+        );
+        let stamp = facts.scope.as_ref().unwrap();
+        if version == 4 {
+            assert_eq!(document["heads"], json!({}));
+            assert_eq!(
+                row(&document, stamp, "head").unwrap()["marks"]["desktop_app"]["agent_id"],
+                FIXTURE_AGENT
+            );
+        } else {
+            assert!(document.get("sessions").is_none());
+            assert_eq!(
+                document["heads"]["pending"]["desktop_app"]["agent_id"],
+                FIXTURE_AGENT
+            );
+        }
         assert_eq!(
             query(&planes, "pending").await["sources"],
             json!(["desktop_app"])
@@ -1212,7 +1235,7 @@ async fn missing_on_retry_selects_the_physical_floor_and_leaves_unreadable() {
             json!([])
         );
         assert_eq!(
-            reopened.answer_exact_at(facts.scope.as_ref().unwrap(), later)["sources"],
+            reopened.answer_exact_at(stamp, later)["sources"],
             if version == 4 {
                 json!(["desktop_app"])
             } else {
@@ -1223,9 +1246,20 @@ async fn missing_on_retry_selects_the_physical_floor_and_leaves_unreadable() {
 }
 
 #[tokio::test]
+async fn a_propagation_paused_after_snapshot_keeps_the_running_marker() {
+    propagation_waiting_at_shutdown(1).await;
+}
+
+#[tokio::test]
 async fn a_pending_propagation_is_not_cleared_by_an_older_write_snapshot() {
+    propagation_waiting_at_shutdown(2).await;
+}
+
+async fn propagation_waiting_at_shutdown(count: usize) {
     let (scratch, planes) = seeded();
     let now = wall_clock_ms();
+    let running = std::fs::read(marker(&scratch)).unwrap();
+    let unrelated = head_stamp("unrelated", OUTSIDER);
     let parents = [
         head_stamp("one", FIXTURE_AGENT),
         head_stamp("two", FIXTURE_AGENT),
@@ -1234,33 +1268,29 @@ async fn a_pending_propagation_is_not_cleared_by_an_older_write_snapshot() {
         program_stamp("r1", FIXTURE_AGENT, &parents[0]),
         program_stamp("r2", FIXTURE_AGENT, &parents[1]),
     ];
-    for child in &children {
+    for child in &children[..count] {
         planes
             .private_content
             .mark_exact_at(child, Retention::Run, Source::DesktopApp, now)
             .await;
     }
-    let gates = [
-        Arc::new(WriteGate::default()),
-        Arc::new(WriteGate::default()),
-    ];
-    let _release = [
-        ReleaseWrite(Arc::clone(&gates[0])),
-        ReleaseWrite(Arc::clone(&gates[1])),
-    ];
+    let gates: Vec<_> = (0..count).map(|_| Arc::new(WriteGate::default())).collect();
+    let mut releases: Vec<_> = gates.iter().cloned().map(ReleaseWrite).map(Some).collect();
     *planes.private_content.after_write_snapshot.lock().unwrap() = Some(Arc::new({
         let gates = gates.clone();
         let next = std::sync::atomic::AtomicUsize::new(0);
         move || gates[next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)].hold()
     }));
 
-    for i in 0..2 {
+    for i in 0..count {
         assert_eq!(
             query_scopes(&planes, &children[i], Some(&parents[i])).await["sources"],
             json!(["desktop_app"])
         );
         if i == 1 {
-            drop(ReleaseWrite(Arc::clone(&gates[0])));
+            // The second head is already in memory, but it was not part of
+            // the first snapshot. Let that older write finish on its own.
+            drop(releases[0].take());
         }
         tokio::time::timeout(HANG_GUARD, gates[i].entered.notified())
             .await
@@ -1268,18 +1298,23 @@ async fn a_pending_propagation_is_not_cleared_by_an_older_write_snapshot() {
         let disk = scratch.document();
         assert_eq!(row(&disk, &parents[0], "head").is_some(), i == 1);
         assert!(row(&disk, &parents[1], "head").is_none());
-        planes.private_content.shut_down_cleanly_at(now);
-        assert!(
-            marker(&scratch).exists(),
-            "shutdown removed the marker while propagation {i} was unsaved"
-        );
-        let running: Value =
-            serde_json::from_slice(&std::fs::read(marker(&scratch)).unwrap()).unwrap();
-        assert_ne!(running["clean"], true);
     }
+    assert_eq!(
+        query_scopes(&planes, &unrelated, None).await["sources"],
+        json!([])
+    );
+    planes.private_content.shut_down_cleanly_at(now);
+    assert_eq!(
+        std::fs::read(marker(&scratch)).ok().as_deref(),
+        Some(running.as_slice()),
+        "shutdown must leave the running marker untouched while a propagation is unsaved"
+    );
     let start = now + DAY;
     let inherited = PrivateContent::open_at(scratch.path(), start);
-    let unrelated = head_stamp("unrelated", OUTSIDER);
+    assert_eq!(
+        inherited.answer_exact_at(&unrelated, start)["sources"],
+        json!(ALL_SOURCES)
+    );
     assert_eq!(
         inherited.answer_exact_at(&unrelated, start + DAY - 1)["sources"],
         json!(ALL_SOURCES)
@@ -1288,22 +1323,28 @@ async fn a_pending_propagation_is_not_cleared_by_an_older_write_snapshot() {
         inherited.answer_exact_at(&unrelated, start + DAY)["sources"],
         json!([])
     );
-    drop(ReleaseWrite(Arc::clone(&gates[1])));
+    drop(releases[count - 1].take());
     planes.private_content.wait_for_writer().await;
-    assert!(row(&scratch.document(), &parents[1], "head").is_some());
+    let disk = scratch.document();
+    assert_eq!(disk["version"], 4);
+    assert_eq!(disk["heads"], json!({}));
+    for parent in &parents[..count] {
+        let saved = row(&disk, parent, "head").unwrap();
+        assert_eq!(saved["marks"]["desktop_app"]["agent_id"], FIXTURE_AGENT);
+        assert_eq!(saved["vetoes"], json!([]));
+    }
     // Both the run lifetime and inherited window have now ended; only the
     // copied head remains private after a real reopen.
     let after = start + DAY;
     inherited.shut_down_cleanly_at(after);
     let reloaded = PrivateContent::open_at(scratch.path(), after);
-    assert_eq!(
-        reloaded.answer_exact_at(&parents[1], after)["sources"],
-        json!(["desktop_app"])
-    );
-    assert_eq!(
-        reloaded.answer_exact_at(&children[1], after)["sources"],
-        json!([])
-    );
+    for (parent, child) in parents.iter().zip(&children).take(count) {
+        assert_eq!(
+            reloaded.answer_exact_at(parent, after)["sources"],
+            json!(["desktop_app"])
+        );
+        assert_eq!(reloaded.answer_exact_at(child, after)["sources"], json!([]));
+    }
     assert_eq!(
         reloaded.answer_exact_at(&unrelated, after)["sources"],
         json!([])
@@ -1313,6 +1354,7 @@ async fn a_pending_propagation_is_not_cleared_by_an_older_write_snapshot() {
 #[tokio::test]
 async fn a_delivery_paused_before_persist_keeps_the_running_marker() {
     let (scratch, planes) = seeded();
+    let running = std::fs::read(marker(&scratch)).unwrap();
     let gate = Arc::new(WriteGate::default());
     let _release = ReleaseWrite(Arc::clone(&gate));
     *planes.private_content.write_hook.lock().unwrap() = Some(Arc::new({
@@ -1331,6 +1373,7 @@ async fn a_delivery_paused_before_persist_keeps_the_running_marker() {
         .await
         .unwrap();
     planes.private_content.shut_down_cleanly();
+    assert_eq!(std::fs::read(marker(&scratch)).unwrap(), running);
     let at = wall_clock_ms() + 2 * DAY;
     let reopened = PrivateContent::open_at(scratch.path(), at);
     let unrelated = head_stamp("unrelated", OUTSIDER);
@@ -1365,20 +1408,37 @@ async fn coalesced_run_can_expire_an_hour_early_only_after_a_clean_shutdown() {
         if clean {
             store.shut_down_cleanly_at(at + 3_599_999);
         }
+        assert_eq!(marker(&scratch).exists(), !clean);
         let restarted = PrivateContent::open_at(scratch.path(), at + DAY);
         assert_eq!(
             restarted.answer_exact_at(&stamp, at + DAY)["sources"],
             if clean { json!([]) } else { json!(ALL_SOURCES) }
         );
-        assert_eq!(
-            restarted.answer_exact_at(&stamp, at + 2 * DAY)["sources"],
-            json!([])
-        );
+        let unrelated = head_stamp("unrelated", OUTSIDER);
+        for probe in [&stamp, &unrelated] {
+            assert_eq!(
+                restarted.answer_exact_at(probe, at + 2 * DAY - 1)["sources"],
+                if clean { json!([]) } else { json!(ALL_SOURCES) }
+            );
+            assert_eq!(
+                restarted.answer_exact_at(probe, at + 2 * DAY)["sources"],
+                json!([])
+            );
+        }
     }
 }
 
 #[tokio::test]
 async fn retry_merge_prunes_recovered_runs_before_resolving_attribution() {
+    check_recovered_run_conflict(DAY).await;
+}
+
+#[tokio::test]
+async fn retry_merge_keeps_live_conflicts_and_preserves_a_head_of_the_same_tuple() {
+    check_recovered_run_conflict(DAY / 2).await;
+}
+
+async fn check_recovered_run_conflict(recovered_age: u64) {
     let scratch = Scratch::new();
     let now = wall_clock_ms();
     let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
@@ -1389,23 +1449,47 @@ async fn retry_merge_prunes_recovered_runs_before_resolving_attribution() {
     desktop(&planes, &bind_tool_scope(&fresh)).await;
     assert_eq!(planes.private_content.health(), "unreadable");
     std::fs::write(scratch.path(), json!({"version":4,"heads":{},"runs":{},"sessions":[
-        {"owner":"prefrontal","ref":"same","scope_epoch":1,"retention":"run","marks":{"desktop_app":{"at_ms":now-DAY,"agent_id":FIXTURE_AGENT}},"vetoes":[]},
+        {"owner":"prefrontal","ref":"same","scope_epoch":1,"retention":"run","marks":{"desktop_app":{"at_ms":now-recovered_age,"agent_id":FIXTURE_AGENT}},"vetoes":[]},
         {"owner":"prefrontal","ref":"same","scope_epoch":1,"retention":"head","marks":{"signed_in_site":{"at_ms":now-DAY,"agent_id":OTHER}},"vetoes":[]}
     ]}).to_string()).unwrap();
-    desktop(&planes, &bind_tool_scope(&fresh)).await;
+    // An unrelated import triggers recovery. The run from the failed write
+    // must survive without another delivery.
+    assert!(
+        planes
+            .private_content
+            .import_agent(OUTSIDER, &BTreeSet::new())
+            .await
+    );
     assert_eq!(planes.private_content.health(), "loaded");
+    let expired = recovered_age == DAY;
     assert_eq!(
         query_scopes(&planes, &fresh, None).await["sources"],
-        json!(["desktop_app", "signed_in_site"])
+        if expired {
+            json!(["desktop_app", "signed_in_site"])
+        } else {
+            json!(ALL_SOURCES)
+        }
     );
     let disk = scratch.document();
-    assert_eq!(
-        row(&disk, &fresh, "run").unwrap()["marks"]["desktop_app"]["agent_id"],
-        OTHER
-    );
+    let saved = &row(&disk, &fresh, "run").unwrap()["marks"]["desktop_app"];
+    if expired {
+        assert_eq!(saved["agent_id"], OTHER);
+    } else {
+        assert!(
+            saved.as_u64().unwrap() >= now,
+            "a live conflict is a legacy mark: {saved}"
+        );
+    }
     assert_eq!(
         row(&disk, &fresh, "head").unwrap()["marks"]["signed_in_site"]["agent_id"],
         OTHER
+    );
+    planes.private_content.shut_down_cleanly();
+    let start = wall_clock_ms();
+    let reopened = PrivateContent::open_at(scratch.path(), start);
+    assert_eq!(
+        reopened.answer_exact_at(&fresh, start + DAY)["sources"],
+        json!(["signed_in_site"])
     );
 }
 
