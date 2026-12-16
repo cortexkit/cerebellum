@@ -12,10 +12,13 @@ jobs:
   windows-browser:
     name: Windows browser (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
     # The Arm runner can take 75 minutes on a slow day with every test passing
     # (run 49577965653 was cancelled in its final case check).
     timeout-minutes: 95
-    strategy:
+    strategy: &windows-targets
       fail-fast: false
       matrix:
         include:
@@ -217,6 +220,45 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} --features 'cerebellum-windows/spawn-test-fixtures' -- -D clippy::disallowed_methods
 
+      - name: Reject a direct spawn in the Clippy fixture
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-spawn-clippy
+        run: |
+          $output = clippy-driver --target '${{ matrix.target }}' --crate-type lib --emit metadata --error-format=json -o "$env:RUNNER_TEMP/direct_call.rmeta" -D clippy::disallowed_methods .github/windows-spawn-clippy/direct_call.rs 2>&1
+          if ($LASTEXITCODE -eq 0) { throw 'Clippy accepted a forbidden direct spawn' }
+          $output | Write-Host
+          $refusals = @($output | ForEach-Object { "$_" | ConvertFrom-Json } | Where-Object {
+            $_.level -eq 'error' -and $_.code.code -eq 'clippy::disallowed_methods' -and
+            $_.message -like '*std::process::Command::spawn*' -and
+            @($_.spans | Where-Object { $_.is_primary -and $_.file_name -like '*direct_call.rs' }).Count -eq 1
+          })
+          if ($refusals.Count -ne 1) { throw 'Expected one disallowed-methods error at the fixture call' }
+          exit 0
+
+  # The six handoff configurations rebuild the library for each set of keys.
+  # They check which calls the module admits without connecting to Chrome,
+  # so they can run alongside the tests that launch the browser.
+  windows-handoff:
+    name: Windows tab handoff (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy: *windows-targets
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Require a native Rust host
+        run: |
+          if (-not ((rustc -vV) -contains 'host: ${{ matrix.target }}')) {
+            throw 'Expected a native Rust host: ${{ matrix.target }}'
+          }
+
       # The native messaging tests use the bridge directly. Exercise the tool's
       # own gate too, with a disposable public key and no test bridge features.
       - name: Check Chrome handoff through browser_use
@@ -253,21 +295,6 @@ jobs:
           Test-Handoff agent-only
           $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = $null
           Test-Handoff agent-only
-
-      - name: Reject a direct spawn in the Clippy fixture
-        env:
-          CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-spawn-clippy
-        run: |
-          $output = clippy-driver --target '${{ matrix.target }}' --crate-type lib --emit metadata --error-format=json -o "$env:RUNNER_TEMP/direct_call.rmeta" -D clippy::disallowed_methods .github/windows-spawn-clippy/direct_call.rs 2>&1
-          if ($LASTEXITCODE -eq 0) { throw 'Clippy accepted a forbidden direct spawn' }
-          $output | Write-Host
-          $refusals = @($output | ForEach-Object { "$_" | ConvertFrom-Json } | Where-Object {
-            $_.level -eq 'error' -and $_.code.code -eq 'clippy::disallowed_methods' -and
-            $_.message -like '*std::process::Command::spawn*' -and
-            @($_.spans | Where-Object { $_.is_primary -and $_.file_name -like '*direct_call.rs' }).Count -eq 1
-          })
-          if ($refusals.Count -ne 1) { throw 'Expected one disallowed-methods error at the fixture call' }
-          exit 0
 
   macos-pins:
     name: macOS browser pins
