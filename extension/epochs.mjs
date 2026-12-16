@@ -51,11 +51,20 @@ function clockBounds(previous, observedAt, request) {
   return request.start <= request.end && low <= high ? { low, high } : undefined;
 }
 
-function insideAction(actions, bounds, at) {
+function insideAction(record, frameId, observation, bounds, event, receipt) {
   if (!bounds) return false;
-  const earliest = at - bounds.high - DIFFERENCE_ERROR_MS;
-  const latest = at - bounds.low + DIFFERENCE_ERROR_MS;
-  return actions.some(({ start, end }) => earliest >= start && (end === null || latest < end));
+  const earliest = event.at - bounds.high - DIFFERENCE_ERROR_MS;
+  const latest = event.at - bounds.low + DIFFERENCE_ERROR_MS;
+  const { marker } = observation;
+  const current = record.actions.at(-1);
+  const marked = current?.marker;
+  const afterMark = marked && marked.frameId === frameId && marked.documentId === observation.documentId
+    && marked.continuity === record.continuity && marker?.id === marked.id
+    && Number.isSafeInteger(marker.sequence) && marker.sequence >= 0 && marker.sequence < event.sequence;
+  // Both edges must be proved for the same window. A message received while
+  // that window was open predates its close, even if checking the tab took time.
+  return record.actions.some(action => (earliest >= action.start || (action === current && afterMark))
+    && (action.end === null || latest < action.end || action === receipt));
 }
 
 // Only group members are instrumented. The observer has no debugger dependency,
@@ -97,9 +106,22 @@ export class InteractionEpochs {
     this.records.delete(tabId);
   }
 
-  beginAction(tabId) {
+  beginAction(tabId, frameId) {
     const action = { start: this.now(), end: null };
-    this.record(tabId).actions.push(action);
+    const record = this.record(tabId);
+    record.actions.push(action);
+    const documentId = record.confirmedDocuments.get(frameId);
+    const observer = record.documents.get(frameId);
+    if (documentId && observer?.bounds && record.available) {
+      // Queue in the same turn as input, after the last target check. Chrome
+      // may deliver input first. In that case the mark cannot prove its start.
+      const id = crypto.randomUUID();
+      action.marker = { id, frameId, documentId: observer.documentId, continuity: record.continuity };
+      try {
+        this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "mark", id, documentId: observer.documentId },
+          { documentId }).catch(() => {});
+      } catch { delete action.marker; } // Without delivery only the clock can prove the start.
+    }
     return action;
   }
 
@@ -109,17 +131,19 @@ export class InteractionEpochs {
 
   async observe(message, sender) {
     if (!sender.tab || sender.id !== this.chrome.runtime.id) return;
+    const current = this.records.get(sender.tab.id)?.actions.at(-1);
+    const receipt = current?.end === null ? current : undefined;
     try { await this.tabs.eligible(sender.tab.id); } catch { return; }
     const record = this.record(sender.tab.id);
     const confirmed = record.confirmedDocuments.get(sender.frameId);
     // Chrome can deliver a message from the previous document after the new
     // document answered a read. Only a direct sample can confirm a new document.
     if (confirmed && sender.documentId && sender.documentId !== confirmed) return;
-    try { this.accept(sender.tab.id, sender.frameId, message); }
+    try { this.accept(sender.tab.id, sender.frameId, message, undefined, receipt); }
     catch (error) { markUnavailable(record, "history_gap"); throw error; }
   }
 
-  accept(tabId, frameId, observation, request) {
+  accept(tabId, frameId, observation, request, receipt) {
     if (!observation || ("enabled" in observation && !observation.enabled) || typeof observation.documentId !== "string" || !Number.isSafeInteger(observation.sequence) || observation.sequence < 0 || !Number.isFinite(observation.observedAt) || !Array.isArray(observation.interactions)) {
       throw new Refusal("interaction_continuity_lost");
     }
@@ -141,7 +165,7 @@ export class InteractionEpochs {
       sequence = event.sequence;
       // On replacement or contradictory clock evidence the pending history
       // belongs to the person. Only a fresh sample can resume attribution.
-      if (!prior || !insideAction(record.actions, bounds, event.at)) {
+      if (!prior || !insideAction(record, frameId, observation, bounds, event, receipt)) {
         increments += 1;
         cause = inputCause(event.kind, frameId);
       }

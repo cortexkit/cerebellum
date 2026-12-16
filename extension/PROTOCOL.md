@@ -297,7 +297,7 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
-Guarded input requires `extension_revision:28` on `attached`.
+Guarded input requires `extension_revision:29` on `attached`.
 A guarded `Input.insertText` or key-down includes the intended node as
 `params.focusBackendNodeId` in its verified frame scope. A key-down
 must be followed by its matching key-up in that scope. The extension strips the
@@ -540,11 +540,18 @@ stops input.
 Each frame and the extension worker have separate clocks. Every direct sample
 places the frame's reading between the worker's request and reply. The worker
 intersects these bounds for that observer, allowing for timer rounding. It
-discounts an event only if its entire possible time range falls within one
-action window, including the start but not the end. Ambiguous events count as
-the person's input. Notifications carry bounded event history; their arrival
-times never set the bounds. A new document, a back-forward cache restore or
+discounts an event only if it can place it inside one action window, including
+the start but not the end. A new document, a back-forward cache restore or
 contradictory samples invalidate the previous baseline.
+
+When rounding obscures an edge, message order can prove it. As it opens a
+window for mouse or key input, the worker sends the target frame's observer
+a unique mark without waiting for a reply. Only events after the sequence the
+observer recorded on receipt of that mark can use it to prove the start. A
+late mark cannot account for earlier events. A notification received by the
+worker before that same window closes proves its events preceded the close,
+even if checking tab membership finishes later. Neither message changes the
+clock bounds. Any event still ambiguous counts as the person's input.
 
 After a press, a refusal can still require a matching release. That release can
 trigger the page's click handler. A refusal with `input_dispatched: true` does
