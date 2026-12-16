@@ -24,6 +24,36 @@ use crate::{configure_tcp_keepalive, ModuleError};
 #[cfg(windows)]
 use cerebellum_windows::{LaunchReplies, RegistrationHandoff, RegistrationReader};
 
+#[cfg(windows)]
+const _: () = {
+    assert!(LaunchReplies::CORRELATIONS.start == CorrelationRange::Launch as u64);
+    assert!(LaunchReplies::CORRELATIONS.end == CorrelationRange::Config as u64);
+};
+
+/// A typed reply source paired with the egress queue of the same connection.
+/// Kept out of ordinary call dispatch until daemon launch is wired end to end.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) struct LaunchConnection {
+    replies: LaunchReplies,
+    writer: mpsc::Sender<Frame>,
+}
+
+#[cfg(windows)]
+impl LaunchConnection {
+    #[allow(dead_code)]
+    pub(crate) fn new(replies: LaunchReplies, writer: mpsc::Sender<Frame>) -> Self {
+        Self { replies, writer }
+    }
+
+    pub(crate) fn reserve_create(
+        &self,
+        request: subc_protocol::session::AppLaunchSuspended,
+    ) -> Option<cerebellum_windows::PreparedCreate> {
+        self.replies.reserve_create(&self.writer, request)
+    }
+}
+
 pub(crate) trait ModuleStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ModuleStream for T {}
 pub(crate) type Stream = Box<dyn ModuleStream>;

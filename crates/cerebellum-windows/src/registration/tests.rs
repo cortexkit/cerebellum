@@ -70,3 +70,76 @@ fn ordinary_routed_response_is_not_a_launch_reply() {
         Ok(Reply::OtherTraffic)
     ));
 }
+
+fn launch_request() -> AppLaunchSuspended {
+    AppLaunchSuspended {
+        image: r"C:\fixture\Editor.exe".into(),
+        arguments: vec![],
+        working_directory: r"C:\fixture".into(),
+    }
+}
+
+#[test]
+fn writer_capacity_failure_retires_both_inactive_slots_and_the_first_permit() {
+    let replies = LaunchReplies(Arc::new(Mutex::new(Slots::default())));
+    Slots::lock(&replies.0).set_support(Support::Ready);
+    let (writer, frames) = tokio::sync::mpsc::channel(1);
+    for _ in 0..10 {
+        assert!(replies.reserve_create(&writer, launch_request()).is_none());
+        assert_eq!(writer.capacity(), 1);
+        assert!(frames.is_empty());
+    }
+    let (writer, _) = tokio::sync::mpsc::channel(2);
+    assert!(replies.reserve_create(&writer, launch_request()).is_none());
+    let (writer, _frames) = tokio::sync::mpsc::channel(2);
+    assert!(replies.reserve_create(&writer, launch_request()).is_some());
+}
+
+#[test]
+fn writer_handoff_activates_only_the_create_and_waiter_loss_retires_settlement() {
+    let replies = LaunchReplies(Arc::new(Mutex::new(Slots::default())));
+    Slots::lock(&replies.0).set_support(Support::Ready);
+    let (writer, mut frames) = tokio::sync::mpsc::channel(2);
+    let stopped = replies.reserve_create(&writer, launch_request()).unwrap();
+    assert_eq!(writer.capacity(), 0);
+    assert_eq!(Slots::lock(&replies.0).expected(CORR), None);
+    assert!(matches!(
+        stopped.handoff(|| Err("stopped")),
+        Some(Err("stopped"))
+    ));
+    assert!(frames.is_empty());
+    assert_eq!(writer.capacity(), 2);
+
+    let prepared = replies.reserve_create(&writer, launch_request()).unwrap();
+    let sent = prepared.handoff(|| Ok::<_, ()>(())).unwrap().unwrap();
+    let frame = frames.try_recv().unwrap();
+    let corr = CORR + 2;
+    assert_eq!(
+        (
+            frame.header.ty,
+            frame.header.channel,
+            frame.header.epoch,
+            frame.header.corr
+        ),
+        (FrameType::Request, 0, 0, corr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
+        serde_json::json!({
+            "op": "app.launch_suspended", "image": r"C:\fixture\Editor.exe", "arguments": [], "working_directory": r"C:\fixture"
+        })
+    );
+    assert_eq!(
+        Slots::lock(&replies.0).expected(corr),
+        Some(Expected::Create)
+    );
+    assert_eq!(Slots::lock(&replies.0).expected(corr + 1), None);
+    assert_eq!(writer.capacity(), 1);
+    drop(sent);
+    assert_eq!(writer.capacity(), 2);
+    assert!(frames.is_empty());
+    let mut slots = Slots::lock(&replies.0);
+    assert_eq!(slots.expected(corr + 1), None);
+    assert!(matches!(slots.take_create(corr, false), Some(None)));
+    assert!(slots.take_create(corr, false).is_none());
+}

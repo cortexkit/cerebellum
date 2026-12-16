@@ -17,6 +17,8 @@ pub(crate) struct CallGrants {
     rows: Mutex<Vec<GrantUse>>,
     invocation: Mutex<Option<Arc<InvocationGuard>>>,
     #[cfg(any(windows, test))]
+    parent_launch_invocation: Option<Arc<InvocationGuard>>,
+    #[cfg(any(windows, test))]
     processes: Mutex<Vec<ProcessApprovalUse>>,
     changed: tokio::sync::Notify,
 }
@@ -45,6 +47,12 @@ impl CallGrants {
 
     fn invocation(&self) -> Option<Arc<InvocationGuard>> {
         self.invocation.lock().unwrap().clone()
+    }
+
+    #[cfg(any(windows, test))]
+    fn launch_invocation(&self) -> Option<Arc<InvocationGuard>> {
+        self.invocation()
+            .or_else(|| self.parent_launch_invocation.clone())
     }
 
     pub(crate) fn ordinary_grants_live(&self) -> bool {
@@ -161,8 +169,64 @@ pub(crate) fn commit_current() -> bool {
         .unwrap_or(true)
 }
 
+/// A blocking launch worker has no task-local grant scope. Carry the selected
+/// uses and invocation from its calling task rather than selecting new grants.
+#[cfg(any(windows, test))]
+pub(crate) struct LaunchGrantWitness {
+    call: Arc<CallGrants>,
+    rows: Vec<GrantUse>,
+    processes: Vec<ProcessApprovalUse>,
+    invocation: Option<Arc<InvocationGuard>>,
+}
+
+#[cfg(any(windows, test))]
+impl LaunchGrantWitness {
+    pub(crate) fn capture() -> Option<Self> {
+        CALL_GRANTS
+            .try_with(|call| {
+                let rows = call.rows.lock().unwrap().clone();
+                let processes = call.processes.lock().unwrap().clone();
+                if rows.is_empty() && processes.is_empty() {
+                    return None;
+                }
+                Some(Self {
+                    call: Arc::clone(call),
+                    rows,
+                    processes,
+                    invocation: call.launch_invocation(),
+                })
+            })
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.active()
+            && self.processes.iter().all(ProcessApprovalUse::is_live)
+            && self.rows.iter().all(GrantUse::is_live)
+            && self
+                .invocation
+                .as_ref()
+                .is_none_or(|guard| guard.check().is_ok())
+            && self.active()
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.call.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 pub(crate) async fn scope<F: std::future::Future>(cancel: CancelHandle, future: F) -> F::Output {
-    let grants = Arc::new(CallGrants::default());
+    let grants = Arc::new(CallGrants {
+        // A computer call in an ability block installs its own app-grant
+        // scope. Its daemon worker still needs the invoking ability's guard.
+        #[cfg(any(windows, test))]
+        parent_launch_invocation: CALL_GRANTS
+            .try_with(|parent| parent.launch_invocation())
+            .ok()
+            .flatten(),
+        ..CallGrants::default()
+    });
     grants
         .active
         .store(true, std::sync::atomic::Ordering::Release);

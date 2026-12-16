@@ -98,7 +98,10 @@ mod process_readings;
 #[cfg(windows)]
 mod registration;
 #[cfg(windows)]
-pub use registration::{LaunchReplies, LaunchSupport, RegistrationHandoff, RegistrationReader};
+pub use registration::{
+    LaunchReplies, LaunchSupport, PreparedCreate, RegistrationHandoff, RegistrationReader,
+    SentCreate, SettlementFrame,
+};
 #[cfg(windows)]
 pub mod profile_fs;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
