@@ -1,6 +1,8 @@
 //! Flow admission and consent over real daemon routes to the supervised binary.
 #![cfg(unix)]
 
+#[path = "support/basal_flow_scope.rs"]
+mod basal_flow_scope;
 #[path = "support/flow_revoke_bus.rs"]
 mod flow_revoke_bus;
 #[path = "it/support/hang_guard.rs"]
@@ -287,17 +289,7 @@ impl Owner {
         Self { writer, answers }
     }
 
-    async fn sync(&mut self, carrier: &str) {
-        let record = ScopeRecord::new("flow-live", 1, ScopeKind::Head)
-            .with_carriers(vec![
-                ScopeCarrier::new(reserved(carrier)).with_targets(Some(vec!["cerebellum".into()]))
-            ])
-            .with_attributes(
-                ScopeAttributes::new()
-                    .with_agent_id(Some(AGENT.into()))
-                    .with_delegates(true)
-                    .with_flow_id(Some("flow-live-1".into())),
-            );
+    async fn sync(&mut self, record: ScopeRecord) {
         let frame = Frame::build(
             FrameType::Request,
             cerebellum::control_flags(),
@@ -351,8 +343,9 @@ struct Fixture {
     daemon: tokio::task::JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>,
     connection: subc_transport::ConnectionInfo,
     nonce: String,
+    scope: ScopeSelector,
     _owner: Owner,
-    _carrier: Owner,
+    _carrier: Option<Owner>,
     _bus: Option<(Owner, flow_revoke_bus::EmptyRevokes)>,
 }
 
@@ -364,6 +357,27 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn start(directory: PathBuf, carrier: &str, standing: bool) -> Self {
+        let record = ScopeRecord::new("flow-live", 1, ScopeKind::Head)
+            .with_carriers(vec![
+                ScopeCarrier::new(reserved(carrier)).with_targets(Some(vec!["cerebellum".into()]))
+            ])
+            .with_attributes(
+                ScopeAttributes::new()
+                    .with_agent_id(Some(AGENT.into()))
+                    .with_delegates(true)
+                    .with_flow_id(Some("flow-live-1".into())),
+            );
+        Self::start_with_scope(directory, OWNER, carrier, standing, record, false).await
+    }
+
+    async fn start_with_scope(
+        directory: PathBuf,
+        scope_owner: &str,
+        carrier: &str,
+        standing: bool,
+        record: ScopeRecord,
+        narrow_flow_authority: bool,
+    ) -> Self {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let module_env = support::fenced_module_env(&directory);
         let data = fenced_subc_env_dir(&directory, "XDG_DATA_HOME");
@@ -392,8 +406,9 @@ impl Fixture {
         } else {
             None
         };
-        for id in [OWNER, carrier]
+        for id in [scope_owner]
             .into_iter()
+            .chain((carrier != scope_owner).then_some(carrier))
             .chain(bus.iter().map(|_| "ckbus"))
         {
             let mut helper_env = module_env.clone();
@@ -426,7 +441,16 @@ impl Fixture {
             .with_terminal_journal_path(run.join("terminals.jsonl"))
             .with_live_children_record(run.join("live-children.json"))
             .with_machine_id_path(data.join("cortexkit/machine-id"))
-            .with_scope_authority_owners(vec![OWNER.into()])
+            .with_scope_authority_owners(if narrow_flow_authority {
+                vec![]
+            } else {
+                vec![scope_owner.into()]
+            })
+            .with_flow_scope_authority_owners(if narrow_flow_authority {
+                vec![scope_owner.into()]
+            } else {
+                vec![]
+            })
             .with_config_store_root(data.join("cortexkit/config-store"))
             .unwrap();
         // Seed consent before the supervised module can read its grant store.
@@ -466,7 +490,7 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let owner_nonce = read_nonce(&directory, OWNER).await;
+        let owner_nonce = read_nonce(&directory, scope_owner).await;
         let nonce = read_nonce(&directory, carrier).await;
         let bus = if let Some(bus) = bus {
             let nonce = read_nonce(&directory, "ckbus").await;
@@ -475,9 +499,18 @@ impl Fixture {
         } else {
             None
         };
-        let mut owner = Owner::register(&connection, &owner_nonce, OWNER, None).await;
-        let registered_carrier = Owner::register(&connection, &nonce, carrier, None).await;
-        owner.sync(carrier).await;
+        let mut owner = Owner::register(&connection, &owner_nonce, scope_owner, None).await;
+        let registered_carrier = if scope_owner == carrier {
+            None
+        } else {
+            Some(Owner::register(&connection, &nonce, carrier, None).await)
+        };
+        let scope = ScopeSelector::new(
+            reserved(scope_owner),
+            record.scope_ref.clone(),
+            Some(record.scope_epoch),
+        );
+        owner.sync(record).await;
         let computer_tools = timeout(
             STARTUP,
             wait_for_route_readiness(async |request| {
@@ -498,6 +531,7 @@ impl Fixture {
             daemon,
             connection,
             nonce,
+            scope,
             _owner: owner,
             _carrier: registered_carrier,
             _bus: bus,
@@ -522,7 +556,7 @@ impl Fixture {
                 }),
                 consumer_capabilities: Some(vec!["elicitation".into()]),
                 admission_facts: None,
-                scope: scoped.then(|| ScopeSelector::new(reserved(OWNER), "flow-live", Some(1))),
+                scope: scoped.then(|| self.scope.clone()),
             },
         )
         .await;
@@ -623,6 +657,28 @@ async fn basal_flow_admission_binds() {
         return;
     };
     let fixture = Fixture::start(home, "basal", false).await;
+    let _ = route(&fixture, "basal").await;
+}
+
+#[tokio::test]
+async fn basal_owned_flow_binds_under_narrow_flow_authority() {
+    let Some(home) = managed_settings::fenced_home(
+        "basal_owned_flow_binds_under_narrow_flow_authority",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let fixture = Fixture::start_with_scope(
+        home,
+        "basal",
+        "basal",
+        false,
+        basal_flow_scope::installed_record(false),
+        true,
+    )
+    .await;
     let _ = route(&fixture, "basal").await;
 }
 

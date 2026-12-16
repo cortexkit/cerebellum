@@ -772,6 +772,52 @@ async fn admitted_flow_label_cannot_purge_a_runner_chats_handles() {
     assert_ne!(flow.identity.conversation_key, CHAT);
 }
 
+#[tokio::test]
+async fn flow_epoch_cleanup_closes_only_the_advanced_owners_browser() {
+    let (planes, launcher) = flow_planes();
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+    let mut keys = Vec::new();
+    for (channel, owner) in [(FLOW, "basal"), (FLOW + 1, "prefrontal")] {
+        bind(
+            &planes,
+            channel,
+            "basal",
+            "same-opener-label",
+            Some(installed_flow_stamp(owner, false)),
+            CallMode::Flow,
+            tools(),
+        )
+        .await;
+        launch_on(&planes, channel).await;
+        let facts = planes.routes.accepted_bind_for_test(channel, 3).unwrap();
+        keys.push(facts.identity.conversation_key);
+    }
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(*launcher.launches.lock().unwrap(), 2);
+    assert!(keys.iter().all(|key| planes.sessions.has_open_session(key)));
+
+    let mut next = installed_flow_stamp("basal", false);
+    next.scope_epoch += 1;
+    bind(
+        &planes,
+        FLOW + 2,
+        "basal",
+        "same-opener-label",
+        Some(next),
+        CallMode::Flow,
+        tools(),
+    )
+    .await;
+    tokio::time::timeout(HANG_GUARD, async {
+        while planes.sessions.has_open_session(&keys[0]) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the previous Basal epoch's browser was not closed");
+    assert!(planes.sessions.has_open_session(&keys[1]));
+}
+
 /// Daemons before 0.61.4 answer `live` for a scope whose deadline has passed
 /// until their periodic sweep ends it. The stamp's own `expires_at_ms` decides.
 #[tokio::test]
