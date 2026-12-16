@@ -360,6 +360,7 @@ dependencies = [
  "cortexkit-test-support",
  "futures-util",
  "getrandom 0.2.17",
+ "jpeg-encoder",
  "png",
  "resvg",
  "rustix",
@@ -450,6 +451,7 @@ dependencies = [
  "cerebellum-linux",
  "cerebellum-macos",
  "cerebellum-windows",
+ "jpeg-encoder",
  "objc2-core-graphics",
  "serde",
  "serde_json",
@@ -458,6 +460,8 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "xkeysym",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

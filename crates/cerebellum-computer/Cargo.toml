@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [features]
 desk-probe = ["cerebellum-linux/desk-probe", "cerebellum-macos/desk-probe", "cerebellum-windows/desk-probe"]
-test-support = ["cerebellum-macos/test-support"]
+test-support = ["cerebellum-macos/test-support", "dep:zune-core", "dep:zune-jpeg"]
 
 [dependencies]
 base64 = "0.22"
@@ -35,12 +35,24 @@ cerebellum-windows = { path = "../cerebellum-windows" }
 subc-os = { workspace = true }
 unicode-segmentation = "=1.12.0"
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+zune-core = "=0.4.12"
+zune-jpeg = "=0.4.21"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 cerebellum-linux = { path = "../cerebellum-linux" }
 xkeysym = { version = "=0.2.1", default-features = false }
+# Downstream tests opt in through test-support; ordinary Linux builds omit the decoder.
+zune-core = { version = "=0.4.12", optional = true }
+zune-jpeg = { version = "=0.4.21", optional = true }
+
+[dev-dependencies]
+jpeg-encoder = "=0.6.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 cerebellum-linux = { path = "../cerebellum-linux", features = ["x11-test-support"] }
+zune-core = "=0.4.12"
+zune-jpeg = "=0.4.21"
 
 # Tests read back the events the macOS driver would post, which needs the
 # framework event type the seam crate wraps. Dev-only and macOS-only, pinned
