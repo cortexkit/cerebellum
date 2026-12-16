@@ -185,6 +185,8 @@ mod picture_probe_timing;
 mod pointer_probe;
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use picture_probe_timing::{begin_picture_timing_for_probe, take_picture_timing_for_probe};
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod vision_text;
 // The fail-closed rule is pure Rust, so its tests run on every host; off
 // macOS only those tests use it.
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
@@ -321,6 +323,10 @@ pub use skylight::{
 };
 #[cfg(target_os = "macos")]
 pub use system_readings::{macos_major_version, system_time_zone_name};
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub use vision_text::{
+    detect_picture_rectangles, recognize_picture_text, VisionQuad, VisionTextLine, VisionTextPass,
+};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use window_image::{
     encode_scaled_jpeg, frontmost_window_id, process_window_counts, register_cursor_generation,

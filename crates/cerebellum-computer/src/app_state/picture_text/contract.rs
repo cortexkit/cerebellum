@@ -51,13 +51,13 @@ pub struct RawRect {
     pub height: f64,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
 pub trait PictureTextPasses: Send + Sync {
     fn text(&self, bgra: &[u8], width: u32, height: u32) -> Pass<TextPass>;
     fn outlines(&self, bgra: &[u8], width: u32, height: u32) -> OutlinePass;
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
 pub fn read_picture_text_with(
     passes: &dyn PictureTextPasses,
     bgra: &[u8],
