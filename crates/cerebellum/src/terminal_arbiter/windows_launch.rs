@@ -216,13 +216,15 @@ impl TerminalArbiter {
         permit: LaunchPermit,
         resume: impl FnOnce() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
-        self.resume_at_boundary(permit, || true, resume)
+        self.resume_at_boundary(permit, || Some(()), resume)
     }
 
-    fn resume_at_boundary(
+    /// `admit` is the final authority check. Whatever it returns is held
+    /// across starting the latch and released before the native call.
+    fn resume_at_boundary<G>(
         &self,
         permit: LaunchPermit,
-        admit: impl FnOnce() -> bool,
+        admit: impl FnOnce() -> Option<G>,
         resume: impl FnOnce() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
         let launch = {
@@ -239,9 +241,11 @@ impl TerminalArbiter {
         };
         // A suspended child cannot run. ResumeThread is the launch boundary;
         // a stop that loses admission must not wait for that native call.
-        if !admit() || !launch.start() {
+        let admitted = admit();
+        if admitted.is_none() || !launch.start() {
             return None;
         }
+        drop(admitted);
         let result = resume();
         launch.complete();
         let mut state = self.state.lock().unwrap();
@@ -386,7 +390,7 @@ mod tests {
                     || {
                         at_boundary.wait();
                         resume.wait();
-                        true
+                        Some(())
                     },
                     || panic!("stop won"),
                 )

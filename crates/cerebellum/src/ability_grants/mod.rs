@@ -180,6 +180,24 @@ pub struct AbilityGrants {
     machine_uuid: Option<String>,
     process: Mutex<ProcessState>,
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
+    /// Counts grant publications, so a launch's final admission can tell,
+    /// without waiting for `process`, whether any grant changed since its full
+    /// check. A writer takes it after `process`, through `publishing`, from
+    /// before its durable change until the in-memory change is made. Ordinary
+    /// readers never take it.
+    publications: Mutex<u64>,
+    #[cfg(test)]
+    pause_publication: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+/// Advances the publication count when dropped, after the writer's
+/// in-memory change. A failed write advances it too.
+struct Publishing<'a>(MutexGuard<'a, u64>);
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        *self.0 = self.0.wrapping_add(1);
+    }
 }
 
 impl AbilityGrants {
@@ -196,6 +214,9 @@ impl AbilityGrants {
             machine_uuid: None,
             process: Mutex::default(),
             filings: Mutex::default(),
+            publications: Mutex::default(),
+            #[cfg(test)]
+            pause_publication: Mutex::default(),
         }
     }
 
@@ -207,6 +228,9 @@ impl AbilityGrants {
             machine_uuid: crate::computer_grants::this_machine_uuid(),
             process: Mutex::default(),
             filings: Mutex::default(),
+            publications: Mutex::default(),
+            #[cfg(test)]
+            pause_publication: Mutex::default(),
         })
     }
 
@@ -223,6 +247,9 @@ impl AbilityGrants {
             machine_uuid,
             process: Mutex::default(),
             filings: Mutex::default(),
+            publications: Mutex::default(),
+            #[cfg(test)]
+            pause_publication: Mutex::default(),
         }
     }
 
@@ -345,6 +372,7 @@ impl AbilityGrants {
         if state.stamp(&pair) != expected {
             return Ok(None);
         }
+        let _publishing = self.publishing();
         row.machine_uuid.clone_from(&self.machine_uuid);
         if self.machine_uuid.is_some() {
             stored.insert(pair.clone(), row);
@@ -383,6 +411,7 @@ impl AbilityGrants {
         if state.removal_owed.contains_key(&pair.ability) {
             return Err(StoreError::RemovalOwed);
         }
+        let _publishing = self.publishing();
         let removed = if self.machine_uuid.is_some() {
             let belongs_here = stored
                 .get(&pair)
@@ -405,14 +434,34 @@ impl AbilityGrants {
     fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
         self.process.lock().map_err(|mut poisoned| {
             poisoned.get_mut().signal_invocations(|_| true);
+            drop(self.publishing());
             StoreError::Poisoned
         })
+    }
+
+    /// Excludes a launch's final admission until the returned value is
+    /// dropped, then advances the publication count. Writers take it while
+    /// holding `process`, after any read and before their durable change, and
+    /// keep it until their in-memory change is made. Never take it twice on
+    /// one thread: the helpers a writer shares do not take it themselves.
+    fn publishing(&self) -> Publishing<'_> {
+        let count = self
+            .publications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(test)]
+        if let Some((started, release)) = self.pause_publication.lock().unwrap().take() {
+            let _ = started.send(());
+            let _ = release.recv();
+        }
+        Publishing(count)
     }
 
     fn load_locked(&self, state: &mut ProcessState) -> Result<Rows, StoreError> {
         self.storage.load().inspect_err(|_| {
             // Unreadable bytes invalidate the file, not just the requested pair.
             state.signal_invocations(|_| true);
+            drop(self.publishing());
         })
     }
 

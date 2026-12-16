@@ -10,6 +10,8 @@ use crate::terminal_arbiter::windows_launch::{
 use std::sync::{atomic::AtomicUsize, mpsc};
 use tokio::sync::{mpsc as writer, oneshot};
 
+mod final_admission;
+
 fn cancel_for(terminal: Option<&Arc<TerminalArbiter>>) -> CancelHandle {
     let cancel = CancelHandle::pending();
     *cancel.0.terminal.lock().unwrap() = terminal.map(Arc::downgrade);

@@ -469,3 +469,29 @@ fn pair_generations_guard_absent_revoke_write_replacement_and_removal() {
     assert_eq!(reopened.rows_for_agent(AGENT).unwrap(), [unrelated]);
     assert_eq!(snapshot(&reopened).stamp, Stamp::default());
 }
+
+#[test]
+fn every_grant_writer_and_unreadable_store_advances_the_launch_publication_count() {
+    let mut store = AbilityGrants::in_memory();
+    let mut last = 0;
+    let mut advanced = |store: &AbilityGrants, what: &str| {
+        let now = *store.publications.lock().unwrap();
+        assert!(now > last, "{what} did not count as a publication");
+        last = now;
+    };
+    save(&store, row());
+    advanced(&store, "compare_and_write");
+    store.invalidate_catalog(|_| true);
+    advanced(&store, "catalog invalidation");
+    store
+        .apply_catalog("commit", &[CatalogRowEffect::Remove(Pair::from(&row()))])
+        .unwrap();
+    advanced(&store, "apply_catalog");
+    store.revoke(AGENT, ABILITY).unwrap();
+    advanced(&store, "revoke");
+    remove_ability(&store).unwrap();
+    advanced(&store, "removal");
+    store.storage.fault = Some(Fault::Read);
+    assert!(store.snapshot(AGENT, ABILITY).is_err());
+    advanced(&store, "an unreadable store");
+}
