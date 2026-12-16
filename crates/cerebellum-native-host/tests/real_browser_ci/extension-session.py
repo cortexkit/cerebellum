@@ -314,6 +314,11 @@ def report_open_tab_error(call):
         try:
             error = evaluate(call, worker, "globalThis.__ckFixtureOpenTabError ?? null")
             print(f"First fixture open_tab error: {json.dumps(error)}", flush=True)
+            try:
+                trace = evaluate(call, worker, "globalThis.__ckFixturePopupEpoch ?? null")
+                print(f"Fixture popup epoch refusal: {json.dumps(trace, sort_keys=True)}", flush=True)
+            except Exception:
+                print("Fixture popup epoch diagnostic unavailable", flush=True)
         finally:
             call("Target.detachFromTarget", {"sessionId": worker})
     except Exception as error:
@@ -905,24 +910,90 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             assert_windows_stdio(root / "windows-stdio.json", pid)
 
 
-def fixture(browser, method, signer, host_image, listener_image, extension, root):
-    from navigation_site import navigation_site
+def replace_fixture_anchor(source, anchor, replacement):
+    assert source.count(anchor) == 1, f"extension fixture anchor changed: {anchor}"
+    return source.replace(anchor, replacement)
 
-    check_extension_key(extension)
-    # Service workers cannot load ES modules dynamically. Expose the live store
-    # only in the disposable extension copy, to sample it over the CI CDP pipe.
+
+def instrument_popup_epochs(extension):
+    # Hook the decisions themselves rather than wrapping Chrome APIs or inferring
+    # the refusal site from a stack. Require each anchor to match exactly once.
+    trace_import = 'import { popupEpochTrace } from "./popup-epoch-trace.mjs";\n'
+    shutil.copyfile(Path(__file__).with_name("popup-epoch-trace.mjs"), extension / "popup-epoch-trace.mjs")
+    agent = extension / "agent.mjs"
+    source = agent.read_text(encoding="utf-8")
+    for anchor, replacement in (
+        ("async runCommands(state) {", "async runCommands(state) {\n    popupEpochTrace.begin(state, () => this.epochs.now());"),
+        ("for (const [index, planned] of state.plan.commands.entries()) {",
+         "for (const [index, planned] of state.plan.commands.entries()) {\n"
+         '      popupEpochTrace.phase(state, ["press", "release", "wait"][index]);'),
+        ("    await this.waitForClickDownload(state);", '    popupEpochTrace.phase(state, "post_plan");\n    await this.waitForClickDownload(state);'),
+        ('            result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");',
+         '            popupEpochTrace.dispatch(state, command.method, command.params, "ordinary_release");\n'
+         '            result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");'),
+        ('            await bounded(this.chrome.debugger.sendCommand(target, method, params), "reply");',
+         '            popupEpochTrace.dispatch(state, method, params, "cleanup_release");\n'
+         '            await bounded(this.chrome.debugger.sendCommand(target, method, params), "reply");'),
+    ):
+        source = replace_fixture_anchor(source, anchor, replacement)
+    sample = "await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity"
+    for prefix, stage in (("        if (checkInput) {\n          ", "command_sample"),
+                          ('          if (kind === "input") ', "navigation_start_sample"),
+                          ("            else {\n              ", "group_rearm_sample")):
+        source = replace_fixture_anchor(source, prefix + sample + ");", prefix + sample + f', "{stage}");')
+    for condition, stage, cause, count in (
+        ("checkInput && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch", "after_command_guard", None, False),
+        ('kind === "input" && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch', "after_navigation_start_guard", None, False),
+        ("groupChecks >= 2", "group_hint_recheck", "membership_hint", True),
+        ("retryingHint || ((clickTarget || focusBackendNodeId !== undefined) && groupChecks >= 2)", "group_inventory_recheck", "group_inventory", True),
+        ("record.epoch !== state.plan.interaction_epoch", "last_epoch_check", None, True),
+        ("needsInputBaseline && epoch !== state.plan.interaction_epoch", "post_plan_epoch", None, False),
+    ):
+        error = 'new Refusal("interaction_epoch_changed")'
+        reason = json.dumps(cause) if cause else "this.epochs.records.get(state.tabId)?.cause"
+        checks = ", groupChecks" if count else ""
+        source = replace_fixture_anchor(source, f"if ({condition}) throw {error};",
+                                        f'if ({condition}) throw popupEpochTrace.refusal({error}, state.tabId, "{stage}", {reason}{checks});')
+    claim = 'if (this.claims.get(state.tabId) !== state.route) throw new Refusal(clickTarget ? "interaction_epoch_changed" : "tab_not_claimed");'
+    source = replace_fixture_anchor(source, claim, claim.replace('throw new Refusal', 'throw popupEpochTrace.refusal(new Refusal').replace(
+        ');', '), state.tabId, "last_claim_check", "claim_changed", groupChecks);'))
+    agent.write_text(trace_import + source, encoding="utf-8")
+
+    epochs = extension / "epochs.mjs"
+    source = epochs.read_text(encoding="utf-8")
+    outside = "if (!record.actions.some(action => event.at >= action.start && (action.end === null || event.at < action.end))) {"
+    source = replace_fixture_anchor(source, outside,
+        'const covered = record.actions.some(action => event.at >= action.start && (action.end === null || event.at < action.end));\n'
+        '      popupEpochTrace.event(tabId, inputCause(event.kind, frameId) ?? "input.unknown", event.at, record.actions, covered ? "covered" : "counted");\n'
+        '      if (!covered) {')
+    source = replace_fixture_anchor(source, 'record.cause = "navigation.main";',
+        'record.cause = "navigation.main";\n'
+        '      popupEpochTrace.event(tabId, "navigation.main", this.now(), record.actions, "counted");')
+    source = replace_fixture_anchor(source, "async check(tabId, expected, continuity)", 'async check(tabId, expected, continuity, stage = "epoch_sample")')
+    source = replace_fixture_anchor(source, 'throw new Refusal("interaction_epoch_changed");',
+        'throw popupEpochTrace.refusal(new Refusal("interaction_epoch_changed"), tabId, stage, this.records.get(tabId)?.cause);')
+    epochs.write_text(trace_import + source, encoding="utf-8")
+
+
+def prepare_fixture_extension(extension, root, *, windows):
+    # The shipped source stays untouched. Expose only the disposable worker's
+    # live fixture state over the existing CDP pipe.
     extension = Path(shutil.copytree(extension, root / "fixture-extension"))
     worker = extension / "service-worker.mjs"
     source = worker.read_text(encoding="utf-8")
     start = "if (globalThis.chrome?.runtime?.id) start(globalThis.chrome);"
-    assert source.count(start) == 1, "extension worker entry point changed"
     fixture_start = "const fixture = start(globalThis.chrome);\nglobalThis.__ckFixturePeers = fixture.peers;"
-    if WINDOWS:
+    if windows:
+        instrument_popup_epochs(extension)
+        source = 'import { popupEpochTrace } from "./popup-epoch-trace.mjs";\n' + source
         # The wire reply hides unexpected Chrome errors. Keep the first one in
         # the disposable worker and stderr so CI can show it without changing replies.
         fixture_start += """
 const refuse = fixture.bridge.refuse.bind(fixture.bridge);
 fixture.bridge.refuse = (entry, error) => {
+  if (error.reason === "interaction_epoch_changed") {
+    globalThis.__ckFixturePopupEpoch = popupEpochTrace.report(entry.state);
+  }
   if (entry.state?.plan.action === "open_tab" && !globalThis.__ckFixtureOpenTabError) {
     globalThis.__ckFixtureOpenTabError = {
       name: error.name, message: error.message, reason: error.reason, detail: error.detail, stack: error.stack,
@@ -932,7 +1003,15 @@ fixture.bridge.refuse = (entry, error) => {
   return refuse(entry, error);
 };
 """
-    worker.write_text(source.replace(start, fixture_start), encoding="utf-8")
+    worker.write_text(replace_fixture_anchor(source, start, fixture_start), encoding="utf-8")
+    return extension
+
+
+def fixture(browser, method, signer, host_image, listener_image, extension, root):
+    from navigation_site import navigation_site
+
+    check_extension_key(extension)
+    extension = prepare_fixture_extension(extension, root, windows=WINDOWS)
     cfg = root / "config"
     appdata = root / "local-app-data"
     home = root / "home"
