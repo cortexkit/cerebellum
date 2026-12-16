@@ -1596,7 +1596,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::barred_cleanup::BARRED_CLEANUP_BUDGET;
+    use crate::barred_cleanup::{poll_by, BARRED_CLEANUP_BUDGET};
 
     /// A copy of this test binary under `/tmp`, to hand to `spawn_barred` and
     /// its variants instead of `std::env::current_exe()`.
