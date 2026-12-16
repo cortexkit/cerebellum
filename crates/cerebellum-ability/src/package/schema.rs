@@ -7,7 +7,7 @@ use crate::{
     schema::{validate_shape, CheckedSchema},
 };
 
-use super::{invalid, members::contains_control, pointer, PackageError, PackageReason::*};
+use super::{contains_control, invalid, pointer, PackageError, PackageReason::*};
 
 const MAX_DEPTH: usize = 16;
 const MAX_BRANCHES: usize = 8;

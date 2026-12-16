@@ -11,6 +11,7 @@ use super::{
     MAX_MANIFEST_BYTES,
 };
 
+mod review;
 mod schema;
 
 const MODULE: &[u8] = b"\x00opaque\xff";

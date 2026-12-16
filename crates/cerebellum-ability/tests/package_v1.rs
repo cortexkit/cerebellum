@@ -103,6 +103,8 @@ fn closed_reasons() -> BTreeSet<&'static str> {
         OriginInvalid,
         OriginNotCanonical,
         ReachEmpty,
+        ReachMixed,
+        CommandNotActing,
         SchemaKeyword,
         SchemaType,
         SchemaItemsMissing,
@@ -161,7 +163,11 @@ fn package_samples_match_their_records_and_cover_the_closed_reason_set() {
         }
     }
     seen.extend(check_size_vectors().map(PackageReason::as_str));
-    let closed = closed_reasons();
+    let review_only = BTreeSet::from([
+        PackageReason::ReachMixed.as_str(),
+        PackageReason::CommandNotActing.as_str(),
+    ]);
+    let closed = &closed_reasons() - &review_only;
     assert_eq!(
         seen,
         closed,
