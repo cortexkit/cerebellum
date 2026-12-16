@@ -410,15 +410,35 @@ async fn cancel_when_native_verifier_returns(cleanup: Cleanup) {
     let fixture = ServiceFixture::new(false);
     let cancelled = crate::CancelHandle::pending();
     let cancel = cancelled.clone();
-    let hooks = fixture.hooks(cleanup, Some(Arc::new(move || cancel.cancel())));
+    let cancellations = Arc::new(AtomicUsize::new(0));
+    let observed = cancellations.clone();
+    let hooks = fixture.hooks(
+        cleanup,
+        Some(Arc::new(move || {
+            observed.fetch_add(1, SeqCst);
+            cancel.cancel();
+        })),
+    );
     let storage = hooks.journal.clone().unwrap();
     let plane = plane(hooks);
     let guard = invocation_guard(cancelled.clone());
+    let started = Instant::now();
     let reply = crate::grant_enforcement::scope(cancelled, async {
         crate::grant_enforcement::track_invocation(&guard);
         launch(&plane).await
     })
     .await;
+    // A refusal before the cancellation hook can also leave no child running.
+    // Include the launch reply so a failed prerequisite is distinguishable.
+    assert_eq!(
+        cancellations.load(SeqCst),
+        1,
+        "expected one cancellation: reply={reply}, elapsed={:?}, resolutions={}, acquisitions={}, spawns={}",
+        started.elapsed(),
+        fixture.effects.resolves.load(SeqCst),
+        fixture.effects.acquisitions.lock().unwrap().len(),
+        fixture.effects.spawns.load(SeqCst),
+    );
     fixture.assert_barred_and_gone();
 
     if matches!(cleanup, Cleanup::UnprovenSpawn) {
