@@ -15,9 +15,8 @@ const VERSION_B: &str = "223344556677889900aabbccddeeff0011223344";
 const OWN_UID: u32 = 501;
 const OTHER_UID: u32 = 502;
 
-// InstalledFile checks every directory stamp up to the filesystem root.
-// Keep both synthetic installations in Cargo's private output directory, not
-// under the shared temporary directory that other tests continually modify.
+// Keep the synthetic installations in Cargo's private output directory.
+// These tests share that directory and serialize changes to their fixtures.
 static INSTALLATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn budget() -> ResolutionBudget {
@@ -362,7 +361,7 @@ async fn installed_bundle_selection_detection_and_preflight_share_the_same_evide
 }
 
 #[tokio::test]
-async fn changing_an_ancestor_during_verification_still_invalidates_the_install() {
+async fn creating_an_unrelated_sibling_during_verification_keeps_the_install_valid() {
     use std::{fs::FileTimes, time::UNIX_EPOCH};
 
     let _exclusive = INSTALLATIONS.lock().await;
@@ -379,7 +378,101 @@ async fn changing_an_ancestor_during_verification_still_invalidates_the_install(
         fs::metadata(&fixture.0).unwrap().modified().unwrap(),
         UNIX_EPOCH
     );
+    image.unchanged().unwrap();
+}
+
+#[tokio::test]
+async fn replacing_an_ancestor_during_verification_invalidates_the_install() {
+    let _exclusive = INSTALLATIONS.lock().await;
+    let fixture = Fixture::new();
+    let applications = fixture.machine();
+    let machine = applications.parent().unwrap();
+    let bundle = Fixture::install(&applications);
+    let image = InstalledFile::open(&bundle).unwrap().unwrap();
+
+    let retired = fixture.0.join("retired");
+    fs::rename(machine, &retired).unwrap();
+    fs::create_dir(machine).unwrap();
+    // Put the same bundle and executable back at the original path.
+    fs::rename(retired.join("Applications"), &applications).unwrap();
+
     assert!(image.unchanged().is_err());
+}
+
+#[tokio::test]
+async fn redirecting_an_ancestor_to_the_same_install_is_rejected() {
+    let _exclusive = INSTALLATIONS.lock().await;
+    let fixture = Fixture::new();
+    let applications = fixture.machine();
+    let machine = applications.parent().unwrap();
+    let bundle = Fixture::install(&applications);
+    let image = InstalledFile::open(&bundle).unwrap().unwrap();
+
+    let retired = fixture.0.join("retired");
+    fs::rename(machine, &retired).unwrap();
+    symlink(&retired, machine).unwrap();
+
+    assert!(image.unchanged().is_err());
+    assert!(InstalledFile::open(&bundle).is_err());
+}
+
+#[tokio::test]
+async fn changing_an_ancestors_mode_during_verification_invalidates_the_install() {
+    let _exclusive = INSTALLATIONS.lock().await;
+    let fixture = Fixture::new();
+    let applications = fixture.machine();
+    let bundle = Fixture::install(&applications);
+    let image = InstalledFile::open(&bundle).unwrap().unwrap();
+
+    let mode = fs::metadata(&applications).unwrap().permissions().mode();
+    fs::set_permissions(&applications, fs::Permissions::from_mode(mode ^ 0o020)).unwrap();
+
+    assert!(image.unchanged().is_err());
+}
+
+#[tokio::test]
+async fn changing_an_ancestors_owner_during_verification_invalidates_the_install() {
+    use std::os::unix::fs::MetadataExt;
+
+    let _exclusive = INSTALLATIONS.lock().await;
+    let fixture = Fixture::new();
+    let applications = fixture.machine();
+    let bundle = Fixture::install(&applications);
+    let mut image = InstalledFile::open(&bundle).unwrap().unwrap();
+
+    // Record a different original owner without requiring privileges to chown.
+    let uid = fs::metadata(&applications).unwrap().uid();
+    image.set_recorded_ancestor_uid(&applications, uid ^ 1);
+
+    assert!(image.unchanged().is_err());
+}
+
+#[tokio::test]
+async fn creating_an_entry_inside_a_checked_bundle_directory_invalidates_the_install() {
+    use std::{fs::FileTimes, time::UNIX_EPOCH};
+
+    let _exclusive = INSTALLATIONS.lock().await;
+    let fixture = Fixture::new();
+    let bundle = Fixture::install(&fixture.machine());
+    for directory in [
+        bundle.clone(),
+        bundle.join("Contents"),
+        bundle.join("Contents/MacOS"),
+    ] {
+        fs::File::open(&directory)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH))
+            .unwrap();
+        let image = InstalledFile::open(&bundle).unwrap().unwrap();
+
+        fs::create_dir(directory.join("new-entry")).unwrap();
+
+        assert!(
+            image.unchanged().is_err(),
+            "changed {}",
+            directory.display()
+        );
+    }
 }
 
 #[test]

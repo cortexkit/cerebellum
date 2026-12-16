@@ -9,6 +9,30 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+// Directory entries unrelated to the bundle can change ancestor times and size.
+// Only record the directory's identity and ownership/permissions there.
+#[derive(Debug, PartialEq, Eq)]
+struct AncestorStamp {
+    device: u64,
+    inode: u64,
+    uid: u32,
+    mode: u32,
+}
+
+impl AncestorStamp {
+    fn directory(metadata: Metadata) -> io::Result<Self> {
+        if !metadata.is_dir() {
+            return Err(changed());
+        }
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            uid: metadata.uid(),
+            mode: metadata.mode(),
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Stamp {
     device: u64,
@@ -37,6 +61,7 @@ pub(crate) struct InstalledFile {
     pub(crate) path: PathBuf,
     file: File,
     file_stamp: Stamp,
+    ancestor_stamps: Vec<(PathBuf, AncestorStamp)>,
     path_stamps: Vec<(PathBuf, Stamp)>,
 }
 
@@ -48,22 +73,32 @@ impl InstalledFile {
             return Err(changed());
         }
 
-        let mut path_stamps = Vec::new();
-        let ancestors: Vec<_> = bundle.ancestors().collect();
+        let mut ancestor_stamps = Vec::new();
+        let ancestors: Vec<_> = bundle.ancestors().skip(1).collect();
         for directory in ancestors.into_iter().rev() {
             match fs::symlink_metadata(directory) {
-                Ok(metadata) if metadata.is_dir() => {
-                    path_stamps.push((directory.to_owned(), metadata.into()));
+                Ok(metadata) => {
+                    ancestor_stamps
+                        .push((directory.to_owned(), AncestorStamp::directory(metadata)?));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     // A concurrently removed ancestor is not a confirmed miss.
-                    check_stamps(&path_stamps)?;
+                    check_ancestor_stamps(&ancestor_stamps)?;
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
-                Ok(_) => return Err(changed()),
             }
         }
+        let bundle_metadata = match fs::symlink_metadata(bundle) {
+            Ok(metadata) if metadata.is_dir() => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                check_ancestor_stamps(&ancestor_stamps)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+            Ok(_) => return Err(changed()),
+        };
+        let mut path_stamps = vec![(bundle.to_owned(), bundle_metadata.into())];
         for relative in ["Contents", "Contents/MacOS", "Contents/Info.plist"] {
             let path = bundle.join(relative);
             let metadata = fs::symlink_metadata(&path)?;
@@ -95,6 +130,7 @@ impl InstalledFile {
             path,
             file,
             file_stamp: metadata.into(),
+            ancestor_stamps,
             path_stamps,
         };
         image.unchanged()?;
@@ -107,8 +143,28 @@ impl InstalledFile {
         {
             return Err(changed());
         }
+        check_ancestor_stamps(&self.ancestor_stamps)?;
         check_stamps(&self.path_stamps)
     }
+
+    #[cfg(test)]
+    pub(super) fn set_recorded_ancestor_uid(&mut self, ancestor: &Path, uid: u32) {
+        let (_, stamp) = self
+            .ancestor_stamps
+            .iter_mut()
+            .find(|(path, _)| path.as_path() == ancestor)
+            .unwrap();
+        stamp.uid = uid;
+    }
+}
+
+fn check_ancestor_stamps(stamps: &[(PathBuf, AncestorStamp)]) -> io::Result<()> {
+    for (path, stamp) in stamps {
+        if AncestorStamp::directory(fs::symlink_metadata(path)?)? != *stamp {
+            return Err(changed());
+        }
+    }
+    Ok(())
 }
 
 fn check_stamps(stamps: &[(PathBuf, Stamp)]) -> io::Result<()> {
