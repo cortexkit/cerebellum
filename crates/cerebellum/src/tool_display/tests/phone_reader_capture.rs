@@ -10,7 +10,7 @@ use cortexkit_role_tool_provider::{
 };
 use std::path::{Path, PathBuf};
 
-const PRIMARY_VIEW_LABEL: &str = "catalog-91c70fc8_template-revision-10";
+const PRIMARY_VIEW_LABEL: &str = "catalog-91c70fc8_template-revision-11";
 
 fn served_pin(tool_name: &str) -> String {
     let tool = match tool_name {

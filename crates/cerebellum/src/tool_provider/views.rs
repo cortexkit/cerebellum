@@ -35,7 +35,7 @@ const TOOL_CATALOG_DIGEST: &str =
 
 /// Raised whenever a template changes. A pin's record schema and reads never
 /// change; the display server replaces a kept view only at a higher revision.
-const TEMPLATE_REVISION: u64 = 10;
+const TEMPLATE_REVISION: u64 = 11;
 
 fn template(profile: &str, source: &str) -> Value {
     json!({

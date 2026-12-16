@@ -224,6 +224,13 @@ fn served_views_pass_the_registry_and_render_without_private_data() {
             }
             assert!(!rendered.contains("ToolText"), "{pin}: {rendered}");
             assert!(!rendered.contains("Picture"), "{pin}: {rendered}");
+            let hint = page.iter().find(|node| node["name"] == "Hint").unwrap();
+            let text = hint["props"]["text"].as_str().unwrap();
+            assert!(
+                text.ends_with("Open Raw to see what the Fonso received."),
+                "{pin}: {text}"
+            );
+            assert!(!text.contains("Alfonso"), "{pin}: {text}");
             let facts = facts(&page);
             if sample["record"]["plane"] == "browser" && !sample["record"]["site"].is_null() {
                 let (host, origin) = if sample["completion"]["site"].is_null() {

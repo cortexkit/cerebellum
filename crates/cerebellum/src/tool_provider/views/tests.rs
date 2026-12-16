@@ -209,7 +209,7 @@ fn retained_views_use_the_new_catalog_at_the_next_revision() {
                 panic!("retained pin has no view: {pin}");
             };
             assert!(view.check_pin(&pin).unwrap(), "{pin}");
-            assert_eq!(view.template_revision, 10, "{pin}");
+            assert_eq!(view.template_revision, 11, "{pin}");
             let served = serde_json::to_value(view).unwrap();
             for field in ["record_schema", "reads", "tool"] {
                 assert_eq!(served[field], entry[field], "{pin} {field}");
