@@ -508,8 +508,9 @@ mod tests {
     }
 
     /// A table that lists nothing, only pid 0, or every process but the one
-    /// reading it, is not a complete table: "no process names this" read
-    /// from it would be a guess. Only a table holding the reader is returned.
+    /// reading it, is not a complete table: taking it as proof that no
+    /// process uses a directory would be a guess. Only a table holding the
+    /// reader is returned.
     #[test]
     fn a_table_without_the_reader_is_unread_not_complete() {
         let own = 4242_u32;
