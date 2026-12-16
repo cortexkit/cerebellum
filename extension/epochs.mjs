@@ -36,10 +36,32 @@ const frameKind = frameId => frameId === 0 ? "main" : "subframe";
 // It names an event type and a frame kind, never page text or a URL.
 const inputCause = (kind, frameId) => OBSERVED_INPUT_EVENTS.includes(kind) ? `input.${kind}.${frameKind(frameId)}` : undefined;
 
+// Chrome can round each monotonic reading by up to 100 microseconds. Allow
+// for two rounded readings and floating-point arithmetic per difference.
+// This only narrows the interval in which we can discount input.
+const DIFFERENCE_ERROR_MS = 0.201;
+
+// The frame sampled its own clock between our send and receive. Intersect
+// those bounds on frame time minus worker time for this observer only. A
+// notification is not a round trip and cannot establish a clock offset.
+function clockBounds(previous, observedAt, request) {
+  if (!request) return previous;
+  const low = Math.max(previous?.low ?? -Infinity, observedAt - request.end - DIFFERENCE_ERROR_MS);
+  const high = Math.min(previous?.high ?? Infinity, observedAt - request.start + DIFFERENCE_ERROR_MS);
+  return request.start <= request.end && low <= high ? { low, high } : undefined;
+}
+
+function insideAction(actions, bounds, at) {
+  if (!bounds) return false;
+  const earliest = at - bounds.high - DIFFERENCE_ERROR_MS;
+  const latest = at - bounds.low + DIFFERENCE_ERROR_MS;
+  return actions.some(({ start, end }) => earliest >= start && (end === null || latest < end));
+}
+
 // Only group members are instrumented. The observer has no debugger dependency,
 // so human input while the per-action debugger is detached still invalidates refs.
 export class InteractionEpochs {
-  constructor(chrome, tabs, now = () => performance.timeOrigin + performance.now()) {
+  constructor(chrome, tabs, now = () => performance.now()) {
     this.chrome = chrome;
     this.tabs = tabs;
     this.records = new Map();
@@ -97,7 +119,7 @@ export class InteractionEpochs {
     catch (error) { markUnavailable(record, "history_gap"); throw error; }
   }
 
-  accept(tabId, frameId, observation) {
+  accept(tabId, frameId, observation, request) {
     if (!observation || ("enabled" in observation && !observation.enabled) || typeof observation.documentId !== "string" || !Number.isSafeInteger(observation.sequence) || observation.sequence < 0 || !Number.isFinite(observation.observedAt) || !Array.isArray(observation.interactions)) {
       throw new Refusal("interaction_continuity_lost");
     }
@@ -107,6 +129,8 @@ export class InteractionEpochs {
     if (sameDocument && observation.sequence < previous.sequence) {
       return; // An older asynchronous notification cannot roll the counter back.
     }
+    const prior = sameDocument ? previous.bounds : undefined;
+    const bounds = clockBounds(prior, observation.observedAt, request);
     let sequence = sameDocument ? previous.sequence : 0;
     let increments = 0;
     let cause;
@@ -115,7 +139,9 @@ export class InteractionEpochs {
       if (event.sequence <= sequence) continue;
       if (event.sequence !== sequence + 1) throw new Refusal("interaction_continuity_lost");
       sequence = event.sequence;
-      if (!record.actions.some(action => event.at >= action.start && (action.end === null || event.at < action.end))) {
+      // On replacement or contradictory clock evidence the pending history
+      // belongs to the person. Only a fresh sample can resume attribution.
+      if (!prior || !insideAction(record.actions, bounds, event.at)) {
         increments += 1;
         cause = inputCause(event.kind, frameId);
       }
@@ -123,10 +149,10 @@ export class InteractionEpochs {
     // A truncated history cannot prove which side of attach/detach the missing
     // input belongs to. Fail closed instead of discounting unknown events.
     if (sequence !== observation.sequence) throw new Refusal("interaction_continuity_lost");
-    if (!sameDocument) record.continuity += 1;
+    if (!sameDocument || (prior && !bounds)) record.continuity += 1;
     record.epoch += increments;
     if (increments) record.cause = cause;
-    record.documents.set(frameId, { documentId: observation.documentId, sequence, observedAt: Math.max(sameDocument ? previous.observedAt : 0, observation.observedAt) });
+    record.documents.set(frameId, { documentId: observation.documentId, sequence, bounds, observedAt: Math.max(sameDocument ? previous.observedAt : 0, observation.observedAt) });
   }
 
   async sample(tabId, stage = "sample", recover = false) {
@@ -150,9 +176,18 @@ export class InteractionEpochs {
     for (const id of record.documents.keys()) {
       if (!live.has(id)) { record.documents.delete(id); record.continuity += 1; }
     }
+    // Every successful frame sample covers at least up to this worker time.
+    // Frame clocks cannot be compared to one another or to an action end.
+    const sampledThrough = this.now();
     for (const frame of frames) {
       await this.tabs.eligible(tabId);
-      const request = timeout => bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch", timeout);
+      let bracket;
+      const request = async timeout => {
+        const start = this.now();
+        const result = await bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch", timeout);
+        bracket = { start, end: this.now() };
+        return result;
+      };
       const saved = record.documents.get(frame.frameId);
       let observation;
       try { observation = await request(); }
@@ -191,7 +226,7 @@ export class InteractionEpochs {
         }
       }
       const previous = record.documents.get(frame.frameId);
-      try { this.accept(tabId, frame.frameId, observation); }
+      try { this.accept(tabId, frame.frameId, observation, bracket); }
       catch (error) {
         markUnavailable(record, "history_gap");
         probeReadDiagnostic("sample_failed", { tabId, stage, step: "observation", frameId: frame.frameId,
@@ -211,7 +246,6 @@ export class InteractionEpochs {
     record.confirmedDocuments = new Map(frames.map(frame => [frame.frameId, frame.documentId]));
     if (recover) record.coverageLost = false;
     delete record.observerProblem;
-    const sampledThrough = Math.min(...[...record.documents.values()].map(document => document.observedAt));
     record.actions = record.actions.filter(action => action.end === null || action.end > sampledThrough);
     return record.epoch;
   }
