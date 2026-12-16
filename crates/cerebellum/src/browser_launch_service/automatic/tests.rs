@@ -526,6 +526,74 @@ fn assert_crash_report_directory_removed(query: &ScriptedQuery) {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn expiry_during_profile_setup_starts_no_backup_query() {
+    check_backup_expiry(true).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn expiry_during_the_backup_query_takes_precedence_over_a_late_answer() {
+    check_backup_expiry(false).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn check_backup_expiry(before_query: bool) {
+    let _serial = TESTS.lock().await;
+    let effects = Arc::new(Effects::default());
+    let next = effects.clone();
+    let mut hooks = fake_hooks(&effects, move || {
+        Ok(Box::new(FixtureExecutable::new(next.clone())))
+    });
+    // A real negative answer is distinct from the launch budget expiring.
+    let query = Arc::new(ScriptedQuery::included());
+    hooks.backup_query = Some(query.clone());
+    let observed = query.clone();
+    let acquired = effects.clone();
+    let start = Instant::now();
+    hooks.now = Some(Arc::new(move || {
+        let expired = if before_query {
+            !acquired.acquisitions.lock().unwrap().is_empty()
+        } else {
+            observed.asked.lock().unwrap().is_some()
+        };
+        if expired {
+            start + Duration::from_secs(30)
+        } else {
+            start
+        }
+    }));
+    let storage = hooks.journal.clone().unwrap();
+    let plane = plane(hooks);
+    let reply = launch(&plane).await;
+    if before_query {
+        assert!(
+            query.asked.lock().unwrap().is_none(),
+            "backup ran after expiry"
+        );
+    } else {
+        assert_crash_report_directory_removed(&query);
+    }
+    assert_eq!(
+        reply,
+        json!({"outcome": "identity_unverifiable", "reason_code": UNVERIFIED})
+    );
+    assert_eq!(effects.spawns.load(SeqCst), 0);
+    assert_eq!(effects.releases.load(SeqCst), 0);
+    assert_rolled_back(&effects);
+    assert!(reopened(&storage)
+        .active_launch_record(1)
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        plane
+            .sessions
+            .acquire_launch_slot_for_profile("route", None),
+        crate::browser_session::LaunchSlot::Acquired { .. }
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn automatic_fake_launch_refuses_a_backed_up_crash_reports_directory_and_rolls_back() {
     let _serial = TESTS.lock().await;
     let effects = Arc::new(Effects::default());
