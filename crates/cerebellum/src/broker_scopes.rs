@@ -105,6 +105,11 @@ impl Requested {
         scopes: &'a ScopeRevocation,
         end: Option<Instant>,
     ) -> Option<Verified<'a>> {
+        // One absolute end for both lookups and the final read, so waiting
+        // for an owner to sync never stretches the whole check past the
+        // resync limit, with or without an inbound deadline.
+        let limit = Instant::now() + crate::scope_watch::BROKER_RESYNC_WAIT_LIMIT;
+        let end = Some(end.map_or(limit, |end| end.min(limit)));
         scopes.with_current_capture_epochs(self.keys(), || ())?;
         let child = scopes.describe_broker_scope(&self.scope, end).await?;
         let parent = match (&self.parent, &child.parent, child.parent_state) {
