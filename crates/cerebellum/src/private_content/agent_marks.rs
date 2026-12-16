@@ -41,16 +41,11 @@ pub(super) async fn query(planes: &Planes, requested: &Requested) -> Value {
 
 async fn checked_query(planes: &Planes, requested: &Requested, deadline: Instant) -> Option<Value> {
     let verified = requested.verify(&planes.scopes, Some(deadline)).await?;
-    let mut agents = Vec::with_capacity(2);
+    let agent = verified.agent_id().filter(|id| !id.is_empty())?;
     let mut refs = Vec::with_capacity(2);
     {
         let routes = planes.routes.inner.read().unwrap();
         for stamp in verified.stamps() {
-            let agent = stamp
-                .attributes
-                .agent_id
-                .as_deref()
-                .filter(|id| !id.is_empty())?;
             // A route may disagree, never stand in for a live description.
             if routes
                 .values()
@@ -67,7 +62,6 @@ async fn checked_query(planes: &Planes, requested: &Requested, deadline: Instant
             {
                 return None;
             }
-            agents.push(agent);
             refs.push(stamp.scope_ref.as_str());
         }
     }
@@ -76,24 +70,18 @@ async fn checked_query(planes: &Planes, requested: &Requested, deadline: Instant
         waiting::Source::Unwired => return None,
         waiting::Source::Wired(opener) => {
             let mut reader = waiting::WaitingReader::new(opener, deadline);
-            for (index, agent) in agents.iter().enumerate() {
-                if !agents[..index].contains(agent)
-                    && reader.read(agent).await != Ok(waiting::Waiting::NotWaiting)
-                {
-                    return None;
-                }
+            if reader.read(agent).await != Ok(waiting::Waiting::NotWaiting) {
+                return None;
             }
         }
     }
     // Read last: flags arriving while we waited must affect this answer.
     verified.read(|| {
         let now = crate::wall_clock_ms();
-        if let ([child, parent], [agent, parent_agent]) = (&refs[..], &agents[..]) {
-            planes
-                .private_content
-                .propagate(child, agent, parent, parent_agent, now);
+        if let [child, parent] = &refs[..] {
+            planes.private_content.propagate(child, agent, parent, now);
         }
-        planes.private_content.answer_agents(&refs, &agents, now)
+        planes.private_content.answer_for(&refs, Some(agent), now)
     })
 }
 

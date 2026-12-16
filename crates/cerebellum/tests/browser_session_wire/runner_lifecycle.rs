@@ -778,6 +778,113 @@ async fn admitted_flow_label_cannot_purge_a_runner_chats_handles() {
 }
 
 #[tokio::test]
+async fn flow_parent_admission_refuses_bind_before_execution() {
+    let parent = ScopeParent::new(reserved("prefrontal"), "parent-chat", 4);
+    for (link, state) in [
+        (Some(parent.clone()), Some(ParentState::Ended)),
+        (Some(parent.clone()), Some(ParentState::Pending)),
+        (Some(parent), None),
+        (None, Some(ParentState::Linked)),
+    ] {
+        let (planes, launcher) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let stamp = installed_flow_stamp("basal", false)
+            .with_parent(link)
+            .with_parent_state(state);
+        let bind = bind_flow_wire_reply(&planes, Some(stamp), reserved("basal"), tools()).await;
+        let launch = flow_browser_launch_reply(&planes).await;
+        assert_eq!(
+            *launcher.launches.lock().unwrap(),
+            0,
+            "{state:?}: bind={}, call={}",
+            body(&bind),
+            body(&launch),
+        );
+        assert_eq!(bind.header.ty, FrameType::Error, "{}", body(&bind));
+        assert_eq!(body(&bind)["code"], "principal_denied");
+        assert!(planes.routes.accepted_bind_for_test(9, 3).is_none());
+        assert_eq!(launch.header.ty, FrameType::Error, "{}", body(&launch));
+        assert_eq!(body(&launch)["code"], "route_not_bound");
+        assert!(launcher.effects.lock().unwrap().is_empty());
+    }
+}
+
+async fn flow_browser_launch_reply(planes: &Planes) -> Frame {
+    let (writer, mut output) = mpsc::channel(8);
+    let reply = exchange(
+        planes,
+        &writer,
+        &mut output,
+        request(2, "browser_use", json!({"action":"launch"})),
+    )
+    .await;
+    assert!(output.try_recv().is_err(), "unexpected reverse request");
+    reply
+}
+
+#[tokio::test]
+async fn flow_parent_admission_refuses_new_dispatch_on_an_ended_link() {
+    let (planes, launcher) = flow_planes();
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+    let stamp = installed_flow_stamp("basal", false)
+        .with_parent(Some(ScopeParent::new(
+            reserved("prefrontal"),
+            "parent-chat",
+            4,
+        )))
+        .with_parent_state(Some(ParentState::Linked));
+    bind_flow_wire(&planes, Some(stamp), reserved("basal")).await;
+    let mut facts = planes.routes.accepted_bind_for_test(9, 3).unwrap();
+    assert!(facts.flow_id.is_some());
+    // Keep the accepted identity intact so the dispatch check cannot rely on
+    // the bind having filtered out an ended parent.
+    facts.scope.as_mut().unwrap().parent_state = Some(ParentState::Ended);
+    planes.routes.insert_for_test(9, 3, facts);
+
+    let launch = flow_browser_launch_reply(&planes).await;
+    assert_eq!(*launcher.launches.lock().unwrap(), 0, "{}", body(&launch));
+    assert_eq!(launch.header.ty, FrameType::Response);
+    assert_eq!(body(&launch)["outcome"], "consent_unavailable");
+    assert_eq!(
+        body(&launch)["detail"]["reason"],
+        "flow_carrier_not_admitted"
+    );
+    assert!(launcher.effects.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn flow_parent_admission_keeps_own_scope_and_standing_grant() {
+    for parent_owner in [None, Some("basal"), Some("prefrontal")] {
+        let (planes, launcher) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let mut stamp = installed_flow_stamp("basal", false);
+        if let Some(owner) = parent_owner {
+            stamp = stamp
+                .with_parent(Some(ScopeParent::new(reserved(owner), "parent-chat", 4)))
+                .with_parent_state(Some(ParentState::Linked));
+        }
+        bind_flow_wire(&planes, Some(stamp.clone()), reserved("basal")).await;
+        let launch = flow_browser_launch_reply(&planes).await;
+        assert_eq!(body(&launch)["outcome"], "launched", "{}", body(&launch));
+        let accepted = launcher.accepted_launches.lock().unwrap()[0].clone();
+        assert_eq!(accepted.scope.as_ref(), Some(&stamp));
+        assert_eq!(accepted.identity.agent_project_id, basal_flow_scope::AGENT);
+        assert_eq!(
+            accepted.identity.conversation_key,
+            format!("flow:1:5:basal:32:{}:6:flow-x", stamp.scope_ref),
+        );
+        let result = flow_wire_call(
+            &planes,
+            3,
+            json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}}),
+        )
+        .await;
+        assert_eq!(result["outcome"], "ok", "{parent_owner:?}: {result}");
+        assert!(launcher.effects.lock().unwrap().contains(&"navigate"));
+    }
+}
+
+#[tokio::test]
 async fn flow_epoch_cleanup_closes_only_the_advanced_owners_browser() {
     let (planes, launcher) = flow_planes();
     seed_standing_grant_for(&planes, basal_flow_scope::AGENT);

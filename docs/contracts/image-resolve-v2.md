@@ -35,8 +35,10 @@ session stamp or above the size limit has no handle.
   image. A head cannot use that relationship to read a program's image. Neither
   a different owner nor a newer session can inherit the handle.
 - The supervisor must confirm each session is live and unexpired and that any
-  borrowed head is still the program's linked head. Both stamps must have the
-  same nonempty `agent_id`, the identifier of the person's AI partner (Fonso).
+  borrowed head is still the program's linked head. The stamped `agent_id`
+  must match the capture. A session without a Fonso can fetch only its own
+  image captured without a Fonso. Borrowing requires the same nonempty
+  `agent_id` on both stamps.
   A fresh check is required for every fetch. A session ending after the
   supervisor's check may race the reply, but a locally observed end or newer
   session before the final read prevents release.

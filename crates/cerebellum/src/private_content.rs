@@ -525,10 +525,10 @@ impl PrivateContent {
 
     #[cfg(test)]
     pub(crate) fn answer(&self, scopes: &[&str], now: u64) -> Value {
-        self.answer_agents(scopes, &[], now)
+        self.answer_for(scopes, None, now)
     }
 
-    fn answer_agents(&self, scopes: &[&str], agents: &[&str], now: u64) -> Value {
+    fn answer_for(&self, scopes: &[&str], agent: Option<&str>, now: u64) -> Value {
         let mut state = self.state.lock().unwrap();
         prune(&mut state.document, now);
         let mut sources: BTreeSet<_> = if state.fails_closed(now) {
@@ -536,14 +536,11 @@ impl PrivateContent {
         } else {
             scopes
                 .iter()
-                .enumerate()
-                .flat_map(|(i, scope)| state.document.sources(scope, agents.get(i).copied()))
+                .flat_map(|scope| state.document.sources(scope, agent))
                 .collect()
         };
-        for &agent in agents {
-            if let Some(marks) = state.document.agents.get(agent) {
-                sources.extend(marks);
-            }
+        if let Some(marks) = agent.and_then(|id| state.document.agents.get(id)) {
+            sources.extend(marks);
         }
         // Broca's v1 decoder accepts only these three source words.
         if sources.remove(&Source::Unattributed) {
@@ -997,18 +994,17 @@ fn retention(stamp: &subc_protocol::scope::ScopeStamp) -> Retention {
     }
 }
 
-/// The scopes a reply delivered to `facts` marks: the calling scope, and the
-/// parent it names. A run's or flow's output returns to the agent that started
-/// it, so that agent's scope holds the content too, and its other runs inherit
-/// the mark through it. The parent named by the stamp is marked whatever its
-/// link state: marking a scope that did not receive the content only costs a
-/// consent card, while missing the real head would leak.
+/// A program's output returns to its head. Flows keep their own marks even
+/// if the supervisor links them to a parent for attribution.
 fn mark_targets(facts: &AcceptedBindFacts) -> Vec<(String, Retention)> {
     let Some(stamp) = facts.scope.as_ref() else {
         return vec![(facts.identity.conversation_key.clone(), Retention::Head)];
     };
     let mut targets = vec![(stamp.scope_ref.clone(), retention(stamp))];
-    if let Some(parent) = &stamp.parent {
+    if let Some(parent) = stamp.parent.as_ref().filter(|_| {
+        stamp.attributes.flow_id.is_none()
+            && stamp.parent_state == Some(subc_protocol::scope::ParentState::Linked)
+    }) {
         if parent.scope_ref != stamp.scope_ref {
             targets.push((parent.scope_ref.clone(), Retention::Head));
         }
@@ -1077,17 +1073,22 @@ pub(crate) async fn write_delivery_marks(
     let now = crate::wall_clock_ms();
     let mut pending = None;
     for target in mark_targets(facts) {
-        let agent = facts.scope.as_ref().and_then(|stamp| {
-            if stamp.scope_ref == target.0 {
-                stamp.attributes.agent_id.clone()
-            } else {
-                agent_marks::bound_parent_agent(planes, stamp.parent.as_ref()?)
+        let scope = facts.scope.as_ref();
+        let agent = scope.and_then(|stamp| stamp.attributes.agent_id.as_deref());
+        if let Some(stamp) = scope.filter(|stamp| stamp.scope_ref != target.0) {
+            let Some(parent) = stamp.parent.as_ref() else {
+                continue;
+            };
+            if parent.owner != stamp.owner
+                || agent.is_none_or(str::is_empty)
+                || agent_marks::bound_parent_agent(planes, parent).as_deref() != agent
+            {
+                continue;
             }
-        });
-        if let Some(failures) =
-            planes
-                .private_content
-                .record_agent(&[target], sources, now, agent.as_deref())
+        }
+        if let Some(failures) = planes
+            .private_content
+            .record_agent(&[target], sources, now, agent)
         {
             pending = Some(failures);
         }
@@ -1101,14 +1102,7 @@ impl PrivateContent {
     /// Copies a run's marks to the parent Broca names for it, so the parent
     /// and its other runs answer marked too. The answer never waits for the
     /// copy to reach the file.
-    fn propagate(
-        self: &Arc<Self>,
-        scope: &str,
-        agent: &str,
-        parent: &str,
-        parent_agent: &str,
-        now: u64,
-    ) {
+    fn propagate(self: &Arc<Self>, scope: &str, agent: &str, parent: &str, now: u64) {
         let sources: Vec<Source> = {
             let mut state = self.state.lock().unwrap();
             prune(&mut state.document, now);
@@ -1126,7 +1120,7 @@ impl PrivateContent {
             &[(parent.to_owned(), Retention::Head)],
             &sources,
             now,
-            Some(parent_agent),
+            Some(agent),
         ) {
             let store = Arc::clone(self);
             tokio::spawn(async move { store.write(failures, now).await });
@@ -1334,7 +1328,8 @@ mod growth_tests {
         )
         .with_scope(Some(
             ScopeStamp::new(principal.clone(), "worker", 1, ScopeKind::Worker)
-                .with_parent(Some(ScopeParent::new(principal, "head", 1))),
+                .with_parent(Some(ScopeParent::new(principal, "head", 1)))
+                .with_parent_state(Some(subc_protocol::scope::ParentState::Linked)),
         ));
 
         for range in [0..100, 100..100_000] {

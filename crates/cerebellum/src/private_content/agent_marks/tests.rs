@@ -83,7 +83,12 @@ async fn daemon_described_agent_and_named_parent_use_imported_marks() {
         json!({"private_content":true,"sources":["desktop_app"]})
     );
     let parent = head_stamp("parent", "agent-x");
-    let child = program_stamp("run", "agent-y", &parent);
+    let other = program_stamp("other-run", "agent-y", &parent);
+    assert_eq!(
+        query_scopes(&planes, &other, Some(&parent)).await,
+        json!({"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]})
+    );
+    let child = program_stamp("run", "agent-x", &parent);
     let response = query_scopes(&planes, &child, Some(&parent)).await;
     assert_eq!(response["sources"], json!(["desktop_app"]));
 }
