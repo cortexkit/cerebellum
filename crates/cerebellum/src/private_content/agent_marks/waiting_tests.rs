@@ -386,33 +386,33 @@ async fn flags_imported_while_the_query_waits_are_in_its_answer() {
 }
 
 #[tokio::test]
-async fn every_agent_in_the_parent_union_is_asked_about() {
-    let entorhinal = Entorhinal::answering(|agent| {
-        Ok(if agent == AGENT {
-            settled(agent)
-        } else {
-            pending(agent)
-        })
-    });
+async fn a_link_to_another_fonso_neither_reads_nor_transfers_marks() {
+    let entorhinal = Entorhinal::answering(|agent| Ok(settled(agent)));
     let planes = wired(&entorhinal);
     let parent = bind_head(&planes, 3, "parent", OTHER);
     let child = program_stamp("run", AGENT, &parent);
     planes.routes.insert(2, 1, bind_tool_scope(&child));
+    planes
+        .private_content
+        .mark("run", Retention::Run, Source::DesktopApp)
+        .await;
     assert_eq!(
         text(&query_scopes(&planes, &child, Some(&parent)).await),
         ALL_SOURCES
     );
-    assert_eq!(entorhinal.asked_about(), [AGENT, OTHER]);
-    assert_eq!(entorhinal.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(entorhinal.opens.load(Ordering::SeqCst), 0);
+    assert!(entorhinal.asked_about().is_empty());
+    assert_eq!(text(&query_scopes(&planes, &parent, None).await), UNMARKED);
+    assert_eq!(entorhinal.asked_about(), [OTHER]);
 }
 
 #[tokio::test]
-async fn one_request_per_distinct_agent_over_one_route() {
+async fn one_move_check_for_a_program_and_head_of_the_same_fonso() {
     let entorhinal = Entorhinal::answering(|agent| Ok(settled(agent)));
     let planes = wired(&entorhinal);
     let parent = bind_head(&planes, 3, "parent", AGENT);
     let child = program_stamp("run", AGENT, &parent);
-    let sibling = program_stamp("sibling", OTHER, &parent);
+    let sibling = program_stamp("sibling", AGENT, &parent);
     planes.routes.insert(2, 1, bind_tool_scope(&child));
     planes.routes.insert(4, 1, bind_tool_scope(&sibling));
     planes.routes.insert(5, 1, bind_tool_scope(&sibling));
@@ -425,7 +425,7 @@ async fn one_request_per_distinct_agent_over_one_route() {
         text(&query_scopes(&planes, &sibling, Some(&parent)).await),
         UNMARKED
     );
-    assert_eq!(entorhinal.asked_about(), [AGENT, OTHER, AGENT]);
+    assert_eq!(entorhinal.asked_about(), [AGENT, AGENT]);
     assert_eq!(entorhinal.opens.load(Ordering::SeqCst), 2);
 }
 

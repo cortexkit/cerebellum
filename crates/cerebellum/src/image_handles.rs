@@ -114,6 +114,7 @@ struct Entry {
     mime: &'static str,
     sha256: String,
     scope: ScopeKey,
+    agent_id: Option<String>,
     borrowed_head: Option<ScopeKey>,
     conversation_key: String,
     expires_ms: u64,
@@ -123,6 +124,7 @@ struct Entry {
 /// whose end drops it, and the wall-clock moment its 15 minutes start.
 pub(crate) struct Capture {
     pub(crate) scope: ScopeKey,
+    agent_id: Option<String>,
     pub(crate) borrowed_head: Option<ScopeKey>,
     pub(crate) conversation_key: String,
     pub(crate) now_ms: u64,
@@ -149,6 +151,7 @@ pub(crate) fn mint_reply(
     };
     let capture = Capture {
         scope: ScopeKey::from_stamp(scope),
+        agent_id: scope.attributes.agent_id.clone(),
         borrowed_head,
         conversation_key: facts.identity.conversation_key.clone(),
         now_ms: crate::wall_clock_ms(),
@@ -312,6 +315,7 @@ impl ImageHandles {
             mime: image.mime,
             sha256,
             scope: capture.scope.clone(),
+            agent_id: capture.agent_id.clone(),
             borrowed_head: capture.borrowed_head.clone(),
             conversation_key: capture.conversation_key.clone(),
             expires_ms: capture.now_ms.saturating_add(LIFETIME.as_millis() as u64),
@@ -346,11 +350,6 @@ impl ImageHandles {
             in_scope.then(|| (entry.scope.clone(), entry.borrowed_head.clone()))
         })??;
         let verified = request.verify(scopes, deadline).await?;
-        let mut agents = verified.stamps().map(|s| s.attributes.agent_id.as_deref());
-        let agent = agents.next()??;
-        if agent.is_empty() || agents.any(|other| other != Some(agent)) {
-            return None;
-        }
         verified
             .read(|| {
                 self.read_entry(handle, crate::wall_clock_ms(), |entry| {
@@ -361,7 +360,14 @@ impl ImageHandles {
                         (None, None) => true,
                         _ => false,
                     };
-                    (entry.scope.is_exactly(&source) && same_head).then(|| resolved(entry))
+                    // A global automation has no Fonso. It can fetch only its
+                    // own capture, and only while it still has no Fonso. The
+                    // verifier requires a shared nonempty ID for parent access.
+                    (entry.scope.is_exactly(&source)
+                        && same_head
+                        && entry.agent_id.as_deref() == verified.agent_id()
+                        && verified.agent_id() != Some(""))
+                    .then(|| resolved(entry))
                 })
                 .flatten()
             })

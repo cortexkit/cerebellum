@@ -109,6 +109,13 @@ impl Requested {
         let child = scopes.describe_broker_scope(&self.scope, end).await?;
         let parent = match (&self.parent, &child.parent, child.parent_state) {
             (None, None, None) if child.attributes.run_id.is_none() => None,
+            // A flow can be linked for attribution, but it never borrows a
+            // parent's pictures or privacy flags. Only its own tuple is read.
+            (None, Some(_), Some(ParentState::Linked))
+                if child.attributes.flow_id.is_some() && child.attributes.run_id.is_none() =>
+            {
+                None
+            }
             (Some(key), Some(link), Some(ParentState::Linked))
                 if child.kind != ScopeKind::Head
                     && child.attributes.flow_id.is_none()
@@ -119,11 +126,19 @@ impl Requested {
                     && key.scope_ref != child.scope_ref =>
             {
                 let head = scopes.describe_broker_scope(key, end).await?;
+                // A valid link is not proof that the two sessions belong to
+                // the same Fonso. Check before either operation uses the pair.
+                let agent = child
+                    .attributes
+                    .agent_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())?;
                 if head.kind != ScopeKind::Head
                     || head.parent.is_some()
                     || head.parent_state.is_some()
                     || head.attributes.flow_id.is_some()
                     || head.attributes.run_id.is_some()
+                    || head.attributes.agent_id.as_deref() != Some(agent)
                 {
                     return None;
                 }
@@ -150,6 +165,10 @@ pub(crate) struct Verified<'a> {
 }
 
 impl Verified<'_> {
+    pub(crate) fn agent_id(&self) -> Option<&str> {
+        self.child.attributes.agent_id.as_deref()
+    }
+
     pub(crate) fn stamps(&self) -> impl Iterator<Item = &ScopeStamp> {
         std::iter::once(&self.child).chain(self.parent.as_ref())
     }

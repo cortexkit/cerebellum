@@ -34,11 +34,13 @@ a reserved module owner, its nonempty opaque reference, and its unsigned
 64-bit session number. Zero is valid. Copy the identities from the supervisor's
 stamp. The module carrying the call is not necessarily the owner.
 
-Include `parent_scope` only for a linked child. The parent must be the exact
-head that the supervisor names for that child, including the parent's own
-session number. For a head or an independent automation, omit it. `null` is
-not omission. No other fields are accepted at any level. Never retry with a
-short reference.
+Include `parent_scope` for a linked program. The supervisor must name that
+exact head, including its session number, and confirm the same nonempty
+`agent_id` on both sessions. For a head or an automation, omit `parent_scope`.
+An automation can have a parent for attribution but never borrows its access
+or shares its flags. `null` is not omission. No other fields are accepted at
+any level. Never retry with `ref` alone: it can identify a different session
+without `owner` and `scope_epoch`.
 
 ## Response
 
@@ -71,11 +73,10 @@ for a nested field. The reasons are `missing_field`, `unknown_field`,
 1. The supervisor must report each session live and unexpired under the exact
    owner, reference and number. A route with a matching reference is not proof.
    A missing, pending, ended or unrelated parent cannot extend access.
-2. The stamp's `agent_id` identifies the person's AI partner (Fonso). For
-   each distinct Fonso, the Fonsos and Projects service must confirm there is
-   no outstanding transfer of private flags. The checks together have at most
-   900 ms, less if the incoming
-   call expires sooner.
+2. The stamp's `agent_id` identifies the person's AI partner (Fonso). Fonsos
+   and Projects must confirm there is no outstanding transfer of private flags
+   for that Fonso. Without an ID the answer is private. The checks together
+   have at most 900 ms, less if the incoming call expires sooner.
 3. After the checks, the service reads local and imported flags. It includes a
    program's linked head and copies the program's marks to that head, even if
    the program did not open a browser route. An older flag without a complete

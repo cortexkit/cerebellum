@@ -1607,6 +1607,58 @@ async fn images_nested_reads_and_intercepted_page_names_are_content() {
 }
 
 #[tokio::test]
+async fn a_linked_flow_neither_borrows_a_screenshot_nor_marks_its_parent() {
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let head = head_stamp("flow-parent", FIXTURE_AGENT);
+    let flow = ScopeStamp::new(principal("basal").unwrap(), "flow", 0, ScopeKind::Ephemeral)
+        .with_owner_authorized(true)
+        .with_attributes(
+            ScopeAttributes::new()
+                .with_agent_id(Some(FIXTURE_AGENT.into()))
+                .with_flow_id(Some("flow-id".into())),
+        )
+        .with_parent(Some(exact_scope(&head)))
+        .with_parent_state(Some(ParentState::Linked));
+    let delivery = bind_tool_scope(&flow);
+    planes.routes.insert(2, 1, bind_tool_scope(&head));
+    let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
+    crate::image_handles::mint_reply(&planes, &delivery, &mut image);
+    let handle = image["image_handle"].as_str().expect("flow capture");
+    reply(&planes, &delivery, ReplyPlane::DesktopApp, image.clone()).await;
+    assert_eq!(
+        query_scopes(&planes, &head, None).await["private_content"],
+        false
+    );
+    assert_eq!(
+        query_scopes(&planes, &flow, None).await["sources"],
+        json!(["desktop_app"])
+    );
+    let mut supervisor = Supervisor::connect(&planes);
+    assert_pixels(&resolve_image(&planes, &mut supervisor, &flow, None, handle).await);
+    let mut head_image = image.clone();
+    head_image.as_object_mut().unwrap().remove("image_handle");
+    crate::image_handles::mint_reply(&planes, &bind_tool_scope(&head), &mut head_image);
+    let head_handle = head_image["image_handle"].as_str().unwrap();
+    let requested = exact_scope(&flow);
+    let mut params = scope_params(&requested, Some(&exact_scope(&head)));
+    params["handle"] = json!(head_handle);
+    let refused = supervisor
+        .run(
+            &[(requested, Some(&flow))],
+            wire_frame(
+                &planes,
+                facts("broca"),
+                json!({"method":"image.resolve","params":params}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.body).unwrap()["outcome"],
+        "image_unavailable"
+    );
+}
+
+#[tokio::test]
 async fn flow_content_stays_in_the_flow_scope() {
     let planes = isolated_test_planes(&Arc::new(HealthState::new()));
     let flow = facts("basal").with_scope(Some(
@@ -1767,6 +1819,27 @@ fn assert_pixels(resolved: &Frame) {
     assert_eq!(head["content_type"], "image/png");
     assert_eq!(head["length"], 6);
     assert_eq!(&resolved.body[4 + head_len..], b"pixels");
+}
+
+#[tokio::test]
+async fn self_only_images_preserve_the_presence_and_identity_of_the_fonso() {
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let mut supervisor = Supervisor::connect(&planes);
+    let mut global = head_stamp("global", FIXTURE_AGENT);
+    global.attributes.agent_id = None;
+    let named = head_stamp("global", FIXTURE_AGENT);
+    let other = head_stamp("global", "another-agent");
+    for (owner, different) in [(&global, &named), (&named, &global), (&named, &other)] {
+        let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
+        crate::image_handles::mint_reply(&planes, &bind_tool_scope(owner), &mut image);
+        let handle = image["image_handle"].as_str().unwrap();
+        let refused = resolve_image(&planes, &mut supervisor, different, None, handle).await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&refused.body).unwrap()["outcome"],
+            "image_unavailable"
+        );
+        assert_pixels(&resolve_image(&planes, &mut supervisor, owner, None, handle).await);
+    }
 }
 
 #[tokio::test]

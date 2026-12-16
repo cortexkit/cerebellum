@@ -32,6 +32,7 @@ fn capture(scope: &str, now_ms: u64) -> Capture {
             scope_epoch: 1,
         },
         borrowed_head: None,
+        agent_id: Some("image-agent".into()),
         conversation_key: "conversation".to_owned(),
         now_ms,
     }
