@@ -62,9 +62,10 @@ async fn planes_with_a_grant() -> Planes {
         cerebellum::agent_grants::GrantSubject::Origin(GRANTED_ORIGIN.into()),
         3,
         vec![],
-        Some(1_800_000),
+        None,
         "session-admission-card",
     );
+    assert_eq!(super::support::permissions::count(&planes), 1);
     planes
 }
 

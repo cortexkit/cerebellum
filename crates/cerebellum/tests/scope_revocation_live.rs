@@ -443,7 +443,7 @@ async fn a_scope_end_closes_its_browser_and_questions_without_minting_unattested
                         CONVERSATION,
                         ProfileDisposition::Disposable,
                         &config,
-                        planes.lease_clock.as_ref(),
+                        planes.lease_clock().as_ref(),
                         Box::new(QuietProcess),
                         Box::new(OutcomeCleanup {
                             ended,

@@ -925,6 +925,12 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
         script.methods(),
         [wire::CONSENT_REQUEST, wire::CONSENT_DETACH]
     );
+    let saved = crate::cingulate_client::desk::RegistryStore::load(&FileRegistryStore::new(
+        fixture.registry.join("registry.json"),
+    ))
+    .unwrap();
+    assert!(saved[0].lifecycle.user_browser_detached);
+    assert!(saved[0].lifecycle.user_browser_grant.is_some());
     for scope in script.scopes() {
         assert_eq!(scope.scope_ref, "card-tests");
     }
@@ -938,10 +944,12 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     // The next browser request already has a queue position when it drains
     // approval. The original held action must not block that request while
     // waiting behind its queue position.
+    let answered_at = fixture.planes.management.agent_grants().now_ms();
+    let answer = super::website_reader::answer("el_site_run", "allow_30m", Some(answered_at));
     script
         .then(
             wire::CONSENT_ANSWERS,
-            Reply::Result(json!({"records":[{"elicitation_id":"el_site_run","state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+            Reply::Result(json!({"records":[answer],"cursor":1})),
         )
         .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     let retry = fixture
@@ -1050,12 +1058,13 @@ async fn user_navigate_terminal_reply_is_tool_result_v1_after_an_origin_refusal(
 /// https://example.com in the person's Chrome, so a run's reads there need
 /// no card.
 fn granted_fixture() -> Fixture {
-    let store = Arc::new(crate::agent_grants::AgentGrants::in_memory(Some(
-        "test-machine".into(),
-    )));
+    let store = Arc::new(
+        crate::agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
+            .with_test_website_clock(),
+    );
     let now = store.now_ms();
     store
-        .upsert(
+        .seed_grant(
             crate::agent_grants::AgentGrant {
                 id: String::new(),
                 holder: crate::agent_grants::GrantHolder::Head {
@@ -1328,6 +1337,41 @@ async fn a_run_route_goodbye_cancels_its_hanging_plan_and_keeps_the_heads_claims
         started.replies.try_recv().is_err(),
         "a closed route got a reply"
     );
+}
+
+#[tokio::test]
+async fn a_codemode_site_answer_that_beats_detach_does_not_prove_recovery() {
+    let script = ScriptedCingulate::new();
+    let fixture = Fixture::scripted(&script);
+    bind_run(&fixture, true).await;
+    let id = "el_site_settled";
+    script
+        .then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":id})),
+        )
+        .then(
+            wire::CONSENT_DETACH,
+            Reply::Result(json!({"elicitation_id":id,
+            "state":"answered","answered_choice_id":"allow_30m"})),
+        );
+    let open = json!({"browser":"user","action":"open_tab","url":"https://example.com/start"});
+    let held = fixture
+        .finish(start_run(&fixture, open, Some("settled-card")))
+        .await;
+    assert_eq!(held["held"]["detail"]["ask_id"], id, "{held}");
+    let live = fixture.planes.consent.raised(id).unwrap();
+    assert!(
+        live.lifecycle.user_browser_grant.is_some(),
+        "the live drain can still settle it"
+    );
+    let saved = crate::cingulate_client::desk::RegistryStore::load(&FileRegistryStore::new(
+        fixture.registry.join("registry.json"),
+    ))
+    .unwrap();
+    assert_eq!(saved[0].elicitation_id, id);
+    assert!(!saved[0].lifecycle.user_browser_detached);
+    assert!(saved[0].lifecycle.user_browser_grant.is_none());
 }
 
 #[tokio::test]

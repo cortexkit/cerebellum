@@ -328,8 +328,8 @@ fn core_decode_strings(value: &Value, keys: &[&str], optional: bool) -> Result<(
 ///
 /// This is not Cingulate's production validator. It checks both the legacy
 /// fields core still accepts (`requestedSchema`, `call_key`, `next_step`),
-/// which the renderer no longer produces, and the mapped wire's fields
-/// (`requester_ref`, `binding`).
+/// which the renderer no longer produces, and the fields sent to Cingulate
+/// today (`requester_ref`, `binding`).
 #[cfg(test)]
 pub(crate) fn core_verdict(params: &Value) -> Result<(), CoreRefusal> {
     // Decoding: shape, unknown and missing fields, and types.

@@ -497,8 +497,8 @@ impl PrivateContent {
     }
 
     #[cfg(test)]
-    pub(crate) fn write_idle(&self) -> bool {
-        self.workers.available() == 1
+    pub(crate) async fn wait_for_writer(&self) {
+        drop(self.workers.acquire().await);
     }
 
     /// A shared build server's disk can take longer than the production
