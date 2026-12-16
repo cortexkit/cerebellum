@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use cerebellum_macos::{ProcessControlError, SpawnError};
+
 use super::{
     AttestedLaunchRequest, BarredLaunchProcess, BarredProcessLauncher, BrowserProcessGeneration,
     ChildExitStatus, ExecutableIdentityChain, ExecutableIdentityClaim, ExecutableIdentityRecord,
@@ -61,15 +63,17 @@ impl BarredLaunchProcess for MacOsBarredProcess {
             .map_err(|_| PlatformLaunchError::ProcessControl)
     }
 
-    /// A failed release never proves the browser is gone: the release waits
-    /// for the guardian within a fixed budget, and when that runs out the
-    /// browser may be killed but unreaped. So every failure is reported as
-    /// unproven termination, which keeps whatever the launch was holding.
     fn release(self) -> Result<Self::Released, PlatformLaunchError> {
-        self.0
-            .release()
-            .map_err(|_| PlatformLaunchError::TerminationUnproven)
+        self.0.release().map_err(map_release_error)
     }
+}
+
+/// A failed release never proves the browser is gone. The launcher waits for
+/// the process that controls the suspended child; if that wait times out,
+/// the child may be killed but unreaped. Report every failure as unproven
+/// termination so callers keep the profile.
+pub(crate) fn map_release_error(_: ProcessControlError) -> PlatformLaunchError {
+    PlatformLaunchError::TerminationUnproven
 }
 
 impl HandshakeProcess for cerebellum_macos::ReleasedChild {
@@ -113,17 +117,18 @@ impl BarredProcessLauncher for MacOsProcessLauncher {
             self.cdp_response_write_fd,
         )
         .map(|child| MacOsBarredProcess(child, request.executable.clone()))
-        .map_err(|error| match error {
-            cerebellum_macos::SpawnError::ResponsibilityDisclaimUnavailable => {
-                PlatformLaunchError::ResponsibilityDisclaimUnavailable
-            }
-            // The spawn started a process and then could not prove it was
-            // killed and reaped, so it must not read as a spawn that failed
-            // before anything ran.
-            cerebellum_macos::SpawnError::TerminationUnproven => {
-                PlatformLaunchError::TerminationUnproven
-            }
-            _ => PlatformLaunchError::Spawn,
-        })
+        .map_err(map_spawn_error)
+    }
+}
+
+pub(crate) fn map_spawn_error(error: SpawnError) -> PlatformLaunchError {
+    match error {
+        SpawnError::ResponsibilityDisclaimUnavailable => {
+            PlatformLaunchError::ResponsibilityDisclaimUnavailable
+        }
+        // The spawn started a process and then could not prove it was killed
+        // and reaped, so it must not read as a spawn that failed before anything ran.
+        SpawnError::TerminationUnproven => PlatformLaunchError::TerminationUnproven,
+        _ => PlatformLaunchError::Spawn,
     }
 }

@@ -1709,7 +1709,7 @@ impl BarredProcessLauncher for LinuxProcessLauncher {
 }
 
 #[cfg(target_os = "macos")]
-mod macos_process;
+pub(crate) mod macos_process;
 #[cfg(target_os = "macos")]
 pub use macos_process::{MacOsBarredProcess, MacOsProcessLauncher};
 
