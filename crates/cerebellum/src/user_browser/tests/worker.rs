@@ -139,7 +139,7 @@ async fn worker_user_revoke_preserves_head_sibling_and_agent_profile_rows() {
             ("user", BrowserTarget::UserBrowser),
         ] {
             store
-                .upsert(
+                .seed_grant(
                     AgentGrant {
                         id: String::new(),
                         holder: holder.clone(),

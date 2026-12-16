@@ -61,7 +61,9 @@ impl Context<'_> {
                         severity: grant.severity,
                         hazards: grant.hazards.clone(),
                     },
-                    |row| peer.permits(row),
+                    |row| {
+                        peer.permits(row) && row.elicitation_ref() == Some(&expected.elicitation_id)
+                    },
                 )
             })
             .ok_or_else(|| refusal("grant_not_recorded"))?;

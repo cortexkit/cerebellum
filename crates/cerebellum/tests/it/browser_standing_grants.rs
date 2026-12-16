@@ -530,11 +530,8 @@ impl SessionCleanup for Cleanup {
 // ---------------------------------------------------------------------------
 
 /// A standing grant store on [`MACHINE`] over `storage`, stamped by `clock`.
-fn store_over(
-    storage: impl AgentGrantStorage + 'static,
-    clock: &ManualWallClock,
-) -> Arc<AgentGrants> {
-    permission_support::store(Arc::new(storage), MACHINE, Arc::new(clock.clone()))
+fn store_over(storage: impl AgentGrantStorage + 'static, clock: &ManualWallClock) -> AgentGrants {
+    permission_support::open_store(Arc::new(storage), MACHINE, Arc::new(clock.clone()))
 }
 
 struct Fixture {
@@ -553,12 +550,12 @@ impl Fixture {
         Self::with_store(store, clock)
     }
 
-    fn with_store(store: Arc<AgentGrants>, clock: ManualWallClock) -> Self {
+    fn with_store(store: AgentGrants, clock: ManualWallClock) -> Self {
         Self::with_login_store(store, clock, None)
     }
 
     fn with_login_store(
-        store: Arc<AgentGrants>,
+        store: AgentGrants,
         clock: ManualWallClock,
         signed_in: Option<Arc<cerebellum::browser_signed_in::SignedInDomains>>,
     ) -> Self {
@@ -572,6 +569,7 @@ impl Fixture {
             None,
             Some(Arc::clone(&signed_in)),
         );
+        let store = Arc::new(store.with_lease_clock(planes.lease_clock.clone()));
         planes = permission_support::attach(planes, store.clone(), Some(signed_in.clone()));
         planes.launch_service = Some(Arc::new(browser.clone()));
         Self {
@@ -1119,14 +1117,12 @@ async fn the_card_offers_only_what_the_session_and_request_allow() {
 async fn own_browser_decline_only_cards_refuse_before_explicit_or_in_call_consent() {
     for no_holder in [true, false] {
         let clock = ManualWallClock::at(1_700_000_000_000);
-        let store = Arc::new(
-            AgentGrants::in_memory(if no_holder {
-                Some(MACHINE.into())
-            } else {
-                None
-            })
-            .with_clock(Arc::new(clock.clone())),
-        );
+        let store = AgentGrants::in_memory(if no_holder {
+            Some(MACHINE.into())
+        } else {
+            None
+        })
+        .with_clock(Arc::new(clock.clone()));
         let mut fixture = Fixture::with_store(store, clock);
         let route = fixture
             .route(Session {
@@ -1755,7 +1751,7 @@ async fn a_row_bound_to_another_machine_grants_nothing() {
         None,
         "el_elsewhere",
     );
-    let restored = permission_support::store(
+    let restored = permission_support::open_store(
         Arc::new(storage),
         "another-machine",
         Arc::new(clock.clone()),
@@ -2281,7 +2277,7 @@ async fn baseline_login_record_survives_plane_restart() {
     let path = scratch.join("browser/signed-in-domains.json");
     let floor_path = scratch.join("browser/format-floor.json");
     let clock = ManualWallClock::at(1_700_000_000_000);
-    let store = store_over(InMemoryAgentGrantStorage::default(), &clock);
+    let storage = InMemoryAgentGrantStorage::default();
     let signed_in = Arc::new(
         cerebellum::browser_signed_in::SignedInDomains::open(path.clone())
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::at(&floor_path)),
@@ -2289,8 +2285,11 @@ async fn baseline_login_record_survives_plane_restart() {
     assert!(!path.exists());
     assert!(!floor_path.exists());
     {
-        let mut fixture =
-            Fixture::with_login_store(Arc::clone(&store), clock.clone(), Some(signed_in));
+        let mut fixture = Fixture::with_login_store(
+            store_over(storage.clone(), &clock),
+            clock.clone(),
+            Some(signed_in),
+        );
         let route = fixture
             .route(Session::primary("c-login-before", AGENT).asking())
             .await;
@@ -2334,7 +2333,7 @@ async fn baseline_login_record_survives_plane_restart() {
         );
     }
     let mut restarted = Fixture::with_login_store(
-        store,
+        store_over(storage, &clock),
         clock,
         Some(Arc::new(
             cerebellum::browser_signed_in::SignedInDomains::open(path),

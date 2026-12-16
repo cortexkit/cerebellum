@@ -140,14 +140,21 @@ fn route_identity() -> RouteIdentity {
 
 async fn grant_browser(planes: &Planes, origin: &str, hazards: Vec<HazardClass>) {
     let level = if hazards.is_empty() { 2 } else { 4 };
-    permission_support::seed(
+    // Seed a standing permission with exactly the scope under test. A stored
+    // expiry alone cannot issue a temporary permission.
+    let id = permission_support::seed(
         planes.management.agent_grants(),
         "test-project",
         cerebellum::agent_grants::GrantSubject::Origin(origin.into()),
         level,
         hazards,
-        Some(1_800_000),
+        None,
         "fixture-browser-card",
+    );
+    assert!(
+        permission_support::rows(planes.management.agent_grants(), "test-project")
+            .iter()
+            .any(|row| row.id == id)
     );
 }
 
@@ -159,6 +166,10 @@ const MANAGEMENT_EPOCH: u32 = 1;
 /// production management dispatcher and mints into the grants the browser
 /// reads.
 async fn bind_management_route(planes: &Planes) {
+    bind_management_route_for(planes, "test-project").await;
+}
+
+async fn bind_management_route_for(planes: &Planes, agent: &str) {
     let request = ModuleControlRequest::RouteBind {
         role_versions: None,
         call_mode: None,
@@ -171,12 +182,12 @@ async fn bind_management_route(planes: &Planes) {
         principal: cerebellum::session_caller_principal_for_test(),
         consumer_capabilities: Some(vec!["elicitation".to_string()]),
         admission_facts: Some(json!({
-            "agentProjectId": "test-project",
+            "agentProjectId": agent,
             "sessionKind": "primary",
             "effectiveCapabilityScope": ["*"],
             "browserControlOperations": ["browser.open_grant"]
         })),
-        scope: Some(cingulate_answer::cingulate::stamp("test-project")),
+        scope: Some(cingulate_answer::cingulate::stamp(agent)),
     };
     let frame = Frame::build_with_version(
         PROTOCOL_VERSION,
@@ -1590,8 +1601,7 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
         ..RecordingLauncher::default()
     });
     let clock = Arc::new(ManualWallClock::at(100));
-    let grants =
-        Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone()));
+    let grants = AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone());
     let mut planes = permission_support::planes_with_grants(
         Arc::new(HealthState::new()),
         Some(config()),
@@ -7707,21 +7717,25 @@ async fn an_agent_grant_remains_usable_after_its_head_scope_epoch_is_replaced() 
         Some(scope_stamp(1, true)),
     )
     .await;
-    permission_support::seed(
-        planes.management.agent_grants(),
-        "test-project",
-        cerebellum::agent_grants::GrantSubject::Origin("https://example.com".into()),
-        3,
-        vec![],
-        Some(1_800_000),
-        "epoch-one-card",
-    );
+    bind_management_route(&planes).await;
+    open_grant_and_allow(
+        &planes,
+        838,
+        json!({"origins":["https://example.com"],"severity_tier":3,"hazards":[]}),
+    )
+    .await;
     assert_eq!(permission_support::count(&planes), 1);
+    let issued = permission_support::rows(planes.management.agent_grants(), "test-project");
+    assert!(issued[0].expires_at_ms.is_some());
 
     let bound = bind_reply(&planes, 15, scope_stamp(2, true)).await;
     assert_eq!(bound.header.ty, FrameType::Response, "{}", body(&bound));
     // The row belongs to the agent, not the replaced head-scope epoch.
     assert_eq!(permission_support::count(&planes), 1);
+    assert_eq!(
+        permission_support::rows(planes.management.agent_grants(), "test-project"),
+        issued
+    );
     assert!(!planes
         .scopes
         .is_watching(&cerebellum::scope_watch::ScopeKey::from_stamp(

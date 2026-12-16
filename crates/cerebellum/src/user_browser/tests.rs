@@ -304,13 +304,10 @@ impl Fixture {
         let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(
             crate::wall_clock_ms(),
         ));
-        let fixture = Self::with_agent_grants(
-            opener,
-            Some(Arc::new(
-                crate::agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
-                    .with_clock(clock.clone()),
-            )),
-        );
+        let grants = crate::agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_test_website_clock();
+        let fixture = Self::with_agent_grants(opener, Some(Arc::new(grants)));
         *fixture.site.clock.lock().unwrap() = Some(clock);
         fixture
     }

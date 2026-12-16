@@ -225,12 +225,14 @@ impl Planes {
         // not the authorization implementation exercised by tests and probes.
         // A synthetic machine identity keeps isolated answers recordable
         // without reading the operator's identity or grant stores.
+        let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());
         let (computer_grants, agent_grants) = match journal {
             JournalPersistence::Durable => {
                 let machine_uuid = computer_grants::this_machine_uuid();
                 let grants = Arc::new(
                     agent_grants::AgentGrants::open_durable(machine_uuid.clone())
-                        .unwrap_or_else(agent_grants::AgentGrants::unavailable),
+                        .unwrap_or_else(agent_grants::AgentGrants::unavailable)
+                        .with_lease_clock(lease_clock.clone()),
                 );
                 computer_grants::ComputerGrants::note_durable_store_health(&grants);
                 (
@@ -243,9 +245,10 @@ impl Planes {
             }
             JournalPersistence::Isolated => (
                 Arc::new(computer_grants::ComputerGrants::in_memory()),
-                Some(Arc::new(agent_grants::AgentGrants::in_memory(Some(
-                    "isolated-plane".into(),
-                )))),
+                Some(Arc::new(
+                    agent_grants::AgentGrants::in_memory(Some("isolated-plane".into()))
+                        .with_lease_clock(lease_clock.clone()),
+                )),
             ),
         };
         let user_grants = Arc::new(browser_standing_grants::StandingBrowserGrants::in_memory());
@@ -325,7 +328,6 @@ impl Planes {
         let sessions = browser_session::BrowserSessions::default()
             .with_signed_in_domains(Arc::clone(&signed_in))
             .with_health(Arc::clone(&health));
-        let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());
         let browser_grants = management.browser_grants();
         // An own-browser action still requires a session, even when no
         // executable is configured.

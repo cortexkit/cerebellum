@@ -78,7 +78,7 @@ impl Fixture {
             false,
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|ending| panic!("card {id} ({choices:?}) failed: {ending:?}"));
         assert_eq!(actual, id);
     }
 
@@ -467,34 +467,48 @@ async fn always_deduplicates_two_eligible_hosts_of_one_domain() {
 
 #[tokio::test]
 async fn rollback_asked_ahead_has_no_grant_when_the_memory_record_is_lost() {
-    let mut fixture = Fixture::new(false);
-    fixture
-        .file("lost", &[FIRST], Browse, &[SiteThirtyMinutes])
-        .await;
-    let store = fixture.planes.management.agent_grants().clone();
-    fixture.planes.management = Arc::new(
-        ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
-            .with_agent_grants(store),
-    );
-    fixture.planes = fixture.planes.clone().with_cingulate(
-        Arc::new(fixture.service.clone()),
-        Arc::new(FileRegistryStore::new(fixture.root.join("registry.json"))),
-    );
-    assert!(fixture.planes.consent.raised("lost").is_some());
-    assert!(
-        !fixture
-            .planes
-            .management
-            .browser_grant_question_open("lost")
-            .await
-    );
-    fixture.clock.advance_ms(5);
-    let record = answer("lost", SiteThirtyMinutes, 104);
-    fixture
-        .service
-        .then("consent.get", Reply::Result(record.clone()));
-    fixture.feed(vec![record]).await;
-    assert!(fixture.rows().is_empty());
+    for choice in [SiteThirtyMinutes, AllSitesThirtyMinutes] {
+        let mut fixture = Fixture::new(false);
+        let choices = [SiteThirtyMinutes, AllSitesThirtyMinutes];
+        fixture.file("lost", &[FIRST], Browse, &choices).await;
+        let store = Arc::new(
+            AgentGrants::open(
+                fixture.grant_storage.clone(),
+                fixture.grant_storage.as_ref(),
+                Some("machine-test".into()),
+            )
+            .with_clock(fixture.clock.clone())
+            .with_test_website_clock(),
+        );
+        fixture.planes.management = Arc::new(
+            ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
+                .with_agent_grants(store),
+        );
+        fixture.planes = fixture.planes.clone().with_cingulate(
+            Arc::new(fixture.service.clone()),
+            Arc::new(FileRegistryStore::new(fixture.root.join("registry.json"))),
+        );
+        assert!(fixture.planes.consent.raised("lost").is_some());
+        assert!(
+            !fixture
+                .planes
+                .management
+                .browser_grant_question_open("lost")
+                .await
+        );
+        fixture.clock.advance_ms(5);
+        let record = answer("lost", choice, 104);
+        fixture
+            .service
+            .then("consent.get", Reply::Result(record.clone()));
+        fixture.feed(vec![record]).await;
+        assert!(fixture.rows().is_empty());
+        fixture.file("fresh", &[FIRST], Browse, &choices).await;
+        fixture.clock.advance_ms(2);
+        fixture.feed(vec![answer("fresh", choice, 106)]).await;
+        let [row] = fixture.rows().try_into().unwrap();
+        assert_eq!(row.card_ref.as_deref(), Some("fresh"));
+    }
 }
 
 #[tokio::test]
@@ -526,7 +540,7 @@ async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
     let mut existing = fixture.grant(GrantSubject::Origin(private.into()), Some(500));
     let store = fixture.planes.management.agent_grants();
     existing.max_level = 3;
-    store.upsert(existing, store.now_ms()).unwrap();
+    store.seed_grant(existing, store.now_ms()).unwrap();
     fixture.raised("uncovered");
     let opened = fixture
         .call(

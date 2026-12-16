@@ -2167,9 +2167,8 @@ impl DeskSession<'_> {
                     execution
                 };
                 if applied == Apply::Applied
-                    // A Chrome site card always writes a lasting grant. The
-                    // answers feed already recorded it, so a retry must use
-                    // the live permission, not replay the card's answer.
+                    // The site adapter publishes its own grant. A retry must
+                    // use that live permission, not replay the card's answer.
                     && card.kind != CardKind::UserBrowserSite
                     && (card.kind.single_use() || card.lifecycle.deferred_use)
                 {

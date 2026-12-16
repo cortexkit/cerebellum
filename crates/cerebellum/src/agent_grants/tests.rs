@@ -186,6 +186,31 @@ fn revoked_and_expired_legacy_rows_are_not_imported() {
 }
 
 #[test]
+fn legacy_timed_website_rows_are_projected_for_ordering_but_never_live() {
+    let mut timed = browser(MACHINE);
+    timed.expires_at_ms = Some(NOW + 60_000);
+    let storage = Arc::new(InMemoryAgentGrantStorage::default());
+    let legacy = legacy(vec![timed.clone()], vec![timed], Vec::new());
+    let grants = open(storage.clone(), &legacy);
+    assert!(grants.live_rows(None, NOW).unwrap().is_empty());
+    assert!(storage.load().unwrap().is_none());
+    grants.upsert(row(), NOW).unwrap();
+    let saved = storage.load().unwrap().unwrap();
+    assert_eq!(
+        saved
+            .grants
+            .iter()
+            .filter(|row| row.temporary_website())
+            .count(),
+        2
+    );
+    let reopened = open(storage, &empty_legacy());
+    let rows = reopened.live_rows(None, NOW).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].subject, GrantSubject::App(_)));
+}
+
+#[test]
 fn foreign_machine_imports_are_inert_in_either_order() {
     for (reverse, shared_card) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut browsers = vec![browser(MACHINE), browser("foreign")];

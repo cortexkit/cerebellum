@@ -525,7 +525,8 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
     let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(100));
     let store = Arc::new(
         crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
-            .with_clock(clock.clone()),
+            .with_clock(clock.clone())
+            .with_test_website_clock(),
     );
     let plane = crate::management::ManagementPlane::new(Arc::new(
         crate::management::PlatformResolver::new(),

@@ -1056,12 +1056,13 @@ async fn user_navigate_terminal_reply_is_tool_result_v1_after_an_origin_refusal(
 /// https://example.com in the person's Chrome, so a run's reads there need
 /// no card.
 fn granted_fixture() -> Fixture {
-    let store = Arc::new(crate::agent_grants::AgentGrants::in_memory(Some(
-        "test-machine".into(),
-    )));
+    let store = Arc::new(
+        crate::agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
+            .with_test_website_clock(),
+    );
     let now = store.now_ms();
     store
-        .upsert(
+        .seed_grant(
             crate::agent_grants::AgentGrant {
                 id: String::new(),
                 holder: crate::agent_grants::GrantHolder::Head {

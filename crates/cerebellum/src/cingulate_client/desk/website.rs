@@ -215,7 +215,7 @@ struct Observed {
 }
 
 struct Observation {
-    before_request: u64,
+    before_request: crate::agent_grants::WebsiteTime,
     session: SessionKey,
     subject: String,
     grant_ids: Vec<String>,
@@ -315,7 +315,7 @@ impl WebsiteRaise<'_> {
             .cloned()
             .collect();
         current.lifecycle.user_browser_grant = Some(intent);
-        current.lifecycle.raised_at_ms = Some(observed.before_request);
+        current.lifecycle.raised_at_ms = Some(observed.before_request.wall_ms);
         let registered = current.clone();
         drop(registry);
         if let Err(error) = desk.save_with_website(&website) {
@@ -365,7 +365,7 @@ fn admission<'a>(
     let before = observation.and_then(|observation| {
         let prior = observation.identities.get(identity)?;
         (prior.row.as_ref() == row && prior.receipt.as_ref() == receipt)
-            .then_some(observation.before_request)
+            .then_some(observation.before_request.wall_ms)
     });
     if row.is_some_and(|row| row.card_ref.as_deref() == Some(&current.elicitation_id))
         || receipt.is_some_and(|receipt| receipt.id == current.elicitation_id)
@@ -438,6 +438,25 @@ fn admission<'a>(
 }
 
 impl ConsentDesk {
+    /// Only join a card raised here. A restored card may still be drained for
+    /// a permanent answer, but cannot provide timing evidence to a new call.
+    pub(crate) fn open_website_offer(
+        &self,
+        session: &SessionKey,
+        subject: &str,
+    ) -> Option<RaisedCard> {
+        let website = lock(&self.website);
+        lock(&self.registry)
+            .values()
+            .find(|card| {
+                applicable(card)
+                    && card.session == *session
+                    && card.subject == subject
+                    && website.registered.contains_key(&card.elicitation_id)
+            })
+            .cloned()
+    }
+
     /// Called under the session's settlement lock, before a caller joins a
     /// card. Save even if the bit is already clear: a previous save that
     /// returned an error may have written a detach confirmation to disk.
@@ -516,7 +535,7 @@ impl ConsentDesk {
         website.raising.insert(
             sequence,
             Observation {
-                before_request: store.now_ms(),
+                before_request: store.observe_website_time(),
                 session: session.clone(),
                 subject: subject.into(),
                 grant_ids: grant_ids.to_vec(),
@@ -545,7 +564,8 @@ impl ConsentDesk {
         drained: bool,
     ) -> Result<bool, String> {
         let mut website = lock(&self.website);
-        let now = store.now_ms();
+        let settled = store.observe_website_time();
+        let now = settled.wall_ms;
         let Some(current) = self.raised(&expected.elicitation_id) else {
             return Ok(false);
         };
@@ -577,7 +597,17 @@ impl ConsentDesk {
             || current.lifecycle.agent_id != expected.lifecycle.agent_id
             || current.lifecycle.user_browser_grant != expected.lifecycle.user_browser_grant
             || !owner_matches(&current, intent, selection.frozen)
-            || answered_at.is_some_and(|at| at > now)
+        {
+            return Ok(false);
+        }
+        let observation = website.registered.get(&current.elicitation_id);
+        if !current.applied && !selection.always && observation.is_none() {
+            // A restored offer is still drainable for an Always answer. Its
+            // timed answer grants nothing. The drain closes it without saving
+            // it as the previous approval for future cards to supersede.
+            return Ok(false);
+        }
+        if answered_at.is_some_and(|at| at > now)
             || (answered_at.is_none()
                 && (selection.frozen || record.raw.get("answered_at_ms").is_some()))
             || (current.lifecycle.answered
@@ -597,12 +627,24 @@ impl ConsentDesk {
         let start = match answered_at {
             Some(at) => at,
             None if selection.always => now,
-            None => match current.lifecycle.raised_at_ms {
+            None => match observation.map(|observed| observed.before_request.wall_ms) {
                 Some(at) if at <= now => at,
                 _ => return Ok(false),
             },
         };
-        let expiry = (!selection.always).then(|| start.saturating_add(THIRTY_MINUTES_MS));
+        let expiry = if selection.always {
+            None
+        } else {
+            start.checked_add(THIRTY_MINUTES_MS)
+        };
+        if !selection.always && expiry.is_none() {
+            return Ok(false);
+        }
+        let deadline = if selection.always {
+            None
+        } else {
+            observation.and_then(|observed| observed.before_request.deadline(&settled, start))
+        };
         let previous = exact_row(store, &selection.identity)?;
         let mut registry = lock(&self.registry);
         if registry.get(&current.elicitation_id) != Some(&current) {
@@ -611,7 +653,6 @@ impl ConsentDesk {
         let latest = receipts(&registry)
             .get(&selection.identity)
             .and_then(|card| Receipt::of(card));
-        let observation = website.registered.get(&current.elicitation_id);
         // After a restart a missing row may have been revoked or pruned, even
         // if no receipt survives. Only the original request can certify that
         // the selected identity really was absent when the card went out.
@@ -687,13 +728,13 @@ impl ConsentDesk {
         }
         website.registered.remove(&current.elicitation_id);
         let now = store.now_ms();
-        if expiry.is_some_and(|expiry| expiry <= now) {
+        if !selection.always && (deadline.is_none() || expiry.is_some_and(|expiry| expiry <= now)) {
             return Ok(false);
         }
         let result = if answered_at.is_none() {
-            store.insert_legacy_browser_answer(row, now)
+            store.insert_legacy_browser_answer(row, now, deadline.as_ref())
         } else {
-            store.apply_browser_answer(vec![(row, admission)], answered_at, now)
+            store.apply_browser_answer(vec![(row, admission)], answered_at, now, deadline.as_ref())
         };
         result
             .map(|result| matches!(result, BrowserAnswerWrite::Applied(_)))

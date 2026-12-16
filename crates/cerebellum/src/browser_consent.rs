@@ -713,7 +713,8 @@ mod tests {
                         grant_storage.as_ref(),
                         Some("machine-test".into()),
                     )
-                    .with_clock(clock.clone()),
+                    .with_clock(clock.clone())
+                    .with_test_website_clock(),
                 )),
             );
             planes.browser = Arc::new(
@@ -799,7 +800,7 @@ mod tests {
                 team_id: None,
                 designated_requirement: None,
             };
-            row.id = store.upsert(row.clone(), store.now_ms()).unwrap();
+            row.id = store.seed_grant(row.clone(), store.now_ms()).unwrap();
             row
         }
         fn writes(&self) -> usize {

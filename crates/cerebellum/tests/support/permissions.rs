@@ -24,7 +24,15 @@ pub fn store(
     machine: &str,
     clock: Arc<dyn WallClock>,
 ) -> Arc<AgentGrants> {
-    Arc::new(AgentGrants::open(storage, &EmptyLegacy, Some(machine.into())).with_clock(clock))
+    Arc::new(open_store(storage, machine, clock))
+}
+
+pub fn open_store(
+    storage: Arc<dyn AgentGrantStorage>,
+    machine: &str,
+    clock: Arc<dyn WallClock>,
+) -> AgentGrants {
+    AgentGrants::open(storage, &EmptyLegacy, Some(machine.into())).with_clock(clock)
 }
 
 pub fn planes(
@@ -36,7 +44,7 @@ pub fn planes(
         health,
         config,
         journal,
-        Arc::new(AgentGrants::in_memory(Some("test-machine".into()))),
+        AgentGrants::in_memory(Some("test-machine".into())),
     )
 }
 
@@ -44,21 +52,19 @@ pub fn planes_with_grants(
     health: Arc<HealthState>,
     config: Option<BrowserConfig>,
     journal: JournalPersistence,
-    grants: Arc<AgentGrants>,
+    grants: AgentGrants,
 ) -> Planes {
     assert_eq!(journal, JournalPersistence::Isolated);
     let signed_in = Arc::new(SignedInDomains::default());
-    attach(
-        Planes::with_browser_state(
-            health,
-            config,
-            JournalPersistence::Isolated,
-            None,
-            Some(signed_in.clone()),
-        ),
-        grants,
-        Some(signed_in),
-    )
+    let planes = Planes::with_browser_state(
+        health,
+        config,
+        JournalPersistence::Isolated,
+        None,
+        Some(signed_in.clone()),
+    );
+    let grants = Arc::new(grants.with_lease_clock(planes.lease_clock.clone()));
+    attach(planes, grants, Some(signed_in))
 }
 
 pub fn attach(
