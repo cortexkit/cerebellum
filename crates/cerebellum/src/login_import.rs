@@ -538,7 +538,10 @@ pub(crate) fn import_question(origin: &str, host: &str, presence: &[BrowserPrese
             )
         })
         .collect();
-    facts.push(Fact::new("Privacy", "No cookie value is read by any Fonso or worker"));
+    facts.push(Fact::new(
+        "Privacy",
+        "No cookie value is read by any Fonso or worker",
+    ));
     facts.push(Fact::new("From", "A browser on this computer."));
     ConsentCard {
         title: "Copy a login".into(),
@@ -2663,7 +2666,10 @@ mod tests {
             assert_eq!(facts[3]["value"], "only a temporary login is saved");
             assert_eq!(facts[4]["value"], "can't read saved logins");
             assert_eq!(facts[5]["value"], "can't be copied from Safari");
-            assert_eq!(facts[6]["value"], "No cookie value is read by any Fonso or worker");
+            assert_eq!(
+                facts[6]["value"],
+                "No cookie value is read by any Fonso or worker"
+            );
             crate::consent_card::assert_contract(
                 &card,
                 &["transfer:chrome", "hand_off", "deny"],

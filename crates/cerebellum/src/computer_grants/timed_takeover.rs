@@ -98,10 +98,7 @@ impl Question {
     pub(super) fn card_fields(&self) -> (String, String, Target, Scope) {
         (
             format!("Allow mouse control in {} for 30 minutes", self.app),
-            format!(
-                "Allow use of your mouse in {} for 30 minutes?",
-                self.app
-            ),
+            format!("Allow use of your mouse in {} for 30 minutes?", self.app),
             Target {
                 kind: TargetKind::App,
                 label: self.app.clone(),

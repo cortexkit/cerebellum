@@ -294,9 +294,8 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
                 .find(|rendered| rendered["id"] == row["id"])
                 .unwrap();
             row["subject_label"] = rendered["subject_label"].clone();
-            if let Some((_, frozen, current)) = RENAMED_SITE_SCOPES
-                .iter()
-                .find(|(id, ..)| row["id"] == *id)
+            if let Some((_, frozen, current)) =
+                RENAMED_SITE_SCOPES.iter().find(|(id, ..)| row["id"] == *id)
             {
                 assert_eq!(row["scope_label"], *frozen, "{name}: frozen scope label");
                 assert_eq!(
