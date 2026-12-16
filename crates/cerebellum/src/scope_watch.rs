@@ -400,35 +400,35 @@ fn capture_fence_key(owner: &Principal, scope_ref: &str) -> (String, String) {
     )
 }
 
-/// Whether a `scope.describe` answer confirms that exactly `key` is live now.
+/// Return the supervisor's stamp only for the exact live session requested.
 ///
 /// The answer must be `live` at the key's epoch and carry the daemon's stamp
 /// naming the same owner (same spelling), ref and epoch. A stamp whose
 /// `expires_at_ms` has passed is refused even though the daemon still reads it
 /// as live: daemons before 0.61.4 answer `live` for an expired scope until
 /// their periodic sweep retires it.
-pub(crate) fn confirms_live_capture(
-    answer: Option<ControlAnswer>,
-    key: &ScopeKey,
-    now_ms: u64,
-) -> bool {
+fn live_stamp(answer: Option<ControlAnswer>, key: &ScopeKey, now_ms: u64) -> Option<ScopeStamp> {
     let Some(ControlAnswer::Response(body)) = answer else {
-        return false;
+        return None;
     };
     let Ok(ModuleControlResponseToModule::ScopeDescribe {
         status: ScopeStatus::Live,
+        owner_synced: true,
+        owner_configured: true,
         scope_epoch: Some(epoch),
         scope: Some(stamp),
         ..
     }) = serde_json::from_value(body)
     else {
-        return false;
+        return None;
     };
-    epoch == key.scope_epoch
+    (epoch == key.scope_epoch
+        && stamp.owner_authorized
         && stamp.owner == key.owner
         && stamp.scope_ref == key.scope_ref
         && stamp.scope_epoch == key.scope_epoch
-        && stamp.expires_at_ms.is_none_or(|expires| expires > now_ms)
+        && stamp.expires_at_ms.is_none_or(|expires| expires > now_ms))
+    .then_some(stamp)
 }
 
 /// What a stamped bind says about its session's epoch.
@@ -765,22 +765,20 @@ impl ScopeRevocation {
 
     /// Require a fresh positive answer. A route may be left behind when a scope
     /// closes, so neither the route table nor a previous Live answer suffices.
-    pub(crate) async fn describe_live_capture(
+    pub(crate) async fn describe_broker_scope(
         &self,
         key: &ScopeKey,
         deadline: Option<tokio::time::Instant>,
-    ) -> bool {
-        if self.with_current_capture_epochs([key], || ()).is_none() {
-            return false;
-        }
+    ) -> Option<ScopeStamp> {
+        self.with_current_capture_epochs([key], || ())?;
         let budget = deadline.map_or(self.describe_timeout, |end| {
             self.describe_timeout
                 .min(end.saturating_duration_since(tokio::time::Instant::now()))
         });
         if budget.is_zero() {
-            return false;
+            return None;
         }
-        // Ask about the owner exactly as the capture's stamp spelled it.
+        // The supervisor matches the exact owner spelling.
         let request = ModuleControlRequestFromModule::ScopeDescribe {
             owner: key.owner.clone(),
             scope_ref: key.scope_ref.clone(),
@@ -788,9 +786,21 @@ impl ScopeRevocation {
         let reply = self.control.request_connected(&request, budget).await;
         let answer = DescribeAnswer::from_control(reply.clone());
         if classify(answer.as_ref(), key.scope_epoch) == ScopeVerdict::Ended {
-            self.record_capture_end(key);
+            // Unlike a held capture, a broker query can name an epoch this
+            // module has never seen. Absence does not end a future session.
+            if answer.is_some_and(|a| a.status == ScopeStatus::NotLive) {
+                let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(seen) = captures.get_mut(&capture_fence_key(&key.owner, &key.scope_ref))
+                {
+                    if seen.epoch == key.scope_epoch {
+                        seen.ended_through = seen.ended_through.max(Some(key.scope_epoch));
+                    }
+                }
+            } else {
+                self.record_capture_end(key);
+            }
         }
-        confirms_live_capture(reply, key, crate::wall_clock_ms())
+        live_stamp(reply, key, crate::wall_clock_ms())
     }
 
     /// All admitted conversation keys recorded for this exact epoch.
@@ -1019,7 +1029,8 @@ mod tests {
     fn a_capture_is_confirmed_only_by_its_exact_unexpired_live_stamp() {
         use subc_protocol::scope::ScopeKind;
         let stamp = |owner: &str, scope_ref: &str, epoch: u64, expires: Option<u64>| {
-            let mut stamp = ScopeStamp::new(reserved(owner), scope_ref, epoch, ScopeKind::Head);
+            let mut stamp = ScopeStamp::new(reserved(owner), scope_ref, epoch, ScopeKind::Head)
+                .with_owner_authorized(true);
             stamp.expires_at_ms = expires;
             stamp
         };
@@ -1049,6 +1060,13 @@ mod tests {
             ),
             (live_with(7, None), false),
             (
+                live_with(
+                    7,
+                    Some(stamp("prefrontal", "head", 7, None).with_owner_authorized(false)),
+                ),
+                false,
+            ),
+            (
                 live_with(7, Some(stamp("prefrontal-core", "head", 7, None))),
                 false,
             ),
@@ -1073,18 +1091,19 @@ mod tests {
         ];
         for (answer, confirmed) in cases {
             assert_eq!(
-                confirms_live_capture(answer.clone(), &key, now),
+                live_stamp(answer.clone(), &key, now).is_some(),
                 confirmed,
                 "{answer:?}"
             );
         }
         // A capture stamped with the retired spelling is confirmed only by a
         // stamp spelled the same way.
-        assert!(confirms_live_capture(
+        assert!(live_stamp(
             live_with(7, Some(stamp("prefrontal-core", "head", 7, None))),
             &capture_key("prefrontal-core", "head", 7),
             now
-        ));
+        )
+        .is_some());
     }
 
     #[test]
@@ -1133,12 +1152,10 @@ mod tests {
             assert_eq!(body["owner"]["module_id"], "prefrontal-core");
             let Some(ControlAnswer::Response(answer)) = live_with(
                 7,
-                Some(ScopeStamp::new(
-                    reserved("prefrontal"),
-                    "head",
-                    7,
-                    ScopeKind::Head,
-                )),
+                Some(
+                    ScopeStamp::new(reserved("prefrontal"), "head", 7, ScopeKind::Head)
+                        .with_owner_authorized(true),
+                ),
             ) else {
                 unreachable!()
             };
@@ -1146,9 +1163,9 @@ mod tests {
                 .control
                 .deliver(frame.header.corr, ControlAnswer::Response(answer)));
         };
-        let (live, ()) = tokio::join!(scopes.describe_live_capture(&key, None), respond);
+        let (live, ()) = tokio::join!(scopes.describe_broker_scope(&key, None), respond);
         assert!(
-            !live,
+            live.is_none(),
             "the current owner's live row confirmed a legacy capture"
         );
     }

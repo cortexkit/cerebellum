@@ -996,6 +996,19 @@ async fn a_held_image_does_not_follow_the_short_ref_across_owners_or_epochs() {
     assert_unavailable(&wrong_owner);
     assert_image(&wire.resolve(42, params.clone(), &live).await, &bytes);
 
+    let flow = ScopeParent::new(
+        Principal::Reserved {
+            module_id: "basal".into(),
+        },
+        CAPTURE_SCOPE,
+        stamp.scope_epoch,
+    );
+    let unrelated = wire
+        .resolve(46, json!({"handle":handle,"scope":flow}), &[])
+        .await;
+    assert_unavailable(&unrelated);
+    assert_eq!(unrelated.body, wrong_owner.body);
+
     let another_epoch = ScopeParent::new(stamp.owner, CAPTURE_SCOPE, stamp.scope_epoch + 1);
     let wrong_epoch = wire
         .resolve(43, json!({"handle":handle,"scope":another_epoch}), &[])

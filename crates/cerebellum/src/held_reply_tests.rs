@@ -1812,9 +1812,17 @@ async fn a_run_watchers_end_fences_an_in_flight_resolve_of_a_newer_run() {
             "daemon_incarnation":"scope-test","owner_synced":true,"owner_configured":true,
             "scope":stamp})
     };
+    let request = crate::broker_scopes::Requested {
+        scope: scope_watch::ScopeKey::from_stamp(&newer),
+        parent: Some(scope_watch::ScopeKey {
+            owner: owner.clone(),
+            scope_ref: "head".into(),
+            scope_epoch: 7,
+        }),
+    };
     let resolve = planes
         .image_handles
-        .resolve_live(&handle, &["run"], &planes.scopes, None);
+        .resolve_live(&handle, &request, &planes.scopes, None);
     let drive = async {
         let (corr, body) = next_describe(&mut rx).await;
         assert_eq!(body["ref"], "run");
@@ -1859,7 +1867,9 @@ async fn a_run_watchers_end_fences_an_in_flight_resolve_of_a_newer_run() {
             }
         })
         .await;
-        let head = ScopeStamp::new(owner.clone(), "head", 7, ScopeKind::Head);
+        let head = ScopeStamp::new(owner.clone(), "head", 7, ScopeKind::Head)
+            .with_owner_authorized(true)
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some("test-project".into())));
         assert!(planes
             .scopes
             .control

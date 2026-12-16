@@ -113,6 +113,7 @@ pub mod doctor;
 #[cfg(all(windows, not(windows_agent_browser_reviewed)))]
 use cortexkit_doctor as _;
 // Executable fixtures assert Unix modes and inode reuse.
+mod broker_scopes;
 mod channel_route;
 #[cfg(all(test, unix))]
 mod content_named_fixture;
@@ -4151,17 +4152,6 @@ fn session_caller_error(facts: &AcceptedBindFacts) -> ErrorBody {
             "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
         })),
     }
-}
-
-/// The scope union `image.resolve` and `private_content.query` share, for
-/// fixtures checking that one reaches what the other would.
-#[doc(hidden)]
-pub fn private_content_scope_union_for_test(
-    planes: &Planes,
-    scope: &str,
-    parent: Option<&str>,
-) -> Vec<String> {
-    private_content::scope_union(planes, scope, parent)
 }
 
 /// The wall clock the handle fixtures read, so their clock matches the one

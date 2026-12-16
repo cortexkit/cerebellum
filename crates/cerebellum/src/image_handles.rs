@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::broker_scopes::Requested;
 use crate::scope_watch::{ScopeKey, ScopeRevocation};
 
 /// How long a handle resolves after its capture. Resolving never extends it.
@@ -321,28 +322,38 @@ impl ImageHandles {
         Some(handle)
     }
 
-    /// Fetch only if the broker covers the capture's ref and the daemon
-    /// confirms the stamped capture epoch and any borrowed head are live.
+    /// Compare the stored identities first, without releasing any bytes. A
+    /// run may name a head capture, never the reverse. Only the supervisor
+    /// can confirm that this really is the run's head.
     pub(crate) async fn resolve_live(
         &self,
         handle: &str,
-        refs: &[&str],
+        request: &Requested,
         scopes: &ScopeRevocation,
         deadline: Option<tokio::time::Instant>,
     ) -> Option<Resolved> {
-        let (source, head) = self.read_matching(handle, refs, crate::wall_clock_ms(), |entry| {
-            (entry.scope.clone(), entry.borrowed_head.clone())
-        })?;
-        let keys = std::iter::once(&source).chain(head.as_ref());
-        scopes.with_current_capture_epochs(keys.clone(), || ())?;
-        for key in keys.clone() {
-            if !scopes.describe_live_capture(key, deadline).await {
-                return None;
-            }
+        let (source, head) = self.read_entry(handle, crate::wall_clock_ms(), |entry| {
+            let own = request.scope.is_exactly(&entry.scope);
+            let in_scope = match &entry.borrowed_head {
+                Some(held) => own && request.parent.as_ref().is_some_and(|p| p.is_exactly(held)),
+                None => {
+                    own || request
+                        .parent
+                        .as_ref()
+                        .is_some_and(|p| p.is_exactly(&entry.scope))
+                }
+            };
+            in_scope.then(|| (entry.scope.clone(), entry.borrowed_head.clone()))
+        })??;
+        let verified = request.verify(scopes, deadline).await?;
+        let mut agents = verified.stamps().map(|s| s.attributes.agent_id.as_deref());
+        let agent = agents.next()??;
+        if agent.is_empty() || agents.any(|other| other != Some(agent)) {
+            return None;
         }
-        scopes
-            .with_current_capture_epochs(keys, || {
-                self.read_matching(handle, refs, crate::wall_clock_ms(), |entry| {
+        verified
+            .read(|| {
+                self.read_entry(handle, crate::wall_clock_ms(), |entry| {
                     // Exact owner spelling: `ScopeKey`'s own equality reads the
                     // retired `prefrontal-core` as `prefrontal`.
                     let same_head = match (&entry.borrowed_head, &head) {
@@ -360,13 +371,15 @@ impl ImageHandles {
     /// Inspect retained fixture bytes without claiming live daemon authority.
     #[doc(hidden)]
     pub fn resolve_for_test(&self, handle: &str, refs: &[&str], now_ms: u64) -> Option<Resolved> {
-        self.read_matching(handle, refs, now_ms, resolved)
+        self.read_entry(handle, now_ms, |entry| {
+            refs.contains(&entry.scope.scope_ref.as_str())
+                .then(|| resolved(entry))
+        })?
     }
 
-    fn read_matching<T>(
+    fn read_entry<T>(
         &self,
         handle: &str,
-        refs: &[&str],
         now_ms: u64,
         read: impl FnOnce(&Entry) -> T,
     ) -> Option<T> {
@@ -375,20 +388,7 @@ impl ImageHandles {
         }
         let mut state = self.lock();
         state.expire(now_ms);
-        let entry = state.entries.get(handle)?;
-        let mut authorized = false;
-        for scope_ref in refs {
-            // No early exit, so the work does not depend on which scope
-            // matched. The compared strings are the caller's and the entry's
-            // own, never the person's page.
-            if *scope_ref == entry.scope.scope_ref {
-                authorized = true;
-            }
-        }
-        if !authorized {
-            return None;
-        }
-        Some(read(entry))
+        state.entries.get(handle).map(read)
     }
 
     /// Drops every handle captured under `conversation`. Called when the

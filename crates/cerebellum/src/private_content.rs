@@ -23,7 +23,7 @@ use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 mod agent_marks;
 
 pub(crate) const QUERY: &str = "private_content.query";
-pub(crate) const CAPABILITY: &str = "private-content-marks/v1";
+pub(crate) const CAPABILITY: &str = "private-content-marks/v2";
 /// Agent attribution and imported agent marks require version 3. Unattributed
 /// writes still use version 2, leaving rollback possible until attribution is used.
 pub const PRIVATE_CONTENT_FORMAT: DurableFormat = DurableFormat::new("private-content-marks", 3);
@@ -128,11 +128,23 @@ impl Document {
         }
     }
 
-    fn sources<'a>(&'a self, scope: &'a str) -> impl Iterator<Item = Source> + 'a {
+    fn sources<'a>(
+        &'a self,
+        scope: &'a str,
+        agent: Option<&'a str>,
+    ) -> impl Iterator<Item = Source> + 'a {
         [&self.heads, &self.runs]
             .into_iter()
             .filter_map(move |marks| marks.get(scope))
-            .flat_map(|marks| marks.keys().copied())
+            .flat_map(move |marks| marks.iter().map(move |(&source, mark)| {
+                // Older files have no owner/epoch key. A retained mark can
+                // make the answer more private, never identify another agent.
+                if matches!((agent, mark.agent()), (Some(expected), Some(actual)) if expected != actual) {
+                    Source::Unattributed
+                } else {
+                    source
+                }
+            }))
     }
 
     /// Adds every mark of `other`, keeping the later time of a shared mark.
@@ -516,19 +528,19 @@ impl PrivateContent {
         self.answer_agents(scopes, &[], now)
     }
 
-    fn answer_agents(&self, scopes: &[&str], agents: &[Option<String>], now: u64) -> Value {
+    fn answer_agents(&self, scopes: &[&str], agents: &[&str], now: u64) -> Value {
         let mut state = self.state.lock().unwrap();
         prune(&mut state.document, now);
-        let mut sources: BTreeSet<_> =
-            if state.fails_closed(now) || agents.iter().any(Option::is_none) {
-                SOURCES.into_iter().collect()
-            } else {
-                scopes
-                    .iter()
-                    .flat_map(|scope| state.document.sources(scope))
-                    .collect()
-            };
-        for agent in agents.iter().flatten() {
+        let mut sources: BTreeSet<_> = if state.fails_closed(now) {
+            SOURCES.into_iter().collect()
+        } else {
+            scopes
+                .iter()
+                .enumerate()
+                .flat_map(|(i, scope)| state.document.sources(scope, agents.get(i).copied()))
+                .collect()
+        };
+        for &agent in agents {
             if let Some(marks) = state.document.agents.get(agent) {
                 sources.extend(marks);
             }
@@ -570,6 +582,7 @@ impl PrivateContent {
 
     /// Records the marks in memory. Returns the failure count to write
     /// against when the file must be written, `None` when it need not be.
+    #[cfg(test)]
     fn record(&self, targets: &[(String, Retention)], sources: &[Source], now: u64) -> Option<u64> {
         self.record_agent(targets, sources, now, None)
     }
@@ -1064,12 +1077,13 @@ pub(crate) async fn write_delivery_marks(
     let now = crate::wall_clock_ms();
     let mut pending = None;
     for target in mark_targets(facts) {
-        let agent = facts
-            .scope
-            .as_ref()
-            .filter(|stamp| stamp.scope_ref == target.0)
-            .and_then(|stamp| stamp.attributes.agent_id.clone())
-            .or_else(|| agent_marks::bound_agent(planes, &target.0));
+        let agent = facts.scope.as_ref().and_then(|stamp| {
+            if stamp.scope_ref == target.0 {
+                stamp.attributes.agent_id.clone()
+            } else {
+                agent_marks::bound_parent_agent(planes, stamp.parent.as_ref()?)
+            }
+        });
         if let Some(failures) =
             planes
                 .private_content
@@ -1087,18 +1101,33 @@ impl PrivateContent {
     /// Copies a run's marks to the parent Broca names for it, so the parent
     /// and its other runs answer marked too. The answer never waits for the
     /// copy to reach the file.
-    fn propagate(self: &Arc<Self>, scope: &str, parent: &str, now: u64) {
+    fn propagate(
+        self: &Arc<Self>,
+        scope: &str,
+        agent: &str,
+        parent: &str,
+        parent_agent: &str,
+        now: u64,
+    ) {
         let sources: Vec<Source> = {
             let mut state = self.state.lock().unwrap();
             prune(&mut state.document, now);
-            let mine: BTreeSet<_> = state.document.sources(scope).collect();
-            mine.into_iter().collect()
+            let mine: BTreeSet<_> = state.document.sources(scope, Some(agent)).collect();
+            if mine.contains(&Source::Unattributed) {
+                SOURCES.to_vec()
+            } else {
+                mine.into_iter().collect()
+            }
         };
         if sources.is_empty() || scope == parent {
             return;
         }
-        if let Some(failures) = self.record(&[(parent.to_owned(), Retention::Head)], &sources, now)
-        {
+        if let Some(failures) = self.record_agent(
+            &[(parent.to_owned(), Retention::Head)],
+            &sources,
+            now,
+            Some(parent_agent),
+        ) {
             let store = Arc::clone(self);
             tokio::spawn(async move { store.write(failures, now).await });
         }
@@ -1142,89 +1171,17 @@ pub(crate) async fn handle(
         )
         .await;
     }
-    let parsed = (|| {
-        let params = request
-            .get("params")
-            .and_then(Value::as_object)
-            .ok_or(("params", "wrong_type"))?;
-        if let Some(field) = params
-            .keys()
-            .find(|field| !matches!(field.as_str(), "scope_ref" | "parent_scope_ref"))
-        {
-            return Err((field.as_str(), "unknown_field"));
-        }
-        let scope = match params.get("scope_ref") {
-            Some(Value::String(scope)) if !scope.is_empty() => scope.as_str(),
-            Some(Value::String(_)) => return Err(("scope_ref", "empty_value")),
-            Some(_) => return Err(("scope_ref", "wrong_type")),
-            None => return Err(("scope_ref", "missing_field")),
-        };
-        let parent = match params.get("parent_scope_ref") {
-            Some(Value::String(scope)) if !scope.is_empty() => Some(scope.as_str()),
-            Some(Value::String(_)) => return Err(("parent_scope_ref", "empty_value")),
-            Some(_) => return Err(("parent_scope_ref", "wrong_type")),
-            None => None,
-        };
-        Ok((scope, parent))
-    })();
-    let (scope, parent) = match parsed {
+    let scopes = match crate::broker_scopes::Requested::query(request) {
         Ok(parsed) => parsed,
         Err((field, reason)) => {
             return crate::send_invalid_request_response(
-                writer, ver, channel, epoch, corr, field, reason,
+                writer, ver, channel, epoch, corr, &field, reason,
             )
             .await
         }
     };
-    let scopes = scope_union(planes, scope, parent);
-    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let reply = agent_marks::query(planes, &scopes).await;
     crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await
-}
-
-/// The scopes a query for `scope` covers.
-///
-/// Both Broca operations answer from this one union: `private_content.query`
-/// asks whether any of these scopes read private content, and `image.resolve`
-/// lets a handle captured under any of them be fetched if its stamped epoch
-/// is still live. The union describes reach, not a scope's liveness.
-///
-/// The union is the requested scope; for every route bound with that scope ref
-/// whose linked head still resolves, that head's scope; and the parent Broca
-/// names, for a run that never opened a cerebellum route (for example, source
-/// pasted after a head's read). A run's marks are copied to that named parent
-/// on the way, so its other runs inherit them.
-pub(crate) fn scope_union(planes: &Planes, scope: &str, parent: Option<&str>) -> Vec<String> {
-    let now = crate::wall_clock_ms();
-    let runs: Vec<_> = planes
-        .routes
-        .inner
-        .read()
-        .unwrap()
-        .values()
-        .filter_map(|facts| facts.scope.as_ref())
-        .filter(|stamp| stamp.scope_ref == scope)
-        .cloned()
-        .collect();
-    let mut scopes: Vec<String> = vec![scope.to_owned()];
-    for run in &runs {
-        if let Some(head) = planes
-            .routes
-            .run_head(run)
-            .ok()
-            .and_then(|head| head.scope.map(|stamp| stamp.scope_ref))
-        {
-            scopes.push(head);
-        }
-        if let Some(parent) = &run.parent {
-            scopes.push(parent.scope_ref.clone());
-        }
-    }
-    if let Some(parent) = parent {
-        planes.private_content.propagate(scope, parent, now);
-        scopes.push(parent.to_owned());
-    }
-    scopes
 }
 
 #[cfg(test)]

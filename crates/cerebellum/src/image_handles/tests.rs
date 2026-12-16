@@ -37,6 +37,61 @@ fn capture(scope: &str, now_ms: u64) -> Capture {
     }
 }
 
+#[tokio::test]
+async fn the_broker_cannot_ask_by_reference_alone() {
+    use subc_protocol::{BindIdentity, Frame, FrameType, Principal, RouteTarget};
+    let planes = Planes::new(Arc::new(crate::HealthState::new()));
+    let broker = crate::AcceptedBindFacts::from_bind(
+        &BindIdentity::new("test", "broker"),
+        Some(Principal::Reserved {
+            module_id: "broca".into(),
+        }),
+        None,
+        None,
+        &RouteTarget::ManagementSurface {
+            module_id: "cerebellum".into(),
+        },
+    );
+    planes.routes.insert(2, 1, broker);
+    let (image, _) = png(17, 8);
+    let handle = planes
+        .image_handles
+        .mint(&image, &capture("shared", wall_clock_ms()))
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    for (method, params) in [
+        ("private_content.query", json!({"scope_ref":"shared"})),
+        (
+            "image.resolve",
+            json!({"scope_ref":"shared","handle":handle}),
+        ),
+    ] {
+        let frame = Frame::build(
+            FrameType::Request,
+            crate::control_flags(),
+            2,
+            1,
+            1,
+            serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+        )
+        .unwrap();
+        crate::handle_route_request(frame, &tx, &planes)
+            .await
+            .unwrap();
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response.header.ty, FrameType::Response);
+        assert!(!response.header.flags.is_binary());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.body).unwrap(),
+            json!({
+                "outcome":"invalid_request", "context":null, "session":null,
+                "detail":{"field":"scope_ref","reason_code":"unknown_field"}
+            }),
+            "{method}"
+        );
+    }
+}
+
 /// The head a resolve body starts with: its big-endian length, then the JSON.
 /// Returns the head's parsed value and the image bytes after it.
 fn split_resolve(body: &[u8]) -> (Value, &[u8]) {
@@ -404,7 +459,15 @@ async fn capture_minted_after_ended_head_cannot_resolve_without_purge() {
     assert!(planes.scopes.control.connect(&writer));
     assert!(planes
         .image_handles
-        .resolve_live(handle, &["image-run"], &planes.scopes, None)
+        .resolve_live(
+            handle,
+            &crate::broker_scopes::Requested {
+                scope: ScopeKey::from_stamp(run.scope.as_ref().unwrap()),
+                parent: Some(ScopeKey::from_stamp(&head)),
+            },
+            &planes.scopes,
+            None
+        )
         .await
         .is_none());
     assert!(
@@ -477,7 +540,7 @@ fn an_image_one_byte_over_the_limit_gets_no_handle() {
 /// the same number, so the doc's number and the code's must not drift apart.
 #[test]
 fn the_contract_document_quotes_the_mint_limit() {
-    let doc = include_str!("../../../../docs/contracts/image-resolve-v1.md");
+    let doc = include_str!("../../../../docs/contracts/image-resolve-v2.md");
     // The document bolds the limit as `**4,128,768 bytes**`; every bolded
     // pass that ends in "bytes" must name the constant.
     let quoted: Vec<usize> = doc
@@ -529,6 +592,10 @@ async fn the_final_read_compares_the_owner_as_spelled() {
             "exact-scope",
             1,
             subc_protocol::scope::ScopeKind::Head,
+        )
+        .with_owner_authorized(true)
+        .with_attributes(
+            subc_protocol::scope::ScopeAttributes::new().with_agent_id(Some("image-agent".into())),
         );
         assert!(scopes.control.deliver(
             frame.header.corr,
@@ -539,8 +606,12 @@ async fn the_final_read_compares_the_owner_as_spelled() {
             }))
         ));
     };
+    let request = crate::broker_scopes::Requested {
+        scope: capture("exact-scope", 0).scope,
+        parent: None,
+    };
     let (resolved, ()) = tokio::join!(
-        store.resolve_live(&handle, &["exact-scope"], &scopes, None),
+        store.resolve_live(&handle, &request, &scopes, None),
         respond
     );
     assert!(
