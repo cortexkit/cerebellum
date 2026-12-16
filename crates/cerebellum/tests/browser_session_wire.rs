@@ -60,7 +60,7 @@ mod stable_refs;
 
 #[path = "browser_session_wire/grant_answers.rs"]
 mod grant_answers;
-use grant_answers::{open_grant_and_allow, open_grant_and_allow_on_clock};
+use grant_answers::{minted_level, open_grant_and_allow, open_grant_and_allow_on_clock};
 
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 #[path = "support/browser_queue.rs"]
@@ -1753,7 +1753,13 @@ async fn wire_no_grant_names_the_origin_and_severity_and_the_named_grant_admits_
     let opened =
         open_grant_and_allow(&planes, 71, refused["detail"]["grant_request"].clone()).await;
     assert_eq!(
-        opened["severity_ceiling"]["tier"], refused["detail"]["grant_request"]["severity_tier"],
+        minted_level(
+            &planes,
+            opened["ask_id"]
+                .as_str()
+                .expect("the pending reply names its request"),
+        ),
+        refused["detail"]["grant_request"]["severity_tier"],
         "the refusal named a tier the grant is not minted at: {opened}"
     );
     let snapshot = invoke_existing(&planes, 72, "browser.snapshot", json!({})).await;
@@ -4760,7 +4766,13 @@ async fn an_origin_scope_refusal_names_the_grant_that_admits_the_read_and_follow
     let opened =
         open_grant_and_allow(&planes, 114, refused["detail"]["grant_request"].clone()).await;
     assert_eq!(
-        opened["severity_ceiling"]["tier"], refused["detail"]["grant_request"]["severity_tier"],
+        minted_level(
+            &planes,
+            opened["ask_id"]
+                .as_str()
+                .expect("the pending reply names its request"),
+        ),
+        refused["detail"]["grant_request"]["severity_tier"],
         "{opened}"
     );
     let read_again = invoke_existing(&planes, 115, "browser.snapshot", read).await;
