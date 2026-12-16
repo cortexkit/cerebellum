@@ -918,6 +918,7 @@ pub(super) fn refused_before_dispatch(reply: &Frame) -> bool {
                     body["detail"]["reason"].as_str(),
                     Some(
                         "flow_carrier_not_admitted"
+                            | "run_parent_not_linked"
                             | "unattended_flow"
                             | "takeover_not_for_flows"
                             | "agent_run"
@@ -2569,19 +2570,23 @@ pub(super) fn agent_run_consent_refusal() -> Value {
 /// The carrier must have been admitted at bind, and a tool call may not start
 /// on a stamp with a pending, ended or inconsistent parent link.
 pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
-    facts
-        .scope
-        .as_ref()
-        .filter(|stamp| {
-            (stamp.attributes.flow_id.is_some() && facts.flow_id.is_none())
-                || (facts.surface == RouteSurface::Tools
-                    && cerebellum_core::identity::flow_parent_not_admitted(stamp))
-        })
-        .map(|_| {
-            json!({
-                "outcome": "consent_unavailable",
-                "detail": {"reason": "flow_carrier_not_admitted"},
-                "remedy": "open the flow route through authorized reserved:basal",
-            })
-        })
+    let stamp = facts.scope.as_ref()?;
+    let (reason, remedy) = if stamp.attributes.flow_id.is_some() && facts.flow_id.is_none() {
+        (
+            "flow_carrier_not_admitted",
+            "open the flow route through authorized reserved:basal",
+        )
+    } else if facts.surface == RouteSurface::Tools
+        && cerebellum_core::identity::flow_parent_not_admitted(stamp)
+    {
+        let refusal = crate::codemode::ParentRefusal::NotLinked;
+        (refusal.code(), refusal.message())
+    } else {
+        return None;
+    };
+    Some(json!({
+        "outcome": "consent_unavailable",
+        "detail": {"reason": reason},
+        "remedy": remedy,
+    }))
 }
