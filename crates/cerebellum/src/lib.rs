@@ -2262,6 +2262,11 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
+    // Private-content queries ask Entorhinal whether a move is still bringing
+    // an agent here, whatever the user bridge setting.
+    planes.agent_data.set_waiting_route(Arc::new(
+        ability_catalog::route::DaemonCatalog::from_config(config),
+    ));
     if enable_user_bridge {
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
             config, &planes,

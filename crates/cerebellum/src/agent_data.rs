@@ -13,6 +13,7 @@
 mod checkpoint;
 pub(crate) mod door;
 mod transfer;
+pub(crate) mod waiting;
 
 use crate::{
     private_content::{PrivateContent, Source},
@@ -55,6 +56,7 @@ pub(crate) struct Participant {
     path: Option<PathBuf>,
     requires_persistence: bool,
     door: Mutex<Option<Arc<dyn door::Door>>>,
+    waiting: Mutex<waiting::Source>,
 }
 
 pub(crate) fn error(code: RefusalCode, message: impl Into<String>) -> ErrorBody {
@@ -93,6 +95,7 @@ impl Participant {
             path: None,
             requires_persistence: false,
             door: Mutex::new(None),
+            waiting: Mutex::new(waiting::Source::Isolated),
         }
     }
 
@@ -114,6 +117,8 @@ impl Participant {
         Self {
             path,
             requires_persistence: true,
+            // Startup sets the route; until then, queries answer private.
+            waiting: Mutex::new(waiting::Source::Unwired),
             ..Self::in_memory()
         }
     }
