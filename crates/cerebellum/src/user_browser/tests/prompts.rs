@@ -178,10 +178,13 @@ async fn navigation_waiting_for_consent_cannot_dispatch_after_present() {
     .unwrap();
     let presented: Value = serde_json::from_slice(&replies.recv().await.unwrap().body).unwrap();
     assert_eq!(presented["outcome"], "presented", "{presented}");
+    let answered_at = f.planes.management.agent_grants().now_ms();
     release
-        .send(
-            json!({"elicitation_id":"el_nav","state":"answered","answered_choice_id":"allow_30m"}),
-        )
+        .send(super::website_reader::answer(
+            "el_nav",
+            "allow_30m",
+            Some(answered_at),
+        ))
         .unwrap();
     let reply = f.finish(pending).await;
     assert_eq!(reply["reason"], "human_in_control", "{reply}");
