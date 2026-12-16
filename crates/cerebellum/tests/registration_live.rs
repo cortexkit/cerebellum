@@ -35,6 +35,10 @@ use subc_control::{
     CatalogState, ClientControlRequest, ClientControlResponse, ConsumerIdentity,
     RegistrationMethod, SupervisorModuleProvenance, SupervisorModuleProvenanceExt,
 };
+use subc_os::registration_channel::{
+    registration_refusal, RegistrationChannelError, RegistrationRefusal, DAEMON_PID_ENV,
+    REGISTRATION_FD_ENV,
+};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeRecord, ScopeSelector};
 use subc_protocol::{BindIdentity, Frame, FrameType, Principal, RouteTarget, PROTOCOL_VERSION};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
@@ -863,9 +867,62 @@ async fn check_managed_settings(test: &str, queue_age_stale_ms: u64, refusal: Op
     assert_eq!(body["outcome"], "no_session", "{body}");
 }
 
+const UNREGISTERED_PROBE: &str = "CEREBELLUM_UNREGISTERED_PROBE";
+
+async fn check_unregistered_decisions() {
+    // The daemon already staged this test executable under /tmp. Each child
+    // starts with its own SDK decision cache, without editing our environment.
+    let exe = std::env::current_exe().unwrap();
+    for mode in ["missing", "refused"] {
+        let mut command = tokio::process::Command::new(&exe);
+        command
+            .args(["--exact", "claim_consumer_probe"])
+            .env(UNREGISTERED_PROBE, mode)
+            .env_remove(REGISTRATION_FD_ENV)
+            .env_remove(DAEMON_PID_ENV)
+            .kill_on_drop(true);
+        if mode == "refused" {
+            command
+                .env(REGISTRATION_FD_ENV, "not-a-descriptor")
+                .env(DAEMON_PID_ENV, std::process::id().to_string());
+        }
+        let output = timeout(HANG_GUARD, command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode} registration probe failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
 /// This exact test is also the daemon-launched, process-isolated SDK probe.
 #[test]
 fn claim_consumer_probe() {
+    use subc_client_rs::registration::{self, RegistrationError};
+
+    if let Ok(mode) = std::env::var(UNREGISTERED_PROBE) {
+        assert!(!subc_os::supervised());
+        assert_eq!(
+            registration_refusal(),
+            match mode.as_str() {
+                "missing" => None,
+                "refused" => Some(RegistrationRefusal::Malformed),
+                _ => panic!("unknown probe mode"),
+            }
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert!(registration::adopt_channel().unwrap().is_none());
+            });
+        return;
+    }
     let Some(connection_path) = std::env::var_os("CEREBELLUM_CLAIM_PROBE") else {
         return;
     };
@@ -875,9 +932,13 @@ fn claim_consumer_probe() {
     std::panic::set_hook(Box::new(move |info| {
         let _ = fs::write(&failure, info.to_string());
     }));
+    assert!(
+        subc_os::supervised(),
+        "the handoff is valid before Tokio starts"
+    );
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         use std::sync::Arc;
-        use subc_client_rs::registration::{self, ClaimError, ClaimMinter};
+        use subc_client_rs::registration::{ClaimError, ClaimMinter};
         use subc_protocol::claim::{ClaimMintReply, ClaimMintRequest};
         struct Minter(tokio::sync::Mutex<Box<dyn subc_client_rs::ModuleStream>>);
         #[subc_client_rs::async_trait]
@@ -897,7 +958,7 @@ fn claim_consumer_probe() {
         let connection_path = PathBuf::from(connection_path);
         let connection = connection_file::read(&connection_path).unwrap();
         authenticate_client(&mut stream, &connection, HANG_GUARD).await.unwrap();
-        assert!(registration::adopt_channel().is_err(), "second take must refuse");
+        assert!(matches!(registration::adopt_channel(), Err(RegistrationError::Channel(RegistrationChannelError::AlreadyTaken))), "second take must refuse");
         let before = subc_client_rs::SubcConsumer::connect(&connection_path, Default::default()).await;
         assert!(matches!(before, Err(subc_client_rs::consumer::ConsumerError::Connect { ref endpoint, ref source, .. })
             if endpoint == "claim binding" && matches!(source.get_ref().and_then(|error| error.downcast_ref::<ClaimError>()), Some(ClaimError::Unavailable))),
@@ -912,6 +973,7 @@ fn claim_consumer_probe() {
         let result = consumer.call(RouteTarget::ManagementSurface { module_id:"ckbus".into() }, BindIdentity::new("probe", "claim-probe"),
             serde_json::to_vec(&json!({"method":"ckbus.credential","params":{}})).unwrap(), Default::default()).await;
         assert!(matches!(result, Err(subc_client_rs::consumer::CallError::Module(ref body)) if body.code == "test_bus_unavailable"), "fixture must receive the claimed SDK call: {result:?}");
+        check_unregistered_decisions().await;
         fs::write(done, b"passed").unwrap();
     });
 }

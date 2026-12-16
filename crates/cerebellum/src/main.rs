@@ -116,6 +116,12 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
         agent_cursor();
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    // Pin the decision in the same subc-os instance the SDK will use to take
+    // the channel inside the runtime. Deployment relies on the supervisor
+    // supplying the pipe name and PID at launch: Windows checks the pipe server
+    // against that PID, not whether an arbitrary launcher is the supervisor.
+    #[cfg(windows)]
+    let _ = subc_os::supervised();
     #[cfg(windows)]
     cerebellum_windows::set_process_per_monitor_v2();
     let mut runtime = tokio::runtime::Builder::new_multi_thread();

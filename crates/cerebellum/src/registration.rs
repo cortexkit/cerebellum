@@ -2,6 +2,7 @@
 //! A channel-launched process must bind each consumer with a fresh self claim;
 //! failure to obtain or present one never permits a direct/nonce fallback.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -11,15 +12,66 @@ use subc_protocol::claim::{
     ClaimRateLimitedDetail,
 };
 use subc_protocol::{Frame, FrameType};
-use subc_transport::{read_frame, write_frame};
-use tokio::io::{AsyncRead, AsyncWrite};
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::scope_watch::{ControlAnswer, ControlRequests, CorrelationRange, Correlations};
+use crate::{configure_tcp_keepalive, ModuleError};
 
 pub(crate) trait ModuleStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ModuleStream for T {}
 pub(crate) type Stream = Box<dyn ModuleStream>;
+
+pub(super) struct Handoff(Stream);
+
+/// The authentication handshake does not turn a TCP connection into an
+/// inherited registration. Keep the connection's origin past the handshake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Origin {
+    Inherited,
+    #[default]
+    Tcp,
+}
+
+pub(super) struct Authenticated {
+    stream: Stream,
+    origin: Origin,
+}
+
+impl Authenticated {
+    pub(super) async fn connect(
+        path: &Path,
+        handoff: Option<Handoff>,
+    ) -> Result<Self, ModuleError> {
+        let conn = connection_file::read(path)
+            .map_err(|e| ModuleError::Message(format!("reading connection file: {e}")))?;
+        let (mut stream, origin) = if let Some(Handoff(stream)) = handoff {
+            (stream, Origin::Inherited)
+        } else {
+            let endpoint = conn
+                .endpoints
+                .first()
+                .ok_or_else(|| ModuleError::Message("connection file has no endpoints".into()))?;
+            let addr = format!("{}:{}", endpoint.host, endpoint.port);
+            let stream = TcpStream::connect(&addr)
+                .await
+                .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?;
+            configure_tcp_keepalive(&stream)?;
+            (Box::new(stream) as Stream, Origin::Tcp)
+        };
+        authenticate_client(&mut stream, &conn, Duration::from_secs(5))
+            .await
+            .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
+        Ok(Self { stream, origin })
+    }
+
+    pub(super) fn split(self) -> (Origin, ReadHalf<Stream>, WriteHalf<Stream>) {
+        let (reader, writer) = tokio::io::split(self.stream);
+        (self.origin, reader, writer)
+    }
+}
 
 static OWNER: OnceLock<ControlRequests> = OnceLock::new();
 static LIVE: AtomicBool = AtomicBool::new(false);
@@ -37,30 +89,36 @@ impl Drop for RegistrationLease {
     }
 }
 
-/// Called only by the production entry point, before config probes or helpers.
-/// subc-os validates the handoff and sets close-on-exec before it returns.
-pub(crate) fn take_before_any_spawn() -> Result<Option<Stream>, crate::ModuleError> {
+/// Take the SDK's one handoff inside the runtime, before config probes or helpers.
+/// On Windows the SDK consumes the decision pinned by main; on Unix adoption
+/// sets close-on-exec before returning the channel.
+pub(super) fn take_before_any_spawn() -> Result<Option<Handoff>, ModuleError> {
     let channel = subc_client_rs::registration::adopt_channel()
-        .map_err(|error| crate::ModuleError::Message(format!("registration channel: {error}")))?;
+        .map_err(|error| ModuleError::Message(format!("registration channel: {error}")))?;
     let Some(channel) = channel else {
         return Ok(None);
     };
     OWNER
         .set(ControlRequests::new(CorrelationRange::Claim))
-        .map_err(|_| crate::ModuleError::Message("registration owner already installed".into()))?;
-    Ok(Some(Box::new(channel)))
+        .map_err(|_| ModuleError::Message("registration owner already installed".into()))?;
+    Ok(Some(Handoff(Box::new(channel))))
 }
 
-pub(crate) fn connect(
+pub(super) fn connect(
+    origin: Origin,
     writer: &mpsc::Sender<Frame>,
-) -> Result<RegistrationLease, crate::ModuleError> {
-    if let Some(owner) = OWNER.get() {
-        owner.connect(writer);
-        subc_client_rs::registration::install_claim_minter(Arc::new(Minter))
-            .map_err(|error| crate::ModuleError::Message(format!("claim minter: {error}")))?;
-        LIVE.store(true, Ordering::Release);
+) -> Result<Option<RegistrationLease>, ModuleError> {
+    if origin == Origin::Tcp {
+        return Ok(None);
     }
-    Ok(RegistrationLease)
+    let owner = OWNER
+        .get()
+        .ok_or_else(|| ModuleError::Message("registration owner is missing".into()))?;
+    owner.connect(writer);
+    subc_client_rs::registration::install_claim_minter(Arc::new(Minter))
+        .map_err(|error| ModuleError::Message(format!("claim minter: {error}")))?;
+    LIVE.store(true, Ordering::Release);
+    Ok(Some(RegistrationLease))
 }
 
 struct Minter;

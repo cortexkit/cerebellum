@@ -64,6 +64,7 @@ fn missing_daemon_features(ack: &ModuleHelloAckBody, expect_settings: bool) -> S
 #[derive(Clone, Copy, Default)]
 pub(super) struct ConnectionControl<'a> {
     pub(super) settings: Option<&'a Session>,
+    pub(super) origin: registration::Origin,
     missing_features: &'a str,
     #[cfg(not(test))]
     shared_bus: Option<&'a shared_bus::SharedBus>,
@@ -88,17 +89,18 @@ pub(super) async fn run(
     config: ModuleConfig,
     prepare: impl FnOnce(&mut Planes) + Send + 'static,
     real_module: bool,
-    registration: Option<registration::Stream>,
+    handoff: Option<registration::Handoff>,
 ) -> ModuleEnding {
     // A SIGTERM arriving during connection or startup is held until the
     // module can act on it and join any recovery work it already started.
     #[cfg(unix)]
     let mut sigterm = listen_for_sigterm();
-    let stream = match connect_to_subc(&config.connection_file_path, registration).await {
-        Ok(stream) => stream,
-        Err(error) => return ModuleEnding::Disconnected(Err(error)),
-    };
-    let (mut read_half, write_half) = tokio::io::split(stream);
+    let connection =
+        match registration::Authenticated::connect(&config.connection_file_path, handoff).await {
+            Ok(connection) => connection,
+            Err(error) => return ModuleEnding::Disconnected(Err(error)),
+        };
+    let (origin, mut read_half, write_half) = connection.split();
     let deadlines = Arc::new(ConnectionDeadlines::default());
     let mut preparing: Option<JoinHandle<Preparation>> = None;
     let mut ready: Option<Prepared> = None;
@@ -122,6 +124,7 @@ pub(super) async fn run(
         let missing_features = missing_daemon_features(&ack, real_module);
         let connection_control = ConnectionControl {
             settings: session.as_ref(),
+            origin,
             missing_features: &missing_features,
             #[cfg(not(test))]
             shared_bus: None,

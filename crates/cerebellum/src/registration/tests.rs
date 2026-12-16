@@ -2,6 +2,54 @@ use super::*;
 use serde_json::json;
 use std::sync::Arc;
 
+#[test]
+fn windows_startup_pins_registration_before_dpi_and_runtime() {
+    let main = include_str!("../main.rs")
+        .split_once("fn main()")
+        .unwrap()
+        .1;
+    let main = main.split_once("\n}").unwrap().0;
+    let pin = main
+        .find("subc_os::supervised()")
+        .expect("main pins the SDK decision");
+    for before in [
+        "subc_os::windows_acl::restrict_current_process()",
+        "subc_os::protect_current_thread()",
+        "print_usage()",
+        "cerebellum::doctor::run(",
+        "print_version()",
+        "print_manifest()",
+        "agent_cursor()",
+    ] {
+        assert!(
+            main.find(before).unwrap() < pin,
+            "{before} must precede registration validation"
+        );
+    }
+    assert!(main.rfind("return Ok(").unwrap() < pin);
+    assert!(
+        pin < main
+            .find("cerebellum_windows::set_process_per_monitor_v2()")
+            .unwrap()
+    );
+    assert!(
+        pin < main
+            .find("tokio::runtime::Builder::new_multi_thread()")
+            .unwrap()
+    );
+    assert!(main.find("runtime.on_thread_start").unwrap() < main.find(".build()").unwrap());
+    assert!(
+        !main.contains("adopt_channel("),
+        "adoption needs a live runtime"
+    );
+    assert!(
+        main.find(".build()").unwrap()
+            < main
+                .find("runtime.block_on(cerebellum::run_entry())")
+                .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn channel_consumer_mints_then_presents_before_opening_routes() {
     let owner = Arc::new(ControlRequests::new(CorrelationRange::Claim));
@@ -254,6 +302,36 @@ async fn channel_claim_presentation_refusal_never_continues_as_direct() {
 
 #[tokio::test]
 async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
+    let (client, daemon) = tokio::io::duplex(128 * 1024);
+    check_connection(
+        Some(Handoff(Box::new(client))),
+        1,
+        async { daemon },
+        Origin::Inherited,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn authenticated_tcp_stays_tcp_even_with_launch_capability() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    check_connection(
+        None,
+        listener.local_addr().unwrap().port(),
+        async { listener.accept().await.unwrap().0 },
+        Origin::Tcp,
+    )
+    .await;
+}
+
+async fn check_connection<S: ModuleStream>(
+    handoff: Option<Handoff>,
+    port: u16,
+    accept: impl std::future::Future<Output = S>,
+    expected_origin: Origin,
+) {
+    use subc_protocol::session::APP_LAUNCH_SUSPENDED_CAPABILITY;
+
     let directory = cortexkit_test_support::ScratchDir::new("cerebellum-registration");
     let path = directory.join("connection.json");
     let key = subc_transport::connection_file::generate_key().unwrap();
@@ -265,7 +343,7 @@ async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
             wire_version: None,
             endpoints: vec![subc_transport::Endpoint {
                 host: "127.0.0.1".into(),
-                port: 1,
+                port,
             }],
             key: key.clone(),
             daemon_id,
@@ -274,11 +352,9 @@ async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
         },
     )
     .unwrap();
-    let (client, mut daemon) = tokio::io::duplex(128 * 1024);
     let module = async {
-        let mut stream = crate::connect_to_subc(&path, Some(Box::new(client)))
-            .await
-            .unwrap();
+        let connection = Authenticated::connect(&path, handoff).await.unwrap();
+        let (origin, mut reader, mut writer) = connection.split();
         let (tx, mut rx) = mpsc::channel(1);
         crate::send_hello_for_test(
             &tx,
@@ -288,12 +364,18 @@ async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
         )
         .await
         .unwrap();
-        write_frame(&mut stream, &rx.recv().await.unwrap())
+        write_frame(&mut writer, &rx.recv().await.unwrap())
             .await
             .unwrap();
-        crate::expect_hello_ack(&mut stream).await.unwrap();
+        let ack = crate::expect_hello_ack(&mut reader).await.unwrap();
+        assert_eq!(ack.subc_capabilities, [APP_LAUNCH_SUSPENDED_CAPABILITY]);
+        assert_eq!(origin, expected_origin);
+        if expected_origin == Origin::Tcp {
+            assert!(connect(origin, &tx).unwrap().is_none());
+        }
     };
     let serve = async {
+        let mut daemon = accept.await;
         subc_transport::authenticate_server(
             &mut daemon,
             &key,
@@ -317,8 +399,7 @@ async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&json!({"negotiated_ver":2,"subc_ops":[],"subc_capabilities":[]}))
-                .unwrap(),
+            serde_json::to_vec(&json!({"negotiated_ver":2,"subc_ops":[],"subc_capabilities":[APP_LAUNCH_SUSPENDED_CAPABILITY]})).unwrap(),
         )
         .unwrap();
         write_frame(&mut daemon, &ack).await.unwrap();

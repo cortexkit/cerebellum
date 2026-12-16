@@ -50,6 +50,7 @@ async fn missing_hello_ack_op_degrades_health_without_blocking_startup() {
     let connection_control = ConnectionControl {
         settings: Some(&session),
         missing_features: &missing,
+        ..Default::default()
     };
 
     let mut incoming = Incoming::new(&mut reader, read_one);
