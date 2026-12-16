@@ -611,9 +611,8 @@ impl AgentGrants {
     /// within the thirty minutes. The rows stay in memory so later answers for
     /// the same identity can tell which answer is newer. Rows of other
     /// computers are kept: they are inert here and belong to the computer
-    /// that wrote them. Without a known
-    /// machine identity no row can be shown to belong elsewhere, so every
-    /// temporary website row is left out. The file is written even when
+    /// that wrote them. If this computer's identity is unknown, no temporary
+    /// website row can be shown to belong elsewhere. Write the file even when
     /// nothing remains, so a temporary answer that replaced an Always grant
     /// durably removes it, and the legacy stores are never read again.
     fn save_without_temporary_websites(
@@ -621,22 +620,34 @@ impl AgentGrants {
         state: &mut AgentGrantStoreState,
     ) -> Result<(), AgentGrantStoreError> {
         let machine = self.machine_uuid.as_deref();
-        let grants = std::mem::take(&mut state.grants);
-        state.grants.reserve(grants.len());
+        let temporary = |row: &AgentGrant| {
+            row.temporary_website() && machine.is_none_or(|machine| machine == row.machine_uuid)
+        };
+        if !state.grants.iter().any(temporary) {
+            return self.storage.save(state);
+        }
+        let mut durable = AgentGrantStoreState {
+            version: state.version,
+            grants: Vec::with_capacity(state.grants.len()),
+        };
         let mut held = Vec::new();
-        for (index, row) in grants.into_iter().enumerate() {
-            if row.temporary_website() && machine.is_none_or(|machine| machine == row.machine_uuid)
-            {
+        for (index, row) in state.grants.drain(..).enumerate() {
+            if temporary(&row) {
                 held.push((index, row));
             } else {
-                state.grants.push(row);
+                durable.grants.push(row);
             }
         }
-        let saved = self.storage.save(state);
-        // Inserting in ascending original position restores the exact order.
+        let saved = self.storage.save(&durable);
+        // Rebuild in the original allocation in one pass. Inserting each
+        // temporary row separately would keep shifting the permanent rows.
+        let mut remaining = durable.grants.into_iter();
         for (index, row) in held {
-            state.grants.insert(index, row);
+            let before = index - state.grants.len();
+            state.grants.extend(remaining.by_ref().take(before));
+            state.grants.push(row);
         }
+        state.grants.extend(remaining);
         saved
     }
 }
