@@ -351,7 +351,6 @@ fn danger_vectors_exercise_the_production_mapper_and_local_verdict() {
             Duration::from_secs(60),
             None,
             None,
-            None,
         );
         let verdict = crate::consent_card::core_verdict(params);
         if name == "file-card" {
@@ -374,7 +373,6 @@ fn mapper_refuses_a_grant_default_or_expiry_allow() {
         &grant_default,
         deadline,
         None,
-        None,
         None
     )
     .is_err());
@@ -384,7 +382,6 @@ fn mapper_refuses_a_grant_default_or_expiry_allow() {
         CardKind::WebsiteAccessInCall,
         &expiry_allow,
         deadline,
-        None,
         None,
         None
     )

@@ -682,7 +682,6 @@ pub(crate) mod fixture {
             question.deadline,
             None,
             None,
-            None,
         )
         .unwrap();
         let raised_id = session.raise(request, &question.subject()).await.unwrap();
