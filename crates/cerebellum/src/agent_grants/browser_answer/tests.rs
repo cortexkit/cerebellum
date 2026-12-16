@@ -21,6 +21,8 @@ struct CountedStorage {
     saves: AtomicUsize,
     fail_save: AtomicBool,
     suspend_on_save: std::sync::Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
+    /// Advance this wall clock by 1 ms once, after the next successful save.
+    advance_wall_on_save: std::sync::Mutex<Option<Arc<ManualWallClock>>>,
 }
 
 impl AgentGrantStorage for CountedStorage {
@@ -38,6 +40,9 @@ impl AgentGrantStorage for CountedStorage {
         self.inner.save(state)?;
         if let Some(clock) = self.suspend_on_save.lock().unwrap().take() {
             clock.suspend_ms(1);
+        }
+        if let Some(clock) = self.advance_wall_on_save.lock().unwrap().take() {
+            clock.advance_ms(1);
         }
         Ok(())
     }
@@ -927,6 +932,118 @@ fn a_predecessor_that_expires_during_the_durable_save_cannot_hand_off() {
         !read.is_live(),
         "the predecessor's suspend-inclusive deadline elapsed before publication"
     );
+}
+
+/// A timed answer can pass its deadline while its durable save runs, after the
+/// check before the save. The write still happened, replacing the permanent
+/// row before it, but the new rows must never authorize anything.
+#[test]
+fn a_timed_answer_that_expires_during_its_save_is_written_but_never_live() {
+    use crate::agent_grants::TestWebsiteClock;
+    // (timed answer, the wall clock elapses rather than suspend time, the
+    // last millisecond passes during the save)
+    for (timed, wall_elapses, crosses) in [
+        (true, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, false, false),
+        (false, true, true),
+        (false, false, true),
+    ] {
+        let case = format!("timed={timed} wall={wall_elapses} crosses={crosses}");
+        let storage = Arc::new(CountedStorage::default());
+        let wall = Arc::new(ManualWallClock::at(T));
+        let uptime = TestWebsiteClock::new();
+        let store = Arc::new(
+            open(&storage)
+                .with_clock(wall.clone())
+                .with_lease_clock(uptime.clone()),
+        );
+        let old = seed_browse(&store, false, vec![]);
+        assert_eq!(storage.load().unwrap().unwrap().grants.len(), 1);
+        wall.advance_ms(1);
+        let start = store.now_ms();
+        let time = store.observe_website_time();
+        let deadline = timed.then(|| time.deadline(&time, start).unwrap());
+        let mut edit = old.row().clone();
+        edit.card_ref = Some("el_edit".into());
+        edit.max_level = MUTATE_REVERSIBLE;
+        edit.expires_at_ms = deadline.as_ref().map(|deadline| deadline.wall_ms);
+
+        // One millisecond of the 30 minutes is left when the save begins.
+        if wall_elapses {
+            wall.advance_ms(THIRTY_MINUTES_MS - 1);
+        } else {
+            uptime.suspend_ms(THIRTY_MINUTES_MS - 1);
+        }
+        if crosses {
+            if wall_elapses {
+                *storage.advance_wall_on_save.lock().unwrap() = Some(wall.clone());
+            } else {
+                *storage.suspend_on_save.lock().unwrap() = Some(uptime.clone());
+            }
+        }
+        let saves = storage.saves.load(Ordering::Relaxed);
+        let result = store
+            .apply_browser_answer(
+                vec![(edit.clone(), prior(old.row(), start - 1))],
+                Some(start),
+                store.now_ms(),
+                deadline.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(storage.saves.load(Ordering::Relaxed), saves + 1, "{case}");
+        // The permanent predecessor is replaced either way, in memory and on
+        // disk, and never comes back. A use taken from the old permanent row
+        // stays live across a permanent replacement of the same row id, so
+        // that check applies only to a timed replacement.
+        if timed {
+            assert!(!old.is_live(), "{case}");
+        }
+        let durable = storage.load().unwrap().unwrap().grants;
+        assert!(
+            durable
+                .iter()
+                .all(|row| row.card_ref.as_deref() != Some("el_browse")),
+            "{case}: {durable:?}"
+        );
+        let stored = store
+            .browser_answer_row(&edit.holder, &edit.subject, BrowserTarget::UserBrowser)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.card_ref.as_deref(), Some("el_edit"), "{case}");
+        let used = store.authorize(&edit.holder, browser_demand(OBSERVE));
+        if timed && crosses {
+            assert_eq!(result, BrowserAnswerWrite::ExpiredDuringSave, "{case}");
+            assert!(used.is_none(), "{case}: the expired rows authorized input");
+        } else {
+            assert_eq!(
+                result,
+                BrowserAnswerWrite::Applied(vec![old.row().id.clone()]),
+                "{case}"
+            );
+            let used = used.expect("the written row is live");
+            assert_eq!(used.row().card_ref.as_deref(), Some("el_edit"), "{case}");
+        }
+
+        // The same answer again writes nothing.
+        let replay = store
+            .apply_browser_answer(
+                vec![(edit.clone(), prior(old.row(), start - 1))],
+                Some(start),
+                store.now_ms(),
+                deadline.as_ref(),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                replay,
+                BrowserAnswerWrite::AlreadyApplied | BrowserAnswerWrite::NotApplied
+            ),
+            "{case}: {replay:?}"
+        );
+        assert_eq!(storage.saves.load(Ordering::Relaxed), saves + 1, "{case}");
+    }
 }
 
 #[tokio::test]
