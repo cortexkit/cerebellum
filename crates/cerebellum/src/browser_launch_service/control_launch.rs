@@ -146,7 +146,14 @@ impl ProductionLaunchService {
             agent_project_id: accepted.identity.agent_project_id.clone(),
             session_kind: accepted.identity.session_kind,
         };
-        let (environment, crash_reports) = match prepare_launch_environment(&profile_directory) {
+        let (environment, crash_reports) = match prepare_launch_environment(
+            &profile_directory,
+            #[cfg(all(test, target_os = "macos"))]
+            match &executable {
+                Executable::Explicit { .. } => None,
+                Executable::Automatic { attempt, .. } => attempt.backup_query(),
+            },
+        ) {
             Ok(prepared) => prepared,
             Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
         };
@@ -269,6 +276,44 @@ impl ProductionLaunchService {
             }),
         })
     }
+}
+
+/// A launch's environment, and the crash-report directory it names (macOS
+/// only), which the launch's session cleanup deletes.
+type PreparedLaunchEnvironment = (Vec<(OsString, OsString)>, Option<CrashReportDirectory>);
+
+/// Refuse the launch if no directory safe from backup could be made. The
+/// directory is deleted when the returned value is dropped, so a launch that
+/// fails after this does not leave it behind.
+#[cfg(target_os = "macos")]
+pub(super) fn prepare_launch_environment(
+    profile_directory: &Path,
+    #[cfg(test)] backup_query: Option<&crate::browser_crash_reports::test_support::ScriptedQuery>,
+) -> Result<PreparedLaunchEnvironment, Value> {
+    #[cfg(not(test))]
+    let crash_reports = CrashReportDirectory::create();
+    #[cfg(test)]
+    let crash_reports = backup_query.map_or_else(CrashReportDirectory::create, |query| {
+        CrashReportDirectory::create_with(
+            query,
+            crate::browser_crash_reports::EXCLUSION_CHECK_DEADLINE,
+        )
+    });
+    let crash_reports =
+        crash_reports.map_err(crate::browser_crash_reports::CrashReportRefusal::launch_refusal)?;
+    Ok((
+        browser_launch_environment(profile_directory, &crash_reports),
+        Some(crash_reports),
+    ))
+}
+
+/// Linux needs no crash-report directory of its own; see its
+/// [`browser_launch_environment`].
+#[cfg(target_os = "linux")]
+pub(super) fn prepare_launch_environment(
+    profile_directory: &Path,
+) -> Result<PreparedLaunchEnvironment, Value> {
+    Ok((browser_launch_environment(profile_directory), None))
 }
 
 enum Executable<'a> {

@@ -229,11 +229,19 @@ fn accepted() -> AcceptedBindFacts {
     facts
 }
 
-fn hooks(
+fn fake_hooks(
     effects: &Arc<Effects>,
     resolver: impl Fn() -> Result<Box<dyn VerifiedLauncher>, ResolutionFailure> + Send + Sync + 'static,
 ) -> Hooks {
-    hooks_with_budget(effects, move |_| resolver())
+    let hooks = hooks_with_budget(effects, move |_| resolver());
+    // The fake executable does not need a Time Machine reading. Tests of real
+    // executable boundaries use hooks_with_budget directly, keeping that check.
+    #[cfg(target_os = "macos")]
+    let hooks = Hooks {
+        backup_query: Some(Arc::new(ScriptedQuery::excluded())),
+        ..hooks
+    };
+    hooks
 }
 
 fn hooks_with_budget(
@@ -287,7 +295,9 @@ async fn launch(plane: &Planes) -> Value {
 async fn automatic_pathless_construction_installs_a_real_service_without_a_probe() {
     let _serial = TESTS.lock().await;
     let effects = Arc::new(Effects::default());
-    let plane = plane(hooks(&effects, || Err(ResolutionFailure::NotInstalled)));
+    let plane = plane(fake_hooks(&effects, || {
+        Err(ResolutionFailure::NotInstalled)
+    }));
     assert!(plane
         .browser_config
         .as_ref()
@@ -307,7 +317,7 @@ async fn automatic_service_resolves_a_pathless_launch_before_profile_work() {
     let _serial = TESTS.lock().await;
     let effects = Arc::new(Effects::default());
     let seen = effects.clone();
-    let plane = plane(hooks(&effects, move || {
+    let plane = plane(fake_hooks(&effects, move || {
         Err(if seen.resolves.load(SeqCst) == 1 {
             ResolutionFailure::NotInstalled
         } else {
@@ -340,7 +350,7 @@ async fn stalled_resolution_times_out_without_blocking_a_following_attempt() {
     let (dropped, drop_result) = tokio::sync::oneshot::channel();
     let gate = Mutex::new(Some((entered, blocked, dropped)));
     let fixture_effects = effects.clone();
-    let mut hooks = hooks(&effects, move || {
+    let mut hooks = fake_hooks(&effects, move || {
         let next = gate.lock().unwrap().take();
         if let Some((entered, blocked, dropped)) = next {
             entered.send(()).unwrap();
@@ -419,7 +429,7 @@ async fn zero_budget_after_intent_rolls_back_without_creating_a_child() {
     let _serial = TESTS.lock().await;
     let effects = Arc::new(Effects::default());
     let next = effects.clone();
-    let mut hooks = hooks(&effects, move || {
+    let mut hooks = fake_hooks(&effects, move || {
         Ok(Box::new(FixtureExecutable::new(next.clone())))
     });
     let time = clock(&mut hooks);
@@ -462,12 +472,20 @@ async fn cancellation_at_creation_returns_the_bare_refusal_and_rolls_back() {
     let _serial = TESTS.lock().await;
     let effects = Arc::new(Effects::default());
     let next = effects.clone();
-    let mut hooks = hooks(&effects, move || {
+    let mut hooks = fake_hooks(&effects, move || {
         Ok(Box::new(FixtureExecutable::new(next.clone())))
     });
+    let storage = hooks.journal.clone().unwrap();
+    #[cfg(target_os = "macos")]
+    let query = hooks.backup_query.clone().unwrap();
     let cancelled = crate::CancelHandle::pending();
     let set = cancelled.clone();
-    hooks.before_creation = Some(Arc::new(move || set.cancel()));
+    let gate_calls = Arc::new(AtomicUsize::new(0));
+    let called = gate_calls.clone();
+    hooks.before_creation = Some(Arc::new(move || {
+        called.fetch_add(1, SeqCst);
+        set.cancel();
+    }));
     let plane = plane(hooks);
     let guard = invocation_guard(cancelled.clone());
     let reply = crate::grant_enforcement::scope(cancelled, async {
@@ -476,8 +494,66 @@ async fn cancellation_at_creation_returns_the_bare_refusal_and_rolls_back() {
     })
     .await;
     assert_eq!(reply, json!({"outcome": "launch_cancelled"}));
+    assert_eq!(gate_calls.load(SeqCst), 1);
     assert_eq!(effects.spawns.load(SeqCst), 0);
+    assert_eq!(effects.releases.load(SeqCst), 0);
     assert_rolled_back(&effects);
+    #[cfg(target_os = "macos")]
+    assert_crash_report_directory_removed(&query);
+    assert!(reopened(&storage)
+        .active_launch_record(1)
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        plane
+            .sessions
+            .acquire_launch_slot_for_profile("route", None),
+        crate::browser_session::LaunchSlot::Acquired { .. }
+    ));
+}
+
+#[cfg(target_os = "macos")]
+fn assert_crash_report_directory_removed(query: &ScriptedQuery) {
+    let asked = query.asked.lock().unwrap();
+    let directory = asked
+        .as_ref()
+        .expect("query the created crash-report directory");
+    assert!(
+        !directory.try_exists().unwrap(),
+        "remove the crash-report directory"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn automatic_fake_launch_refuses_a_backed_up_crash_reports_directory_and_rolls_back() {
+    let _serial = TESTS.lock().await;
+    let effects = Arc::new(Effects::default());
+    let next = effects.clone();
+    let mut hooks = fake_hooks(&effects, move || {
+        Ok(Box::new(FixtureExecutable::new(next.clone())))
+    });
+    let query = Arc::new(ScriptedQuery::included());
+    hooks.backup_query = Some(query.clone());
+    let storage = hooks.journal.clone().unwrap();
+    let plane = plane(hooks);
+
+    assert_eq!(
+        launch(&plane).await,
+        json!({
+            "outcome": "internal_failure",
+            "stage": "crash_reports_directory",
+            "reason_code": "crash_reports_directory_backed_up",
+        })
+    );
+    assert_eq!(effects.spawns.load(SeqCst), 0);
+    assert_eq!(effects.releases.load(SeqCst), 0);
+    assert_rolled_back(&effects);
+    assert_crash_report_directory_removed(&query);
+    assert!(reopened(&storage)
+        .active_launch_record(1)
+        .unwrap()
+        .is_none());
     assert!(matches!(
         plane
             .sessions
@@ -540,7 +616,7 @@ async fn handshake_does_not_restart_the_budget_after_release() {
     let time = Arc::new(AtomicU64::new(0));
     let (release_time, read_time) = (time.clone(), time);
     let next = effects.clone();
-    let mut hooks = hooks(&effects, move || {
+    let mut hooks = fake_hooks(&effects, move || {
         let mut fixture = FixtureExecutable::new(next.clone());
         fixture.expire_on_release = Some(release_time.clone());
         Ok(Box::new(fixture))
@@ -589,7 +665,7 @@ async fn successful_automatic_launch_reports_both_checkpoints_and_is_recoverable
     let _serial = TESTS.lock().await;
     let effects = Arc::new(Effects::default());
     let next = effects.clone();
-    let hooks = hooks(&effects, move || {
+    let hooks = fake_hooks(&effects, move || {
         Ok(Box::new(FixtureExecutable::new(next.clone())))
     });
     let storage = hooks.journal.clone().unwrap();
