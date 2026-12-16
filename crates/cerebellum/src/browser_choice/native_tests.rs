@@ -52,6 +52,11 @@ fn assert_verified_launch(product: BrowserProduct) {
 
     #[cfg(windows)]
     let spawns = crate::windows_launch::launcher::spawn_attempts_for_test();
+    #[cfg(target_os = "linux")]
+    let diagnostics = (product == BrowserProduct::DebianChromium).then(|| {
+        super::linux::launch_diagnostics::begin();
+        std::time::Instant::now()
+    });
     let LaunchedBrowser {
         mut process,
         mut cleanup,
@@ -61,7 +66,16 @@ fn assert_verified_launch(product: BrowserProduct) {
         .as_ref()
         .expect("a supported Automatic launcher")
         .launch(&route, "native-browser-attempt")
-        .unwrap_or_else(|refusal| panic!("native Automatic {product:?} launch refused: {refusal}"));
+        .unwrap_or_else(|refusal| {
+            #[cfg(target_os = "linux")]
+            if let Some(started) = diagnostics {
+                super::linux::launch_diagnostics::report_debian_failure(
+                    started.elapsed(),
+                    config.launch_handshake_deadline_ms,
+                );
+            }
+            panic!("native Automatic {product:?} launch refused: {refusal}");
+        });
     let was_running = process.generation_matches();
     process
         .force_terminate()

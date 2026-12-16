@@ -23,7 +23,14 @@ pub(in super::super) fn resolve(
     product: BrowserProduct,
     budget: ResolutionBudget,
 ) -> Result<Box<dyn VerifiedLauncher>, ResolutionFailure> {
-    let reader = IdentityReader::new().map_err(|_| ResolutionFailure::Unverified)?;
+    let reader = IdentityReader::new().map_err(|_reason| {
+        #[cfg(test)]
+        {
+            use linux::launch_diagnostics::{note, Phase};
+            note((Phase::IdentityReaderFailed, _reason));
+        }
+        ResolutionFailure::Unverified
+    })?;
     let source = Candidate::from(product.clone()).packages;
     let held = linux::resolve(&reader, product, budget)?;
     Ok(Box::new(Launcher {

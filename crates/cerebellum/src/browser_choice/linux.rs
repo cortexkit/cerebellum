@@ -22,6 +22,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+pub(crate) mod launch_diagnostics;
+#[cfg(test)]
+use launch_diagnostics::{note, Phase};
+
 #[derive(Debug)]
 pub(crate) struct HeldExecutable {
     pub(crate) path: PathBuf,
@@ -89,20 +94,37 @@ fn resolve_with(
 ) -> Result<HeldExecutable, ResolutionFailure> {
     let candidate = Candidate::from(product);
     let now = Instant::now();
+    #[cfg(test)]
+    if budget.remaining_at(now, Duration::MAX).is_none() {
+        note(Phase::DeadlineElapsed);
+    }
     let deadline = now
         + budget
             .remaining_at(now, Duration::MAX)
             .ok_or(ResolutionFailure::Expired)?;
+    #[cfg(test)]
+    note(Phase::ReadExecutable);
     let image = reader.image(&candidate, deadline);
+    #[cfg(test)]
+    if let Err(error) = &image {
+        launch_diagnostics::note_read_failure(error);
+    }
     check_deadline(deadline)?;
     let outcome = match image {
         Ok(image) => verify(&candidate, image),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            #[cfg(test)]
+            note(Phase::CheckPackageAbsence);
             confirm_absence(reader, &candidate, deadline).and(Err(ResolutionFailure::NotInstalled))
         }
         Err(_) => Err(ResolutionFailure::Unverified),
     };
     check_deadline(deadline)?;
+    #[cfg(test)]
+    note((
+        Phase::Resolved,
+        outcome.as_ref().map(|_| ()).map_err(|error| *error),
+    ));
     outcome
 }
 
@@ -151,6 +173,12 @@ fn verify(
         package,
     } = reading;
     let refused = ResolutionFailure::Unverified;
+    #[cfg(test)]
+    match &package {
+        Err(reason) => note((Phase::PackageLookupFailed, reason)),
+        Ok(None) => note(Phase::PackageRecordAbsent),
+        Ok(Some(_)) => {}
+    }
     let package = package.map_err(|_| refused)?.ok_or(refused)?;
     let subject_matches = package
         .subject
@@ -160,6 +188,24 @@ fn verify(
                 && (source == "dpkg"
                     || (source == "rpm" && matches!(candidate.packages, PackageSource::DpkgOrRpm)))
         });
+    #[cfg(test)]
+    note((
+        Phase::VerifyExecutable,
+        [
+            ("canonical_path", resolved_path == candidate.path),
+            ("elf", magic == *b"\x7fELF"),
+            ("regular", before.is_file()),
+            ("executable_mode", before.mode() & 0o111 != 0),
+            ("protected_mode", before.mode() & 0o6022 == 0),
+            ("package_subject_matches", subject_matches),
+            ("checksum_present", !package.expected_checksum.is_empty()),
+            (
+                "checksum_matches",
+                package.expected_checksum == package.observed_checksum,
+            ),
+            ("unchanged", image_stamp(&before) == image_stamp(&after)),
+        ],
+    ));
     if resolved_path != candidate.path
         || magic != *b"\x7fELF"
         || !before.is_file()
@@ -175,6 +221,8 @@ fn verify(
 
     // The package checksum established trust. Hash those same held bytes for
     // comparison with the first executed image, never reopen the install path.
+    #[cfg(test)]
+    note(Phase::HashHeldImage);
     file.seek(SeekFrom::Start(0)).map_err(|_| refused)?;
     let mut sha256 = Sha256::new();
     io::copy(&mut file, &mut sha256).map_err(|_| refused)?;
@@ -207,6 +255,8 @@ pub(crate) fn image_stamp(metadata: &Metadata) -> (u64, u64, u64, i64, i64, i64,
 
 fn check_deadline(deadline: Instant) -> Result<(), ResolutionFailure> {
     if Instant::now() >= deadline {
+        #[cfg(test)]
+        note(Phase::DeadlineElapsed);
         Err(ResolutionFailure::Expired)
     } else {
         Ok(())
