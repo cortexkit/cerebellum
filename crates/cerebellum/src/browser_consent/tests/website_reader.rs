@@ -347,6 +347,8 @@ async fn a_settled_answer_that_installed_nothing_records_not_applied() {
                 fixture.advance_ms(EXPIRES - 1 - now);
                 *fixture.grant_storage.advance_on_save.lock().unwrap() =
                     Some(fixture.clock.clone());
+                *fixture.grant_storage.suspend_on_save.lock().unwrap() =
+                    Some(fixture.uptime.clone());
             }
         }
         fixture.feed(vec![record.clone()]).await;
@@ -986,6 +988,8 @@ async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
     }
 }
 
+mod elapsed_only;
+
 const MINUTE: u64 = 60_000;
 
 /// Whether the test holder may still read `FIRST` in the agent's profile.
@@ -1142,10 +1146,11 @@ async fn a_timed_profile_answer_without_usable_elapsed_evidence_grants_nothing()
 }
 
 /// The elapsed reading is reported in whole milliseconds rounded down, and
-/// the elapsed time left is rounded down onto the wall clock, so neither can
-/// lengthen the window. With the request read 0.4 ms past a millisecond, the
-/// row ends 1 ms before 30 minutes after the answer and can't be used from
-/// that moment.
+/// the elapsed time left is rounded down onto the row's wall label, so
+/// neither can lengthen the window. With the request read 0.4 ms past a
+/// millisecond, the label shows 1 ms before 30 minutes after the answer; the
+/// permission itself ends exactly 30 elapsed minutes after the reported
+/// acceptance, and the wall label passing does not end it sooner.
 #[tokio::test]
 async fn a_fractional_millisecond_reading_ends_the_profile_window_at_its_floor() {
     let fixture = Fixture::new(false);
@@ -1162,9 +1167,12 @@ async fn a_fractional_millisecond_reading_ends_the_profile_window_at_its_floor()
     fixture.feed(vec![record]).await;
     let [row] = fixture.rows().try_into().unwrap();
     assert_eq!(row.expires_at_ms, Some(100 + 40 * MINUTE - 1));
-    fixture.advance_ms(28 * MINUTE - 2);
+    // The wall clock now reads the label; 0.6 ms are left on the elapsed clock.
+    fixture.advance_ms(28 * MINUTE - 1);
     assert!(reads_first(&fixture));
-    fixture.advance_ms(1);
+    fixture.uptime.advance_ns(599_999);
+    assert!(reads_first(&fixture));
+    fixture.uptime.advance_ns(1);
     assert!(!reads_first(&fixture));
     assert!(fixture.rows().is_empty());
 }

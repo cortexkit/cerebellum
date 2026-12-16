@@ -1,13 +1,18 @@
 //! Non-durable time evidence for temporary website permissions.
+//!
+//! A temporary website permission lasts 30 minutes from the moment this
+//! computer accepted the person's answer, measured only on the suspend-
+//! inclusive elapsed clock. Wall time never shortens, extends, or ends it:
+//! the wall clock can be set forward or back at any time, and an answer's wall
+//! stamp only orders answers and shows the person a time.
 
-use super::{AgentGrant, AgentGrants};
+use super::{AgentGrant, AgentGrantStoreError, AgentGrants};
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 #[cfg(not(test))]
 use cerebellum_core::clock::MonotonicClock;
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
-    time::Duration,
 };
 
 const NANOS_PER_MS: u64 = 1_000_000;
@@ -23,55 +28,37 @@ impl WebsiteTime {
         self.epoch.is_some()
     }
 
-    /// The end of a 30-minute website permission whose answer `settled` is
-    /// applying, with `self` read just before the card was requested.
+    /// The elapsed-clock end, in nanoseconds, of a 30-minute website
+    /// permission whose answer `settled` is applying, with `self` read just
+    /// before the card was requested. `None` unless the answer's acceptance
+    /// reading is verified for this request.
     ///
-    /// `start_ms` is the answer's wall time and `answered_uptime_ms` is the
-    /// suspend-inclusive uptime, in whole milliseconds rounded down, at which
-    /// this computer accepted the answer. Both wall projections still bound
-    /// the end, and the elapsed reading bounds it as well, so a wall clock
-    /// that ran fast when the answer was stamped can't lengthen the window.
-    /// The saved wall expiry is never later than the settlement's wall time
-    /// plus the elapsed time left. Without a usable elapsed reading nothing
-    /// may be granted: the answer time, delivery time and raise time can't
-    /// stand in for it.
-    pub(crate) fn deadline(
+    /// `received_uptime_ns` is the elapsed reading taken when the reply
+    /// carrying the answer arrived, before any settlement or ordering lock.
+    /// `answered_uptime_ms` is the elapsed reading, in whole milliseconds
+    /// rounded down, at which this computer accepted the answer. The answer is
+    /// verified when both readings exist, the elapsed clock ran without a
+    /// discontinuity from the request to settlement, the arrival lies between
+    /// the request and settlement, and the acceptance is positive and lies
+    /// between the request and the arrival at its own millisecond precision.
+    /// A coarse clock may report the same tick at either end, so equality is
+    /// allowed there. The end may already have passed.
+    pub(crate) fn verified_answer_end_ns(
         &self,
         settled: &Self,
-        start_ms: u64,
+        received_uptime_ns: Option<u64>,
         answered_uptime_ms: Option<u64>,
-    ) -> Option<WebsiteDeadline> {
-        let epoch = self.epoch.as_ref()?;
-        if !Arc::ptr_eq(epoch, settled.epoch.as_ref()?) || start_ms > settled.wall_ms {
+    ) -> Option<u64> {
+        if !Arc::ptr_eq(self.epoch.as_ref()?, settled.epoch.as_ref()?) {
             return None;
         }
-        let wall_end_ms = start_ms.checked_add(THIRTY_MINUTES_MS)?;
-        let answered_end_ns = self.answered_end_ns(settled, answered_uptime_ms?)?;
-        let uptime_ns = self
-            .project(wall_end_ms)?
-            .min(settled.project(wall_end_ms)?)
-            .min(answered_end_ns);
-        if uptime_ns <= settled.uptime_ns {
-            return None;
-        }
-        let left_ms = (uptime_ns - settled.uptime_ns) / NANOS_PER_MS;
-        let wall_ms = wall_end_ms.min(settled.wall_ms.checked_add(left_ms)?);
-        Some(WebsiteDeadline {
-            wall_ms,
-            uptime_ns,
-            epoch: Arc::clone(epoch),
-        })
-    }
-
-    /// The uptime, in nanoseconds, 30 minutes after an answer accepted at
-    /// `answered_ms`. The reading must be positive and must lie between the
-    /// readings taken before the request (`self`) and at settlement, compared
-    /// at its own millisecond precision. A coarse clock may report the same
-    /// millisecond at either end, so equality is allowed there.
-    fn answered_end_ns(&self, settled: &Self, answered_ms: u64) -> Option<u64> {
-        if answered_ms == 0
+        let received_ns = received_uptime_ns?;
+        let answered_ms = answered_uptime_ms?;
+        if received_ns < self.uptime_ns
+            || received_ns > settled.uptime_ns
+            || answered_ms == 0
             || answered_ms < self.uptime_ns / NANOS_PER_MS
-            || answered_ms > settled.uptime_ns / NANOS_PER_MS
+            || answered_ms > received_ns / NANOS_PER_MS
         {
             return None;
         }
@@ -80,17 +67,51 @@ impl WebsiteTime {
             .checked_mul(NANOS_PER_MS)
     }
 
-    fn project(&self, wall_end_ms: u64) -> Option<u64> {
-        let remaining = Duration::from_millis(wall_end_ms.checked_sub(self.wall_ms)?);
-        self.uptime_ns
-            .checked_add(remaining.as_nanos().try_into().ok()?)
+    /// The deadline of a 30-minute website permission, if its verified
+    /// elapsed window (see [`Self::verified_answer_end_ns`]) is still open at
+    /// settlement. Nothing else can stand in for the acceptance reading: the
+    /// answer's wall time, the delivery time and the raise time can't.
+    ///
+    /// `start_ms` is the answer's wall stamp. It only bounds the wall expiry
+    /// the row shows: the settlement's wall time plus the elapsed time left,
+    /// kept after the stamp and no more than 30 minutes after it, so a row
+    /// always passes the store's own row checks. That wall expiry is a label;
+    /// the elapsed deadline alone decides whether the permission is live.
+    pub(crate) fn deadline(
+        &self,
+        settled: &Self,
+        received_uptime_ns: Option<u64>,
+        start_ms: u64,
+        answered_uptime_ms: Option<u64>,
+    ) -> Option<WebsiteDeadline> {
+        let uptime_ns =
+            self.verified_answer_end_ns(settled, received_uptime_ns, answered_uptime_ms)?;
+        if uptime_ns <= settled.uptime_ns {
+            return None;
+        }
+        let left_ms = (uptime_ns - settled.uptime_ns) / NANOS_PER_MS;
+        let wall_ms = settled.wall_ms.checked_add(left_ms)?.clamp(
+            start_ms.checked_add(1)?,
+            start_ms.checked_add(THIRTY_MINUTES_MS)?,
+        );
+        Some(WebsiteDeadline {
+            wall_ms,
+            uptime_ns,
+            epoch: Arc::clone(settled.epoch.as_ref()?),
+        })
     }
 
+    /// A test lease that ends `wall_ms - self.wall_ms` elapsed milliseconds
+    /// after this reading, labelled with that wall expiry.
     #[cfg(test)]
     pub(super) fn fixture_deadline(&self, wall_ms: u64) -> Option<WebsiteDeadline> {
         Some(WebsiteDeadline {
             wall_ms,
-            uptime_ns: self.project(wall_ms)?,
+            uptime_ns: self.uptime_ns.checked_add(
+                wall_ms
+                    .checked_sub(self.wall_ms)?
+                    .checked_mul(NANOS_PER_MS)?,
+            )?,
             epoch: self.epoch.clone()?,
         })
     }
@@ -100,6 +121,13 @@ impl WebsiteTime {
     #[cfg(test)]
     pub(crate) fn accepted_ms(&self) -> Option<u64> {
         Some(self.uptime_ns / NANOS_PER_MS)
+    }
+
+    /// This reading as the consent desk records it, for a reply that arrived
+    /// at the moment it was taken.
+    #[cfg(test)]
+    pub(crate) fn arrival_ns(&self) -> Option<u64> {
+        Some(self.uptime_ns)
     }
 }
 
@@ -111,16 +139,19 @@ pub(crate) struct WebsiteDeadline {
 }
 
 impl WebsiteDeadline {
-    /// The wall time at which the permission's row expires.
+    /// The wall expiry the permission's row shows when it is written. Only a
+    /// label: the elapsed deadline decides whether the permission is live.
     pub(crate) fn wall_ms(&self) -> u64 {
         self.wall_ms
     }
 
+    /// Live until the elapsed clock reaches the deadline (the end itself is
+    /// excluded), and only while that clock has run without a discontinuity
+    /// since the answer was verified. Wall time plays no part.
     pub(super) fn live_at(&self, time: &WebsiteTime) -> bool {
         time.epoch
             .as_ref()
             .is_some_and(|epoch| Arc::ptr_eq(epoch, &self.epoch))
-            && time.wall_ms < self.wall_ms
             && time.uptime_ns < self.uptime_ns
     }
 }
@@ -128,7 +159,7 @@ impl WebsiteDeadline {
 #[derive(Default)]
 pub(super) struct WebsiteLeases {
     epoch: Arc<()>,
-    last: Option<(u64, u64)>,
+    last_uptime_ns: Option<u64>,
     rows: HashMap<String, (AgentGrant, Arc<WebsiteDeadline>)>,
     // Replacing an Always grant can leave the stored row byte-for-byte identical.
     // A call checking the page holds a token for that grant. Dropping this weak
@@ -137,6 +168,11 @@ pub(super) struct WebsiteLeases {
 }
 
 impl WebsiteLeases {
+    /// Read the elapsed clock (and, for labels only, the wall clock), and drop
+    /// every lease that has ended. A zero reading or one earlier than the last
+    /// is a discontinuity of the elapsed clock: it ends every lease and every
+    /// observation awaiting an answer. Wall readings are never compared, so
+    /// setting the wall clock forward or back changes nothing here.
     pub(super) fn sample(&mut self, store: &AgentGrants) -> WebsiteTime {
         let Some(clock) = store.lease_clock.as_deref() else {
             return WebsiteTime {
@@ -147,11 +183,9 @@ impl WebsiteLeases {
         };
         let uptime_ns = clock.suspend_inclusive_now().as_nanos();
         let wall_ms = store.now_ms();
-        let valid = wall_ms != 0 && uptime_ns != 0;
-        let continuous = self
-            .last
-            .is_none_or(|(wall, uptime)| wall_ms >= wall && uptime_ns >= uptime);
-        self.last = valid.then_some((wall_ms, uptime_ns));
+        let valid = uptime_ns != 0;
+        let continuous = self.last_uptime_ns.is_none_or(|last| uptime_ns >= last);
+        self.last_uptime_ns = valid.then_some(uptime_ns);
         if !valid || !continuous {
             // Neither an issued lease nor an observation awaiting an answer can
             // cross a discontinuity. A later request can start with new evidence.
@@ -166,16 +200,10 @@ impl WebsiteLeases {
         time
     }
 
-    pub(super) fn refresh(&mut self, store: &AgentGrants, wall_ms: u64) {
+    pub(super) fn refresh(&mut self, store: &AgentGrants) {
         if !self.rows.is_empty() {
             self.sample(store);
-            self.expire_wall(wall_ms);
         }
-    }
-
-    pub(super) fn expire_wall(&mut self, wall_ms: u64) {
-        self.rows
-            .retain(|_, (_, deadline)| wall_ms < deadline.wall_ms);
     }
 
     pub(super) fn issuance(&self, row: &AgentGrant) -> Option<&Arc<WebsiteDeadline>> {
@@ -241,6 +269,72 @@ impl AgentGrants {
         super::lock(&self.state).websites.sample(self)
     }
 
+    /// The elapsed clock this store's temporary website permissions run on,
+    /// so a test desk can read it when an answer arrives. Sharing the clock
+    /// gives the desk no access to the grants. Outside tests the planes hand
+    /// their own lease clock to the desk directly.
+    #[cfg(test)]
+    pub(crate) fn website_clock(&self) -> Option<Arc<super::WebsiteClock>> {
+        self.lease_clock.clone()
+    }
+
+    /// One of this computer's temporary website rows. Its lifetime is its
+    /// in-memory issuance alone: wall time never selects, keeps, or ends it.
+    pub(super) fn temporary_here(&self, row: &AgentGrant) -> bool {
+        row.temporary_website() && self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
+    }
+
+    /// Whether `row` is current at wall time `now_ms`, apart from any
+    /// issuance the caller must check as well. This computer's temporary
+    /// website rows ignore the wall expiry; every other row keeps it.
+    pub(super) fn usable_row(&self, row: &AgentGrant, now_ms: u64) -> bool {
+        if self.temporary_here(row) {
+            return true;
+        }
+        row.is_usable(now_ms, self.machine_uuid.as_deref())
+    }
+
+    /// Elapsed milliseconds left before `deadline`, rounded up so a wake
+    /// scheduled from it never comes before the end. Takes no store lock.
+    pub(super) fn website_remaining_ms(&self, deadline: &WebsiteDeadline) -> u64 {
+        let Some(clock) = self.lease_clock.as_deref() else {
+            return 0;
+        };
+        deadline
+            .uptime_ns
+            .saturating_sub(clock.suspend_inclusive_now().as_nanos())
+            .div_ceil(NANOS_PER_MS)
+    }
+
+    /// The live rows as the person sees them. A temporary website row shows
+    /// its expiry as the current wall time plus the elapsed time it has left,
+    /// rounded down, so the label follows the wall clock without ever
+    /// promising more time than the permission has. The stored rows, and the
+    /// rows every check compares, are unchanged.
+    pub(crate) fn shown_rows(
+        &self,
+        agent_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Vec<AgentGrant>, AgentGrantStoreError> {
+        let rows = self.live_grants(now_ms, |row| {
+            agent_id.is_none_or(|agent| agent == row.holder.agent_id())
+        })?;
+        let uptime_ns = self
+            .lease_clock
+            .as_deref()
+            .map(|clock| clock.suspend_inclusive_now().as_nanos());
+        Ok(rows
+            .into_iter()
+            .map(|(mut row, issuance)| {
+                if let (Some(deadline), Some(uptime_ns)) = (issuance, uptime_ns) {
+                    let left_ms = deadline.uptime_ns.saturating_sub(uptime_ns) / NANOS_PER_MS;
+                    row.expires_at_ms = Some(now_ms.saturating_add(left_ms));
+                }
+                row
+            })
+            .collect())
+    }
+
     /// The suspend-inclusive uptime this store reads, in whole milliseconds
     /// rounded down, as an answer accepted on this computer now reports it.
     /// Reading it takes no website sample.
@@ -248,6 +342,18 @@ impl AgentGrants {
     pub(crate) fn accepted_uptime_ms(&self) -> Option<u64> {
         let clock = self.lease_clock.as_deref()?;
         Some(clock.suspend_inclusive_now().as_nanos() / NANOS_PER_MS)
+    }
+
+    /// The elapsed reading, in nanoseconds, that the consent desk records
+    /// for a reply arriving now. Reading it takes no website sample.
+    #[cfg(test)]
+    pub(crate) fn arrival_uptime_ns(&self) -> Option<u64> {
+        Some(
+            self.lease_clock
+                .as_deref()?
+                .suspend_inclusive_now()
+                .as_nanos(),
+        )
     }
 }
 

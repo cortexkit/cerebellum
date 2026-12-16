@@ -652,6 +652,8 @@ mod tests {
         refuse: std::sync::atomic::AtomicBool,
         /// Advance this wall clock by 1 ms once, after the next successful save.
         advance_on_save: std::sync::Mutex<Option<Arc<ManualWallClock>>>,
+        /// Let 1 ms pass on this elapsed clock once, after the next successful save.
+        suspend_on_save: std::sync::Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
     }
     impl AgentGrantStorage for GrantStorage {
         fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
@@ -668,6 +670,9 @@ mod tests {
             self.inner.save(state)?;
             if let Some(clock) = self.advance_on_save.lock().unwrap().take() {
                 clock.advance_ms(1);
+            }
+            if let Some(clock) = self.suspend_on_save.lock().unwrap().take() {
+                clock.suspend_ms(1);
             }
             Ok(())
         }
@@ -1112,7 +1117,10 @@ mod tests {
     async fn open_grant_expired_thirty_minute_grant_asks_again() {
         let fixture = Fixture::new(false);
         fixture.grant(GrantSubject::Domain("example.com".into()), Some(1_800_100));
+        // Thirty minutes pass on the elapsed clock, which alone ends the
+        // temporary grant; the wall clock moves with it.
         fixture.clock.advance_ms(1_800_001);
+        fixture.uptime.advance_ms(1_800_001);
         fixture.raised("el_expired_retry");
         let reply = fixture.open().await;
         assert_eq!(reply["outcome"], "consent_pending", "{reply}");

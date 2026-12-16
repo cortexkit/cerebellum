@@ -222,6 +222,11 @@ pub struct Record {
     /// Set by `consent.detach` on a pending card.
     pub detached: bool,
     pub raw: Value,
+    /// The suspend-inclusive elapsed reading, in nanoseconds, that the
+    /// consent desk took when the reply carrying this record arrived, before
+    /// any settlement or ordering. Not part of the wire format: `None` for a
+    /// record parsed anywhere else, and never filled in later.
+    pub(crate) received_uptime_ns: Option<u64>,
 }
 
 impl Record {
@@ -308,7 +313,15 @@ impl Record {
             requester_ref: text("requester_ref"),
             detached: object.get("detached").and_then(Value::as_bool) == Some(true),
             raw: value,
+            received_uptime_ns: None,
         })
+    }
+
+    /// This record as delivered in a reply that arrived when the consent
+    /// desk's elapsed clock read `received_uptime_ns`.
+    pub(crate) fn received_at(mut self, received_uptime_ns: Option<u64>) -> Self {
+        self.received_uptime_ns = received_uptime_ns;
+        self
     }
 
     /// The suspend-inclusive uptime, in whole milliseconds since boot rounded

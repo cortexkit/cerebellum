@@ -773,6 +773,10 @@ pub struct ConsentDesk {
     settlements: Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<()>>>>,
     website: Mutex<WebsiteState>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// The grant store's suspend-inclusive clock, read when each reply from
+    /// the consent service arrives. A timed website answer is bounded by that
+    /// arrival; without it the answer cannot grant a temporary permission.
+    receipt_clock: Mutex<Option<Arc<crate::agent_grants::WebsiteClock>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -808,6 +812,7 @@ impl ConsentDesk {
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             clock: Arc::new(crate::wall_clock_ms),
+            receipt_clock: Mutex::new(None),
         }
     }
 
@@ -830,6 +835,7 @@ impl ConsentDesk {
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             clock: Arc::new(crate::wall_clock_ms),
+            receipt_clock: Mutex::new(None),
         };
         // Never reuse a claimed approval after a restart. A dispatch with no
         // final outcome may have run; a claim not yet dispatched did not run.
@@ -997,6 +1003,31 @@ impl ConsentDesk {
     pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Read `clock` when each reply arrives. It must be the clock of the
+    /// grant store that settles this desk's website answers.
+    pub(crate) fn with_receipt_clock(
+        mut self,
+        clock: Option<Arc<crate::agent_grants::WebsiteClock>>,
+    ) -> Self {
+        self.receipt_clock = Mutex::new(clock);
+        self
+    }
+
+    /// Point an installed test desk at the clock of a grant store swapped in
+    /// after the desk was built.
+    #[cfg(test)]
+    pub(crate) fn set_receipt_clock(&self, clock: Option<Arc<crate::agent_grants::WebsiteClock>>) {
+        *lock(&self.receipt_clock) = clock;
+    }
+
+    /// The elapsed reading for a reply arriving now, if this desk has a clock.
+    fn arrival_reading(&self) -> Option<u64> {
+        #[cfg(not(test))]
+        use cerebellum_core::clock::MonotonicClock;
+        let clock = lock(&self.receipt_clock).clone()?;
+        Some(clock.suspend_inclusive_now().as_nanos())
     }
 
     /// Take once the late approval recorded from the session's answer feed
@@ -1429,7 +1460,10 @@ impl DeskSession<'_> {
 
     async fn record(&mut self, method: &str, params: Value) -> Result<Record, CallError> {
         let result = self.route.call(method, params).await?;
-        let record = Record::parse(result).ok_or(CallError::Transport { code: None })?;
+        let received = self.desk.arrival_reading();
+        let record = Record::parse(result)
+            .ok_or(CallError::Transport { code: None })?
+            .received_at(received);
         if let Some(card) = lock(&self.desk.registry).get_mut(&record.elicitation_id) {
             if !website_kind(card.kind) && record.state == CardState::Answered {
                 card.lifecycle.answered = true;
@@ -2047,7 +2081,16 @@ impl DeskSession<'_> {
                     .call(wire::CONSENT_ANSWERS, wire::answers_params(since))
                     .await
                     .map_err(|error| Ending::of_refusal(&error))?;
-                let page = wire::AnswersPage::parse(&raw).ok_or(Ending::DeliveryFailed)?;
+                // One arrival reading for the whole page, taken before any of
+                // its records is parsed or applied. Website records keep it
+                // while they wait for the rest of the walk.
+                let received = self.desk.arrival_reading();
+                let mut page = wire::AnswersPage::parse(&raw).ok_or(Ending::DeliveryFailed)?;
+                page.records = page
+                    .records
+                    .into_iter()
+                    .map(|record| record.received_at(received))
+                    .collect();
                 if raw["records"]
                     .as_array()
                     .is_none_or(|rows| rows.len() != page.records.len())

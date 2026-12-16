@@ -30,7 +30,7 @@ pub(crate) enum BrowserAnswerWrite {
     /// call sites must still revalidate against live permission before dispatch.
     AlreadyApplied,
     /// The batch was durably written and published, replacing whatever it
-    /// replaced, but its timed deadline passed by either clock while the
+    /// replaced, but its timed deadline passed on the elapsed clock while the
     /// write was in progress. Its rows can never authorize anything, so no
     /// caller may report them as a live permission. Order later answers
     /// against it exactly as against `Applied`: the write did happen.
@@ -145,7 +145,11 @@ impl AgentGrants {
         deadline: Option<&WebsiteDeadline>,
         waiting: &[Weak<ClassificationUpgrade>],
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
-        if answered_at_ms > now_ms {
+        // A temporary grant's lease comes only from a verified elapsed
+        // acceptance reading, so a wall stamp later than this computer's wall
+        // clock (one set back since) does not refuse it. Every other answer
+        // still needs a stamp no later than now.
+        if deadline.is_none() && answered_at_ms > now_ms {
             return Ok(BrowserAnswerWrite::NotApplied);
         }
         let Some((first, _)) = candidates.first() else {
@@ -159,11 +163,12 @@ impl AgentGrants {
                     || row.card_ref != first.card_ref
                     || row.machine_uuid != first.machine_uuid
                     || row.expires_at_ms != deadline.map(|deadline| deadline.wall_ms)
+                    // The wall expiry only labels the row: the lease's elapsed
+                    // deadline is checked below, before and after the save.
                     || row.expires_at_ms.is_some_and(|expires| {
-                        expires <= now_ms
-                            || answered_at_ms
-                                .checked_add(THIRTY_MINUTES_MS)
-                                .is_none_or(|max| expires > max)
+                        answered_at_ms
+                            .checked_add(THIRTY_MINUTES_MS)
+                            .is_none_or(|max| expires > max)
                     })
                     || candidates[..index]
                         .iter()
@@ -220,7 +225,7 @@ impl AgentGrants {
         }
         self.publish_with_classification(&mut state, next, now_ms, &ids, deadline, waiting)?;
         // The deadline was checked before the durable write, which can take
-        // long enough for it to pass. Sample both clocks again before any
+        // long enough for it to pass. Sample the elapsed clock again before any
         // other caller can take the state lock and see these rows. The sample
         // also drops their now-dead leases, so they never authorize anything.
         if deadline.is_some_and(|deadline| !state.websites.permits_write(self, deadline)) {

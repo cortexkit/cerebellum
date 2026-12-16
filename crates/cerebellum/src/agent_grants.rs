@@ -26,10 +26,12 @@ pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentG
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+// The suspend-inclusive clock temporary website permissions run on. Outside
+// tests only the service's own clock type is accepted.
 #[cfg(not(test))]
-use cerebellum_core::clock::SystemClock as WebsiteClock;
+pub(crate) use cerebellum_core::clock::SystemClock as WebsiteClock;
 #[cfg(test)]
-type WebsiteClock = dyn cerebellum_core::clock::MonotonicClock + Send + Sync;
+pub(crate) type WebsiteClock = dyn cerebellum_core::clock::MonotonicClock + Send + Sync;
 use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
@@ -386,17 +388,17 @@ impl AgentGrants {
                 self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str()) && relevant(row)
             })
             .filter_map(|row| {
-                let issuance = if row.temporary_website() {
+                // A temporary website row lives exactly as long as its
+                // issuance on the elapsed clock; its wall expiry is a label.
+                if row.temporary_website() {
                     websites.issuance(row)?;
                     if !refreshed {
-                        websites.refresh(self, now_ms);
+                        websites.refresh(self);
                         refreshed = true;
                     }
-                    Some(websites.issuance(row)?.clone())
-                } else {
-                    None
-                };
-                row.unexpired(now_ms).then(|| (row.clone(), issuance))
+                    return Some((row.clone(), Some(websites.issuance(row)?.clone())));
+                }
+                row.unexpired(now_ms).then(|| (row.clone(), None))
             })
             .collect())
     }
@@ -526,14 +528,21 @@ impl AgentGrants {
         mut matches: impl FnMut(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
         let mut current = lock(&self.state);
-        current.websites.expire_wall(now_ms);
+        current.websites.refresh(self);
         let mut next = current.stored.as_ref().map_err(Clone::clone)?.clone();
         let mut removed = Vec::new();
         // Write the exception first. A crash between the two files may
         // leave a grant to revoke again, but can't recreate a deleted grant.
         let mut retained = Vec::new();
         for row in std::mem::take(&mut next.grants) {
-            if row.is_live(now_ms, self.machine_uuid.as_deref()) && matches(&row) {
+            // A temporary website row can be withdrawn while its elapsed
+            // lease lasts, whatever the wall clock says.
+            let live = if self.temporary_here(&row) {
+                current.websites.issuance(&row).is_some()
+            } else {
+                row.is_live(now_ms, self.machine_uuid.as_deref())
+            };
+            if live && matches(&row) {
                 if let GrantSubject::App(app) = &row.subject {
                     if row.setting_issued() {
                         lock(&self.app_approval_exceptions).withdraw(
@@ -575,8 +584,12 @@ impl AgentGrants {
         deadline: Option<&WebsiteDeadline>,
         waiting: &[std::sync::Weak<ClassificationUpgrade>],
     ) -> Result<(), AgentGrantStoreError> {
-        state.websites.expire_wall(now_ms);
-        next.grants.retain(|row| row.unexpired(now_ms));
+        // Wall time never prunes this computer's temporary website rows. One
+        // whose elapsed lease has ended grants nothing but stays in memory as
+        // ordering evidence until it is replaced or revoked, or the process
+        // ends. Every other row still ends at its wall expiry.
+        next.grants
+            .retain(|row| self.temporary_here(row) || row.unexpired(now_ms));
         next.check()?;
         // Publish only after the durable write succeeds, so a failed mutation
         // neither changes enforcement nor marks a legacy projection migrated.

@@ -443,14 +443,15 @@ async fn user_site_card_requires_a_holder_and_a_recordable_unified_store() {
 }
 
 #[tokio::test]
-async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clock() {
+async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_elapsed_clock() {
     // A non-default port keeps Always origin-scoped too: this tests a lifetime
     // replacement of the same subject, which must keep its revocable row id.
     let clock = Arc::new(ManualWallClock::at(999));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = Arc::new(
         AgentGrants::in_memory(Some("test-machine".into()))
             .with_clock(clock.clone())
-            .with_test_website_clock(),
+            .with_lease_clock(uptime.clone()),
     );
     let fixture = Fixture::with_agent_grants(None, Some(store));
     *fixture.site.clock.lock().unwrap() = Some(clock.clone());
@@ -482,7 +483,8 @@ async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clo
     assert_eq!(upgraded[0].expires_at_ms, None);
     assert_eq!(upgraded[0].max_level, 4);
     // Shorten the upgraded site's lifetime in place; permanent authority must
-    // not remain usable after the replacement's expiry.
+    // not remain usable after the replacement's expiry. The wall clock
+    // reaching the row's label does not end it; the elapsed clock does.
     let mut replacement = upgraded[0].clone();
     replacement.expires_at_ms = Some(1_801_000);
     fixture
@@ -491,7 +493,17 @@ async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clo
         .agent_grants()
         .seed_grant(replacement, 1000)
         .unwrap();
-    clock.advance_ms(1_800_000);
+    let seeded_at = {
+        use crate::browser_standing_grants::WallClock as _;
+        clock.now_ms()
+    };
+    clock.advance_ms(1_801_000 - seeded_at);
+    let (reply, cards) = fixture
+        .call(1, ask(1, json!([]), "https://example.com:8443"), "deny")
+        .await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert!(cards.is_empty());
+    uptime.advance_ms(1_801_000 - seeded_at);
     let (reply, cards) = fixture
         .call(1, ask(1, json!([]), "https://example.com:8443"), "deny")
         .await;
@@ -576,10 +588,11 @@ async fn a_late_thirty_minute_answer_keeps_its_original_deadline() {
     let now = 10_000_000 * MINUTE;
     for (answered_ago, expires) in [(20, Some(now + 10 * MINUTE)), (31, None)] {
         let clock = Arc::new(ManualWallClock::at(now));
+        let uptime = crate::agent_grants::TestWebsiteClock::new();
         let store = Arc::new(
             AgentGrants::in_memory(Some("test-machine".into()))
                 .with_clock(clock)
-                .with_test_website_clock(),
+                .with_lease_clock(uptime.clone()),
         );
         let script = ScriptedCingulate::new().accept_execution_reports();
         let fixture = Fixture::with_agent_grants(Some(Arc::new(Arc::clone(&script))), Some(store));
@@ -603,13 +616,15 @@ async fn a_late_thirty_minute_answer_keeps_its_original_deadline() {
             .finish(fixture.start_arbitrated(snapshot_args(&tab)))
             .await;
         assert_eq!(reply["outcome"], "consent_pending", "{reply}");
-        // Accepted on this computer when it is delivered; only its wall stamp
-        // says the person answered earlier.
+        // Accepted on this computer just after the card was raised; the
+        // answer is delivered `answered_ago` elapsed minutes later. Only the
+        // elapsed clock measures the 30 minutes.
         let accepted = fixture
             .planes
             .management
             .agent_grants()
             .accepted_uptime_ms();
+        uptime.advance_ms(answered_ago * MINUTE);
         script
             .then(
                 wire::CONSENT_ANSWERS,
@@ -1577,7 +1592,9 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
         if !timed_positive {
             assert_eq!(recovered, card);
         }
-        let record = Record::parse(answer_accepted(&store, "el_card", choice, Some(T))).unwrap();
+        let record = Record::parse(answer_accepted(&store, "el_card", choice, Some(T)))
+            .unwrap()
+            .received_at(store.arrival_uptime_ns());
         let lock = fixture.planes.consent.settlement_lock(&card.session);
         let _settlement = lock.lock().await;
         let settled = fixture
