@@ -944,10 +944,12 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     // The next browser request already has a queue position when it drains
     // approval. The original held action must not block that request while
     // waiting behind its queue position.
+    let answered_at = fixture.planes.management.agent_grants().now_ms();
+    let answer = super::website_reader::answer("el_site_run", "allow_30m", Some(answered_at));
     script
         .then(
             wire::CONSENT_ANSWERS,
-            Reply::Result(json!({"records":[{"elicitation_id":"el_site_run","state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+            Reply::Result(json!({"records":[answer],"cursor":1})),
         )
         .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     let retry = fixture

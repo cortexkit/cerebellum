@@ -466,6 +466,83 @@ fn detached(id: &str) -> Value {
     json!({"elicitation_id":id,"state":"pending","detached":true})
 }
 
+// Go through the tool, not saved_card: it is the live request that must carry
+// the scope binding and must not match an older service's open-card lookup.
+async fn pending_site_request(store: &Arc<AgentGrants>, args: Value) -> RaisedCard {
+    let script = ScriptedCingulate::new().accept_execution_reports();
+    let fixture = Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
+    script
+        .then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":"el_join"})),
+        )
+        .then(
+            wire::CONSENT_AWAIT,
+            Reply::Result(json!({"elicitation_id":"el_join","state":"pending"})),
+        )
+        .then(wire::CONSENT_DETACH, Reply::Result(detached("el_join")));
+    let reply = fixture.finish(fixture.start(1, args, "")).await;
+    assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+    let [card] = saved_registry(&fixture).try_into().unwrap();
+    assert_eq!(card.elicitation_id, "el_join");
+    assert_eq!(card.session, this_session());
+    assert_eq!(card.grant_ids, [SITE, ALWAYS]);
+    assert!(card.lifecycle.user_browser_detached && card.lifecycle.deferred_use && !card.applied);
+    assert!(card.lifecycle.user_browser_grant.is_some());
+    assert!(rows(store).is_empty());
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+    card
+}
+
+#[tokio::test]
+async fn a_real_detached_chrome_offer_cannot_join_a_pre_binding_request() {
+    let (store, _) = store_at(T - 1);
+    let card = pending_site_request(&store, upgrade_args()).await;
+    let old = format!("{}:demand=[3,[]]", subject::user_browser_site(ORIGIN));
+    for presence in [false, true] {
+        assert_ne!(
+            card.subject,
+            subject::with_device_check(old.clone(), presence)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_real_detached_chrome_offer_proves_the_exact_scope_of_the_first_answer() {
+    for changed in [false, true] {
+        let (store, clock) = store_at(T - 1);
+        let mut card = pending_site_request(&store, upgrade_args()).await;
+        let domain = bound_always_scope(ORIGIN, Some("example.com"));
+        assert!(card.subject.contains(&domain));
+        assert_eq!(
+            card.lifecycle
+                .user_browser_grant
+                .as_ref()
+                .unwrap()
+                .first_insert_choices,
+            [SITE, ALWAYS]
+        );
+        if changed {
+            card.subject = card
+                .subject
+                .replace(&domain, &bound_always_scope(ORIGIN, None));
+        }
+        clock.advance_ms(MINUTE);
+        let fixture = recovered(&store, &[card]);
+        drain(&fixture, vec![answer("el_join", ALWAYS, Some(T))]).await;
+        assert!(fixture.state.lock().unwrap().inputs.is_empty());
+        if changed {
+            assert!(rows(&store).is_empty());
+        } else {
+            let [row] = rows(&store).try_into().unwrap();
+            assert_eq!(row.subject, GrantSubject::Domain("example.com".into()));
+            assert_eq!(row.card_ref.as_deref(), Some("el_join"));
+            assert_eq!(row.max_level, 3);
+            assert_eq!(row.expires_at_ms, None);
+        }
+    }
+}
+
 async fn earlier_browse_receipt(store: &Arc<AgentGrants>) -> Vec<RaisedCard> {
     earlier_browse_receipt_for(store, ORIGIN).await
 }

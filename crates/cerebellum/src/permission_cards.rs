@@ -106,6 +106,7 @@ pub(crate) mod website_subject {
     use sha2::{Digest, Sha256};
 
     const OFFER: &str = ":website_access_v1=";
+    const CHROME_DEMAND: &str = ":chrome_demand_v1=";
     const DEVICE_CHECK: &str = ":require_presence=true";
     /// Separates the per-choice scope digests from every other SHA-256 use.
     const CHOICE_SCOPE_CONTEXT: &[u8] = b"cerebellum website_access_v1 choice_scope\0";
@@ -136,6 +137,49 @@ pub(crate) mod website_subject {
         Frozen(WebsiteGrantTerms),
     }
 
+    /// These Chrome cards offer individual form permissions, not necessarily
+    /// one of the three site levels. Keep the requested tier in the join key
+    /// even when the displayed ceiling is higher. Older services must not
+    /// match this key and rebuild a pending permission from a joining call.
+    pub(crate) fn chrome_demand(
+        origin: &str,
+        severity: Severity,
+        hazards: &BTreeSet<HazardClass>,
+        grant_ids: &[String],
+        device_check: bool,
+    ) -> Result<String, InvalidFrozenWebsiteOffer> {
+        let base = crate::cingulate_client::subject::user_browser_site(origin);
+        let scopes = choice_scopes(grant_ids, &[origin.to_owned()])?;
+        let demand = serde_json::to_string(&(severity, hazards, scopes))
+            .map_err(|_| InvalidFrozenWebsiteOffer)?;
+        Ok(crate::cingulate_client::subject::with_device_check(
+            format!("{base}{CHROME_DEMAND}{demand}"),
+            device_check,
+        ))
+    }
+
+    fn choice_scopes(
+        grant_ids: &[String],
+        origins: &[String],
+    ) -> Result<Vec<String>, InvalidFrozenWebsiteOffer> {
+        if grant_ids.is_empty()
+            || grant_ids.iter().collect::<BTreeSet<_>>().len() != grant_ids.len()
+        {
+            return Err(InvalidFrozenWebsiteOffer);
+        }
+        grant_ids
+            .iter()
+            .map(|id| {
+                let choice = choice_of(id).ok_or(InvalidFrozenWebsiteOffer)?;
+                Ok(choice_scope(
+                    choice,
+                    origins,
+                    &crate::browser_standing_grants::domain_scope,
+                ))
+            })
+            .collect()
+    }
+
     /// Append the immutable offer to a base website subject, before the device
     /// suffix. The base is the JSON key for the conversation and sites (or for
     /// one Your Chrome site), without legacy demand or breadth suffixes.
@@ -151,17 +195,7 @@ pub(crate) mod website_subject {
             return Err(InvalidFrozenWebsiteOffer);
         }
         all_public_offer(site.severity, &site.hazards, &grant_ids)?;
-        let scopes = grant_ids
-            .iter()
-            .map(|id| {
-                let choice = choice_of(id).ok_or(InvalidFrozenWebsiteOffer)?;
-                Ok(choice_scope(
-                    choice,
-                    &origins,
-                    &crate::browser_standing_grants::domain_scope,
-                ))
-            })
-            .collect::<Result<_, _>>()?;
+        let scopes = choice_scopes(&grant_ids, &origins)?;
         let payload = serde_json::to_string(&FrozenOffer {
             grant_ids,
             site,
@@ -211,6 +245,29 @@ pub(crate) mod website_subject {
         }
         let (origins, tail) = subject_tail(subject)?;
         let tail = tail.strip_suffix(DEVICE_CHECK).unwrap_or(tail);
+        if let Some(payload) = tail.strip_prefix(CHROME_DEMAND) {
+            let [origin] = origins.as_slice() else {
+                return Err(InvalidFrozenWebsiteOffer);
+            };
+            let (mut severity, hazards, scopes): (Severity, BTreeSet<HazardClass>, Vec<String>) =
+                serde_json::from_str(payload).map_err(|_| InvalidFrozenWebsiteOffer)?;
+            if !subject.starts_with(&crate::cingulate_client::subject::user_browser_site(origin))
+                || !(crate::authorization::OBSERVE..=crate::authorization::MAX_GRANTABLE_TIER)
+                    .contains(&severity.tier)
+                || serde_json::to_string(&(severity, &hazards, &scopes))
+                    .as_deref()
+                    .ok()
+                    != Some(payload)
+            {
+                return Err(InvalidFrozenWebsiteOffer);
+            }
+            severity.tier = crate::user_browser::site_grant_tier(severity.tier);
+            if severity != retained_site.severity || hazards != retained_site.hazards {
+                return Err(InvalidFrozenWebsiteOffer);
+            }
+            check_scopes(&scopes, grant_ids, choice, &origins, always_rule)?;
+            return Ok(WebsiteAnswerTerms::Frozen(retained_site));
+        }
         let Some(payload) = tail.strip_prefix(OFFER) else {
             if let Some(demand) = tail.strip_prefix(":demand=") {
                 let mut demand = serde_json::Deserializer::from_str(demand)
@@ -233,13 +290,37 @@ pub(crate) mod website_subject {
             serde_json::from_str(payload).map_err(|_| InvalidFrozenWebsiteOffer)?;
         if frozen.grant_ids != grant_ids
             || frozen.site != retained_site
-            || frozen.scopes.len() != grant_ids.len()
             || serde_json::to_string(&frozen).as_deref().ok() != Some(payload)
         {
             return Err(InvalidFrozenWebsiteOffer);
         }
         let public = all_public_offer(frozen.site.severity, &frozen.site.hazards, grant_ids)?;
-        for (id, bound) in grant_ids.iter().zip(&frozen.scopes) {
+        check_scopes(&frozen.scopes, grant_ids, choice, &origins, always_rule)?;
+        let terms = if choice.all_sites() {
+            let public = public.ok_or(InvalidFrozenWebsiteOffer)?;
+            WebsiteGrantTerms {
+                severity: public.severity(),
+                hazards: BTreeSet::new(),
+            }
+        } else {
+            frozen.site
+        };
+        Ok(WebsiteAnswerTerms::Frozen(terms))
+    }
+
+    fn check_scopes(
+        scopes: &[String],
+        grant_ids: &[String],
+        choice: BrowserGrantChoice,
+        origins: &[String],
+        always_rule: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(), InvalidFrozenWebsiteOffer> {
+        if scopes.len() != grant_ids.len()
+            || grant_ids.iter().collect::<BTreeSet<_>>().len() != grant_ids.len()
+        {
+            return Err(InvalidFrozenWebsiteOffer);
+        }
+        for (id, bound) in grant_ids.iter().zip(scopes) {
             let offered = choice_of(id).ok_or(InvalidFrozenWebsiteOffer)?;
             let well_formed = bound.len() == 64
                 && bound
@@ -251,20 +332,11 @@ pub(crate) mod website_subject {
             // refuses that answer (a fresh request asks again) and leaves the
             // card's other choices usable.
             let checked = offered != BrowserGrantChoice::OriginAlways || offered == choice;
-            if !well_formed || (checked && *bound != choice_scope(offered, &origins, always_rule)) {
+            if !well_formed || (checked && *bound != choice_scope(offered, origins, always_rule)) {
                 return Err(InvalidFrozenWebsiteOffer);
             }
         }
-        let terms = if choice.all_sites() {
-            let public = public.ok_or(InvalidFrozenWebsiteOffer)?;
-            WebsiteGrantTerms {
-                severity: public.severity(),
-                hazards: BTreeSet::new(),
-            }
-        } else {
-            frozen.site
-        };
-        Ok(WebsiteAnswerTerms::Frozen(terms))
+        Ok(())
     }
 
     fn choice_of(id: &str) -> Option<BrowserGrantChoice> {
@@ -499,6 +571,57 @@ pub(crate) mod website_subject {
         const ALWAYS: BrowserGrantChoice = BrowserGrantChoice::OriginAlways;
         const PUBLIC_ALWAYS: BrowserGrantChoice = BrowserGrantChoice::AllSitesAlways;
         const EXAMPLE: &str = "https://example.com";
+
+        #[test]
+        fn chrome_demands_keep_individual_form_permissions_and_the_delivered_choice_order() {
+            let options = ids(&[SITE, ALWAYS]);
+            let site = WebsiteGrantTerms {
+                severity: Severity::new(3, true, false),
+                hazards: BTreeSet::from([HazardClass::CredentialFormSubmit]),
+            };
+            let request =
+                chrome_demand(EXAMPLE, site.severity, &site.hazards, &options, true).unwrap();
+            assert!(request.ends_with(DEVICE_CHECK));
+            assert_eq!(
+                answer_terms(&request, &options, ALWAYS, site.clone()),
+                Ok(WebsiteAnswerTerms::Frozen(site.clone()))
+            );
+            for other in [
+                terms(WebsiteAccessOffer::Edit),
+                terms(WebsiteAccessOffer::Full),
+            ] {
+                assert!(answer_terms(&request, &options, ALWAYS, other).is_err());
+            }
+            for wrong in [ids(&[ALWAYS, SITE]), ids(&[SITE, SITE]), ids(&[SITE])] {
+                assert!(answer_terms(&request, &wrong, SITE, site.clone()).is_err());
+            }
+            let changed = request.replace("example.com", "example.net");
+            assert_ne!(changed, request);
+            assert!(answer_terms(&changed, &options, ALWAYS, site).is_err());
+        }
+
+        #[test]
+        fn changed_domain_rule_only_blocks_the_affected_chrome_choice() {
+            let options = ids(&[PUBLIC, PUBLIC_ALWAYS, SITE, ALWAYS]);
+            let request = chrome_demand(
+                EXAMPLE,
+                Severity::new(1, false, false),
+                &BTreeSet::new(),
+                &options,
+                false,
+            )
+            .unwrap();
+            let site = terms(WebsiteAccessOffer::Edit);
+            for choice in [PUBLIC, PUBLIC_ALWAYS, SITE, ALWAYS] {
+                let result =
+                    answer_terms_under(&request, &options, choice, site.clone(), &|_| None);
+                if choice == ALWAYS {
+                    assert_eq!(result, Err(InvalidFrozenWebsiteOffer));
+                } else {
+                    assert_eq!(result, Ok(WebsiteAnswerTerms::Frozen(site.clone())));
+                }
+            }
+        }
 
         fn scopes(subject: &str) -> Vec<String> {
             let (_, tail) = subject_tail(subject).unwrap();

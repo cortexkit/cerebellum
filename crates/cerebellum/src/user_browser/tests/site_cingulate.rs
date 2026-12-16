@@ -84,12 +84,15 @@ impl CingulateRoute for SiteCingulateRoute {
                         tokio::time::sleep(delay).await;
                     }
                     let choice = self.0.decision.lock().unwrap().clone();
-                    let mut answer =
-                        json!({"elicitation_id":id,"state":"answered","answered_choice_id":choice});
-                    if let Some(clock) = self.0.clock.lock().unwrap().as_ref() {
+                    let answered_at_ms = if let Some(clock) = self.0.clock.lock().unwrap().as_ref()
+                    {
                         clock.advance_ms(1);
-                        answer["answered_at_ms"] = json!(clock.now_ms());
-                    }
+                        clock.now_ms()
+                    } else {
+                        crate::wall_clock_ms()
+                    };
+                    let answer = json!({"elicitation_id":id,"state":"answered",
+                        "answered_choice_id":choice,"answered_at_ms":answered_at_ms});
                     self.0.answers.lock().unwrap().push(answer.clone());
                     Ok(answer)
                 }
