@@ -1118,6 +1118,12 @@ mod tests {
     fn hello_manifest_declares_callosum_ability_settings() {
         let manifest = build("cerebellum");
         assert_eq!(manifest.hosts_third_party_code, Some(false));
+        // With scope-federated/v1 the daemon would add a `scope` field to
+        // paired route.bind messages. The reader rejects that field, and the
+        // paired_recordings tests replay the messages without it.
+        let provides = &manifest.capabilities.as_ref().unwrap().provides;
+        assert!(provides.iter().any(|name| name == "peer-build/v1"));
+        assert!(!provides.iter().any(|name| name == "scope-federated/v1"));
         let wire = serde_json::to_value(manifest).unwrap();
         let declarations = &wire["provider_declarations"];
         let expected = json!({

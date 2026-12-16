@@ -526,7 +526,7 @@ async fn dispatch(
     }
     let request = match caller {
         Caller::Desktop => PickRequest::DesktopChoices,
-        Caller::Device => PickRequest::PhoneChoices,
+        Caller::Device => PickRequest::ChoicesWithoutSetup,
         Caller::Prefrontal | Caller::AgentRun => {
             unreachable!("prefrontal and agent runs are not admitted to choices")
         }

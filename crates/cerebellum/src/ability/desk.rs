@@ -141,7 +141,10 @@ impl Driver {
                 line(out, format_args!("choices: {count}"))
             }
             Arm::Choices(token) => {
-                let count = self.choices(token, PickRequest::PhoneChoices).await?.len();
+                let count = self
+                    .choices(token, PickRequest::ChoicesWithoutSetup)
+                    .await?
+                    .len();
                 line(out, format_args!("choices: {count}"))
             }
             Arm::Read(token) => self.read(token, now_ms, input, out, err).await,
@@ -268,7 +271,9 @@ impl Driver {
         let container = input
             .marker("Enter the container label (hidden):", err)
             .await?;
-        let choices = self.choices(token, PickRequest::PhoneChoices).await?;
+        let choices = self
+            .choices(token, PickRequest::ChoicesWithoutSetup)
+            .await?;
         let mut matches = choices.iter().filter(|choice| choice.label == *container);
         let choice = matches.next().ok_or("no matching container")?;
         if matches.next().is_some() {
