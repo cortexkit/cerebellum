@@ -1,5 +1,26 @@
 use super::*;
 use crate::app_state::render::is_session_ending_title_for;
+use std::cell::Cell;
+
+thread_local! {
+    static SCOPED_UIA_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+// Measure submissions on the calling thread, including ones refused before
+// a worker starts. Other tests may independently use the real UIA client.
+pub(super) fn with_scoped_uia<T, E>(
+    pid: u32,
+    generation: u64,
+    end: Instant,
+    run: impl FnOnce(&ScopedUia) -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<AccessibilityReadFailure> + Send + 'static,
+{
+    SCOPED_UIA_CALLS.set(SCOPED_UIA_CALLS.get() + 1);
+    cerebellum_windows::with_scoped_uia(pid, generation, end, run)
+}
 
 #[test]
 fn windows_running_instances_refuse_a_blocked_sibling_of_the_same_principal() {
@@ -78,6 +99,78 @@ fn maps_ax_roles_without_promoting_document_to_web_area() {
     assert_eq!(role(50011, false, false, true), "AXMenuBarItem");
     assert_eq!(role(50026, false, true, false), "AXWindow");
     assert_eq!(role(50004, true, false, false), "AXSecureTextField");
+}
+
+#[test]
+fn windows_picture_shell_rejects_title_bar_and_button_children() {
+    use super::uia::role;
+
+    let window = RawElement::fixture(1, &role(50025, false, true, false));
+    let mut raw = RawAppState {
+        roots: vec![window.clone()],
+        focused: None,
+        unreadable_subtrees: 0,
+        limits_hit: ReadLimitsHit::default(),
+    };
+    assert!(raw.is_complete());
+    assert!(is_empty_shell_window(&raw.roots[0]));
+
+    for control in [50037, 50000] {
+        let mut child = RawElement::fixture(2, &role(control, false, false, false));
+        child.enabled = false;
+        raw.roots[0] = window.clone().with_children(vec![child]);
+        assert!(raw.is_complete());
+        assert!(!is_empty_shell_window(&raw.roots[0]), "control {control}");
+    }
+}
+
+#[test]
+fn windows_bounded_number_reads_only_the_grants_checked_key() {
+    let source = WindowsAppStateSource::new(|_| false);
+    let target = ProcessGrant {
+        pid: 44,
+        bundle_identity: "fixture".into(),
+        process_generation_evidence: "52".into(),
+    };
+    let handle = |pid, generation, hwnd| -> ElementHandle {
+        Arc::new(Element {
+            key: ElementKey {
+                pid,
+                generation,
+                hwnd,
+                runtime_id: vec![1],
+                fingerprint: Fingerprint {
+                    control_type: 50025,
+                    automation_id: String::new(),
+                    class_name: String::new(),
+                },
+            },
+            proof: FrameProof::for_test(hwnd, pid, generation),
+            name: String::new(),
+        })
+    };
+    let bound = Instant::now() + Duration::from_secs(1);
+    let calls = SCOPED_UIA_CALLS.get();
+    for (pid, generation, hwnd, expected) in [
+        (44, 52, 33, Some(33)),
+        (44, 52, 0, None),
+        (45, 52, 33, None),
+        (44, 53, 33, None),
+    ] {
+        assert_eq!(
+            source.element_window_number_until(&target, &handle(pid, generation, hwnd), bound),
+            expected,
+        );
+    }
+    let malformed = ProcessGrant {
+        process_generation_evidence: "not a generation".into(),
+        ..target
+    };
+    assert_eq!(
+        source.element_window_number_until(&malformed, &handle(44, 52, 33), bound),
+        None,
+    );
+    assert_eq!(SCOPED_UIA_CALLS.get(), calls);
 }
 
 #[test]
