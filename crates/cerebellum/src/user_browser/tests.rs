@@ -365,6 +365,10 @@ impl Fixture {
                 ))
                 .with_agent_grants(grants),
             );
+            // Answers arriving at the desk are read on the swapped-in store's clock.
+            planes
+                .consent
+                .set_receipt_clock(planes.management.agent_grants().website_clock());
         }
         register(&planes);
         // The site double accepts answers on this computer, so it reports the

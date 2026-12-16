@@ -290,6 +290,25 @@ pub(super) fn store_at(time: u64) -> (Arc<AgentGrants>, Arc<ManualWallClock>) {
     )
 }
 
+/// [`store_at`], also returning the elapsed clock its temporary website
+/// leases run on. Only that clock ends them.
+pub(super) fn timed_store_at(
+    time: u64,
+) -> (
+    Arc<AgentGrants>,
+    Arc<ManualWallClock>,
+    Arc<crate::agent_grants::TestWebsiteClock>,
+) {
+    let clock = Arc::new(ManualWallClock::at(time));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_lease_clock(uptime.clone()),
+    );
+    (store, clock, uptime)
+}
+
 fn open_recovery_store(
     storage: &Arc<InMemoryAgentGrantStorage>,
     clock: &Arc<ManualWallClock>,
@@ -426,7 +445,13 @@ async fn a_drained_answer_records_its_effect_once_across_replay() {
         ),
     ];
     for (origin, offer, choice, late, expected) in cases {
-        let (store, clock) = store_at(T + 2);
+        let clock = Arc::new(ManualWallClock::at(T + 2));
+        let uptime = crate::agent_grants::TestWebsiteClock::new();
+        let store = Arc::new(
+            AgentGrants::in_memory(Some("test-machine".into()))
+                .with_clock(clock.clone())
+                .with_lease_clock(uptime.clone()),
+        );
         let granted = if choice == SITE_DENY { SITE } else { choice };
         let card = saved_card("el_receipt", origin, offer, &[granted]);
         let fixture = detach_offers(&store, &[card], None).await;
@@ -435,11 +460,12 @@ async fn a_drained_answer_records_its_effect_once_across_replay() {
             None,
             "a pending card has no effect"
         );
-        if late {
-            // Answered in time but read after its 30 minutes ended.
-            clock.advance_ms(31 * MINUTE);
-        }
         let answer = answer_accepted(&store, "el_receipt", choice, Some(T));
+        if late {
+            // Answered in time but read after its 30 elapsed minutes ended.
+            clock.advance_ms(31 * MINUTE);
+            uptime.advance_ms(31 * MINUTE);
+        }
         drain(&fixture, vec![answer.clone()]).await;
         let installed = rows(&store);
         if let Some(WebsiteEffect::Applied(want)) = &expected {
@@ -1115,7 +1141,9 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
         let card = desk.raised(ID).unwrap();
         clock.advance_ms(1);
         let answer = answer_accepted(&store, ID, SITE, Some(T + 3));
-        let record = Record::parse(answer.clone()).unwrap();
+        let record = Record::parse(answer.clone())
+            .unwrap()
+            .received_at(store.arrival_uptime_ns());
         // Background answer processing must defer to the two waiting calls.
         // The old permission remains live until a waiting call applies the answer.
         assert!(SiteCardEffects {
@@ -1253,12 +1281,9 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
     ] {
         tokio::time::timeout(HANG_GUARD, async {
             const ID: &str = "el_interrupted_edit";
-            let (store, clock) = store_at(T + 2);
+            let (store, clock, uptime) = timed_store_at(T + 2);
             let earlier = earlier_browse_receipt(&store).await;
             let old = rows(&store).pop().unwrap();
-            if change == "expiry" {
-                clock.set_ms_for_test(T + 30 * MINUTE - 1);
-            }
             let script = ScriptedCingulate::new().accept_execution_reports();
             let fixture = Fixture::with_saved_cards(
                 Some(Arc::new(script.clone())),
@@ -1292,7 +1317,8 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
                     assert_eq!(id, old.id);
                 }
                 "revocation" => assert!(store.revoke(&old.id, store.now_ms()).unwrap()),
-                "expiry" => clock.advance_ms(1),
+                // The old lease's 30 elapsed minutes end while the card waits.
+                "expiry" => uptime.advance_ms(30 * MINUTE),
                 "lost consent reply" => {}
                 _ => unreachable!(),
             }
@@ -1473,7 +1499,9 @@ async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leav
                 )
                 .unwrap();
             clock.advance_ms(1);
-            let record = Record::parse(answer_accepted(&store, ID, SITE, Some(T + 3))).unwrap();
+            let record = Record::parse(answer_accepted(&store, ID, SITE, Some(T + 3)))
+                .unwrap()
+                .received_at(store.arrival_uptime_ns());
             assert!(desk.settle_website(&card, &record, &store, false).unwrap());
             assert!(read.is_live(), "the desk published a working handoff");
             assert!(!selected.is_live(), "the timed predecessor was replaced");
@@ -2036,6 +2064,8 @@ async fn fresh_desk_and_store_drop_timed_approvals_and_late_answers_but_keep_alw
 
 #[tokio::test]
 async fn held_and_fresh_input_refuse_after_timed_clock_discontinuity_or_suspend() {
+    // Only the elapsed clock can end the lease. The two wall-clock causes are
+    // controls: the same held input still posts after them.
     for cause in [
         "wall rollback",
         "uptime rollback",
@@ -2093,6 +2123,17 @@ async fn held_and_fresh_input_refuse_after_timed_clock_discontinuity_or_suspend(
         }
         resume.notify_one();
         let held = fixture.finish(held).await;
+        if matches!(cause, "wall rollback" | "observed wall expiry") {
+            // Wall time is not part of the lease: the held input posts and a
+            // fresh read still needs no card.
+            assert_eq!(held["outcome"], "ok", "{cause}: {held}");
+            assert_eq!(held["input_dispatched"], true, "{cause}: {held}");
+            assert_eq!(rows(&store).len(), 1, "{cause}");
+            let (fresh, cards) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(fresh["outcome"], "ok", "{cause}: {fresh}");
+            assert!(cards.is_empty(), "{cause}");
+            continue;
+        }
         assert_ne!(held["outcome"], "ok", "{cause}: {held}");
         assert_eq!(held["input_dispatched"], false, "{cause}: {held}");
         assert!(rows(&store).is_empty(), "{cause}");
@@ -2303,7 +2344,7 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
 async fn newer_receipt_blocks_earlier_always_after_revoke_prune_and_restart() {
     const PORT_ORIGIN: &str = "https://example.com:8443";
     for remove in ["no removal", "revoke", "expire and prune"] {
-        let (store, clock) = store_at(T + 2);
+        let (store, clock, uptime) = timed_store_at(T + 2);
         let mut older = saved_card("el_older", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         older.session.scope_ref = "other-head".into();
         let newer = saved_card("el_newer", PORT_ORIGIN, WebsiteAccessOffer::Browse, &[SITE]);
@@ -2338,7 +2379,11 @@ async fn newer_receipt_blocks_earlier_always_after_revoke_prune_and_restart() {
             "no removal" => {}
             "revoke" => assert!(store.revoke(&newest.id, store.now_ms()).unwrap()),
             "expire and prune" => {
+                // The elapsed lease ends; an unrelated write follows. Wall
+                // time no longer prunes the dead row, which stays in memory
+                // only as ordering evidence and grants nothing.
                 clock.advance_ms(31 * MINUTE);
+                uptime.advance_ms(31 * MINUTE);
                 super::agent_enforcement::seed_level(
                     &store,
                     BrowserTarget::UserBrowser,
@@ -2518,7 +2563,7 @@ async fn a_held_edit_revalidates_the_replaced_row_ceiling_and_expiry_before_disp
         (WebsiteAccessOffer::Browse, false),
         (WebsiteAccessOffer::Edit, true),
     ] {
-        let (store, clock) = store_at(T + 2);
+        let (store, clock, uptime) = timed_store_at(T + 2);
         let old = saved_card("el_full", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         let next = saved_card("el_next", PORT_ORIGIN, level, &[SITE]);
         let fixture = detach_offers(&store, &[old, next], None).await;
@@ -2562,6 +2607,7 @@ async fn a_held_edit_revalidates_the_replaced_row_ceiling_and_expiry_before_disp
         assert_eq!(current.expires_at_ms, Some(T + 1 + 30 * MINUTE));
         if pass_expiry {
             clock.advance_ms(30 * MINUTE);
+            uptime.advance_ms(30 * MINUTE);
         }
         resume.notify_one();
         let reply = fixture.finish(held).await;
@@ -2689,10 +2735,12 @@ async fn a_failed_row_write_leaves_a_consumed_receipt_and_replay_cannot_dispatch
     assert!(restarted.state.lock().unwrap().inputs.is_empty());
 }
 
-/// A grant store that advances a wall clock by 1 ms during one write.
+/// A grant store that lets 1 ms pass on a wall clock and an elapsed clock
+/// during one write.
 struct SlowSave(
     InMemoryAgentGrantStorage,
     std::sync::Mutex<Option<Arc<ManualWallClock>>>,
+    std::sync::Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
 );
 
 impl AgentGrantStorage for SlowSave {
@@ -2703,6 +2751,9 @@ impl AgentGrantStorage for SlowSave {
     fn save(&self, state: &AgentGrantStoreState) -> Result<(), AgentGrantStoreError> {
         self.0.save(state)?;
         if let Some(clock) = self.1.lock().unwrap().take() {
+            clock.advance_ms(1);
+        }
+        if let Some(clock) = self.2.lock().unwrap().take() {
             clock.advance_ms(1);
         }
         Ok(())
@@ -2718,7 +2769,12 @@ impl LegacyGrantSource for SlowSave {
 #[tokio::test]
 async fn an_answer_that_expires_while_its_row_is_written_records_not_applied() {
     let clock = Arc::new(ManualWallClock::at(T + 2));
-    let storage = Arc::new(SlowSave(Default::default(), Default::default()));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    let storage = Arc::new(SlowSave(
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    ));
     let store = Arc::new(
         AgentGrants::open(
             storage.clone(),
@@ -2726,15 +2782,17 @@ async fn an_answer_that_expires_while_its_row_is_written_records_not_applied() {
             Some("test-machine".into()),
         )
         .with_clock(clock.clone())
-        .with_test_website_clock(),
+        .with_lease_clock(uptime.clone()),
     );
     let card = saved_card("el_late", ORIGIN, WebsiteAccessOffer::Edit, &[SITE, ALWAYS]);
     let fixture = detach_offers(&store, &[card], None).await;
-    // One millisecond of the 30 minutes is left when the write begins, and
-    // the write uses it up.
-    clock.advance_ms(T + 30 * MINUTE - 1 - store.now_ms());
-    *storage.1.lock().unwrap() = Some(clock.clone());
+    // Accepted now. One elapsed millisecond of its 30 minutes is left when
+    // the write begins, and the write uses it up; the wall clock moves too.
     let answer = answer_accepted(&store, "el_late", SITE, Some(T));
+    clock.advance_ms(T + 30 * MINUTE - 1 - store.now_ms());
+    uptime.advance_ms(30 * MINUTE - 1);
+    *storage.1.lock().unwrap() = Some(clock.clone());
+    *storage.2.lock().unwrap() = Some(uptime.clone());
     drain(&fixture, vec![answer.clone()]).await;
     assert_eq!(store.now_ms(), T + 30 * MINUTE, "the write ran");
     assert!(rows(&store).is_empty());
@@ -3270,10 +3328,12 @@ async fn a_timed_chrome_answer_without_usable_elapsed_evidence_grants_nothing() 
 }
 
 /// The elapsed reading is reported in whole milliseconds rounded down, and
-/// the elapsed time left is rounded down onto the wall clock, so neither can
-/// lengthen the window. With the request read 0.4 ms past a millisecond, the
-/// row ends 1 ms before 30 minutes after the answer, and nothing more is read
-/// from that moment.
+/// the elapsed time left is rounded down onto the row's wall label, so
+/// neither can lengthen the window. With the request read 0.4 ms past a
+/// millisecond, the label shows 1 ms before 30 minutes after the answer; the
+/// permission itself ends exactly 30 elapsed minutes after the reported
+/// acceptance, and nothing more is read from that moment. The wall label
+/// passing does not end it sooner.
 #[tokio::test]
 async fn a_fractional_millisecond_reading_ends_the_chrome_window_at_its_floor() {
     let (store, clock, uptime) = elapsed_store();
@@ -3290,14 +3350,15 @@ async fn a_fractional_millisecond_reading_ends_the_chrome_window_at_its_floor() 
     let [row] = rows(&store).try_into().unwrap();
     assert_eq!(row.expires_at_ms, Some(T + 40 * MINUTE - 1));
     let tab = fixture.claim(1).await;
-    uptime.advance_ms(28 * MINUTE - 2);
-    clock.advance_ms(28 * MINUTE - 2);
+    // The wall clock now reads the label; 1 ns is left on the elapsed clock.
+    uptime.advance_ms(28 * MINUTE - 1);
+    uptime.advance_ns(599_999);
+    clock.advance_ms(28 * MINUTE - 1);
     let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
     assert!(cards.is_empty());
     let captures = fixture.state.lock().unwrap().captures.len();
-    uptime.advance_ms(1);
-    clock.advance_ms(1);
+    uptime.advance_ns(1);
     let (refused, _) = fixture.snapshot(1, &tab, "deny").await;
     assert_eq!(refused["reason"], "consent_declined", "{refused}");
     assert_eq!(fixture.state.lock().unwrap().captures.len(), captures);
