@@ -426,6 +426,7 @@ fn a_report_that_hands_off_another_child_is_made_with_the_queue_unlocked() {
 fn a_wait_in_progress_never_holds_up_a_hand_off() {
     let (entered_send, entered) = mpsc::channel();
     let (finish_send, finish) = mpsc::channel::<()>();
+    let (held_send, held) = mpsc::channel();
     let collector = test_collector();
     let (reaped_send, reaped) = mpsc::channel();
     let mut finished = false;
@@ -433,9 +434,10 @@ fn a_wait_in_progress_never_holds_up_a_hand_off() {
         collector,
         move |pid: c_int| {
             if pid == 90 && !finished {
-                // Hold this wait open until the test has published again.
+                // Only an explicit release proves publication finished while
+                // this wait was still in progress. A watchdog expiry does not.
                 let _ = entered_send.send(());
-                let _ = finish.recv_timeout(WATCHDOG);
+                let _ = held_send.send(finish.recv_timeout(WATCHDOG * 2));
                 finished = true;
             }
             Ok(Some(0))
@@ -465,6 +467,7 @@ fn a_wait_in_progress_never_holds_up_a_hand_off() {
         .expect("a hand-off waited for a wait in progress")
         .expect("the child is accepted");
     finish_send.send(()).expect("end the held wait");
+    assert_eq!(held.recv_timeout(WATCHDOG), Ok(Ok(())));
 
     assert_eq!(reaped.recv_timeout(WATCHDOG), Ok((first, 90)));
     assert_eq!(reaped.recv_timeout(WATCHDOG), Ok((second, 91)));

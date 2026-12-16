@@ -2771,6 +2771,16 @@ mod tests {
         assert_reaped_by_launcher(generation.pid);
     }
 
+    // A broken wait may still hold CHILD_STATUS, which the generation check
+    // also needs. Give the rescue its own bound so it cannot hide the failure.
+    fn rescue_after_timeout(generation: ProcessGeneration) {
+        let (done, rescued) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(terminate_exact_generation(generation));
+        });
+        let _ = rescued.recv_timeout(Duration::from_secs(1));
+    }
+
     /// A target that is still running is left running, not waited out and not
     /// killed by the handle's destructor, once the reap budget is spent. It is
     /// handed to the late collector instead, which reaps it once it exits.
@@ -2797,7 +2807,7 @@ mod tests {
             // A reap that overran its budget may still be polling the target.
             // Kill the target only while this fixture's exact generation still
             // holds the PID, and never wait for the stuck thread.
-            let _ = terminate_exact_generation(generation);
+            rescue_after_timeout(generation);
         }
         let (result, hand_offs) = outcome.expect("the reap returned within its budget");
         reaper.join().expect("join the reap thread");
@@ -2908,7 +2918,7 @@ mod tests {
             // A broken command can still be waiting on the stopped child.
             // A slow sender alone isn't evidence the PID still belongs to it,
             // so only the guardian's exact generation is killed.
-            let _ = terminate_exact_generation(ProcessGeneration {
+            rescue_after_timeout(ProcessGeneration {
                 pid: guardian as u32,
                 start_time_micros: guardian_start,
             });
