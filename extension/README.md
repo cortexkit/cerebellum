@@ -1,7 +1,7 @@
 # CortexKit Agent Tabs (development extension)
 
-An unpacked, plain-ES-module Manifest V3 extension for the **user** browser target:
-the tabs you hand to a Fonso, your AI partner in Alfonso, in your own Chrome.
+An unpacked, plain-ES-module Manifest V3 extension for the **user** browser target,
+where a Fonso, your AI partner in Alfonso, works in your own Chrome.
 It keeps automation in its recorded blue **Agent** tab group and attaches Chrome's
 debugger only for each CDP plan (an ordered, bounded batch of Chrome DevTools
 Protocol commands for one claimed tab). There is no bundler, package install, telemetry,
