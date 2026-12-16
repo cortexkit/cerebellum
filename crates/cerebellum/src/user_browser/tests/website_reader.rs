@@ -331,11 +331,12 @@ async fn public_browse_and_named_site_edit_remain_independent() {
             .is_some_and(|method| method.starts_with("Input.") || method == "DOM.focus")));
     drop(state);
 
-    let saved = durable.load().unwrap().unwrap().grants;
-    assert_eq!(saved.len(), 2);
-    assert_eq!(rows(&store), saved);
-    assert!(saved.contains(&browse), "the Browse row was not replaced");
-    let edit = saved.iter().find(|row| row.id != browse.id).unwrap();
+    // Both answers are temporary, so they stay only in memory.
+    assert_eq!(durable.load().unwrap().unwrap().grants, Vec::new());
+    let current = rows(&store);
+    assert_eq!(current.len(), 2);
+    assert!(current.contains(&browse), "the Browse row was not replaced");
+    let edit = current.iter().find(|row| row.id != browse.id).unwrap();
     for (row, scope, level, card, granted) in [
         (
             &browse,
@@ -1157,7 +1158,8 @@ async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leav
             assert_eq!(successor.expires_at_ms, Some(T + 3 + 30 * MINUTE));
             assert_eq!(
                 durable.load().unwrap().unwrap().grants,
-                std::slice::from_ref(&successor)
+                Vec::new(),
+                "the timed successor replaced the durable Browse row in memory only"
             );
             successor
         };
@@ -1173,13 +1175,22 @@ async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leav
         let store = open_recovery_store(&durable, &restart_clock);
         let restarted = recovered(&store, &saved);
         assert_eq!(restarted.planes.consent.raised(ID).as_ref(), Some(receipt));
-        assert_eq!(
-            durable.load().unwrap().unwrap().grants,
-            std::slice::from_ref(&published)
-        );
+        // Nothing on disk records the timed answer, so no reader of the file,
+        // even one that checks only the wall clock, can grant it again.
+        assert_eq!(durable.load().unwrap().unwrap().grants, Vec::new());
         assert!(
             published.is_usable(store.now_ms(), store.machine_uuid()),
-            "wall time remains on the row"
+            "the answer's own wall-clock lifetime has not ended"
+        );
+        assert_eq!(
+            store
+                .browser_answer_row(
+                    &published.holder,
+                    &published.subject,
+                    BrowserTarget::UserBrowser
+                )
+                .unwrap(),
+            None
         );
         assert!(rows(&store).is_empty());
         for tier in [authorization::OBSERVE, authorization::MUTATE_REVERSIBLE] {
