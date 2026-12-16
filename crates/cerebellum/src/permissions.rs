@@ -146,7 +146,7 @@ pub(crate) async fn handle(
     };
     let store = planes.management.agent_grants();
     let result = if method == LIST {
-        store.live_rows(value, store.now_ms()).map(|rows| {
+        store.shown_rows(value, store.now_ms()).map(|rows| {
             #[cfg(takeover_timed_approval_reviewed)]
             let timed = timed_takeover_rows(planes, value);
             let mut grants: Vec<_> = rows

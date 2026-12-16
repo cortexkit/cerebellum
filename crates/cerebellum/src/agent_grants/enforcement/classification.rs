@@ -79,7 +79,7 @@ impl ClassificationUse {
     }
 
     fn live(&self, state: &GrantState, now: u64, row: &AgentGrant, issued: &Issuance) -> bool {
-        row.is_usable(now, self.predecessor.inner.store.machine_uuid())
+        self.predecessor.inner.store.usable_row(row, now)
             && state
                 .stored
                 .as_ref()
@@ -102,7 +102,7 @@ impl ClassificationUse {
             return false;
         };
         if matches!(issued, Issuance::Timed(_)) {
-            state.websites.refresh(store, now);
+            state.websites.refresh(store);
         }
         self.live(&state, now, row, issued)
     }
@@ -214,7 +214,7 @@ pub(in crate::agent_grants) fn prepare(
                 row.id == predecessor.id
                     && row.same_identity(predecessor)
                     && row.elicitation_ref() == Some(pending.card.as_str())
-                    && row.is_usable(time.wall_ms, store.machine_uuid())
+                    && store.usable_row(row, time.wall_ms)
                     && pending.action.covers(row)
                     && pending.covers_predecessor(row)
             })?;
