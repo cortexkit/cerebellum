@@ -62,7 +62,6 @@ async fn default_isolated_planes_record_agent_browser_answers_in_unified_store()
         question.deadline,
         None,
         None,
-        None,
     )
     .unwrap();
     let mut session = desk.session(&live).await.unwrap();

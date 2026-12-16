@@ -262,7 +262,6 @@ async fn the_same_site_in_both_browsers_has_independent_answer_order() {
         Duration::from_secs(60),
         None,
         None,
-        None,
     )
     .unwrap();
     fixture.raised("chrome");

@@ -190,7 +190,6 @@ pub(crate) async fn raise(
         question.deadline,
         crate::call_context::current_call_key().as_deref(),
         None,
-        None,
     )
     .map_err(|_| Ending::DeliveryFailed)?
     .with_device_check(device_check);

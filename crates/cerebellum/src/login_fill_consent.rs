@@ -305,7 +305,6 @@ async fn approve_then_fill(
         Duration::ZERO,
         None,
         None,
-        None,
     ) else {
         return not_approved(planes, facts, &Ending::DeliveryFailed).await;
     };
