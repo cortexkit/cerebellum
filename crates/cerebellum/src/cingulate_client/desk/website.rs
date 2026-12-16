@@ -196,16 +196,43 @@ fn receipt_selection(
     )
 }
 
-/// Whether a consumed answer is evidence about `identity`. A frozen named
-/// Always answer whose bound scope no longer matches today's domain rule is
-/// still evidence for the scope its card did bind, which the digest proves
-/// for a candidate identity. Without that, a rule change would hide the
-/// answer and let a stale request's absence proof count as a first insert.
-/// A legacy card binds no scope, so it is only read under today's rule.
-fn receipt_proves(card: &RaisedCard, identity: &Identity) -> bool {
-    if receipt_identity(card).as_ref() == Some(identity) {
-        return true;
+/// Orders consumed answers for one identity. New settlements retire the
+/// preceding intent for their identity, but older registries may hold more
+/// than one receipt. Prefer evidence without a trustworthy time, which cannot
+/// admit an ordered insert.
+fn receipt_rank(card: &RaisedCard) -> (bool, Option<u64>, Option<u64>, &str) {
+    (
+        card.lifecycle.settled_at_ms.is_none(),
+        card.lifecycle.settled_at_ms,
+        card.lifecycle.raised_at_ms,
+        &card.elicitation_id,
+    )
+}
+
+/// The holder of a consumed named Always answer, from plain fields only. When
+/// today's rule cannot read such an answer, its card may have bound a scope
+/// under an earlier domain rule.
+fn named_always_holder(card: &RaisedCard) -> Option<&GrantHolder> {
+    if card.kind != CardKind::UserBrowserSite
+        || !card.applied
+        || !card.lifecycle.answered
+        || card.lifecycle.answer_choice.as_deref()
+            != Some(BrowserGrantChoice::OriginAlways.option_id())
+    {
+        return None;
     }
+    card.lifecycle
+        .user_browser_grant
+        .as_ref()
+        .map(|intent| &intent.holder)
+}
+
+/// Whether a consumed named Always answer that today's rule cannot read is
+/// evidence for `identity`: its frozen digest must prove that its card bound
+/// exactly that scope. A legacy card binds nothing, so it never qualifies.
+/// This only ever adds evidence against a write; it never selects an answer
+/// to grant.
+fn proves_under_earlier_rule(card: &RaisedCard, identity: &Identity) -> bool {
     let candidate = match &identity.subject {
         Site::Domain(domain) => Some(domain.clone()),
         Site::Origin(_) => None,
@@ -215,26 +242,61 @@ fn receipt_proves(card: &RaisedCard, identity: &Identity) -> bool {
         .is_some_and(|selection| selection.frozen && selection.identity == *identity)
 }
 
-/// The consumed answer that is the latest evidence about `identity`.
-fn latest_receipt<'a>(
-    cards: &'a HashMap<String, RaisedCard>,
-    identity: &Identity,
-) -> Option<&'a RaisedCard> {
-    // New settlements retire the preceding intent for this identity. Older
-    // registries may have more than one receipt. Prefer evidence without a
-    // trustworthy time, which cannot admit an ordered insert.
-    let rank = |card: &RaisedCard| {
-        (
-            card.lifecycle.settled_at_ms.is_none(),
-            card.lifecycle.settled_at_ms,
-            card.lifecycle.raised_at_ms,
-            card.elicitation_id.clone(),
-        )
-    };
-    cards
-        .values()
-        .filter(|card| receipt_proves(card, identity))
-        .max_by_key(|card| rank(card))
+/// Whether a consumed answer is evidence about `identity`, with the same
+/// rules as [`Receipts::latest`]. Without the earlier-rule case, a domain
+/// rule change would hide the answer and let a stale request's absence proof
+/// count as a first insert.
+fn receipt_proves(card: &RaisedCard, identity: &Identity) -> bool {
+    match receipt_identity(card) {
+        Some(today) => today == *identity,
+        None => {
+            named_always_holder(card).is_some_and(|holder| *holder == identity.holder)
+                && proves_under_earlier_rule(card, identity)
+        }
+    }
+}
+
+/// Consumed answers, each read once under today's domain rule.
+struct Receipts<'a> {
+    latest: HashMap<Identity, &'a RaisedCard>,
+    /// Consumed named Always answers that today's rule cannot read, by
+    /// holder. Only these are tried against candidate identities.
+    unread: HashMap<&'a GrantHolder, Vec<&'a RaisedCard>>,
+}
+
+impl<'a> Receipts<'a> {
+    fn index(cards: &'a HashMap<String, RaisedCard>) -> Self {
+        let mut latest = HashMap::new();
+        let mut unread: HashMap<_, Vec<_>> = HashMap::new();
+        for card in cards.values() {
+            if let Some(identity) = receipt_identity(card) {
+                let entry = latest.entry(identity).or_insert(card);
+                if receipt_rank(card) > receipt_rank(entry) {
+                    *entry = card;
+                }
+            } else if let Some(holder) = named_always_holder(card) {
+                unread.entry(holder).or_default().push(card);
+            }
+        }
+        Self { latest, unread }
+    }
+
+    /// The consumed answer that is the latest evidence about `identity`.
+    fn latest(&self, identity: &Identity) -> Option<&'a RaisedCard> {
+        let earlier_rule = self
+            .unread
+            .get(&identity.holder)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|card| proves_under_earlier_rule(card, identity));
+        self.latest
+            .get(identity)
+            .copied()
+            .into_iter()
+            .chain(earlier_rule)
+            .max_by(|a, b| receipt_rank(a).cmp(&receipt_rank(b)))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -294,9 +356,10 @@ impl WebsiteState {
         for observation in self.raising.values() {
             pending.extend(observation.identities.keys().cloned());
         }
+        let receipts = Receipts::index(cards);
         pending
             .iter()
-            .filter_map(|identity| latest_receipt(cards, identity))
+            .filter_map(|identity| receipts.latest(identity))
             .map(|card| card.elicitation_id.clone())
             .collect()
     }
@@ -339,9 +402,12 @@ impl WebsiteRaise<'_> {
         }
         let mut registry = lock(&desk.registry);
         let mut unchanged = true;
-        for (identity, prior) in &observed.identities {
-            unchanged &= exact_row(store, identity)? == prior.row
-                && latest_receipt(&registry, identity).and_then(Receipt::of) == prior.receipt;
+        {
+            let receipts = Receipts::index(&registry);
+            for (identity, prior) in &observed.identities {
+                unchanged &= exact_row(store, identity)? == prior.row
+                    && receipts.latest(identity).and_then(Receipt::of) == prior.receipt;
+            }
         }
         let current = registry
             .get_mut(&card.elicitation_id)
@@ -613,9 +679,10 @@ impl ConsentDesk {
             .ok_or("machine identity is unavailable")?
             .to_owned();
         let mut identities = HashMap::new();
+        let receipts = Receipts::index(&registry);
         for identity in alternatives(subject, grant_ids, intent) {
             let row = exact_row(store, &identity)?;
-            let receipt = latest_receipt(&registry, &identity).and_then(Receipt::of);
+            let receipt = receipts.latest(&identity).and_then(Receipt::of);
             identities.insert(identity, Observed { row, receipt });
         }
         let sequence = website.next;
@@ -739,7 +806,9 @@ impl ConsentDesk {
         if registry.get(&current.elicitation_id) != Some(&current) {
             return Ok(false);
         }
-        let latest = latest_receipt(&registry, &selection.identity).and_then(Receipt::of);
+        let latest = Receipts::index(&registry)
+            .latest(&selection.identity)
+            .and_then(Receipt::of);
         // After a restart a missing row may have been revoked or pruned, even
         // if no receipt survives. Only the original request can certify that
         // the selected identity really was absent when the card went out.
@@ -843,5 +912,190 @@ impl ConsentDesk {
 impl Drop for WebsiteRaise<'_> {
     fn drop(&mut self) {
         lock(&self.desk.website).raising.remove(&self.sequence);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permission_cards::website_subject::{choice_scope_for, encode};
+    use crate::website_access::WebsiteAccessOffer;
+
+    const T: u64 = 1_000;
+    const SITE: &str = "allow_30m";
+    const ALWAYS: &str = "allow_origin_always";
+    const DOTTED: &str = "https://www.example.com.";
+
+    fn holder(agent: &str) -> GrantHolder {
+        GrantHolder::Head {
+            agent_id: agent.into(),
+        }
+    }
+
+    fn card(id: &str, agent: &str, origin: &str, ids: &[&str]) -> RaisedCard {
+        let offer = WebsiteAccessOffer::Edit;
+        let terms = WebsiteGrantTerms {
+            severity: offer.severity(),
+            hazards: offer.hazards().iter().copied().collect(),
+        };
+        let grant_ids: Vec<String> = ids.iter().map(|id| (*id).into()).collect();
+        RaisedCard {
+            elicitation_id: id.into(),
+            session: SessionKey {
+                owner: "owner".into(),
+                scope_ref: "scope".into(),
+                scope_epoch: 1,
+            },
+            kind: CardKind::UserBrowserSite,
+            subject: encode(
+                &crate::cingulate_client::subject::user_browser_site(origin),
+                grant_ids.clone(),
+                terms.clone(),
+                true,
+            )
+            .unwrap(),
+            grant_ids,
+            decline_id: "deny".into(),
+            next_steps: Default::default(),
+            applied: false,
+            lifecycle: super::super::CardLifecycle {
+                agent_id: Some(agent.into()),
+                deferred_use: true,
+                user_browser_grant: Some(UserBrowserGrant {
+                    holder: holder(agent),
+                    origin: origin.into(),
+                    severity: terms.severity,
+                    hazards: terms.hazards,
+                    first_insert_choices: Vec::new(),
+                }),
+                raised_at_ms: Some(T - 1),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn receipt(id: &str, agent: &str, origin: &str, choice: &str, at: u64) -> RaisedCard {
+        let mut card = card(id, agent, origin, &[choice]);
+        card.applied = true;
+        card.lifecycle.deferred_use = false;
+        card.lifecycle.answered = true;
+        card.lifecycle.answer_choice = Some(choice.into());
+        card.lifecycle.settled_at_ms = Some(at);
+        card
+    }
+
+    /// Rewrite the card as raised by a service whose rule gave `origin` the
+    /// named Always scope `earlier` instead of today's.
+    fn bound_earlier(card: &mut RaisedCard, origin: &str, earlier: Option<&str>) {
+        let named = BrowserGrantChoice::OriginAlways;
+        let today = crate::browser_standing_grants::domain_scope(origin);
+        let shown = card.subject.replace(
+            &choice_scope_for(named, &[(origin, today.as_deref())]),
+            &choice_scope_for(named, &[(origin, earlier)]),
+        );
+        assert_ne!(shown, card.subject);
+        card.subject = shown;
+    }
+
+    fn identity(agent: &str, subject: Site) -> Identity {
+        Identity {
+            holder: holder(agent),
+            subject,
+        }
+    }
+
+    #[test]
+    fn pending_identities_protect_only_their_latest_receipts_under_either_rule() {
+        for earlier_rule in [false, true] {
+            let mut dotted = receipt("r_dotted", "a", DOTTED, ALWAYS, T + 1);
+            // Later than the holder's own answer: picking it for holder a's
+            // identity would mean holders were mixed.
+            let mut dotted_other = receipt("r_dotted_other_holder", "b", DOTTED, ALWAYS, T + 2);
+            if earlier_rule {
+                bound_earlier(&mut dotted, DOTTED, Some("example.com"));
+                bound_earlier(&mut dotted_other, DOTTED, Some("example.com"));
+            }
+            let cards: HashMap<String, RaisedCard> = [
+                card("p_a", "a", "https://example.com", &[SITE, ALWAYS]),
+                card("p_b", "b", "https://shop.example.net", &[ALWAYS]),
+                receipt("r_site_old", "a", "https://example.com", SITE, T),
+                receipt("r_site_new", "a", "https://example.com", SITE, T + 5),
+                receipt("r_domain_today", "a", "https://shop.example.com", ALWAYS, T),
+                receipt(
+                    "r_unrelated",
+                    "a",
+                    "https://other.example.org",
+                    ALWAYS,
+                    T + 9,
+                ),
+                dotted,
+                dotted_other,
+            ]
+            .into_iter()
+            .map(|card| (card.elicitation_id.clone(), card))
+            .collect();
+
+            let protected = WebsiteState::default().protected(&cards);
+            let expected = if earlier_rule {
+                ["r_site_new", "r_dotted"]
+            } else {
+                ["r_site_new", "r_domain_today"]
+            };
+            assert_eq!(
+                protected,
+                expected
+                    .into_iter()
+                    .map(String::from)
+                    .collect::<HashSet<_>>(),
+                "earlier_rule={earlier_rule}"
+            );
+
+            // The index, the per-card check used for retirement, and a full
+            // scan agree on every identity involved.
+            let receipts = Receipts::index(&cards);
+            let mut identities: Vec<Identity> = cards
+                .values()
+                .filter(|card| applicable(card))
+                .flat_map(|card| {
+                    let intent = card.lifecycle.user_browser_grant.as_ref().unwrap();
+                    alternatives(&card.subject, &card.grant_ids, intent).collect::<Vec<_>>()
+                })
+                .collect();
+            for agent in ["a", "b"] {
+                identities.extend([
+                    identity(agent, Site::Domain("example.com".into())),
+                    identity(agent, Site::Origin(DOTTED.into())),
+                    identity(agent, Site::Domain("example.org".into())),
+                    identity(agent, Site::AllPublic),
+                ]);
+            }
+            assert_eq!(identities.len(), 3 + 8);
+            for identity in &identities {
+                let scan = cards
+                    .values()
+                    .filter(|card| receipt_proves(card, identity))
+                    .max_by(|a, b| receipt_rank(a).cmp(&receipt_rank(b)));
+                assert_eq!(
+                    receipts.latest(identity).map(|card| &card.elicitation_id),
+                    scan.map(|card| &card.elicitation_id),
+                );
+            }
+            let dotted_domain = identity("a", Site::Domain("example.com".into()));
+            assert_eq!(
+                receipt_proves(&cards["r_dotted"], &dotted_domain),
+                earlier_rule
+            );
+            assert_eq!(
+                receipt_proves(
+                    &cards["r_dotted"],
+                    &identity("a", Site::Origin(DOTTED.into()))
+                ),
+                !earlier_rule
+            );
+            assert!(!receipt_proves(
+                &cards["r_dotted_other_holder"],
+                &dotted_domain
+            ));
+        }
     }
 }
