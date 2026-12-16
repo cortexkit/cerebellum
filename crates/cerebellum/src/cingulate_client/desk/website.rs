@@ -762,7 +762,22 @@ impl ConsentDesk {
             return Ok(false);
         }
         let observation = website.registered.get(&current.elicitation_id);
-        if answered_at.is_some_and(|at| at > now)
+        // A temporary grant whose acceptance reading is verified for this
+        // request runs on the elapsed clock alone, so its wall stamp may look
+        // later than this computer's wall clock (set back since the answer).
+        // Every other answer still needs a stamp no later than now.
+        let elapsed_verified = !selection.always
+            && observation.is_some_and(|observed| {
+                observed
+                    .before_request
+                    .verified_answer_end_ns(
+                        &settled,
+                        record.received_uptime_ns,
+                        record.answered_uptime_ms(),
+                    )
+                    .is_some()
+            });
+        if answered_at.is_some_and(|at| at > now && !elapsed_verified)
             || (answered_at.is_none()
                 && (selection.frozen || record.raw.get("answered_at_ms").is_some()))
             || (current.lifecycle.answered
@@ -800,7 +815,7 @@ impl ConsentDesk {
             Some(at) => at,
             None if selection.always => now,
             None => match observation.map(|observed| observed.before_request.wall_ms) {
-                Some(at) if at <= now => at,
+                Some(at) if at <= now || elapsed_verified => at,
                 _ => return Ok(false),
             },
         };
@@ -816,13 +831,16 @@ impl ConsentDesk {
             None
         } else {
             observation.and_then(|observed| {
-                observed
-                    .before_request
-                    .deadline(&settled, start, record.answered_uptime_ms())
+                observed.before_request.deadline(
+                    &settled,
+                    record.received_uptime_ns,
+                    start,
+                    record.answered_uptime_ms(),
+                )
             })
         };
-        // The elapsed reading can end the window before 30 wall minutes after
-        // the answer. The row shows the deadline the store will enforce.
+        // The row shows the elapsed deadline as a wall time at settlement.
+        // Only the elapsed deadline decides whether it is live.
         let expiry = deadline
             .as_ref()
             .map_or(expiry, |deadline| Some(deadline.wall_ms()));
@@ -912,8 +930,10 @@ impl ConsentDesk {
         }
         let observed = website.registered.remove(&current.elicitation_id);
         let now = store.now_ms();
-        if !selection.always && (deadline.is_none() || expiry.is_some_and(|expiry| expiry <= now)) {
+        if !selection.always && deadline.is_none() {
             // The answer is consumed but its timed permission already ended.
+            // The wall clock can't end it: the store checks the elapsed
+            // deadline before and after its save.
             if self.note_website_effect(&current, WebsiteEffect::NotApplied) {
                 let _ = self.save_with_website(&website);
             }

@@ -30,7 +30,7 @@ fn describe(row: &AgentGrant) -> Value {
 }
 
 pub(crate) fn listing(store: &AgentGrants, agent: &str) -> Value {
-    match store.live_rows(Some(agent), store.now_ms()) {
+    match store.shown_rows(Some(agent), store.now_ms()) {
         Ok(rows) => {
             json!({"grants":rows.iter().filter(|row| row.browser_target == Some(BrowserTarget::AgentProfile)).map(describe).collect::<Vec<_>>(),"store":{"state":"loaded"}})
         }

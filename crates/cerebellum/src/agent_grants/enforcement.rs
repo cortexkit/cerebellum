@@ -162,7 +162,7 @@ impl GrantUseState {
         let issuance = state.websites.issuance(row);
         (!row.temporary_website() || issuance.is_some())
             && self.same_issuance(issuance)
-            && row.is_usable(now, self.store.machine_uuid.as_deref())
+            && self.store.usable_row(row, now)
     }
 }
 
@@ -186,7 +186,7 @@ impl GrantUse {
                 let mut state = lock(&store.state);
                 let now = store.now_ms();
                 if self.inner.issuance.is_some() {
-                    state.websites.refresh(store, now);
+                    state.websites.refresh(store);
                 }
                 state.stored.as_ref().ok().and_then(|stored| {
                     stored
@@ -211,7 +211,7 @@ impl GrantUse {
             let mut state = lock(&store.state);
             let now = store.now_ms();
             if self.inner.issuance.is_some() {
-                state.websites.refresh(store, now);
+                state.websites.refresh(store);
             }
             let Ok(stored) = state.stored.as_ref() else {
                 return false;
@@ -229,24 +229,27 @@ impl GrantUse {
             if !is_live() {
                 return;
             }
-            // Keep the existing recheck while an action is active. The wall
-            // expiry only schedules the wake; is_live checks the suspend-
-            // inclusive deadline as well, even when wall time stands still.
-            let expires = lock(&self.inner.store.state)
-                .stored
-                .as_ref()
-                .ok()
-                .and_then(|state| {
-                    state
-                        .grants
-                        .iter()
-                        .find(|row| {
-                            row.id == self.inner.row.id && row.holder == self.inner.row.holder
-                        })
-                        .and_then(|row| row.expires_at_ms)
-                });
-            let remaining =
-                expires.map_or(1000, |end| end.saturating_sub(self.inner.store.now_ms()));
+            // Keep the existing recheck while an action is active. A temporary
+            // website use wakes when its elapsed lease ends, so a wall clock
+            // set forward can neither end it early nor make this loop spin.
+            // Other uses wake at their row's wall expiry.
+            let remaining = match &self.inner.issuance {
+                Some(deadline) => self.inner.store.website_remaining_ms(deadline),
+                None => lock(&self.inner.store.state)
+                    .stored
+                    .as_ref()
+                    .ok()
+                    .and_then(|state| {
+                        state
+                            .grants
+                            .iter()
+                            .find(|row| {
+                                row.id == self.inner.row.id && row.holder == self.inner.row.holder
+                            })
+                            .and_then(|row| row.expires_at_ms)
+                    })
+                    .map_or(1000, |end| end.saturating_sub(self.inner.store.now_ms())),
+            };
             tokio::select! {
                 _ = changed.changed() => {},
                 _ = async { match clock_changed.as_mut() { Some(clock) => { let _ = clock.changed().await; }, None => std::future::pending().await } } => {},

@@ -1,0 +1,133 @@
+//! The Your Chrome reader runs a temporary website permission only on the
+//! elapsed clock: 30 minutes from this computer's acceptance of the answer,
+//! bounded by the reply's arrival, never shortened or ended by wall time.
+
+use super::*;
+
+/// An answer stamped `stamp` on the wall clock and accepted at elapsed `accepted`.
+fn accepted_at(id: &str, choice: &str, stamp: u64, accepted: u64) -> Value {
+    let mut record = answer(id, choice, Some(stamp));
+    record["answered_uptime_ms"] = json!(accepted);
+    record
+}
+
+#[tokio::test]
+async fn a_chrome_lease_survives_large_wall_jumps_before_receipt_and_during_use() {
+    let stamp = T + MINUTE;
+    for (receipt_wall, use_wall) in [
+        (stamp + 9 * 60 * MINUTE, stamp - 100 * MINUTE),
+        (stamp - 100 * MINUTE, stamp + 9 * 60 * MINUTE),
+    ] {
+        for choice in [SITE, PUBLIC] {
+            let case = format!("{choice}: receipt wall {receipt_wall}, use wall {use_wall}");
+            let (store, clock, uptime) = elapsed_store();
+            let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[choice]);
+            let fixture = detach_offers(&store, &[card], None).await;
+            fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+            // Accepted at elapsed minute 2; the reply arrives at minute 3,
+            // after the wall clock jumped.
+            uptime.advance_ms(MINUTE);
+            let approved = accepted_at("el_timed", choice, stamp, 2 * MINUTE);
+            uptime.advance_ms(MINUTE);
+            clock.set_ms_for_test(receipt_wall);
+            drain(&fixture, vec![approved]).await;
+            let [row] = rows(&store).try_into().unwrap();
+            assert_eq!(row.granted_at_ms, stamp, "{case}");
+            let label = row.expires_at_ms.unwrap();
+            assert!(
+                label > stamp && label <= stamp + 30 * MINUTE,
+                "{case}: {label}"
+            );
+
+            let tab = fixture.claim(1).await;
+            clock.set_ms_for_test(use_wall);
+            let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(snapshot["outcome"], "ok", "{case}: {snapshot}");
+            assert!(cards.is_empty(), "{case}");
+            // It ends at elapsed minute 32, excluded: one millisecond before,
+            // typing still works.
+            uptime.advance_ms(29 * MINUTE - 1);
+            let typed = fixture
+                .call(1, type_message(&tab, &snapshot), "deny")
+                .await
+                .0;
+            assert_eq!(typed["outcome"], "ok", "{case}: {typed}");
+            uptime.advance_ms(1);
+            let inputs = fixture.state.lock().unwrap().inputs.len();
+            let (refused, _) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(refused["reason"], "consent_declined", "{case}: {refused}");
+            let (typed, _) = fixture.call(1, type_message(&tab, &snapshot), "deny").await;
+            assert_eq!(typed["input_dispatched"], false, "{case}: {typed}");
+            assert_eq!(fixture.state.lock().unwrap().inputs.len(), inputs, "{case}");
+            assert!(rows(&store).is_empty(), "{case}");
+        }
+    }
+}
+
+/// An Always answer has no elapsed lease, so a wall stamp later than this
+/// computer's wall clock still refuses it.
+#[tokio::test]
+async fn a_chrome_always_answer_stamped_in_the_future_still_grants_nothing() {
+    let (store, _, uptime) = elapsed_store();
+    let card = saved_card("el_always", ORIGIN, WebsiteAccessOffer::Edit, &[ALWAYS]);
+    let fixture = detach_offers(&store, &[card], None).await;
+    uptime.advance_ms(MINUTE);
+    let approved = accepted_at("el_always", ALWAYS, T + 60 * MINUTE, 2 * MINUTE);
+    drain(&fixture, vec![approved]).await;
+    assert!(rows(&store).is_empty());
+}
+
+/// The arrival bound is read when the feed page carrying the answer arrives,
+/// not when the answer is applied after the rest of the walk. An acceptance
+/// reported after that page arrived is refused even though it precedes the
+/// application.
+#[tokio::test]
+async fn a_chrome_acceptance_after_its_feed_page_arrived_is_refused() {
+    for (delay_after_arrival, granted) in [(0, true), (MINUTE / 2, false)] {
+        let case = format!("accepted {delay_after_arrival} ms after arrival");
+        let (store, clock, uptime) = elapsed_store();
+        let script = ScriptedCingulate::new().accept_execution_reports();
+        let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
+        let fixture = detach_offers(&store, &[card], Some(&script)).await;
+        uptime.advance_ms(MINUTE);
+        clock.advance_ms(MINUTE);
+        // The first page arrives at elapsed minute 2.
+        let arrival = uptime.now_ms();
+        let approved = accepted_at("el_timed", SITE, T + MINUTE, arrival + delay_after_arrival);
+        let (called, started) = tokio::sync::oneshot::channel();
+        let (send_page, page) = tokio::sync::oneshot::channel();
+        script
+            .then(
+                wire::CONSENT_ANSWERS,
+                Reply::Result(json!({"records":[approved],"cursor":1,"continuation":1})),
+            )
+            .then(
+                wire::CONSENT_ANSWERS,
+                Reply::Controlled {
+                    called,
+                    reply: page,
+                },
+            )
+            .then(wire::CONSENT_ACK, Reply::Result(json!({"ok":true})));
+        let second_page = async {
+            started.await.unwrap();
+            // A minute passes before the rest of the walk arrives and the
+            // answer is applied.
+            uptime.advance_ms(MINUTE);
+            clock.advance_ms(MINUTE);
+            send_page.send(json!({"records":[],"cursor":2})).unwrap();
+        };
+        tokio::join!(
+            crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1),
+            second_page
+        );
+        assert_eq!(rows(&store).len(), usize::from(granted), "{case}");
+        if !granted {
+            assert_eq!(
+                effect(&fixture, "el_timed"),
+                Some(WebsiteEffect::NotApplied),
+                "{case}"
+            );
+        }
+    }
+}
