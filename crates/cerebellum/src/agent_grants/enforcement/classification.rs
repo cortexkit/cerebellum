@@ -201,6 +201,7 @@ pub(in crate::agent_grants) fn prepare(
         .filter_map(|waiting| {
             let pending = waiting.upgrade()?;
             let predecessor = pending.read.row();
+            // An answer for a different scope is a separate grant, not a replacement for this read.
             if pending.cancel.is_cancelled()
                 || !std::ptr::eq(store, pending.read.predecessor.inner.store.as_ref())
                 || pending.read.successor.get().is_some()
