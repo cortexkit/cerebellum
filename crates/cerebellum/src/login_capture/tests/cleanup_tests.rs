@@ -1,0 +1,579 @@
+//! The checked cleanup of the capture directory, on real private directories
+//! under `/tmp` with scripted journal, process and lock evidence. Nothing
+//! here reads the running system's processes or starts a browser.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
+
+use super::super::cleanup::{self, Kept, MAX_CLEANUP_ENTRIES, PREVIOUS_SIGN_IN_MAY_BE_OPEN};
+use super::super::test_support::{
+    unused_profile_evidence, FakeEvidence, FakeLauncher, PrivateTree as Tree, Recorded, MARKER,
+};
+use super::*;
+
+/// The attempt id a capture records for [`STALE_PROFILE`].
+const STALE_ATTEMPT: &str = "capture-18f3a2b4c5d6e7f8-1a2b-3";
+
+/// A module on the real file system rooted at `tree`, with the fakes.
+fn host_fixture(tree: &Tree) -> Fixture {
+    let root = tree.root.clone();
+    fixture_with(move |env| {
+        env.fs = Arc::new(HostFs);
+        env.root = Some(root);
+    })
+}
+
+fn set_use(fixture: &Fixture, evidence: Option<ProfileEvidence>) {
+    *fixture.evidence.profile_use.lock().unwrap() = evidence;
+}
+
+fn set_recorded(fixture: &Fixture, ids: &[&str]) {
+    *fixture.evidence.recorded.lock().unwrap() =
+        Recorded::Only(ids.iter().map(|id| id.to_string()).collect());
+}
+
+fn use_reads(fixture: &Fixture) -> Vec<PathBuf> {
+    fixture.evidence.use_reads.lock().unwrap().clone()
+}
+
+fn journal_queries(fixture: &Fixture) -> usize {
+    fixture.evidence.journal_queries.lock().unwrap().len()
+}
+
+fn browser_uses_it() -> ProfileEvidence {
+    ProfileEvidence {
+        processes: ProcessReading::NamedBy { pid: 4242 },
+        singleton_lock: SingletonLockReading::LiveBrowser { pid: 4242 },
+    }
+}
+
+fn residue_reply(path: &Path) -> Value {
+    json!({
+        "outcome": "capture_residue_present",
+        "path": path.display().to_string(),
+        "remedy": PREVIOUS_SIGN_IN_MAY_BE_OPEN,
+    })
+}
+
+/// A recorded profile a browser still uses outlives the startup cleanup and
+/// the next sign-in's cleanup, and that sign-in starts no browser. Once the
+/// evidence shows no browser uses it, the next sign-in removes exactly that
+/// profile and goes ahead.
+#[tokio::test]
+async fn an_in_use_profile_survives_both_cleanups_until_its_browser_is_gone() {
+    let tree = Tree::new();
+    let stale = tree.profile(STALE_PROFILE);
+    // Spelled like a profile, but outside the capture root.
+    let outside = Tree::directory(&tree.base.join(STALE_PROFILE));
+    let fixture = host_fixture(&tree);
+    set_recorded(&fixture, &[STALE_ATTEMPT]);
+    set_use(&fixture, Some(browser_uses_it()));
+
+    fixture.module.sweep_at_startup();
+    assert!(
+        stale.join(MARKER).exists(),
+        "the startup cleanup deleted a profile a browser uses"
+    );
+
+    let (outcome, question) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply, residue_reply(&stale));
+    assert!(question.is_none(), "the person was asked anyway");
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 0);
+    assert!(stale.join(MARKER).exists());
+    assert_eq!(use_reads(&fixture), vec![stale.clone(), stale.clone()]);
+
+    set_use(&fixture, Some(unused_profile_evidence()));
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 1);
+    assert!(!stale.exists());
+    assert!(outside.join(MARKER).exists());
+    // The capture removed its own profile too, so the root is empty.
+    assert_eq!(tree.entries(), Vec::<PathBuf>::new());
+}
+
+/// A private directory with a profile name but no matching launch intent
+/// is kept even when no browser uses it, and its process evidence is not
+/// even read. With the intent recorded, the same directory is removed.
+#[tokio::test]
+async fn a_correctly_named_profile_without_its_intent_is_kept() {
+    let tree = Tree::new();
+    let stale = tree.profile(STALE_PROFILE);
+    let fixture = host_fixture(&tree);
+    set_recorded(&fixture, &["capture-18f3a2b4c5d6e7f8-1a2b-4"]);
+
+    fixture.module.sweep_at_startup();
+    assert!(stale.join(MARKER).exists());
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply, residue_reply(&stale));
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 0);
+    assert_eq!(use_reads(&fixture), Vec::<PathBuf>::new());
+    assert_eq!(
+        *fixture.evidence.journal_queries.lock().unwrap(),
+        vec![BTreeMap::from([(STALE_ATTEMPT.to_string(), stale.clone())]); 2]
+    );
+
+    set_recorded(&fixture, &[STALE_ATTEMPT]);
+    fixture.module.sweep_at_startup();
+    assert!(!stale.exists());
+}
+
+/// Without published evidence (before the launch service exists) nothing
+/// left over can be proved removable.
+#[test]
+fn no_published_evidence_keeps_everything() {
+    let tree = Tree::new();
+    let stale = tree.profile(STALE_PROFILE);
+    let template = fixture();
+    let module = CaptureModule::new(CaptureEnv {
+        fs: Arc::new(HostFs),
+        root: Some(tree.root.clone()),
+        ..template.module.env.clone()
+    });
+    module.sweep_at_startup();
+    assert!(stale.join(MARKER).exists());
+}
+
+/// Evidence that is unread, incomplete, or names a browser keeps a
+/// recorded profile and stops the sign-in before any browser starts.
+#[tokio::test]
+async fn unknown_or_partial_process_evidence_keeps_the_profile() {
+    let readings = [
+        None,
+        Some(ProfileEvidence {
+            processes: ProcessReading::Unreadable,
+            singleton_lock: SingletonLockReading::Absent,
+        }),
+        Some(ProfileEvidence {
+            processes: ProcessReading::NamedBy { pid: 7 },
+            singleton_lock: SingletonLockReading::Absent,
+        }),
+        Some(ProfileEvidence {
+            processes: ProcessReading::NoneNamesDirectory { examined: 3 },
+            singleton_lock: SingletonLockReading::LiveBrowser { pid: 7 },
+        }),
+        Some(ProfileEvidence {
+            processes: ProcessReading::NoneNamesDirectory { examined: 3 },
+            singleton_lock: SingletonLockReading::OtherHost,
+        }),
+        Some(ProfileEvidence {
+            processes: ProcessReading::NoneNamesDirectory { examined: 3 },
+            singleton_lock: SingletonLockReading::Unreadable,
+        }),
+    ];
+    for reading in readings {
+        let tree = Tree::new();
+        let stale = tree.profile(STALE_PROFILE);
+        let fixture = host_fixture(&tree);
+        set_use(&fixture, reading.clone());
+        fixture.module.sweep_at_startup();
+        assert!(stale.join(MARKER).exists(), "{reading:?}");
+        let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+        assert_eq!(outcome.reply, residue_reply(&stale), "{reading:?}");
+        assert_eq!(fixture.launcher.launches.load(SeqCst), 0, "{reading:?}");
+        assert!(stale.join(MARKER).exists(), "{reading:?}");
+    }
+}
+
+/// Only a private directory of this user's with a profile name, directly
+/// inside a private capture root, is looked up at all: nothing else reaches
+/// the journal or the process table, and nothing else is deleted.
+#[tokio::test]
+async fn entries_not_shaped_like_a_profile_are_kept_unread() {
+    let tree = Tree::new();
+    let victim = Tree::directory(&tree.base.join("victim"));
+    let link = tree.root.join(STALE_PROFILE);
+    symlink(&victim, &link).unwrap();
+    let misnamed = tree.profile("profile-stale");
+    let shared = tree.profile("profile-18f3a2b4c5d6e7f8-1a2b-4");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let file = tree.root.join("profile-18f3a2b4c5d6e7f8-1a2b-5");
+    std::fs::write(&file, b"synthetic").unwrap();
+    let fixture = host_fixture(&tree);
+
+    fixture.module.sweep_at_startup();
+    assert_eq!(journal_queries(&fixture), 0);
+    assert_eq!(use_reads(&fixture), Vec::<PathBuf>::new());
+    assert!(victim.join(MARKER).exists());
+    let mut kept = vec![link, misnamed, shared, file];
+    kept.sort();
+    assert_eq!(tree.entries(), kept);
+
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "capture_residue_present");
+    assert!(kept
+        .iter()
+        .any(|path| outcome.reply["path"] == path.display().to_string()));
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 0);
+    assert_eq!(journal_queries(&fixture), 0);
+    assert!(victim.join(MARKER).exists());
+}
+
+/// A capture root that is a symbolic link, or that others may open, proves
+/// nothing about what is inside it.
+#[tokio::test]
+async fn an_unproven_capture_root_keeps_everything() {
+    for symlinked in [true, false] {
+        let tree = Tree::new();
+        let stale = tree.profile(STALE_PROFILE);
+        let root = if symlinked {
+            let link = tree.base.join("linked-root");
+            symlink(&tree.root, &link).unwrap();
+            link
+        } else {
+            std::fs::set_permissions(&tree.root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            tree.root.clone()
+        };
+        let fixture = fixture_with(|env| {
+            env.fs = Arc::new(HostFs);
+            env.root = Some(root.clone());
+        });
+        fixture.module.sweep_at_startup();
+        let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+        assert_eq!(
+            outcome.reply,
+            json!({
+                "outcome": "capture_residue_present",
+                "path": root.display().to_string(),
+                "remedy": PREVIOUS_SIGN_IN_MAY_BE_OPEN,
+                "reason": "capture_directory_unreadable",
+            }),
+            "symlinked root: {symlinked}"
+        );
+        assert!(stale.join(MARKER).exists());
+        assert_eq!(journal_queries(&fixture), 0);
+        assert_eq!(fixture.launcher.launches.load(SeqCst), 0);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Swap {
+    /// Another directory of the same name takes the profile's place.
+    Profile,
+    /// A symbolic link to a directory outside the root takes its place.
+    ProfileForLink,
+    /// Another directory takes the capture root's place.
+    Root,
+}
+
+/// An entry that changes between its checks and the deletion is kept, and
+/// nothing it now points at is deleted.
+#[test]
+fn a_swap_after_the_checks_keeps_everything() {
+    for swap in [Swap::Profile, Swap::ProfileForLink, Swap::Root] {
+        let tree = Tree::new();
+        let stale = tree.profile(STALE_PROFILE);
+        let moved_profile = tree.base.join("moved-profile");
+        let moved_root = tree.base.join("moved-root");
+        let victim = Tree::directory(&tree.base.join("victim"));
+        let fixture = host_fixture(&tree);
+        let swapped = Arc::new(AtomicBool::new(false));
+        let (root, once) = (tree.root.clone(), Arc::clone(&swapped));
+        let (target, victim_path) = (stale.clone(), victim.clone());
+        let (to_profile, to_root) = (moved_profile.clone(), moved_root.clone());
+        *fixture.evidence.during_use_read.lock().unwrap() = Some(Box::new(move |_| {
+            if once.swap(true, SeqCst) {
+                return;
+            }
+            match swap {
+                Swap::Profile => {
+                    std::fs::rename(&target, &to_profile).unwrap();
+                    Tree::directory(&target);
+                }
+                Swap::ProfileForLink => {
+                    std::fs::rename(&target, &to_profile).unwrap();
+                    symlink(&victim_path, &target).unwrap();
+                }
+                Swap::Root => {
+                    std::fs::rename(&root, &to_root).unwrap();
+                    cerebellum_core::private_fs::create_dir(&root).unwrap();
+                    Tree::directory(&target);
+                }
+            }
+        }));
+
+        fixture.module.sweep_at_startup();
+        assert!(swapped.load(SeqCst), "{swap:?}");
+        assert!(victim.join(MARKER).exists(), "{swap:?}");
+        match swap {
+            Swap::Profile => {
+                assert!(stale.join(MARKER).exists(), "{swap:?}");
+                assert!(moved_profile.join(MARKER).exists(), "{swap:?}");
+            }
+            Swap::ProfileForLink => {
+                assert!(std::fs::symlink_metadata(&stale)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert!(moved_profile.join(MARKER).exists(), "{swap:?}");
+            }
+            Swap::Root => {
+                assert!(stale.join(MARKER).exists(), "{swap:?}");
+                assert!(moved_root.join(STALE_PROFILE).join(MARKER).exists());
+            }
+        }
+    }
+}
+
+/// While a capture holds the slot, the startup cleanup leaves the directory
+/// alone: the capture runs the same cleanup itself.
+#[test]
+fn a_running_capture_keeps_the_startup_cleanup_away() {
+    let tree = Tree::new();
+    let stale = tree.profile(STALE_PROFILE);
+    let fixture = host_fixture(&tree);
+    let held = fixture.module.try_begin().expect("the capture slot");
+    fixture.module.sweep_at_startup();
+    assert!(stale.join(MARKER).exists());
+    assert_eq!(journal_queries(&fixture), 0);
+    drop(held);
+    fixture.module.sweep_at_startup();
+    assert!(!stale.exists());
+}
+
+/// A capture call dropped while its cleanup is still reading evidence keeps
+/// the capture slot until that cleanup ends: meanwhile no other capture
+/// starts and the startup cleanup stays away. Once it ends, captures go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_capture_keeps_the_slot_until_its_cleanup_ends() {
+    let tree = Tree::new();
+    let stale = tree.profile(STALE_PROFILE);
+    let fixture = host_fixture(&tree);
+    let gate = Arc::new(BlockingGate::default());
+    let held = Arc::clone(&gate);
+    *fixture.evidence.during_use_read.lock().unwrap() = Some(Box::new(move |_| held.pass()));
+    let request = ollama();
+    {
+        let first = capture(&fixture, &request, allow());
+        tokio::pin!(first);
+        for _ in 0..5_000 {
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(first.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            if gate.entered() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+        assert!(gate.entered(), "the cleanup never reached the evidence");
+    }
+
+    let (outcome, question) = tokio::time::timeout(
+        Duration::from_secs(10),
+        capture(&fixture, &ollama(), allow()),
+    )
+    .await
+    .expect("a second capture waited on the first one's cleanup");
+    assert_eq!(outcome.reply["outcome"], "capture_in_progress");
+    assert!(question.is_none());
+    fixture.module.sweep_at_startup();
+    assert_eq!(use_reads(&fixture), vec![stale.clone()]);
+    assert!(stale.join(MARKER).exists());
+
+    gate.open();
+    let mut freed = false;
+    for _ in 0..2_000 {
+        if fixture.module.try_begin().is_some() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(freed, "the slot was never released");
+    assert!(!stale.exists(), "the held cleanup did not finish its work");
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+}
+
+/// One pass reads a bounded number of entries plus one witness and stops;
+/// the witness and everything after it are kept.
+#[test]
+fn one_cleanup_reads_a_bounded_number_of_entries() {
+    let tree = Tree::new();
+    for index in 0..MAX_CLEANUP_ENTRIES + 5 {
+        tree.profile(&format!("profile-a-b-{:x}", 0x100 + index));
+    }
+    let fixture = host_fixture(&tree);
+    fixture.module.sweep_at_startup();
+    assert_eq!(use_reads(&fixture).len(), MAX_CLEANUP_ENTRIES);
+    assert_eq!(tree.entries().len(), 5);
+
+    // The walk itself stops after the bound: an endless directory is read
+    // only that far.
+    let pulled = AtomicUsize::new(0);
+    let endless = std::iter::repeat_with(|| {
+        pulled.fetch_add(1, SeqCst);
+        Ok(PathBuf::from("/synthetic/entry"))
+    });
+    let sample = first_entries(endless, MAX_CLEANUP_ENTRIES + 1).unwrap();
+    assert_eq!(sample.len(), MAX_CLEANUP_ENTRIES + 1);
+    assert_eq!(pulled.load(SeqCst), MAX_CLEANUP_ENTRIES + 1);
+}
+
+/// The report never grows past the bound plus the witness.
+#[test]
+fn a_report_holds_at_most_the_bound_and_one_witness() {
+    let tree = Tree::new();
+    for index in 0..MAX_CLEANUP_ENTRIES + 5 {
+        tree.profile(&format!("profile-stale-{index}"));
+    }
+    let fixture = host_fixture(&tree);
+    let report = cleanup::checked_cleanup(&fixture.module.cleanup_inputs(), &tree.root);
+    assert_eq!(report.kept.len(), MAX_CLEANUP_ENTRIES + 1);
+    assert_eq!(
+        report
+            .kept
+            .iter()
+            .filter(|(_, kept)| *kept == Kept::NotExamined)
+            .count(),
+        1
+    );
+}
+
+/// A launcher that keeps the profile when its browser's close is unproven,
+/// as the automatic launch does.
+struct RetainingLauncher(Arc<FakeLauncher>);
+
+impl CaptureLauncher for RetainingLauncher {
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    fn preflight_capture(&self) -> Result<(), Value> {
+        Ok(())
+    }
+
+    fn launch_capture(
+        &self,
+        accepted: &AcceptedBindFacts,
+        launch_attempt_id: &str,
+        placement: &CapturePlacement,
+    ) -> Result<Box<dyn CaptureBrowser>, CaptureLaunchRefusal> {
+        self.0
+            .launch_capture(accepted, launch_attempt_id, placement)
+    }
+
+    fn scratch_on_unproven_cleanup(&self) -> CaptureScratch {
+        CaptureScratch::Retain
+    }
+}
+
+/// A browser whose close failed keeps its profile, and the next sign-in
+/// refuses while that browser may still run. Once the evidence shows it
+/// gone, the next sign-in removes that profile and goes ahead. The fake
+/// journal records nothing here: this process made the profile, which is
+/// its evidence.
+#[tokio::test]
+async fn a_failed_close_keeps_the_profile_until_the_browser_is_shown_gone() {
+    let tree = Tree::new();
+    let fixture = host_fixture(&tree);
+    set_recorded(&fixture, &[]);
+    fixture
+        .module
+        .set_launcher(Arc::new(RetainingLauncher(Arc::clone(&fixture.launcher))));
+    fixture.launcher.script.lock().unwrap().close_fails = true;
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_ne!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+    assert_eq!(fixture.vault.calls(), 0);
+    let retained = fixture.launcher.placements.lock().unwrap()[0]
+        .profile_directory()
+        .to_path_buf();
+    assert_eq!(tree.entries(), vec![retained.clone()]);
+
+    set_use(&fixture, Some(browser_uses_it()));
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply, residue_reply(&retained));
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 1);
+    assert!(retained.exists());
+
+    fixture.launcher.script.lock().unwrap().close_fails = false;
+    set_use(&fixture, Some(unused_profile_evidence()));
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+    assert_eq!(fixture.launcher.launches.load(SeqCst), 2);
+    assert_eq!(tree.entries(), Vec::<PathBuf>::new());
+}
+
+/// A profile this process made is its own evidence only in this process: a
+/// restarted module, with no intent in the journal, keeps it.
+#[tokio::test]
+async fn a_profile_made_before_a_restart_needs_its_intent() {
+    let tree = Tree::new();
+    let fixture = host_fixture(&tree);
+    set_recorded(&fixture, &[]);
+    fixture
+        .module
+        .set_launcher(Arc::new(RetainingLauncher(Arc::clone(&fixture.launcher))));
+    fixture.launcher.script.lock().unwrap().close_fails = true;
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_ne!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
+    let retained = tree.entries();
+    assert_eq!(retained.len(), 1);
+
+    let restarted = host_fixture(&tree);
+    set_recorded(&restarted, &[]);
+    restarted.module.sweep_at_startup();
+    assert_eq!(tree.entries(), retained);
+    assert_eq!(use_reads(&restarted), Vec::<PathBuf>::new());
+}
+
+/// Where captures cannot run, a capture is refused before the directory is
+/// looked at, and the startup cleanup reads and deletes nothing.
+#[tokio::test]
+async fn an_unsupported_platform_never_reads_or_deletes_the_directory() {
+    let tree = Tree::new();
+    let stale = tree.profile(STALE_PROFILE);
+    let unrelated = tree.root.join("unrelated-file");
+    std::fs::write(&unrelated, b"synthetic").unwrap();
+    let root = tree.root.clone();
+    let fixture = fixture_with(move |env| {
+        env.fs = Arc::new(HostFs);
+        env.root = Some(root);
+        env.platform_supported = false;
+    });
+    let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
+    assert_eq!(outcome.reply["outcome"], "capture_unsupported_on_platform");
+    fixture.module.sweep_at_startup();
+    assert!(stale.join(MARKER).exists());
+    assert!(unrelated.exists());
+    assert_eq!(journal_queries(&fixture), 0);
+    assert_eq!(use_reads(&fixture), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn profile_names_follow_the_capture_id() {
+    let id = new_capture_id();
+    assert_eq!(
+        cleanup::capture_id_of(&format!("profile-{id}")),
+        Some(id.as_str())
+    );
+    for name in [
+        "profile-stale",
+        "profile-a-b",
+        "profile-a-b-c-d",
+        "profile-A-b-c",
+        "profile-a--c",
+        "profile-a-b-g",
+        "cookies-a-b-c",
+    ] {
+        assert_eq!(cleanup::capture_id_of(name), None, "{name}");
+    }
+}
+
+#[test]
+fn the_fake_journal_answers_only_named_attempts() {
+    let evidence = FakeEvidence::default();
+    *evidence.recorded.lock().unwrap() = Recorded::Only(BTreeSet::from([STALE_ATTEMPT.into()]));
+    let candidates = BTreeMap::from([
+        (STALE_ATTEMPT.to_string(), PathBuf::from("/a")),
+        ("capture-1-2-3".to_string(), PathBuf::from("/b")),
+    ]);
+    assert_eq!(
+        evidence.recorded_captures(&candidates),
+        BTreeSet::from([STALE_ATTEMPT.to_string()])
+    );
+}

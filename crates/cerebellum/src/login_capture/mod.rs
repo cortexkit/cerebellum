@@ -40,8 +40,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod cleanup;
 mod scratch;
-use scratch::{capture_cleanup_remedy, delete_recording, ResidueCause, RETAINED_SCRATCH_REMEDY};
+use scratch::{capture_cleanup_remedy, ResidueCause, RETAINED_SCRATCH_REMEDY};
 
 use cerebellum_core::identity::AcceptedBindFacts;
 use serde_json::{json, Map, Value};
@@ -483,6 +484,37 @@ pub struct ResidueEntry {
     pub is_dir: bool,
 }
 
+/// What a file-system entry is, read without following a symbolic link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScratchKind {
+    Directory,
+    Symlink,
+    File,
+    Other,
+}
+
+/// The facts the checked cleanup reads about one entry before it may delete
+/// it, read without following a symbolic link. The device and inode let it
+/// tell whether the entry it checked is still the one at that path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScratchIdentity {
+    pub kind: ScratchKind,
+    /// Owned by the user this module runs as.
+    pub owned_by_this_user: bool,
+    /// No permission bits are set for the group or for other users.
+    pub private: bool,
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl ScratchIdentity {
+    /// A real directory of this user's that nobody else may open: what
+    /// this module creates for the capture root and for each profile.
+    fn is_private_directory(&self) -> bool {
+        self.kind == ScratchKind::Directory && self.owned_by_this_user && self.private
+    }
+}
+
 /// Every file-system effect of a capture.
 pub trait CaptureFs: Send + Sync {
     /// The launcher creates, pins and removes the profile through its registry.
@@ -501,6 +533,36 @@ pub trait CaptureFs: Send + Sync {
     /// one left behind).
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
+    /// Read `path`'s identity without following a symbolic link. A file
+    /// system that cannot answer keeps everything: the checked cleanup
+    /// deletes nothing it could not identify.
+    fn scratch_identity(&self, _path: &Path) -> io::Result<ScratchIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// At most `limit` entries of the capture root, in no particular order,
+    /// without reading past them. A missing root is empty.
+    fn scratch_entries(&self, root: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
+        Ok(self
+            .residue(root)?
+            .into_iter()
+            .take(limit)
+            .map(|entry| entry.path)
+            .collect())
+    }
+}
+
+/// Read-only evidence the checked cleanup needs about leftover capture
+/// directories. An answer that is not positive keeps the directory.
+pub trait ScratchEvidence: Send + Sync {
+    /// The launch attempt ids, among `candidates` (each `capture-<id>` with
+    /// the directory its intent must name), that a retained launch intent of
+    /// this module names exactly. Reads memory only, never the disk or the
+    /// process table; an unavailable journal names none.
+    fn recorded_captures(&self, candidates: &BTreeMap<String, PathBuf>) -> BTreeSet<String>;
+    /// Whether any browser uses `directory`, read from the running processes
+    /// and Chrome's own lock in it, as launch recovery reads them. `None`
+    /// when the readings are unavailable.
+    fn profile_use(&self, directory: &Path) -> Option<crate::launch_recovery::ProfileEvidence>;
 }
 
 /// Why a capture browser operation failed. Carries no page or cookie text.
@@ -917,6 +979,48 @@ impl CaptureFs for HostFs {
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_dir_all(path)
     }
+
+    #[cfg(unix)]
+    fn scratch_identity(&self, path: &Path) -> io::Result<ScratchIdentity> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path)?;
+        let file_type = metadata.file_type();
+        let kind = if file_type.is_symlink() {
+            ScratchKind::Symlink
+        } else if file_type.is_dir() {
+            ScratchKind::Directory
+        } else if file_type.is_file() {
+            ScratchKind::File
+        } else {
+            ScratchKind::Other
+        };
+        Ok(ScratchIdentity {
+            kind,
+            owned_by_this_user: metadata.uid() == rustix::process::geteuid().as_raw(),
+            private: metadata.mode() & 0o077 == 0,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    fn scratch_entries(&self, root: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
+        match std::fs::read_dir(root) {
+            Ok(entries) => {
+                first_entries(entries.map(|entry| entry.map(|entry| entry.path())), limit)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The first `limit` items of a directory walk, pulling no further. Any
+/// entry that could not be read fails the whole walk.
+fn first_entries(
+    entries: impl Iterator<Item = io::Result<PathBuf>>,
+    limit: usize,
+) -> io::Result<Vec<PathBuf>> {
+    entries.take(limit).collect()
 }
 
 fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -1001,6 +1105,14 @@ pub struct CaptureModule {
     /// Paths whose deletion failed, with the error kind. The residue refusal
     /// names the path from disk; this adds why the module could not remove it.
     failed_deletions: Mutex<BTreeMap<PathBuf, ResidueCause>>,
+    /// What the checked cleanup reads about leftover capture directories.
+    /// Set at startup from the launch service, whether or not a launcher is
+    /// published; until then nothing left over can be proved removable.
+    scratch_evidence: Mutex<Option<Arc<dyn ScratchEvidence>>>,
+    /// Profile directories this process created, with their identity right
+    /// after creation. Ownership evidence for this process only: a capture
+    /// that stopped before its launch intent was written has no other.
+    created_profiles: Arc<Mutex<BTreeMap<PathBuf, ScratchIdentity>>>,
     #[cfg(test)]
     journal_finalization: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
@@ -1097,6 +1209,8 @@ impl CaptureModule {
             vault: Mutex::new(None),
             in_progress: Arc::new(Mutex::new(false)),
             failed_deletions: Mutex::new(BTreeMap::new()),
+            scratch_evidence: Mutex::new(None),
+            created_profiles: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             journal_finalization: Mutex::new(None),
             #[cfg(test)]
@@ -1136,6 +1250,48 @@ impl CaptureModule {
     #[cfg(test)]
     pub(crate) fn is_detached(&self) -> bool {
         self.detached.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Publish what the checked cleanup reads about leftover capture
+    /// directories: the launch journal's capture intents, and the process and
+    /// lock readings launch recovery uses.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "only the macOS and Linux launch service publishes this evidence"
+        )
+    )]
+    pub(crate) fn set_scratch_evidence(&self, evidence: Arc<dyn ScratchEvidence>) {
+        *self
+            .scratch_evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(evidence);
+    }
+
+    /// Remember a profile directory this process just created, with its
+    /// identity, as ownership evidence for this process's own cleanup.
+    fn remember_created(&self, directory: &Path) {
+        if let Ok(identity) = self.env.fs.scratch_identity(directory) {
+            self.created_profiles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(directory.to_path_buf(), identity);
+        }
+    }
+
+    /// Everything one checked cleanup run needs, owned, so it can run on the
+    /// blocking pool.
+    fn cleanup_inputs(&self) -> cleanup::Inputs {
+        cleanup::Inputs {
+            fs: Arc::clone(&self.env.fs),
+            evidence: self
+                .scratch_evidence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            created: Arc::clone(&self.created_profiles),
+        }
     }
 
     /// Publish the launcher. Set after startup recovery, so a capture never
@@ -1183,35 +1339,31 @@ impl CaptureModule {
         Some(InProgress(Arc::clone(&self.in_progress)))
     }
 
-    /// Delete everything left in the capture root. Run once at module startup,
-    /// after launch recovery has terminated any capture browser an earlier
-    /// module process left running, so nothing there is in use: what is left
-    /// is a throwaway profile a crashed capture never deleted, or a cookie
-    /// file from a build that still wrote one.
+    /// Clean the capture root once at module startup.
     ///
-    /// A deletion that fails is recorded, and the next capture refuses with
-    /// `capture_residue_present`: the module logs nothing, so that refusal is
-    /// the report.
+    /// This is the checked cleanup each new sign-in also runs (see
+    /// [`cleanup`]): it deletes only a profile directory the launch journal
+    /// records this module making, when no browser uses it, and keeps
+    /// everything else for the next capture to refuse on. It takes the
+    /// capture slot first; a capture already holding it runs the same
+    /// cleanup itself, so this one then leaves the directory alone. Blocking:
+    /// it reads the process table.
+    ///
+    /// Where captures cannot run (`platform_supported` false) nothing can
+    /// have made a profile, so nothing there is read or deleted.
     pub fn sweep_at_startup(&self) {
-        if self.env.fs.registry_manages_profile() {
-            // A directory may still be held by a different supervisor. Only
-            // coordinated journal recovery can dispose of it.
+        if self.env.fs.registry_manages_profile() || !self.env.platform_supported {
+            // A registry-managed directory may still be held by a different
+            // supervisor; only coordinated journal recovery can dispose of it.
             return;
         }
         let Some(root) = self.env.root.clone() else {
             return;
         };
-        let Ok(residue) = self.env.fs.residue(&root) else {
+        let Some(_slot) = self.try_begin() else {
             return;
         };
-        for entry in residue {
-            delete_recording(
-                &self.env.fs,
-                &self.failed_deletions,
-                &entry.path,
-                entry.is_dir,
-            );
-        }
+        cleanup::checked_cleanup(&self.cleanup_inputs(), &root);
     }
 
     /// Run one capture to its end. The throwaway profile is deleted before
@@ -1337,15 +1489,51 @@ impl CaptureModule {
                 json!({"reason": "temporary_directory_unresolved", "remedy": "run the module with a usable per-user temporary directory"}),
             );
         };
-        let Some(_custody) = self.try_begin() else {
+        let Some(custody) = self.try_begin() else {
             return record.refused(
                 "capture_in_progress",
                 json!({"remedy": "wait for the running capture to finish, then retry"}),
             );
         };
-        if let Some(refusal) = self.residue_refusal(&root) {
-            return record.refused("capture_residue_present", refusal);
-        }
+        // The capture slot is held from here until this call returns,
+        // through the launch and the disposal.
+        let _custody = if self.env.fs.registry_manages_profile() {
+            if let Some(refusal) = self.residue_refusal(&root) {
+                return record.refused("capture_residue_present", refusal);
+            }
+            custody
+        } else {
+            // Inside the capture slot and before any browser starts, so the
+            // only browsers the evidence can find are ones this capture did
+            // not start. The process table read blocks, so it runs on the
+            // blocking pool. The slot moves into that work and comes back
+            // with its report: if this call is dropped while the cleanup
+            // runs, the slot stays held until the cleanup has finished.
+            let (inputs, cleanup_root) = (self.cleanup_inputs(), root.clone());
+            let cleaned = tokio::task::spawn_blocking(move || {
+                let report = cleanup::checked_cleanup(&inputs, &cleanup_root);
+                (custody, report)
+            })
+            .await;
+            let (custody, refusal) = match cleaned {
+                Ok((custody, report)) => (custody, report.refusal()),
+                // A cleanup that did not finish proved nothing; the slot
+                // was released when its work ended.
+                Err(_) => {
+                    return record.refused(
+                        "capture_residue_present",
+                        json!({
+                            "path": root.display().to_string(),
+                            "remedy": cleanup::PREVIOUS_SIGN_IN_MAY_BE_OPEN,
+                        }),
+                    )
+                }
+            };
+            if let Some(refusal) = refusal {
+                return record.refused("capture_residue_present", refusal);
+            }
+            custody
+        };
 
         if (call.cancelled)() {
             return record.ended("cancelled", None);
@@ -1526,7 +1714,9 @@ impl CaptureModule {
                 json!({"stage": "profile_directory", "remedy": "check the capture directory, then retry"}),
             );
         }
-
+        if !registry_manages_profile {
+            self.remember_created(&placement.profile_directory);
+        }
         let accepted = call.accepted.clone();
         let launch_placement = placement.clone();
         if consent_desk.begin_execution(&consent_ref).is_err() {

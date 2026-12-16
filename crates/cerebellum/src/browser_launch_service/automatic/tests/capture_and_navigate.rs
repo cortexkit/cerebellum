@@ -631,9 +631,15 @@ async fn capture_disposal_depends_on_proof_not_stage_or_cancellation() {
                 reply.reply,
                 json!({"outcome": "capture_launch_failed", "stage": expected_stage, "remedy": remedy})
             );
+            // Whether the browser is gone cannot be read, so the next
+            // capture's cleanup keeps the directory and refuses.
+            *fixture.evidence.profile_use.lock().unwrap() = None;
             let retry = run_approved_for_launch_test(&fixture.module, &facts, || false).await;
             assert_eq!(retry.reply["outcome"], "capture_residue_present");
-            assert_eq!(retry.reply["remedy"], remedy);
+            assert_eq!(
+                retry.reply["remedy"],
+                "The previous sign-in may still be open. Close its Chrome window before trying again."
+            );
             assert_eq!(fixture.fs.profile_delete_attempts.load(SeqCst), 0);
         }
     }

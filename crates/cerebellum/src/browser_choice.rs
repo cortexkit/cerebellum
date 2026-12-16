@@ -45,7 +45,16 @@ pub(super) fn publish_startup(planes: &Planes, timing: BrowserTiming, real_modul
         all(windows, windows_agent_browser_reviewed)
     ))]
     publish_startup_with(planes, timing, real_module, |config, journal, registry| {
-        ProductionLaunchService::open_publishing(config, journal, registry);
+        let service = ProductionLaunchService::open_publishing(config, journal, registry);
+        // With the agent browser off there is no launcher, but the capture
+        // directory's cleanup still reads this recovery's journal and
+        // path-free process evidence.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        planes
+            .capture
+            .set_scratch_evidence(service.capture_scratch_evidence());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        drop(service);
     });
     #[cfg(not(any(
         target_os = "macos",
@@ -392,6 +401,7 @@ impl BrowserConstruction {
                 #[cfg(test)]
                 hooks: self.automatic_hooks.clone(),
             });
+            capture.set_scratch_evidence(service.capture_scratch_evidence());
             capture.set_launcher(chosen.clone());
             chosen as Arc<dyn BrowserSessionLauncher>
         });

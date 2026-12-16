@@ -17,8 +17,19 @@ use super::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
 use super::{
     BackupExclusion, CaptureBrowser, CaptureDriveError, CaptureEnv, CaptureFs,
     CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CapturePlacement, CapturePresentError,
-    CookieHeader, CookieHeaderError, ResidueEntry, SessionProbe, ToolError,
+    CookieHeader, CookieHeaderError, ResidueEntry, ScratchEvidence, ScratchIdentity, ScratchKind,
+    SessionProbe, ToolError,
 };
+use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
+
+/// Evidence that no browser uses a directory: every process read, none
+/// names it, and Chrome's lock is absent.
+pub(crate) fn unused_profile_evidence() -> ProfileEvidence {
+    ProfileEvidence {
+        processes: ProcessReading::NoneNamesDirectory { examined: 1 },
+        singleton_lock: SingletonLockReading::Absent,
+    }
+}
 
 /// What one scripted verification load reports.
 #[derive(Clone, Debug)]
@@ -249,6 +260,26 @@ impl CaptureFs for FakeFs {
         self.events.push("profile_deleted");
         Ok(())
     }
+
+    /// Every planted entry reads as this user's private entry; a test that
+    /// needs another owner, a symbolic link or a swap uses real directories.
+    fn scratch_identity(&self, path: &Path) -> io::Result<ScratchIdentity> {
+        use std::hash::{Hash, Hasher};
+        let kind = match self.entries.lock().unwrap().get(path) {
+            Some(FakeEntry::Dir) => ScratchKind::Directory,
+            Some(FakeEntry::File(_)) => ScratchKind::File,
+            None => return Err(io::ErrorKind::NotFound.into()),
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        Ok(ScratchIdentity {
+            kind,
+            owned_by_this_user: true,
+            private: true,
+            device: 1,
+            inode: hasher.finish(),
+        })
+    }
 }
 
 pub(crate) struct FakeExclusion {
@@ -469,6 +500,77 @@ pub(crate) struct FakeLauncher {
     pub(crate) launch_gate: Mutex<Option<Arc<BlockingGate>>>,
 }
 
+/// Which candidates the fake journal says a retained capture intent names.
+#[derive(Clone, Debug)]
+pub(crate) enum Recorded {
+    /// Every candidate, as if each had its intent in the journal.
+    All,
+    /// Only these launch attempt ids.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "the tests that name attempts use Unix directories"
+        )
+    )]
+    Only(BTreeSet<String>),
+}
+
+/// The checked cleanup's evidence, scripted.
+pub(crate) struct FakeEvidence {
+    pub(crate) recorded: Mutex<Recorded>,
+    /// What every process and lock reading answers; `None` stands for
+    /// readings that could not be taken.
+    pub(crate) profile_use: Mutex<Option<ProfileEvidence>>,
+    /// Every set of candidates the journal was asked about, in order.
+    pub(crate) journal_queries: Mutex<Vec<BTreeMap<String, PathBuf>>>,
+    /// Every directory whose process and lock readings were taken, in order.
+    pub(crate) use_reads: Mutex<Vec<PathBuf>>,
+    /// Runs inside each process and lock reading, so a test can change the
+    /// directory between the checks and the deletion, or hold the reading.
+    pub(crate) during_use_read: Mutex<Option<EvidenceHook>>,
+}
+
+/// See [`FakeEvidence::during_use_read`].
+pub(crate) type EvidenceHook = Box<dyn Fn(&Path) + Send>;
+
+impl Default for FakeEvidence {
+    fn default() -> Self {
+        Self {
+            recorded: Mutex::new(Recorded::All),
+            profile_use: Mutex::new(Some(unused_profile_evidence())),
+            journal_queries: Mutex::new(Vec::new()),
+            use_reads: Mutex::new(Vec::new()),
+            during_use_read: Mutex::new(None),
+        }
+    }
+}
+
+impl ScratchEvidence for FakeEvidence {
+    fn recorded_captures(&self, candidates: &BTreeMap<String, PathBuf>) -> BTreeSet<String> {
+        self.journal_queries
+            .lock()
+            .unwrap()
+            .push(candidates.clone());
+        match &*self.recorded.lock().unwrap() {
+            Recorded::All => candidates.keys().cloned().collect(),
+            Recorded::Only(ids) => candidates
+                .keys()
+                .filter(|id| ids.contains(*id))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn profile_use(&self, directory: &Path) -> Option<ProfileEvidence> {
+        self.use_reads.lock().unwrap().push(directory.to_path_buf());
+        if let Some(hook) = self.during_use_read.lock().unwrap().as_ref() {
+            hook(directory);
+        }
+        self.profile_use.lock().unwrap().clone()
+    }
+}
+
 /// Holds a fake's blocking call until the test opens it, so the test can act
 /// while that call is in progress. A gate never opened lets the call go after
 /// thirty seconds, so a failing test cannot hang the runtime's shutdown.
@@ -683,6 +785,9 @@ pub(crate) struct Fixture {
     pub(crate) fs: Arc<FakeFs>,
     pub(crate) exclusion: Arc<FakeExclusion>,
     pub(crate) launcher: Arc<FakeLauncher>,
+    /// The cleanup's evidence. By default every candidate has its intent in
+    /// the journal and no browser uses anything.
+    pub(crate) evidence: Arc<FakeEvidence>,
     pub(crate) vault: Arc<FakeVault>,
     pub(crate) events: Events,
 }
@@ -764,6 +869,8 @@ fn fixture_configuring_launcher(
     };
     adjust(&mut env);
     let module = Arc::new(CaptureModule::new(env));
+    let evidence = Arc::new(FakeEvidence::default());
+    module.set_scratch_evidence(evidence.clone());
     if configure_launcher {
         module.set_launcher(launcher.clone());
     }
@@ -772,6 +879,7 @@ fn fixture_configuring_launcher(
         fs,
         exclusion,
         launcher,
+        evidence,
         vault,
         events,
     }
@@ -783,4 +891,83 @@ pub(crate) fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle.as_bytes())
+}
+
+/// A private directory under `/tmp` with a fresh random name, holding one
+/// capture root. Created exclusively, so an existing path is never adopted;
+/// on drop it removes its tree only if the directory at its path is still
+/// the one it created.
+#[cfg(unix)]
+pub(crate) struct PrivateTree {
+    pub(crate) base: PathBuf,
+    pub(crate) root: PathBuf,
+    identity: (u64, u64),
+}
+
+/// The marker file each synthetic directory holds.
+#[cfg(unix)]
+pub(crate) const MARKER: &str = "synthetic-marker";
+
+#[cfg(unix)]
+impl PrivateTree {
+    pub(crate) fn new() -> Self {
+        use std::os::unix::fs::MetadataExt;
+        for _ in 0..16 {
+            let mut random = [0_u8; 12];
+            getrandom::getrandom(&mut random).unwrap();
+            let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            let base = PathBuf::from(format!("/tmp/ck-capture-cleanup-{name}"));
+            match cerebellum_core::private_fs::create_dir(&base) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create {}: {error}", base.display()),
+            }
+            let metadata = std::fs::symlink_metadata(&base).unwrap();
+            let identity = (metadata.dev(), metadata.ino());
+            let base = base.canonicalize().unwrap();
+            let root = base.join(super::CAPTURE_ROOT_NAME);
+            cerebellum_core::private_fs::create_dir(&root).unwrap();
+            return Self {
+                base,
+                root,
+                identity,
+            };
+        }
+        panic!("no fresh name for a private test directory");
+    }
+
+    /// A private directory at `path` holding one marker file.
+    pub(crate) fn directory(path: &Path) -> PathBuf {
+        cerebellum_core::private_fs::create_dir(path).unwrap();
+        std::fs::write(path.join(MARKER), b"synthetic").unwrap();
+        path.to_path_buf()
+    }
+
+    /// A private directory named `name` in the capture root.
+    pub(crate) fn profile(&self, name: &str) -> PathBuf {
+        Self::directory(&self.root.join(name))
+    }
+
+    /// The capture root's entries, sorted.
+    pub(crate) fn entries(&self) -> Vec<PathBuf> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&self.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        entries
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateTree {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        let ours = std::fs::symlink_metadata(&self.base).is_ok_and(|metadata| {
+            metadata.file_type().is_dir() && (metadata.dev(), metadata.ino()) == self.identity
+        });
+        if ours {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
 }

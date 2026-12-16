@@ -1,5 +1,6 @@
 //! The capture owner keeps a temporary profile until the browser has closed.
 
+use super::cleanup::PREVIOUS_SIGN_IN_MAY_BE_OPEN;
 use super::*;
 
 /// What the throwaway profile's disposal found.
@@ -17,6 +18,10 @@ pub(super) enum ResidueCause {
 pub(super) const RETAINED_SCRATCH_REMEDY: &str = "the capture directory could not be proved safe to remove; leave it in place and ask an operator to check the browser launch";
 
 impl CaptureModule {
+    /// The residue refusal where the launcher's registry owns the profile.
+    /// Elsewhere the checked cleanup decides (see [`super::cleanup`]); the
+    /// fallback remedies here match it and never advise deleting an entry
+    /// whose owner may still be running.
     pub(super) fn residue_refusal(&self, root: &Path) -> Option<Value> {
         let residue = match self.env.fs.residue(root) {
             Ok(residue) => residue,
@@ -30,7 +35,7 @@ impl CaptureModule {
                 return Some(json!({
                     "path": root.display().to_string(),
                     "reason": "capture_directory_unreadable",
-                    "remedy": if unproven_cleanup { RETAINED_SCRATCH_REMEDY.to_owned() } else { capture_cleanup_remedy(self.env.fs.registry_manages_profile(), || format!("make {} readable or remove it, then retry", root.display())) },
+                    "remedy": if unproven_cleanup { RETAINED_SCRATCH_REMEDY.to_owned() } else { capture_cleanup_remedy(self.env.fs.registry_manages_profile(), || PREVIOUS_SIGN_IN_MAY_BE_OPEN.to_owned()) },
                 }));
             }
         };
@@ -44,7 +49,7 @@ impl CaptureModule {
             .cloned();
         let mut refusal = json!({
             "path": path,
-            "remedy": capture_cleanup_remedy(self.env.fs.registry_manages_profile(), || format!("remove {path}, then retry the capture")),
+            "remedy": capture_cleanup_remedy(self.env.fs.registry_manages_profile(), || PREVIOUS_SIGN_IN_MAY_BE_OPEN.to_owned()),
         });
         match failure {
             Some(ResidueCause::DeletionFailed(failure)) => {
@@ -107,6 +112,12 @@ impl CaptureModule {
             &placement.profile_directory,
             true,
         );
+        if deleted {
+            self.created_profiles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&placement.profile_directory);
+        }
         Disposal {
             deleted,
             retained: false,
