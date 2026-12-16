@@ -27,6 +27,7 @@ use crate::browser_standing_grants::{StandingBrowserGrant, StandingSubject};
 
 mod app_approval_exceptions;
 use app_approval_exceptions::AppApprovalExceptions;
+pub(crate) use app_approval_exceptions::APP_APPROVAL_EXCEPTIONS_FORMAT;
 
 pub const AGENT_GRANT_STORE_FILE: &str = "agent-grants.json";
 pub const AGENT_GRANT_STORE_FORMAT: DurableFormat = DurableFormat::new("agent-grants", 1);

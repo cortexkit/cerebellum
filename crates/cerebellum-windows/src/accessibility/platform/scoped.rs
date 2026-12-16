@@ -57,11 +57,18 @@ where
     }
     let remaining = || end.saturating_duration_since(Instant::now());
     if remaining().is_zero() {
+        #[cfg(test)]
+        diagnostic::stage("deadline expired before worker admission");
         return Err(Failure::RetryableDeadlineExceeded.into());
     }
     let mut workers = WORKERS.load(Ordering::Relaxed);
     loop {
         if workers >= MAX_WORKERS {
+            #[cfg(test)]
+            diagnostic::record(diagnostic::Detail::WorkerLimit {
+                active: workers,
+                limit: MAX_WORKERS,
+            });
             return Err(Failure::PlatformReadFailed.into());
         }
         match WORKERS.compare_exchange_weak(
@@ -83,7 +90,7 @@ where
             let result = (|| {
                 let _apartment = ComApartment::initialize()?;
                 let deadline = Deadline::new(end.saturating_duration_since(Instant::now()));
-                let source = UiaSource::new(pid, generation, deadline.remaining()?)?;
+                let source = UiaSource::new(pid, generation, &deadline)?;
                 // Name the client so its interfaces release before CoUninitialize.
                 let client = ScopedUia { source, deadline };
                 run(&client)
@@ -91,14 +98,28 @@ where
             drop(slot);
             let _ = send.send(result);
         })
-        .map_err(|_| Failure::PlatformReadFailed)?;
+        .map_err(|_error| {
+            #[cfg(test)]
+            diagnostic::record(diagnostic::Detail::Spawn(_error.raw_os_error()));
+            Failure::PlatformReadFailed
+        })?;
     let result = receive
         .recv_timeout(remaining())
         .map_err(|error| match error {
-            std::sync::mpsc::RecvTimeoutError::Timeout => Failure::RetryableDeadlineExceeded,
-            std::sync::mpsc::RecvTimeoutError::Disconnected => Failure::PlatformReadFailed,
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                #[cfg(test)]
+                diagnostic::stage("timed out waiting for worker reply");
+                Failure::RetryableDeadlineExceeded
+            }
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                #[cfg(test)]
+                diagnostic::stage("worker disconnected before reply");
+                Failure::PlatformReadFailed
+            }
         })?;
     if remaining().is_zero() {
+        #[cfg(test)]
+        diagnostic::stage("deadline expired after worker replied");
         return Err(Failure::RetryableDeadlineExceeded.into());
     }
     result
@@ -131,8 +152,8 @@ impl Array {
         // Check its dimensionality and bounds before indexing it.
         unsafe {
             if SafeArrayGetDim(raw) != 1
-                || SafeArrayGetLBound(raw, 1, &mut low) < 0
-                || SafeArrayGetUBound(raw, 1, &mut high) < 0
+                || hresult(SafeArrayGetLBound(raw, 1, &mut low)).is_err()
+                || hresult(SafeArrayGetUBound(raw, 1, &mut high)).is_err()
                 || !high
                     .checked_sub(low)
                     .is_some_and(|delta| (0..128).contains(&delta))
@@ -166,8 +187,12 @@ impl ScopedUia {
 
     pub fn at_window(&self, window: u32) -> Result<UiaElementRef, Failure> {
         self.prepare()?;
-        self.source
-            .element_from_handle(window as usize as HWND)?
+        let element = self.source.element_from_handle(window as usize as HWND)?;
+        #[cfg(test)]
+        if element.is_none() {
+            diagnostic::stage("ElementFromHandle returned a null COM pointer");
+        }
+        element
             .map(UiaElementRef)
             .ok_or(Failure::TargetNotInspectable)
     }
@@ -233,6 +258,8 @@ impl ScopedUia {
         };
         let array = NonNull::new(array).map(Array);
         if result == UIA_E_ELEMENTNOTAVAILABLE as HRESULT {
+            #[cfg(test)]
+            diagnostic::hresult("GetRuntimeId", result);
             return Ok(None);
         }
         hresult(result).map_err(|code| self.map(code))?;
@@ -311,10 +338,14 @@ impl ScopedUia {
             method(element.0.as_raw(), id, &mut raw)
         };
         if result == UIA_E_NOTSUPPORTED as HRESULT {
+            #[cfg(test)]
+            diagnostic::hresult("GetCurrentPattern", result);
             return Ok(None);
         }
         hresult(result).map_err(|code| self.map(code))?;
         let Some(pattern) = (unsafe { ComPtr::from_raw(raw) }) else {
+            #[cfg(test)]
+            diagnostic::stage("GetCurrentPattern returned a null COM pointer");
             return Ok(None);
         };
         if let Some(iid) = iid {

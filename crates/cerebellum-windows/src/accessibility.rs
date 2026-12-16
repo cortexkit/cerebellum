@@ -690,22 +690,38 @@ fn re_find_invoke_target<Source: ElementSource>(
     Ok((target, state.unreadable_subtrees))
 }
 
+#[cfg(test)]
 fn invoke_accessibility_from<Source: InvokeSource>(
     source: &mut Source,
     pid: u32,
     element_name: &UiaElementName,
     bounds: AccessibilityInvokeBounds,
 ) -> Result<AccessibilityInvokeOutcome, AccessibilityInvokeError> {
+    invoke_before_deadline(
+        source,
+        pid,
+        element_name,
+        bounds,
+        &Deadline::new(bounds.timeout),
+    )
+}
+
+fn invoke_before_deadline<Source: InvokeSource>(
+    source: &mut Source,
+    pid: u32,
+    element_name: &UiaElementName,
+    bounds: AccessibilityInvokeBounds,
+    deadline: &Deadline,
+) -> Result<AccessibilityInvokeOutcome, AccessibilityInvokeError> {
     let bounds = AccessibilityInvokeBounds {
         max_depth: supported_depth(bounds.max_depth),
         ..bounds
     };
-    let deadline = Deadline::new(bounds.timeout);
     let (target, unreadable_subtrees) =
-        re_find_invoke_target(source, pid, element_name, bounds, &deadline)?;
+        re_find_invoke_target(source, pid, element_name, bounds, deadline)?;
 
     let pattern = source
-        .current_invoke_pattern(&target.handle, &deadline)
+        .current_invoke_pattern(&target.handle, deadline)
         .map_err(AccessibilityInvokeError::Invocation)?
         .ok_or_else(|| AccessibilityInvokeError::InvokePatternUnavailable {
             element_name: element_name.clone(),
@@ -720,7 +736,7 @@ fn invoke_accessibility_from<Source: InvokeSource>(
         .remaining()
         .map_err(AccessibilityInvokeError::Invocation)?;
     source
-        .invoke_pattern(&pattern, &deadline)
+        .invoke_pattern(&pattern, deadline)
         .map_err(AccessibilityInvokeError::Invocation)?;
     let foreground_after = source.foreground_window();
     deadline
@@ -738,6 +754,7 @@ fn invoke_accessibility_from<Source: InvokeSource>(
 #[cfg(target_os = "windows")]
 mod platform {
     pub mod scoped;
+    mod walker;
     use std::ffi::c_void;
     use std::mem;
     use std::ptr::{self, NonNull};
@@ -757,7 +774,7 @@ mod platform {
     };
 
     use super::{
-        failure_for_hresult, invoke_accessibility_from, read_tree_before_deadline,
+        failure_for_hresult, invoke_before_deadline, read_tree_before_deadline,
         AccessibilityInvokeBounds, AccessibilityInvokeError, AccessibilityInvokeOutcome,
         AccessibilityReadBounds, AccessibilityReadFailure, Deadline, ElementSnapshot,
         ElementSource, InvokeSource, RootSnapshot, TargetState, UiaAccessibilityTree,
@@ -855,8 +872,7 @@ mod platform {
         let _apartment = ComApartment::initialize()?;
         let initial_start = initial_process_start(pid)?;
         let deadline = Deadline::new(bounds.timeout);
-        let remaining = deadline.remaining()?;
-        let mut source = UiaSource::new(pid, initial_start, remaining)?;
+        let mut source = UiaSource::new(pid, initial_start, &deadline)?;
         let tree = read_tree_before_deadline(&mut source, pid, bounds, &deadline)?;
         source.confirm_target()?;
         Ok(tree)
@@ -872,12 +888,9 @@ mod platform {
         let initial_start =
             initial_process_start(pid).map_err(AccessibilityInvokeError::Resolution)?;
         let deadline = Deadline::new(bounds.timeout);
-        let remaining = deadline
-            .remaining()
+        let mut source = UiaSource::new(pid, initial_start, &deadline)
             .map_err(AccessibilityInvokeError::Resolution)?;
-        let mut source = UiaSource::new(pid, initial_start, remaining)
-            .map_err(AccessibilityInvokeError::Resolution)?;
-        invoke_accessibility_from(&mut source, pid, element_name, bounds)
+        invoke_before_deadline(&mut source, pid, element_name, bounds, &deadline)
     }
 
     fn initial_process_start(pid: u32) -> Result<u64, AccessibilityReadFailure> {
@@ -902,6 +915,8 @@ mod platform {
             // balances every successful initialization with one `CoUninitialize`.
             let result = unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) };
             if result < 0 {
+                #[cfg(test)]
+                diagnostic::hresult("CoInitializeEx", result);
                 Err(AccessibilityReadFailure::PlatformReadFailed)
             } else {
                 Ok(Self)
@@ -1008,8 +1023,9 @@ mod platform {
         fn new(
             pid: u32,
             initial_start: u64,
-            timeout: Duration,
+            deadline: &Deadline,
         ) -> Result<Self, AccessibilityReadFailure> {
+            deadline.remaining()?;
             let mut raw = ptr::null_mut();
             // SAFETY: the CLSID and IID identify the system UI Automation COM
             // class and IUIAutomation2; aggregation is disabled and `raw` is writable.
@@ -1023,12 +1039,18 @@ mod platform {
                 )
             };
             if result < 0 {
+                #[cfg(test)]
+                diagnostic::hresult("CoCreateInstance", result);
                 return Err(failure_for_hresult(result, TargetState::Same));
             }
             // SAFETY: a successful `CoCreateInstance` returned one owned reference.
-            let automation = unsafe { ComPtr::from_raw(raw) }
-                .ok_or(AccessibilityReadFailure::PlatformReadFailed)?;
-            let timeout_ms = milliseconds(timeout);
+            let automation = unsafe { ComPtr::from_raw(raw) };
+            #[cfg(test)]
+            if automation.is_none() {
+                diagnostic::hresult("CoCreateInstance returned a null COM pointer", result);
+            }
+            let automation = automation.ok_or(AccessibilityReadFailure::PlatformReadFailed)?;
+            let timeout_ms = milliseconds(deadline.remaining()?);
 
             // `IUIAutomation2::put_AutoSetFocus(FALSE)` must precede every element
             // access. UIA otherwise permits operations to focus a control, which
@@ -1039,10 +1061,8 @@ mod platform {
                 .map_err(|code| failure_for_hresult(code, TargetState::Same))?;
             Self::put_uia_timeout(&automation, UIA2_PUT_TRANSACTION_TIMEOUT, timeout_ms)
                 .map_err(|code| failure_for_hresult(code, TargetState::Same))?;
-            let walker = Self::interface_out(&automation, UIA_CONTROL_VIEW_WALKER)
-                .map_err(|code| failure_for_hresult(code, TargetState::Same))?
-                .ok_or(AccessibilityReadFailure::PlatformReadFailed)?;
-
+            let walker = walker::control_view(&automation, deadline)?;
+            deadline.remaining()?;
             Ok(Self {
                 pid,
                 initial_start,
@@ -1078,7 +1098,12 @@ mod platform {
         }
 
         fn prepare_call(&self, deadline: &Deadline) -> Result<(), AccessibilityReadFailure> {
-            let timeout = milliseconds(deadline.remaining()?);
+            let remaining = deadline.remaining();
+            #[cfg(test)]
+            let remaining = remaining.inspect_err(|_| {
+                diagnostic::stage("deadline expired before UIA call");
+            });
+            let timeout = milliseconds(remaining?);
             Self::put_uia_timeout(&self.automation, UIA2_PUT_CONNECTION_TIMEOUT, timeout)
                 .map_err(|code| self.map_hresult(code))?;
             Self::put_uia_timeout(&self.automation, UIA2_PUT_TRANSACTION_TIMEOUT, timeout)
@@ -1091,7 +1116,12 @@ mod platform {
             let method: Method = unsafe { mem::transmute(interface.slot(slot)) };
             // SAFETY: the interface is live and Win32 BOOL uses zero/one i32 values.
             let result = unsafe { method(interface.as_raw(), i32::from(value)) };
-            hresult(result)
+            let status = hresult(result);
+            #[cfg(test)]
+            let status = status.inspect_err(|&code| {
+                diagnostic::hresult("put_AutoSetFocus", code);
+            });
+            status
         }
 
         fn put_uia_timeout(interface: &ComPtr, slot: usize, timeout: u32) -> Result<(), HRESULT> {
@@ -1099,7 +1129,17 @@ mod platform {
             // SAFETY: `slot` names one DWORD timeout setter in IUIAutomation2.
             let method: Method = unsafe { mem::transmute(interface.slot(slot)) };
             // SAFETY: the interface is live and the timeout is passed by value.
-            hresult(unsafe { method(interface.as_raw(), timeout) })
+            let status = hresult(unsafe { method(interface.as_raw(), timeout) });
+            #[cfg(test)]
+            let status = status.inspect_err(|&code| {
+                let call = match slot {
+                    UIA2_PUT_CONNECTION_TIMEOUT => "put_ConnectionTimeout",
+                    UIA2_PUT_TRANSACTION_TIMEOUT => "put_TransactionTimeout",
+                    _ => "UIA timeout setter",
+                };
+                diagnostic::hresult(call, code);
+            });
+            status
         }
 
         fn interface_out(interface: &ComPtr, slot: usize) -> Result<Option<ComPtr>, HRESULT> {
@@ -1437,6 +1477,8 @@ mod platform {
 
     fn hresult(result: HRESULT) -> Result<(), HRESULT> {
         if result < 0 {
+            #[cfg(test)]
+            diagnostic::hresult("UIA COM call", result);
             Err(result)
         } else {
             Ok(())
@@ -1511,6 +1553,64 @@ mod platform {
         }
         search.handles.push(hwnd);
         1
+    }
+
+    #[cfg(test)]
+    mod diagnostic {
+        use super::HRESULT;
+        use std::{cell::Cell, fmt};
+
+        pub(super) enum Detail {
+            Stage(&'static str),
+            Hresult(&'static str, HRESULT),
+            Spawn(Option<i32>),
+            WorkerLimit { active: usize, limit: usize },
+        }
+
+        impl fmt::Display for Detail {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match *self {
+                    Self::Stage(stage) => f.write_str(stage),
+                    Self::Hresult(call, code) => {
+                        write!(f, "{call}: HRESULT 0x{:08X}", code as u32)
+                    }
+                    Self::Spawn(Some(code)) => write!(f, "worker spawn failed: OS error {code}"),
+                    Self::Spawn(None) => f.write_str("worker spawn failed: no raw OS error"),
+                    Self::WorkerLimit { active, limit } => {
+                        write!(
+                            f,
+                            "worker limit refused request ({active} active, limit {limit})"
+                        )
+                    }
+                }
+            }
+        }
+
+        // The fixture converts each failure on the thread that recorded it.
+        // Worker and caller details never share a slot, even on a timeout.
+        thread_local! {
+            static DETAIL: Cell<Option<Detail>> = const { Cell::new(None) };
+        }
+
+        pub(super) fn record(detail: Detail) {
+            DETAIL.set(Some(detail));
+        }
+
+        pub(super) fn stage(stage: &'static str) {
+            record(Detail::Stage(stage));
+        }
+
+        pub(super) fn hresult(call: &'static str, code: HRESULT) {
+            record(Detail::Hresult(call, code));
+        }
+
+        pub(super) fn take() -> Option<Detail> {
+            DETAIL.take()
+        }
+
+        pub(super) fn clear() {
+            DETAIL.set(None);
+        }
     }
 }
 

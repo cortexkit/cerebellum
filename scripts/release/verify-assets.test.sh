@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+scratch=$(mktemp -d)
+source "$here/../lib/fail-closed-exit.sh"
+trap 'fail_closed_exit rm -rf -- "$scratch"' EXIT
+mkdir -p "$scratch/trusted" "$scratch/candidate"
+cp "$here/verify-assets.sh" "$scratch/trusted/"
+pin="$scratch/trusted/readable-formats.json"
+cd "$scratch/candidate"
+printf '%s\n' '{"fixture-other":9}' > readable-formats.json
+printf '%s\n' 'raise RuntimeError("imported a module from the candidate directory")' > json.py
+printf '%s\n' '{"fixture-reader":2}' > "$pin"
+
+assert_manifest() {
+  local script=$1 expected=$2 output
+  output=$(bash "$script" --release-manifest fixture-revision 1.2.3 4.5.6)
+  python3 -I - "$expected" "$output" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    formats = json.load(source)
+manifest = json.loads(sys.argv[2])
+expected = {
+    "requires_core": "4.5.6",
+    "formats": formats,
+    "binaries": {
+        "ck-cerebellum": {"reports": "fixture-revision"},
+        "ck-cerebellum-native-host": {"reports": "1.2.3"},
+    },
+}
+if (not isinstance(formats, dict) or not formats
+        or json.dumps(manifest, sort_keys=True) != json.dumps(expected, sort_keys=True)):
+    sys.exit(f"Missing or incorrect formats or release manifest fields:\n{sys.argv[2]}")
+print(json.dumps({"fields": sorted(manifest), "format_count": len(formats)}))
+PY
+}
+
+assert_manifest "$scratch/trusted/verify-assets.sh" "$pin"
+assert_manifest "$here/verify-assets.sh" "$here/readable-formats.json"
+
+refuses() {
+  local expected=$1 status=0
+  shift
+  bash "$scratch/trusted/verify-assets.sh" --release-manifest "$@" \
+    > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
+  if [[ $status != 1 || -s "$scratch/stdout" || $(<"$scratch/stderr") != *"$expected"* ]]; then
+    printf 'Expected refusal containing %q, got status %d:\n%s\n%s\n' \
+      "$expected" "$status" "$(<"$scratch/stdout")" "$(<"$scratch/stderr")" >&2
+    exit 1
+  fi
+}
+
+refuses 'missing source revision'
+refuses 'missing host version' fixture-revision
+refuses 'missing core floor' fixture-revision 1.2.3
+for floor in 4.5 04.5.6 v4.5.6 4.5.6-rc.1; do
+  refuses 'REQUIRES_CORE must be the confirmed MAJOR.MINOR.PATCH core floor.' fixture-revision 1.2.3 "$floor"
+done
+echo 'ok: original manifest argument checks'
+
+args=(fixture-revision 1.2.3 4.5.6)
+rm "$pin"
+refuses 'release formats pin' "${args[@]}"
+for invalid in '' '{}' '[]' '{' '{"valid":1} {"also-valid":2}' '{"same":1,"same":2}' \
+  '{"Uppercase":1}' '{"-leading":1}' '{"trailing\n":1}' '{"valid":0}' \
+  '{"valid":2147483648}' '{"valid":1.0}' '{"valid":true}' '{"valid":"1"}'; do
+  printf '%s' "$invalid" > "$pin"
+  refuses 'release formats pin' "${args[@]}"
+done
+echo 'ok: missing, empty, malformed, multiple, duplicate, or invalid format data refused'
+finished=1
