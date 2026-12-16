@@ -134,6 +134,55 @@ async fn windows_doctor_uses_pending_user_mode_without_changing_the_applied_choi
 }
 
 #[test]
+fn windows_doctor_warns_when_install_writability_cannot_be_determined() {
+    use cerebellum_windows::writability::InstallFixtureAcl;
+    use cortexkit_doctor::{FixClass, Severity};
+
+    let scratch = Scratch::new();
+    let doctor = scratch.doctor();
+    let install = scratch.writable_install();
+    let application = install.join(r"Google\Chrome\Application");
+    let image = application.join("chrome.exe");
+    let config = br#"{"browser":{"mode":"automatic"}}"#;
+    fs::write(&doctor.config_path, config).unwrap();
+    let image_bytes = fs::read(&image).unwrap();
+
+    let check = |expected_id, expected_summary| {
+        let findings = doctor
+            .check_with_roots(|| DiscoveryRoots::new(None, None, Some(install.clone())))
+            .unwrap();
+        let [finding] = findings.as_slice() else {
+            panic!("expected one install finding, got {findings:?}");
+        };
+        assert_eq!(finding.id().as_str(), expected_id);
+        assert_eq!(finding.summary(), expected_summary);
+        assert_eq!(finding.severity(), Severity::Warning);
+        assert_eq!(finding.fix().class(), FixClass::None);
+        assert!(finding.evidence().is_empty());
+        assert_eq!(fs::read(&doctor.config_path).unwrap(), config);
+        assert_eq!(fs::read(&image).unwrap(), image_bytes);
+        assert_eq!(fs::read_dir(&application).unwrap().count(), 1);
+        assert!(!doctor.data_home.exists());
+    };
+    check(
+        "browser.install_writable",
+        "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not.",
+    );
+
+    // Take both cleanup handles before restricting access. Once the install
+    // directory is read-only, the synthetic image lacks the version information
+    // needed to determine whether its version directory is writable.
+    let directory_acl = InstallFixtureAcl::open(&application).unwrap();
+    let file_acl = InstallFixtureAcl::open(&image).unwrap();
+    directory_acl.read_execute().unwrap();
+    file_acl.read_execute().unwrap();
+    check(
+        "browser.install_writability_unknown",
+        "Couldn't check whether programs running as you can change your Chrome install.",
+    );
+}
+
+#[test]
 fn windows_doctor_reports_no_missing_browser_but_keeps_teardown_errors() {
     let scratch = Scratch::new();
     let doctor = scratch.doctor();
