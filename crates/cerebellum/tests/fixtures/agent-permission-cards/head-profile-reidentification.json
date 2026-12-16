@@ -12,7 +12,7 @@
     },
     {
       "label": "Limit",
-      "value": "Only Fonso's own browser profiles are affected."
+      "value": "Only Fonso browser profiles are affected."
     }
   ],
   "kind": "consent",

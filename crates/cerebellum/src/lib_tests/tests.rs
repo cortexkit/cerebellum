@@ -2762,7 +2762,7 @@ async fn capture_login_keeps_the_value_out_of_the_reply_the_journal_and_the_ask(
     let asked = cingulate.cards().remove(0);
     assert_eq!(
         asked["prompt"],
-        "Save your ollama.com login for use in the Fonso browser?"
+        "Save your ollama.com login in the Credential Vault?"
     );
     // The Cingulate card id becomes the deposit's consent reference.
     assert_eq!(

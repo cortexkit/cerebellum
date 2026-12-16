@@ -759,7 +759,7 @@ fn navigate_reply(tracker: &Tracker, should_settle: bool) -> Value {
             response["suggested_filename"] = json!(filename);
         }
         response["remedy"] = json!(
-            "the download was blocked because the agent's own browser does not save files; choose an in-page action that does not start a download"
+            "the download was blocked because the Fonso browser does not save files; choose an in-page action that does not start a download"
         );
     } else if should_settle && !loaded {
         response["outcome"] = json!("not_settled");

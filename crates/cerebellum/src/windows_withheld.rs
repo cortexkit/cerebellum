@@ -9,17 +9,17 @@ pub(super) struct Refusal {
 
 const USER_BROWSER: Refusal = Refusal {
     code: "user_browser_not_supported",
-    message: "This build cannot control the person's browser yet. Call browser_use with browser:\"own\" and action:\"status\" to check the agent's browser instead.",
+    message: "This build cannot control the person's browser yet. Call browser_use with browser:\"own\" and action:\"status\" to check the Fonso browser instead.",
 };
 
 const ACTION_WITHHELD: Refusal = Refusal {
     code: "browser_action_not_supported",
-    message: "This browser action is not available in this build yet. Call browser_use with browser:\"own\" and action:\"status\" to check the agent's browser; do not retry the unavailable action.",
+    message: "This browser action is not available in this build yet. Call browser_use with browser:\"own\" and action:\"status\" to check the Fonso browser; do not retry the unavailable action.",
 };
 
 const IMPORT_BLOCKED_BY_CHROME: Refusal = Refusal {
     code: "login_import_blocked_by_chrome",
-    message: "Chrome on Windows protects your saved sign-ins so that only your own Chrome can read them. Sign in inside the agent's browser instead.",
+    message: "Chrome on Windows protects your saved sign-ins so that only your own Chrome can read them. Sign in inside the Fonso browser instead.",
 };
 
 // Keep flat and legacy calls behind the same row, so a withheld action cannot
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(reply["code"], "login_import_blocked_by_chrome", "{reply}");
         assert_eq!(
             reply["message"],
-            "Chrome on Windows protects your saved sign-ins so that only your own Chrome can read them. Sign in inside the agent's browser instead.",
+            "Chrome on Windows protects your saved sign-ins so that only your own Chrome can read them. Sign in inside the Fonso browser instead.",
             "{reply}"
         );
     }

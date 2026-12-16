@@ -2613,7 +2613,7 @@ fn profile_root_rebind_card(
         facts: vec![
             Fact::new("Location", root_path),
             Fact::new("Profiles affected", record_count.to_string()),
-            Fact::new("Limit", "Only Fonso's own browser profiles are affected."),
+            Fact::new("Limit", "Only Fonso browser profiles are affected."),
         ],
         grants: vec![ConsentOption::grant("allow", "Use them here")],
         decline: ConsentOption::decline("deny", "Don't allow"),
