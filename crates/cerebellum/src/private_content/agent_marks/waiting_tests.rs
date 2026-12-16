@@ -273,10 +273,14 @@ async fn an_agent_that_cannot_be_resolved_is_private_without_asking_entorhinal()
     let stale = bind_head(&planes, 2, "stale", AGENT);
     let tuple = exact_scope(&stale);
     let mut supervisor = Supervisor::connect(&planes);
-    let (reply, _) = tokio::join!(
-        query_wire(&planes, &tuple, None),
-        supervisor.describe(&tuple)
-    );
+    let (reply, _) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+        tokio::join!(
+            query_wire(&planes, &tuple, None),
+            supervisor.describe(&tuple)
+        )
+    })
+    .await
+    .expect("the query must finish even when the supervisor never replies");
     assert_eq!(text(&reply), ALL_SOURCES);
     supervisor.assert_idle();
     assert!(entorhinal.calls().is_empty());
