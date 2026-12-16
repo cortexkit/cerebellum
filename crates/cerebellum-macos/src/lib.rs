@@ -240,8 +240,8 @@ pub use ax_actions::{
     element_facts, element_parent, element_selected_range, element_text_value,
     element_window_number, focused_element, focused_window, prepare_frontmost, press_element,
     request_frontmost, request_frontmost_while, select_element_range, show_element_menu,
-    window_minimized, write_element_text, AxElementActionError, AxElementFacts, AxHitScope,
-    AxTextAttribute, PreparedFrontmost,
+    window_minimized, window_root_number_until, write_element_text, AxElementActionError,
+    AxElementFacts, AxHitScope, AxTextAttribute, PreparedFrontmost,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use manual_accessibility::prepare_manual_accessibility;

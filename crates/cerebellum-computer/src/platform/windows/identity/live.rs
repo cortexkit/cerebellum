@@ -671,6 +671,14 @@ pub struct FrameProof {
 }
 
 impl FrameProof {
+    #[cfg(test)]
+    pub(crate) fn for_test(hwnd: u32, pid: u32, generation: u64) -> Self {
+        Self {
+            root: (hwnd, pid, 1),
+            process_generation: generation,
+        }
+    }
+
     pub(crate) fn content_window_and_thread(&self) -> (u32, u32) {
         let (window, _, thread) = self.root;
         (window, thread)
