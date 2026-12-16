@@ -29,6 +29,12 @@ pub(crate) enum BrowserAnswerWrite {
     /// The batch is already stored. Does not confer authority to use it:
     /// call sites must still revalidate against live permission before dispatch.
     AlreadyApplied,
+    /// The batch was durably written and published, replacing whatever it
+    /// replaced, but its timed deadline passed by either clock while the
+    /// write was in progress. Its rows can never authorize anything, so no
+    /// caller may report them as a live permission. Order later answers
+    /// against it exactly as against `Applied`: the write did happen.
+    ExpiredDuringSave,
     NotApplied,
 }
 
@@ -213,6 +219,13 @@ impl AgentGrants {
             return Ok(BrowserAnswerWrite::NotApplied);
         }
         self.publish_with_classification(&mut state, next, now_ms, &ids, deadline, waiting)?;
+        // The deadline was checked before the durable write, which can take
+        // long enough for it to pass. Sample both clocks again before any
+        // other caller can take the state lock and see these rows. The sample
+        // also drops their now-dead leases, so they never authorize anything.
+        if deadline.is_some_and(|deadline| !state.websites.permits_write(self, deadline)) {
+            return Ok(BrowserAnswerWrite::ExpiredDuringSave);
+        }
         Ok(BrowserAnswerWrite::Applied(ids))
     }
 }

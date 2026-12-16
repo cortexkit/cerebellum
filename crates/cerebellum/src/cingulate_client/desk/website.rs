@@ -16,7 +16,12 @@ use crate::permission_cards::website_subject::{
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
+mod effect;
 mod feed;
+pub(super) use effect::tolerant as tolerant_effect;
+pub(crate) use effect::WebsiteEffect;
+#[cfg(test)]
+pub(crate) use effect::{AppliedWebsite, WebsiteScope};
 pub(crate) use feed::agent_answer_precedes;
 pub(super) use feed::WebsiteWalk;
 
@@ -899,8 +904,13 @@ impl ConsentDesk {
         let observed = website.registered.remove(&current.elicitation_id);
         let now = store.now_ms();
         if !selection.always && (deadline.is_none() || expiry.is_some_and(|expiry| expiry <= now)) {
+            // The answer is consumed but its timed permission already ended.
+            if self.note_website_effect(&current, WebsiteEffect::NotApplied) {
+                let _ = self.save_with_website(&website);
+            }
             return Ok(false);
         }
+        let installed = [row.clone()];
         let result = if answered_at.is_none() {
             store.insert_legacy_browser_answer(row, now, deadline.as_ref())
         } else {
@@ -914,6 +924,20 @@ impl ConsentDesk {
                     .map_or(&[], |offer| &offer.classification_waiters),
             )
         };
+        // Record what the write did, still inside this ordering lock. A store
+        // that already holds this card's rows says nothing new, so it leaves
+        // the effect unknown. A failed save keeps the effect in memory for the
+        // next save and changes nothing about the grant.
+        let effect = match &result {
+            Ok(BrowserAnswerWrite::Applied(_)) => WebsiteEffect::applied(&installed),
+            Ok(BrowserAnswerWrite::NotApplied | BrowserAnswerWrite::ExpiredDuringSave) | Err(_) => {
+                Some(WebsiteEffect::NotApplied)
+            }
+            Ok(BrowserAnswerWrite::AlreadyApplied) => None,
+        };
+        if effect.is_some_and(|effect| self.note_website_effect(&current, effect)) {
+            let _ = self.save_with_website(&website);
+        }
         result
             .map(|result| matches!(result, BrowserAnswerWrite::Applied(_)))
             .map_err(|error| error.to_string())
@@ -1013,6 +1037,110 @@ mod tests {
             holder: holder(agent),
             subject,
         }
+    }
+
+    /// A registry that refuses to store any card carrying an effect while
+    /// `refuse` is set, so only the effect's own save fails.
+    struct RefuseEffects {
+        cards: std::sync::Mutex<Vec<RaisedCard>>,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    impl super::super::RegistryStore for RefuseEffects {
+        fn load(&self) -> Result<Vec<RaisedCard>, String> {
+            Ok(self.cards.lock().unwrap().clone())
+        }
+
+        fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+                && cards
+                    .iter()
+                    .any(|card| card.lifecycle.website_effect.is_some())
+            {
+                return Err("refused by the test".into());
+            }
+            *self.cards.lock().unwrap() = cards.to_vec();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_effect_save_keeps_the_grant_and_the_next_save_stores_the_effect() {
+        use super::super::{AppliedWebsite, WebsiteScope};
+        let mut offered = card("el_always", "a", "https://app.example.com", &[ALWAYS]);
+        // Only the original request can prove a first insert after a restart.
+        offered
+            .lifecycle
+            .user_browser_grant
+            .as_mut()
+            .unwrap()
+            .first_insert_choices = vec![ALWAYS.into()];
+        // Opening a registry drops an offer whose detach was never confirmed.
+        offered.lifecycle.user_browser_detached = true;
+        let registry = Arc::new(RefuseEffects {
+            cards: std::sync::Mutex::new(vec![offered]),
+            refuse: std::sync::atomic::AtomicBool::new(true),
+        });
+        let opener = Arc::new(crate::cingulate_client::double::ScriptedCingulate::new());
+        let desk = ConsentDesk::with_store(opener.clone(), registry.clone());
+        let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(T + 5));
+        let store = AgentGrants::in_memory(Some("machine".into()))
+            .with_clock(clock)
+            .with_test_website_clock();
+        let record = Record::parse(serde_json::json!({"elicitation_id":"el_always",
+            "state":"answered","answered_choice_id":ALWAYS,"answered_at_ms":T}))
+        .unwrap();
+        let expected = desk.raised("el_always").unwrap();
+        let offer = crate::website_access::WebsiteAccessOffer::Edit;
+        let effect = Some(WebsiteEffect::Applied(AppliedWebsite {
+            target: BrowserTarget::UserBrowser,
+            scopes: vec![WebsiteScope::Domain("example.com".into())],
+            ceiling: offer.severity().tier,
+            hazards: offer.hazards().iter().copied().collect(),
+            started_at_ms: T,
+            expires_no_later_than_ms: None,
+        }));
+
+        assert_eq!(
+            desk.settle_website(&expected, &record, &store, false),
+            Ok(true)
+        );
+        let rows = store.live_rows(None, store.now_ms()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].card_ref.as_deref(), Some("el_always"));
+        let held = desk.raised("el_always").unwrap();
+        assert!(held.applied);
+        assert_eq!(held.lifecycle.website_effect, effect);
+        // The consumed answer is on disk; its effect is not yet, so it reads
+        // as unknown rather than as not granted.
+        let [stored] = registry.cards.lock().unwrap().clone().try_into().unwrap();
+        assert!(stored.applied);
+        assert_eq!(stored.lifecycle.website_effect, None);
+
+        // A second caller with the same answer joins without writing again.
+        assert_eq!(
+            desk.settle_website(&expected, &record, &store, false),
+            Ok(true)
+        );
+        assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), rows);
+        assert_eq!(desk.raised("el_always").unwrap(), held);
+
+        registry
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        desk.save().unwrap();
+        let [stored] = registry.cards.lock().unwrap().clone().try_into().unwrap();
+        assert_eq!(stored.lifecycle.website_effect, effect);
+        let reopened = ConsentDesk::with_store(opener, registry.clone());
+        assert_eq!(
+            reopened
+                .raised("el_always")
+                .unwrap()
+                .lifecycle
+                .website_effect,
+            effect
+        );
+        assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), rows);
     }
 
     #[test]

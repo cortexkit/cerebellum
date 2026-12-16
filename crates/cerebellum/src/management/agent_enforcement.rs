@@ -12,7 +12,7 @@ use super::{
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
 use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
-use crate::cingulate_client::desk::{ConsentDesk, Ending, RaisedCard};
+use crate::cingulate_client::desk::{ConsentDesk, Ending, RaisedCard, WebsiteEffect};
 use crate::cingulate_client::live_call::SessionKey;
 use crate::cingulate_client::wire::{CardState, Record};
 use crate::permission_cards::website_subject::{
@@ -528,6 +528,7 @@ impl ManagementPlane {
         let publish_now = store.now_ms();
         let expired =
             !always && (deadline.is_none() || expiry.is_some_and(|end| end <= publish_now));
+        let installed: Vec<AgentGrant> = batch.iter().map(|(row, _)| row.clone()).collect();
         let result = if expired {
             Ok(BrowserAnswerWrite::NotApplied)
         } else if answered_at.is_some() {
@@ -548,6 +549,8 @@ impl ManagementPlane {
         {
             // A known but expired answer or a failed save grants nothing, but
             // neither can be ignored to let a competing card replay a write.
+            // A batch that expired during its save was written, so it orders
+            // later answers exactly as a granted one does.
             for (_, prior, _, _) in selected {
                 *prior.latest.lock().unwrap() = Some(Receipt {
                     card: card_ref.into(),
@@ -555,6 +558,23 @@ impl ManagementPlane {
                     answered_at,
                 });
             }
+        }
+        // Record what the write did while the ordering lock is still held. The
+        // desk takes its registry lock only to set the effect, after the grant
+        // write has finished. A store that already holds this card's rows says
+        // nothing new, so the effect stays unknown.
+        let effect = match &result {
+            Ok(BrowserAnswerWrite::Applied(_)) => WebsiteEffect::applied(&installed),
+            Ok(BrowserAnswerWrite::NotApplied | BrowserAnswerWrite::ExpiredDuringSave) | Err(_) => {
+                Some(WebsiteEffect::NotApplied)
+            }
+            Ok(BrowserAnswerWrite::AlreadyApplied) => None,
+        };
+        if let Some(effect) = effect {
+            // In memory only. Both callers that pass an answer, the in-call
+            // wait and the answer drain, mark the card applied next, and that
+            // mark's registry save stores the effect with the card.
+            answer.desk.note_website_effect(&current, effect);
         }
         match result {
             Ok(BrowserAnswerWrite::Applied(_)) => BrowserGrantSettlement::Granted(choice),
