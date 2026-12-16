@@ -815,8 +815,17 @@ impl ConsentDesk {
         let deadline = if selection.always {
             None
         } else {
-            observation.and_then(|observed| observed.before_request.deadline(&settled, start))
+            observation.and_then(|observed| {
+                observed
+                    .before_request
+                    .deadline(&settled, start, record.answered_uptime_ms())
+            })
         };
+        // The elapsed reading can end the window before 30 wall minutes after
+        // the answer. The row shows the deadline the store will enforce.
+        let expiry = deadline
+            .as_ref()
+            .map_or(expiry, |deadline| Some(deadline.wall_ms()));
         let previous = exact_row(store, &selection.identity)?;
         let mut registry = lock(&self.registry);
         if registry.get(&current.elicitation_id) != Some(&current) {
