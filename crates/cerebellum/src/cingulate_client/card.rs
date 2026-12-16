@@ -195,20 +195,12 @@ pub struct NotACard(pub &'static str);
 
 /// Turn a rendered card body into a Cingulate request. Dedicated SecretUse
 /// bodies are validated and passed through without any generic metadata.
-///
-/// `at_console` is the answering-machine constraint Cingulate defines: the
-/// card can then be answered only at the daemon's own console. Production
-/// passes `None` for every kind, takeover included. No answering surface at
-/// the console exists yet, the phone cannot satisfy the constraint (so a
-/// takeover card carrying it could never be approved), and nothing tells
-/// cerebellum the daemon's machine id that the value must match.
 pub fn consent_request(
     kind: CardKind,
     body: &Value,
     deadline: Duration,
     requester_ref: Option<&str>,
     dedup_key: Option<&str>,
-    at_console: Option<&str>,
 ) -> Result<CardRequest, NotACard> {
     let mut params = body
         .get("params")
@@ -255,6 +247,9 @@ pub fn consent_request(
     }
     if params.get("kind").and_then(Value::as_str) != Some(wire::KIND_CONSENT) {
         return Err(NotACard("the body is not a consent card"));
+    }
+    if params.contains_key("at_console") {
+        return Err(NotACard("the body contains at_console"));
     }
     params.remove("requestedSchema");
     params.remove("call_key");
@@ -318,9 +313,6 @@ pub fn consent_request(
     }
     if let Some(key) = dedup_key {
         params.insert("dedup_key".into(), Value::from(key));
-    }
-    if let Some(machine) = at_console {
-        params.insert("at_console".into(), Value::from(machine));
     }
     Ok(CardRequest {
         kind,

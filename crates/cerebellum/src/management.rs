@@ -3505,7 +3505,6 @@ mod tests {
             question.deadline,
             None,
             None,
-            None,
         )
         .unwrap();
         let mut session = desk.session(&live).await.unwrap();
