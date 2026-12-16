@@ -16,6 +16,8 @@ enum Call {
     KillTarget,
     ReapTarget,
     Pause(Duration),
+    DeferTarget,
+    DeferPair,
 }
 
 /// The raw wait status of a child killed by `SIGKILL`.
@@ -110,6 +112,10 @@ impl Script {
         self.count(Call::KillGuardian) + self.count(Call::KillTarget)
     }
 
+    fn deferrals(&self) -> usize {
+        self.count(Call::DeferTarget) + self.count(Call::DeferPair)
+    }
+
     /// The whole command fits in one budget, give or take the last pause and
     /// the scripted clock's own millisecond steps.
     fn assert_within_one_budget(&self) {
@@ -148,6 +154,10 @@ impl TargetCalls for Script {
             self.target_alive
         }
     }
+
+    fn defer_target_reap(&mut self) {
+        self.calls.push(Call::DeferTarget);
+    }
 }
 
 impl GuardedCalls for Script {
@@ -179,6 +189,10 @@ impl GuardedCalls for Script {
         self.guardian_signalled_at.get_or_insert(self.elapsed);
         self.guardian_signalled |= self.kill_guardian.is_ok();
         self.kill_guardian
+    }
+
+    fn defer_pair_reap(&mut self) {
+        self.calls.push(Call::DeferPair);
     }
 }
 
@@ -467,4 +481,207 @@ fn exit_codes_are_read_from_the_wait_status_and_signals_stay_distinct() {
     assert_eq!(exit_code(exited(101)), 101);
     assert_eq!(exit_code(0), 0);
     assert_eq!(exit_code(KILLED_STATUS), -KILLED_STATUS);
+}
+
+/// A scenario that leaves the target, and only the target, to the late
+/// collector: the guardian is reaped or never existed, and the target was
+/// still unreaped when the budget ran out.
+fn target_left_alone() -> Vec<(&'static str, Script, Result<(), ProcessControlError>)> {
+    let mut scenarios = Vec::new();
+    let timed_out = Err(ProcessControlError::Reap(io::ErrorKind::TimedOut));
+
+    let mut refused = Script::answering(exited(102));
+    refused.target_killed = Ok(false);
+    let result = command_barred_target(&mut refused, Release);
+    scenarios.push(("refused release", refused, result));
+
+    // The guardian carried out the termination, but the dying target never
+    // became reapable.
+    let mut terminated = Script::answering(0);
+    terminated.target_alive = Ok(false);
+    let result = command_barred_target(&mut terminated, Terminate);
+    scenarios.push(("carried-out termination", terminated, result));
+
+    for (name, command) in [
+        ("contained release", Release),
+        ("contained termination", Terminate),
+    ] {
+        let mut contained = Script::stalled();
+        contained.target_killed = Ok(false);
+        let result = command_barred_target(&mut contained, command);
+        scenarios.push((name, contained, result));
+    }
+
+    let mut unguarded = Script::stalled();
+    unguarded.target_killed = Ok(false);
+    let result = kill_and_reap_unguarded_target(&mut unguarded);
+    scenarios.push(("unguarded target", unguarded, result));
+
+    for (name, _, result) in &scenarios {
+        assert_eq!(*result, timed_out, "{name}: a hand-off changed the result");
+    }
+    scenarios
+}
+
+#[test]
+fn a_target_still_unreaped_once_no_guardian_can_signal_it_is_handed_off_alone() {
+    for (name, script, _) in target_left_alone() {
+        assert_eq!(
+            script.count(Call::DeferTarget),
+            1,
+            "{name}: {:?}",
+            script.calls
+        );
+        assert_eq!(script.count(Call::DeferPair), 0, "{name}");
+        assert_eq!(
+            script.calls.last(),
+            Some(&Call::DeferTarget),
+            "{name}: the command kept going after handing the target off"
+        );
+        assert!(
+            script.last(Call::ReapGuardian) < script.first(Call::DeferTarget),
+            "{name}: handed off before the guardian was confirmed gone"
+        );
+        script.assert_within_one_budget();
+    }
+}
+
+#[test]
+fn a_guardian_not_confirmed_gone_is_handed_off_with_its_target_and_neither_is_reaped() {
+    for command in [Release, Terminate] {
+        let mut survives = Script::stalled();
+        survives.guardian_killed = Ok(None);
+        let mut refuses_kill = Script::stalled();
+        refuses_kill.kill_guardian = Err(io::ErrorKind::PermissionDenied);
+        let mut interrupted = Script::stalled();
+        interrupted.guardian_killed = Err(io::ErrorKind::Interrupted);
+
+        for (name, mut script) in [
+            ("survives its kill", survives),
+            ("refuses its kill", refuses_kill),
+            ("reaps interrupted", interrupted),
+        ] {
+            assert_eq!(
+                command_barred_target(&mut script, command),
+                Err(ProcessControlError::Reap(io::ErrorKind::TimedOut)),
+                "{command:?}, guardian {name}"
+            );
+
+            assert_eq!(script.count(Call::DeferPair), 1, "{command:?}, {name}");
+            assert_eq!(script.count(Call::DeferTarget), 0, "{command:?}, {name}");
+            assert_eq!(script.calls.last(), Some(&Call::DeferPair));
+            assert_eq!(
+                script.count(Call::ReapTarget),
+                0,
+                "{command:?}, {name}: the target was reaped under a live guardian"
+            );
+            assert_eq!(script.signals(), 2, "{command:?}, {name}: signalled again");
+            script.assert_within_one_budget();
+        }
+    }
+}
+
+#[test]
+fn nothing_is_handed_off_when_cleanup_completes() {
+    let mut released = Script::answering(0);
+    assert_eq!(command_barred_target(&mut released, Release), Ok(()));
+
+    let mut terminated = Script::answering(0);
+    terminated.target_alive = Ok(true);
+    assert_eq!(command_barred_target(&mut terminated, Terminate), Ok(()));
+
+    let mut refused = Script::answering(exited(102));
+    assert_eq!(
+        command_barred_target(&mut refused, Release),
+        Err(ProcessControlError::GuardianExited(102))
+    );
+
+    let mut unguarded = Script::stalled();
+    // A stalled guardian whose containment still reaped both children: the
+    // command fails, but nothing is left for anyone to wait for.
+    let mut contained = Vec::new();
+    for command in [Release, Terminate] {
+        let mut script = Script::stalled();
+        assert_eq!(
+            command_barred_target(&mut script, command),
+            Err(ProcessControlError::Reap(io::ErrorKind::TimedOut))
+        );
+        contained.push(script);
+    }
+    assert_eq!(kill_and_reap_unguarded_target(&mut unguarded), Ok(()));
+
+    for script in [released, terminated, refused, unguarded]
+        .into_iter()
+        .chain(contained)
+    {
+        assert_eq!(script.deferrals(), 0, "{:?}", script.calls);
+    }
+}
+
+#[test]
+fn nothing_unproven_is_handed_off() {
+    let mut scripts = Vec::new();
+    for command in [Release, Terminate] {
+        // A guardian whose wait fails, before or after it was seen running.
+        for seen_running_first in [false, true] {
+            let mut script = Script::stalled();
+            if seen_running_first {
+                script.guardian.push_back(Ok(None));
+            }
+            script.guardian_alive = Err(io::ErrorKind::NotFound);
+            let _ = command_barred_target(&mut script, command);
+            scripts.push((format!("{command:?}: missing guardian"), script));
+        }
+
+        // No reap attempt ever answered.
+        let mut script = Script::stalled();
+        script.write = Err(io::ErrorKind::Interrupted);
+        script.guardian_alive = Err(io::ErrorKind::Interrupted);
+        let _ = command_barred_target(&mut script, command);
+        scripts.push((format!("{command:?}: only interruptions"), script));
+
+        // The killed guardian's wait fails, so its exit is never confirmed.
+        let mut script = Script::stalled();
+        script.guardian_killed = Err(io::ErrorKind::NotFound);
+        let _ = command_barred_target(&mut script, command);
+        scripts.push((format!("{command:?}: killed guardian not ours"), script));
+
+        // The guardian is gone, but no target reap ever answered.
+        let mut script = Script::stalled();
+        script.target_killed = Err(io::ErrorKind::Interrupted);
+        let _ = command_barred_target(&mut script, command);
+        scripts.push((format!("{command:?}: target only interrupted"), script));
+
+        // The guardian is gone, and the target's wait fails.
+        let mut script = Script::stalled();
+        script.target_killed = Err(io::ErrorKind::NotFound);
+        let _ = command_barred_target(&mut script, command);
+        scripts.push((format!("{command:?}: target not ours"), script));
+
+        // A second command on a used pipe makes no calls at all.
+        let mut script = Script::stalled();
+        script.target_killed = Ok(false);
+        let _ = command_barred_target(&mut script, command);
+        let before = script.deferrals();
+        assert_eq!(
+            command_barred_target(&mut script, Terminate),
+            Err(ProcessControlError::AlreadyReleased)
+        );
+        assert_eq!(script.deferrals(), before, "{command:?}: second command");
+    }
+
+    // A target whose kill is refused may stay suspended; it gets its one
+    // reap and is not handed off.
+    let mut script = Script::answering(exited(102));
+    script.kill_target = Err(io::ErrorKind::PermissionDenied);
+    let _ = command_barred_target(&mut script, Release);
+    scripts.push(("refused target kill".to_owned(), script));
+    let mut script = Script::stalled();
+    script.kill_target = Err(io::ErrorKind::PermissionDenied);
+    let _ = kill_and_reap_unguarded_target(&mut script);
+    scripts.push(("refused unguarded kill".to_owned(), script));
+
+    for (name, script) in scripts {
+        assert_eq!(script.deferrals(), 0, "{name}: {:?}", script.calls);
+    }
 }
