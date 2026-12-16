@@ -775,7 +775,7 @@ async fn standing_owner_grant_gets_past_consent_without_asking() {
         body,
         json!({
             "outcome": "executable_missing",
-            "reason": "Agent browser is off. To turn it on, set Agent browser to Automatic in Settings, then restart Browser and Computer Use."
+            "reason": "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use."
         }),
         "standing grant must get the flow's call past consent to the launch check"
     );

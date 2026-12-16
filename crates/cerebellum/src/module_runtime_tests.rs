@@ -171,7 +171,7 @@ async fn browser_controls_check_the_executable_only_for_own_launch() {
             assert_eq!(value["tabs"], json!([]));
         }
         if corr == 4 {
-            assert_eq!(value["reason"], "Agent browser is off. To turn it on, set Agent browser to Automatic in Settings, then restart Browser and Computer Use.");
+            assert_eq!(value["reason"], "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use.");
         }
     }
 }

@@ -300,8 +300,8 @@ fn agent_browser_selector_is_visible_and_restart_only() {
         browser["properties"]["mode"],
         json!({
             "type": "string",
-            "title": "Agent browser",
-            "description": "Find and verify the stable version of Google Chrome when an agent needs a browser.",
+            "title": "Fonso browser",
+            "description": "Find and verify the stable version of Google Chrome when a Fonso needs a browser.",
             "default": "off",
             "oneOf": [{"const":"automatic", "title":"Automatic"}, {"const":"off", "title":"Off"}],
             "x-ck-apply": ApplyKind::ModuleRestart,

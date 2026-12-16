@@ -196,8 +196,8 @@ fn schema_declaration() -> Value {
     };
     let mut browser_mode = field(
         "string",
-        "Agent browser",
-        "Find and verify the stable version of Google Chrome when an agent needs a browser.",
+        "Fonso browser",
+        "Find and verify the stable version of Google Chrome when a Fonso needs a browser.",
         json!("off"),
         ModuleRestart,
     );
@@ -219,7 +219,7 @@ fn schema_declaration() -> Value {
                 "queue_age_stale_ms": integer("Report a waiting action after", "Milliseconds an action may wait in line before health reports it stuck.", config::DEFAULT_QUEUE_AGE_STALE_MS, 1, MAX_STALE_OR_IDLE_MS)
             })), "expert"),
             "computer_use": level(group("Desktop control", computer_use), "simple"),
-            "browser": level(group("Agent browser", json!({
+            "browser": level(group("Fonso browser", json!({
                 "mode": browser_mode,
                 "website_approval": bounded_approval(
                     "Website approval",

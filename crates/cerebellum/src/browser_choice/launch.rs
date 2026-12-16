@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use super::BrowserChoice;
 use crate::{BrowserConfig, BrowserSurface};
 
-pub(crate) const OFF_MESSAGE: &str = "Agent browser is off. To turn it on, set Agent browser to Automatic in Settings, then restart Browser and Computer Use.";
+pub(crate) const OFF_MESSAGE: &str = "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use.";
 pub(crate) const STABLE_ABSENT_MESSAGE: &str = "The stable version of Google Chrome wasn’t found on this computer. Install it, then try again.";
 pub(crate) const UNVERIFIED_MESSAGE: &str = "Couldn’t verify Google Chrome on this computer. Check the Chrome installation before trying again.";
 

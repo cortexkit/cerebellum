@@ -545,7 +545,7 @@ mod tests {
     fn not_configured_reply() -> Value {
         json!({
             "outcome":"executable_missing",
-            "reason":"Agent browser is off. To turn it on, set Agent browser to Automatic in Settings, then restart Browser and Computer Use.",
+            "reason":"Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use.",
         })
     }
 

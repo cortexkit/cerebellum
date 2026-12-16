@@ -2708,7 +2708,7 @@ async fn absent_browser_config_uses_the_route_level_unknown_method_envelope() {
     // REASON, because an operator whose browser is simply unconfigured can act on
     // that and cannot act on "unknown method".
     assert_eq!(error.code, "browser_not_configured");
-    assert_eq!(error.message, "'browser.launch' is not served here: Agent browser is off. To turn it on, set Agent browser to Automatic in Settings, then restart Browser and Computer Use.");
+    assert_eq!(error.message, "'browser.launch' is not served here: Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use.");
     assert_eq!(
         planes.sessions.status(
             "test-session",
