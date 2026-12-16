@@ -63,7 +63,7 @@ pub struct VerifiedSignature {
     pub revocation: Revocation,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DiscoveryRoots {
     roots: [(RootKind, Option<PathBuf>); 3],
     #[cfg(test)]
@@ -246,25 +246,31 @@ impl DiscoveryRoots {
         &self,
         config: &crate::browser_config::BrowserConfig,
     ) -> Result<PreparedExecutable, DiscoveryError> {
-        let native = native_pe_machine().map_err(|_| DiscoveryError::NativeMachineUnavailable)?;
         let publisher = config
             .expected_identity
             .as_deref()
             .unwrap_or(CHROME_PUBLISHER);
-        let (candidate, skipped) =
-            self.select(config.executable_path.as_deref(), native, |held| {
-                #[cfg(test)]
-                let reading = self
-                    .signature_reading
-                    .map_or_else(|| held.read_signature_status(), |read| read(&held));
-                #[cfg(not(test))]
-                let reading = held.read_signature_status();
-                let signature = check_signature(reading, publisher)?;
-                let image_id =
-                    file_identity(held.image()).map_err(|_| IdentityCheck::PathUnstable)?;
-                let image_sha256 = image_sha256(held.image()).map_err(|_| IdentityCheck::Digest)?;
-                Ok((held, signature, image_id, image_sha256))
-            })?;
+        self.prepare_executable(config.executable_path.as_deref(), publisher)
+    }
+
+    pub(crate) fn prepare_executable(
+        &self,
+        explicit: Option<&Path>,
+        publisher: &str,
+    ) -> Result<PreparedExecutable, DiscoveryError> {
+        let native = native_pe_machine().map_err(|_| DiscoveryError::NativeMachineUnavailable)?;
+        let (candidate, skipped) = self.select(explicit, native, |held| {
+            #[cfg(test)]
+            let reading = self
+                .signature_reading
+                .map_or_else(|| held.read_signature_status(), |read| read(&held));
+            #[cfg(not(test))]
+            let reading = held.read_signature_status();
+            let signature = check_signature(reading, publisher)?;
+            let image_id = file_identity(held.image()).map_err(|_| IdentityCheck::PathUnstable)?;
+            let image_sha256 = image_sha256(held.image()).map_err(|_| IdentityCheck::Digest)?;
+            Ok((held, signature, image_id, image_sha256))
+        })?;
         let (held, signature, image_id, image_sha256) = candidate;
         let token_elevated = current_process_token_facts()
             .ok_or(DiscoveryError::TokenElevationUnavailable)?

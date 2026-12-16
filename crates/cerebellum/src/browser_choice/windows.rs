@@ -1,8 +1,10 @@
 //! Resolve Chrome Stable through the discovery used for Windows launches.
 
-use super::{resolution::ResolutionFailure, BrowserProduct, BrowserTiming};
+#[cfg(test)]
+use super::BrowserTiming;
+use super::{resolution::ResolutionFailure, BrowserProduct};
 use crate::windows_launch::discovery::{
-    DiscoveryError, DiscoveryRoots, PreparedExecutable, SkipReason,
+    DiscoveryError, DiscoveryRoots, PreparedExecutable, SkipReason, CHROME_PUBLISHER,
 };
 
 pub(crate) fn resolve(
@@ -10,20 +12,21 @@ pub(crate) fn resolve(
     product: BrowserProduct,
 ) -> Result<PreparedExecutable, ResolutionFailure> {
     let BrowserProduct::ChromeStable = product;
-    let config = BrowserTiming::default().into_pathless_config();
-    roots.prepare(&config).map_err(|error| match error {
-        DiscoveryError::Exhausted { skipped, .. }
-            if roots.all_roots_known()
-                && skipped
-                    .iter()
-                    .all(|skip| skip.reason == SkipReason::Missing) =>
-        {
-            ResolutionFailure::NotInstalled
-        }
-        // A wrong-machine install or an unreadable root is not confirmed absence.
-        _ => ResolutionFailure::Unverified,
-    })
+    roots
+        .prepare_executable(None, CHROME_PUBLISHER)
+        .map_err(|error| match error {
+            DiscoveryError::Exhausted { skipped, .. }
+                if roots.all_roots_known()
+                    && skipped
+                        .iter()
+                        .all(|skip| skip.reason == SkipReason::Missing) =>
+            {
+                ResolutionFailure::NotInstalled
+            }
+            // An install for another architecture or an unreadable root does not prove absence.
+            _ => ResolutionFailure::Unverified,
+        })
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

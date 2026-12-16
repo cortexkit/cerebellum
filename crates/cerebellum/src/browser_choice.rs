@@ -1,5 +1,11 @@
 //! Select the agent browser separately from its timing and the runtime surface.
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, windows_agent_browser_reviewed)
+))]
+pub(crate) mod attempt;
 pub(crate) mod detection;
 pub(crate) mod launch;
 #[cfg(target_os = "linux")]
@@ -133,6 +139,8 @@ type OpenWindowsForTest = Box<dyn FnOnce(&LaunchRecoveryRegistry) -> Arc<Product
 pub(crate) struct ConstructionHooks {
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) open_windows_launch: Option<OpenWindowsForTest>,
+    #[cfg(all(windows, windows_agent_browser_reviewed))]
+    pub(crate) windows_automatic: Option<crate::browser_launch_service::AutomaticHooks>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) automatic: Option<crate::browser_launch_service::AutomaticHooks>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -151,6 +159,8 @@ pub(crate) struct BrowserConstruction {
     service: Option<Arc<ProductionLaunchService>>,
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     automatic_hooks: Option<crate::browser_launch_service::AutomaticHooks>,
+    #[cfg(all(test, windows, windows_agent_browser_reviewed))]
+    windows_automatic: Option<crate::browser_launch_service::AutomaticHooks>,
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     capture_env: Option<login_capture::CaptureEnv>,
 }
@@ -194,6 +204,10 @@ pub(crate) fn construct(
         ))
     ))]
     let _ = hooks;
+    #[cfg(all(test, windows, windows_agent_browser_reviewed))]
+    let windows_automatic = hooks
+        .as_ref()
+        .and_then(|hooks| hooks.windows_automatic.clone());
 
     #[cfg(any(
         target_os = "macos",
@@ -270,6 +284,8 @@ pub(crate) fn construct(
         service,
         #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
         automatic_hooks: automatic,
+        #[cfg(all(test, windows, windows_agent_browser_reviewed))]
+        windows_automatic,
         #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
         capture_env,
     }
@@ -314,8 +330,14 @@ impl BrowserConstruction {
         });
         #[cfg(all(windows, windows_agent_browser_reviewed))]
         return self.service.as_ref().map(|service| {
-            capture.set_launcher(service.clone());
-            service.clone() as Arc<dyn BrowserSessionLauncher>
+            let chosen = Arc::new(crate::browser_launch_service::ChosenLaunchService {
+                service: service.clone(),
+                choice: self.choice.clone(),
+                #[cfg(test)]
+                hooks: self.windows_automatic.clone(),
+            });
+            capture.set_launcher(chosen.clone());
+            chosen as Arc<dyn BrowserSessionLauncher>
         });
         #[cfg(not(any(
             target_os = "macos",

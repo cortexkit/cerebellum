@@ -24,8 +24,8 @@ use crate::{
     },
     login_capture::{
         CaptureBrowser, CaptureDriveError, CaptureEnv, CaptureFs, CaptureLaunchRefusal,
-        CaptureLauncher, CapturePlacement, CapturePresentError, CookieHeader, CookieHeaderError,
-        HostFs, ResidueEntry, SessionProbe,
+        CaptureLauncher, CapturePlacement, CapturePresentError, CaptureScratch, CookieHeader,
+        CookieHeaderError, HostFs, ResidueEntry, SessionProbe,
     },
     profile::{HeldManagedRoot, ProfileLifecycle, RootError},
     profile_custody::{GenerationObservation, ProfileCustodyKey, SupervisorGeneration},
@@ -38,8 +38,8 @@ use crate::{
 };
 
 use super::{
-    live::{discovery_refusal, LiveCleanup, ProfileScope},
-    ProductionLaunchService,
+    live::{check_automatic, LiveCleanup, ProfileScope},
+    AutomaticAttempt, ChosenLaunchService, ProductionLaunchService,
 };
 
 const CONTEXT: &str = "browser.capture_login";
@@ -300,15 +300,70 @@ impl CaptureLauncher for ProductionLaunchService {
         attempt: &str,
         placement: &CapturePlacement,
     ) -> Result<Box<dyn CaptureBrowser>, CaptureLaunchRefusal> {
-        self.start_capture(accepted, attempt, placement)
-            .map_err(|refusal| CaptureLaunchRefusal {
-                stage: refusal
-                    .get("stage")
-                    .or_else(|| refusal.get("outcome"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("launch")
-                    .to_owned(),
+        self.start_capture(accepted, attempt, placement, None)
+            .map_err(capture_launch_refusal)
+    }
+}
+
+impl CaptureLauncher for ChosenLaunchService {
+    fn preflight_capture(&self) -> Result<(), Value> {
+        self.service.preflight_capture()
+    }
+
+    fn launch_capture(
+        &self,
+        accepted: &AcceptedBindFacts,
+        attempt: &str,
+        placement: &CapturePlacement,
+    ) -> Result<Box<dyn CaptureBrowser>, CaptureLaunchRefusal> {
+        self.launch_capture_cancellable(accepted, attempt, placement, &|| false)
+            .map_err(|(refusal, _)| refusal)
+    }
+
+    fn launch_capture_cancellable(
+        &self,
+        accepted: &AcceptedBindFacts,
+        attempt: &str,
+        placement: &CapturePlacement,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn CaptureBrowser>, (CaptureLaunchRefusal, CaptureScratch)> {
+        self.service
+            .start_capture(
+                accepted,
+                attempt,
+                placement,
+                self.attempt(cancelled).as_ref(),
+            )
+            .map_err(|refusal| {
+                let scratch = if refusal["outcome"] == "cleanup_failure" {
+                    self.scratch_on_unproven_cleanup()
+                } else {
+                    CaptureScratch::Dispose
+                };
+                (capture_launch_refusal(refusal), scratch)
             })
+    }
+
+    fn scratch_on_unproven_cleanup(&self) -> CaptureScratch {
+        if matches!(
+            self.choice,
+            crate::browser_choice::BrowserChoice::Automatic { .. }
+        ) {
+            CaptureScratch::Retain
+        } else {
+            CaptureScratch::Dispose
+        }
+    }
+}
+
+fn capture_launch_refusal(refusal: Value) -> CaptureLaunchRefusal {
+    CaptureLaunchRefusal {
+        stage: refusal
+            .get("stage")
+            .or_else(|| refusal.get("outcome"))
+            .and_then(Value::as_str)
+            .unwrap_or("launch")
+            .to_owned(),
     }
 }
 
@@ -322,6 +377,7 @@ impl ProductionLaunchService {
         accepted: &AcceptedBindFacts,
         attempt: &str,
         placement: &CapturePlacement,
+        automatic: Option<&AutomaticAttempt<'_>>,
     ) -> Result<Box<dyn CaptureBrowser>, Value> {
         #[cfg(test)]
         let _trace = crate::windows_launch::real_browser_tests::setup_trace(
@@ -338,11 +394,12 @@ impl ProductionLaunchService {
             .startup
             .as_ref()
             .map_err(|_| internal_failure_reply("startup_recovery"))?;
-        let executable = self.prepare_executable().map_err(discovery_refusal)?;
+        let image = self.resolve_executable(automatic)?;
         let context = stamped_context(accepted)
             .map_err(|_| internal_failure_reply("capture_profile_path"))?;
         state
             .with_journal(|journal| {
+                check_automatic(automatic)?;
                 let lifecycle = open_lifecycle(root).map_err(|_| invalid())?;
                 let _held_parent = checked_root(
                     &lifecycle
@@ -368,13 +425,14 @@ impl ProductionLaunchService {
                         key,
                         context: &context,
                         capture_id: Some(id),
+                        automatic,
                     },
                 )?;
                 if profile.directory() != expected {
                     return Err(self.rollback_before_ready(state, profile, invalid()));
                 }
                 let (ready, cleanup) =
-                    self.launch_held(state, journal, executable, accepted, attempt, profile)?;
+                    self.launch_held(state, journal, image, accepted, attempt, profile)?;
                 Ok(Box::new(WindowsCaptureBrowser {
                     process: Some(LiveProcess::new(ready)),
                     cleanup: Some(cleanup),

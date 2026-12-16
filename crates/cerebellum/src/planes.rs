@@ -626,6 +626,7 @@ impl Planes {
                             service
                         }
                     })),
+                    windows_automatic: None,
                 }),
             },
         );
