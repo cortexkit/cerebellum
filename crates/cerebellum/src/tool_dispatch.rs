@@ -2167,7 +2167,7 @@ pub(super) async fn serve_browser_with_consent(
             return planes.browser.finish_reply(capability.name(), reply);
         }
     };
-    pending["ask_id"] = json!(id);
+    question.note_pending(&id, &mut pending);
     if detached {
         pending["context"] = reply["context"].clone();
         return planes.browser.finish_reply(capability.name(), pending);

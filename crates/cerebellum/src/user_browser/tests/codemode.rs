@@ -930,7 +930,18 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     ))
     .unwrap();
     assert!(saved[0].lifecycle.user_browser_detached);
-    assert!(saved[0].lifecycle.user_browser_grant.is_some());
+    let intent = saved[0].lifecycle.user_browser_grant.as_ref().unwrap();
+    assert_eq!(intent.severity, Severity::new(3, false, false));
+    assert!(intent.hazards.is_empty());
+    let card = &script.calls()[0].1;
+    assert_eq!(
+        card["prompt"],
+        "Let the agent use https://example.com in your Chrome?"
+    );
+    assert_eq!(
+        card["scope"],
+        json!({"browser":"user","origins":["https://example.com"],"severity_tier":3,"hazards":[]})
+    );
     for scope in script.scopes() {
         assert_eq!(scope.scope_ref, "card-tests");
     }
@@ -944,7 +955,9 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     // The next browser request already has a queue position when it drains
     // approval. The original held action must not block that request while
     // waiting behind its queue position.
-    let answered_at = fixture.planes.management.agent_grants().now_ms();
+    let store = fixture.planes.management.agent_grants();
+    let answered_at = store.now_ms();
+    assert!(store.live_rows(None, answered_at).unwrap().is_empty());
     let answer = super::website_reader::answer("el_site_run", "allow_30m", Some(answered_at));
     script
         .then(
@@ -957,6 +970,11 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
         .await;
     assert!(retry.get("held").is_none(), "{retry}");
     assert_eq!(structured(&retry)["outcome"], "ok", "{retry}");
+    let rows = store.live_rows(None, store.now_ms()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].max_level, 3);
+    assert!(rows[0].hazards.is_empty());
+    assert_eq!(rows[0].expires_at_ms, Some(answered_at + 1_800_000));
     let opened = structured(&retry)["tab"].as_str().unwrap();
     assert_eq!(
         fixture.state.lock().unwrap().tabs[opened].url,
@@ -1407,4 +1425,260 @@ async fn a_run_without_the_held_reader_gets_held_unsupported_for_a_site_card() {
         [wire::CONSENT_REQUEST, wire::CONSENT_DETACH]
     );
     assert!(fixture.state.lock().unwrap().captures.is_empty());
+}
+
+/// What Your Chrome tells the agent while a site card waits for the person.
+mod waiting_site_card {
+    use super::*;
+
+    /// The next step a waiting website card gives, written out here so the
+    /// expected replies do not reuse the code under test.
+    const REMEDY: &str =
+        "Wait for the person's answer. If the request was stopped, re-read before acting.";
+
+    const SITE: &str = "https://example.com";
+
+    /// Two cards a waiting call can leave open.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        /// A first read, on a card that also offers access to public sites.
+        Mixed,
+        /// A head agent asks ahead to edit a site it can already read.
+        Partial,
+    }
+
+    /// The fixture for `case` and the request that leaves its card waiting.
+    async fn waiting_fixture(script: &Arc<ScriptedCingulate>, case: Case) -> (Fixture, Value) {
+        script.report_features(Some(crate::cingulate_client::features::CingulateFeatures {
+            option_group: true,
+            card_picks: true,
+            ..Default::default()
+        }));
+        let fixture = Fixture::scripted(script);
+        *fixture.planes.approvals.write().unwrap() = crate::settings::ApprovalSettings {
+            user_browser_all_sites: true,
+            ..Default::default()
+        };
+        if case == Case::Mixed {
+            // A public site seen through a public address can be offered
+            // with the other public sites.
+            let mut state = fixture.state.lock().unwrap();
+            state.top_level_only = true;
+            state.main_peer = Some("8.8.8.8");
+        }
+        let tab = fixture.claim(1).await;
+        if case == Case::Mixed {
+            return (fixture, snapshot_args(&tab));
+        }
+        let store = fixture.planes.management.agent_grants();
+        let now = store.now_ms();
+        store
+            .seed_grant(
+                crate::agent_grants::AgentGrant {
+                    id: String::new(),
+                    holder: crate::agent_grants::GrantHolder::Head {
+                        agent_id: "test-project".into(),
+                    },
+                    subject: crate::agent_grants::GrantSubject::Origin(SITE.into()),
+                    browser_target: Some(crate::agent_grants::BrowserTarget::UserBrowser),
+                    machine_uuid: "test-machine".into(),
+                    granted_at_ms: now,
+                    expires_at_ms: None,
+                    card_ref: Some("earlier-answer".into()),
+                    max_level: 2,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                now,
+            )
+            .unwrap();
+        let edit = json!({"browser":"user","action":"open_grant",
+            "origins":[SITE],"severity_tier":3,"hazards":[]});
+        (fixture, edit)
+    }
+
+    /// Neither the site nor any word of the levels and choices the card
+    /// offers appears.
+    fn assert_no_offer(said: &str) {
+        for word in [
+            "example.com",
+            "Full",
+            "Edit",
+            "eligible public",
+            "hazard",
+            "severity",
+            "tier",
+            "credential",
+            "financial",
+        ] {
+            assert!(!said.contains(word), "{word} in {said}");
+        }
+    }
+
+    /// The text and structured result say only that approval is pending,
+    /// which request the person was shown and what to do next, with the
+    /// browser it is about and that no input was sent. A held reply also
+    /// keeps the fields the held call is routed by: the request id, the
+    /// kind of card and the site the agent itself named.
+    fn assert_waiting(reply: &Value, ask_id: &str, held: bool) {
+        let expected = json!({
+            "outcome": "consent_pending",
+            "ask_id": ask_id,
+            "remedy": REMEDY,
+            "browser": "user",
+            "input_dispatched": false,
+        });
+        let structured = structured(reply);
+        assert_eq!(*structured, expected);
+        assert_no_offer(&structured.to_string());
+        let [text] = reply["content"].as_array().unwrap().as_slice() else {
+            panic!("one text part: {reply}")
+        };
+        let text = text["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "Waiting for the person to answer a consent question (ask_id {ask_id}).\n{REMEDY}"
+            )
+        );
+        assert_no_offer(text);
+        if held {
+            assert_eq!(reply["held"]["reason"], "consent", "{reply}");
+            let detail = &reply["held"]["detail"];
+            assert_eq!(detail["ask_id"], ask_id, "{reply}");
+            assert_eq!(detail["kind"], "user_browser_site", "{reply}");
+            assert_eq!(detail["origin"], SITE, "{reply}");
+            assert_ne!(reply["isError"], true, "{reply}");
+        } else {
+            assert!(reply.get("held").is_none(), "{reply}");
+            // A route that cannot hold the call reads a waiting card as a
+            // result that did not run, as it always has.
+            assert_eq!(reply["errorCode"], "consent_pending", "{reply}");
+        }
+    }
+
+    /// A call that finds the card still waiting reads the answers feed first.
+    fn no_answers_yet(script: &Arc<ScriptedCingulate>) {
+        script
+            .then(
+                wire::CONSENT_ANSWERS,
+                Reply::Result(json!({"records":[],"cursor":0})),
+            )
+            .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":0})));
+    }
+
+    /// The one card put to the person keeps the terms the replies leave out,
+    /// and nothing new is granted while it waits.
+    fn assert_one_card(script: &ScriptedCingulate, fixture: &Fixture, case: Case) {
+        let requests: Vec<_> = script
+            .calls()
+            .into_iter()
+            .filter(|(method, _)| method == wire::CONSENT_REQUEST)
+            .collect();
+        let [(_, card)] = requests.as_slice() else {
+            panic!("{case:?}: one card: {requests:?}")
+        };
+        assert_eq!(
+            card["prompt"], "Let the agent use https://example.com in your Chrome?",
+            "{case:?}"
+        );
+        assert_eq!(
+            card["scope"],
+            json!({"browser":"user","origins":[SITE],"severity_tier":3,"hazards":[]}),
+            "{case:?}"
+        );
+        let options = card["options"].as_array().unwrap();
+        let site = options.iter().find(|o| o["id"] == "allow_30m").unwrap();
+        assert_eq!(site["label"], "Allow on example.com for 30 minutes");
+        assert_eq!(
+            site["detail"],
+            "Up to filling in forms and other changes that can be undone."
+        );
+        assert_eq!(
+            options.iter().any(|o| o["id"] == "allow_all_sites_30m"),
+            case == Case::Mixed,
+            "{case:?}"
+        );
+        let store = fixture.planes.management.agent_grants();
+        let rows = store.live_rows(None, store.now_ms()).unwrap();
+        assert_eq!(rows.len(), usize::from(case == Case::Partial), "{case:?}");
+        if let [earlier] = rows.as_slice() {
+            assert_eq!(earlier.max_level, 2, "{case:?}");
+            assert!(earlier.hazards.is_empty(), "{case:?}");
+        }
+        assert!(
+            fixture.state.lock().unwrap().captures.is_empty(),
+            "{case:?}"
+        );
+    }
+
+    fn pending(id: &str) -> Reply {
+        Reply::Result(json!({"elicitation_id":id,"state":"pending"}))
+    }
+
+    fn detached(id: &str) -> Reply {
+        Reply::Result(json!({"elicitation_id":id,"state":"pending","detached":true}))
+    }
+
+    /// A direct call whose card is still open when it stops waiting, and the
+    /// same call again while the card still waits.
+    #[tokio::test]
+    async fn a_direct_call_and_its_retry_name_only_the_request_and_the_next_step() {
+        for case in [Case::Mixed, Case::Partial] {
+            let script = ScriptedCingulate::new();
+            let (fixture, request) = waiting_fixture(&script, case).await;
+            let mut facts = fixture.planes.routes.get(1, 1).unwrap();
+            facts.consumer_capabilities =
+                vec![cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string()];
+            fixture.planes.routes.insert(1, 1, facts);
+            let id = "el_site_waiting";
+            for retry in [false, true] {
+                if retry {
+                    no_answers_yet(&script);
+                } else {
+                    script.then(
+                        wire::CONSENT_REQUEST,
+                        Reply::Result(json!({"elicitation_id":id})),
+                    );
+                }
+                script
+                    .then(wire::CONSENT_AWAIT, pending(id))
+                    .then(wire::CONSENT_DETACH, detached(id));
+                let reply = fixture
+                    .finish(fixture.start_arbitrated(request.clone()))
+                    .await;
+                assert_waiting(&reply, id, false);
+            }
+            assert_one_card(&script, &fixture, case);
+        }
+    }
+
+    /// A codemode run held on the card, and a second held call while the
+    /// card still waits.
+    #[tokio::test]
+    async fn a_held_call_and_its_retry_name_only_the_request_and_the_next_step() {
+        for case in [Case::Mixed, Case::Partial] {
+            let script = ScriptedCingulate::new();
+            let (fixture, request) = waiting_fixture(&script, case).await;
+            bind_run(&fixture, true).await;
+            let id = "el_site_held";
+            script
+                .then(
+                    wire::CONSENT_REQUEST,
+                    Reply::Result(json!({"elicitation_id":id})),
+                )
+                .then(wire::CONSENT_DETACH, detached(id));
+            for key in ["waiting-run", "waiting-run-again"] {
+                if key == "waiting-run-again" {
+                    no_answers_yet(&script);
+                }
+                let reply = fixture
+                    .finish(start_run(&fixture, request.clone(), Some(key)))
+                    .await;
+                assert_waiting(&reply, id, true);
+            }
+            assert_one_card(&script, &fixture, case);
+        }
+    }
 }

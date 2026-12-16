@@ -547,9 +547,12 @@ async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
             json!({"origins":[private,FIRST],"severity_tier":3,"hazards":[]}),
         )
         .await;
-    assert_eq!(opened["origins"], json!([FIRST]));
-    assert_eq!(opened["already_covered_origins"], json!([private]));
+    assert_eq!(
+        opened,
+        crate::management::website_offer::website_pending_reply("uncovered")
+    );
     let request = &fixture.service.calls()[0].1;
+    assert_eq!(request["scope"], json!({"origins":[FIRST],"tier":3}));
     assert!(request["options"]
         .as_array()
         .unwrap()
@@ -562,6 +565,7 @@ async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].subject, GrantSubject::AllSites);
+    assert_eq!(rows[0].max_level, 3);
     let demand = |origin: &str| crate::agent_grants::GrantDemand::Browser {
         target: BrowserTarget::AgentProfile,
         origin: origin.into(),

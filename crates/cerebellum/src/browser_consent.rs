@@ -1064,7 +1064,14 @@ mod tests {
             if expected == "granted" {
                 assert!(fixture.service.methods().is_empty());
             } else {
-                assert_eq!(reply["origins"], json!([origin]));
+                assert_eq!(
+                    reply,
+                    crate::management::website_offer::website_pending_reply("el_missing")
+                );
+                assert_eq!(
+                    fixture.service.calls()[0].1["scope"]["origins"],
+                    json!([origin])
+                );
                 assert_eq!(
                     fixture.service.methods(),
                     ["consent.request", "consent.detach"]
@@ -1103,15 +1110,19 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(reply["outcome"], "consent_pending", "{reply}");
-        assert_eq!(reply["origins"], json!(["https://missing.example.org"]));
+        // The covered site is left out of the question, and neither list is
+        // repeated in the reply the agent reads while the person decides.
         assert_eq!(
-            reply["already_covered_origins"],
-            json!(["https://child.example.com"])
+            reply,
+            crate::management::website_offer::website_pending_reply("el_partial")
         );
         assert_eq!(
             fixture.service.methods(),
             ["consent.request", "consent.detach"]
+        );
+        assert_eq!(
+            fixture.service.calls()[0].1["scope"]["origins"],
+            json!(["https://missing.example.org"])
         );
         let request = fixture.service.calls()[0].1.to_string();
         assert!(request.contains("missing.example.org"), "{request}");
@@ -1393,11 +1404,41 @@ mod tests {
                 0
             );
             fixture.raised("el_retry");
-            let retry = fixture.open().await;
+            let conversation = fixture
+                .planes
+                .routes
+                .get(4, 1)
+                .unwrap()
+                .identity
+                .conversation_key;
+            let noted = || {
+                fixture.planes.management.unreached_browser_grant_for_test(
+                    &conversation,
+                    "https://requested.example.com",
+                )
+            };
+            // Only a question nobody was shown is noted for the next request.
+            let failed = noted().await;
             assert_eq!(
-                retry["previous_request"]["disposition"].as_str(),
-                (expected == "not_put_to_anyone").then_some("not_put_to_anyone")
+                failed.is_some(),
+                expected == "not_put_to_anyone",
+                "{code}: {failed:?}"
             );
+            let retry = fixture.open().await;
+            // The retry's card reached the consent service, so its reply says
+            // only that it waits, under its own id, and what to do next.
+            assert_eq!(
+                retry,
+                json!({
+                    "outcome": "consent_pending",
+                    "ask_id": "el_retry",
+                    "remedy": "Wait for the person's answer. If the request was stopped, re-read before acting.",
+                }),
+                "{code}"
+            );
+            // Putting the retry's card up does not show that anyone saw it, so
+            // the earlier question's note is kept.
+            assert_eq!(noted().await, failed, "{code}");
         }
     }
 
