@@ -1423,7 +1423,9 @@ enum HandoffEnd {
 /// clone until that task has ended, so a caller that is dropped while one
 /// runs cannot free the slot for another capture early.
 #[derive(Clone)]
-struct InProgress(Arc<SlotHold>);
+struct InProgress {
+    _hold: Arc<SlotHold>,
+}
 
 struct SlotHold {
     busy: Arc<Mutex<bool>>,
@@ -1591,11 +1593,13 @@ impl CaptureModule {
             return None;
         }
         *busy = true;
-        Some(InProgress(Arc::new(SlotHold {
-            busy: Arc::clone(&self.in_progress),
-            #[cfg(test)]
-            released: Arc::clone(&self.slot_released),
-        })))
+        Some(InProgress {
+            _hold: Arc::new(SlotHold {
+                busy: Arc::clone(&self.in_progress),
+                #[cfg(test)]
+                released: Arc::clone(&self.slot_released),
+            }),
+        })
     }
 
     /// Clean the capture root once at module startup.
