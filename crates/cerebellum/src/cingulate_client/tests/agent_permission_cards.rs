@@ -520,10 +520,11 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
     // Both site lifetimes stay origin-scoped on a non-default port, so the
     // second answer replaces the same subject rather than adding a domain.
     let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(100));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = Arc::new(
         crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
             .with_clock(clock.clone())
-            .with_test_website_clock(),
+            .with_lease_clock(uptime.clone()),
     );
     let plane = crate::management::ManagementPlane::new(Arc::new(
         crate::management::PlatformResolver::new(),
@@ -599,9 +600,12 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                 .register_agent_website(question, desk.raised(&id).unwrap(), observed)
                 .unwrap();
             clock.advance_ms(1);
+            uptime.advance_ms(1);
             let record = Record::parse(json!({"elicitation_id":id,"state":"answered",
-                "answered_choice_id":choice,"answered_at_ms":store.now_ms()}))
-            .unwrap();
+                "answered_choice_id":choice,"answered_at_ms":store.now_ms(),
+                "answered_uptime_ms":uptime.now_ms()}))
+            .unwrap()
+            .received_at(store.arrival_uptime_ns());
             let result = plane
                 .settle_browser_grant_sync(
                     &id,
@@ -679,4 +683,36 @@ async fn stripped_profile_danger_answers_never_mint_a_row() {
         crate::management::BrowserGrantSettlement::UnrecognizedAnswer
     );
     assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
+}
+
+/// A reply read during a call carries the elapsed reading taken when it
+/// arrived, and keeps it however long the record waits to be applied. A desk
+/// without the grant store's clock records none, and never makes one up.
+#[tokio::test]
+async fn an_in_call_reply_keeps_the_elapsed_reading_of_its_arrival() {
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    for clocked in [true, false] {
+        let service = ScriptedCingulate::new();
+        service.then(
+            "consent.get",
+            Reply::Result(json!({"elicitation_id":"el_read","state":"pending"})),
+        );
+        let mut desk = ConsentDesk::new(Arc::new(service));
+        if clocked {
+            desk = desk.with_receipt_clock(Some(uptime.clone()));
+        }
+        let live = LiveCall::new(
+            Some(&stamp("worker-golden", Some("agent-golden"))),
+            Arc::new(TestHold(AtomicBool::new(true))),
+        )
+        .unwrap();
+        let mut session = desk.session(&live).await.unwrap();
+        uptime.set_ms(7);
+        let record = session.get("el_read").await.unwrap();
+        uptime.advance_ms(5);
+        let kept = record.clone();
+        let expected = clocked.then_some(7_000_000);
+        assert_eq!(record.received_uptime_ns, expected, "clocked={clocked}");
+        assert_eq!(kept.received_uptime_ns, expected, "clocked={clocked}");
+    }
 }

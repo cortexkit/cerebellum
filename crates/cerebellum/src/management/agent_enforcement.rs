@@ -430,6 +430,19 @@ impl ManagementPlane {
         let now = settled.wall_ms;
         let raw_time = record.raw.get("answered_at_ms");
         let answered_at = raw_time.and_then(serde_json::Value::as_u64);
+        // A temporary grant whose acceptance reading is verified for this
+        // request runs on the elapsed clock alone, so its wall stamp may look
+        // later than this computer's wall clock (set back since the answer).
+        // Every other answer still needs a stamp no later than now.
+        let elapsed_verified = !always
+            && observed
+                .before_request
+                .verified_answer_end_ns(
+                    &settled,
+                    record.received_uptime_ns,
+                    record.answered_uptime_ms(),
+                )
+                .is_some();
         if current.applied
             || current.lifecycle.ended
             || current.lifecycle.answer_lost
@@ -445,7 +458,7 @@ impl ManagementPlane {
             || record.state != CardState::Answered
             || record.answered_choice_id.as_deref() != Some(choice.option_id())
             || (raw_time.is_some() && answered_at.is_none())
-            || answered_at.is_some_and(|at| at > now)
+            || answered_at.is_some_and(|at| at > now && !elapsed_verified)
             || (current.lifecycle.answered
                 && (current.lifecycle.answer_choice.as_deref() != Some(choice.option_id())
                     || current
@@ -462,7 +475,9 @@ impl ManagementPlane {
             (WebsiteAnswerTerms::Frozen(terms) | WebsiteAnswerTerms::Legacy(terms), Some(at)) => {
                 (terms, at)
             }
-            (WebsiteAnswerTerms::Legacy(terms), None) if observed.before_request.wall_ms <= now => {
+            (WebsiteAnswerTerms::Legacy(terms), None)
+                if observed.before_request.wall_ms <= now || elapsed_verified =>
+            {
                 (terms, observed.before_request.wall_ms)
             }
             _ => return BrowserGrantSettlement::NotGranted,
@@ -478,8 +493,18 @@ impl ManagementPlane {
         let deadline = if always {
             None
         } else {
-            observed.before_request.deadline(&settled, start)
+            observed.before_request.deadline(
+                &settled,
+                record.received_uptime_ns,
+                start,
+                record.answered_uptime_ms(),
+            )
         };
+        // The rows show the elapsed deadline as a wall time at settlement.
+        // Only the elapsed deadline decides whether they are live.
+        let expiry = deadline
+            .as_ref()
+            .map_or(expiry, |deadline| Some(deadline.wall_ms()));
         let mut selected = Vec::new();
         for site in sites(pending, choice) {
             let Some(prior) = observed.sites.get(&site) else {
@@ -540,8 +565,10 @@ impl ManagementPlane {
             batch.push((row, admission));
         }
         let publish_now = store.now_ms();
-        let expired =
-            !always && (deadline.is_none() || expiry.is_some_and(|end| end <= publish_now));
+        // A timed answer without a live elapsed deadline grants nothing. The
+        // wall clock can't expire one that has: the store checks its elapsed
+        // deadline before and after the save.
+        let expired = !always && deadline.is_none();
         let installed: Vec<AgentGrant> = batch.iter().map(|(row, _)| row.clone()).collect();
         let result = if expired {
             Ok(BrowserAnswerWrite::NotApplied)

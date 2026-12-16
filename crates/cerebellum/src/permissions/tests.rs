@@ -149,6 +149,19 @@ fn fixture(
     Arc<Clock>,
     Arc<InMemoryAgentGrantStorage>,
 ) {
+    let (planes, store, clock, backend, _) = fixture_with_uptime(rows);
+    (planes, store, clock, backend)
+}
+/// The fixture and the elapsed clock its temporary website leases run on.
+fn fixture_with_uptime(
+    rows: Vec<AgentGrant>,
+) -> (
+    Planes,
+    Arc<AgentGrants>,
+    Arc<Clock>,
+    Arc<InMemoryAgentGrantStorage>,
+    Arc<crate::agent_grants::TestWebsiteClock>,
+) {
     let backend = Arc::new(InMemoryAgentGrantStorage::default());
     backend
         .save(&AgentGrantStoreState {
@@ -157,10 +170,11 @@ fn fixture(
         })
         .unwrap();
     let clock = Arc::new(Clock(AtomicU64::new(NOW)));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = Arc::new(
         AgentGrants::open(backend.clone(), &Empty, Some(MACHINE.into()))
             .with_clock(clock.clone())
-            .with_test_website_clock(),
+            .with_lease_clock(uptime.clone()),
     );
     // The listing and revoke tests exercise permissions issued by the running
     // service. Issue the temporary website fixtures here with their fixed IDs.
@@ -177,7 +191,7 @@ fn fixture(
     );
     planes.management =
         Arc::new(management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(store.clone()));
-    (planes, store, clock, backend)
+    (planes, store, clock, backend, uptime)
 }
 fn facts(principal: Principal) -> AcceptedBindFacts {
     AcceptedBindFacts::from_bind(
@@ -296,10 +310,12 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
 }
 async fn run_vector(name: &str) {
     let expected = vector(name);
-    let (planes, store, clock, _) = fixture(corpus_rows());
-    clock
-        .0
-        .store(expected["now_ms"].as_u64().unwrap(), Ordering::SeqCst);
+    let (planes, store, clock, _, uptime) = fixture_with_uptime(corpus_rows());
+    // The vector's time passes on both clocks: temporary website permissions
+    // end only on the elapsed clock.
+    let now_ms = expected["now_ms"].as_u64().unwrap();
+    clock.0.store(now_ms, Ordering::SeqCst);
+    uptime.advance_ms(now_ms.checked_sub(NOW).unwrap());
     if name.ends_with("after-upgrade") {
         let mut upgraded = corpus_rows().remove(0);
         upgraded.granted_at_ms = clock.now_ms();

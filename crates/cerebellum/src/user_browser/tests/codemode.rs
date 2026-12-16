@@ -958,7 +958,12 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     let store = fixture.planes.management.agent_grants();
     let answered_at = store.now_ms();
     assert!(store.live_rows(None, answered_at).unwrap().is_empty());
-    let answer = super::website_reader::answer("el_site_run", "allow_30m", Some(answered_at));
+    let answer = super::website_reader::answer_accepted(
+        store,
+        "el_site_run",
+        "allow_30m",
+        Some(answered_at),
+    );
     script
         .then(
             wire::CONSENT_ANSWERS,

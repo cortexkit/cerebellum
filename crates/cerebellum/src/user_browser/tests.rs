@@ -365,8 +365,15 @@ impl Fixture {
                 ))
                 .with_agent_grants(grants),
             );
+            // Answers arriving at the desk are read on the swapped-in store's clock.
+            planes
+                .consent
+                .set_receipt_clock(planes.management.agent_grants().website_clock());
         }
         register(&planes);
+        // The site double accepts answers on this computer, so it reports the
+        // suspend-inclusive clock of the grant store that will apply them.
+        *site.uptime.lock().unwrap() = planes.management.unified_agent_grants().cloned();
         let planes = Arc::new(planes);
         for channel in [1, 2] {
             let frame = tool_frame(channel, 1, json!({"action":"status"}));

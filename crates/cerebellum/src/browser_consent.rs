@@ -652,6 +652,8 @@ mod tests {
         refuse: std::sync::atomic::AtomicBool,
         /// Advance this wall clock by 1 ms once, after the next successful save.
         advance_on_save: std::sync::Mutex<Option<Arc<ManualWallClock>>>,
+        /// Let 1 ms pass on this elapsed clock once, after the next successful save.
+        suspend_on_save: std::sync::Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
     }
     impl AgentGrantStorage for GrantStorage {
         fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
@@ -669,6 +671,9 @@ mod tests {
             if let Some(clock) = self.advance_on_save.lock().unwrap().take() {
                 clock.advance_ms(1);
             }
+            if let Some(clock) = self.suspend_on_save.lock().unwrap().take() {
+                clock.suspend_ms(1);
+            }
             Ok(())
         }
     }
@@ -684,6 +689,9 @@ mod tests {
         root: std::path::PathBuf,
         grant_storage: Arc<GrantStorage>,
         clock: Arc<ManualWallClock>,
+        /// The suspend-inclusive clock the grant store reads. Tests that let
+        /// time pass advance it together with `clock`.
+        uptime: Arc<crate::agent_grants::TestWebsiteClock>,
     }
     impl Fixture {
         fn new(unreadable: bool) -> Self {
@@ -701,6 +709,7 @@ mod tests {
             let service = ScriptedCingulate::new().accept_execution_reports();
             let grant_storage = Arc::new(GrantStorage::default());
             let clock = Arc::new(ManualWallClock::at(100));
+            let uptime = crate::agent_grants::TestWebsiteClock::new();
             let mut planes = Planes::with_browser_config_journaling(
                 Arc::new(HealthState::default()),
                 None,
@@ -717,7 +726,7 @@ mod tests {
                         Some("machine-test".into()),
                     )
                     .with_clock(clock.clone())
-                    .with_test_website_clock(),
+                    .with_lease_clock(uptime.clone()),
                 )),
             );
             planes.browser = Arc::new(
@@ -752,7 +761,25 @@ mod tests {
                 root,
                 grant_storage,
                 clock,
+                uptime,
             }
+        }
+        /// Let `ms` pass on both the wall clock and the suspend-inclusive clock.
+        fn advance_ms(&self, ms: u64) {
+            self.clock.advance_ms(ms);
+            self.uptime.advance_ms(ms);
+        }
+        /// The suspend-inclusive reading an answer accepted now reports.
+        fn accepted_now_ms(&self) -> u64 {
+            self.uptime.now_ms()
+        }
+        /// The suspend-inclusive reading an answer reports if it was accepted
+        /// at wall time `at`, while both clocks have advanced together since.
+        fn accepted_at_ms(&self, at: u64) -> u64 {
+            use crate::browser_standing_grants::WallClock as _;
+            (self.uptime.now_ms() + at)
+                .checked_sub(self.clock.now_ms())
+                .unwrap()
         }
         async fn call(&self, method: &str, params: Value) -> Value {
             let frame = Frame::build_with_version(
@@ -1090,7 +1117,10 @@ mod tests {
     async fn open_grant_expired_thirty_minute_grant_asks_again() {
         let fixture = Fixture::new(false);
         fixture.grant(GrantSubject::Domain("example.com".into()), Some(1_800_100));
+        // Thirty minutes pass on the elapsed clock, which alone ends the
+        // temporary grant; the wall clock moves with it.
         fixture.clock.advance_ms(1_800_001);
+        fixture.uptime.advance_ms(1_800_001);
         fixture.raised("el_expired_retry");
         let reply = fixture.open().await;
         assert_eq!(reply["outcome"], "consent_pending", "{reply}");
@@ -1266,11 +1296,12 @@ mod tests {
                 )
                 .await;
             assert_eq!(reply["outcome"], "consent_pending", "{reply}");
-            fixture.clock.advance_ms(29 * 60_000);
+            fixture.advance_ms(29 * 60_000);
             fixture.service.then(
                 "consent.answers",
                 Reply::Result(json!({"records":[{"elicitation_id":"el_two_sites",
-                    "state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+                    "state":"answered","answered_choice_id":"allow_30m",
+                    "answered_uptime_ms":fixture.accepted_now_ms()}],"cursor":1})),
             );
             fixture
                 .service
@@ -1317,7 +1348,8 @@ mod tests {
             let fixture = Fixture::new(false);
             fixture.raised("el_browser_late");
             assert_eq!(fixture.open().await["outcome"], "consent_pending");
-            let record = json!({"elicitation_id":"el_browser_late","state":state,"answered_choice_id":choice});
+            let record = json!({"elicitation_id":"el_browser_late","state":state,"answered_choice_id":choice,
+                "answered_uptime_ms":fixture.accepted_now_ms()});
             fixture.service.then(
                 "consent.answers",
                 Reply::Result(json!({"records":[record],"cursor":1})),

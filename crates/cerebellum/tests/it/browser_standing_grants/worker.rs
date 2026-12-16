@@ -44,6 +44,7 @@ fn worker(conversation: &str) -> Session<'_> {
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn worker_website_card_grants_only_the_worker_scope() {
     let mut fixture = Fixture::new();
+    super::pause_at_millisecond(&fixture.planes);
     let route = fixture.route(worker("worker-granted")).await;
     let mut offered = Vec::new();
     let reply = fixture

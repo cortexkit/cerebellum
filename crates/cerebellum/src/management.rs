@@ -3495,7 +3495,8 @@ mod tests {
             wire::CONSENT_REQUEST,
             Reply::Result(json!({"elicitation_id": question.ask_id})),
         );
-        let desk = ConsentDesk::new(Arc::new(peer.clone()));
+        let desk = ConsentDesk::new(Arc::new(peer.clone()))
+            .with_receipt_clock(plane.agent_grants().website_clock());
         let live = LiveCall::new(
             Some(&crate::computer_grants::tests::stamp("head")),
             Arc::new(Held),
@@ -3527,6 +3528,8 @@ mod tests {
             .unwrap();
         let choice_id = choice.option_id();
         let answered_at_ms = plane.agent_grants().now_ms();
+        // Accepted on this computer now, by the clock the grant store reads.
+        let answered_uptime_ms = plane.agent_grants().accepted_uptime_ms();
         peer.then(
             wire::CONSENT_GET,
             Reply::Result(json!({
@@ -3534,6 +3537,7 @@ mod tests {
                 "state": "answered",
                 "answered_choice_id": choice_id,
                 "answered_at_ms": answered_at_ms,
+                "answered_uptime_ms": answered_uptime_ms,
             })),
         );
         let record = session.get(&id).await.unwrap();
