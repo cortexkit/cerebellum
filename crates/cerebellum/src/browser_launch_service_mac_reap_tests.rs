@@ -67,13 +67,26 @@ fn a_failed_handshake_reaps_an_exited_child_with_the_bounded_reap() {
 
 #[test]
 fn a_session_reap_after_exit_uses_the_bounded_reap() {
+    assert_session_reap_times_out(false);
+}
+
+/// The macOS shutdown killer only sends a signal, so its record that the
+/// browser is dead must not turn a reap that timed out into a reaped browser.
+#[test]
+fn a_session_reap_after_the_shutdown_kill_still_reports_a_timeout() {
+    assert_session_reap_times_out(true);
+}
+
+fn assert_session_reap_times_out(shutdown_killed: bool) {
     let child = running_child();
     let generation = child.generation();
     let mut process = ProductionProcess {
         process: Some(child),
         driver: None,
         reaped: false,
-        shutdown_kill: Arc::default(),
+        shutdown_kill: Arc::new(ShutdownKillState {
+            dead: AtomicBool::new(shutdown_killed),
+        }),
     };
     let started = Instant::now();
 
@@ -88,7 +101,13 @@ fn a_session_reap_after_exit_uses_the_bounded_reap() {
     );
     assert_eq!(failure.step, ProcessControlStep::ReapWait);
     assert_eq!(failure.error_kind, Some(io::ErrorKind::TimedOut));
+    assert!(!process.reaped, "a timed-out reap was recorded as reaped");
     assert!(process.process.is_none(), "the handle was not consumed");
+    // With the handle gone and nothing reaped, a retried reap or kill must
+    // still fail rather than report the browser finished.
+    assert!(process.wait_until_reaped().is_err());
+    assert!(process.force_terminate().is_err());
+    assert!(!process.reaped);
     drop(process);
     assert_still_running_then_kill(generation);
 }

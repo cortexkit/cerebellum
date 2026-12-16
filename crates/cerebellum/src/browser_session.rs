@@ -3714,8 +3714,8 @@ impl BrowserSessions {
             {
                 drop(process);
             } else {
-                // The platform handle's destructor would signal the pid or block in
-                // waitpid on a browser that may still be running, so the handle is
+                // The platform handle's destructor would signal a browser that
+                // may still be running, or wait for it, so the handle is
                 // leaked instead. When this module exits, the OS adopts and reaps
                 // the child. The launch journal still records this launch as
                 // unsettled, so the next start's recovery checks the browser's

@@ -1770,9 +1770,8 @@ impl BarredLaunchProcess for MacOsBarredProcess {
 impl HandshakeProcess for cerebellum_macos::ReleasedChild {
     fn observe_exit(&mut self) -> Option<ChildExitStatus> {
         let generation = self.generation();
-        if cerebellum_macos::process_start_time_micros(generation.pid)
-            == Some(generation.start_time_micros)
-        {
+        let start = cerebellum_macos::process_start_time_micros(generation.pid);
+        if start == Some(generation.start_time_micros) {
             None
         } else {
             Some(ChildExitStatus::Unknown)

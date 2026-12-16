@@ -2784,7 +2784,7 @@ mod tests {
     #[test]
     fn reaping_a_running_released_target_gives_up_within_the_budget() {
         let _serial = serialize_launch_fixtures();
-        let released = spawn_shell("sleep 30")
+        let released = spawn_shell("exec /bin/sleep 30")
             .release()
             .expect("release exact generation");
         let generation = released.generation();
@@ -2817,7 +2817,7 @@ mod tests {
     #[test]
     fn dropping_a_released_target_kills_and_reaps_it() {
         let _serial = serialize_launch_fixtures();
-        let released = spawn_shell("sleep 30")
+        let released = spawn_shell("exec /bin/sleep 30")
             .release()
             .expect("release exact generation");
         let generation = released.generation();
