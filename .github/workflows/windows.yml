@@ -128,7 +128,7 @@ jobs:
           ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--features', 'cerebellum-windows/spawn-test-fixtures') | Tee-Object (Join-Path $env:RUNNER_TEMP 'bound.log')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check executed Windows browser cases
+      - name: Check executed Windows browser and native launch cases
         env:
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
@@ -143,10 +143,16 @@ jobs:
             throw 'The bound workspace tests must build the production ck-cerebellum.exe'
           }
           $prefixes = @{ real = 'windows_browser_real_'; headful = 'windows_browser_headful_' }
+          $launchTargets = [ordered]@{
+            'launch-handles' = @('-p', 'cerebellum-windows', '--test', 'native_registration_launch')
+            'launch-slots' = @('-p', 'cerebellum-windows', '--lib')
+            'launch-guard' = @('-p', 'cerebellum-computer', '--lib')
+            'launch-wire' = @('-p', 'cerebellum', '--lib')
+          }
           $expected = @{}
           foreach ($line in Get-Content .github/windows-executed-cases.txt) {
             if ($line -match '^\s*(#|$)') { continue }
-            if ($line -cnotmatch '^(unbound|bound|real|headful|desk-x64|desk-arm64) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
+            if ($line -cnotmatch '^(unbound|bound|real|headful|desk-x64|desk-arm64|launch-handles|launch-slots|launch-guard|launch-wire) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
               throw "Invalid Windows case: $line"
             }
             $phase, $case = $Matches[1], $Matches[2]
@@ -156,15 +162,22 @@ jobs:
             if ($expected[$phase] -ccontains $case) { throw "Duplicate case: $line" }
             $expected[$phase] += @($case)
           }
-          foreach ($phase in 'unbound', 'bound') {
+          foreach ($phase in (@('unbound', 'bound') + @($launchTargets.Keys))) {
             if (-not $expected[$phase]) { throw "No $phase cases in the checked-in file" }
           }
           $report = Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt'
           New-Item -ItemType File -Path $report | Out-Null
           # The native Windows test matrix in tests.yml checks the desk phases.
-          foreach ($phase in 'unbound', 'bound', 'real', 'headful') {
+          foreach ($phase in (@('unbound', 'bound', 'real', 'headful') + @($launchTargets.Keys))) {
             if (-not $expected.ContainsKey($phase)) { continue }
             $log = Join-Path $env:RUNNER_TEMP "$phase.log"
+            if ($launchTargets.Contains($phase)) {
+              # Run only the named cases, separately from the broad workspace
+              # runs. A binary compiling to zero tests is not native evidence.
+              $argsForTest = @('--locked', '--features', 'cerebellum-windows/spawn-test-fixtures') + $launchTargets[$phase]
+              ./scripts/windows-cargo-test.ps1 -CargoArgs $argsForTest -TestArgs ($expected[$phase] + @('--exact')) | Tee-Object $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
             if ($prefixes.ContainsKey($phase)) {
               $captureFixture = $null
               try {
@@ -188,6 +201,9 @@ jobs:
               if ($line -cmatch '^test (\S+) \.\.\. ok\s*$') { $Matches[1] }
             })
             if ($passed.Count -eq 0) { throw "No $phase tests executed successfully" }
+            if ($launchTargets.Contains($phase) -and $passed.Count -ne $expected[$phase].Count) {
+              throw "Expected $($expected[$phase].Count) exact $phase cases, ran $($passed.Count)"
+            }
             $passed | Sort-Object -Unique | ForEach-Object { "$phase $_" } | Add-Content -LiteralPath $report
             foreach ($case in $expected[$phase]) {
               if ($passed -cnotcontains $case) { throw "Missing executed Windows case: $phase $case" }
