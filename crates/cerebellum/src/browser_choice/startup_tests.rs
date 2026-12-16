@@ -62,7 +62,7 @@ fn ready_without_a_record() -> ClearRefusal {
 }
 
 #[test]
-fn automatic_plane_opens_only_on_admitted_builds_with_the_applied_timings() {
+fn automatic_keeps_all_timeouts_and_opens_the_launcher_only_in_approved_builds() {
     assert!(JournalPersistence::for_module(true).is_durable());
     assert!(!JournalPersistence::for_module(false).is_durable());
     for deadline in [700, 20_000] {
