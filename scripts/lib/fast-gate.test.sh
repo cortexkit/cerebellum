@@ -183,7 +183,7 @@ standalone_source_plans() {
     ability_helper_signing conformance it || return 1
   expect_source_suites crates/cerebellum/tests/ability_helper_signing.rs ability_helper_signing it || return 1
   expect_source_suites crates/cerebellum-macos/src/code_signing.rs ability_helper_signing || return 1
-  expect_source_suites crates/cerebellum-macos/src/launch.rs ability_helper_signing || return 1
+  expect_source_suites crates/cerebellum-macos/src/launch.rs ability_helper_signing it || return 1
   expect_source_suites crates/cerebellum-macos/src/network_sandbox.rs ability_helper_signing || return 1
   expect_source_suites crates/cerebellum-ability/src/helper_server.rs ability_helper_signing || return 1
   expect_source_suites crates/cerebellum-ability/src/helper_server/unix.rs ability_helper_signing || return 1

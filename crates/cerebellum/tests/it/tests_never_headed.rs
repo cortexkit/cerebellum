@@ -34,8 +34,8 @@ const ABILITY_LAUNCHER_ARGUMENTS: &str = r#"
     let arguments = &[];
 "#;
 // The only test binary that compiles that launcher. Its signed images are
-// copies of its own running executable, and before its one launcher start it
-// checks that the helper path names a copy of its own build.
+// copies of its own running executable, and it starts helpers at exactly one
+// place, right after checking that the helper path names its own build.
 const ABILITY_SIGNING_TEST: &str = "cerebellum/tests/ability_helper_signing.rs";
 const ABILITY_SIGNING_COPIES: &str = r#"
     let original = std::env::current_exe().unwrap();
@@ -48,9 +48,9 @@ const ABILITY_SIGNING_COPIES: &str = r#"
     fs::rename(staging, &helper).unwrap();
 "#;
 const ABILITY_SIGNING_START: &str = r#"
-    for (child, accepted) in HARDENED_CASES {
-        own_helper_image(&executable, &path).unwrap();
-        assert_fd3_case(&path, child, requirement.clone(), accepted).await;
+    own_image(&std::env::current_exe().unwrap(), path)
+        .unwrap_or_else(|error| panic!("refusing to start {}: {error}", path.display()));
+    launcher.start(UnitKind::Fda, path)
 "#;
 const READERS_INVENTORY_TEST: &str = "cerebellum/tests/it/readers_review_inventory.rs";
 const READERS_METADATA_QUERY: &str = r#"
@@ -419,19 +419,16 @@ fn ability_launcher_spawn(words: &[Token], spawn: usize) -> bool {
         && token_positions(words, "if !path.is_absolute()").count() == 1
 }
 
-/// Whether the signing test binary still launches only copies of its own
-/// image: both signed images are copied from its running executable, and its
-/// single start, through the shared fixture, follows the own-image check on
-/// an unrebound `executable`.
+/// Whether the signing test binary still launches only images of its own
+/// build: both signed images are copied from its running executable, and its
+/// single launcher start follows the own-image check on that executable.
 fn ability_signing_provenance(source: &str) -> bool {
     let words = tokens(source);
     let count = |snippet| token_positions(&words, snippet).count();
     count(ABILITY_SIGNING_COPIES) == 1
         && count(ABILITY_SIGNING_START) == 1
-        && count("let executable = std::env::current_exe().unwrap();") == 1
-        && count("executable =") == 1
-        && count("assert_fd3_case(") == 1
-        && count(".start(") == 0
+        && count(".start(") == 1
+        && count("::start(") == 0
 }
 
 fn linux_bridge_fixture_spawn(words: &[Token], command: usize) -> bool {
@@ -710,22 +707,29 @@ fn ability_launcher_approval_is_tied_to_its_one_spawn_and_the_signing_binary() {
             "let original = browser_path();",
         ),
         (
-            "let executable = std::env::current_exe().unwrap();",
-            "let executable = browser_path();",
+            "own_image(&std::env::current_exe().unwrap(), path)",
+            "own_image(&browser_path(), path)",
         ),
-        ("own_helper_image(&executable, &path).unwrap();", ""),
         (
-            "own_helper_image(&executable, &path).unwrap();",
-            "let executable = browser_path(); own_helper_image(&executable, &path).unwrap();",
+            "own_image(&std::env::current_exe().unwrap(), path)",
+            "Ok::<(), String>(())",
+        ),
+        (
+            "launcher.start(UnitKind::Fda, path)",
+            "launcher.start(UnitKind::Fda, &browser)",
         ),
     ] {
         let changed = signing.replacen(from, to, 1);
         assert_ne!(changed, signing, "{from} is not in the signing test");
         assert!(!ability_signing_provenance(&changed), "{to}");
     }
-    let another_start =
-        format!("{signing}\nasync fn again() {{ launcher.start(UnitKind::Fda, &browser).await; }}");
-    assert!(!ability_signing_provenance(&another_start));
+    for another_start in [
+        "launcher.start(UnitKind::Fda, &path).await;",
+        "Launcher::start(&launcher, UnitKind::Fda, &path).await;",
+    ] {
+        let planted = format!("{signing}\nasync fn again() {{ {another_start} }}");
+        assert!(!ability_signing_provenance(&planted), "{another_start}");
+    }
 }
 
 #[test]
