@@ -60,6 +60,20 @@ sign fda
 "$checker" "$scratch/pim" pim
 "$checker" "$scratch/fda" fda
 
+# Require exact user-facing copy for all three keys. The Contacts case below
+# rejects its previous sentence specifically; the other cases use synthetic text.
+for key in NSCalendarsFullAccessUsageDescription NSRemindersFullAccessUsageDescription NSContactsUsageDescription; do
+  cp "$pim_info" "$scratch/wrong-usage.plist"
+  wording="synthetic unapproved wording for $key"
+  if [[ "$key" == NSContactsUsageDescription ]]; then
+    wording='Browser and Computer Use reads the contact groups you choose for your Alfonsos.'
+  fi
+  /usr/libexec/PlistBuddy -c "Set :$key $wording" "$scratch/wrong-usage.plist"
+  build pim "$scratch/wrong-usage.plist" wrong-usage
+  refuses "PIM wrong $key wording" "$key must match approved wording" \
+    --unsigned "$scratch/wrong-usage" pim
+done
+
 # The compiler may have produced an ad-hoc signature even before codesign ran.
 cp "$scratch/fda" "$scratch/unsigned"
 codesign --remove-signature "$scratch/unsigned"
@@ -133,3 +147,4 @@ for role in pim fda; do
   "$checker" --cargo-tree "$role"
   PATH="$scratch:$PATH" refuses "$role with an unlisted package" '+unlisted-fixture v1.2.3' --cargo-tree "$role"
 done
+finished=1
