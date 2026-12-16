@@ -2541,6 +2541,33 @@ impl ProfileRegistry {
         Ok(self.root.target_path(path, create)?)
     }
 
+    #[cfg(not(windows))]
+    fn require_unused_disposable_target(&self, target: &str) -> Result<(), RegistryError> {
+        match self.profile_target(target, false) {
+            // A valid path can resolve when only its parent exists. Inspect
+            // the leaf without following any new symlink at that name.
+            Ok(path) => match fs::symlink_metadata(path) {
+                Ok(_) => Err(RegistryError::Conflict),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            },
+            Err(RegistryError::Root(RootError::Io(error)))
+                if error.kind() == io::ErrorKind::NotFound
+                    && Path::new(target).parent() == Some(Path::new("profiles")) =>
+            {
+                // A fresh root may not have profiles/ yet. Confirm that the
+                // root itself is intact before treating its missing child as absence.
+                self.root.revalidate()?;
+                match fs::symlink_metadata(self.root.canonical_path().join("profiles")) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error.into()),
+                    Ok(_) => Err(RootError::Io(error).into()),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     #[cfg(windows)]
     fn check_profile_pin(
         &self,
@@ -3703,9 +3730,7 @@ impl ProfileLifecycle {
         let target = target.unwrap_or_else(|| format!("profiles/{uuid}"));
         let _lock = self.registry.acquire_slot_lock()?;
         #[cfg(not(windows))]
-        if self.registry.profile_target(&target, false).is_ok() {
-            return Err(RegistryError::Conflict);
-        }
+        self.registry.require_unused_disposable_target(&target)?;
         let mut record = RegistryRecord {
             project_id: context.agent_project_id().to_string(),
             kind: ProfileKind::Disposable,

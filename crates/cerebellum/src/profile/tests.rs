@@ -680,6 +680,74 @@ fn disposable_is_lazy_reusable_and_released_once() {
     fs::remove_dir_all(path).unwrap();
 }
 
+#[cfg(not(windows))]
+#[test]
+fn second_disposable_profile_opens_with_the_profiles_parent_already_present() {
+    let path = root();
+    let mut lifecycle = ProfileLifecycle::open(&path).unwrap();
+    let context = context("subagent", "disposable", "same-conversation");
+    let mut previous = None;
+    for label in ["first", "second"] {
+        let (invocation, reservation, token) = tokens(label);
+        let prepared = match lifecycle.prepare_context_open(&invocation, &reservation, &context) {
+            PrepareResult::Prepared(value) => value,
+            other => panic!("{label} disposable profile: {other:?}"),
+        };
+        let opened = match lifecycle.launch_prepared_context(prepared, &token) {
+            LaunchResult::Opened(value) => value,
+            other => panic!("{label} disposable launch: {other:?}"),
+        };
+        let directory = lifecycle
+            .opened_profile_attempt(&opened)
+            .unwrap()
+            .directory()
+            .to_owned();
+        assert!(directory.is_dir());
+        assert_ne!(previous.as_ref(), Some(&directory));
+        assert_eq!(
+            lifecycle.release_context(opened, ReleaseCause::SessionEnd),
+            ReleaseResult::Released
+        );
+        assert!(!directory.exists());
+        assert!(path.join("profiles").is_dir());
+        previous = Some(directory);
+    }
+    drop(lifecycle);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(not(windows))]
+#[test]
+fn disposable_creation_does_not_claim_occupied_or_symlink_targets() {
+    let path = root();
+    let occupied = path.join("profiles/occupied");
+    fs::create_dir_all(&occupied).unwrap();
+    fs::write(occupied.join("untouched"), b"already here").unwrap();
+    let redirect = path.join("profiles/redirect");
+    std::os::unix::fs::symlink("missing", &redirect).unwrap();
+    let lifecycle = ProfileLifecycle::open(&path).unwrap();
+    let context = context("subagent", "disposable", "conversation");
+    assert!(matches!(
+        lifecycle.create_disposable(&context, Some("profiles/occupied".into())),
+        Err(RegistryError::Conflict)
+    ));
+    assert!(matches!(
+        lifecycle.create_disposable(&context, Some("profiles/redirect".into())),
+        Err(RegistryError::Root(RootError::SymlinkNotAllowed))
+    ));
+    assert_eq!(
+        fs::read(occupied.join("untouched")).unwrap(),
+        b"already here"
+    );
+    assert_eq!(fs::read_link(redirect).unwrap(), Path::new("missing"));
+    assert!(
+        !path.join(REGISTRY_FILE).exists(),
+        "neither target was claimed"
+    );
+    drop(lifecycle);
+    fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn abort_is_terminal_and_conflicting_retry_cannot_launch() {
     let path = root();
