@@ -26,6 +26,10 @@ mod allowing_cingulate;
 mod readback;
 
 #[cfg(all(feature = "desk-probe", any(windows, test)))]
+#[path = "support/windows_desk_check/input_cues.rs"]
+mod input_cues;
+
+#[cfg(all(feature = "desk-probe", any(windows, test)))]
 #[path = "support/windows_desk_check/setup.rs"]
 mod setup;
 
