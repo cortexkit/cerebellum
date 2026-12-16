@@ -29,6 +29,7 @@ use subc_protocol::{
     all(windows, windows_agent_browser_reviewed)
 ))]
 mod bounds;
+mod vectors;
 
 pub(crate) const CHANNEL: u16 = 19;
 pub(crate) const METHOD: &str = "browser.detect";
