@@ -5,6 +5,28 @@ not enable commands, publish packages, or change the `ck.json` format. No
 case is a publishable archive: the examples contain no Wasm or real package
 contents, and nothing launches Mail or sends email.
 
+## Which reader checks each case
+
+The publisher and installer check the command declaration, including duplicate
+JSON members, and [compare the two manifests](#catalog-joins-and-publisher-wire-mapping)
+for matching platforms, action counts, name and version. The installer also
+checks the entire manifest grammar. These seven manifest cases test only
+the installer's diagnostics:
+
+- Raw number rules: `invalid-manifest-known-number-range`,
+  `invalid-manifest-known-number-spelling`, `invalid-manifest-private-number-range`
+  and `invalid-manifest-private-number-spelling`.
+- Schema rules: `invalid-manifest-schema-misplaced-keyword`,
+  `invalid-manifest-schema-private-keyword` and `invalid-manifest-schema-private-type`.
+
+For example, both readers reject a duplicate key inside a schema. Only the
+installer has to identify a misplaced schema keyword. The publisher may still
+refuse a malformed command in an installer-only case, but need not report the
+installer's exact reason. Publication never replaces installation checks.
+
+All nine `draft` cases exercise the host's command decoder, not a package
+reader. Neither publishing nor installing an ability requires a draft.
+
 ## Manifest review
 
 Pass the original `ability.json` bytes to review; do not reserialize them.
@@ -110,8 +132,9 @@ bytes. These are separate checks. Each join case has a complete catalog as its
 only at the stated catalog value, if any. Counts come from the manifest's
 operations (`acts: true` counts as acts, `acts: false` as reads); platforms come
 from the manifest's `platforms`. The valid join has one act, no reads, and
-`["macos"]`. Compare platforms, then acts, then reads, checking the first
-mismatch. These samples do not substitute for archive or catalog validation.
+`["macos"]`. The publisher reports the first mismatch in this order: platforms,
+acts, reads, name, version. The installer checks name and version first.
+Both reject any mismatch. These samples do not substitute for archive or catalog validation.
 
 The publisher check's outer refusal is `manifest_invalid`, with detail exactly
 `{document, field, reason}`:
@@ -122,6 +145,8 @@ The publisher check's outer refusal is `manifest_invalid`, with detail exactly
 | Join platforms | `ability.json` | `/platforms` | `catalog_mismatch` |
 | Join acts | `ck.json` | `/body/ability/actions/acts` | `catalog_mismatch` |
 | Join reads | `ck.json` | `/body/ability/actions/reads` | `catalog_mismatch` |
+| Join name | `ability.json` | `/name` | `catalog_mismatch` |
+| Join version | `ability.json` | `/version` | `catalog_mismatch` |
 
 `catalog_mismatch` is publisher-wire only, not a `PackageReason`. The catalog
 platform mismatch changes `/body/ability/platforms` in `ck.json`, but the
@@ -226,6 +251,8 @@ Each invalid case names its accepted control.
 | invalid-join-acts | join | valid-join |
 | invalid-join-platform | join | valid-join |
 | invalid-join-reads | join | valid-join |
+| invalid-join-name | join | valid-join |
+| invalid-join-version | join | valid-join |
 | valid-draft | draft | |
 | invalid-draft-address | draft | valid-draft |
 | invalid-draft-body-control | draft | valid-draft |

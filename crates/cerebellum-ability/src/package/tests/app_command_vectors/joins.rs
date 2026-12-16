@@ -2,41 +2,51 @@ use std::fs;
 
 use serde_json::{json, Value};
 
-use super::{check_manifest_pair, corpus, inventory, manifest_acceptance, read_json};
+use super::{
+    corpus, identity_matches, inventory, manifest_acceptance, manifest_pin_matches, read_json,
+};
 use crate::{app_command::AppCommand, package::review_manifest};
 
 const PLATFORM_FIELD: &str = "/platforms";
 const ACTS_FIELD: &str = "/body/ability/actions/acts";
 const READS_FIELD: &str = "/body/ability/actions/reads";
+const NAME_FIELD: &str = "/name";
+const VERSION_FIELD: &str = "/version";
 
 fn join_field(
     catalog: &Value,
-    platforms: &Value,
+    manifest: &Value,
     acts: usize,
     reads: usize,
 ) -> Option<&'static str> {
-    // The sample comparison follows the archive reader's refusal order. The
-    // platform pointer refers to ability.json, not the catalog value it compares.
+    // The publisher compares the platform and counts before identity. The
+    // installer checks identity first. Each sample has at most one mismatch.
     let ability = &catalog["body"]["ability"];
-    if &ability["platforms"] != platforms {
+    if ability["platforms"] != manifest["platforms"] {
         Some(PLATFORM_FIELD)
     } else if ability["actions"]["acts"] != json!(acts) {
         Some(ACTS_FIELD)
     } else if ability["actions"]["reads"] != json!(reads) {
         Some(READS_FIELD)
+    } else if catalog["name"] != manifest["name"] {
+        Some(NAME_FIELD)
+    } else if catalog["version"] != manifest["version"] {
+        Some(VERSION_FIELD)
     } else {
         None
     }
 }
 
 #[test]
-fn join_vectors_match_manifest_platforms_and_action_counts() {
+fn join_vectors_match_manifest_platforms_action_counts_and_identity() {
     let cases = inventory::cases("join");
     let samples = [
         ("valid-join", None),
         ("invalid-join-acts", Some(ACTS_FIELD)),
         ("invalid-join-platform", Some(PLATFORM_FIELD)),
         ("invalid-join-reads", Some(READS_FIELD)),
+        ("invalid-join-name", Some(NAME_FIELD)),
+        ("invalid-join-version", Some(VERSION_FIELD)),
     ];
     assert_eq!(cases.len(), samples.len());
     let mut accepted = Vec::new();
@@ -50,7 +60,15 @@ fn join_vectors_match_manifest_platforms_and_action_counts() {
         let manifest_path = corpus().join(manifest_case);
         let raw = fs::read(manifest_path.join("input.json")).unwrap();
         let manifest: Value = serde_json::from_slice(&raw).unwrap();
-        check_manifest_pair(case, &raw, &catalog);
+        assert!(
+            manifest_pin_matches(&raw, &catalog),
+            "{case}: ability.json pin"
+        );
+        assert_eq!(
+            identity_matches(&manifest, &catalog),
+            !matches!(field, Some(NAME_FIELD | VERSION_FIELD)),
+            "{case}: identity"
+        );
 
         let operations = manifest["operations"].as_array().unwrap();
         let acts = operations.iter().filter(|op| op["acts"] == true).count();
@@ -76,7 +94,7 @@ fn join_vectors_match_manifest_platforms_and_action_counts() {
             "{case}"
         );
 
-        let actual_field = join_field(&catalog, platforms, acts, reads);
+        let actual_field = join_field(&catalog, &manifest, acts, reads);
         if actual_field.is_none() {
             accepted.push(case);
         }
