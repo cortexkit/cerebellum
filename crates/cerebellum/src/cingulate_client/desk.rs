@@ -34,6 +34,9 @@ use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCo
 
 mod website;
 pub(crate) use website::agent_answer_precedes;
+pub(crate) use website::WebsiteEffect;
+#[cfg(test)]
+pub(crate) use website::{AppliedWebsite, WebsiteScope};
 use website::{WebsiteState, WebsiteWalk};
 
 pub(crate) fn agent_website_kind(kind: CardKind) -> bool {
@@ -412,6 +415,17 @@ pub struct CardLifecycle {
     /// Absent unless owed; older builds ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ack_owed: bool,
+    /// For an answered website card only: which permission rows the answer
+    /// actually installed, or that it settled without installing any. Absent
+    /// while pending, for cards settled by older builds (which ignore it),
+    /// and whenever the outcome is uncertain. Never read to authorize an
+    /// action or to order answers.
+    #[serde(
+        default,
+        deserialize_with = "website::tolerant_effect",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) website_effect: Option<WebsiteEffect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1100,6 +1114,19 @@ impl ConsentDesk {
             card.lifecycle.answered = true;
             card.lifecycle.answer_choice = record.answered_choice_id.clone();
             card.lifecycle.settled_at_ms = record.raw.get("answered_at_ms").and_then(Value::as_u64);
+            // The user-browser path marks the card applied before writing a
+            // grant. An offered answer still unapplied here never reached the
+            // store (for example, its site scope changed). An already applied
+            // card with no website_effect must keep that field unset. The
+            // agent browser writes in the opposite order, so only a decline
+            // proves no write here for both browsers.
+            let no_write = card.lifecycle.answer_choice.as_ref().is_some_and(|choice| {
+                *choice == card.decline_id
+                    || (card.kind == CardKind::UserBrowserSite && card.grant_ids.contains(choice))
+            });
+            if no_write && card.lifecycle.website_effect.is_none() {
+                card.lifecycle.website_effect = Some(WebsiteEffect::NotApplied);
+            }
         }
     }
 

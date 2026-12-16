@@ -1325,16 +1325,14 @@ async fn browser_grants_settled(planes: &Planes) {
     .expect("the question settles");
 }
 
-/// A browser grant question settled by nobody being asked is named on the
+/// A browser grant question settled by nobody being asked is noted for the
 /// next request for the same grant, and no other ending is, while none of
 /// them grants anything.
 ///
-/// The caller's pending reply says to retry once the request has been
-/// answered. For a question nobody was shown that answer never comes, so
-/// the next reply has to say so; silence from a person who was asked is not
-/// reported this way, or the field would only repeat "not answered yet".
+/// The note is bookkeeping only: once the next request's card is put to the
+/// person, its reply says only that it waits, its own id and the next step.
 #[tokio::test]
-async fn a_browser_grant_nobody_was_asked_is_named_on_the_next_request() {
+async fn a_browser_grant_nobody_was_asked_is_noted_for_the_next_request() {
     // The ending, and whether the next request reports it.
     let cases = [
         ("deny", false),
@@ -1348,8 +1346,7 @@ async fn a_browser_grant_nobody_was_asked_is_named_on_the_next_request() {
         let planes = open_grant_planes();
         let (writer, mut rx) = mpsc::channel::<Frame>(8);
         let (first, question) = open_grant_over_wire(&planes, &writer, &mut rx, 80).await;
-        assert_eq!(first["outcome"], "consent_pending", "{first}");
-        assert!(first.get("previous_request").is_none(), "{first}");
+        assert_only_waiting(&first);
         end_question(&planes, &writer, &question, ending).await;
         let first_ask = Some(first["ask_id"].as_str().unwrap().to_string());
         browser_grants_settled(&planes).await;
@@ -1358,27 +1355,38 @@ async fn a_browser_grant_nobody_was_asked_is_named_on_the_next_request() {
             0,
             "{ending} granted something"
         );
+        let noted = noted_unreached(&planes).await;
+        assert_eq!(noted, first_ask.filter(|_| reported), "{ending}");
 
         let (next, _) = open_grant_over_wire(&planes, &writer, &mut rx, 81).await;
-        assert_eq!(next["outcome"], "consent_pending", "{ending}: {next}");
-        if reported {
-            let previous = &next["previous_request"];
-            assert_eq!(previous["ask_id"], json!(first_ask), "{ending}: {next}");
-            assert_eq!(previous["disposition"], "not_put_to_anyone", "{next}");
-            let remedy = previous["remedy"].as_str().unwrap().to_lowercase();
-            for loop_word in ["ask again", "retry", "wait"] {
-                assert!(
-                    !remedy.contains(loop_word),
-                    "a question nobody was shown sends the caller round a loop: {remedy}"
-                );
-            }
-        } else {
-            assert!(
-                next.get("previous_request").is_none(),
-                "{ending} was reported as unreached: {next}"
-            );
-        }
+        assert_only_waiting(&next);
+        assert_eq!(noted_unreached(&planes).await, noted, "{ending}");
     }
+}
+
+/// The conversation's note of an earlier browser grant question for
+/// `open_grant_frame`'s site that nobody was shown.
+async fn noted_unreached(planes: &Planes) -> Option<String> {
+    let conversation = planes.routes.get(4, 1).unwrap().identity.conversation_key;
+    planes
+        .management
+        .unreached_browser_grant_for_test(&conversation, "https://requested.example")
+        .await
+}
+
+/// A waiting website card's reply: its status, its own id and the next step.
+fn assert_only_waiting(reply: &Value) {
+    assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+    let id = reply["ask_id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    assert_eq!(
+        *reply,
+        json!({
+            "ask_id": id,
+            "outcome": "consent_pending",
+            "remedy": "Wait for the person's answer. If the request was stopped, re-read before acting.",
+        })
+    );
 }
 
 /// Every ending of a grant question a browser action is held open on maps
@@ -1428,10 +1436,10 @@ fn each_in_call_grant_ending_has_its_own_decision_and_remedy() {
     }
 }
 
-/// Once a person is reached, the next `browser.open_grant` reply stops
-/// carrying `previous_request` for an earlier question nobody was shown. A
-/// question that could not be sent says nothing about whether a person is
-/// reachable, so `previous_request` keeps naming the earlier one.
+/// Once a person is reached, the conversation's note of an earlier browser
+/// grant question nobody was shown is retired. A question that could not be
+/// sent says nothing about whether a person is reachable, so the note keeps
+/// naming the earlier one. No waiting reply repeats the note.
 #[tokio::test]
 async fn reaching_a_person_retires_the_earlier_unreached_browser_grant_report() {
     let planes = open_grant_planes();
@@ -1444,20 +1452,25 @@ async fn reaching_a_person_retires_the_earlier_unreached_browser_grant_report() 
     closed_rx.close();
     let _ = handle_frame(open_grant_frame(91), &closed, &planes).await;
     browser_grants_settled(&planes).await;
+    let first_ask = Some(first["ask_id"].as_str().unwrap().to_string());
+    assert_eq!(
+        noted_unreached(&planes).await,
+        first_ask,
+        "an undeliverable question retired the note"
+    );
 
     let (second, question) = open_grant_over_wire(&planes, &writer, &mut rx, 92).await;
-    assert_eq!(
-        second["previous_request"]["ask_id"], first["ask_id"],
-        "an undeliverable question retired the report: {second}"
-    );
+    assert_only_waiting(&second);
     end_question(&planes, &writer, &question, "no_answer").await;
     browser_grants_settled(&planes).await;
+    assert_eq!(
+        noted_unreached(&planes).await,
+        None,
+        "a stale unreached note survived reaching a person"
+    );
 
     let (third, _) = open_grant_over_wire(&planes, &writer, &mut rx, 93).await;
-    assert!(
-        third.get("previous_request").is_none(),
-        "a stale unreached report survived reaching a person: {third}"
-    );
+    assert_only_waiting(&third);
 }
 
 /// The refusal names the exact target fact absent from the human disclosure.

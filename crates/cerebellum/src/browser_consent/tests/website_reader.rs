@@ -1,12 +1,17 @@
 use super::*;
-use crate::authorization::{self, AuthorizationRequest, StandingCaller};
+use crate::authorization::{self, AuthorizationRequest, HazardClass, StandingCaller};
+use crate::cingulate_client::desk::{
+    AppliedWebsite, ConsentDesk, RegistryStore, WebsiteEffect, WebsiteScope,
+};
 use crate::management::BrowserGrantChoice::{
-    self, AllSitesThirtyMinutes, OriginAlways, SiteThirtyMinutes,
+    self, AllSitesAlways, AllSitesThirtyMinutes, OriginAlways, SiteThirtyMinutes,
 };
 use crate::website_access::WebsiteAccessOffer::{self, Browse, Edit, Full};
 
 const FIRST: &str = "https://first.example.org";
 const SECOND: &str = "https://second.example.net";
+const STARTED: u64 = 101;
+const EXPIRES: u64 = STARTED + crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 
 struct Held;
 impl crate::cingulate_client::live_call::CallHold for Held {
@@ -96,6 +101,334 @@ impl Fixture {
         let store = self.planes.management.agent_grants();
         store.live_rows(None, store.now_ms()).unwrap()
     }
+
+    fn registry_path(&self) -> std::path::PathBuf {
+        self.root.join("registry.json")
+    }
+
+    /// The effect as the live desk, the saved bytes and a re-opened desk
+    /// each read it. All three must agree.
+    fn effect(&self, id: &str) -> Option<WebsiteEffect> {
+        let live = self
+            .planes
+            .consent
+            .raised(id)
+            .unwrap()
+            .lifecycle
+            .website_effect;
+        let saved = FileRegistryStore::new(self.registry_path())
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|card| card.elicitation_id == id)
+            .unwrap()
+            .lifecycle
+            .website_effect;
+        let reopened = ConsentDesk::with_store(
+            Arc::new(ScriptedCingulate::new()),
+            Arc::new(FileRegistryStore::new(self.registry_path())),
+        )
+        .raised(id)
+        .unwrap()
+        .lifecycle
+        .website_effect;
+        assert_eq!(saved, live, "saved bytes differ from the live desk");
+        assert_eq!(
+            reopened, live,
+            "a re-opened desk differs from the live desk"
+        );
+        live
+    }
+
+    /// Raise an in-call card and answer it while the call still holds it.
+    /// `between` runs after the card is filed and before the answer is read.
+    async fn in_call(
+        &self,
+        choice: BrowserGrantChoice,
+        between: impl FnOnce(),
+    ) -> (InCall, BrowserGrantSettlement) {
+        let question = self.question(&[FIRST], Browse, &[choice]).await;
+        let live = self.live();
+        let mut session = self.planes.consent.session(&live).await.unwrap();
+        self.service.then(
+            "consent.request",
+            Reply::Result(json!({"elicitation_id":"held"})),
+        );
+        let (id, completion) = raise(
+            &self.planes.management,
+            &self.planes.consent,
+            &live,
+            &mut session,
+            CardKind::WebsiteAccessInCall,
+            &question,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, "held");
+        between();
+        self.clock.advance_ms(2);
+        self.service
+            .then("consent.await", Reply::Result(answer(&id, choice, STARTED)));
+        park(
+            &self.planes,
+            &mut session,
+            &id,
+            completion,
+            HANG_GUARD,
+            std::future::pending(),
+        )
+        .await
+    }
+}
+
+fn applied(
+    scopes: Vec<WebsiteScope>,
+    ceiling: u8,
+    hazards: &[HazardClass],
+    expires: Option<u64>,
+) -> AppliedWebsite {
+    AppliedWebsite {
+        target: BrowserTarget::AgentProfile,
+        scopes,
+        ceiling,
+        hazards: hazards.iter().copied().collect(),
+        started_at_ms: STARTED,
+        expires_no_later_than_ms: expires,
+    }
+}
+
+#[tokio::test]
+async fn a_drained_answer_records_exactly_the_rows_the_store_accepted() {
+    const PORT: &str = "https://first.example.org:8443";
+    let origin = |site: &str| WebsiteScope::Origin(site.into());
+    let cases: [(&[&str], _, _, AppliedWebsite); 6] = [
+        (
+            &[FIRST, SECOND],
+            Browse,
+            SiteThirtyMinutes,
+            applied(vec![origin(FIRST), origin(SECOND)], 2, &[], Some(EXPIRES)),
+        ),
+        (
+            &[PORT],
+            Browse,
+            OriginAlways,
+            applied(vec![origin(PORT)], 2, &[], None),
+        ),
+        (
+            &[FIRST],
+            Full,
+            SiteThirtyMinutes,
+            applied(vec![origin(FIRST)], 4, &HazardClass::ALL, Some(EXPIRES)),
+        ),
+        (
+            &[FIRST],
+            Full,
+            AllSitesThirtyMinutes,
+            applied(vec![WebsiteScope::AllPublicSites], 3, &[], Some(EXPIRES)),
+        ),
+        (
+            &[FIRST],
+            Full,
+            AllSitesAlways,
+            applied(vec![WebsiteScope::AllPublicSites], 3, &[], None),
+        ),
+        (
+            &[FIRST],
+            Browse,
+            OriginAlways,
+            applied(
+                vec![WebsiteScope::Domain("example.org".into())],
+                2,
+                &[],
+                None,
+            ),
+        ),
+    ];
+    for (origins, offer, choice, mut expected) in cases {
+        let fixture = Fixture::new(false);
+        let choices = if choice.all_sites() {
+            vec![SiteThirtyMinutes, choice]
+        } else {
+            vec![choice]
+        };
+        fixture.file("ahead", origins, offer, &choices).await;
+        assert_eq!(
+            fixture.effect("ahead"),
+            None,
+            "a pending card has no effect"
+        );
+        fixture.clock.advance_ms(2);
+        fixture.feed(vec![answer("ahead", choice, STARTED)]).await;
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), expected.scopes.len(), "{choice:?}");
+        for row in &rows {
+            assert_eq!(row.max_level, expected.ceiling);
+            assert_eq!(row.granted_at_ms, expected.started_at_ms);
+            assert_eq!(row.expires_at_ms, expected.expires_no_later_than_ms);
+        }
+        let Some(WebsiteEffect::Applied(mut got)) = fixture.effect("ahead") else {
+            panic!("{choice:?}: no applied effect");
+        };
+        got.scopes.sort_by_key(|scope| format!("{scope:?}"));
+        expected.scopes.sort_by_key(|scope| format!("{scope:?}"));
+        assert_eq!(got, expected, "{choice:?}");
+        assert_eq!(fixture.writes(), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_saved_effect_names_only_the_installed_scope_and_terms() {
+    let fixture = Fixture::new(false);
+    fixture
+        .file("ahead", &[FIRST], Browse, &[SiteThirtyMinutes])
+        .await;
+    fixture.clock.advance_ms(2);
+    fixture
+        .feed(vec![answer("ahead", SiteThirtyMinutes, STARTED)])
+        .await;
+    let raw: Value =
+        serde_json::from_slice(&std::fs::read(fixture.registry_path()).unwrap()).unwrap();
+    let card = raw["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["elicitation_id"] == "ahead")
+        .unwrap();
+    assert_eq!(
+        card["lifecycle"]["website_effect"],
+        json!({"outcome":"applied","target":"agent_profile",
+            "scopes":[{"kind":"origin","value":FIRST}],
+            "ceiling":2,"hazards":[],"started_at_ms":STARTED,
+            "expires_no_later_than_ms":EXPIRES})
+    );
+}
+
+#[tokio::test]
+async fn a_settled_answer_that_installed_nothing_records_not_applied() {
+    for case in [
+        "declined",
+        "expired",
+        "store_refused",
+        "expired_during_save",
+    ] {
+        let fixture = Fixture::new(false);
+        fixture
+            .file("ahead", &[FIRST], Browse, &[SiteThirtyMinutes])
+            .await;
+        fixture.clock.advance_ms(2);
+        let mut record = answer("ahead", SiteThirtyMinutes, STARTED);
+        match case {
+            "declined" => {
+                record["answered_choice_id"] =
+                    json!(fixture.planes.consent.raised("ahead").unwrap().decline_id);
+            }
+            "expired" => fixture.clock.advance_ms(31 * 60_000),
+            "store_refused" => fixture
+                .grant_storage
+                .refuse
+                .store(true, std::sync::atomic::Ordering::SeqCst),
+            _ => {
+                // One millisecond is left when the grant write begins.
+                let now = fixture.planes.management.agent_grants().now_ms();
+                fixture.clock.advance_ms(EXPIRES - 1 - now);
+                *fixture.grant_storage.advance_on_save.lock().unwrap() =
+                    Some(fixture.clock.clone());
+            }
+        }
+        fixture.feed(vec![record.clone()]).await;
+        if case == "expired_during_save" {
+            assert_eq!(fixture.writes(), 1, "the rows were written");
+            assert_eq!(fixture.planes.management.agent_grants().now_ms(), EXPIRES);
+        }
+        assert!(fixture.rows().is_empty(), "{case}");
+        assert_eq!(
+            fixture.effect("ahead"),
+            Some(WebsiteEffect::NotApplied),
+            "{case}"
+        );
+        assert!(fixture.planes.consent.raised("ahead").unwrap().applied);
+        let writes = fixture.writes();
+        fixture.feed(vec![record]).await;
+        assert_eq!(fixture.writes(), writes, "{case}: replay wrote a grant");
+        assert!(fixture.rows().is_empty(), "{case}");
+        assert_eq!(fixture.effect("ahead"), Some(WebsiteEffect::NotApplied));
+    }
+}
+
+#[tokio::test]
+async fn an_in_call_answer_records_its_effect_once_across_replay() {
+    let fixture = Fixture::new(false);
+    let (ended, settled) = fixture.in_call(SiteThirtyMinutes, || {}).await;
+    assert!(matches!(ended, InCall::Settled(Ending::Granted { .. })));
+    assert_eq!(settled, BrowserGrantSettlement::Granted(SiteThirtyMinutes));
+    let expected = Some(WebsiteEffect::Applied(applied(
+        vec![WebsiteScope::Origin(FIRST.into())],
+        2,
+        &[],
+        Some(EXPIRES),
+    )));
+    assert_eq!(fixture.effect("held"), expected);
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    fixture
+        .feed(vec![answer("held", SiteThirtyMinutes, STARTED)])
+        .await;
+    assert_eq!(fixture.rows(), rows);
+    assert_eq!(fixture.writes(), 1);
+    assert_eq!(fixture.effect("held"), expected);
+}
+
+#[tokio::test]
+async fn a_failed_effect_save_keeps_the_grant_and_a_replay_never_reapplies_it() {
+    let fixture = Fixture::new(false);
+    let path = fixture.registry_path();
+    let kept = fixture.root.join("kept.json");
+    let (ended, settled) = fixture
+        .in_call(OriginAlways, || {
+            // The applied mark's registry save cannot replace a directory.
+            std::fs::rename(&path, &kept).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        })
+        .await;
+    assert!(matches!(ended, InCall::Settled(Ending::Granted { .. })));
+    assert_eq!(settled, BrowserGrantSettlement::Granted(OriginAlways));
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(fixture.writes(), 1);
+    let expected = Some(WebsiteEffect::Applied(applied(
+        vec![WebsiteScope::Domain("example.org".into())],
+        2,
+        &[],
+        None,
+    )));
+    assert_eq!(
+        fixture
+            .planes
+            .consent
+            .raised("held")
+            .unwrap()
+            .lifecycle
+            .website_effect,
+        expected
+    );
+    let on_disk = FileRegistryStore::new(kept.clone()).load().unwrap();
+    let held = on_disk
+        .iter()
+        .find(|card| card.elicitation_id == "held")
+        .unwrap();
+    assert_eq!(held.lifecycle.website_effect, None, "unknown until saved");
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&kept, &path).unwrap();
+    fixture
+        .feed(vec![answer("held", OriginAlways, STARTED)])
+        .await;
+    assert_eq!(fixture.rows(), rows);
+    assert_eq!(fixture.writes(), 1, "the replay wrote no grant");
+    assert_eq!(fixture.effect("held"), expected);
+    assert!(fixture.planes.consent.raised("held").unwrap().applied);
 }
 
 #[tokio::test]
@@ -409,6 +742,18 @@ async fn later_answer_then_revoke_does_not_restore_delayed_older_batch() {
         .await;
     assert!(fixture.rows().is_empty());
     assert_eq!(fixture.writes(), writes);
+    // Neither receipt grants anything now. Only the newer answer ever did.
+    use crate::cingulate_client::desk::{RegistryStore, WebsiteEffect};
+    let cards = FileRegistryStore::new(fixture.root.join("registry.json"))
+        .load()
+        .unwrap();
+    let effect = |id: &str| {
+        let card = cards.iter().find(|card| card.elicitation_id == id).unwrap();
+        assert!(card.applied && card.lifecycle.answered, "{id}");
+        card.lifecycle.website_effect.clone()
+    };
+    assert!(matches!(effect("newer"), Some(WebsiteEffect::Applied(_))));
+    assert_eq!(effect("older"), Some(WebsiteEffect::NotApplied));
 }
 
 #[tokio::test]
@@ -547,9 +892,12 @@ async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
             json!({"origins":[private,FIRST],"severity_tier":3,"hazards":[]}),
         )
         .await;
-    assert_eq!(opened["origins"], json!([FIRST]));
-    assert_eq!(opened["already_covered_origins"], json!([private]));
+    assert_eq!(
+        opened,
+        crate::management::website_offer::website_pending_reply("uncovered")
+    );
     let request = &fixture.service.calls()[0].1;
+    assert_eq!(request["scope"], json!({"origins":[FIRST],"tier":3}));
     assert!(request["options"]
         .as_array()
         .unwrap()
@@ -562,6 +910,7 @@ async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].subject, GrantSubject::AllSites);
+    assert_eq!(rows[0].max_level, 3);
     let demand = |origin: &str| crate::agent_grants::GrantDemand::Browser {
         target: BrowserTarget::AgentProfile,
         origin: origin.into(),

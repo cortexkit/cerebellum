@@ -3905,5 +3905,6 @@ pub(crate) use agent_enforcement::WebsiteAnswer;
 pub(crate) mod retained_browser_ops;
 #[cfg(test)]
 mod retained_browser_ops_tests;
+pub(crate) mod website_offer;
 #[cfg(windows)]
 pub(crate) mod windows_rebind_pending;

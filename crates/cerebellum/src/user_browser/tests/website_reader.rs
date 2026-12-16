@@ -5,8 +5,11 @@ use crate::agent_grants::{
     GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 use crate::browser_standing_grants::ManualWallClock;
-use crate::cingulate_client::desk::{CardLifecycle, RegistryStore, UserBrowserGrant};
-use crate::website_access::WebsiteAccessOffer;
+use crate::cingulate_client::desk::{
+    AppliedWebsite, CardLifecycle, ConsentDesk, RegistryStore, UserBrowserGrant, WebsiteEffect,
+    WebsiteScope,
+};
+use crate::website_access::WebsiteAccessOffer::{self, Browse, Edit, Full};
 
 const MINUTE: u64 = 60_000;
 pub(super) const T: u64 = 120 * MINUTE;
@@ -166,6 +169,54 @@ fn saved_registry(fixture: &Fixture) -> Vec<RaisedCard> {
         .unwrap()
 }
 
+fn effect(fixture: &Fixture, id: &str) -> Option<WebsiteEffect> {
+    let path = fixture.registry.join("registry.json");
+    let live = fixture
+        .planes
+        .consent
+        .raised(id)
+        .unwrap()
+        .lifecycle
+        .website_effect;
+    let saved = saved_registry(fixture)
+        .into_iter()
+        .find(|card| card.elicitation_id == id)
+        .unwrap()
+        .lifecycle
+        .website_effect;
+    let reopened = ConsentDesk::with_store(
+        Arc::new(ScriptedCingulate::new()),
+        Arc::new(FileRegistryStore::new(path)),
+    )
+    .raised(id)
+    .unwrap()
+    .lifecycle
+    .website_effect;
+    assert_eq!(saved, live, "saved bytes differ from the live desk");
+    assert_eq!(
+        reopened, live,
+        "a re-opened desk differs from the live desk"
+    );
+    live
+}
+
+fn applied(
+    scope: WebsiteScope,
+    ceiling: u8,
+    hazards: &[authorization::HazardClass],
+    started_at_ms: u64,
+    expires: Option<u64>,
+) -> Option<WebsiteEffect> {
+    Some(WebsiteEffect::Applied(AppliedWebsite {
+        target: BrowserTarget::UserBrowser,
+        scopes: vec![scope],
+        ceiling,
+        hazards: hazards.iter().copied().collect(),
+        started_at_ms,
+        expires_no_later_than_ms: expires,
+    }))
+}
+
 #[tokio::test]
 async fn only_the_new_reader_sees_the_intent_to_apply_a_detached_site_answer() {
     let (store, _) = store_at(T - 1);
@@ -277,6 +328,128 @@ async fn held_browse_to_edit_approval_inserts_text_once_without_refreshing_the_c
     assert_eq!(after.id, before.id);
     assert_ne!(after.card_ref, before.card_ref);
     assert_eq!(after.expires_at_ms, Some(after.granted_at_ms + 30 * MINUTE));
+    assert_eq!(
+        effect(&fixture, after.card_ref.as_deref().unwrap()),
+        applied(
+            WebsiteScope::Origin(ORIGIN.into()),
+            3,
+            &[],
+            T + 3,
+            Some(T + 3 + 30 * MINUTE)
+        ),
+    );
+}
+
+#[tokio::test]
+async fn an_in_call_decline_records_that_nothing_was_applied() {
+    let (store, clock) = store_at(T);
+    let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
+    *fixture.site.clock.lock().unwrap() = Some(clock);
+    let tab = fixture.claim(1).await;
+    let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(reply["reason"], "consent_declined", "{reply}");
+    assert_eq!(cards.len(), 1);
+    assert!(rows(&store).is_empty());
+    assert_eq!(
+        effect(&fixture, "el_site_1"),
+        Some(WebsiteEffect::NotApplied)
+    );
+}
+
+#[tokio::test]
+async fn a_drained_answer_records_its_effect_once_across_replay() {
+    const PORT: &str = "https://example.com:8443";
+    let timed = Some(T + 30 * MINUTE);
+    let cases = [
+        (
+            ORIGIN,
+            Full,
+            SITE,
+            false,
+            applied(
+                WebsiteScope::Origin(ORIGIN.into()),
+                4,
+                &authorization::HazardClass::ALL,
+                T,
+                timed,
+            ),
+        ),
+        (
+            ORIGIN,
+            Full,
+            PUBLIC,
+            false,
+            applied(WebsiteScope::AllPublicSites, 3, &[], T, timed),
+        ),
+        (
+            ORIGIN,
+            Full,
+            PUBLIC_ALWAYS,
+            false,
+            applied(WebsiteScope::AllPublicSites, 3, &[], T, None),
+        ),
+        (
+            ORIGIN,
+            Edit,
+            ALWAYS,
+            false,
+            applied(WebsiteScope::Domain("example.com".into()), 3, &[], T, None),
+        ),
+        (
+            PORT,
+            Browse,
+            ALWAYS,
+            false,
+            applied(WebsiteScope::Origin(PORT.into()), 2, &[], T, None),
+        ),
+        (ORIGIN, Edit, SITE, true, Some(WebsiteEffect::NotApplied)),
+        (
+            ORIGIN,
+            Edit,
+            SITE_DENY,
+            false,
+            Some(WebsiteEffect::NotApplied),
+        ),
+    ];
+    for (origin, offer, choice, late, expected) in cases {
+        let (store, clock) = store_at(T + 2);
+        let granted = if choice == SITE_DENY { SITE } else { choice };
+        let card = saved_card("el_receipt", origin, offer, &[granted]);
+        let fixture = detach_offers(&store, &[card], None).await;
+        assert_eq!(
+            effect(&fixture, "el_receipt"),
+            None,
+            "a pending card has no effect"
+        );
+        if late {
+            // Answered in time but read after its 30 minutes ended.
+            clock.advance_ms(31 * MINUTE);
+        }
+        let answer = answer("el_receipt", choice, Some(T));
+        drain(&fixture, vec![answer.clone()]).await;
+        let installed = rows(&store);
+        if let Some(WebsiteEffect::Applied(want)) = &expected {
+            let [row] = installed.as_slice() else {
+                panic!("{choice}: {installed:?}")
+            };
+            assert_eq!(row.max_level, want.ceiling, "{choice}");
+            assert_eq!(row.granted_at_ms, want.started_at_ms, "{choice}");
+            assert_eq!(row.expires_at_ms, want.expires_no_later_than_ms, "{choice}");
+        } else {
+            assert!(installed.is_empty(), "{choice}: {installed:?}");
+        }
+        assert_eq!(
+            effect(&fixture, "el_receipt"),
+            expected,
+            "{choice} late={late}"
+        );
+
+        let commands = fixture.state.lock().unwrap().commands.len();
+        drain(&fixture, vec![answer]).await;
+        assert_eq!(rows(&store), installed);
+        assert_eq!(effect(&fixture, "el_receipt"), expected);
+        assert_eq!(fixture.state.lock().unwrap().commands.len(), commands);
+    }
 }
 
 #[tokio::test]
@@ -1776,6 +1949,22 @@ async fn fresh_desk_and_store_drop_timed_approvals_and_late_answers_but_keep_alw
         assert_eq!(always.expires_at_ms, None);
         let receipt = desk.raised("el_always").unwrap();
         assert!(receipt.applied && receipt.lifecycle.user_browser_grant.is_some());
+        // All three cards were answered. Only the late answer to the timed
+        // offer never took effect. Losing a lease does not rewrite its history.
+        use crate::cingulate_client::desk::WebsiteEffect;
+        let saved = saved_registry(&restarted);
+        let effect = |id: &str| {
+            let card = saved.iter().find(|card| card.elicitation_id == id).unwrap();
+            assert!(card.applied && card.lifecycle.answered, "{id}");
+            card.lifecycle.website_effect.clone()
+        };
+        for id in ["el_timed", "el_always"] {
+            assert!(
+                matches!(effect(id), Some(WebsiteEffect::Applied(_))),
+                "{id}"
+            );
+        }
+        assert_eq!(effect("el_late"), Some(WebsiteEffect::NotApplied));
         let (refused, cards) = restarted.snapshot(1, &tab, "deny").await;
         assert_eq!(refused["reason"], "consent_declined", "{refused}");
         assert_eq!(cards.len(), 1);
@@ -2395,6 +2584,10 @@ async fn a_failed_row_write_leaves_a_consumed_receipt_and_replay_cannot_dispatch
     assert!(consumed.applied && consumed.lifecycle.ack_owed);
     assert_eq!(consumed.lifecycle.settled_at_ms, Some(T));
     assert_eq!(consumed.lifecycle.answer_choice.as_deref(), Some(SITE));
+    assert_eq!(
+        consumed.lifecycle.website_effect,
+        Some(WebsiteEffect::NotApplied)
+    );
     let restarted = recovered(&store, &saved);
     drain(&restarted, vec![approved]).await;
     assert!(
@@ -2414,6 +2607,92 @@ async fn a_failed_row_write_leaves_a_consumed_receipt_and_replay_cannot_dispatch
     let (reply, _) = restarted.snapshot(1, &tab, "deny").await;
     assert_eq!(reply["reason"], "consent_declined", "{reply}");
     assert!(restarted.state.lock().unwrap().inputs.is_empty());
+}
+
+/// A grant store that advances a wall clock by 1 ms during one write.
+struct SlowSave(
+    InMemoryAgentGrantStorage,
+    std::sync::Mutex<Option<Arc<ManualWallClock>>>,
+);
+
+impl AgentGrantStorage for SlowSave {
+    fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
+        self.0.load()
+    }
+
+    fn save(&self, state: &AgentGrantStoreState) -> Result<(), AgentGrantStoreError> {
+        self.0.save(state)?;
+        if let Some(clock) = self.1.lock().unwrap().take() {
+            clock.advance_ms(1);
+        }
+        Ok(())
+    }
+}
+
+impl LegacyGrantSource for SlowSave {
+    fn load(&self) -> Result<AgentGrantStoreState, AgentGrantStoreError> {
+        Ok(AgentGrantStoreState::default())
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_expires_while_its_row_is_written_records_not_applied() {
+    let clock = Arc::new(ManualWallClock::at(T + 2));
+    let storage = Arc::new(SlowSave(Default::default(), Default::default()));
+    let store = Arc::new(
+        AgentGrants::open(
+            storage.clone(),
+            storage.as_ref(),
+            Some("test-machine".into()),
+        )
+        .with_clock(clock.clone())
+        .with_test_website_clock(),
+    );
+    let card = saved_card("el_late", ORIGIN, WebsiteAccessOffer::Edit, &[SITE, ALWAYS]);
+    let fixture = detach_offers(&store, &[card], None).await;
+    // One millisecond of the 30 minutes is left when the write begins, and
+    // the write uses it up.
+    clock.advance_ms(T + 30 * MINUTE - 1 - store.now_ms());
+    *storage.1.lock().unwrap() = Some(clock.clone());
+    let answer = answer("el_late", SITE, Some(T));
+    drain(&fixture, vec![answer.clone()]).await;
+    assert_eq!(store.now_ms(), T + 30 * MINUTE, "the write ran");
+    assert!(rows(&store).is_empty());
+    // The written row remains only as ordering evidence for later answers.
+    let holder = GrantHolder::Head {
+        agent_id: "test-project".into(),
+    };
+    let written = store
+        .browser_answer_row(
+            &holder,
+            &GrantSubject::Origin(ORIGIN.into()),
+            BrowserTarget::UserBrowser,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(written.card_ref.as_deref(), Some("el_late"));
+    assert!(fixture.planes.consent.raised("el_late").unwrap().applied);
+    assert_eq!(effect(&fixture, "el_late"), Some(WebsiteEffect::NotApplied));
+
+    let commands = fixture.state.lock().unwrap().commands.len();
+    drain(&fixture, vec![answer]).await;
+    assert_eq!(effect(&fixture, "el_late"), Some(WebsiteEffect::NotApplied));
+    assert_eq!(
+        store
+            .browser_answer_row(
+                &holder,
+                &GrantSubject::Origin(ORIGIN.into()),
+                BrowserTarget::UserBrowser
+            )
+            .unwrap(),
+        Some(written)
+    );
+    assert_eq!(fixture.state.lock().unwrap().commands.len(), commands);
+
+    let tab = fixture.claim(1).await;
+    let (reply, _) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(reply["reason"], "consent_declined", "{reply}");
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
 
 #[tokio::test]
@@ -2460,6 +2739,19 @@ fn bound_always_scope(origin: &str, domain: Option<&str>) -> String {
     )
 }
 
+fn assert_saved_effect(fixture: &Fixture, id: &str, granted: bool) {
+    use crate::cingulate_client::desk::WebsiteEffect;
+    let card = saved_registry(fixture)
+        .into_iter()
+        .find(|card| card.elicitation_id == id)
+        .unwrap();
+    assert!(card.applied && card.lifecycle.answered, "{id}");
+    match (granted, card.lifecycle.website_effect) {
+        (true, Some(WebsiteEffect::Applied(_))) | (false, Some(WebsiteEffect::NotApplied)) => {}
+        (_, effect) => panic!("{id}: granted={granted}, saved effect={effect:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_restored_always_offer_cannot_save_a_scope_its_card_did_not_show() {
     for (changed, selected) in [(false, ALWAYS), (true, ALWAYS), (true, PUBLIC_ALWAYS)] {
@@ -2490,6 +2782,7 @@ async fn a_restored_always_offer_cannot_save_a_scope_its_card_did_not_show() {
         let fixture = recovered(&store, &registered);
         fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
         drain(&fixture, vec![answer("el_old", selected, Some(T))]).await;
+        assert_saved_effect(&fixture, "el_old", !(changed && selected == ALWAYS));
         let tab = fixture.claim(1).await;
         let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
         if changed && selected == ALWAYS {
@@ -2650,6 +2943,7 @@ async fn an_older_chrome_card_cannot_replace_a_named_always_permission_after_res
         assert!(fixture.state.lock().unwrap().inputs.is_empty(), "{form}");
         let desk = &fixture.planes.consent;
         assert!(desk.open_card_for(&later.session, &later.subject).is_none());
+        assert_saved_effect(&fixture, "el_later", !refused);
         let tab = fixture.claim(1).await;
         let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
         assert_eq!(snapshot["outcome"], "ok", "{form}: {snapshot}");

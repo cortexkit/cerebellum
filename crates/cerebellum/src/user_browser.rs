@@ -2478,7 +2478,7 @@ impl Context<'_> {
                 .await
                 .map_err(|ending| consent_unavailable(&ending))?;
             crate::codemode::origin(origin);
-            let mut pending = crate::cingulate_client::desk::pending_reply(ask_id);
+            let mut pending = crate::management::website_offer::website_pending_reply(ask_id);
             pending["browser"] = json!("user");
             pending["input_dispatched"] = json!(false);
             return Err(pending);
@@ -2531,7 +2531,7 @@ impl Context<'_> {
                     let _ = self.planes.consent.record_website_detach(&expected, reply);
                 }
                 drop(holding);
-                let mut pending = crate::cingulate_client::desk::pending_reply(&ask_id);
+                let mut pending = crate::management::website_offer::website_pending_reply(&ask_id);
                 pending["browser"] = json!("user");
                 pending["input_dispatched"] = json!(false);
                 return Err(pending);
