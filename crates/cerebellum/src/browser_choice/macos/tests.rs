@@ -15,6 +15,11 @@ const VERSION_B: &str = "223344556677889900aabbccddeeff0011223344";
 const OWN_UID: u32 = 501;
 const OTHER_UID: u32 = 502;
 
+// InstalledFile checks every directory stamp up to the filesystem root.
+// Keep both synthetic installations in Cargo's private output directory, not
+// under the shared temporary directory that other tests continually modify.
+static INSTALLATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn budget() -> ResolutionBudget {
     ResolutionBudget::until(Instant::now() + Duration::from_secs(10))
 }
@@ -23,14 +28,17 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "ck-mac-resolution-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = Path::new(env!("OUT_DIR"))
+            .canonicalize()
+            .unwrap()
+            .join(format!(
+                "ck-mac-resolution-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
         fs::create_dir(&root).unwrap();
         Self(root)
     }
@@ -187,8 +195,9 @@ impl BundleEvidence for FakeEvidence {
     }
 }
 
-#[test]
-fn alternate_chrome_bundles_do_not_mask_an_unreadable_stable_bundle() {
+#[tokio::test]
+async fn alternate_chrome_bundles_do_not_mask_an_unreadable_stable_bundle() {
+    let _exclusive = INSTALLATIONS.lock().await;
     for channel in ["Beta", "Dev"] {
         let fixture = Fixture::new();
         let machine = fixture.machine();
@@ -222,6 +231,7 @@ fn alternate_chrome_bundles_do_not_mask_an_unreadable_stable_bundle() {
 
 #[tokio::test]
 async fn installed_bundle_selection_detection_and_preflight_share_the_same_evidence() {
+    let _exclusive = INSTALLATIONS.lock().await;
     let fixture = Fixture::new();
     let machine = fixture.machine();
     let user_bundle = Fixture::install(&fixture.home().join("Applications"));
@@ -349,6 +359,27 @@ async fn installed_bundle_selection_detection_and_preflight_share_the_same_evide
         ResolutionFailure::Expired
     );
     assert!(take_calls().is_empty());
+}
+
+#[tokio::test]
+async fn changing_an_ancestor_during_verification_still_invalidates_the_install() {
+    use std::{fs::FileTimes, time::UNIX_EPOCH};
+
+    let _exclusive = INSTALLATIONS.lock().await;
+    let fixture = Fixture::new();
+    let bundle = Fixture::install(&fixture.machine());
+    fs::File::open(&fixture.0)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH))
+        .unwrap();
+    let image = InstalledFile::open(&bundle).unwrap().unwrap();
+    image.unchanged().unwrap();
+    fs::create_dir(fixture.0.join("sibling")).unwrap();
+    assert_ne!(
+        fs::metadata(&fixture.0).unwrap().modified().unwrap(),
+        UNIX_EPOCH
+    );
+    assert!(image.unchanged().is_err());
 }
 
 #[test]
