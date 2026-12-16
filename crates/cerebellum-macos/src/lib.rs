@@ -100,6 +100,12 @@ mod content_named_fixture;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod cursor_geometry;
+// How a barred target is released or terminated before it runs, within one
+// deadline. The decisions make no system calls, so their tests run on every
+// host; off macOS only those tests use them.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod barred_cleanup;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod cursor_overlay;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]

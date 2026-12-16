@@ -40,20 +40,7 @@ impl CaptureLauncher for ChosenLaunchService {
                 #[cfg(test)]
                 self.hooks.as_ref(),
             )
-            .map_err(|refusal| {
-                let scratch = if refusal["outcome"] == "cleanup_failure" {
-                    self.scratch_on_unproven_cleanup()
-                } else {
-                    CaptureScratch::Dispose
-                };
-                let stage = refusal
-                    .get("stage")
-                    .or_else(|| refusal.get("outcome"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("launch")
-                    .to_owned();
-                (CaptureLaunchRefusal { stage }, scratch)
-            })
+            .map_err(|refusal| capture_launch_refusal(&refusal, self.scratch_on_unproven_cleanup()))
     }
 
     fn scratch_on_unproven_cleanup(&self) -> CaptureScratch {
@@ -62,6 +49,27 @@ impl CaptureLauncher for ChosenLaunchService {
         // chosen.
         CaptureScratch::Retain
     }
+}
+
+/// The capture refusal for a launch refusal, and what becomes of the capture
+/// scratch. Only a cleanup failure keeps the scratch, as `unproven_cleanup`
+/// says: every other refusal means no browser is left that could still use it.
+fn capture_launch_refusal(
+    refusal: &Value,
+    unproven_cleanup: CaptureScratch,
+) -> (CaptureLaunchRefusal, CaptureScratch) {
+    let scratch = if refusal["outcome"] == "cleanup_failure" {
+        unproven_cleanup
+    } else {
+        CaptureScratch::Dispose
+    };
+    let stage = refusal
+        .get("stage")
+        .or_else(|| refusal.get("outcome"))
+        .and_then(Value::as_str)
+        .unwrap_or("launch")
+        .to_owned();
+    (CaptureLaunchRefusal { stage }, scratch)
 }
 
 /// What the capture directory's checked cleanup reads from this service:
@@ -513,6 +521,38 @@ impl Drop for ProductionCaptureBrowser {
     /// not leave the browser running with a live session in it.
     fn drop(&mut self) {
         let _ = crate::login_capture::CaptureBrowser::close(self);
+    }
+}
+
+#[cfg(test)]
+mod launch_refusal_tests {
+    use super::{capture_launch_refusal, map_readiness_error};
+    use crate::browser_launch::AttestedLaunchError;
+    use crate::browser_launch_readiness::AttestedReadinessError;
+    use crate::login_capture::CaptureScratch;
+
+    fn capture_refusal(error: AttestedLaunchError) -> (String, CaptureScratch) {
+        let refusal = map_readiness_error(AttestedReadinessError::AttestedLaunch(error));
+        let (refusal, scratch) = capture_launch_refusal(&refusal, CaptureScratch::Retain);
+        (refusal.stage, scratch)
+    }
+
+    /// A launch whose barred browser could not be shown killed and reaped,
+    /// such as one whose cleanup wait ran out of time, keeps the capture
+    /// scratch: the browser may still be using it.
+    #[test]
+    fn unproven_termination_keeps_the_capture_scratch() {
+        let (stage, scratch) = capture_refusal(AttestedLaunchError::TerminationOrReapFailed);
+        assert_eq!(stage, "reap");
+        assert!(matches!(scratch, CaptureScratch::Retain));
+    }
+
+    /// A spawn reported as a plain failure started nothing, so the scratch is
+    /// disposed of.
+    #[test]
+    fn a_plain_spawn_failure_disposes_of_the_capture_scratch() {
+        let (_, scratch) = capture_refusal(AttestedLaunchError::SpawnFailed);
+        assert!(matches!(scratch, CaptureScratch::Dispose));
     }
 }
 
