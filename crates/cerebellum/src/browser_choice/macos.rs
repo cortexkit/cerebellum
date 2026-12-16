@@ -21,11 +21,23 @@ const EXECUTABLE: &str = "Contents/MacOS/Google Chrome";
 const SIGNING_IDENTIFIER: &str = "com.google.Chrome";
 
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
 pub(crate) struct HeldExecutable {
     pub(crate) bundle: PathBuf,
     pub(crate) image: InstalledFile,
     pub(crate) identity: VerifiedExecutableIdentity,
+}
+
+#[cfg(test)]
+impl HeldExecutable {
+    pub(crate) fn for_fixture(bundle: PathBuf, budget: ResolutionBudget) -> Self {
+        let image = InstalledFile::open(&bundle).unwrap().unwrap();
+        let identity = SystemEvidence.slice_identity(&image.path, budget).unwrap();
+        Self {
+            bundle,
+            image,
+            identity,
+        }
+    }
 }
 
 trait BundleEvidence {

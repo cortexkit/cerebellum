@@ -9,6 +9,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::Instant;
 
 use crate::{process_start_time, ProcessStartTime};
 
@@ -258,6 +259,8 @@ pub enum SpawnError {
     DuplicateDescriptor(io::ErrorKind),
     Fork(io::ErrorKind),
     Spawn(c_int),
+    DeadlineExpired,
+    TerminationUnproven,
     ResponsibilityDisclaimUnavailable,
     ProcessMissing,
     ProcessInspectionDenied,
@@ -652,6 +655,31 @@ pub fn spawn_barred(
     )
 }
 
+/// Create a suspended child only while the caller's deadline permits it.
+/// If the synchronous spawn or process start-time read returns late, reap before
+/// returning the refusal. The target never runs a user-space instruction.
+pub fn spawn_barred_until(
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &[(OsString, OsString)],
+    cdp_command_read_fd: RawFd,
+    cdp_response_write_fd: RawFd,
+    deadline: Instant,
+) -> Result<BarredChild, SpawnError> {
+    spawn_barred_impl(
+        executable,
+        arguments,
+        environment,
+        cdp_command_read_fd,
+        cdp_response_write_fd,
+        SpawnBarrier {
+            disclaim: true,
+            channel: ChannelMode::Cdp,
+            deadline: Some(deadline),
+        },
+    )
+}
+
 fn spawn_barred_with_responsibility(
     executable: &Path,
     arguments: &[OsString],
@@ -666,8 +694,11 @@ fn spawn_barred_with_responsibility(
         environment,
         cdp_command_read_fd,
         cdp_response_write_fd,
-        disclaim,
-        ChannelMode::Cdp,
+        SpawnBarrier {
+            disclaim,
+            channel: ChannelMode::Cdp,
+            deadline: None,
+        },
     )
 }
 
@@ -687,8 +718,11 @@ pub fn spawn_barred_stdin(
         &[],
         read.as_raw_fd(),
         unused_write.as_raw_fd(),
-        true,
-        ChannelMode::Stdin,
+        SpawnBarrier {
+            disclaim: true,
+            channel: ChannelMode::Stdin,
+            deadline: None,
+        },
     )?;
     drop((read, unused_read, unused_write));
     Ok((child, write))
@@ -713,8 +747,11 @@ pub fn spawn_barred_cursor(
         &[],
         read.as_raw_fd(),
         reply_write.as_raw_fd(),
-        true,
-        ChannelMode::Stdin,
+        SpawnBarrier {
+            disclaim: true,
+            channel: ChannelMode::Stdin,
+            deadline: None,
+        },
     )?;
     Ok((child, write, reply_read))
 }
@@ -741,8 +778,11 @@ pub fn spawn_barred_socket(
         &[],
         helper.as_raw_fd(),
         helper.as_raw_fd(),
-        true,
-        ChannelMode::Socket,
+        SpawnBarrier {
+            disclaim: true,
+            channel: ChannelMode::Socket,
+            deadline: None,
+        },
     )?;
     Ok((child, launcher))
 }
@@ -754,15 +794,25 @@ enum ChannelMode {
     Socket,
 }
 
+struct SpawnBarrier {
+    disclaim: bool,
+    channel: ChannelMode,
+    deadline: Option<Instant>,
+}
+
 fn spawn_barred_impl(
     executable: &Path,
     arguments: &[OsString],
     environment: &[(OsString, OsString)],
     cdp_command_read_fd: RawFd,
     cdp_response_write_fd: RawFd,
-    disclaim: bool,
-    channel: ChannelMode,
+    barrier: SpawnBarrier,
 ) -> Result<BarredChild, SpawnError> {
+    let SpawnBarrier {
+        disclaim,
+        channel,
+        deadline,
+    } = barrier;
     if !executable.is_absolute() {
         return Err(SpawnError::InvalidExecutable);
     }
@@ -816,20 +866,26 @@ fn spawn_barred_impl(
     // `posix_spawn` may enter framework and libc initialization, so it must run
     // in the ordinary multithreaded process rather than in a child of `fork`.
     let mut target_pid = 0;
-    let spawn_status = unsafe {
-        posix_spawn(
-            &mut target_pid,
-            executable.as_ptr(),
-            &actions,
-            &attributes,
-            argv.as_ptr(),
-            envp.as_ptr(),
-        )
+    let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    let spawn_status = if expired() {
+        None
+    } else {
+        Some(unsafe {
+            posix_spawn(
+                &mut target_pid,
+                executable.as_ptr(),
+                &actions,
+                &attributes,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            )
+        })
     };
     let _ = unsafe { posix_spawn_file_actions_destroy(&mut actions) };
     let _ = unsafe { posix_spawnattr_destroy(&mut attributes) };
     drop(command_source);
     drop(response_source);
+    let spawn_status = spawn_status.ok_or(SpawnError::DeadlineExpired)?;
     if spawn_status != 0 || target_pid <= 0 {
         return Err(SpawnError::Spawn(spawn_status));
     }
@@ -842,8 +898,7 @@ fn spawn_barred_impl(
     let guardian_pid = unsafe { fork() };
     if guardian_pid < 0 {
         let error = io::Error::last_os_error().kind();
-        let _ = unsafe { kill(target_pid, SIGKILL) };
-        let _ = waitpid_retry(target_pid);
+        kill_and_reap_direct_child(target_pid).map_err(|_| SpawnError::TerminationUnproven)?;
         return Err(SpawnError::Fork(error));
     }
     if guardian_pid == 0 {
@@ -851,30 +906,29 @@ fn spawn_barred_impl(
     }
     drop(death_read);
 
-    let start_time_micros = match process_start_time(target_pid as u32) {
-        ProcessStartTime::Started(value) => value,
-        ProcessStartTime::NoSuchProcess => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessMissing);
-        }
-        ProcessStartTime::NotPermitted => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessInspectionDenied);
-        }
-        ProcessStartTime::LayoutMismatch => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessLayoutMismatch);
-        }
+    let generation = match process_start_time(target_pid as u32) {
+        ProcessStartTime::Started(value) => Ok(value),
+        ProcessStartTime::NoSuchProcess => Err(SpawnError::ProcessMissing),
+        ProcessStartTime::NotPermitted => Err(SpawnError::ProcessInspectionDenied),
+        ProcessStartTime::LayoutMismatch => Err(SpawnError::ProcessLayoutMismatch),
         // Carries the errno rather than borrowing the layout-mismatch error,
         // so a launch that fails this way can be diagnosed from the failure
         // instead of from a guess about which kernel structure moved.
-        ProcessStartTime::Unclassified(errno) => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessInspectionFailed(errno));
+        ProcessStartTime::Unclassified(errno) => Err(SpawnError::ProcessInspectionFailed(errno)),
+        ProcessStartTime::NoStartTime => Err(SpawnError::ProcessStartTimeMissing),
+    };
+    let start_time_micros = match generation.and_then(|start| {
+        if expired() {
+            Err(SpawnError::DeadlineExpired)
+        } else {
+            Ok(start)
         }
-        ProcessStartTime::NoStartTime => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessStartTimeMissing);
+    }) {
+        Ok(start) => start,
+        Err(error) => {
+            terminate_guarded_target(guardian_pid, target_pid, death_write)
+                .map_err(|_| SpawnError::TerminationUnproven)?;
+            return Err(error);
         }
     };
 
@@ -1248,13 +1302,25 @@ fn terminate_guarded_target(
     // Wait for the guardian before reaping the target. Until the launcher reaps
     // its direct child, the target PID cannot be reused under the guardian.
     let guardian_result = wait_for_guardian(guardian_pid);
-    if write_result.is_err() || guardian_result.is_err() {
-        let _ = unsafe { kill(target_pid, SIGKILL) };
+    if matches!(guardian_result, Err(ProcessControlError::Reap(_))) {
+        return guardian_result;
     }
-    let target_result = wait_for_pid(target_pid);
-    write_result?;
-    guardian_result?;
-    target_result
+    if write_result.is_err() || guardian_result.is_err() {
+        // The guardian did not establish that it killed the target. Reap only
+        // after sending our own kill, not by waiting on a possibly stopped child.
+        return kill_and_reap_direct_child(target_pid);
+    }
+    wait_for_pid(target_pid)
+}
+
+fn kill_and_reap_direct_child(pid: c_int) -> Result<(), ProcessControlError> {
+    // SAFETY: the target is our direct child and hasn't been reaped yet.
+    if unsafe { kill(pid, SIGKILL) } != 0 {
+        return Err(ProcessControlError::Signal(
+            io::Error::last_os_error().kind(),
+        ));
+    }
+    wait_for_pid(pid)
 }
 
 fn wait_for_guardian(guardian_pid: c_int) -> Result<(), ProcessControlError> {
@@ -1273,10 +1339,6 @@ fn wait_for_pid(pid: c_int) -> Result<(), ProcessControlError> {
     waitpid_status_retry(pid)
         .map(|_| ())
         .map_err(ProcessControlError::Reap)
-}
-
-fn waitpid_retry(pid: c_int) -> Result<(), io::ErrorKind> {
-    waitpid_status_retry(pid).map(|_| ())
 }
 
 /// The exit code inside a `waitpid` status.

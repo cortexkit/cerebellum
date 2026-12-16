@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
+mod boundaries;
+
 // Resolution permits are process-wide. These tests deliberately leave one
 // reader blocked, so do not compete for its second permit with each other.
 static TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -231,13 +233,23 @@ fn hooks(
     effects: &Arc<Effects>,
     resolver: impl Fn() -> Result<Box<dyn VerifiedLauncher>, ResolutionFailure> + Send + Sync + 'static,
 ) -> Hooks {
+    hooks_with_budget(effects, move |_| resolver())
+}
+
+fn hooks_with_budget(
+    effects: &Arc<Effects>,
+    resolver: impl Fn(ResolutionBudget) -> Result<Box<dyn VerifiedLauncher>, ResolutionFailure>
+        + Send
+        + Sync
+        + 'static,
+) -> Hooks {
     let resolve_effects = effects.clone();
     let acquired_effects = effects.clone();
     Hooks {
-        resolve: Some(Arc::new(move |product, _| {
+        resolve: Some(Arc::new(move |product, budget| {
             assert_eq!(product, BrowserProduct::ChromeStable);
             resolve_effects.resolves.fetch_add(1, SeqCst);
-            resolver()
+            resolver(budget)
         })),
         acquired: Some(Arc::new(move |fresh, root, profile, holder| {
             assert!(crate::profile_custody::lease_refusal(holder).is_some());

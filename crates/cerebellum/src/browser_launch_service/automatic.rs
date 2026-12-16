@@ -26,6 +26,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+mod native;
+
 #[cfg(test)]
 mod tests;
 
@@ -182,7 +184,7 @@ impl<'a> Attempt<'a> {
                 if let Some(resolve) = fake {
                     return resolve(product, budget);
                 }
-                resolve_native(product, budget)
+                native::resolve(product, budget)
             },
             move |outcome| {
                 let _ = reply.send(outcome);
@@ -234,25 +236,6 @@ impl<'a> Attempt<'a> {
         }
         self.remaining().map(drop)
     }
-}
-
-fn resolve_native(
-    product: BrowserProduct,
-    budget: ResolutionBudget,
-) -> Result<Box<dyn VerifiedLauncher>, ResolutionFailure> {
-    #[cfg(target_os = "linux")]
-    let held = {
-        let reader = cerebellum_linux::identity::IdentityReader::new()
-            .map_err(|_| ResolutionFailure::Unverified)?;
-        crate::browser_choice::linux::resolve(&reader, product, budget)?
-    };
-    #[cfg(target_os = "macos")]
-    let held = crate::browser_choice::macos::resolve(product, budget)?;
-    // Installed-code evidence does not establish a binding to the first image
-    // of a barred child. The configured-path launcher could instead walk a
-    // wrapper's exec chain, which cannot prove the identity of the first image.
-    drop(held);
-    Err(ResolutionFailure::Unverified)
 }
 
 impl Attempt<'_> {
@@ -426,6 +409,9 @@ impl<'a> BarredProcessLauncher for GuardedLauncher<'a> {
             .executable
             .spawn_barred(request, self.fds, self.attempt.budget())
             .map_err(|error| {
+                if let Err(refusal) = self.attempt.remaining() {
+                    self.refusal.set(Some(refusal));
+                }
                 self.spawn_failure.set(Some(error));
                 PlatformLaunchError::Spawn
             })?;

@@ -80,6 +80,15 @@ impl ResolutionWorkers {
             + 'static,
         reply: impl FnOnce(Result<T, ResolutionFailure>) + Send + 'static,
     ) -> Result<(), ResolutionFailure> {
+        self.start_read(budget, move |budget| resolve(product, budget), reply)
+    }
+
+    pub(crate) fn start_read<T: Send + 'static>(
+        &'static self,
+        budget: ResolutionBudget,
+        read: impl FnOnce(ResolutionBudget) -> Result<T, ResolutionFailure> + Send + 'static,
+        reply: impl FnOnce(Result<T, ResolutionFailure>) + Send + 'static,
+    ) -> Result<(), ResolutionFailure> {
         if budget.expired() {
             return Err(ResolutionFailure::Expired);
         }
@@ -88,20 +97,24 @@ impl ResolutionWorkers {
             .try_acquire()
             .map_err(|_| ResolutionFailure::Unverified)?;
         // A detached reader can outlive its caller and the runtime. Keep the
-        // permit until it finishes, including disposal of an undelivered result.
+        // permit until the platform read finishes.
         thread::Builder::new()
             .name("browser-resolution".into())
             .spawn(crate::thread_entry::protect(move || {
-                let _permit = permit;
                 if budget.expired() {
+                    drop(permit);
                     reply(Err(ResolutionFailure::Expired));
                     return;
                 }
-                let outcome = resolve(product, budget);
+                let outcome = read(budget);
                 if budget.expired() {
                     drop(outcome);
+                    drop(permit);
                     reply(Err(ResolutionFailure::Expired));
                 } else {
+                    // A successful verifier can be followed by another read
+                    // as soon as the caller receives its result.
+                    drop(permit);
                     reply(outcome);
                 }
             }))

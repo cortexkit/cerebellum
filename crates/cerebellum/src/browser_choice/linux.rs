@@ -18,24 +18,23 @@ use std::{
     fs::{File, Metadata},
     io::{self, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
 pub(crate) struct HeldExecutable {
-    pub(crate) path: &'static Path,
+    pub(crate) path: PathBuf,
     pub(crate) file: File,
     pub(crate) metadata: Metadata,
     pub(crate) package: PackageReading,
     pub(crate) identity: VerifiedExecutableIdentity,
 }
 
-struct Candidate {
+pub(crate) struct Candidate {
     path: &'static Path,
     package: &'static str,
-    packages: PackageSource,
+    pub(crate) packages: PackageSource,
 }
 
 impl From<BrowserProduct> for Candidate {
@@ -184,7 +183,7 @@ fn verify(
         return Err(refused);
     }
     Ok(HeldExecutable {
-        path: candidate.path,
+        path: candidate.path.into(),
         file,
         metadata,
         package,
@@ -194,7 +193,7 @@ fn verify(
     })
 }
 
-fn image_stamp(metadata: &Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
+pub(crate) fn image_stamp(metadata: &Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
     (
         metadata.dev(),
         metadata.ino(),
