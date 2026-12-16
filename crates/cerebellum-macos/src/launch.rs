@@ -3244,7 +3244,8 @@ mod released_reap_tests {
 
     #[test]
     fn drop_after_a_failed_or_timed_out_attempt_neither_signals_nor_waits() {
-        let attempts: [(&str, fn(&mut ReapState, &mut ScriptedCalls)); 3] = [
+        type Attempt = fn(&mut ReapState, &mut ScriptedCalls);
+        let attempts: [(&str, Attempt); 3] = [
             ("timed-out termination", |state, calls| {
                 let _ = state.terminate(calls);
             }),
