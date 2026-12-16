@@ -126,6 +126,64 @@ impl ResolutionWorkers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    #[tokio::test]
+    async fn running_code_read_keeps_permit_after_waiter_timeout() {
+        static WORKERS: ResolutionWorkers = ResolutionWorkers::new();
+        let bound = Duration::from_secs(5);
+        let budget = ResolutionBudget::until(Instant::now() + bound * 4);
+        let start_blocked_read = || {
+            let (entered, running) = mpsc::channel();
+            let (unblock, gate) = mpsc::channel();
+            let (reply, result) = mpsc::channel();
+            WORKERS
+                .start_read(
+                    budget,
+                    move |_| {
+                        entered.send(()).unwrap();
+                        gate.recv().map_err(|_| ResolutionFailure::Unverified)
+                    },
+                    move |reading| {
+                        let _ = reply.send(reading);
+                    },
+                )
+                .unwrap();
+            running.recv_timeout(bound).unwrap();
+            (unblock, result)
+        };
+
+        let (unblock_first, first) = start_blocked_read();
+        let (unblock_second, second) = start_blocked_read();
+        // The waiter can time out independently of either read. Dropping its
+        // receiver must not admit another platform call while both are running.
+        assert_eq!(
+            first.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(first);
+        assert_eq!(
+            WORKERS.start_read(budget, |_| Ok(()), |_| {}),
+            Err(ResolutionFailure::Unverified)
+        );
+
+        unblock_first.send(()).unwrap();
+        unblock_second.send(()).unwrap();
+        assert_eq!(second.recv_timeout(bound).unwrap(), Ok(()));
+        tokio::time::timeout(bound, WORKERS.wait_until_idle())
+            .await
+            .unwrap();
+
+        let (reply, next) = mpsc::channel();
+        WORKERS
+            .start_read(
+                budget,
+                |_| Ok(()),
+                move |reading| reply.send(reading).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(next.recv_timeout(bound).unwrap(), Ok(()));
+    }
 
     #[test]
     fn helper_limits_never_exceed_the_positive_remainder() {

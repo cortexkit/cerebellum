@@ -249,6 +249,17 @@ pub fn code_satisfies_requirement(
     bounded(timeout, move || check_requirement(pid, &requirement))
 }
 
+/// Run the same running-code requirement check as [`code_satisfies_requirement`]
+/// without starting a helper thread. This blocks the calling thread: callers
+/// with a deadline must use their own bounded worker and retain its permit
+/// until this call finishes, even if they have stopped waiting for the result.
+pub fn code_satisfies_requirement_blocking(
+    pid: u32,
+    requirement: &str,
+) -> Result<RequirementCheck, CodeSigningError> {
+    check_requirement(pid, requirement)
+}
+
 /// Read the SHA-1 fingerprint of the calling process's signing certificate.
 /// Unsigned, invalid and ad-hoc signatures, or a leaf that cannot be read,
 /// return an error. Security.framework uses SHA-1 for certificate fingerprints

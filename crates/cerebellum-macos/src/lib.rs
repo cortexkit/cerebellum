@@ -256,8 +256,8 @@ pub use ax_state::{
 pub use code_signing::{
     audit_token_satisfies_requirement, bundle_code_requirement_all_architectures,
     bundle_code_satisfies_requirement, bundle_code_signing_identity, code_satisfies_requirement,
-    code_signing_identity, current_process_leaf_sha1, BundleCodeReading, CodeSigningError,
-    CodeSigningIdentity, RequirementCheck,
+    code_satisfies_requirement_blocking, code_signing_identity, current_process_leaf_sha1,
+    BundleCodeReading, CodeSigningError, CodeSigningIdentity, RequirementCheck,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use event_tap::{uptime_now_ns, SessionEventTap};
