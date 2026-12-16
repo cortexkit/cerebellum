@@ -212,7 +212,11 @@ async fn default_isolated_planes_record_user_browser_answers_in_unified_store() 
     );
     assert_eq!(row.browser_target, Some(BrowserTarget::UserBrowser));
     assert_eq!(row.machine_uuid, "isolated-plane");
-    assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + 1_800_000));
+    // These planes read the real wall and boot clocks, whose readings are not
+    // whole milliseconds apart. The exact 30-minute expiry of an ordinary
+    // answer is pinned on synthetic clocks by
+    // `an_in_call_site_answer_on_coherent_clocks_expires_exactly_thirty_minutes_later`.
+    assert!(row.expires_at_ms.is_some());
     assert_eq!(row.card_ref.as_deref(), Some("el_site_1"));
     assert_eq!(row.max_level, 3);
     assert!(row.hazards.is_empty());
@@ -220,6 +224,40 @@ async fn default_isolated_planes_record_user_browser_answers_in_unified_store() 
 
 const PROBE_CHANNEL: u16 = 9;
 const PROBE_AGENT: &str = "pj-user-browser-probe";
+
+/// The same in-call answer and settlement as
+/// `default_isolated_planes_record_user_browser_answers_in_unified_store`,
+/// on synthetic clocks that advance together: the millisecond the answer
+/// takes passes on both, so its row ends exactly 30 minutes after it.
+#[tokio::test]
+async fn an_in_call_site_answer_on_coherent_clocks_expires_exactly_thirty_minutes_later() {
+    let clock = Arc::new(ManualWallClock::at(999));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_lease_clock(uptime.clone()),
+    );
+    let fixture = Fixture::with_stores(None, Some(store), false);
+    *fixture.site.clock.lock().unwrap() = Some(clock);
+    *fixture.site.elapsed.lock().unwrap() = Some(uptime.clone());
+    bind_probe_head(&fixture).await;
+    let (reply, cards) = fixture
+        .call(
+            PROBE_CHANNEL,
+            ask(1, json!([]), "http://127.0.0.1:53967"),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(cards.len(), 1);
+    let answer = fixture.site.answers.lock().unwrap()[0].clone();
+    assert_eq!(answer["answered_at_ms"], 1000);
+    assert_eq!(answer["answered_uptime_ms"], uptime.now_ms());
+    let [row] = rows(&fixture).try_into().unwrap();
+    assert_eq!(row.granted_at_ms, 1000);
+    assert_eq!(row.expires_at_ms, Some(1000 + 1_800_000));
+}
 
 // Use channel-zero admission with the probe's primary head facts and authorized
 // supervisor stamp, rather than installing already-accepted facts in the route.
@@ -565,12 +603,20 @@ async fn a_late_thirty_minute_answer_keeps_its_original_deadline() {
             .finish(fixture.start_arbitrated(snapshot_args(&tab)))
             .await;
         assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+        // Accepted on this computer when it is delivered; only its wall stamp
+        // says the person answered earlier.
+        let accepted = fixture
+            .planes
+            .management
+            .agent_grants()
+            .accepted_uptime_ms();
         script
             .then(
                 wire::CONSENT_ANSWERS,
                 Reply::Result(json!({"records":[{"elicitation_id":"el_late_site",
                     "state":"answered","answered_choice_id":"allow_30m",
-                    "answered_at_ms": now - answered_ago * MINUTE}],"cursor":1})),
+                    "answered_at_ms": now - answered_ago * MINUTE,
+                    "answered_uptime_ms": accepted}],"cursor":1})),
             )
             .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
         let status = fixture
@@ -645,8 +691,10 @@ async fn apply_detached_site_answer(
     // The observer may be replaced while consent is detached. The retry's new
     // read, not a pre-card observation, must authorize the following input.
     fixture.state.lock().unwrap().observer_continuity += 1;
-    let answered_at = fixture.planes.management.agent_grants().now_ms();
-    let answer = super::website_reader::answer("el_late_site", choice, Some(answered_at));
+    let store = fixture.planes.management.agent_grants();
+    let answered_at = store.now_ms();
+    let answer =
+        super::website_reader::answer_accepted(store, "el_late_site", choice, Some(answered_at));
     script
         .then(
             wire::CONSENT_ANSWERS,
@@ -1463,7 +1511,7 @@ fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
 #[tokio::test]
 async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
     use super::website_reader::{
-        answer, detach_offers, recovered, saved_card, store_at, ORIGIN, T,
+        answer_accepted, detach_offers, recovered, saved_card, store_at, ORIGIN, T,
     };
     use crate::agent_grants::AgentGrant;
     use crate::website_access::WebsiteAccessOffer;
@@ -1529,7 +1577,7 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
         if !timed_positive {
             assert_eq!(recovered, card);
         }
-        let record = Record::parse(answer("el_card", choice, Some(T))).unwrap();
+        let record = Record::parse(answer_accepted(&store, "el_card", choice, Some(T))).unwrap();
         let lock = fixture.planes.consent.settlement_lock(&card.session);
         let _settlement = lock.lock().await;
         let settled = fixture

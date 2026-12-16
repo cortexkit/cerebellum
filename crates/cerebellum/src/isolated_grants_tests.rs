@@ -7,7 +7,9 @@ use crate::cingulate_client::desk::{ConsentDesk, Ending};
 use crate::cingulate_client::double::{Reply, ScriptedCingulate};
 use crate::cingulate_client::live_call::{CallHold, LiveCall};
 use crate::cingulate_client::wire::Record;
-use crate::management::{BrowserGrantChoice, BrowserGrantSettlement, WebsiteAnswer};
+use crate::management::{
+    BrowserGrantChoice, BrowserGrantSettlement, ManagementPlane, WebsiteAnswer,
+};
 use crate::{JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use serde_json::json;
@@ -19,19 +21,9 @@ impl CallHold for Held {
     }
 }
 
-#[tokio::test]
-async fn default_isolated_planes_record_agent_browser_answers_in_unified_store() {
-    let standing = Arc::new(crate::browser_standing_grants::StandingBrowserGrants::open(
-        Arc::new(crate::browser_standing_grants::InMemoryStandingGrantStorage::new()),
-        Some("isolated-plane".into()),
-    ));
-    let planes = Planes::with_browser_config_journaling_and_standing_grants(
-        Arc::new(HealthState::new()),
-        None,
-        JournalPersistence::Isolated,
-        Some(standing),
-    );
-    let management = &planes.management;
+/// Ask for a 30-minute site grant on `management`, answer it at once, and
+/// settle the answer as the in-call wait does. Returns the card's id.
+async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
     let (_, question) = management
         .open_browser_grant_at_tier(
             "conversation",
@@ -79,8 +71,11 @@ async fn default_isolated_planes_record_agent_browser_answers_in_unified_store()
     management
         .register_agent_website(&question, desk.raised(&id).unwrap(), observed)
         .unwrap();
+    // Accepted on this computer now, by the clock the grant store reads.
+    let store = management.agent_grants();
     let record = Record::parse(json!({"elicitation_id":id,"state":"answered",
-        "answered_choice_id":"allow_30m","answered_at_ms":management.agent_grants().now_ms()}))
+        "answered_choice_id":"allow_30m","answered_at_ms":store.now_ms(),
+        "answered_uptime_ms":store.accepted_uptime_ms()}))
     .unwrap();
     assert_eq!(
         management
@@ -97,6 +92,23 @@ async fn default_isolated_planes_record_agent_browser_answers_in_unified_store()
             .unwrap(),
         BrowserGrantSettlement::Granted(BrowserGrantChoice::SiteThirtyMinutes)
     );
+    question.ask_id
+}
+
+#[tokio::test]
+async fn default_isolated_planes_record_agent_browser_answers_in_unified_store() {
+    let standing = Arc::new(crate::browser_standing_grants::StandingBrowserGrants::open(
+        Arc::new(crate::browser_standing_grants::InMemoryStandingGrantStorage::new()),
+        Some("isolated-plane".into()),
+    ));
+    let planes = Planes::with_browser_config_journaling_and_standing_grants(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+        Some(standing),
+    );
+    let management = &planes.management;
+    let ask_id = answer_thirty_minutes(management).await;
     let store = management.agent_grants();
     let rows = store.live_rows(None, store.now_ms()).unwrap();
     assert_eq!(
@@ -117,9 +129,33 @@ async fn default_isolated_planes_record_agent_browser_answers_in_unified_store()
     );
     assert_eq!(row.browser_target, Some(BrowserTarget::AgentProfile));
     assert_eq!(row.machine_uuid, "isolated-plane");
-    assert_eq!(row.card_ref.as_deref(), Some(question.ask_id.as_str()));
-    assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + 1_800_000));
+    assert_eq!(row.card_ref.as_deref(), Some(ask_id.as_str()));
+    // These planes read the real wall and boot clocks, whose readings are not
+    // whole milliseconds apart. The exact 30-minute expiry of an ordinary
+    // answer is pinned on synthetic clocks by
+    // `an_answer_on_coherent_clocks_expires_exactly_thirty_minutes_later`.
+    assert!(row.expires_at_ms.is_some());
     assert_eq!(row.max_level, MUTATE_DURABLE);
     assert_eq!(row.hazards, vec![HazardClass::CredentialFormSubmit]);
     assert_eq!(management.browser_grant_count().await, 0);
+}
+
+/// The same answer and settlement as
+/// `default_isolated_planes_record_agent_browser_answers_in_unified_store`,
+/// on synthetic clocks: its row ends exactly 30 minutes after the answer.
+#[tokio::test]
+async fn an_answer_on_coherent_clocks_expires_exactly_thirty_minutes_later() {
+    let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(999));
+    let store = Arc::new(
+        crate::agent_grants::AgentGrants::in_memory(Some("isolated-plane".into()))
+            .with_clock(clock)
+            .with_test_website_clock(),
+    );
+    let management = ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
+        .with_agent_grants(store.clone());
+    let ask_id = answer_thirty_minutes(&management).await;
+    let [row] = store.live_rows(None, 999).unwrap().try_into().unwrap();
+    assert_eq!(row.card_ref.as_deref(), Some(ask_id.as_str()));
+    assert_eq!(row.granted_at_ms, 999);
+    assert_eq!(row.expires_at_ms, Some(999 + 1_800_000));
 }

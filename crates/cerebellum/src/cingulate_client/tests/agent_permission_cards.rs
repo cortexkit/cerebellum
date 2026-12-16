@@ -520,10 +520,11 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
     // Both site lifetimes stay origin-scoped on a non-default port, so the
     // second answer replaces the same subject rather than adding a domain.
     let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(100));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = Arc::new(
         crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
             .with_clock(clock.clone())
-            .with_test_website_clock(),
+            .with_lease_clock(uptime.clone()),
     );
     let plane = crate::management::ManagementPlane::new(Arc::new(
         crate::management::PlatformResolver::new(),
@@ -599,8 +600,10 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                 .register_agent_website(question, desk.raised(&id).unwrap(), observed)
                 .unwrap();
             clock.advance_ms(1);
+            uptime.advance_ms(1);
             let record = Record::parse(json!({"elicitation_id":id,"state":"answered",
-                "answered_choice_id":choice,"answered_at_ms":store.now_ms()}))
+                "answered_choice_id":choice,"answered_at_ms":store.now_ms(),
+                "answered_uptime_ms":uptime.now_ms()}))
             .unwrap();
             let result = plane
                 .settle_browser_grant_sync(

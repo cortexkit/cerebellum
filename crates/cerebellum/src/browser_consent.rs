@@ -684,6 +684,9 @@ mod tests {
         root: std::path::PathBuf,
         grant_storage: Arc<GrantStorage>,
         clock: Arc<ManualWallClock>,
+        /// The suspend-inclusive clock the grant store reads. Tests that let
+        /// time pass advance it together with `clock`.
+        uptime: Arc<crate::agent_grants::TestWebsiteClock>,
     }
     impl Fixture {
         fn new(unreadable: bool) -> Self {
@@ -701,6 +704,7 @@ mod tests {
             let service = ScriptedCingulate::new().accept_execution_reports();
             let grant_storage = Arc::new(GrantStorage::default());
             let clock = Arc::new(ManualWallClock::at(100));
+            let uptime = crate::agent_grants::TestWebsiteClock::new();
             let mut planes = Planes::with_browser_config_journaling(
                 Arc::new(HealthState::default()),
                 None,
@@ -717,7 +721,7 @@ mod tests {
                         Some("machine-test".into()),
                     )
                     .with_clock(clock.clone())
-                    .with_test_website_clock(),
+                    .with_lease_clock(uptime.clone()),
                 )),
             );
             planes.browser = Arc::new(
@@ -752,7 +756,25 @@ mod tests {
                 root,
                 grant_storage,
                 clock,
+                uptime,
             }
+        }
+        /// Let `ms` pass on both the wall clock and the suspend-inclusive clock.
+        fn advance_ms(&self, ms: u64) {
+            self.clock.advance_ms(ms);
+            self.uptime.advance_ms(ms);
+        }
+        /// The suspend-inclusive reading an answer accepted now reports.
+        fn accepted_now_ms(&self) -> u64 {
+            self.uptime.now_ms()
+        }
+        /// The suspend-inclusive reading an answer reports if it was accepted
+        /// at wall time `at`, while both clocks have advanced together since.
+        fn accepted_at_ms(&self, at: u64) -> u64 {
+            use crate::browser_standing_grants::WallClock as _;
+            (self.uptime.now_ms() + at)
+                .checked_sub(self.clock.now_ms())
+                .unwrap()
         }
         async fn call(&self, method: &str, params: Value) -> Value {
             let frame = Frame::build_with_version(
@@ -1266,11 +1288,12 @@ mod tests {
                 )
                 .await;
             assert_eq!(reply["outcome"], "consent_pending", "{reply}");
-            fixture.clock.advance_ms(29 * 60_000);
+            fixture.advance_ms(29 * 60_000);
             fixture.service.then(
                 "consent.answers",
                 Reply::Result(json!({"records":[{"elicitation_id":"el_two_sites",
-                    "state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+                    "state":"answered","answered_choice_id":"allow_30m",
+                    "answered_uptime_ms":fixture.accepted_now_ms()}],"cursor":1})),
             );
             fixture
                 .service
@@ -1317,7 +1340,8 @@ mod tests {
             let fixture = Fixture::new(false);
             fixture.raised("el_browser_late");
             assert_eq!(fixture.open().await["outcome"], "consent_pending");
-            let record = json!({"elicitation_id":"el_browser_late","state":state,"answered_choice_id":choice});
+            let record = json!({"elicitation_id":"el_browser_late","state":state,"answered_choice_id":choice,
+                "answered_uptime_ms":fixture.accepted_now_ms()});
             fixture.service.then(
                 "consent.answers",
                 Reply::Result(json!({"records":[record],"cursor":1})),

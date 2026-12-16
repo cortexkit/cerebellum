@@ -25,6 +25,14 @@ fn answer(id: &str, choice: BrowserGrantChoice, at: u64) -> Value {
 }
 
 impl Fixture {
+    /// An answer stamped `at` on the wall clock that this computer accepted
+    /// at the matching suspend-inclusive reading.
+    fn answer(&self, id: &str, choice: BrowserGrantChoice, at: u64) -> Value {
+        let mut record = answer(id, choice, at);
+        record["answered_uptime_ms"] = json!(self.accepted_at_ms(at));
+        record
+    }
+
     fn live(&self) -> LiveCall {
         let facts = self.planes.routes.get(4, 1).unwrap();
         LiveCall::new(crate::permission_scope::card_stamp(&facts), Arc::new(Held))
@@ -168,9 +176,11 @@ impl Fixture {
         .unwrap();
         assert_eq!(id, "held");
         between();
-        self.clock.advance_ms(2);
-        self.service
-            .then("consent.await", Reply::Result(answer(&id, choice, STARTED)));
+        self.advance_ms(2);
+        self.service.then(
+            "consent.await",
+            Reply::Result(self.answer(&id, choice, STARTED)),
+        );
         park(
             &self.planes,
             &mut session,
@@ -259,8 +269,10 @@ async fn a_drained_answer_records_exactly_the_rows_the_store_accepted() {
             None,
             "a pending card has no effect"
         );
-        fixture.clock.advance_ms(2);
-        fixture.feed(vec![answer("ahead", choice, STARTED)]).await;
+        fixture.advance_ms(2);
+        fixture
+            .feed(vec![fixture.answer("ahead", choice, STARTED)])
+            .await;
         let rows = fixture.rows();
         assert_eq!(rows.len(), expected.scopes.len(), "{choice:?}");
         for row in &rows {
@@ -284,9 +296,9 @@ async fn the_saved_effect_names_only_the_installed_scope_and_terms() {
     fixture
         .file("ahead", &[FIRST], Browse, &[SiteThirtyMinutes])
         .await;
-    fixture.clock.advance_ms(2);
+    fixture.advance_ms(2);
     fixture
-        .feed(vec![answer("ahead", SiteThirtyMinutes, STARTED)])
+        .feed(vec![fixture.answer("ahead", SiteThirtyMinutes, STARTED)])
         .await;
     let raw: Value =
         serde_json::from_slice(&std::fs::read(fixture.registry_path()).unwrap()).unwrap();
@@ -317,14 +329,14 @@ async fn a_settled_answer_that_installed_nothing_records_not_applied() {
         fixture
             .file("ahead", &[FIRST], Browse, &[SiteThirtyMinutes])
             .await;
-        fixture.clock.advance_ms(2);
-        let mut record = answer("ahead", SiteThirtyMinutes, STARTED);
+        fixture.advance_ms(2);
+        let mut record = fixture.answer("ahead", SiteThirtyMinutes, STARTED);
         match case {
             "declined" => {
                 record["answered_choice_id"] =
                     json!(fixture.planes.consent.raised("ahead").unwrap().decline_id);
             }
-            "expired" => fixture.clock.advance_ms(31 * 60_000),
+            "expired" => fixture.advance_ms(31 * 60_000),
             "store_refused" => fixture
                 .grant_storage
                 .refuse
@@ -332,7 +344,7 @@ async fn a_settled_answer_that_installed_nothing_records_not_applied() {
             _ => {
                 // One millisecond is left when the grant write begins.
                 let now = fixture.planes.management.agent_grants().now_ms();
-                fixture.clock.advance_ms(EXPIRES - 1 - now);
+                fixture.advance_ms(EXPIRES - 1 - now);
                 *fixture.grant_storage.advance_on_save.lock().unwrap() =
                     Some(fixture.clock.clone());
             }
@@ -373,7 +385,7 @@ async fn an_in_call_answer_records_its_effect_once_across_replay() {
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
     fixture
-        .feed(vec![answer("held", SiteThirtyMinutes, STARTED)])
+        .feed(vec![fixture.answer("held", SiteThirtyMinutes, STARTED)])
         .await;
     assert_eq!(fixture.rows(), rows);
     assert_eq!(fixture.writes(), 1);
@@ -423,7 +435,7 @@ async fn a_failed_effect_save_keeps_the_grant_and_a_replay_never_reapplies_it() 
     std::fs::remove_dir(&path).unwrap();
     std::fs::rename(&kept, &path).unwrap();
     fixture
-        .feed(vec![answer("held", OriginAlways, STARTED)])
+        .feed(vec![fixture.answer("held", OriginAlways, STARTED)])
         .await;
     assert_eq!(fixture.rows(), rows);
     assert_eq!(fixture.writes(), 1, "the replay wrote no grant");
@@ -455,10 +467,10 @@ async fn rollback_held_browse_uses_the_service_time_and_never_promotes_to_edit()
     )
     .await
     .unwrap();
-    fixture.clock.advance_ms(29 * 60_000);
+    fixture.advance_ms(29 * 60_000);
     fixture.service.then(
         "consent.await",
-        Reply::Result(answer(&id, SiteThirtyMinutes, 101)),
+        Reply::Result(fixture.answer(&id, SiteThirtyMinutes, 101)),
     );
     let (_, settled) = park(
         &fixture.planes,
@@ -491,7 +503,7 @@ async fn rollback_held_browse_uses_the_service_time_and_never_promotes_to_edit()
         assert!(matches!(grants.authorize_document(typing, FIRST, false),
             Err(authorization::AuthorizationError::NoGrantForAction { required, .. }) if required.tier == 3));
     }).await;
-    fixture.clock.advance_ms(60_001);
+    fixture.advance_ms(60_001);
     assert!(fixture.rows().is_empty());
 }
 
@@ -506,9 +518,9 @@ async fn rollback_mixed_full_grants_only_the_frozen_public_edit_alternative() {
             &[SiteThirtyMinutes, AllSitesThirtyMinutes],
         )
         .await;
-    fixture.clock.advance_ms(10);
+    fixture.advance_ms(10);
     fixture
-        .feed(vec![answer("mixed", AllSitesThirtyMinutes, 105)])
+        .feed(vec![fixture.answer("mixed", AllSitesThirtyMinutes, 105)])
         .await;
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
@@ -606,11 +618,11 @@ async fn the_same_site_in_both_browsers_has_independent_answer_order() {
     fixture
         .file("agent", &[FIRST], Browse, &[SiteThirtyMinutes])
         .await;
-    fixture.clock.advance_ms(10);
+    fixture.advance_ms(10);
     fixture
         .feed(vec![
-            answer("chrome", SiteThirtyMinutes, 105),
-            answer("agent", SiteThirtyMinutes, 104),
+            fixture.answer("chrome", SiteThirtyMinutes, 105),
+            fixture.answer("agent", SiteThirtyMinutes, 104),
         ])
         .await;
     let rows = fixture.rows();
@@ -681,8 +693,8 @@ async fn overlap_requires_a_complete_feed_in_answer_order() {
         fixture
             .file("second", &[FIRST, SECOND], Edit, &[SiteThirtyMinutes])
             .await;
-        fixture.clock.advance_ms(10);
-        let first = answer("first", SiteThirtyMinutes, 102);
+        fixture.advance_ms(10);
+        let first = fixture.answer("first", SiteThirtyMinutes, 102);
         fixture.service.then(
             "consent.answers",
             Reply::Result(json!({"records":[first],"cursor":90,"continuation":90})),
@@ -690,7 +702,7 @@ async fn overlap_requires_a_complete_feed_in_answer_order() {
         fixture.service.then(
             "consent.answers",
             Reply::Result(
-                json!({"records":[answer("second", SiteThirtyMinutes, 103)], "cursor":91,
+                json!({"records":[fixture.answer("second", SiteThirtyMinutes, 103)], "cursor":91,
             "continuation": if duplicate { Some(91) } else { None }}),
             ),
         );
@@ -728,9 +740,9 @@ async fn later_answer_then_revoke_does_not_restore_delayed_older_batch() {
     fixture
         .file("newer", &[FIRST], Browse, &[SiteThirtyMinutes])
         .await;
-    fixture.clock.advance_ms(10);
+    fixture.advance_ms(10);
     fixture
-        .feed(vec![answer("newer", SiteThirtyMinutes, 104)])
+        .feed(vec![fixture.answer("newer", SiteThirtyMinutes, 104)])
         .await;
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
@@ -738,7 +750,7 @@ async fn later_answer_then_revoke_does_not_restore_delayed_older_batch() {
     assert!(store.revoke(&rows[0].id, store.now_ms()).unwrap());
     let writes = fixture.writes();
     fixture
-        .feed(vec![answer("older", SiteThirtyMinutes, 103)])
+        .feed(vec![fixture.answer("older", SiteThirtyMinutes, 103)])
         .await;
     assert!(fixture.rows().is_empty());
     assert_eq!(fixture.writes(), writes);
@@ -765,9 +777,9 @@ async fn a_request_after_revoke_can_observe_the_absence_and_exact_receipt() {
     fixture
         .file("newer", &[FIRST], Browse, &[SiteThirtyMinutes])
         .await;
-    fixture.clock.advance_ms(10);
+    fixture.advance_ms(10);
     fixture
-        .feed(vec![answer("newer", SiteThirtyMinutes, 104)])
+        .feed(vec![fixture.answer("newer", SiteThirtyMinutes, 104)])
         .await;
     let store = fixture.planes.management.agent_grants();
     let rows = fixture.rows();
@@ -775,12 +787,12 @@ async fn a_request_after_revoke_can_observe_the_absence_and_exact_receipt() {
     fixture
         .file("fresh", &[FIRST], Edit, &[SiteThirtyMinutes])
         .await;
-    fixture.clock.advance_ms(10);
+    fixture.advance_ms(10);
     fixture
-        .feed(vec![answer("fresh", SiteThirtyMinutes, 113)])
+        .feed(vec![fixture.answer("fresh", SiteThirtyMinutes, 113)])
         .await;
     fixture
-        .feed(vec![answer("older", SiteThirtyMinutes, 103)])
+        .feed(vec![fixture.answer("older", SiteThirtyMinutes, 103)])
         .await;
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
@@ -799,9 +811,9 @@ async fn always_deduplicates_two_eligible_hosts_of_one_domain() {
             &[OriginAlways],
         )
         .await;
-    fixture.clock.advance_ms(5);
+    fixture.advance_ms(5);
     fixture
-        .feed(vec![answer("domain", OriginAlways, 104)])
+        .feed(vec![fixture.answer("domain", OriginAlways, 104)])
         .await;
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
@@ -822,7 +834,7 @@ async fn rollback_asked_ahead_has_no_grant_when_the_memory_record_is_lost() {
                 Some("machine-test".into()),
             )
             .with_clock(fixture.clock.clone())
-            .with_test_website_clock(),
+            .with_lease_clock(fixture.uptime.clone()),
         );
         fixture.planes.management = Arc::new(
             ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
@@ -840,16 +852,18 @@ async fn rollback_asked_ahead_has_no_grant_when_the_memory_record_is_lost() {
                 .browser_grant_question_open("lost")
                 .await
         );
-        fixture.clock.advance_ms(5);
-        let record = answer("lost", choice, 104);
+        fixture.advance_ms(5);
+        let record = fixture.answer("lost", choice, 104);
         fixture
             .service
             .then("consent.get", Reply::Result(record.clone()));
         fixture.feed(vec![record]).await;
         assert!(fixture.rows().is_empty());
         fixture.file("fresh", &[FIRST], Browse, &choices).await;
-        fixture.clock.advance_ms(2);
-        fixture.feed(vec![answer("fresh", choice, 106)]).await;
+        fixture.advance_ms(2);
+        fixture
+            .feed(vec![fixture.answer("fresh", choice, 106)])
+            .await;
         let [row] = fixture.rows().try_into().unwrap();
         assert_eq!(row.card_ref.as_deref(), Some("fresh"));
     }
@@ -903,9 +917,13 @@ async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
         .unwrap()
         .iter()
         .any(|option| option["id"] == AllSitesThirtyMinutes.option_id()));
-    fixture.clock.advance_ms(500);
+    fixture.advance_ms(500);
     fixture
-        .feed(vec![answer("uncovered", AllSitesThirtyMinutes, 599)])
+        .feed(vec![fixture.answer(
+            "uncovered",
+            AllSitesThirtyMinutes,
+            599,
+        )])
         .await;
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
@@ -940,9 +958,9 @@ async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
         fixture
             .file("always", &[origin], Browse, &[OriginAlways])
             .await;
-        fixture.clock.advance_ms(5);
+        fixture.advance_ms(5);
         fixture
-            .feed(vec![answer("always", OriginAlways, 104)])
+            .feed(vec![fixture.answer("always", OriginAlways, 104)])
             .await;
         let rows = fixture.rows();
         assert_eq!(rows.len(), 1, "{origin}");
