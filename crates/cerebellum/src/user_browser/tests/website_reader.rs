@@ -1,5 +1,8 @@
 use super::*;
-use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
+use crate::agent_grants::{
+    AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, BrowserTarget,
+    GrantHolder, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
+};
 use crate::browser_standing_grants::ManualWallClock;
 use crate::cingulate_client::desk::{CardLifecycle, RegistryStore, UserBrowserGrant};
 use crate::website_access::WebsiteAccessOffer;
@@ -179,6 +182,23 @@ pub(super) fn store_at(time: u64) -> (Arc<AgentGrants>, Arc<ManualWallClock>) {
                 .with_test_website_clock(),
         ),
         clock,
+    )
+}
+
+fn open_recovery_store(
+    storage: &Arc<InMemoryAgentGrantStorage>,
+    clock: &Arc<ManualWallClock>,
+) -> Arc<AgentGrants> {
+    struct Empty;
+    impl LegacyGrantSource for Empty {
+        fn load(&self) -> Result<AgentGrantStoreState, AgentGrantStoreError> {
+            Ok(AgentGrantStoreState::default())
+        }
+    }
+    Arc::new(
+        AgentGrants::open(storage.clone(), &Empty, Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_test_website_clock(),
     )
 }
 
@@ -631,8 +651,8 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
         clock.advance_ms(1);
         let answer = answer(ID, SITE, Some(T + 3));
         let record = Record::parse(answer.clone()).unwrap();
-        // Drain sees the granting answer but cannot take ownership while either
-        // call is held. The predecessor stays live until the first held answer.
+        // Background answer processing must defer to the two waiting calls.
+        // The old permission remains live until a waiting call applies the answer.
         assert!(SiteCardEffects {
             holders: Arc::clone(&fixture.planes.user_browser_cards),
             management: Arc::downgrade(&fixture.planes.management),
@@ -686,7 +706,7 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
         "external replacement",
         "revocation",
         "expiry",
-        "service restart",
+        "lost consent reply",
     ] {
         tokio::time::timeout(HANG_GUARD, async {
             const ID: &str = "el_interrupted_edit";
@@ -730,13 +750,13 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
                 }
                 "revocation" => assert!(store.revoke(&old.id, store.now_ms()).unwrap()),
                 "expiry" => clock.advance_ms(1),
-                "service restart" => {}
+                "lost consent reply" => {}
                 _ => unreachable!(),
             }
             clock.advance_ms(1);
-            let response = if change == "service restart" {
-                // The old consent route closed mid-wait, so it cannot return a
-                // record. The scripted route represents that as a lost reply.
+            let response = if change == "lost consent reply" {
+                // The route returned no usable consent record; neither the
+                // desk nor the grant store has restarted.
                 Value::Null
             } else {
                 answer(ID, SITE, Some(store.now_ms()))
@@ -746,13 +766,104 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
             assert_ne!(reply["outcome"], "ok", "{change}: {reply}");
             assert_eq!(reply["input_dispatched"], false, "{change}: {reply}");
             assert!(fixture.state.lock().unwrap().inputs.is_empty(), "{change}");
-            if change == "service restart" {
+            if change == "lost consent reply" {
                 assert_eq!(rows(&store), vec![old]);
             }
         })
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn restarting_while_an_upgrade_is_held_does_not_apply_its_delayed_approval() {
+    use crate::agent_grants::AgentGrantStorage;
+
+    const ID: &str = "el_held_edit_at_restart";
+    let clock = Arc::new(ManualWallClock::at(T + 2));
+    let durable = Arc::new(InMemoryAgentGrantStorage::default());
+    let store = open_recovery_store(&durable, &clock);
+    let earlier = earlier_browse_receipt(&store).await;
+    let before = durable.load().unwrap().unwrap();
+    let script = ScriptedCingulate::new();
+    let fixture = Fixture::with_saved_cards(
+        Some(Arc::new(script.clone())),
+        Some(store.clone()),
+        true,
+        &earlier,
+    );
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    script.then(
+        wire::CONSENT_REQUEST,
+        Reply::Result(json!({"elicitation_id":ID})),
+    );
+    let (waiting, approval) = control_site_wait(&script);
+    let held = fixture.start(1, type_message(&tab, &snapshot), "");
+    tokio::time::timeout(HANG_GUARD, waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fixture.planes.user_browser_cards.holds(ID));
+    let desk = &fixture.planes.consent;
+    let current = desk.raised(ID).unwrap();
+    assert!(current.grant_ids.iter().any(|id| id == SITE));
+    assert!(current.lifecycle.user_browser_grant.is_some());
+    desk.save().unwrap();
+    let saved = saved_registry(&fixture);
+    let recorded = saved.iter().find(|card| card.elicitation_id == ID).unwrap();
+    assert!(!recorded.applied);
+    assert!(!recorded.lifecycle.user_browser_detached);
+    assert!(recorded.lifecycle.user_browser_grant.is_none());
+
+    // Drop the waiting call without a detach or withdrawal, as a stopped
+    // service would. Reopen from the bytes saved while it was waiting.
+    held.task.abort();
+    assert!(held.task.await.unwrap_err().is_cancelled());
+    assert!(approval.is_closed());
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+    drop(fixture);
+    drop(store);
+
+    let store = open_recovery_store(&durable, &clock);
+    let restarted = recovered(&store, &saved);
+    assert_eq!(restarted.planes.consent.raised(ID).as_ref(), Some(recorded));
+    clock.advance_ms(1);
+    drain(&restarted, vec![answer(ID, SITE, Some(T + 3))]).await;
+    assert!(
+        restarted.site.answers.lock().unwrap().is_empty(),
+        "the restarted desk must consume the delayed answer"
+    );
+    assert_eq!(durable.load().unwrap().unwrap(), before);
+    assert!(
+        rows(&store).is_empty(),
+        "neither the old Browse lease nor the delayed Edit answer grants access"
+    );
+    assert!(restarted.state.lock().unwrap().inputs.is_empty());
+
+    let tab = restarted.claim(1).await;
+    let (refused, cards) = restarted.snapshot(1, &tab, "deny").await;
+    assert_eq!(refused["reason"], "consent_declined", "{refused}");
+    assert_eq!(cards.len(), 1, "a fresh read must ask again");
+
+    // Give the new input call only Browse so it can classify before asking for Edit.
+    super::agent_enforcement::seed_level(
+        &store,
+        BrowserTarget::UserBrowser,
+        GrantSubject::Origin(ORIGIN.into()),
+        authorization::COMPOSE,
+    );
+    let (snapshot, cards) = restarted.snapshot(1, &tab, "deny").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert!(cards.is_empty());
+    let (refused, cards) = restarted
+        .call(1, type_message(&tab, &snapshot), "deny")
+        .await;
+    assert_eq!(refused["reason"], "consent_declined", "{refused}");
+    assert_eq!(refused["input_dispatched"], false, "{refused}");
+    assert_eq!(cards.len(), 1, "a fresh edit must ask again");
+    assert!(restarted.state.lock().unwrap().inputs.is_empty());
 }
 
 #[tokio::test]
@@ -1146,28 +1257,10 @@ async fn same_service_detached_answer_keeps_only_the_time_left_on_the_card() {
 
 #[tokio::test]
 async fn fresh_desk_and_store_drop_timed_approvals_and_late_answers_but_keep_always() {
-    use crate::agent_grants::{
-        AgentGrantStoreError, AgentGrantStoreState, InMemoryAgentGrantStorage, LegacyGrantSource,
-    };
-
-    struct Empty;
-    impl LegacyGrantSource for Empty {
-        fn load(&self) -> Result<AgentGrantStoreState, AgentGrantStoreError> {
-            Ok(AgentGrantStoreState::default())
-        }
-    }
-
     for choice in [SITE, PUBLIC] {
         let clock = Arc::new(ManualWallClock::at(T - 1));
         let storage = Arc::new(InMemoryAgentGrantStorage::default());
-        let open = || {
-            Arc::new(
-                AgentGrants::open(storage.clone(), &Empty, Some("test-machine".into()))
-                    .with_clock(clock.clone())
-                    .with_test_website_clock(),
-            )
-        };
-        let store = open();
+        let store = open_recovery_store(&storage, &clock);
         let timed = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[choice]);
         let late = saved_card("el_late", ORIGIN, WebsiteAccessOffer::Edit, &[choice]);
         let always = saved_card(
@@ -1193,7 +1286,7 @@ async fn fresh_desk_and_store_drop_timed_approvals_and_late_answers_but_keep_alw
         drop(old);
         drop(store);
 
-        let store = open();
+        let store = open_recovery_store(&storage, &clock);
         let restarted = recovered(&store, &saved);
         let desk = &restarted.planes.consent;
         assert!(

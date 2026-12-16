@@ -762,6 +762,74 @@ fn only_armed_classification_follows_one_exact_timed_or_permanent_replacement() 
 }
 
 #[test]
+fn classification_transferred_from_always_expires_with_the_timed_successor() {
+    use crate::agent_grants::{ClassificationUse, TestWebsiteClock};
+
+    for wall_elapses in [true, false] {
+        let storage = Arc::new(CountedStorage::default());
+        let wall = Arc::new(ManualWallClock::at(T));
+        let uptime = TestWebsiteClock::new();
+        let store = Arc::new(
+            open(&storage)
+                .with_clock(wall.clone())
+                .with_lease_clock(uptime.clone()),
+        );
+        let old = seed_browse(&store, false, vec![]);
+        assert_eq!(old.row().expires_at_ms, None);
+        let read = ClassificationUse::new(&old).unwrap();
+        let pending = ClassificationUpgrade::arm(
+            &read,
+            &store,
+            "el_edit",
+            browser_demand(MUTATE_REVERSIBLE),
+            crate::CancelHandle::pending(),
+        )
+        .unwrap();
+        wall.advance_ms(1);
+        assert_eq!(
+            apply_edit_answer(
+                &store,
+                old.row(),
+                "el_edit",
+                true,
+                &[Arc::downgrade(&pending)]
+            ),
+            BrowserAnswerWrite::Applied(vec![old.row().id.clone()])
+        );
+        let edit = store
+            .authorize(&old.row().holder, browser_demand(MUTATE_REVERSIBLE))
+            .unwrap();
+        assert_eq!(edit.row().expires_at_ms, Some(T + 1 + THIRTY_MINUTES_MS));
+        assert!(!old.is_live(), "the permanent predecessor was replaced");
+
+        // Exercise each clock independently, so one expiry cannot mask a
+        // classification handoff that ignores the other clock's deadline.
+        let elapse = |ms| {
+            if wall_elapses {
+                wall.advance_ms(ms);
+            } else {
+                uptime.suspend_ms(ms);
+            }
+        };
+        elapse(THIRTY_MINUTES_MS - 1);
+        assert!(
+            read.is_live(),
+            "the classification still follows it just before expiry"
+        );
+        assert!(
+            edit.is_live(),
+            "the timed successor has one millisecond left"
+        );
+        elapse(1);
+        assert!(
+            !read.is_live(),
+            "the classification cannot outlive the timed successor"
+        );
+        assert!(!edit.is_live(), "the timed successor reached its deadline");
+    }
+}
+
+#[test]
 fn a_same_id_answer_that_drops_form_permission_does_not_carry_classification() {
     use crate::agent_grants::ClassificationUse;
     let storage = Arc::new(CountedStorage::default());
