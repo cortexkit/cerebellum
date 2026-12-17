@@ -3,29 +3,39 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const WRITE_VECTORS: &str = "CEREBELLUM_WRITE_TOOL_CATALOG_VECTORS";
+const V1: &str = "tool-catalog-v1";
+const V2: &str = "tool-catalog-v2";
+const V1_FILES: &[&str] = &[
+    "README.md",
+    "browser-and-computer-direct.json",
+    "browser-direct.json",
+    "digest-only.json",
+    "empty-direct.json",
+    "preset-refused.json",
+];
+const V2_FILES: &[&str] = &[
+    "README.md",
+    "browser-and-computer-direct.json",
+    "browser-direct.json",
+    "digest-only.json",
+    "empty-direct.json",
+    "preset-refused.json",
+];
 
-fn directory() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/tool-catalog-v1")
+fn directory(contract: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/vectors")
+        .join(contract)
 }
 
-fn checksums(dir: &Path) -> String {
+fn checksums(dir: &Path, expected_files: &[&str]) -> String {
     let mut names: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name != "SHA256SUMS")
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        [
-            "README.md",
-            "browser-and-computer-direct.json",
-            "browser-direct.json",
-            "digest-only.json",
-            "empty-direct.json",
-            "preset-refused.json"
-        ]
-    );
+    assert_eq!(names, expected_files);
     let mut sums = String::new();
     for name in names {
         let bytes = fs::read(dir.join(&name)).unwrap();
@@ -36,7 +46,7 @@ fn checksums(dir: &Path) -> String {
 
 #[tokio::test]
 async fn tool_catalog_vectors_match_production_and_checksums() {
-    let dir = directory();
+    let dir = directory(V2);
     let write = std::env::var(WRITE_VECTORS).is_ok_and(|value| value == "1");
     #[cfg(target_os = "macos")]
     capture(&dir, write).await;
@@ -44,8 +54,54 @@ async fn tool_catalog_vectors_match_production_and_checksums() {
     assert!(!write, "generate the catalog vectors on macOS");
     assert_eq!(
         fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
-        checksums(&dir)
+        checksums(&dir, V2_FILES)
     );
+}
+
+#[test]
+fn legacy_tool_catalog_vectors_keep_their_checksums_and_decode() {
+    use cortexkit_role_tool_provider::call::VersionedSchemaPin;
+    use cortexkit_role_tool_provider::catalog::CatalogAnswer;
+    use serde_json::Value;
+
+    let dir = directory(V1);
+    assert_eq!(
+        fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+        checksums(&dir, V1_FILES)
+    );
+    for (name, direct) in [
+        ("empty-direct", &[][..]),
+        ("browser-direct", &["browser_use"][..]),
+        (
+            "browser-and-computer-direct",
+            &["browser_use", "computer_use"][..],
+        ),
+        ("digest-only", &[][..]),
+        ("preset-refused", &[][..]),
+    ] {
+        let vector: Value =
+            serde_json::from_slice(&fs::read(dir.join(format!("{name}.json"))).unwrap()).unwrap();
+        assert_eq!(vector["contract"], V1);
+        assert_eq!(vector["case"], name);
+        let reply = vector["reply"]["body_utf8"].as_str().unwrap();
+        if name == "preset-refused" {
+            let error: subc_protocol::ErrorBody = serde_json::from_str(reply).unwrap();
+            assert_eq!(vector["reply"]["type"], "Error");
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(error.detail.unwrap()["field"], "preset");
+        } else {
+            assert_eq!(vector["reply"]["type"], "Response");
+            let answer: CatalogAnswer = serde_json::from_str(reply).unwrap();
+            assert_eq!(answer.generation, answer.catalog_digest);
+            let mut names: Vec<_> = answer.tools.iter().map(|tool| tool.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, direct);
+            for tool in &answer.tools {
+                assert!(matches!(tool.schema_pin(), VersionedSchemaPin::Tp1(_)));
+                assert_eq!(tool.semantics, 1);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -174,7 +230,7 @@ async fn capture(dir: &Path, write: bool) {
     for (name, request, reply) in replies {
         let path = dir.join(format!("{name}.json"));
         let capture = json!({
-            "contract": "tool-catalog-v1", "case": name, "principal": "reserved:thalamus-harness",
+            "contract": V2, "case": name, "principal": "reserved:thalamus-harness",
             "request": frame_value(&request), "reply": frame_value(&reply),
         });
         let bytes = format!("{}\n", serde_json::to_string_pretty(&capture).unwrap());
@@ -187,6 +243,6 @@ async fn capture(dir: &Path, write: bool) {
         );
     }
     if write {
-        fs::write(dir.join("SHA256SUMS"), checksums(dir)).unwrap();
+        fs::write(dir.join("SHA256SUMS"), checksums(dir, V2_FILES)).unwrap();
     }
 }

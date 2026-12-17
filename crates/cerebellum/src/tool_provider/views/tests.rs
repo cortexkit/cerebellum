@@ -148,29 +148,80 @@ fn every_published_pin_recomputes_from_its_stored_tool() {
 }
 
 #[test]
+fn shipped_legacy_call_pins_match_all_frozen_view_identities() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/tool-views");
+    let mut on_disk = BTreeSet::new();
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let table: BTreeMap<String, Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for pin in table.into_keys() {
+            if matches!(
+                VersionedSchemaPin::parse(&pin),
+                Ok(VersionedSchemaPin::Tp1(_))
+            ) {
+                assert!(on_disk.insert(pin), "duplicate identity in {path:?}");
+            }
+        }
+    }
+    let shipped: BTreeSet<_> = shipped_legacy_pins()
+        .iter()
+        .map(|pin| pin.encode().unwrap())
+        .collect();
+    let published_legacy: BTreeSet<_> = published()
+        .keys()
+        .filter(|pin| {
+            matches!(
+                VersionedSchemaPin::parse(pin),
+                Ok(VersionedSchemaPin::Tp1(_))
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(shipped.len(), 7);
+    assert_eq!(on_disk, shipped);
+    assert_eq!(published_legacy, shipped);
+}
+
+#[test]
 fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
     let browser = browser_tools()
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    let browser = flat_tools::browser_tool(&browser).unwrap();
     let cases = [
-        (BROWSER_REGIONS_PUBLISHED, browser),
-        (
-            PUBLISHED,
-            flat_tools::computer_tool(&computer_names(false, true)).unwrap(),
-        ),
-        (
-            POINTER_FRONTING_PUBLISHED,
-            flat_tools::computer_tool(&computer_names(true, true)).unwrap(),
-        ),
-        (
-            POINTER_MOVE_SCROLL_PUBLISHED,
-            flat_tools::computer_tool(&computer_names(false, false)).unwrap(),
-        ),
+        (BROWSER_REGIONS_PUBLISHED, Vec::new()),
+        (PUBLISHED, computer_names(false, true)),
+        (POINTER_FRONTING_PUBLISHED, computer_names(true, true)),
+        (POINTER_MOVE_SCROLL_PUBLISHED, computer_names(false, false)),
     ];
     let mut expected = BTreeSet::new();
-    for (table, live) in cases {
+    for (table, computer) in cases {
+        let live = if computer.is_empty() {
+            flat_tools::browser_tool(&browser)
+        } else {
+            flat_tools::computer_tool(&computer)
+        }
+        .unwrap();
+        let catalog = definitions(&browser, &computer)
+            .into_iter()
+            .find(|tool| tool.name == live.name)
+            .unwrap();
+        let version = if computer.is_empty() {
+            ToolVersion::new(1, 3, 0)
+        } else {
+            ToolVersion::new(1, 0, 0)
+        };
+        assert_eq!(catalog.version, Some(version));
+        assert_eq!(catalog.semantics, 1);
+        assert_eq!(catalog.description, live.description);
+        assert_eq!(
+            serde_json::to_vec(&catalog.input_schema).unwrap(),
+            serde_json::to_vec(&live.schema).unwrap()
+        );
         let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
         let live_schema = structural_schema(&live.schema);
         let digest = schema_digest(&live.schema).unwrap();
@@ -183,6 +234,7 @@ fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
         let pin = ViewTool::new_versioned(&live.name, live.schema, INITIAL_TOOL_VERSION)
             .schema_pin()
             .unwrap();
+        assert_eq!(catalog.schema_pin().encode().unwrap(), pin);
         let VersionedSchemaPin::Tp2(parsed) = VersionedSchemaPin::parse(&pin).unwrap() else {
             panic!("expected a major-version pin");
         };

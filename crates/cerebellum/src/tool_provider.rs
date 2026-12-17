@@ -11,7 +11,6 @@ use cortexkit_role_tool_provider::describe::{Major, RoleDescribe};
 use cortexkit_role_tool_provider::late_results::{AckRequest, LateResultsRequest};
 use cortexkit_role_tool_provider::ops;
 use cortexkit_role_tool_provider::result::ResultFormat;
-use cortexkit_role_tool_provider::views::ViewTool;
 use cortexkit_role_tool_provider::{
     check_capability_tag, errors, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES,
 };
@@ -23,6 +22,7 @@ mod capability_guides;
 mod views;
 
 const INITIAL_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
+const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 3, 0);
 
 pub(crate) fn view_replies() -> Vec<(String, Vec<u8>)> {
     views::published_replies()
@@ -74,20 +74,23 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
             flat_tools::computer_tool(computer_names),
             capability_guides::COMPUTER_TAG,
             budgets::COMPUTER_REPLY_MAX_MS,
+            INITIAL_TOOL_VERSION,
         ),
         (
             flat_tools::browser_tool(browser_names),
             capability_guides::BROWSER_TAG,
             budgets::BROWSER_REPLY_MAX_MS,
+            BROWSER_TOOL_VERSION,
         ),
         (
             Some(flat_tools::ability_tool()),
             flat_tools::ABILITY_USE_CAPABILITY,
             budgets::BROWSER_REPLY_MAX_MS,
+            INITIAL_TOOL_VERSION,
         ),
     ]
     .into_iter()
-    .filter_map(|(tool, tag, max_ms)| {
+    .filter_map(|(tool, tag, max_ms, version)| {
         let tool = tool?;
         let tags = if tag == flat_tools::ABILITY_USE_CAPABILITY {
             vec![tag.to_string()]
@@ -105,6 +108,7 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
             1,
             tool.schema,
         )
+        .with_version(version)
         .with_capabilities(tags)
         .with_reply(Reply::new(max_ms));
         if tag == flat_tools::ABILITY_USE_CAPABILITY {
@@ -360,45 +364,42 @@ fn check_admitted_pin(
     pin: &VersionedSchemaPin,
     arguments: Option<&Value>,
 ) -> Result<(), ErrorBody> {
-    let VersionedSchemaPin::Tp1(current) = tool.schema_pin() else {
-        unreachable!("the catalog does not declare a version");
-    };
     let digest_changed = match pin {
         VersionedSchemaPin::Tp2(pin) => {
-            // Admit the initial major before advertising it in the catalog.
-            if pin.major != INITIAL_TOOL_VERSION.major {
+            let VersionedSchemaPin::Tp2(current) = tool.schema_pin() else {
+                unreachable!("served catalog tools declare a version");
+            };
+            if pin.major != current.major {
                 let expected = pin.encode().expect("the request pin has been parsed");
-                let current = ViewTool::new_versioned(
-                    &tool.name,
-                    tool.input_schema.clone(),
-                    INITIAL_TOOL_VERSION,
-                )
-                .schema_pin()
-                .expect("the current schema has a valid versioned pin");
+                let current = current.encode().expect("the current pin is valid");
                 return Err(errors::tool_major_changed(&tool.name, &expected, &current));
             }
             pin.schema_digest != current.schema_digest
         }
         VersionedSchemaPin::Tp1(pin) => {
-            let (code, expected, current) = if pin.schema_digest != current.schema_digest {
-                (
-                    errors::TOOL_SCHEMA_CHANGED,
-                    json!(pin.schema_digest),
-                    json!(current.schema_digest),
-                )
-            } else if pin.semantics != current.semantics {
-                (
-                    errors::TOOL_SEMANTICS_CHANGED,
-                    json!(pin.semantics),
-                    json!(current.semantics),
-                )
-            } else {
-                return Ok(());
-            };
-            return Err(
-                ErrorBody::new(code, "the tool no longer honors this schema pin")
-                    .with_detail(json!({"tool":tool.name,"expected":expected,"current":current})),
-            );
+            let current = legacy_pin(tool);
+            let digest_changed = pin.schema_digest != current.schema_digest;
+            if pin != &current && !views::shipped_legacy_pins().contains(pin) {
+                let (code, expected, current) = if digest_changed {
+                    (
+                        errors::TOOL_SCHEMA_CHANGED,
+                        json!(pin.schema_digest),
+                        json!(current.schema_digest),
+                    )
+                } else {
+                    (
+                        errors::TOOL_SEMANTICS_CHANGED,
+                        json!(pin.semantics),
+                        json!(current.semantics),
+                    )
+                };
+                return Err(
+                    ErrorBody::new(code, "the tool no longer honors this schema pin").with_detail(
+                        json!({"tool":tool.name,"expected":expected,"current":current}),
+                    ),
+                );
+            }
+            digest_changed
         }
         _ => {
             return Err(errors::invalid_request(
@@ -412,6 +413,10 @@ fn check_admitted_pin(
             .map_err(|error| malformed(&error.field, error.reason_code))?;
     }
     Ok(())
+}
+
+fn legacy_pin(tool: &CatalogTool) -> SchemaPin {
+    SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
 }
 
 /// A role op's refusal of a malformed request, sent as an `ERROR` frame as the
@@ -977,7 +982,7 @@ mod admission_tests {
     fn ability_keeps_legacy_refusals_and_accepts_compatible_versioned_input() {
         let planes = planes(false);
         let tool = definitions(&[], &[]).pop().unwrap();
-        let exact_legacy = tool.schema_pin().encode().unwrap();
+        let exact_legacy = legacy_pin(&tool).encode().unwrap();
         assert_eq!(
             exact_legacy,
             "tp1:ability_use:e6a408382d79f8b1bba8b6afeb45bb4682a90d31df31a21d1daf26b7d3555220:1"
@@ -1125,7 +1130,7 @@ mod admission_tests {
         let tool = definitions(&browser_names(), &[]).remove(0);
         let compatible = major_pin(name, OTHER_DIGEST, 1);
         let current = major_pin(name, &tool.schema_digest, 1);
-        let legacy = tool.schema_pin().encode().unwrap();
+        let legacy = legacy_pin(&tool).encode().unwrap();
         let invalid = json!({"action":SENTINEL});
         for pin in [None, Some(current.as_str()), Some(legacy.as_str())] {
             check_tool_call(&call(name, pin, Some(&invalid)), &planes).unwrap();
@@ -1225,7 +1230,8 @@ mod admission_tests {
             ]},
             {"type":"string","maxLength":8}
         ]}}});
-        let tool = CatalogTool::new("example", schema_digest(&schema).unwrap(), 1, schema);
+        let tool = CatalogTool::new("example", schema_digest(&schema).unwrap(), 1, schema)
+            .with_version(INITIAL_TOOL_VERSION);
         let pin = VersionedSchemaPin::Tp2(ToolMajorPin::new(&tool.name, OTHER_DIGEST, 1));
         for value in [json!(false), json!("second"), json!({"id":1})] {
             let arguments = json!({"target":value});

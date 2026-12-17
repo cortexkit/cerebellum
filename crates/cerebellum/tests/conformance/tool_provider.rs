@@ -16,13 +16,15 @@ use async_trait::async_trait;
 use cerebellum::journal::call_records::{CallRecords, FilesystemCallRecordStorage};
 use cerebellum::{BrowserConfig, JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
+use cortexkit_role_tool_provider::catalog::ToolVersion;
 use cortexkit_role_tool_provider::scope::ScopeIdentity;
 use cortexkit_role_tool_provider_conformance::{
     harness::{
         Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, Trigger,
     },
-    run_suite, CallSpec, Capability, CaseOutcome, Exchange, ObservedFrame, RouteFailure,
-    ScopedPrincipals, SuiteVerdict, ToolProviderSubject, ToolRoute,
+    run_suite, CallSpec, Capability, CaseOutcome, Exchange, MinorVersionProbe, ObservedFrame,
+    RouteFailure, ScopedPrincipals, SuiteVerdict, ToolProviderSubject, ToolRoute,
+    ToolVersionFixture,
 };
 use std::collections::BTreeSet;
 use std::sync::{
@@ -286,6 +288,35 @@ impl ToolProviderSubject for Subject {
     fn quick_call(&self) -> CallSpec {
         ("browser_use".into(), json!({"action":"status"}))
     }
+    fn tool_version_fixture(&self) -> Option<ToolVersionFixture> {
+        const SHIPPED: &str =
+            "tp1:browser_use:e1b534c70f50f0f50b03ab190ee62389011feac9a04dba6d54f965ac4228b786:1";
+        const REGIONS: &str =
+            "tp1:browser_use:5b46497176a6e025850b51f527aa4d833d1b38cff32f9df6743b6ca7bb6a9a65:1";
+        let kept: Value =
+            serde_json::from_str(include_str!("../../resources/tool-views/published-v5.json"))
+                .unwrap();
+        let current: Value =
+            serde_json::from_str(include_str!("../../resources/tool-views/published-v6.json"))
+                .unwrap();
+        let mut newer_schema = current[REGIONS]["tool"]["input_schema"].clone();
+        newer_schema["properties"]["future_status_option"] = json!({"type":"boolean"});
+        Some(ToolVersionFixture {
+            tool: "browser_use".into(),
+            older: MinorVersionProbe {
+                version: ToolVersion::new(1, 2, 0),
+                input_schema: kept[SHIPPED]["tool"]["input_schema"].clone(),
+                arguments: json!({"action":"status"}),
+            },
+            newer: MinorVersionProbe {
+                version: ToolVersion::new(1, 4, 0),
+                input_schema: newer_schema,
+                arguments: json!({"action":"status","future_status_option":true}),
+            },
+            shipped_tp1: SHIPPED.into(),
+            argument_refusal_code: "invalid_request".into(),
+        })
+    }
     fn tool_result_v1_calls(&self) -> Vec<CallSpec> {
         vec![
             self.quick_call(),
@@ -353,6 +384,11 @@ async fn tool_provider_role_conforms_on_production_handler() {
         "catalog_tools_refused",
         "catalog_direct_narrowed",
         "catalog_direct_refused",
+        "tool_versions_newer_minor_argument_refused",
+        "tool_versions_different_major_refused",
+        "tool_versions_malformed_pin_refused",
+        "tool_versions_older_minor_accepted",
+        "tool_versions_shipped_tp1_admitted",
     ] {
         assert_eq!(report.outcome(case), Some(&CaseOutcome::Passed), "{case}");
     }
