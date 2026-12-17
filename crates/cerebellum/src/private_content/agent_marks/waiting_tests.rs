@@ -310,6 +310,30 @@ async fn contradictory_bindings_for_one_exact_tuple_stay_private() {
     assert!(entorhinal.calls().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn query_rejects_live_agent_mismatches_before_the_move_wait() {
+    let parent = head_stamp("parent", AGENT);
+    let child = program_stamp("run", AGENT, &parent);
+    for (side, stamp) in [("child", &child), ("parent", &parent)] {
+        for agent_id in [None, Some(""), Some(OTHER)] {
+            let entorhinal = Entorhinal::answering(|agent| Ok(settled(agent)));
+            let planes = wired(&entorhinal);
+            let mut live = stamp.clone();
+            live.attributes.agent_id = agent_id.map(str::to_owned);
+            planes.routes.insert(2, 1, bind_tool_scope(&live));
+
+            let reply = query_scopes(&planes, &child, Some(&parent)).await;
+            assert_eq!(
+                entorhinal.opens.load(Ordering::SeqCst),
+                0,
+                "{side} {agent_id:?}"
+            );
+            assert!(entorhinal.calls().is_empty(), "{side} {agent_id:?}");
+            assert_eq!(text(&reply), ALL_SOURCES, "{side} {agent_id:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_same_ref_and_epoch_under_another_owner_do_not_make_a_tuple_ambiguous() {
     let entorhinal = Entorhinal::answering(|agent| {
@@ -393,6 +417,8 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
     for action in [
         "different parent agent",
         "different child agent",
+        "agentless parent",
+        "agentless child",
         "end",
         "advance",
         "closed",
@@ -445,6 +471,14 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
                             scope.note_capture_epoch(&child);
                             routes.insert(4, 1, bind_tool_scope(&child));
                         }
+                        "agentless parent" => {
+                            parent.attributes.agent_id = None;
+                            routes.insert(4, 1, bind_tool_scope(&parent));
+                        }
+                        "agentless child" => {
+                            child.attributes.agent_id = None;
+                            routes.insert(4, 1, bind_tool_scope(&child));
+                        }
                         "end" => scope.record_capture_end(&ScopeKey::from_stamp(&parent)),
                         "advance" => {
                             parent.scope_epoch += 1;
@@ -482,7 +516,7 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
             .await;
         planes.private_content.wait_for_writer().await;
         let disk = load(&scratch.marks()).unwrap().unwrap();
-        assert_eq!(entorhinal.asked_about(), [AGENT]);
+        assert_eq!(entorhinal.asked_about(), [AGENT], "{action}");
         if matches!(action, "flag" | "closed") {
             assert_eq!(
                 text(&reply),
@@ -495,16 +529,17 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
                 Some(AGENT)
             );
         } else {
-            assert_eq!(text(&reply), ALL_SOURCES);
-            assert!(disk.sessions.heads.is_empty());
-            assert_eq!(fs::read(scratch.marks()).unwrap(), before);
+            assert_eq!(text(&reply), ALL_SOURCES, "{action}");
+            assert!(disk.sessions.heads.is_empty(), "{action}");
+            assert_eq!(fs::read(scratch.marks()).unwrap(), before, "{action}");
             assert_eq!(
                 text(
                     &planes
                         .private_content
                         .answer_exact_at(&parent, crate::wall_clock_ms())
                 ),
-                UNMARKED
+                UNMARKED,
+                "{action}"
             );
         }
     }
