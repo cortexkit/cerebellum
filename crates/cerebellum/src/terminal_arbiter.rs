@@ -523,7 +523,7 @@ impl RestoreCell {
 
     /// Proof for optional picture text. If cleanup is using the cell, skip
     /// the supplement rather than wait for a decision or a lock.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     pub(crate) fn picture_restore_is_quiescent(&self) -> bool {
         self.inner.try_lock().is_ok_and(|inner| {
             inner.decided.is_some_and(|decision| {
@@ -1426,7 +1426,7 @@ pub(crate) struct TerminalState {
     /// `release` alone.
     restore: Option<Arc<RestoreCell>>,
     pub(crate) settlement: Option<PendingSettlement>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     pub(crate) picture_text_receipt: Option<crate::tool_result::PictureTextReceiptCell>,
     /// Run once, under this state's lock, at the moment the terminal is
     /// chosen, then dropped. They hold this lock while they run, so each must
@@ -1534,7 +1534,7 @@ impl TerminalArbiter {
                 release: None,
                 restore: None,
                 settlement: None,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "desk-probe"))]
                 picture_text_receipt: None,
                 on_terminal: Vec::new(),
                 reply_watchers: Vec::new(),
@@ -2221,11 +2221,11 @@ pub(crate) async fn run_arbitrated_route(
             },
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     let picture_text_receipt;
     let (chosen, release, mut restore, pending) = {
         let mut state = terminal.state.lock().unwrap();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         {
             picture_text_receipt = state.picture_text_receipt.take();
         }
@@ -2402,7 +2402,7 @@ pub(crate) async fn run_arbitrated_route(
                 .picture_text_boundary_bytes_for_test
                 .set(chosen.body.len())
                 .unwrap();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             let chosen = crate::tool_result::finish_arbitrated_response_with_picture_text(
                 &planes,
                 &terminal.request,
@@ -2411,7 +2411,7 @@ pub(crate) async fn run_arbitrated_route(
                     .as_deref()
                     .and_then(std::sync::OnceLock::get),
             );
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "desk-probe")))]
             let chosen =
                 crate::tool_result::finish_arbitrated_response(&planes, &terminal.request, chosen);
             let _ = tokio::time::timeout_at(connection_end, async {

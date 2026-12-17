@@ -548,7 +548,7 @@ impl CallRecordStorage for FilesystemCallRecordStorage {
 pub struct CachedReply {
     frame: Arc<Frame>,
     pub(crate) action: Option<ReplayAction>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     picture_text_original_len: Option<usize>,
 }
 
@@ -570,7 +570,7 @@ impl CachedReply {
             .flatten()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     pub(crate) fn picture_text_original_len(&self) -> Option<usize> {
         self.picture_text_original_len
     }
@@ -586,7 +586,7 @@ impl CachedReply {
                 body,
             });
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         {
             self.picture_text_original_len = None;
         }
@@ -645,12 +645,12 @@ impl Settlement {
         Self::from_reply_inner(
             frame,
             evidence,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             None,
         )
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     pub(crate) fn from_reply_with_picture_text(
         frame: &Frame,
         evidence: DispatchEvidence,
@@ -662,21 +662,21 @@ impl Settlement {
     fn from_reply_inner(
         frame: &Frame,
         evidence: DispatchEvidence,
-        #[cfg(test)] receipt: Option<&crate::tool_result::PictureTextReceipt>,
+        #[cfg(any(test, feature = "desk-probe"))] receipt: Option<&crate::tool_result::PictureTextReceipt>,
     ) -> Self {
         let parsed = serde_json::from_slice::<Value>(&frame.body);
         let body = parsed.as_ref().unwrap_or(&Value::Null);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         let retention = picture_text_retention(frame.header.ty, parsed.as_ref().ok(), receipt);
         let cache = || CachedReply {
             frame: Arc::new(frame.clone()),
             action: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             picture_text_original_len: retention.flatten(),
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         let reply = retention.map(|_| cache());
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "desk-probe")))]
         let reply = Some(cache());
         let is_error = frame.header.ty == FrameType::Error;
         let structured = body.get("structuredContent").unwrap_or(body);
@@ -767,7 +767,7 @@ impl Settlement {
 /// carry a picture descriptor or the committed text. Keep the original length
 /// only for the matching supplement, so a replay without the picture can
 /// restore the original text.
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 fn picture_text_retention(
     ty: FrameType,
     body: Option<&Value>,

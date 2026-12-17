@@ -8,7 +8,7 @@ use cerebellum_linux::desk_trace as read_state_desk_trace;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 use cerebellum_windows::desk_trace as read_state_desk_trace;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 pub(super) mod picture_text;
 #[cfg(test)]
 pub(crate) use picture_text::PictureTextWorkerTest;
@@ -160,7 +160,7 @@ struct TreeRead {
     raw: Result<RawAppState, StateReadFailure>,
     manual_accessibility: Option<&'static str>,
     seen: Option<SeenMarks>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     retained_window_number: Option<u32>,
 }
 
@@ -370,10 +370,10 @@ where
         let read_grant = grant.clone();
         let expand_menus =
             sessions.zoom_expands_menus(&conversation_key, &grant, parsed.zoom.as_deref());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         let picture_route = !expand_menus
             && picture_text::route_allows_picture_text(&parsed, linux_read, image_permission_live);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         let read_cancel = cancel.clone();
         let read_zoom_element = zoom_element.clone();
         let read_work = work.clone();
@@ -417,7 +417,7 @@ where
             };
             #[cfg(not(test))]
             let sleep = std::thread::sleep;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             let mut retained_window_number = None;
             let reread_shell = |raw: &mut RawAppState| {
                 let timing = RereadTiming {
@@ -425,7 +425,7 @@ where
                     now: &now,
                     call_end: read_work.deadline(),
                 };
-                #[cfg(test)]
+                #[cfg(any(test, feature = "desk-probe"))]
                 if picture_route {
                     retained_window_number = picture_text::reread_numbered_shell(
                         raw,
@@ -446,7 +446,7 @@ where
                     !read_work.stopped()
                 });
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             let mut reread_shell = reread_shell;
             let raw = if let Some((_, element)) = read_zoom_element {
                 match source.element_facts(&element) {
@@ -487,7 +487,7 @@ where
                 raw,
                 manual_accessibility: cerebellum_computer::audit::AccessibilityReadScope::current(),
                 seen: Some(seen),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "desk-probe"))]
                 retained_window_number,
             })
         })
@@ -496,13 +496,13 @@ where
             raw: Err(StateReadFailure::Application(AppStateReadError::Unreadable)),
             manual_accessibility: None,
             seen: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             retained_window_number: None,
         }));
         let Some(read) = read else {
             return quarantine::stopped_before_dispatch_reply();
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         let retained_window_number = read.retained_window_number;
         let TreeRead {
             raw,
@@ -917,11 +917,11 @@ where
         });
         #[cfg(target_os = "linux")]
         let backend = linux_backend.or(backend);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         let mut picture_to_supplement = None;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         let capture_cancel = cancel.clone();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "desk-probe")))]
         let capture_cancel = cancel;
         match self
             .journal_state_read(
@@ -978,7 +978,7 @@ where
                     "width_px": image.width_px,
                     "height_px": image.height_px,
                 });
-                #[cfg(test)]
+                #[cfg(any(test, feature = "desk-probe"))]
                 if _capture_owned_by_grant {
                     picture_to_supplement = Some((image, image_id, background_fronting));
                 }
@@ -1006,7 +1006,7 @@ where
                 return refusal;
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         let mut picture_hook_end = None;
         if let Some(hooks) = &image_hooks {
             let end = hooks.end();
@@ -1015,7 +1015,7 @@ where
                 fronting::Purpose::NeedsFront,
                 &end,
             ));
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             {
                 picture_hook_end = Some(end);
             }
@@ -1039,7 +1039,7 @@ where
             sessions.remember_seen(&conversation_key, &grant, seen);
         }
         admission.decorate(&mut reply);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         if let (Some((image, image_id, background_fronting)), Some(number)) =
             (picture_to_supplement, retained_window_number)
         {
@@ -1057,6 +1057,7 @@ where
                     work.dispatch_deadline(),
                     work.terminal.as_ref(),
                     &cancel,
+                    #[cfg(test)]
                     picture_job,
                 ))
                 .await;

@@ -44,6 +44,7 @@ pub(crate) struct PictureTextWorkerTest {
     pub(crate) prepare_background: bool,
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct PictureTextJobTest {
     pub(crate) permit: Arc<Semaphore>,
@@ -51,6 +52,7 @@ pub(crate) struct PictureTextJobTest {
     pub(crate) recorder: Arc<PictureTextTestRecorder>,
 }
 
+#[cfg(test)]
 impl Default for PictureTextJobTest {
     fn default() -> Self {
         Self {
@@ -61,6 +63,7 @@ impl Default for PictureTextJobTest {
     }
 }
 
+#[cfg(test)]
 pub(super) struct SyntheticCapture(pub WindowImageCapture, pub Arc<PictureTextTestRecorder>);
 
 #[cfg(test)]
@@ -269,7 +272,7 @@ pub(in crate::computer_capability) async fn supplement_released_picture(
     dispatch_deadline: Instant,
     terminal: Option<&Arc<TerminalArbiter>>,
     cancel: &CancelHandle,
-    fixture: Option<PictureTextJobTest>,
+    #[cfg(test)] fixture: Option<PictureTextJobTest>,
 ) {
     #[cfg(test)]
     let recorder = fixture

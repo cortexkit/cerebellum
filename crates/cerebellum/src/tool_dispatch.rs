@@ -278,12 +278,13 @@ pub(super) async fn handle_keyed_tool_request(
     );
     // Keep the keyed handler out of the picture scope's stack frame. Otherwise
     // the wrapper holds both the captured handler and its active await state.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     let request = Box::pin(request);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     let request = async {
         // A read fixture may scope its own slot to inspect the receipt from
         // the actual dispatch. Other requests always get a fresh slot.
+        #[cfg(test)]
         let fixture_receipt = tool_result::PICTURE_TEXT_TEST
             .try_with(|_| ())
             .ok()
@@ -292,6 +293,8 @@ pub(super) async fn handle_keyed_tool_request(
                     .try_with(|slot| Arc::clone(&slot.receipt))
                     .ok()
             });
+        #[cfg(not(test))]
+        let fixture_receipt: Option<tool_result::PictureTextReceiptCell> = None;
         let slot = fixture_receipt
             .is_none()
             .then(tool_result::PictureTextSlot::default);
@@ -630,9 +633,9 @@ pub(super) async fn handle_keyed_tool_request_inner(
                     })
                     .unwrap_or(false)
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             let original_len = reply.picture_text_original_len();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             if let Some(len) = original_len.filter(|_| !wants_content()) {
                 let Some(legacy) = legacy_picture_text_projection(&reply, len) else {
                     return send_result_not_retained(writer, (ver, channel, epoch, corr), None)
@@ -651,7 +654,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
             // A supplemented reply to a v1 reader must keep the original frame,
             // even if an envelope field would otherwise select a projection.
             let adapt = flat_tool;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             let adapt = adapt && original_len.is_none();
             if adapt {
                 if let Some(result) = reply.result() {
@@ -863,7 +866,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
     result
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 fn legacy_picture_text_projection(
     reply: &journal::call_records::CachedReply,
     len: usize,
@@ -932,7 +935,7 @@ pub(super) struct CallObservation {
     /// writes. Attribution only: admission reads the route's own facts.
     pub(super) origin: cerebellum_core::journal::CallOriginRecord,
     pub(super) call_key: Option<String>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     picture_text_receipt: Option<tool_result::PictureTextReceiptCell>,
 }
 
@@ -951,7 +954,7 @@ impl CallObservation {
             commit_point: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             origin: cerebellum_core::journal::CallOriginRecord::Absent,
             call_key: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             picture_text_receipt: None,
             terminal: terminal.as_ref().map(Arc::downgrade),
         }
@@ -969,7 +972,7 @@ impl CallObservation {
 
     fn with_key(mut self, key: String) -> Self {
         self.call_key = Some(key);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "desk-probe"))]
         {
             self.picture_text_receipt = tool_result::PICTURE_TEXT
                 .try_with(|slot| Arc::clone(&slot.receipt))
@@ -1101,23 +1104,29 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
             // Freeze the evidence and reply before detaching the write, so late
             // worker completion cannot replace the terminal settlement.
             let calls = Arc::clone(&planes.calls);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desk-probe"))]
             let settlement = {
                 let receipt = pending.observation.picture_text_receipt.take();
+                #[cfg(test)]
                 let rewrite = planes
                     .call_record_workers
                     .rewrite_settlement_frame
                     .lock()
                     .unwrap()
                     .take();
+                #[cfg(test)]
                 let rewritten = rewrite.map(|rewrite| rewrite(out.clone()));
+                #[cfg(test)]
+                let frame = rewritten.as_ref().unwrap_or(out);
+                #[cfg(not(test))]
+                let frame = out;
                 journal::call_records::Settlement::from_reply_with_picture_text(
-                    rewritten.as_ref().unwrap_or(out),
+                    frame,
                     evidence,
                     receipt.as_deref().and_then(std::sync::OnceLock::get),
                 )
             };
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "desk-probe")))]
             let settlement = journal::call_records::Settlement::from_reply(out, evidence);
             // Register before queueing: a caller can withdraw as soon as this
             // frame is sent, even if the settlement exhausts its wait budget.

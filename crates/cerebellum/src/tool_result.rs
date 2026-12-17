@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
 use crate::computer_capability::PictureTextWorkerTest;
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 use cerebellum_computer::app_state::picture_text::{render_picture_text_suffix, PictureTextRows};
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 use sha2::{Digest, Sha256};
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 use std::sync::{Arc, OnceLock};
 
 mod plain;
@@ -38,7 +38,7 @@ tokio::task_local! {
     /// A background-mode explanation for this call's text, never structured content.
     pub(crate) static APP_USE_NOTE: RefCell<Option<String>>;
     /// Optional picture rows for this result only, separate from the internal reply.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     pub(crate) static PICTURE_TEXT: PictureTextSlot;
     #[cfg(test)]
     pub(crate) static PICTURE_TEXT_TEST: PictureTextWorkerTest;
@@ -62,7 +62,7 @@ pub(crate) fn app_use_note(note: String) {
 }
 
 /// A fresh result scope starts with no rows and an empty shared receipt.
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 #[derive(Default)]
 pub(crate) struct PictureTextSlot {
     pub(crate) supplement: RefCell<Option<PictureTextSupplement>>,
@@ -70,18 +70,18 @@ pub(crate) struct PictureTextSlot {
     mint: RefCell<Option<PictureTextMint>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 pub(crate) struct PictureTextSupplement {
     pub(crate) image_id: String,
     pub(crate) rows: PictureTextRows,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 pub(crate) type PictureTextReceiptCell = Arc<OnceLock<PictureTextReceipt>>;
 
 /// Identifies the supplemented text and its paired picture so settlement can
 /// check the chosen reply without retaining copies of either here.
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 pub(crate) struct PictureTextReceipt {
     pub(crate) original_len: usize,
     pub(crate) image_id: String,
@@ -90,7 +90,7 @@ pub(crate) struct PictureTextReceipt {
     removed_state_text_sha256: OnceLock<[u8; 32]>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 pub(crate) enum PictureTextDelivery {
     Direct {
         part_id: String,
@@ -101,7 +101,7 @@ pub(crate) enum PictureTextDelivery {
     },
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 impl PictureTextReceipt {
     pub(crate) fn new(
         original_len: usize,
@@ -206,19 +206,19 @@ impl PictureTextReceipt {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 fn picture_text_part(part: &Value) -> Option<&str> {
     (part["type"] == "text")
         .then(|| part["text"].as_str())
         .flatten()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 fn has_sha256(text: Option<&str>, expected: &[u8; 32]) -> bool {
     text.is_some_and(|text| &<[u8; 32]>::from(Sha256::digest(text.as_bytes())) == expected)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 struct PictureTextMint {
     image_id: String,
     handle: String,
@@ -226,7 +226,7 @@ struct PictureTextMint {
 
 /// Remember the picture and handle that `mint_reply` paired for this reply.
 /// A pre-existing handle field is not proof that the handle refers to this picture.
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 pub(crate) fn record_picture_mint(mint: Option<(&str, &str)>) {
     let _ = PICTURE_TEXT.try_with(|slot| {
         *slot.mint.borrow_mut() = mint.map(|(image_id, handle)| PictureTextMint {
@@ -236,7 +236,7 @@ pub(crate) fn record_picture_mint(mint: Option<(&str, &str)>) {
     });
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 pub(crate) fn set_picture_text(image_id: String, rows: PictureTextRows) {
     let _ = PICTURE_TEXT.try_with(|slot| {
         *slot.supplement.borrow_mut() = Some(PictureTextSupplement { image_id, rows });
@@ -561,7 +561,7 @@ fn project_plain_terminal_response(mut response: Frame, reply: Value) -> Frame {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 pub(crate) fn finish_arbitrated_response_with_picture_text(
     planes: &Planes,
     request: &Frame,
@@ -596,7 +596,7 @@ pub(crate) fn finish_arbitrated_response_with_picture_text(
     response
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 fn finish_picture_text_response(
     mut response: Frame,
     mut reply: Value,
@@ -648,7 +648,7 @@ fn finish_picture_text_response(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 fn validate_preserving_picture(reply: &mut Value) -> bool {
     use serde::Deserialize as _;
 
@@ -697,7 +697,7 @@ pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
     );
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 fn append_picture_text(
     result: &mut ToolResult,
     program: bool,
@@ -780,7 +780,7 @@ fn append_picture_text(
     Some((cell, receipt))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "desk-probe"))]
 fn picture_text_copies(result: &mut ToolResult) -> Option<(&mut String, &mut String)> {
     let Value::String(structured) = result.structured_content.as_mut()?.get_mut("state_text")?
     else {
@@ -812,7 +812,7 @@ pub(crate) fn encode_with_held(
         result.held = Some(held);
     }
     let program = crate::codemode::active();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     let picture_text = append_picture_text(&mut result, program);
     // Programs use screenshot handles and dimensions; image bytes are for the
     // model's direct view, not a JavaScript round trip through the carrier.
@@ -822,7 +822,7 @@ pub(crate) fn encode_with_held(
             .content
             .retain(|part| !matches!(part, ContentPart::Image(_)));
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desk-probe"))]
     if let Some((cell, receipt)) = picture_text {
         let len = receipt.original_len;
         if let Ok(bytes) = serde_json::to_vec(&result) {
