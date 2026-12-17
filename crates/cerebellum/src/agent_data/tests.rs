@@ -9,6 +9,7 @@ use subc_protocol::{FrameType, Principal, RouteTarget};
 
 mod archive;
 mod carried_streams;
+mod schema;
 mod versions;
 
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
