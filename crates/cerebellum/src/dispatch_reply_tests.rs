@@ -7,7 +7,7 @@
 //! probe tests feed channel-0 frames through the production frame handler.
 
 use super::*;
-use crate::scope_watch::{ControlAnswer, ScopeKey, SCOPE_DESCRIBE_TIMEOUT};
+use crate::scope_watch::{BrokerScopeFailure, ControlAnswer, ScopeKey, SCOPE_DESCRIBE_TIMEOUT};
 use crate::test_support::HANG_GUARD;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use subc_transport::{read_frame, write_frame};
@@ -264,7 +264,7 @@ async fn broker_probe_rejects_malformed_response(body: &[u8]) {
         at
     };
     let (result, at) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), reply);
-    assert!(result.is_none());
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
     assert_eq!(
         at.elapsed(),
         Duration::ZERO,
@@ -304,7 +304,7 @@ async fn broker_probe_stops_when_its_writer_is_gone_before_retry() {
     };
     let start = Instant::now();
     let (result, ()) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), close);
-    assert!(result.is_none());
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
     assert_eq!(start.elapsed(), Duration::from_millis(100));
     assert!(sent.recv().await.is_none());
     assert_eq!(planes.scopes.control.outstanding(), 0);
@@ -320,7 +320,7 @@ async fn broker_probe_stops_when_its_send_is_refused() {
     };
     let start = Instant::now();
     let (result, ()) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), close);
-    assert!(result.is_none());
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
     assert_eq!(start.elapsed(), Duration::from_millis(100));
     assert!(sent.recv().await.is_none());
     assert_eq!(planes.scopes.control.outstanding(), 0);
@@ -338,7 +338,7 @@ async fn broker_probe_stops_when_its_writer_closes_while_waiting() {
         Instant::now()
     };
     let (result, closed_at) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), close);
-    assert!(result.is_none());
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
     assert_eq!(
         closed_at.elapsed(),
         Duration::ZERO,
@@ -359,7 +359,7 @@ async fn broker_probe_does_not_retry_a_blocked_send() {
     };
     let start = Instant::now();
     let (result, ()) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), fill);
-    assert!(result.is_none());
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
     assert_eq!(
         start.elapsed(),
         Duration::from_millis(100) + SCOPE_DESCRIBE_TIMEOUT
@@ -424,7 +424,7 @@ async fn broker_probe_can_recover_after_valid_unavailable_and_sent_silence() {
         (result, Instant::now())
     };
     let ((result, settled_at), replied_at) = tokio::join!(describe, reply);
-    assert_eq!(result, Some(stamp));
+    assert_eq!(result, Ok(stamp));
     assert_eq!(settled_at, replied_at);
     assert!(sent.try_recv().is_err());
     assert_eq!(planes.scopes.control.outstanding(), 0);

@@ -349,7 +349,7 @@ impl ImageHandles {
             };
             in_scope.then(|| (entry.scope.clone(), entry.borrowed_head.clone()))
         })??;
-        let verified = request.verify(scopes, deadline).await?;
+        let verified = request.verify(scopes, deadline).await.ok()?;
         verified
             .read(|| {
                 self.read_entry(handle, crate::wall_clock_ms(), |entry| {

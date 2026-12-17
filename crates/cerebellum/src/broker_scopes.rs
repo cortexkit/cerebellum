@@ -1,7 +1,7 @@
 //! Model Runner names sessions. Only the supervisor can say which ones are
 //! current and whether one is the linked parent of another.
 
-use crate::scope_watch::{ScopeKey, ScopeRevocation};
+use crate::scope_watch::{BrokerScopeFailure, ScopeKey, ScopeRevocation};
 use serde_json::{Map, Value};
 use subc_protocol::scope::{ParentState, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::Principal;
@@ -104,14 +104,34 @@ impl Requested {
         &'a self,
         scopes: &'a ScopeRevocation,
         end: Option<Instant>,
-    ) -> Option<Verified<'a>> {
+    ) -> Result<Verified<'a>, BrokerScopeFailure> {
+        use BrokerScopeFailure::{NotVerified, ResyncDeadline};
+
         // One absolute end for both lookups and the final read, so waiting
         // for an owner to sync never stretches the whole check past the
         // resync limit, with or without an inbound deadline.
         let limit = Instant::now() + crate::scope_watch::BROKER_RESYNC_WAIT_LIMIT;
         let end = Some(end.map_or(limit, |end| end.min(limit)));
-        scopes.with_current_capture_epochs(self.keys(), || ())?;
-        let child = scopes.describe_broker_scope(&self.scope, end).await?;
+        let current = || {
+            scopes
+                .with_current_capture_epochs(self.keys(), || ())
+                .is_some()
+        };
+        if !current() {
+            return Err(NotVerified);
+        }
+        // Either session can end while the other lookup waits for a sync.
+        let failure = |error| {
+            if error == ResyncDeadline && !current() {
+                NotVerified
+            } else {
+                error
+            }
+        };
+        let child = scopes
+            .describe_broker_scope(&self.scope, end)
+            .await
+            .map_err(failure)?;
         let parent = match (&self.parent, &child.parent, child.parent_state) {
             (None, None, None) if child.attributes.run_id.is_none() => None,
             // A flow can be linked for attribution, but it never borrows a
@@ -130,14 +150,18 @@ impl Requested {
                     && key.owner == child.owner
                     && key.scope_ref != child.scope_ref =>
             {
-                let head = scopes.describe_broker_scope(key, end).await?;
+                let head = scopes
+                    .describe_broker_scope(key, end)
+                    .await
+                    .map_err(failure)?;
                 // A valid link is not proof that the two sessions belong to
                 // the same Fonso. Check before either operation uses the pair.
                 let agent = child
                     .attributes
                     .agent_id
                     .as_deref()
-                    .filter(|s| !s.is_empty())?;
+                    .filter(|s| !s.is_empty())
+                    .ok_or(NotVerified)?;
                 if head.kind != ScopeKind::Head
                     || head.parent.is_some()
                     || head.parent_state.is_some()
@@ -145,13 +169,13 @@ impl Requested {
                     || head.attributes.run_id.is_some()
                     || head.attributes.agent_id.as_deref() != Some(agent)
                 {
-                    return None;
+                    return Err(NotVerified);
                 }
                 Some(head)
             }
-            _ => return None,
+            _ => return Err(NotVerified),
         };
-        Some(Verified {
+        Ok(Verified {
             request: self,
             scopes,
             end,
@@ -282,8 +306,15 @@ mod tests {
                     .deliver(frame.header.corr, ControlAnswer::Response(response)));
             };
             let (proof, ()) = tokio::join!(request.verify(&scopes, None), reply);
-            assert_eq!(proof.is_some(), live);
-            if let Some(proof) = proof {
+            assert_eq!(
+                proof.as_ref().map(|_| ()),
+                if live {
+                    Ok(())
+                } else {
+                    Err(&BrokerScopeFailure::NotVerified)
+                }
+            );
+            if let Ok(proof) = proof {
                 assert_eq!(proof.read(|| 1), Some(1));
                 scopes.record_capture_end(&request.scope);
                 assert_eq!(proof.read(|| 2), None);
@@ -329,9 +360,9 @@ mod tests {
             let verify = request.verify(&scopes, deadline.map(|after| start + after));
             tokio::pin!(verify);
             let mut head_questions = Vec::new();
-            let verified = loop {
+            let result = loop {
                 tokio::select! {
-                    verified = &mut verify => break verified.is_some(),
+                    result = &mut verify => break result,
                     Some(frame) = rx.recv() => {
                         let body: Value = serde_json::from_slice(&frame.body).unwrap();
                         let at = start.elapsed();
@@ -350,7 +381,7 @@ mod tests {
                     }
                 }
             };
-            assert!(!verified);
+            assert_eq!(result.map(|_| ()), Err(BrokerScopeFailure::ResyncDeadline));
             assert_eq!(head_questions.first(), Some(&child_syncs_at));
             assert_eq!(head_questions.last(), Some(&last_head_question));
             assert_eq!(start.elapsed(), returned, "{deadline:?}");

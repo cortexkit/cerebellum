@@ -367,6 +367,13 @@ pub enum ScopeVerdict {
     Unresolved,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrokerScopeFailure {
+    NotVerified,
+    /// The verification deadline passed while waiting for a configured owner to sync.
+    ResyncDeadline,
+}
+
 /// Decide whether the session held at `recorded_epoch` has definitely ended.
 ///
 /// Definitive, following the daemon's reader rules:
@@ -886,7 +893,9 @@ impl ScopeRevocation {
         &self,
         key: &ScopeKey,
         deadline: Option<tokio::time::Instant>,
-    ) -> Option<ScopeStamp> {
+    ) -> Result<ScopeStamp, BrokerScopeFailure> {
+        use BrokerScopeFailure::{NotVerified, ResyncDeadline};
+
         let limit = tokio::time::Instant::now() + BROKER_RESYNC_WAIT_LIMIT;
         let end = deadline.map_or(limit, |deadline| deadline.min(limit));
         // The supervisor matches the exact owner spelling.
@@ -899,12 +908,17 @@ impl ScopeRevocation {
         loop {
             // A bind of a newer epoch, or a recorded end, may land while this
             // call waits for the owner to sync.
-            self.with_current_capture_epochs([key], || ())?;
+            self.with_current_capture_epochs([key], || ())
+                .ok_or(NotVerified)?;
             let budget = self
                 .describe_timeout
                 .min(end.saturating_duration_since(tokio::time::Instant::now()));
             if budget.is_zero() {
-                return None;
+                return Err(if awaiting_sync {
+                    ResyncDeadline
+                } else {
+                    NotVerified
+                });
             }
             match self
                 .control
@@ -912,13 +926,13 @@ impl ScopeRevocation {
                 .await
             {
                 Err(ControlFailure::Unanswered) if awaiting_sync => {}
-                Err(_) => return None,
+                Err(_) => return Err(NotVerified),
                 Ok(ControlAnswer::Error(body)) => {
                     if !awaiting_sync
                         || !serde_json::from_value::<subc_protocol::ErrorBody>(body)
                             .is_ok_and(|error| error.code == "unavailable")
                     {
-                        return None;
+                        return Err(NotVerified);
                     }
                 }
                 Ok(reply @ ControlAnswer::Response(_)) => {
@@ -935,13 +949,15 @@ impl ScopeRevocation {
                         awaiting_sync = true;
                     } else {
                         self.fence_broker_answer(key, answer.as_ref());
-                        return live_stamp(Some(reply), key, crate::wall_clock_ms());
+                        return live_stamp(Some(reply), key, crate::wall_clock_ms())
+                            .ok_or(NotVerified);
                     }
                 }
             }
             // An epoch may have advanced during the probe; don't start
             // another pause for a session that can no longer be read.
-            self.with_current_capture_epochs([key], || ())?;
+            self.with_current_capture_epochs([key], || ())
+                .ok_or(NotVerified)?;
             let now = tokio::time::Instant::now();
             let final_probe = end.checked_sub(BROKER_RESYNC_FINAL_PROBE);
             let resume = if now + pause <= final_probe.unwrap_or(now) {
@@ -952,7 +968,9 @@ impl ScopeRevocation {
                 // Not even a last question fits: hold the read until its end,
                 // as an owner still syncing would, then refuse it.
                 tokio::time::sleep_until(end).await;
-                return None;
+                self.with_current_capture_epochs([key], || ())
+                    .ok_or(NotVerified)?;
+                return Err(ResyncDeadline);
             };
             tokio::time::sleep_until(resume).await;
             pause = (pause * 2).min(BROKER_RESYNC_MAX_PAUSE);
@@ -1344,8 +1362,9 @@ mod tests {
                 .deliver(frame.header.corr, ControlAnswer::Response(answer)));
         };
         let (live, ()) = tokio::join!(scopes.describe_broker_scope(&key, None), respond);
-        assert!(
-            live.is_none(),
+        assert_eq!(
+            live,
+            Err(BrokerScopeFailure::NotVerified),
             "the current owner's live row confirmed a legacy capture"
         );
     }
@@ -1560,7 +1579,11 @@ mod tests {
         key: &ScopeKey,
         deadline: Option<Duration>,
         answer: impl Fn(usize) -> Option<ControlAnswer>,
-    ) -> (Option<ScopeStamp>, Vec<Duration>, Duration) {
+    ) -> (
+        Result<ScopeStamp, BrokerScopeFailure>,
+        Vec<Duration>,
+        Duration,
+    ) {
         let start = tokio::time::Instant::now();
         let describe = scopes.describe_broker_scope(key, deadline.map(|after| start + after));
         tokio::pin!(describe);
@@ -1620,7 +1643,7 @@ mod tests {
             let absent = described("not_live", None, false, false, None);
             let (result, asked, _) =
                 broker_describe(&scopes, &mut sent, &key, None, |_| Some(absent.clone())).await;
-            assert!(result.is_none(), "{absent:?}");
+            assert_eq!(result, Err(BrokerScopeFailure::NotVerified), "{absent:?}");
             assert_eq!(asked.len(), 1, "an unconfigured owner was asked again");
             assert!(
                 scopes.with_current_capture_epochs([&key], || ()).is_some(),
@@ -1629,7 +1652,7 @@ mod tests {
             let live = described("live", Some(epoch), true, false, Some(&authorized(&key)));
             let (result, asked, _) =
                 broker_describe(&scopes, &mut sent, &key, None, |_| Some(live.clone())).await;
-            assert!(result.is_some(), "the next read was refused: {absent:?}");
+            assert!(result.is_ok(), "the next read was refused: {absent:?}");
             assert_eq!(asked.len(), 1);
         }
     }
@@ -1646,7 +1669,7 @@ mod tests {
                 let (result, asked, _) =
                     broker_describe(&scopes, &mut sent, &unseen, None, |_| Some(absent.clone()))
                         .await;
-                assert!(result.is_none());
+                assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
                 assert_eq!(asked, millis(&[0]));
                 assert!(scopes
                     .with_current_capture_epochs([&unseen], || ())
@@ -1657,7 +1680,7 @@ mod tests {
                 let (result, asked, _) =
                     broker_describe(&scopes, &mut sent, &bound, None, |_| Some(absent.clone()))
                         .await;
-                assert!(result.is_none());
+                assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
                 assert_eq!(asked, millis(&[0]));
                 assert!(
                     scopes
@@ -1675,7 +1698,7 @@ mod tests {
                     ))
                 })
                 .await;
-                assert!(result.is_none());
+                assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
                 assert!(asked.is_empty(), "the retired epoch was described again");
             }
         }
@@ -1695,7 +1718,7 @@ mod tests {
             |n| Some(if n < 3 { unsynced() } else { live.clone() }),
         )
         .await;
-        assert!(result.is_some());
+        assert!(result.is_ok());
         assert_eq!(asked, millis(&[0, 100, 300, 700]));
         assert_eq!(returned, Duration::from_millis(700));
         assert!(scopes.with_current_capture_epochs([&key], || ()).is_some());
@@ -1716,7 +1739,7 @@ mod tests {
         .await;
         assert_eq!(asked, millis(&[0, 100, 300]));
         assert_eq!(returned, Duration::from_millis(300));
-        assert_eq!(result, Some(stamp));
+        assert_eq!(result, Ok(stamp));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1734,7 +1757,7 @@ mod tests {
         // The second probe spends its 5 s describe timeout before the 200 ms pause.
         assert_eq!(asked, millis(&[0, 100, 5_300]));
         assert_eq!(returned, Duration::from_millis(5_300));
-        assert_eq!(result, Some(stamp));
+        assert_eq!(result, Ok(stamp));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1753,7 +1776,7 @@ mod tests {
             |n| Some(if n < 4 { unsynced() } else { live.clone() }),
         )
         .await;
-        assert!(result.is_some());
+        assert!(result.is_ok());
         assert_eq!(asked, millis(&[0, 100, 300, 700, 850]));
         assert_eq!(returned, Duration::from_millis(850));
     }
@@ -1771,7 +1794,7 @@ mod tests {
             let key = capture_key("prefrontal", "head", 3);
             let (result, asked, returned) =
                 broker_describe(&scopes, &mut sent, &key, deadline, |_| Some(unsynced())).await;
-            assert!(result.is_none());
+            assert_eq!(result, Err(BrokerScopeFailure::ResyncDeadline));
             assert_eq!(asked.len(), 49, "{deadline:?}");
             assert_eq!(asked, expected, "{deadline:?}");
             // The refusal waits out the limit rather than giving up early.
@@ -1788,7 +1811,7 @@ mod tests {
         // waits out the end, asking nothing more.
         let (result, asked, returned) =
             broker_describe(&scopes, &mut sent, &key, end, |_| Some(unsynced())).await;
-        assert!(result.is_none());
+        assert_eq!(result, Err(BrokerScopeFailure::ResyncDeadline));
         assert_eq!(asked, millis(&[0, 100, 300, 700, 850]));
         assert_eq!(returned, Duration::from_millis(900));
         // A question left unanswered waits only for what remains of the end,
@@ -1799,7 +1822,7 @@ mod tests {
                 (n < answered).then(unsynced)
             })
             .await;
-            assert!(result.is_none());
+            assert_eq!(result, Err(BrokerScopeFailure::ResyncDeadline));
             assert_eq!(asked, millis(&[0, 100, 300, 700, 850][..=answered]));
             assert_eq!(returned, Duration::from_millis(900));
         }
@@ -1813,9 +1836,16 @@ mod tests {
             |_| Some(unsynced()),
         )
         .await;
-        assert!(result.is_none());
+        assert_eq!(result, Err(BrokerScopeFailure::ResyncDeadline));
         assert_eq!(asked, millis(&[0]));
         assert_eq!(returned, Duration::from_millis(30));
+
+        // Expiring without hearing that the owner is unsynced is not a resync failure.
+        let (result, asked, returned) =
+            broker_describe(&scopes, &mut sent, &key, end, |_| None).await;
+        assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+        assert_eq!(asked, millis(&[0]));
+        assert_eq!(returned, Duration::from_millis(900));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1826,7 +1856,7 @@ mod tests {
             let (scopes, _writer, mut sent) = connected();
             let (result, asked, returned) =
                 broker_describe(&scopes, &mut sent, &key, None, |_| reply.clone()).await;
-            assert!(result.is_none(), "{reply:?}");
+            assert_eq!(result, Err(BrokerScopeFailure::NotVerified), "{reply:?}");
             assert_eq!(asked, millis(&[0]), "{reply:?}");
             assert_eq!(
                 returned,
@@ -1861,7 +1891,7 @@ mod tests {
                         })
                     })
                     .await;
-                assert!(result.is_none(), "{reply:?}");
+                assert_eq!(result, Err(BrokerScopeFailure::NotVerified), "{reply:?}");
                 assert_eq!(
                     asked,
                     millis(if restarting { &[0, 100] } else { &[0] }),
@@ -1888,7 +1918,7 @@ mod tests {
                 })
             })
             .await;
-            assert!(result.is_none(), "{reply:?}");
+            assert_eq!(result, Err(BrokerScopeFailure::NotVerified), "{reply:?}");
             assert_eq!(asked, millis(&[0, 100]), "{reply:?}");
             assert_eq!(returned, Duration::from_millis(100), "{reply:?}");
         }
@@ -1910,7 +1940,7 @@ mod tests {
             broker_describe(&scopes, &mut sent, &key, None, |_| Some(unsynced())),
             advance
         );
-        assert!(result.is_none());
+        assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
         assert_eq!(asked, millis(&[0]));
         assert_eq!(returned, Duration::from_millis(100));
     }

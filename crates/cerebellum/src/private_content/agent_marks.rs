@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::agent_data::waiting;
-use crate::broker_scopes::Requested;
+use crate::broker_scopes::{Requested, Verified};
+use crate::scope_watch::BrokerScopeFailure;
 use tokio::time::Instant;
 
 // Model Runner waits one second. Leave room for the conservative reply.
@@ -28,13 +29,28 @@ pub(super) async fn query(planes: &Planes, requested: &Requested) -> Value {
     let deadline = crate::call_context::CALL_DEADLINE
         .try_with(|inbound| end.min(*inbound))
         .unwrap_or(end);
-    checked_query(planes, requested, deadline)
+    let verified = match requested.verify(&planes.scopes, Some(deadline)).await {
+        Ok(verified) => verified,
+        Err(BrokerScopeFailure::ResyncDeadline) => {
+            return serde_json::json!({
+                "outcome": "session_unverified",
+                "context": null,
+                "session": null,
+                "detail": {"retry": true},
+            });
+        }
+        Err(BrokerScopeFailure::NotVerified) => return recorder::closed_answer(),
+    };
+    checked_query(planes, &verified, deadline)
         .await
         .unwrap_or_else(recorder::closed_answer)
 }
 
-async fn checked_query(planes: &Planes, requested: &Requested, deadline: Instant) -> Option<Value> {
-    let verified = requested.verify(&planes.scopes, Some(deadline)).await?;
+async fn checked_query(
+    planes: &Planes,
+    verified: &Verified<'_>,
+    deadline: Instant,
+) -> Option<Value> {
     let agent = verified.agent_id().filter(|id| !id.is_empty())?;
     let keys = verified
         .stamps()

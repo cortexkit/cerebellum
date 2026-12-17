@@ -56,8 +56,19 @@ The ordered, deduplicated sources are `person_browser`, `desktop_app` and
 that the caller has permission to send content anywhere.
 
 For a well-formed request whose session or private status cannot be verified,
-the result is `true` with all three sources. A malformed request gets a JSON
-`Response` such as:
+the result is `true` with all three sources, with one exception. If the check
+reaches its deadline after a restart while waiting for the session owner to
+sync again, the service sends this `Response`:
+
+```json
+{"outcome":"session_unverified","context":null,"session":null,"detail":{"retry":true}}
+```
+
+If the model call needs fresh permission, stop the call and retry the check
+rather than asking for access. Older callers that treat any reply with an
+`outcome` as private still handle the content safely.
+
+A malformed request gets a JSON `Response` such as:
 
 ```json
 {"outcome":"invalid_request","context":null,"session":null,"detail":{"field":"scope.owner","reason_code":"missing_field"}}

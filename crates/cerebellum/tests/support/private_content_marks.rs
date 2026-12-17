@@ -2200,6 +2200,92 @@ async fn resolve_image(
         .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn private_content_query_after_restart_does_not_authorize_an_image() {
+    use tokio::time::Instant;
+
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let scope = head_stamp("restart-head", FIXTURE_AGENT);
+    let tuple = exact_scope(&scope);
+    let capture_facts = bind_tool_scope(&scope);
+    let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
+    crate::image_handles::mint_reply(&planes, &capture_facts, &mut image);
+    let handle = image["image_handle"].as_str().expect("minted handle");
+    let mut supervisor = Supervisor::connect(&planes);
+
+    let verified = supervisor
+        .live(&scope, None, query_wire(&planes, &tuple, None))
+        .await;
+    assert_eq!(verified, json!({"private_content":false,"sources":[]}));
+    assert_pixels(&resolve_image(&planes, &mut supervisor, &scope, None, handle).await);
+
+    let mut query_after_restart = None;
+    for (method, params) in [
+        ("image.resolve", json!({"scope":tuple,"handle":handle})),
+        ("private_content.query", json!({"scope":tuple})),
+    ] {
+        let start = Instant::now();
+        let budget = Duration::from_millis(900);
+        let call = crate::call_context::CALL_DEADLINE.scope(
+            start + budget,
+            wire_frame(
+                &planes,
+                facts("broca"),
+                json!({"method":method,"params":params}),
+            ),
+        );
+        tokio::pin!(call);
+        let mut probes = 0;
+        let response = loop {
+            tokio::select! {
+                response = &mut call => break response,
+                corr = supervisor.describe(&tuple) => {
+                    probes += 1;
+                    assert!(planes.scopes.control.deliver(corr, scope_watch::ControlAnswer::Response(json!({
+                        "op":"scope.describe", "status":"not_live", "daemon_incarnation":"restarted",
+                        "owner_synced":false, "owner_configured":true,
+                    }))));
+                }
+            }
+        };
+        assert!(probes > 1, "{method} did not retry after restart");
+        assert_eq!(
+            start.elapsed(),
+            budget,
+            "{method} did not wait out its deadline"
+        );
+        supervisor.assert_idle();
+        assert_eq!(response.header.ty, FrameType::Response);
+        assert!(
+            !response.header.flags.is_binary(),
+            "{method} released an image"
+        );
+        let answer: Value = serde_json::from_slice(&response.body).unwrap();
+        if method == "image.resolve" {
+            assert_eq!(
+                answer,
+                json!({"outcome":"image_unavailable","context":null,"session":null,
+                "detail":{"field":"handle"}})
+            );
+        } else {
+            query_after_restart = Some(answer);
+        }
+    }
+
+    let absent = supervisor
+        .run(&[(tuple.clone(), None)], query_wire(&planes, &tuple, None))
+        .await;
+    assert_eq!(
+        absent,
+        json!({"private_content":true,"sources":ALL_SOURCES})
+    );
+    assert_eq!(
+        query_after_restart.unwrap(),
+        json!({"outcome":"session_unverified",
+        "context":null,"session":null,"detail":{"retry":true}})
+    );
+}
+
 fn assert_pixels(resolved: &Frame) {
     assert_eq!(resolved.header.ty, FrameType::Response);
     assert!(resolved.header.flags.is_binary());
