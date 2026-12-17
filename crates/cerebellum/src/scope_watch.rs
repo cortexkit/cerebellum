@@ -86,7 +86,7 @@ const BROKER_RESYNC_FINAL_PROBE: Duration = Duration::from_millis(50);
 
 /// The most module control requests outstanding at once. A module that cannot
 /// get an answer should not pile up questions without bound; one past this is
-/// treated as unanswered.
+/// refused without sending it.
 pub const MAX_CONTROL_REQUESTS_IN_FLIGHT: usize = 64;
 
 /// Correlation ids this module uses for its own channel-0 requests start here,
@@ -100,6 +100,21 @@ pub enum ControlAnswer {
     Error(Value),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlRequestKind {
+    Ordinary,
+    BrokerProbe,
+}
+
+enum ControlFailure {
+    /// Sent on the channel, but no reply arrived by the deadline.
+    Unanswered,
+    /// Could not send or complete the request, or received a malformed reply.
+    Failed,
+}
+
+type ControlReply = Result<ControlAnswer, ControlFailure>;
+
 /// This module's outstanding channel-0 requests to the daemon.
 pub struct ControlRequests {
     next_corr: AtomicU64,
@@ -109,7 +124,8 @@ pub struct ControlRequests {
 
 struct PendingControl {
     operation: String,
-    answer: oneshot::Sender<ControlAnswer>,
+    kind: ControlRequestKind,
+    answer: oneshot::Sender<ControlReply>,
 }
 
 struct ForgetControl<'a>(&'a ControlRequests, u64);
@@ -151,8 +167,30 @@ impl ControlRequests {
         request: &impl serde::Serialize,
         deadline: Duration,
     ) -> Option<ControlAnswer> {
-        let writer = self.connection.get()?.upgrade()?;
-        self.request(&writer, request, deadline).await
+        self.request_connected_with_kind(request, deadline, ControlRequestKind::Ordinary)
+            .await
+            .ok()
+    }
+
+    async fn request_connected_with_kind(
+        &self,
+        request: &impl serde::Serialize,
+        deadline: Duration,
+        kind: ControlRequestKind,
+    ) -> ControlReply {
+        let writer = self
+            .connection
+            .get()
+            .and_then(mpsc::WeakSender::upgrade)
+            .ok_or(ControlFailure::Failed)?;
+        self.request_inner(
+            &writer,
+            request,
+            Some(deadline),
+            subc_protocol::PROTOCOL_VERSION,
+            kind,
+        )
+        .await
     }
 
     /// Send `request` on channel 0 and wait up to `deadline` for its answer.
@@ -180,20 +218,37 @@ impl ControlRequests {
         deadline: Option<Duration>,
         ver: u8,
     ) -> Option<ControlAnswer> {
-        let body = serde_json::to_vec(request).ok()?;
-        let value: Value = serde_json::from_slice(&body).ok()?;
-        let operation = value.get("op")?.as_str()?.to_owned();
+        self.request_inner(writer, request, deadline, ver, ControlRequestKind::Ordinary)
+            .await
+            .ok()
+    }
+
+    async fn request_inner(
+        &self,
+        writer: &mpsc::Sender<Frame>,
+        request: &impl serde::Serialize,
+        deadline: Option<Duration>,
+        ver: u8,
+        kind: ControlRequestKind,
+    ) -> ControlReply {
+        let body = serde_json::to_vec(request).map_err(|_| ControlFailure::Failed)?;
+        let value: Value = serde_json::from_slice(&body).map_err(|_| ControlFailure::Failed)?;
+        let operation = value["op"]
+            .as_str()
+            .ok_or(ControlFailure::Failed)?
+            .to_owned();
         let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
         let (answered, answer) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             if pending.len() >= MAX_CONTROL_REQUESTS_IN_FLIGHT {
-                return None;
+                return Err(ControlFailure::Failed);
             }
             pending.insert(
                 corr,
                 PendingControl {
                     operation,
+                    kind,
                     answer: answered,
                 },
             );
@@ -208,13 +263,31 @@ impl ControlRequests {
             corr,
             body,
         )
-        .ok()?;
+        .map_err(|_| ControlFailure::Failed)?;
+        let mut sent = false;
         let wait = async {
-            writer.send(frame).await.ok()?;
-            answer.await.ok()
+            writer
+                .send(frame)
+                .await
+                .map_err(|_| ControlFailure::Failed)?;
+            sent = true;
+            let reply = if kind == ControlRequestKind::BrokerProbe {
+                tokio::select! {
+                    biased;
+                    reply = answer => reply,
+                    () = writer.closed() => return Err(ControlFailure::Failed),
+                }
+            } else {
+                answer.await
+            };
+            reply.map_err(|_| ControlFailure::Failed)?
         };
         match deadline {
-            Some(deadline) => tokio::time::timeout(deadline, wait).await.ok().flatten(),
+            Some(deadline) => match tokio::time::timeout(deadline, wait).await {
+                Ok(reply) => reply,
+                Err(_) if sent && !writer.is_closed() => Err(ControlFailure::Unanswered),
+                Err(_) => Err(ControlFailure::Failed),
+            },
             None => wait.await,
         }
     }
@@ -223,17 +296,23 @@ impl ControlRequests {
     /// whether anyone was waiting for it.
     pub fn deliver(&self, corr: u64, answer: ControlAnswer) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if let ControlAnswer::Response(body) = &answer {
-            if pending
-                .get(&corr)
-                .is_none_or(|waiting| body["op"] != waiting.operation)
-            {
+        let Some(waiting) = pending.get(&corr) else {
+            return false;
+        };
+        let reply = if matches!(&answer, ControlAnswer::Response(body) if body["op"] != waiting.operation)
+        {
+            // A malformed response must not masquerade as silence on a broker
+            // probe. Other callers still wait for a response with the right op.
+            if waiting.kind != ControlRequestKind::BrokerProbe {
                 return false;
             }
-        }
+            Err(ControlFailure::Failed)
+        } else {
+            Ok(answer)
+        };
         pending
             .remove(&corr)
-            .is_some_and(|waiting| waiting.answer.send(answer).is_ok())
+            .is_some_and(|waiting| waiting.answer.send(reply).is_ok())
     }
 
     /// How many requests are waiting for an answer.
@@ -793,15 +872,16 @@ impl ScopeRevocation {
     ///
     /// Right after a daemon restart a configured owner's scopes all read as
     /// `not_live` until that owner syncs again. Only that answer starts the
-    /// retry wait. Once started, unanswered and `unavailable` probes also
-    /// keep the wait going. The pause doubles from 100 ms up to 1 s, until
+    /// retry wait. Once started, a sent probe that timed out on a live channel
+    /// or received a well-formed `unavailable` error also keeps the wait going.
+    /// The pause doubles from 100 ms up to 1 s, until
     /// `deadline` or [`BROKER_RESYNC_WAIT_LIMIT`] after this call began,
     /// whichever comes first. When the next pause would leave less than
     /// [`BROKER_RESYNC_FINAL_PROBE`] before that end, one last question is
     /// asked that long before it instead; if even that cannot fit, the call
     /// waits out the end and refuses. No question starts at or after the end,
-    /// and each waits only for what remains of it. Other replies settle the
-    /// call at once; only a fresh exact live answer can authorize a read.
+    /// and each waits only for what remains of it. Other failures and replies
+    /// settle the call at once; only a fresh exact live answer can authorize a read.
     pub(crate) async fn describe_broker_scope(
         &self,
         key: &ScopeKey,
@@ -826,26 +906,37 @@ impl ScopeRevocation {
             if budget.is_zero() {
                 return None;
             }
-            let reply = self.control.request_connected(&request, budget).await;
-            let answer = DescribeAnswer::from_control(reply.clone());
-            match (&reply, &answer) {
-                (
-                    _,
-                    Some(DescribeAnswer {
-                        status: ScopeStatus::NotLive,
-                        owner_synced: false,
-                        owner_configured: true,
-                        ..
-                    }),
-                ) => awaiting_sync = true,
-                (None, _) if awaiting_sync => {}
-                (Some(ControlAnswer::Error(body)), _)
-                    if awaiting_sync
-                        && serde_json::from_value::<subc_protocol::ErrorBody>(body.clone())
-                            .is_ok_and(|error| error.code == "unavailable") => {}
-                _ => {
-                    self.fence_broker_answer(key, answer.as_ref());
-                    return live_stamp(reply, key, crate::wall_clock_ms());
+            match self
+                .control
+                .request_connected_with_kind(&request, budget, ControlRequestKind::BrokerProbe)
+                .await
+            {
+                Err(ControlFailure::Unanswered) if awaiting_sync => {}
+                Err(_) => return None,
+                Ok(ControlAnswer::Error(body)) => {
+                    if !awaiting_sync
+                        || !serde_json::from_value::<subc_protocol::ErrorBody>(body)
+                            .is_ok_and(|error| error.code == "unavailable")
+                    {
+                        return None;
+                    }
+                }
+                Ok(reply @ ControlAnswer::Response(_)) => {
+                    let answer = DescribeAnswer::from_control(Some(reply.clone()));
+                    if matches!(
+                        answer,
+                        Some(DescribeAnswer {
+                            status: ScopeStatus::NotLive,
+                            owner_synced: false,
+                            owner_configured: true,
+                            ..
+                        })
+                    ) {
+                        awaiting_sync = true;
+                    } else {
+                        self.fence_broker_answer(key, answer.as_ref());
+                        return live_stamp(Some(reply), key, crate::wall_clock_ms());
+                    }
                 }
             }
             // An epoch may have advanced during the probe; don't start
@@ -1376,6 +1467,10 @@ mod tests {
         assert!(!requests.deliver(
             question.header.corr + 1,
             ControlAnswer::Response(Value::Null)
+        ));
+        assert!(!requests.deliver(
+            question.header.corr,
+            ControlAnswer::Response(serde_json::json!({"op":"claim.mint"}))
         ));
         assert!(requests.deliver(
             question.header.corr,
