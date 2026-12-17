@@ -1714,6 +1714,31 @@ impl CallRecords {
         Lookup::Unknown
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn mutate_retained_picture_text_for_test(
+        &self,
+        principal: &str,
+        call_key: &str,
+        mutate: impl FnOnce(&mut Frame, &mut usize),
+    ) {
+        let mut inner = self.lock();
+        let entry = inner
+            .entries
+            .get_mut(&(principal.into(), call_key.into()))
+            .expect("settled keyed read");
+        let reply = entry.reply.as_mut().expect("retained reply");
+        let len = reply
+            .picture_text_original_len
+            .as_mut()
+            .expect("settled picture text length");
+        let frame = Arc::make_mut(&mut reply.frame);
+        mutate(frame, len);
+        let size = frame.body.len();
+        frame.header.len = size.try_into().unwrap();
+        let previous = std::mem::replace(&mut entry.reply_bytes, size);
+        inner.cached_bytes = inner.cached_bytes - previous + size;
+    }
+
     /// The call `call_key` raised by exactly `carrier`, for a scope owner's
     /// withdraw: [`Lookup::Own`] with the carrier's record, or
     /// [`Lookup::Unknown`]. Never matched by key alone, so a key another
@@ -1792,6 +1817,36 @@ mod tests {
             Begin::Execute(ticket) => ticket,
             other => panic!("expected to execute, got {other:?}"),
         }
+    }
+
+    fn assert_cache_body_size(bytes: usize, retained: bool) {
+        let records = CallRecords::in_memory();
+        let key = "cache-boundary";
+        let ticket = executed(records.begin("direct", key, "c", 1));
+        // The resend cache has a separate bound from the tool-result encoder.
+        let mut frame = reply(json!({"outcome":"completed"}));
+        frame.body.resize(bytes, b' ');
+        frame.header.len = bytes.try_into().unwrap();
+        records.settle(ticket, Settlement::from_reply(&frame, ran()), 2);
+        let Lookup::Own(snapshot) = records.lookup("direct", key) else {
+            panic!("expected a settled record");
+        };
+        assert_eq!(snapshot.state, CallState::Replied);
+        assert_eq!(withdraw_answer(&snapshot)["result_retained"], retained);
+        assert_eq!(snapshot.reply.is_some(), retained);
+        if let Some(reply) = snapshot.reply {
+            assert!(reply.readdressed(frame.header.ver, 1, 1, 8).body == frame.body);
+        }
+    }
+
+    #[test]
+    fn cache_body_size_at_the_limit_is_retained() {
+        assert_cache_body_size(4_194_304, true);
+    }
+
+    #[test]
+    fn cache_body_size_one_byte_over_the_limit_is_not_retained() {
+        assert_cache_body_size(4_194_305, false);
     }
 
     #[derive(Clone, Default)]

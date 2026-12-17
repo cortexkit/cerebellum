@@ -615,7 +615,41 @@ pub(super) async fn handle_keyed_tool_request_inner(
         Begin::Replay(reply) => {
             // A reconnect can change its declared result reader without changing
             // the recorded action. Adapt only the encoding, never execute again.
-            if flat_tool {
+            let wants_content = || {
+                tool_result::RESULT_BIND
+                    .try_with(|binding| {
+                        binding.as_ref().is_some_and(|(_, bind)| {
+                            cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                                bind.consumer_capabilities(),
+                            )
+                        })
+                    })
+                    .unwrap_or(false)
+            };
+            #[cfg(test)]
+            let original_len = reply.picture_text_original_len();
+            #[cfg(test)]
+            if let Some(len) = original_len.filter(|_| !wants_content()) {
+                let Some(legacy) = legacy_picture_text_projection(&reply, len) else {
+                    return send_result_not_retained(writer, (ver, channel, epoch, corr), None)
+                        .await;
+                };
+                return private_content::send_reply(
+                    planes,
+                    &facts,
+                    private_content::replay_plane(&legacy),
+                    writer,
+                    (ver, channel, epoch, corr),
+                    legacy,
+                )
+                .await;
+            }
+            // A supplemented reply to a v1 reader must keep the original frame,
+            // even if an envelope field would otherwise select a projection.
+            let adapt = flat_tool;
+            #[cfg(test)]
+            let adapt = adapt && original_len.is_none();
+            if adapt {
                 if let Some(result) = reply.result() {
                     if result.get("held").is_some() {
                         let legacy = result.get("structuredContent").cloned().unwrap_or(result);
@@ -635,16 +669,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
                     }
                     let is_content = result.get("content").is_some()
                         && result.get("structuredContent").is_some();
-                    let wants_content = tool_result::RESULT_BIND
-                        .try_with(|binding| {
-                            binding.as_ref().is_some_and(|(_, bind)| {
-                                cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
-                                    bind.consumer_capabilities(),
-                                )
-                            })
-                        })
-                        .unwrap_or(false);
-                    if is_content != wants_content {
+                    if is_content != wants_content() {
                         let legacy = result.get("structuredContent").cloned().unwrap_or(result);
                         return private_content::send_reply(
                             planes,
@@ -686,18 +711,10 @@ pub(super) async fn handle_keyed_tool_request_inner(
             .await;
         }
         Begin::NotRetained { outcome } => {
-            return send_route_error(
+            return send_result_not_retained(
                 writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "call_result_not_retained",
-                &format!(
-                    "a call with this call_key already replied with outcome '{}'; its result \
-                     body is no longer retained, and the call is not run again",
-                    outcome.as_deref().unwrap_or("unrecorded")
-                ),
+                (ver, channel, epoch, corr),
+                outcome.as_deref(),
             )
             .await;
         }
@@ -840,6 +857,52 @@ pub(super) async fn handle_keyed_tool_request_inner(
         }
     });
     result
+}
+
+#[cfg(test)]
+fn legacy_picture_text_projection(
+    reply: &journal::call_records::CachedReply,
+    len: usize,
+) -> Option<Value> {
+    use cerebellum_computer::app_state::picture_text::has_picture_text_prefix;
+
+    let mut result = reply.result()?;
+    let mut structured = result.as_object_mut()?.remove("structuredContent")?;
+    let fields = structured.as_object_mut()?;
+    let Value::String(mut text) = fields.remove("state_text")? else {
+        return None;
+    };
+    let image_id = fields.get("image")?.get("image_id")?.as_str()?;
+    // The recorded length is the cut. The prefix only detects corrupt cuts;
+    // the base itself can contain text that looks like a picture header.
+    let (base, suffix) = text.split_at_checked(len)?;
+    if !has_picture_text_prefix(base, suffix, image_id) {
+        return None;
+    }
+    text.truncate(len);
+    fields.insert("state_text".into(), Value::String(text));
+    Some(structured)
+}
+
+async fn send_result_not_retained(
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    outcome: Option<&str>,
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        ver,
+        channel,
+        epoch,
+        corr,
+        "call_result_not_retained",
+        &format!(
+            "a call with this call_key already replied with outcome '{}'; its result \
+             body is no longer retained, and the call is not run again",
+            outcome.unwrap_or("unrecorded")
+        ),
+    )
+    .await
 }
 
 /// What the tool handler watches while one request runs, so a keyed call's

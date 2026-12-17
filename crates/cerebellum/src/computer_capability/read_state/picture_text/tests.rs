@@ -8,8 +8,8 @@ use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_capability::ComputerPlane;
 use crate::computer_grants::{self, AppCode};
 use crate::journal::call_records::{
-    principal_label, Begin, CallRecords, CallState, DispatchEvidence, InMemoryCallRecordStorage,
-    Lookup, Settlement,
+    principal_label, withdraw_answer, Begin, CallRecords, CallSnapshot, CallState,
+    DispatchEvidence, InMemoryCallRecordStorage, Lookup, Settlement,
 };
 use crate::management::{ManagementPlane, TargetResolver};
 use crate::test_support::HANG_GUARD;
@@ -58,6 +58,7 @@ const CALL_KEY: &str = "picture-custody-read";
 const APP: &str = "com.example.Editor";
 const PID: u32 = 4242;
 const PICTURE_MARKER: &str = "Save copy";
+const WINDOW_TITLE: &str = "Fixture window";
 
 struct Running;
 
@@ -96,6 +97,7 @@ struct Shell {
     query_time: Duration,
     incomplete: bool,
     reread: Reread,
+    title: &'static str,
 }
 
 impl Default for Shell {
@@ -109,13 +111,14 @@ impl Default for Shell {
             query_time: Duration::ZERO,
             incomplete: false,
             reread: Reread::Shell,
+            title: WINDOW_TITLE,
         }
     }
 }
 
-fn shell() -> RawAppState {
+fn shell(title: &str) -> RawAppState {
     RawAppState {
-        roots: vec![RawElement::fixture(1, "AXWindow").titled("Fixture window")],
+        roots: vec![RawElement::fixture(1, "AXWindow").titled(title)],
         focused: None,
         unreadable_subtrees: 0,
         limits_hit: Default::default(),
@@ -130,7 +133,7 @@ impl AppStateSource for Shell {
     ) -> Result<RawAppState, AppStateReadError> {
         assert_eq!(target.pid, PID);
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let mut state = shell();
+        let mut state = shell(self.title);
         state.unreadable_subtrees = usize::from(self.incomplete);
         Ok(state)
     }
@@ -143,7 +146,7 @@ impl AppStateSource for Shell {
         _: bool,
     ) -> Result<RawAppState, ElementReadError> {
         assert_eq!(target.pid, PID);
-        let mut state = shell();
+        let mut state = shell(self.title);
         assert!(original.same_element(state.roots[0].handle.as_ref()));
         self.rereads.lock().unwrap().push(bounds.timeout);
         match self.reread {
@@ -172,7 +175,7 @@ impl AppStateSource for Shell {
             unreachable!()
         };
         assert_eq!(target, &grant);
-        assert!(original.same_element(shell().roots[0].handle.as_ref()));
+        assert!(original.same_element(shell(self.title).roots[0].handle.as_ref()));
         let mut now = self.now.lock().unwrap();
         assert!(*now < bound);
         self.observations.fetch_add(1, Ordering::Relaxed);
@@ -466,7 +469,12 @@ async fn wire_read(
         // A successful body alone is recorded as Unknown.
         assert_eq!(snapshot.state, CallState::Replied);
         let cached = snapshot.reply.unwrap();
-        assert_eq!(cached.result().unwrap(), body);
+        assert_eq!(
+            cached
+                .readdressed(frame.header.ver, CHANNEL, EPOCH, corr)
+                .body,
+            frame.body
+        );
         assert_eq!(
             cached.picture_text_original_len(),
             receipt
@@ -924,29 +932,13 @@ impl BoundaryRead {
 
     async fn exchange(&self, request: Frame) -> Frame {
         let corr = request.header.corr;
-        let _cancel = self.planes.cancellations.register((CHANNEL, EPOCH, corr));
-        let (writer, mut replies) = tokio::sync::mpsc::channel(8);
-        let handler = Box::pin(crate::tool_dispatch::handle_keyed_tool_request(
-            request,
-            &writer,
-            &self.planes,
-        ));
-        tokio::time::timeout(
-            HANG_GUARD,
-            crate::call_context::ROUTE_GUARD
-                .scope(Arc::new(self.planes.health.enter_request()), handler),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let reply = replies.try_recv().unwrap();
+        let reply = replay_exchange(&self.planes, request).await;
         assert_eq!(
             reply.header.ty,
             FrameType::Response,
             "exchange {corr}: {}",
             String::from_utf8_lossy(&reply.body)
         );
-        assert!(replies.try_recv().is_err());
         reply
     }
 
@@ -976,6 +968,424 @@ impl BoundaryRead {
         let legacy: Value = serde_json::from_slice(&legacy.body).unwrap();
         assert_eq!(legacy, body["structuredContent"]);
         assert_eq!(self.source.reads.load(Ordering::Relaxed), reads);
+    }
+}
+
+async fn replay_exchange(planes: &Planes, request: Frame) -> Frame {
+    let corr = request.header.corr;
+    let _cancel = planes.cancellations.register((CHANNEL, EPOCH, corr));
+    let (writer, mut replies) = tokio::sync::mpsc::channel(8);
+    let handler = Box::pin(crate::tool_dispatch::handle_keyed_tool_request(
+        request, &writer, planes,
+    ));
+    tokio::time::timeout(
+        HANG_GUARD,
+        crate::call_context::ROUTE_GUARD.scope(Arc::new(planes.health.enter_request()), handler),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let reply = replies.try_recv().unwrap();
+    assert!(replies.try_recv().is_err());
+    reply
+}
+
+fn withdraw_request(corr: u64) -> Frame {
+    with_boundary_body(
+        read_request(corr),
+        &json!({"name":"tool.withdraw", "arguments":{"call_key":CALL_KEY}}),
+    )
+}
+
+fn legacy_reader(planes: &Planes) {
+    let mut bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
+    bind.consumer_capabilities
+        .retain(|cap| cap != TOOL_RESULT_V1_CAPABILITY);
+    planes.routes.insert(CHANNEL, EPOCH, bind);
+}
+
+fn replay_principal(planes: &Planes) -> String {
+    let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
+    principal_label(facts.principal.as_ref())
+}
+
+fn replay_snapshot(planes: &Planes) -> CallSnapshot {
+    let Lookup::Own(snapshot) = planes.calls.lookup(&replay_principal(planes), CALL_KEY) else {
+        panic!("expected a settled keyed read");
+    };
+    assert_eq!(snapshot.state, CallState::Replied);
+    snapshot
+}
+
+fn assert_not_retained(reply: &Frame) {
+    assert_eq!(reply.header.ty, FrameType::Error);
+    let error: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(error["code"], "call_result_not_retained");
+    assert!(error.get("content").is_none());
+    assert!(error.get("structuredContent").is_none());
+}
+
+async fn assert_matched_replays(planes: &Planes, ordinary: &Value) -> Value {
+    let snapshot = replay_snapshot(planes);
+    let cached = snapshot.reply.as_ref().unwrap();
+    assert!(cached.picture_text_original_len().is_some());
+    let request = boundary_request(2, true);
+    let original = cached.readdressed(request.header.ver, CHANNEL, EPOCH, 1);
+    let resend = replay_exchange(planes, request).await;
+    assert_eq!(resend.body, original.body);
+    let mut expected_header = original.header;
+    expected_header.corr = 2;
+    assert_eq!(resend.header, expected_header);
+
+    let first = replay_exchange(planes, withdraw_request(3)).await;
+    let repeat = replay_exchange(planes, withdraw_request(4)).await;
+    assert_eq!(first.header.ty, FrameType::Response);
+    assert_eq!(repeat.header.ty, FrameType::Response);
+    assert_eq!(
+        first.body,
+        serde_json::to_vec(&withdraw_answer(&snapshot)).unwrap()
+    );
+    assert_eq!(first.body, repeat.body);
+    let answer: Value = serde_json::from_slice(&first.body).unwrap();
+    assert_eq!(answer["result_retained"], true);
+    assert_eq!(answer["result"], cached.result().unwrap());
+
+    legacy_reader(planes);
+    let legacy = replay_exchange(planes, boundary_request(5, true)).await;
+    assert_eq!(legacy.header.ty, FrameType::Response);
+    let projected: Value = serde_json::from_slice(&legacy.body).unwrap();
+    let mut expected = ordinary["structuredContent"].clone();
+    let delivered = &answer["result"]["structuredContent"];
+    // Independent reads have different image IDs and may have different
+    // handles. Keep the actual IDs but every other field from the control.
+    expected["image"]["image_id"] = delivered["image"]["image_id"].clone();
+    if let Some(handle) = delivered.get("image_handle") {
+        assert!(expected["image_handle"].is_string());
+        expected["image_handle"] = handle.clone();
+    }
+    assert_eq!(projected, expected);
+    answer
+}
+
+#[tokio::test]
+async fn picture_text_replay_preserves_direct_delivery_and_cuts_the_ordinary_base() {
+    for title in [WINDOW_TITLE, "Résumé"] {
+        let control_source = Arc::new(Shell {
+            number: None,
+            title,
+            ..Default::default()
+        });
+        let control = planes(
+            InMemoryJournalStorage::new(),
+            control_source.clone(),
+            Route::default(),
+        );
+        let ordinary = wire_read(&control, &control_source, capture(PID), Request::default()).await;
+        let base = ordinary.body["structuredContent"]["state_text"]
+            .as_str()
+            .unwrap();
+        assert!(base.contains(title));
+        assert!(base.ends_with('\n'));
+
+        let source = Arc::new(Shell {
+            title,
+            ..Default::default()
+        });
+        let audit = InMemoryJournalStorage::new();
+        let mut planes = planes(audit.clone(), source.clone(), Route::default());
+        planes.management = control.management.clone();
+        let storage = InMemoryCallRecordStorage::new();
+        planes.calls = Arc::new(CallRecords::open(
+            Box::new(storage.clone()),
+            crate::wall_clock_ms(),
+        ));
+        let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
+        read.assert_activity(&source, 1, 1, 1);
+        assert_eq!(recorded_result(&audit)["image_returned"], true);
+        let audit_before = journal_state(&audit);
+        let answer = assert_matched_replays(&planes, &ordinary.body).await;
+        let image_parts: Vec<_> = answer["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "image")
+            .collect();
+        assert_eq!(image_parts.len(), 1);
+        assert_eq!(
+            image_parts[0]["data"],
+            cerebellum_core::serde_base64::encode(&capture(PID).jpeg)
+        );
+
+        planes.calls = Arc::new(CallRecords::open(Box::new(storage), crate::wall_clock_ms()));
+        assert!(replay_snapshot(&planes).reply.is_none());
+        assert_not_retained(&replay_exchange(&planes, boundary_request(6, true)).await);
+        let withdrawn = replay_exchange(&planes, withdraw_request(7)).await;
+        assert_eq!(withdrawn.header.ty, FrameType::Response);
+        let answer: Value = serde_json::from_slice(&withdrawn.body).unwrap();
+        assert_eq!(answer["result_retained"], false);
+        assert!(answer.get("result").is_none());
+        assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+        read.assert_activity(&source, 1, 1, 1);
+        assert_eq!(journal_state(&audit), audit_before);
+    }
+}
+
+#[tokio::test]
+async fn picture_text_replay_preserves_managed_codemode_delivery() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    // Let the attended fixture grant access first. Codemode detaches rather
+    // than waiting for a new consent card.
+    boundary_read(&management, true, false, 0, BoundaryChange::None).await;
+    let (read, ordinary) = crate::codemode::CALL_DETAIL
+        .scope(RefCell::new(Some(json!({}))), async {
+            (
+                boundary_read(&management, true, true, 0, BoundaryChange::None).await,
+                boundary_read(&management, true, false, 0, BoundaryChange::None).await,
+            )
+        })
+        .await;
+    let receipt = read.receipt.get().unwrap();
+    let PictureTextDelivery::Program { handle_sha256 } = &receipt.delivery else {
+        panic!("expected the actual codemode mint");
+    };
+    let expected_hash: [u8; 32] = Sha256::digest(read.encoded_handle.as_bytes()).into();
+    assert_eq!(*handle_sha256, expected_hash);
+    read.assert_retained(Some(receipt.original_len));
+    let answer = assert_matched_replays(&read.planes, &ordinary.body()).await;
+    let structured = &answer["result"]["structuredContent"];
+    assert_eq!(structured["image_handle"], read.encoded_handle);
+    assert_eq!(structured["image"]["delivery_status"], "not_delivered");
+    assert_eq!(structured["image"]["delivery_reason"], "codemode");
+    assert!(structured["image"].get("data_b64").is_none());
+    assert!(answer["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|part| part["type"] != "image"));
+    assert_eq!(read.source.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(read.source.observations.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn picture_text_replay_cuts_a_base_without_final_lf_only_with_a_receipt() {
+    use crate::journal::call_records::{CallScope, ReplayAction, ReplayTool, ScopeIdentity};
+
+    // The shell warning ends in LF. Exercise the other separator rule by
+    // encoding a base without that ending and settling the resulting frame.
+    const BASE: &str =
+        "Fixture\nText read from picture fixture-picture (not control IDs):\nOriginal text";
+    for supplement in [true, false] {
+        let source = Arc::new(Shell::default());
+        let planes = planes(
+            InMemoryJournalStorage::new(),
+            source.clone(),
+            Route::default(),
+        );
+        let bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
+        let slot = PictureTextSlot::default();
+        let receipt = slot.receipt.clone();
+        let picture = released_picture();
+        let raw = json!({
+            "outcome":"completed", "state_text":BASE,
+            "image":{
+                "image_id":IMAGE_ID, "width_px":8, "height_px":8, "mime":"image/jpeg",
+                "data_b64":cerebellum_core::serde_base64::encode(&picture.jpeg),
+            },
+        });
+        let ordinary: Value =
+            serde_json::from_slice(&crate::tool_result::encode(raw.clone()).unwrap()).unwrap();
+        let rows = supplement.then(|| {
+            recognize(
+                PictureTextInput::from_released(&picture).unwrap(),
+                || true,
+                Some(&Passes::default()),
+                None,
+            )
+            .unwrap()
+        });
+        let encoded = crate::tool_result::RESULT_BIND
+            .scope(
+                Some(("computer_use".into(), bind.clone())),
+                PICTURE_TEXT.scope(slot, async {
+                    if let Some(rows) = rows {
+                        crate::tool_result::set_picture_text(IMAGE_ID.into(), rows);
+                    }
+                    crate::tool_result::encode(raw).unwrap()
+                }),
+            )
+            .await;
+        let frame = Frame::build(
+            FrameType::Response,
+            crate::wire::control_flags(),
+            CHANNEL,
+            EPOCH,
+            1,
+            encoded,
+        )
+        .unwrap();
+        let evidence = DispatchEvidence {
+            committed: true,
+            ..Default::default()
+        };
+        let now = crate::wall_clock_ms();
+        let Begin::Execute(ticket) = planes.calls.begin_tool(
+            &replay_principal(&planes),
+            CALL_KEY,
+            &bind.identity.conversation_key,
+            CallScope::Recorded(bind.scope.as_ref().map(ScopeIdentity::from_stamp)),
+            Default::default(),
+            now,
+            Some(ReplayTool {
+                name: Some("computer_use".into()),
+                agent: bind
+                    .agent_project_id_attested
+                    .then_some(bind.identity.agent_project_id.clone()),
+                action: ReplayAction::Plane("computer.read_state".into()),
+            }),
+        ) else {
+            panic!("expected a fresh record");
+        };
+        planes.calls.settle(
+            ticket,
+            Settlement::from_reply_with_picture_text(&frame, evidence, receipt.get()),
+            now,
+        );
+        let cached = replay_snapshot(&planes).reply.unwrap();
+        assert_eq!(
+            cached.picture_text_original_len(),
+            supplement.then_some(BASE.len())
+        );
+        if supplement {
+            let result = cached.result().unwrap();
+            let text = result["structuredContent"]["state_text"].as_str().unwrap();
+            assert!(text[BASE.len()..]
+                .starts_with("\nText read from picture fixture-picture (not control IDs):\n"));
+        }
+        legacy_reader(&planes);
+        let legacy = replay_exchange(&planes, boundary_request(2, true)).await;
+        assert_eq!(legacy.header.ty, FrameType::Response);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&legacy.body).unwrap(),
+            ordinary["structuredContent"]
+        );
+        assert_eq!(source.reads.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CorruptCut {
+    PastEnd,
+    SplitScalar,
+    BadOffset,
+    ExtraSeparator,
+    WrongImageId,
+    MissingStateText,
+    NonStringStateText,
+    MissingStructured,
+    NonObjectStructured,
+    InvalidJson,
+}
+
+impl CorruptCut {
+    fn apply(self, frame: &mut Frame, len: &mut usize) {
+        let mut result: Value = serde_json::from_slice(&frame.body).unwrap();
+        let text = result["structuredContent"]["state_text"].as_str().unwrap();
+        assert!(text[..*len].ends_with('\n'));
+        assert!(text[*len..].starts_with("Text read from picture "));
+        match self {
+            Self::PastEnd => *len = text.len() + 1,
+            Self::SplitScalar => {
+                *len += text[*len..].find('·').unwrap() + 1;
+                assert!(!text.is_char_boundary(*len));
+            }
+            Self::BadOffset => *len += 1,
+            Self::ExtraSeparator => {
+                let mut text = text.to_owned();
+                text.insert(*len, '\n');
+                result["structuredContent"]["state_text"] = json!(text);
+            }
+            Self::WrongImageId => result["structuredContent"]["image"]["image_id"] = json!("other"),
+            Self::MissingStateText => {
+                result["structuredContent"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("state_text");
+            }
+            Self::NonStringStateText => result["structuredContent"]["state_text"] = json!(0),
+            Self::MissingStructured => {
+                result.as_object_mut().unwrap().remove("structuredContent");
+            }
+            Self::NonObjectStructured => result["structuredContent"] = json!([]),
+            Self::InvalidJson => {
+                frame.body.push(b'{');
+                return;
+            }
+        }
+        if matches!(self, Self::MissingStructured | Self::NonStringStateText) {
+            // A held reply normally takes a separate projection branch. The
+            // recorded cut must be checked before that branch too.
+            result["held"] = json!({});
+        }
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(PICTURE_MARKER));
+        frame.body = serde_json::to_vec(&result).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn picture_text_replay_refuses_corrupt_recorded_cuts_without_dispatch() {
+    for corrupt in [
+        CorruptCut::PastEnd,
+        CorruptCut::SplitScalar,
+        CorruptCut::BadOffset,
+        CorruptCut::ExtraSeparator,
+        CorruptCut::WrongImageId,
+        CorruptCut::MissingStateText,
+        CorruptCut::NonStringStateText,
+        CorruptCut::MissingStructured,
+        CorruptCut::NonObjectStructured,
+        CorruptCut::InvalidJson,
+    ] {
+        let source = Arc::new(Shell::default());
+        let audit = InMemoryJournalStorage::new();
+        let planes = planes(audit.clone(), source.clone(), Route::default());
+        let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
+        let cached = replay_snapshot(&planes).reply.unwrap();
+        assert_eq!(
+            cached.picture_text_original_len(),
+            read.receipt
+                .as_ref()
+                .unwrap()
+                .get()
+                .map(|receipt| receipt.original_len)
+        );
+        drop(cached);
+        let audit_before = journal_state(&audit);
+        planes.calls.mutate_retained_picture_text_for_test(
+            &replay_principal(&planes),
+            CALL_KEY,
+            |frame, len| {
+                corrupt.apply(frame, len);
+            },
+        );
+        assert!(replay_snapshot(&planes)
+            .reply
+            .unwrap()
+            .picture_text_original_len()
+            .is_some());
+        legacy_reader(&planes);
+        let response = replay_exchange(&planes, boundary_request(2, true)).await;
+        assert_eq!(
+            response.header.ty,
+            FrameType::Error,
+            "corrupt cut: {corrupt:?}"
+        );
+        assert_not_retained(&response);
+        assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+        read.assert_activity(&source, 1, 1, 1);
+        assert_eq!(journal_state(&audit), audit_before);
     }
 }
 
@@ -1811,7 +2221,7 @@ fn expired_dispatch_and_cancellation_leave_the_ordinary_shell_retry_intact() {
                 })
         };
         let call_end = work.deadline();
-        let mut raw = shell();
+        let mut raw = shell(WINDOW_TITLE);
         assert_eq!(
             super::reread_numbered_shell(
                 &mut raw,
