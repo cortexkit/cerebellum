@@ -204,6 +204,7 @@ impl Driver {
 
     fn bind(&self, token: Token, id: &str) -> Verdict<Arc<InvocationGuard>> {
         let reach = Reach {
+            app_commands: vec![],
             apps: vec![],
             sites: vec![],
             stores: vec![token.as_str().into()],

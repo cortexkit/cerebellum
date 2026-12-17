@@ -32,6 +32,7 @@ fn live_call(session: &str) -> LiveCall {
 
 fn calendar_reach() -> Reach {
     Reach {
+        app_commands: vec![],
         apps: vec![],
         sites: vec![],
         stores: vec![Token::Calendar.as_str().into()],

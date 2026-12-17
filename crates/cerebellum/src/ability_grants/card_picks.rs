@@ -2,11 +2,13 @@
 
 use std::{collections::BTreeMap, future::Future, sync::Arc};
 
-use cerebellum_ability::{canonical::canonical_json_bytes, page::ScopeChoice, Platform, Token};
+use cerebellum_ability::{
+    app_command::AppCommand, canonical::canonical_json_bytes, page::ScopeChoice, Platform, Token,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{card_text, card_text::SectionKind, Reach};
+use super::{card_text, card_text::SectionKind, AppCommandReach, Reach};
 use crate::{
     cingulate_client::desk::DeskSession, terminal_arbiter::TerminalArbiter, AcceptedBindFacts,
     Planes,
@@ -95,6 +97,7 @@ pub enum Target {
     App(String),
     Site(String),
     Store { token: Token, id: String },
+    AppCommand(AppCommandReach),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,9 +224,15 @@ impl Sections {
             return false;
         }
         let text = section_kind.text();
+        let min = if matches!(section_kind, SectionKind::AppCommands) {
+            options.len()
+        } else {
+            0
+        };
         let (key, kind) = match section_kind {
             SectionKind::Apps => ("apps", "ability.apps".into()),
             SectionKind::Sites => ("sites", "ability.sites".into()),
+            SectionKind::AppCommands => ("app_commands", "ability.app_commands".into()),
             SectionKind::Store(token) => {
                 let key = token.info().scope_key;
                 (key, format!("ability.store.{key}"))
@@ -233,7 +242,7 @@ impl Sections {
             key,
             kind,
             label: text.label,
-            min: 0,
+            min,
             max: options.len(),
             options,
             item_noun: text.item_noun,
@@ -348,6 +357,29 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 "choice_id_collision",
             ));
         }
+    }
+    let mut commands = Vec::new();
+    for declaration in &reach.app_commands {
+        let Some(command) = AppCommand::ALL
+            .into_iter()
+            .find(|&command| platform == Platform::MacOs && declaration.matches(command))
+        else {
+            return Err(PickError::NothingToPick);
+        };
+        let label = match command {
+            AppCommand::MailCreateDraft => "Create a draft email in Mail",
+            AppCommand::MailSend => "Send an email in Mail",
+        };
+        commands.push((
+            PickOption {
+                id: command.spec().command.into(),
+                label: label.into(),
+            },
+            Target::AppCommand(declaration.clone()),
+        ));
+    }
+    if !sections.add(SectionKind::AppCommands, commands.into_iter()) {
+        return Err(PickError::NothingToPick);
     }
     sections.finish()
 }

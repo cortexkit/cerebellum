@@ -122,6 +122,7 @@ fn guard_until(pick: AppReach, deadline: Option<tokio::time::Instant>) -> Arc<In
         agent_id: desk::GRANTEE.into(),
         ability: "@fixture/reach".into(),
         reach: Reach {
+            app_commands: vec![],
             apps: vec![pick.clone()],
             sites: vec![],
             stores: vec![],

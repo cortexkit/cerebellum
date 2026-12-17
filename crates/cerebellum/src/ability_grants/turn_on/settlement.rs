@@ -63,6 +63,16 @@ pub fn map_picks(
         sites: Vec::new(),
         stores: BTreeMap::new(),
     };
+    // A settings request may omit optional sections, but not a section that
+    // requires every command. A row records the whole current command reach.
+    if offer
+        .card_picks
+        .sections
+        .iter()
+        .any(|section| section.min > 0 && !selections.contains_key(section.key))
+    {
+        return Err(Settlement::NotOffered);
+    }
     let mut any = false;
     for (key, ids) in selections {
         let section = offer
@@ -83,6 +93,7 @@ pub fn map_picks(
             match offer.target(key, id).ok_or(Settlement::NotOffered)? {
                 Target::App(title) => picks.apps.push(title.clone()),
                 Target::Site(origin) => picks.sites.push(origin.clone()),
+                Target::AppCommand(_) => {}
                 Target::Store { token, id } => {
                     let ids = picks.stores.entry(token.as_str().into()).or_default();
                     ids.push(id.clone());
