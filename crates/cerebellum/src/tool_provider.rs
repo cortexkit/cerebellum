@@ -53,13 +53,13 @@ fn definitions_for_planes(_planes: &Planes, browser_admitted: bool) -> Vec<Catal
     } else {
         Vec::new()
     };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     let computer_names = _planes
         .computer_admitted
         .iter()
         .cloned()
         .collect::<Vec<_>>();
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let computer_names = Vec::new();
     definitions(&browser_names, &computer_names)
 }
@@ -610,6 +610,75 @@ pub(crate) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_catalog_and_call_check_follow_the_reviewed_manifest() {
+        let mut context = default_computer_context();
+        context.inputs.release_signing_topology_revision = Some("fixture-signing-topology".into());
+        context.inputs.linux = computer::platform::LinuxReleaseInputs {
+            app_identity: Some("fixture-identity".into()),
+            semantic: Some("fixture-semantic".into()),
+            ..Default::default()
+        };
+        let mut planes = Planes::with_browser_config_journaling(
+            Arc::new(HealthState::new()),
+            None,
+            JournalPersistence::Isolated,
+        );
+        let mut call = json!({"name":"computer_use", "arguments":{"action":"list_apps"}});
+        for reviewed in [true, false] {
+            if !reviewed {
+                context.inputs.linux.semantic = None;
+            }
+            planes.computer_admitted = Arc::new(
+                computer_release_evidence(&context)
+                    .advertised_capabilities
+                    .into_iter()
+                    .collect(),
+            );
+            let manifest = build_manifest_with_computer_plane("cerebellum", &context);
+            let subc_protocol::manifest::ProviderRole::ToolProvider { tools, .. } =
+                &manifest.provides[0]
+            else {
+                panic!("missing tool provider");
+            };
+            let declared = tools.iter().find(|tool| tool.name == "computer_use");
+            let reply = catalog(&Map::new(), || catalog_tools(&planes)).unwrap();
+            let listed = reply["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "computer_use");
+            if reviewed {
+                let schema = &declared
+                    .expect("semantic review admits computer_use")
+                    .schema;
+                let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+                assert!(actions.contains(&json!("list_apps")));
+                assert!(actions.contains(&json!("read_state")));
+                assert!(!actions.contains(&json!("type")));
+                assert_eq!(
+                    &listed.expect("missing from tool.catalog")["input_schema"],
+                    schema
+                );
+                check_tool_call(call.as_object().unwrap(), &planes).unwrap();
+                call["schema_pin"] =
+                    json!(
+                        SchemaPin::new("computer_use", schema_digest(schema).unwrap(), 1)
+                            .encode()
+                            .unwrap()
+                    );
+                check_tool_call(call.as_object().unwrap(), &planes).unwrap();
+            } else {
+                assert!(declared.is_none() && listed.is_none());
+                assert!(planes.computer_admitted.is_empty());
+                // The old pin cannot re-enable a tool omitted by the new build.
+                let error = check_tool_call(call.as_object().unwrap(), &planes).unwrap_err();
+                assert_eq!(error.code, errors::TOOL_DISABLED);
+            }
+        }
+    }
 
     // SHA-256 of each approved Markdown part: main, codemode, then classify.
     const APPROVED_GUIDE_HASHES: [(&str, [&str; 3]); 2] = [

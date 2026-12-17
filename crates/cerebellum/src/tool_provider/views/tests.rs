@@ -119,6 +119,7 @@ fn every_published_pin_recomputes_from_its_stored_tool() {
     kept.extend(
         serde_json::from_str::<BTreeMap<String, Value>>(BROWSER_REGIONS_PUBLISHED).unwrap(),
     );
+    kept.extend(serde_json::from_str::<BTreeMap<String, Value>>(LINUX_DESKTOP_PUBLISHED).unwrap());
     for (pin, entry) in &kept {
         let tool: ViewTool = serde_json::from_value(entry["tool"].clone()).unwrap();
         assert_eq!(tool.name, SchemaPin::parse(pin).unwrap().tool, "{pin}");
@@ -202,6 +203,7 @@ fn retained_views_use_the_new_catalog_at_the_next_revision() {
         BROWSER_FILTERED_WAIT_PUBLISHED,
         BROWSER_KEYS_PUBLISHED,
         BROWSER_REGIONS_PUBLISHED,
+        LINUX_DESKTOP_PUBLISHED,
     ] {
         let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
         for (pin, entry) in kept {
@@ -426,7 +428,7 @@ fn row_badges_fit_short_slots_at_phone_width() {
 #[test]
 fn views_validate_requests_and_answer_only_requested_pins() {
     let pins = published().into_keys().collect::<Vec<_>>();
-    assert_eq!(pins.len(), 7);
+    assert_eq!(pins.len(), 8);
     let request = cortexkit_role_tool_provider::views::ViewsRequest::new(vec![
         pins[0].clone(),
         pins[0].clone(),
@@ -455,6 +457,44 @@ fn views_validate_requests_and_answer_only_requested_pins() {
         let error = super::answer(args.as_object().unwrap()).unwrap_err();
         assert_eq!(error.code, "invalid_request");
         assert_eq!(error.detail.unwrap()["field"], field);
+    }
+}
+
+#[test]
+fn linux_desktop_view_matches_the_release_actions() {
+    assert_eq!(
+        manifest::sha256_hex(LINUX_DESKTOP_PUBLISHED.as_bytes()),
+        "c86e2d8b47e012d46397db1f94d1752c852ed50ad68bf8d37229ba2f8ee83c45"
+    );
+    let entries: BTreeMap<String, Value> = serde_json::from_str(LINUX_DESKTOP_PUBLISHED).unwrap();
+    assert_eq!(entries.len(), 1);
+    let (pin, entry) = entries.first_key_value().unwrap();
+    let schema = &entry["tool"]["input_schema"];
+    let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+    assert_eq!(actions.len(), 12);
+    assert!(!actions.contains(&json!("press_point")));
+    assert!(actions.contains(&json!("takeover_click")));
+    assert!(published()[pin].check_pin(pin).unwrap());
+    #[cfg(target_os = "linux")]
+    {
+        let mut context = default_computer_context();
+        context.inputs.release_signing_topology_revision = Some("fixture-signing-topology".into());
+        context.inputs.attendance_contract_owner = Some("fixture-owner".into());
+        context.inputs.attendance_contract_revision = Some("fixture-contract".into());
+        context.inputs.linux = computer::platform::LinuxReleaseInputs {
+            app_identity: Some("fixture-identity".into()),
+            semantic: Some("fixture-semantic".into()),
+            launch: Some("fixture-launch".into()),
+            x11_capture: Some("fixture-capture".into()),
+            x11_fronting: Some("fixture-fronting".into()),
+            x11_takeover: Some("fixture-takeover".into()),
+        };
+        let admitted = computer_release_evidence(&context).advertised_capabilities;
+        let tool = flat_tools::computer_tool(&admitted).unwrap();
+        assert_eq!(
+            cortexkit_role_tool_provider::catalog::structural_schema(&tool.schema),
+            *schema
+        );
     }
 }
 
