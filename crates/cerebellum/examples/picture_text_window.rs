@@ -173,7 +173,9 @@ mod platform {
     /// Titled, closable, miniaturizable, full-size content view.
     const STYLE: u64 = 1 | 2 | 4 | (1 << 15);
     const BUFFERED: u64 = 2;
-    const TITLE_HIDDEN: i64 = 1;
+    /// `NSFloatingWindowLevel`.
+const FLOATING_WINDOW_LEVEL: i64 = 3;
+const TITLE_HIDDEN: i64 = 1;
     const UTF8: u64 = 4;
     // NSEventType values for the inputs that count.
     const LEFT_DOWN: u64 = 1;
@@ -457,8 +459,16 @@ mod platform {
                     .unwrap_or_else(|p| p.into_inner())
                     .push((view as usize, *mode));
                 send!(ActId, window, "setContentView:", view);
-                // Order the window in without activating the app or making
-                // the window key, so the person's front app keeps the keyboard.
+                // Float above the person's ordinary windows so a covered-window
+                // refusal can't hide the picture under test. Order the window in
+                // without activating the app or making the window key, so the
+                // person's front app keeps the keyboard.
+                send!(
+                    unsafe extern "C" fn(Id, Sel, i64),
+                    window,
+                    "setLevel:",
+                    FLOATING_WINDOW_LEVEL
+                );
                 send!(ActId, window, "orderFront:", std::ptr::null_mut());
                 let number: i64 =
                     send!(unsafe extern "C" fn(Id, Sel) -> i64, window, "windowNumber");
