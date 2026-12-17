@@ -7,10 +7,14 @@ use super::{
 use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_capability::ComputerPlane;
 use crate::computer_grants::{self, AppCode};
-use crate::journal::call_records::{principal_label, CallState, Lookup};
+use crate::journal::call_records::{
+    principal_label, CallRecords, CallState, InMemoryCallRecordStorage, Lookup,
+};
 use crate::management::{ManagementPlane, TargetResolver};
 use crate::test_support::HANG_GUARD;
-use crate::tool_result::{PictureTextSlot, PICTURE_TEXT_TEST};
+use crate::tool_result::{
+    PictureTextDelivery, PictureTextReceipt, PictureTextSlot, PICTURE_TEXT_TEST,
+};
 use crate::{
     AcceptedBindFacts, CancelHandle, JournalPersistence, PlaneJournalStorage, Planes,
     TerminalArbiter, TerminalCause,
@@ -38,6 +42,7 @@ use cerebellum_core::journal::{
 };
 use cortexkit_role_tool_provider::{result, TOOL_RESULT_V1_CAPABILITY};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +55,7 @@ const EPOCH: u32 = 1;
 const CALL_KEY: &str = "picture-custody-read";
 const APP: &str = "com.example.Editor";
 const PID: u32 = 4242;
+const PICTURE_MARKER: &str = "Save copy";
 
 struct Running;
 
@@ -81,6 +87,7 @@ enum Reread {
 
 struct Shell {
     now: Mutex<Instant>,
+    reads: AtomicUsize,
     observations: AtomicUsize,
     rereads: Mutex<Vec<Duration>>,
     number: Option<u32>,
@@ -93,6 +100,7 @@ impl Default for Shell {
     fn default() -> Self {
         Self {
             now: Mutex::new(Instant::now()),
+            reads: AtomicUsize::new(0),
             observations: AtomicUsize::new(0),
             rereads: Mutex::default(),
             number: Some(42),
@@ -119,6 +127,7 @@ impl AppStateSource for Shell {
         _: ReadBounds,
     ) -> Result<RawAppState, AppStateReadError> {
         assert_eq!(target.pid, PID);
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let mut state = shell();
         state.unreadable_subtrees = usize::from(self.incomplete);
         Ok(state)
@@ -235,7 +244,13 @@ fn planes(storage: InMemoryJournalStorage, source: Arc<Shell>, route: Route) -> 
     computer.session_lock_for_test = Some(Some(false));
     assert!(!computer.uses_linux_semantics());
     planes.computer = Ok(Arc::new(computer));
-    planes.computer_admitted = Arc::new(["computer.read_state".to_owned()].into());
+    planes.computer_admitted = Arc::new(
+        [
+            "computer.read_state".to_owned(),
+            "computer.press_element".to_owned(),
+        ]
+        .into(),
+    );
     let mut capabilities = vec!["elicitation".into()];
     if !route.legacy_reader {
         capabilities.push(TOOL_RESULT_V1_CAPABILITY.into());
@@ -302,6 +317,7 @@ struct Request {
     scoped: bool,
     view: Value,
     expired_dispatch: bool,
+    record_display: bool,
 }
 
 impl Default for Request {
@@ -312,6 +328,7 @@ impl Default for Request {
             scoped: true,
             view: json!({"include_image": true}),
             expired_dispatch: false,
+            record_display: false,
         }
     }
 }
@@ -336,6 +353,13 @@ async fn wire_read(
     if options.keyed {
         body["call_key"] = json!(CALL_KEY);
     }
+    if options.record_display {
+        let names = planes.computer_admitted.iter().cloned().collect::<Vec<_>>();
+        let tool = crate::flat_tools::computer_tool(&names).unwrap();
+        let digest = cortexkit_role_tool_provider::catalog::schema_digest(&tool.schema).unwrap();
+        let pin = cortexkit_role_tool_provider::call::SchemaPin::new(tool.name, digest, 1);
+        body["schema_pin"] = json!(pin.encode().unwrap());
+    }
     let request = Frame::build(
         FrameType::Request,
         crate::wire::control_flags(),
@@ -348,7 +372,14 @@ async fn wire_read(
     let delays = Arc::new(Mutex::new(Vec::new()));
     let fixture = worker_test(source, &delays, Some(capture));
     let recorder = fixture.job.recorder.clone();
+    let timing = options.record_display.then(|| {
+        let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
+        planes.routes.display.arm(&request, &facts).unwrap()
+    });
+    let slot = options.scoped.then(PictureTextSlot::default);
+    let receipt = slot.as_ref().map(|slot| slot.receipt.clone());
     let serve = async {
+        crate::tool_display::started();
         let handler = Box::pin(crate::tool_dispatch::handle_keyed_tool_request(
             request, &writer, planes,
         ));
@@ -362,19 +393,21 @@ async fn wire_read(
     };
     let call = crate::call_context::ROUTE_GUARD.scope(
         Arc::new(planes.health.enter_request()),
-        PICTURE_TEXT_TEST.scope(fixture, async {
-            if options.scoped {
-                PICTURE_TEXT
-                    .scope(PictureTextSlot::default(), async {
-                        serve.await.unwrap();
-                        supplement_id()
-                    })
-                    .await
-            } else {
-                serve.await.unwrap();
-                None
-            }
-        }),
+        crate::tool_display::ACTIVE.scope(
+            timing,
+            PICTURE_TEXT_TEST.scope(fixture, async {
+                if let Some(slot) = slot {
+                    PICTURE_TEXT
+                        .scope(slot, async {
+                            serve.await.unwrap();
+                            PICTURE_TEXT.with(|slot| assert!(slot.supplement.borrow().is_none()));
+                        })
+                        .await
+                } else {
+                    serve.await.unwrap();
+                }
+            }),
+        ),
     );
     let cards = planes.consent_test.as_ref().unwrap();
     let answer_and_receive = async {
@@ -389,7 +422,7 @@ async fn wire_read(
             }
         }
     };
-    let (supplement_id, frame) =
+    let ((), frame) =
         tokio::time::timeout(HANG_GUARD, async { tokio::join!(call, answer_and_receive) })
             .await
             .unwrap();
@@ -401,6 +434,13 @@ async fn wire_read(
         String::from_utf8_lossy(&frame.body)
     );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    let supplement_id = match receipt.as_ref().and_then(|cell| cell.get()) {
+        Some(receipt) => Some(check_delivered_supplement(&body, receipt)),
+        None => {
+            assert!(!body.to_string().contains(PICTURE_MARKER));
+            None
+        }
+    };
     let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
     if !options.legacy_tool
         && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
@@ -422,6 +462,15 @@ async fn wire_read(
         assert_eq!(snapshot.state, CallState::Replied);
         assert_eq!(snapshot.reply.unwrap().result().unwrap(), body);
     }
+    if options.record_display {
+        drop(writer);
+        let (egress, queue) = tokio::sync::mpsc::channel(1);
+        egress.send(frame).await.unwrap();
+        drop(egress);
+        crate::egress::drain_writer(tokio::io::sink(), queue, planes.egress_deadlines.clone())
+            .await
+            .unwrap();
+    }
     let delays = delays.lock().unwrap().clone();
     Read {
         body,
@@ -430,6 +479,38 @@ async fn wire_read(
         supplement_id,
         delays,
     }
+}
+
+fn check_delivered_supplement(body: &Value, receipt: &PictureTextReceipt) -> String {
+    let structured = &body["structuredContent"];
+    let image_id = structured["image"]["image_id"].as_str().unwrap();
+    let state_text = structured["state_text"].as_str().unwrap();
+    let (base, suffix) = state_text.split_at(receipt.original_len);
+    let separator = if base.ends_with('\n') { "" } else { "\n" };
+    assert_eq!(suffix, format!("{separator}Text read from picture {image_id} (not control IDs):\nr1 · “{PICTURE_MARKER}” · text\nSome picture text was omitted.\n"));
+    assert_eq!(body["content"][0]["type"], "text");
+    assert_eq!(body["content"][0]["text"], state_text);
+    assert_eq!(receipt.image_id, image_id);
+    let hash: [u8; 32] = Sha256::digest(state_text.as_bytes()).into();
+    assert_eq!(receipt.state_text_sha256, hash);
+    let PictureTextDelivery::Direct {
+        part_id,
+        data_sha256,
+    } = &receipt.delivery
+    else {
+        panic!("the keyed read delivers a direct image");
+    };
+    let picture = body["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "image")
+        .unwrap();
+    assert_eq!(picture["id"], image_id);
+    assert_eq!(part_id, image_id);
+    let hash: [u8; 32] = Sha256::digest(picture["data"].as_str().unwrap().as_bytes()).into();
+    assert_eq!(*data_sha256, hash);
+    image_id.to_owned()
 }
 
 fn worker_test(
@@ -481,8 +562,11 @@ fn recorded_result(storage: &InMemoryJournalStorage) -> Value {
     let bytes = cerebellum_core::serde_base64::decode(entry["bytes"].as_str().unwrap()).unwrap();
     let row: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(row["phase"], "finalized");
+    assert!(!row.to_string().contains(PICTURE_MARKER));
     let completed: Vec<u8> = serde_json::from_value(row["completed_result"].clone()).unwrap();
-    serde_json::from_slice(&completed).unwrap()
+    let completed: Value = serde_json::from_slice(&completed).unwrap();
+    assert!(!completed.to_string().contains(PICTURE_MARKER));
+    completed
 }
 
 #[tokio::test]
@@ -502,7 +586,12 @@ async fn admitted_capture(keyed: bool) {
         ..Default::default()
     });
     let storage = InMemoryJournalStorage::new();
-    let planes = planes(storage.clone(), source.clone(), Route::default());
+    let mut planes = planes(storage.clone(), source.clone(), Route::default());
+    let calls = InMemoryCallRecordStorage::new();
+    planes.calls = Arc::new(CallRecords::open(
+        Box::new(calls.clone()),
+        crate::wall_clock_ms(),
+    ));
     let synthetic = capture(PID);
     let jpeg = cerebellum_core::serde_base64::encode(&synthetic.jpeg);
     let read = wire_read(
@@ -511,6 +600,7 @@ async fn admitted_capture(keyed: bool) {
         synthetic,
         Request {
             keyed,
+            record_display: keyed,
             ..Default::default()
         },
     )
@@ -548,6 +638,89 @@ async fn admitted_capture(keyed: bool) {
     let result = recorded_result(&storage);
     assert_eq!(result["image_returned"], true);
     assert_eq!(result["image_decision"], "unknown");
+    if keyed {
+        let call_records = String::from_utf8(calls.contents().unwrap()).unwrap();
+        assert!(call_records.contains(CALL_KEY));
+        assert!(!call_records.contains(PICTURE_MARKER));
+        {
+            let writes = planes.routes.display.recorded();
+            assert_eq!(writes.len(), 1);
+            let write = &writes[0];
+            assert_eq!(write.call_key, CALL_KEY);
+            assert_eq!(write.body["plane"], "computer");
+            assert_eq!(write.body["action"], "read_state");
+            assert_eq!(write.body["outcome"], "success");
+            assert!(!serde_json::to_string(write)
+                .unwrap()
+                .contains(PICTURE_MARKER));
+        }
+        refuse_picture_ordinals(&planes, &source, conversation, &storage).await;
+    }
+}
+
+async fn refuse_picture_ordinals(
+    planes: &Planes,
+    source: &Shell,
+    conversation: &str,
+    storage: &InMemoryJournalStorage,
+) {
+    use cerebellum_computer::app_state::session::ElementResolution;
+
+    let TargetResolution::Resolved(grant) = Running.resolve(APP) else {
+        unreachable!();
+    };
+    let sessions = planes.management.app_state_sessions();
+    let latest = sessions.latest(conversation, &grant).unwrap();
+    let window = latest.roots[0].element_id.as_deref().unwrap();
+    assert!(matches!(
+        sessions.resolve(conversation, window),
+        ElementResolution::Live { .. }
+    ));
+    let audit_before = journal_state(storage);
+    let reads_before = source.reads.load(Ordering::Relaxed);
+    let rereads_before = source.rereads.lock().unwrap().clone();
+    let mut corr = 1;
+    for ordinal in ["r1", "r16", "r1 "] {
+        assert!(matches!(
+            sessions.resolve(conversation, ordinal),
+            ElementResolution::Stale
+        ));
+        for arguments in [
+            json!({"action":"read_state", "target":APP, "zoom":ordinal}),
+            json!({"action":"press_element", "element_id":ordinal}),
+        ] {
+            corr += 1;
+            let _cancellation = planes.cancellations.register((CHANNEL, EPOCH, corr));
+            let request = Frame::build(
+                FrameType::Request,
+                crate::wire::control_flags(),
+                CHANNEL,
+                EPOCH,
+                corr,
+                serde_json::to_vec(&json!({"name":"computer_use", "arguments":arguments})).unwrap(),
+            )
+            .unwrap();
+            let (writer, mut replies) = tokio::sync::mpsc::channel(8);
+            tokio::time::timeout(
+                HANG_GUARD,
+                crate::call_context::ROUTE_GUARD.scope(
+                    Arc::new(planes.health.enter_request()),
+                    crate::tool_dispatch::handle_keyed_tool_request(request, &writer, planes),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let frame = replies.try_recv().unwrap();
+            assert_eq!(frame.header.ty, FrameType::Response);
+            let body: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(body["errorCode"], "stale_element", "{arguments}: {body}");
+            assert!(replies.try_recv().is_err());
+        }
+    }
+    assert_eq!(source.reads.load(Ordering::Relaxed), reads_before);
+    assert_eq!(*source.rereads.lock().unwrap(), rereads_before);
+    assert_eq!(journal_state(storage), audit_before);
 }
 
 #[tokio::test]
@@ -1596,6 +1769,7 @@ fn assert_ordinary_picture(frame: &Frame, image_id: &str) -> Value {
     let text = body["structuredContent"]["state_text"].as_str().unwrap();
     assert!(text.contains("only an empty shell"), "{text}");
     assert!(!text.contains("Text read from picture"), "{text}");
+    assert!(!text.contains(PICTURE_MARKER));
     body
 }
 
@@ -1744,7 +1918,11 @@ async fn read_while_recognition_is_held(end: EndRead) {
         let third_image = job.recorder.timing.admitted.lock().unwrap()[2].clone();
         assert_eq!(third.header.ty, FrameType::Response);
         assert_eq!(sessions.image_window(conversation, &third_image), Some(42));
-        assert_eq!(supplement_id().as_deref(), Some(third_image.as_str()));
+        let body = serde_json::from_slice(&third.body).unwrap();
+        PICTURE_TEXT.with(|slot| {
+            assert!(slot.supplement.borrow().is_none());
+            assert_eq!(check_delivered_supplement(&body, slot.receipt.get().unwrap()), third_image);
+        });
         assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 2);
         assert_eq!(passes.calls(), (2, 1));
         assert_eq!(job.permit.available_permits(), 1);

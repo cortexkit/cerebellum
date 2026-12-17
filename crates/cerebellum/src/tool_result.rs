@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use crate::computer_capability::PictureTextWorkerTest;
 #[cfg(test)]
-use cerebellum_computer::app_state::picture_text::PictureTextRows;
+use cerebellum_computer::app_state::picture_text::{render_picture_text_suffix, PictureTextRows};
+#[cfg(test)]
+use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::sync::{Arc, OnceLock};
 
@@ -63,6 +65,7 @@ pub(crate) fn app_use_note(note: String) {
 pub(crate) struct PictureTextSlot {
     pub(crate) supplement: RefCell<Option<PictureTextSupplement>>,
     pub(crate) receipt: PictureTextReceiptCell,
+    mint: RefCell<Option<PictureTextMint>>,
 }
 
 #[cfg(test)]
@@ -93,6 +96,24 @@ pub(crate) enum PictureTextDelivery {
     Program {
         handle_sha256: [u8; 32],
     },
+}
+
+#[cfg(test)]
+struct PictureTextMint {
+    image_id: String,
+    handle: String,
+}
+
+/// Remember the picture and handle that `mint_reply` paired for this reply.
+/// A pre-existing handle field is not proof that the handle refers to this picture.
+#[cfg(test)]
+pub(crate) fn record_picture_mint(mint: Option<(&str, &str)>) {
+    let _ = PICTURE_TEXT.try_with(|slot| {
+        *slot.mint.borrow_mut() = mint.map(|(image_id, handle)| PictureTextMint {
+            image_id: image_id.to_owned(),
+            handle: handle.to_owned(),
+        });
+    });
 }
 
 #[cfg(test)]
@@ -426,6 +447,101 @@ pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
     );
 }
 
+#[cfg(test)]
+fn append_picture_text(
+    result: &mut ToolResult,
+    program: bool,
+) -> Option<(PictureTextReceiptCell, PictureTextReceipt)> {
+    let (supplement, mint, cell) = PICTURE_TEXT
+        .try_with(|slot| {
+            (
+                slot.supplement.take(),
+                slot.mint.take(),
+                Arc::clone(&slot.receipt),
+            )
+        })
+        .ok()?;
+    let PictureTextSupplement { image_id, rows } = supplement?;
+    let negotiated = RESULT_BIND
+        .try_with(|bind| {
+            bind.as_ref().is_some_and(|(tool, facts)| {
+                tool == crate::flat_tools::COMPUTER_USE
+                    && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                        facts.consumer_capabilities(),
+                    )
+            })
+        })
+        .unwrap_or(false);
+    if !negotiated || result.held.is_some() || cell.get().is_some() {
+        return None;
+    }
+    let structured = result.structured_content.as_ref()?;
+    if structured.get("outcome")?.as_str()? != "completed" {
+        return None;
+    }
+    let descriptor = structured.get("image")?.as_object()?;
+    if descriptor.get("image_id")?.as_str()? != image_id
+        || descriptor.get("delivery_status").and_then(Value::as_str) == Some("not_delivered")
+    {
+        return None;
+    }
+    let base = structured.get("state_text")?.as_str()?;
+    if base.trim().is_empty()
+        || !matches!(result.content.first(), Some(ContentPart::Text { text }) if text == base)
+    {
+        return None;
+    }
+    let suffix = render_picture_text_suffix(base, &image_id, &rows)?;
+    let original_len = base.len();
+    let mut images = result.content.iter().filter_map(|part| match part {
+        ContentPart::Image(image) => Some(image),
+        _ => None,
+    });
+    let image = images.next()?;
+    if images.next().is_some() || image.id.as_deref() != Some(&image_id) {
+        return None;
+    }
+    let delivery = if program {
+        let mint = mint?;
+        if mint.image_id != image_id
+            || structured.get("image_handle")?.as_str()? != mint.handle
+            || result::validate(result).is_err()
+        {
+            return None;
+        }
+        PictureTextDelivery::Program {
+            handle_sha256: Sha256::digest(mint.handle.as_bytes()).into(),
+        }
+    } else {
+        PictureTextDelivery::Direct {
+            part_id: image_id.clone(),
+            data_sha256: Sha256::digest(image.data.as_bytes()).into(),
+        }
+    };
+    let (structured, body) = picture_text_copies(result)?;
+    structured.push_str(&suffix);
+    body.push_str(&suffix);
+    let receipt = PictureTextReceipt {
+        original_len,
+        image_id,
+        state_text_sha256: Sha256::digest(structured.as_bytes()).into(),
+        delivery,
+    };
+    Some((cell, receipt))
+}
+
+#[cfg(test)]
+fn picture_text_copies(result: &mut ToolResult) -> Option<(&mut String, &mut String)> {
+    let Value::String(structured) = result.structured_content.as_mut()?.get_mut("state_text")?
+    else {
+        return None;
+    };
+    let ContentPart::Text { text: body } = result.content.first_mut()? else {
+        return None;
+    };
+    Some((structured, body))
+}
+
 pub(crate) fn encode_with_held(
     reply: Value,
     held: Option<result::HeldReply>,
@@ -436,13 +552,33 @@ pub(crate) fn encode_with_held(
         result.error_code = None;
         result.held = Some(held);
     }
+    let program = crate::codemode::active();
+    #[cfg(test)]
+    let picture_text = append_picture_text(&mut result, program);
     // Programs use screenshot handles and dimensions; image bytes are for the
     // model's direct view, not a JavaScript round trip through the carrier.
-    if crate::codemode::active() {
+    if program {
         strip_inline_image(&mut result, "codemode");
         result
             .content
             .retain(|part| !matches!(part, ContentPart::Image(_)));
+    }
+    #[cfg(test)]
+    if let Some((cell, receipt)) = picture_text {
+        let len = receipt.original_len;
+        if let Ok(bytes) = serde_json::to_vec(&result) {
+            if bytes.len() < result::MAX_RESULT_BYTES
+                && result::validate(&result).is_ok()
+                && cell.set(receipt).is_ok()
+            {
+                return Ok(bytes);
+            }
+        }
+        // Retry with exactly the original text before the ordinary encoder can
+        // drop an attachment. The body part stays in place during image stripping.
+        let (structured, body) = picture_text_copies(&mut result).unwrap();
+        structured.truncate(len);
+        body.truncate(len);
     }
     loop {
         let bytes = serde_json::to_vec(&result).map_err(ModuleError::Json)?;
@@ -695,6 +831,387 @@ mod tests {
 
     fn read_state_reply() -> Value {
         json!({"outcome":"ok", "state_text":"app\n  e1 button Save", "image":{"data_b64":"AA==", "mime":"image/png", "width_px":12, "height_px":8, "image_id":"image-1"}})
+    }
+
+    mod picture_delivery {
+        use super::*;
+        use cerebellum_computer::app_state::picture_text::{
+            has_picture_text_prefix, OutlinePass, Pass, PictureTextFacts, RawLine, RawLineGeometry,
+            RawRect, TextPass,
+        };
+
+        const IMAGE_ID: &str = "image-1";
+        const FAKE_HANDLE: &str = "ih0123456789abcdef0123456789abcdef";
+        const SUFFIX: &str = "\nText read from picture image-1 (not control IDs):\nr1 · “fixture picture label” · text\n";
+
+        fn read() -> Value {
+            let mut reply = read_state_reply();
+            reply["outcome"] = json!("completed");
+            reply
+        }
+
+        fn bind(v1: bool) -> crate::AcceptedBindFacts {
+            let capabilities = [cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into()];
+            crate::AcceptedBindFacts::from_bind(
+                &subc_protocol::BindIdentity::new("test", "picture-delivery"),
+                crate::session_caller_principal_for_test(),
+                None,
+                v1.then_some(&capabilities[..]),
+                &subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "cerebellum".into(),
+                },
+            )
+            .with_scope(Some(subc_protocol::scope::ScopeStamp::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                "picture-delivery-scope",
+                1,
+                subc_protocol::scope::ScopeKind::Head,
+            )))
+        }
+
+        fn seed_rows() {
+            let rows = PictureTextRows::from_facts(
+                PictureTextFacts {
+                    text: Pass::Completed(TextPass {
+                        lines: vec![RawLine {
+                            label: "fixture picture label".into(),
+                            geometry: RawLineGeometry::WindowsWords(vec![RawRect {
+                                x: 1.0,
+                                y: 1.0,
+                                width: 3.0,
+                                height: 2.0,
+                            }]),
+                        }],
+                        offered_over_cap: false,
+                        oversized_labels_skipped: 0,
+                        text_angle_deg: None,
+                    }),
+                    outlines: OutlinePass::NotRun,
+                },
+                12,
+                8,
+            );
+            set_picture_text(IMAGE_ID.into(), rows);
+        }
+
+        fn scoped<T>(
+            tool: &str,
+            facts: crate::AcceptedBindFacts,
+            program: bool,
+            run: impl FnOnce() -> T,
+        ) -> (T, PictureTextReceiptCell) {
+            let slot = PictureTextSlot::default();
+            let receipt = Arc::clone(&slot.receipt);
+            let value = RESULT_BIND.sync_scope(Some((tool.into(), facts)), || {
+                crate::codemode::CALL_DETAIL.sync_scope(
+                    RefCell::new(program.then(|| json!({"action":"read_state"}))),
+                    || PICTURE_TEXT.sync_scope(slot, run),
+                )
+            });
+            (value, receipt)
+        }
+
+        fn ordinary(reply: &Value) -> Vec<u8> {
+            PICTURE_TEXT.sync_scope(PictureTextSlot::default(), || {
+                encode(reply.clone()).unwrap()
+            })
+        }
+
+        fn isolated_planes() -> Planes {
+            Planes::with_browser_config_journaling(
+                Arc::new(cerebellum_core::health::HealthState::default()),
+                None,
+                crate::JournalPersistence::Isolated,
+            )
+        }
+
+        fn check_text_and_receipt(
+            bytes: &[u8],
+            base: &str,
+            cell: &PictureTextReceiptCell,
+        ) -> Value {
+            let delivered: Value = serde_json::from_slice(bytes).unwrap();
+            let state_text = delivered["structuredContent"]["state_text"]
+                .as_str()
+                .unwrap();
+            let suffix = if base.ends_with('\n') {
+                &SUFFIX[1..]
+            } else {
+                SUFFIX
+            };
+            assert_eq!(state_text, format!("{base}{suffix}"));
+            assert_eq!(delivered["content"][0]["text"], state_text);
+            assert!(has_picture_text_prefix(
+                base,
+                &state_text[base.len()..],
+                IMAGE_ID
+            ));
+            let receipt = cell.get().unwrap();
+            assert_eq!(receipt.original_len, base.len());
+            assert_eq!(receipt.image_id, IMAGE_ID);
+            let hash: [u8; 32] = Sha256::digest(state_text.as_bytes()).into();
+            assert_eq!(receipt.state_text_sha256, hash);
+            delivered
+        }
+
+        #[test]
+        fn direct_appends_to_the_final_body_and_commits_the_picture_once() {
+            let mut reply = read();
+            let base = "App\nOnly an empty shell. Background mode was used.\n";
+            reply["state_text"] = json!(base);
+            let expected = encode(reply.clone()).unwrap();
+            let (bytes, receipt) =
+                scoped(crate::flat_tools::COMPUTER_USE, bind(true), false, || {
+                    seed_rows();
+                    let bytes = encode(reply.clone()).unwrap();
+                    PICTURE_TEXT.with(|slot| assert!(slot.supplement.borrow().is_none()));
+                    assert_eq!(encode(reply.clone()).unwrap(), expected);
+                    seed_rows();
+                    assert_eq!(encode(reply.clone()).unwrap(), expected);
+                    bytes
+                });
+            let delivered = check_text_and_receipt(&bytes, base, &receipt);
+            let ordinary: Value = serde_json::from_slice(&expected).unwrap();
+            assert_eq!(
+                delivered["content"].as_array().unwrap()[1..],
+                ordinary["content"].as_array().unwrap()[1..]
+            );
+            assert_eq!(
+                delivered["structuredContent"]["image"],
+                ordinary["structuredContent"]["image"]
+            );
+            let PictureTextDelivery::Direct {
+                part_id,
+                data_sha256,
+            } = &receipt.get().unwrap().delivery
+            else {
+                panic!("the receipt must name the direct attachment");
+            };
+            let data = ordinary["content"][2]["data"].as_str().unwrap();
+            let hash: [u8; 32] = Sha256::digest(data.as_bytes()).into();
+            assert_eq!(part_id, ordinary["content"][2]["id"].as_str().unwrap());
+            assert_eq!(*data_sha256, hash);
+            let (next, empty) = scoped(crate::flat_tools::COMPUTER_USE, bind(true), false, || {
+                encode(reply).unwrap()
+            });
+            assert_eq!(next, expected);
+            assert!(empty.get().is_none());
+        }
+
+        #[test]
+        fn only_a_matching_scoped_mint_can_pair_program_text_with_a_picture() {
+            let planes = isolated_planes();
+            let facts = bind(true);
+            let mut reply = read();
+            let base = reply["state_text"].as_str().unwrap().to_owned();
+            reply["image_handle"] = json!(FAKE_HANDLE);
+            let (bytes, receipt) =
+                scoped(crate::flat_tools::COMPUTER_USE, facts.clone(), true, || {
+                    seed_rows();
+                    crate::image_handles::mint_reply(&planes, &facts, &mut reply);
+                    encode(reply.clone()).unwrap()
+                });
+            let delivered = check_text_and_receipt(&bytes, &base, &receipt);
+            let handle = reply["image_handle"].as_str().unwrap();
+            assert_ne!(handle, FAKE_HANDLE);
+            assert_eq!(delivered["structuredContent"]["image_handle"], handle);
+            assert_eq!(
+                delivered["structuredContent"]["image"]["delivery_status"],
+                "not_delivered"
+            );
+            assert_eq!(
+                delivered["structuredContent"]["image"]["delivery_reason"],
+                "codemode"
+            );
+            assert!(delivered["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|part| part["type"] != "image"));
+            let PictureTextDelivery::Program { handle_sha256 } = &receipt.get().unwrap().delivery
+            else {
+                panic!("the receipt must name the minted program handle");
+            };
+            let hash: [u8; 32] = Sha256::digest(handle.as_bytes()).into();
+            assert_eq!(*handle_sha256, hash);
+
+            for case in [
+                "no_mint",
+                "missing_handle",
+                "wrong_handle",
+                "wrong_minted_id",
+                "invalid_projection",
+            ] {
+                let mut reply = reply.clone();
+                let (_, empty) =
+                    scoped(crate::flat_tools::COMPUTER_USE, facts.clone(), true, || {
+                        if case == "wrong_minted_id" {
+                            reply["image"]["image_id"] = json!("other-image");
+                        }
+                        if case == "invalid_projection" {
+                            reply["image"]["width_px"] = json!(0);
+                        }
+                        if case != "no_mint" {
+                            crate::image_handles::mint_reply(&planes, &facts, &mut reply);
+                        }
+                        match case {
+                            "missing_handle" => {
+                                reply.as_object_mut().unwrap().remove("image_handle");
+                            }
+                            "wrong_handle" | "no_mint" => {
+                                reply["image_handle"] = json!(FAKE_HANDLE)
+                            }
+                            "wrong_minted_id" => reply["image"]["image_id"] = json!(IMAGE_ID),
+                            "invalid_projection" => assert_ne!(reply["image_handle"], handle),
+                            _ => unreachable!(),
+                        }
+                        let expected = ordinary(&reply);
+                        seed_rows();
+                        assert_eq!(encode(reply).unwrap(), expected, "{case}");
+                    });
+                assert!(empty.get().is_none(), "{case}");
+            }
+        }
+
+        #[test]
+        fn unavailable_picture_stop_and_projection_mismatch_keep_the_ordinary_result() {
+            for case in [
+                "image_id",
+                "body",
+                "no_room",
+                "cancelled",
+                "no_picture",
+                "omitted",
+                "invalid",
+                "empty",
+                "size_drop",
+                "size_fallback",
+                "legacy_reader",
+                "legacy_tool",
+                "other_tool",
+            ] {
+                let mut reply = read();
+                match case {
+                    "image_id" => reply["image"]["image_id"] = json!("other-image"),
+                    "body" => reply["apps"] = json!([]),
+                    "no_room" => {
+                        reply["state_text"] = json!("s"
+                            .repeat(cerebellum_computer::app_state::render::MAX_STATE_TEXT_BYTES))
+                    }
+                    "cancelled" => reply["outcome"] = json!("cancelled"),
+                    "no_picture" => {
+                        reply.as_object_mut().unwrap().remove("image");
+                    }
+                    "omitted" => reply["image"]["delivery_status"] = json!("not_delivered"),
+                    "invalid" => reply["image"]["data_b64"] = json!("%%%"),
+                    "empty" => reply["image"]["data_b64"] = json!(""),
+                    "size_drop" => {
+                        reply["image"]["data_b64"] = json!("A".repeat(result::MAX_RESULT_BYTES))
+                    }
+                    "size_fallback" => reply["extra"] = json!("x".repeat(result::MAX_RESULT_BYTES)),
+                    _ => (),
+                }
+                let tool = match case {
+                    "other_tool" => crate::flat_tools::BROWSER_USE,
+                    "legacy_tool" => "computer.read_state",
+                    _ => crate::flat_tools::COMPUTER_USE,
+                };
+                let (_, receipt) = scoped(tool, bind(case != "legacy_reader"), false, || {
+                    let expected = ordinary(&reply);
+                    seed_rows();
+                    assert!(
+                        encode(reply).unwrap() == expected,
+                        "projection changed: {case}"
+                    );
+                    PICTURE_TEXT.with(|slot| assert!(slot.supplement.borrow().is_none()));
+                });
+                assert!(receipt.get().is_none(), "{case}");
+            }
+        }
+
+        #[test]
+        fn a_held_reply_never_consumes_the_picture_budget() {
+            let reply = read();
+            let held = || result::HeldReply::new("consent");
+            let expected = encode_with_held(reply.clone(), Some(held())).unwrap();
+            let (bytes, receipt) =
+                scoped(crate::flat_tools::COMPUTER_USE, bind(true), false, || {
+                    seed_rows();
+                    encode_with_held(reply, Some(held())).unwrap()
+                });
+            assert_eq!(bytes, expected);
+            assert!(receipt.get().is_none());
+        }
+
+        #[test]
+        fn handle_max_plus_one_is_not_minted_on_either_route() {
+            let planes = isolated_planes();
+            let facts = bind(true);
+            let mut reply = read();
+            let raw = vec![0; crate::image_handles::IMAGE_HANDLE_MAX_BYTES + 1];
+            reply["image"]["data_b64"] = json!(cerebellum_core::serde_base64::encode(&raw));
+            for program in [false, true] {
+                let (bytes, receipt) = scoped(
+                    crate::flat_tools::COMPUTER_USE,
+                    facts.clone(),
+                    program,
+                    || {
+                        let mut reply = reply.clone();
+                        seed_rows();
+                        crate::image_handles::mint_reply(&planes, &facts, &mut reply);
+                        assert!(reply.get("image_handle").is_none());
+                        let expected = ordinary(&reply);
+                        let bytes = encode(reply).unwrap();
+                        assert!(
+                            bytes == expected,
+                            "oversize image changed the ordinary reply"
+                        );
+                        bytes
+                    },
+                );
+                let delivered: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    delivered["structuredContent"]["image"]["delivery_reason"],
+                    if program {
+                        "codemode"
+                    } else {
+                        "reply_size_limit"
+                    }
+                );
+                assert!(receipt.get().is_none());
+            }
+        }
+
+        #[test]
+        fn projected_wire_size_is_strictly_less_than_the_locked_limit() {
+            let mut reply = read();
+            let base = reply["state_text"].as_str().unwrap().to_owned();
+            reply["extra"] = json!("");
+            let empty_size = encode(reply.clone()).unwrap().len();
+            let escaped_suffix = serde_json::to_string(SUFFIX).unwrap().len() - 2;
+            for target in [result::MAX_RESULT_BYTES - 1, result::MAX_RESULT_BYTES] {
+                reply["extra"] = json!("x".repeat(target - empty_size - 2 * escaped_suffix));
+                let expected = encode(reply.clone()).unwrap();
+                assert_eq!(expected.len() + 2 * escaped_suffix, target);
+                let (bytes, receipt) =
+                    scoped(crate::flat_tools::COMPUTER_USE, bind(true), false, || {
+                        seed_rows();
+                        encode(reply.clone()).unwrap()
+                    });
+                if target < result::MAX_RESULT_BYTES {
+                    assert_eq!(bytes.len(), target);
+                    check_text_and_receipt(&bytes, &base, &receipt);
+                } else {
+                    assert!(bytes == expected, "only the optional suffix may be removed");
+                    assert!(receipt.get().is_none());
+                }
+                let delivered: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(delivered["content"][2]["type"], "image");
+                assert_eq!(delivered["content"][2]["data"], reply["image"]["data_b64"]);
+            }
+        }
     }
 
     #[test]
