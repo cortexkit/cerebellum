@@ -423,7 +423,8 @@ mod platform {
             send!(Act, app, "finishLaunching");
             let mut shown = Vec::new();
             for (index, mode) in args.modes.iter().enumerate() {
-                let offset = index as f64 * 40.0;
+                let slot = if args.modes == [Mode::B] { 1 } else { index };
+                let offset = slot as f64 * 40.0;
                 let allocated: Id = send!(Get, window_class, "alloc");
                 let window: Id = send!(
                     unsafe extern "C" fn(Id, Sel, Rect, u64, u64, u8) -> Id,
@@ -780,7 +781,8 @@ mod platform {
             }
             let mut shown = Vec::new();
             for (index, mode) in args.modes.iter().enumerate() {
-                let offset = index as i32 * 40;
+                let slot = if args.modes == [Mode::B] { 1 } else { index };
+                let offset = slot as i32 * 40;
                 let title = wide(mode.title());
                 // A captioned window contributes a title bar and system menu
                 // to UI Automation even when the caption text is hidden.

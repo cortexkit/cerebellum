@@ -224,40 +224,33 @@ pub fn judge_source(
     let recorded = recorded.ok_or("the module holds no source window for this picture")?;
     if recorded != expected {
         return Err(format!(
-            "picture {image_id} came from {recorded:?}, window A is {expected:?}"
+            "picture {image_id} came from {recorded:?}, not the expected window {expected:?}"
         ));
     }
     Ok(format!("picture {image_id} from {expected:?}"))
 }
 
-/// Row c: with both windows open, a read whose picture came from `front`
-/// never mentions the other window's label anywhere in the model's text.
-/// A read without a picture of `front` proves nothing and fails.
+/// Row c: the target window's picture has a recognized row for its own
+/// label. Only then can absence of the other window's label prove exclusion.
 pub fn judge_exclusion(
     facts: &ReplyFacts,
     recorded: Option<&SourceWindow>,
-    front: &SourceWindow,
+    expected: &SourceWindow,
+    required: &str,
     forbidden: &str,
 ) -> Result<String, String> {
-    let text = facts.text.as_deref().ok_or("reply has no text part")?;
-    let image_id = facts
-        .image_id
-        .as_deref()
-        .ok_or("reply returned no picture")?;
-    if recorded != Some(front) {
-        return Err(format!(
-            "picture {image_id} came from {recorded:?}, not the front window {front:?}"
-        ));
+    let source = judge_source(facts, recorded, expected)?;
+    let section = one_section(facts)?;
+    if !section.rows.iter().any(|row| row.label == required) {
+        return Err(format!("{source}: no picture-text row for {required:?}"));
     }
+    let text = facts.text.as_deref().ok_or("reply has no text part")?;
     if text.contains(forbidden) {
         return Err(format!("the text mentions {forbidden:?}"));
     }
-    let rows = picture_texts(text)
-        .iter()
-        .map(|section| section.rows.len())
-        .sum::<usize>();
     Ok(format!(
-        "picture {image_id}: {forbidden:?} absent; {rows} picture-text rows"
+        "{source}: {required:?} present among {} picture-text rows; {forbidden:?} absent",
+        section.rows.len()
     ))
 }
 
@@ -491,16 +484,47 @@ mod tests {
     }
 
     #[test]
-    fn row_c_needs_a_picture_of_the_front_window_and_no_other_label() {
+    fn row_c_needs_the_expected_picture_source_and_no_other_label() {
+        let expected = window(5);
+        let wrong_window = window(6);
         let clean = reply_facts(&reply(
             &with_rows("i7", &["r1 · “Save copy” · text"]),
             Some("i7"),
         ));
-        assert!(judge_exclusion(&clean, Some(&window(5)), &window(5), "Cancel").is_ok());
-        assert!(judge_exclusion(&clean, Some(&window(6)), &window(5), "Cancel").is_err());
-        assert!(judge_exclusion(&clean, Some(&window(5)), &window(5), "Save copy").is_err());
+        let judge =
+            |facts, recorded| judge_exclusion(facts, recorded, &expected, "Save copy", "Cancel");
+        assert!(judge(&clean, Some(&expected)).is_ok());
+        assert!(judge(&clean, Some(&wrong_window)).is_err());
+        let leaked = reply_facts(&reply(
+            &with_rows("i7", &["r1 · “Save copy” · text", "r2 · “Cancel” · text"]),
+            Some("i7"),
+        ));
+        assert!(judge(&leaked, Some(&expected)).is_err());
         let no_picture = reply_facts(&reply(BASE, None));
-        assert!(judge_exclusion(&no_picture, None, &window(5), "Cancel").is_err());
+        assert!(judge(&no_picture, None).is_err());
+    }
+
+    #[test]
+    fn row_c_refuses_exclusion_without_the_targets_recognized_row() {
+        let facts = reply_facts(&reply(BASE, Some("i7")));
+        let judge =
+            |facts| judge_exclusion(facts, Some(&window(5)), &window(5), "Cancel", "Save copy");
+        assert!(judge(&facts).is_err());
+        let other_row = reply_facts(&reply(
+            &with_rows("i7", &["r1 · “Unrelated” · text"]),
+            Some("i7"),
+        ));
+        assert!(judge(&other_row).is_err());
+        let misbound = reply_facts(&reply(
+            &with_rows("i8", &["r1 · “Cancel” · text"]),
+            Some("i7"),
+        ));
+        assert!(judge(&misbound).is_err());
+        let clean = reply_facts(&reply(
+            &with_rows("i7", &["r1 · “Cancel” · text"]),
+            Some("i7"),
+        ));
+        assert!(judge(&clean).is_ok());
     }
 
     #[test]

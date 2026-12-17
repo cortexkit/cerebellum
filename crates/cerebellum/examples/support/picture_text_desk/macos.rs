@@ -12,8 +12,6 @@ use std::time::{Duration, Instant};
 use super::checks::{unix_scratch, Refusal, SourceWindow};
 use super::protocol::{self, Counter, Mode, Ready};
 
-pub const BUNDLE_ID: &str = "dev.cortexkit.cerebellum.picture-text-test";
-const BUNDLE_NAME: &str = "PictureTextTest.app";
 const EXECUTABLE: &str = "picture_text_window";
 const SCRATCH_PARENT: &str = "/tmp/cereb-desk";
 const LAUNCH_WAIT: Duration = Duration::from_secs(15);
@@ -50,24 +48,45 @@ pub fn open_log() -> std::io::Result<(PathBuf, std::fs::File)> {
 
 /// One launch of the window program: its state folder, what it reported and
 /// the process start time the driver read for it.
+#[derive(Clone)]
 pub struct Launch {
     pub state_dir: PathBuf,
     pub ready: Ready,
     pub start: u64,
+    bundle_id: &'static str,
 }
 
 pub struct Desk {
     data: PathBuf,
-    bundle: PathBuf,
     next: Mutex<u32>,
     /// Launches not yet closed, for cleanup after an interrupt.
-    live: Mutex<Vec<(u32, u64, PathBuf)>>,
+    live: Mutex<Vec<Launch>>,
 }
 
-fn running_pids() -> Result<Vec<u32>, String> {
+struct AppBundle {
+    folder: &'static str,
+    id: &'static str,
+    name: &'static str,
+    executable: &'static str,
+}
+
+const PRIMARY: AppBundle = AppBundle {
+    folder: "PictureTextTest.app",
+    id: "dev.cortexkit.cerebellum.picture-text-test",
+    name: "Picture text test",
+    executable: EXECUTABLE,
+};
+const SECONDARY: AppBundle = AppBundle {
+    folder: "PictureTextTestB.app",
+    id: "dev.cortexkit.cerebellum.picture-text-test-b",
+    name: "Picture text test B",
+    executable: "picture_text_window_b",
+};
+
+fn running_pids(bundle_id: &str) -> Result<Vec<u32>, String> {
     Ok(cerebellum_macos::workspace_running_applications()?
         .into_iter()
-        .filter(|app| app.bundle_identifier == BUNDLE_ID)
+        .filter(|app| app.bundle_identifier == bundle_id)
         .map(|app| app.pid)
         .collect())
 }
@@ -80,12 +99,13 @@ fn start_time(pid: u32) -> Option<u64> {
 }
 
 impl Desk {
-    /// Assemble the disposable app in the scratch folder from the window
-    /// program built beside this driver. Refuses when any instance of the
-    /// test app is already running, since it could not be the driver's.
+    /// Stage separate app bundles so each target has only one window. Refuse
+    /// when either identity is already running, since it is not our launch.
     pub fn new(data: &Path) -> Result<Self, String> {
-        if !running_pids()?.is_empty() {
-            return Err("an instance of the picture-text test app is already running".into());
+        for bundle in [&PRIMARY, &SECONDARY] {
+            if !running_pids(bundle.id)?.is_empty() {
+                return Err(format!("an instance of {} is already running", bundle.name));
+            }
         }
         let program = std::env::current_exe()
             .map_err(|error| error.to_string())?
@@ -93,45 +113,24 @@ impl Desk {
         if !std::fs::symlink_metadata(&program).is_ok_and(|metadata| metadata.is_file()) {
             return Err(format!("{EXECUTABLE} must be built beside the driver"));
         }
-        let bundle = data.join(BUNDLE_NAME);
-        let macos = bundle.join("Contents/MacOS");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&macos)
-            .map_err(|error| error.to_string())?;
-        let copy = macos.join(EXECUTABLE);
-        std::fs::copy(&program, &copy).map_err(|error| error.to_string())?;
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| error.to_string())?;
-        let plist = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
-             <key>CFBundleExecutable</key><string>{EXECUTABLE}</string>\
-             <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>\
-             <key>CFBundleName</key><string>Picture text test</string>\
-             <key>CFBundlePackageType</key><string>APPL</string>\
-             <key>NSHighResolutionCapable</key><true/></dict></plist>\n"
-        );
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(bundle.join("Contents/Info.plist"))
-            .and_then(|mut file| std::io::Write::write_all(&mut file, plist.as_bytes()))
-            .map_err(|error| error.to_string())?;
+        for bundle in [&PRIMARY, &SECONDARY] {
+            stage_bundle(data, &program, bundle).map_err(|error| error.to_string())?;
+        }
         Ok(Self {
             data: data.to_owned(),
-            bundle,
             next: Mutex::new(0),
             live: Mutex::new(Vec::new()),
         })
     }
 
-    /// Launch the app in the background with `modes`, the last frontmost.
-    pub fn launch(&self, modes: &[Mode]) -> Result<Launch, String> {
-        let before = running_pids()?;
-        if !before.is_empty() {
-            return Err("a test app instance is still running".into());
+    /// Launch one window in the background, using the matching app identity.
+    pub fn launch(&self, mode: Mode) -> Result<Launch, String> {
+        let bundle = match mode {
+            Mode::B => &SECONDARY,
+            Mode::A | Mode::Blank => &PRIMARY,
+        };
+        if !running_pids(bundle.id)?.is_empty() {
+            return Err(format!("an instance of {} is still running", bundle.name));
         }
         let state_dir = {
             let mut next = self.next.lock().unwrap();
@@ -142,19 +141,14 @@ impl Desk {
             .mode(0o700)
             .create(&state_dir)
             .map_err(|error| error.to_string())?;
-        let spec = modes
-            .iter()
-            .map(|mode| mode.word())
-            .collect::<Vec<_>>()
-            .join(",");
         // -g keeps the person's front app in front; -n starts a new instance.
         let status = Command::new("/usr/bin/open")
             .args(["-g", "-n", "-F"])
-            .arg(&self.bundle)
+            .arg(self.data.join(bundle.folder))
             .arg("--args")
             .arg("--state-dir")
             .arg(&state_dir)
-            .args(["--windows", &spec])
+            .args(["--windows", mode.word()])
             .status()
             .map_err(|error| error.to_string())?;
         if !status.success() {
@@ -174,29 +168,28 @@ impl Desk {
             std::thread::sleep(POLL);
         };
         let start = start_time(ready.pid).ok_or("cannot read the app's start time")?;
-        if running_pids()? != [ready.pid] {
+        if running_pids(bundle.id)? != [ready.pid] {
             return Err(format!(
                 "pid {} is not the only running test app instance",
                 ready.pid
             ));
         }
-        if ready.windows.len() != modes.len() {
+        if ready.windows.len() != 1 || ready.window(mode).is_none() {
             return Err("the window program opened the wrong windows".into());
         }
-        self.live
-            .lock()
-            .unwrap()
-            .push((ready.pid, start, state_dir.clone()));
-        Ok(Launch {
+        let launch = Launch {
             state_dir,
             ready,
             start,
-        })
+            bundle_id: bundle.id,
+        };
+        self.live.lock().unwrap().push(launch.clone());
+        Ok(launch)
     }
 
     /// The read target naming the launched app.
-    pub fn target(&self, _: &Launch) -> Result<String, String> {
-        Ok(BUNDLE_ID.to_owned())
+    pub fn target(&self, launch: &Launch) -> Result<String, String> {
+        Ok(launch.bundle_id.to_owned())
     }
 
     /// The driver's own query of one window: the window server must list
@@ -216,6 +209,9 @@ impl Desk {
             ));
         }
         let start = start_time(launch.ready.pid).ok_or("cannot read the app's start time")?;
+        if start != launch.start {
+            return Err("the app's process identity changed".into());
+        }
         Ok(SourceWindow {
             pid: launch.ready.pid,
             start: start.to_string(),
@@ -235,23 +231,25 @@ impl Desk {
         self.live
             .lock()
             .unwrap()
-            .retain(|(pid, _, _)| *pid != launch.ready.pid);
-        close_process(launch.ready.pid, launch.start, &launch.state_dir)
+            .retain(|other| other.ready.pid != launch.ready.pid);
+        close_process(&launch)
     }
 
     /// Close every launch still open; used after an interrupt.
     pub fn close_all(&self) -> Vec<String> {
         let live = std::mem::take(&mut *self.live.lock().unwrap());
         live.into_iter()
-            .map(|(pid, start, dir)| close_process(pid, start, &dir).unwrap_or_else(|error| error))
+            .map(|launch| close_process(&launch).unwrap_or_else(|error| error))
             .collect()
     }
 
     /// Delete everything the driver created in the scratch folder.
     pub fn remove_data(&self) -> Result<(), String> {
         let next = *self.next.lock().unwrap();
-        let mut paths = vec![self.bundle.clone()];
-        paths.extend((1..=next).map(|run| self.data.join(format!("run-{run}"))));
+        let bundles = [PRIMARY.folder, SECONDARY.folder].map(|folder| self.data.join(folder));
+        let paths = bundles
+            .into_iter()
+            .chain((1..=next).map(|run| self.data.join(format!("run-{run}"))));
         for path in paths {
             match std::fs::remove_dir_all(&path) {
                 Ok(()) => {}
@@ -261,6 +259,34 @@ impl Desk {
         }
         Ok(())
     }
+}
+
+fn stage_bundle(data: &Path, program: &Path, bundle: &AppBundle) -> std::io::Result<()> {
+    let path = data.join(bundle.folder);
+    std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    let macos = path.join("Contents/MacOS");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&macos)?;
+    let copy = macos.join(bundle.executable);
+    std::fs::copy(program, &copy)?;
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o700))?;
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+         <key>CFBundleExecutable</key><string>{}</string>\
+         <key>CFBundleIdentifier</key><string>{}</string>\
+         <key>CFBundleName</key><string>{}</string>\
+         <key>CFBundlePackageType</key><string>APPL</string>\
+         <key>NSHighResolutionCapable</key><true/></dict></plist>\n",
+        bundle.executable, bundle.id, bundle.name,
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path.join("Contents/Info.plist"))?;
+    std::io::Write::write_all(&mut file, plist.as_bytes())
 }
 
 fn gone(pid: u32, start: u64) -> bool {
@@ -281,12 +307,14 @@ fn wait_gone(pid: u32, start: u64) -> bool {
     gone(pid, start)
 }
 
-fn close_process(pid: u32, start: u64, state_dir: &Path) -> Result<String, String> {
-    let _ = protocol::write_whole(state_dir, protocol::QUIT_FILE, "");
+fn close_process(launch: &Launch) -> Result<String, String> {
+    let (pid, start) = (launch.ready.pid, launch.start);
+    let _ = protocol::write_whole(&launch.state_dir, protocol::QUIT_FILE, "");
     if wait_gone(pid, start) {
         return Ok(format!("pid {pid} quit"));
     }
-    let ours = start_time(pid) == Some(start) && running_pids().is_ok_and(|pids| pids == [pid]);
+    let ours = start_time(pid) == Some(start)
+        && running_pids(launch.bundle_id).is_ok_and(|pids| pids == [pid]);
     if !ours {
         return Err(format!(
             "LEFT RUNNING: pid {pid} is no longer provably the driver's"

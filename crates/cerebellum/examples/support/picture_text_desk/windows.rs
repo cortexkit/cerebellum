@@ -13,6 +13,7 @@ use super::checks::{Refusal, SourceWindow};
 use super::protocol::{self, Counter, Mode, Ready};
 
 const EXECUTABLE: &str = "picture_text_window.exe";
+const SECOND_EXECUTABLE: &str = "picture_text_window_b.exe";
 const CLASS: &str = "CKPictureTextDeskWindow";
 const LAUNCH_WAIT: Duration = Duration::from_secs(15);
 const EXIT_WAIT: Duration = Duration::from_secs(5);
@@ -95,23 +96,26 @@ impl Desk {
         })
     }
 
-    pub fn launch(&self, modes: &[Mode]) -> Result<Launch, String> {
+    pub fn launch(&self, mode: Mode) -> Result<Launch, String> {
         let state_dir = {
             let mut next = self.next.lock().unwrap();
             *next += 1;
             self.data.join(format!("run-{}", *next))
         };
         std::fs::create_dir(&state_dir).map_err(|error| error.to_string())?;
-        let spec = modes
-            .iter()
-            .map(|mode| mode.word())
-            .collect::<Vec<_>>()
-            .join(",");
+        // The Windows identity of this unsigned program includes its filename.
+        // Different names let the two fixtures be read as separate apps.
+        let name = match mode {
+            Mode::B => SECOND_EXECUTABLE,
+            Mode::A | Mode::Blank => EXECUTABLE,
+        };
+        let program = state_dir.join(name);
+        std::fs::copy(self.data.join(EXECUTABLE), &program).map_err(|error| error.to_string())?;
         let mut child = cerebellum_windows::spawn::spawn_command(
-            Command::new(self.data.join(EXECUTABLE))
+            Command::new(program)
                 .arg("--state-dir")
                 .arg(&state_dir)
-                .args(["--windows", &spec]),
+                .args(["--windows", mode.word()]),
         )
         .map_err(|error| error.to_string())?;
         let deadline = Instant::now() + LAUNCH_WAIT;
@@ -131,7 +135,9 @@ impl Desk {
         };
         let start = match cerebellum_windows::process_start_time(child.id()) {
             cerebellum_windows::ProcessStartTime::Started(start)
-                if ready.pid == child.id() && ready.windows.len() == modes.len() =>
+                if ready.pid == child.id()
+                    && ready.windows.len() == 1
+                    && ready.window(mode).is_some() =>
             {
                 start
             }

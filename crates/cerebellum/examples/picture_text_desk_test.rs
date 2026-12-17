@@ -15,8 +15,8 @@
 //! - b: the header's picture is the reply's only picture, and the module's
 //!   record of where it came from matches window A's process id, start time
 //!   and window number as the driver itself reads them;
-//! - c: with windows A and B open, a read of A never mentions "Cancel" and
-//!   a read of B never mentions "Save copy";
+//! - c: with A and B open in separate apps, each read recognizes its own
+//!   label but never mentions the other app's label;
 //! - d: the blank window adds no rows and leaves the plain reply unchanged;
 //! - e: a read without a picture runs no recognition;
 //! - f: the window program's input counter stays zero throughout.
@@ -148,10 +148,10 @@ mod desk {
             self.counters.push((when.to_owned(), counter));
         }
 
-        fn launch(&mut self, modes: &[Mode]) -> Result<(Launch, String), String> {
-            let launch = self.desk.launch(modes)?;
+        fn launch(&mut self, mode: Mode) -> Result<(Launch, String), String> {
+            let launch = self.desk.launch(mode)?;
             self.log.line(&format!(
-                "launched {modes:?}: pid {} start {} windows {:?}",
+                "launched {mode:?}: pid {} start {} windows {:?}",
                 launch.ready.pid, launch.start, launch.ready.windows
             ));
             let target = match self.desk.target(&launch) {
@@ -161,7 +161,6 @@ mod desk {
                     return Err(format!("{error}; close: {closed:?}"));
                 }
             };
-            *self.wire.target.lock().unwrap() = Some(target.clone());
             Ok((launch, target))
         }
 
@@ -181,6 +180,7 @@ mod desk {
             target: &str,
             picture: bool,
         ) -> (Result<checks::ReplyFacts, String>, std::time::Duration) {
+            *self.wire.target.lock().unwrap() = Some(target.to_owned());
             let began = Instant::now();
             let reply = self.wire.read(target, picture).await;
             let elapsed = began.elapsed();
@@ -203,7 +203,7 @@ mod desk {
         }
 
         async fn window_a(&mut self) -> Result<(), String> {
-            let (launch, target) = self.launch(&[Mode::A])?;
+            let (launch, target) = self.launch(Mode::A)?;
             self.sample("A launched", &launch);
             let (facts, elapsed) = self.read("A", &target, true).await;
             let expected = self.desk.window(&launch, Mode::A);
@@ -226,30 +226,58 @@ mod desk {
             self.close(launch)
         }
 
-        async fn both(
+        async fn check_exclusion(
             &mut self,
-            modes: [Mode; 2],
-            forbidden: &str,
+            launch: &Launch,
+            target: &str,
+            mode: Mode,
+            other: &Launch,
+            other_mode: Mode,
             name: &'static str,
         ) -> Result<(), String> {
-            let front = modes[1];
-            let (launch, target) = self.launch(&modes)?;
-            self.sample("both launched", &launch);
-            let (facts, elapsed) = self.read(front.word(), &target, true).await;
-            let expected = self.desk.window(&launch, front);
-            self.log.line(&format!("driver front window: {expected:?}"));
+            let peer = self.desk.window(other, other_mode)?;
+            let (facts, elapsed) = self.read(mode.word(), target, true).await;
+            let expected = self.desk.window(launch, mode);
+            self.log
+                .line(&format!("driver window {mode:?}: {expected:?}"));
             let verdict = facts.and_then(|facts| {
+                if self.desk.window(other, other_mode)? != peer {
+                    return Err("the other app's window changed during the read".into());
+                }
                 let recorded = self.recorded(&facts);
                 self.log.line(&format!("module record: {recorded:?}"));
-                checks::judge_exclusion(&facts, recorded.as_ref(), &expected?, forbidden)
+                checks::judge_exclusion(
+                    &facts,
+                    recorded.as_ref(),
+                    &expected?,
+                    mode.label().expect("target window draws a label"),
+                    other_mode.label().expect("other window draws a label"),
+                )
             });
             self.row(Row::new(name, verdict, elapsed));
-            self.sample("both after read", &launch);
-            self.close(launch)
+            Ok(())
+        }
+
+        async fn both(&mut self) -> Result<(), String> {
+            let (a, target_a) = self.launch(Mode::A)?;
+            let (b, target_b) = self.launch(Mode::B)?;
+            if target_a == target_b {
+                return Err("windows A and B resolved to the same app".into());
+            }
+            self.sample("A with B launched", &a);
+            self.sample("B with A launched", &b);
+            self.check_exclusion(&a, &target_a, Mode::A, &b, Mode::B, checks::ROW_C_A)
+                .await?;
+            self.check_exclusion(&b, &target_b, Mode::B, &a, Mode::A, checks::ROW_C_B)
+                .await?;
+            self.sample("A after both reads", &a);
+            self.sample("B after both reads", &b);
+            self.close(a)?;
+            self.close(b)
         }
 
         async fn blank(&mut self) -> Result<(), String> {
-            let (launch, target) = self.launch(&[Mode::Blank])?;
+            let (launch, target) = self.launch(Mode::Blank)?;
             self.sample("blank launched", &launch);
             let (facts, elapsed) = self.read("blank", &target, true).await;
             let verdict = facts.and_then(|facts| checks::judge_blank(&facts));
@@ -260,10 +288,7 @@ mod desk {
 
         async fn all(&mut self) -> Result<(), String> {
             self.window_a().await?;
-            self.both([Mode::B, Mode::A], "Cancel", checks::ROW_C_A)
-                .await?;
-            self.both([Mode::A, Mode::B], "Save copy", checks::ROW_C_B)
-                .await?;
+            self.both().await?;
             self.blank().await?;
             let verdict = checks::judge_counter(&self.counters);
             self.row(Row::new(checks::ROW_F, verdict, std::time::Duration::ZERO));
