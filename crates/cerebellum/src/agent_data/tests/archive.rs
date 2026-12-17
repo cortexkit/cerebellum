@@ -64,7 +64,7 @@ async fn describe_declares_archive_support_and_flags_formats() {
         reply,
         json!({
             "ref_kinds":["agent"],
-            "stores":[{"name":"cerebellum-marks/v1","sync_class":"agent"}],
+            "stores":[{"name":"cerebellum-marks/v1","sync_class":"shared_merged"}],
             "external":false,
             "archive":true,
             "formats":{"writes":{"agent":"cerebellum-flags/1"},"reads":["cerebellum-flags/1"]},
@@ -162,13 +162,14 @@ async fn restore_on_a_new_computer_imports_archived_flags_through_the_door() {
             && p["cutId"] == RESTORE_CUT
             && p["sessionRef"] == prepared["items"][0]["sessionRef"]
     }));
-    assert_eq!(
-        fresh.private_content.export_agent(AGENT),
-        BTreeSet::from([Source::PersonBrowser])
-    );
+    assert!(fresh.private_content.export_agent(AGENT).is_empty());
     assert_eq!(
         call(&fresh, "agent_data.activate", restore_step()).await,
         json!({})
+    );
+    assert_eq!(
+        fresh.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::PersonBrowser])
     );
     assert_eq!(
         call(&fresh, "agent_data.status", cut(RESTORE_CUT)).await,
@@ -200,14 +201,14 @@ async fn restore_on_the_writing_computer_is_at_cut_and_keeps_its_flags() {
     call(&writer, "agent_data.import", restore_step()).await;
     call(&writer, "agent_data.activate", restore_step()).await;
     assert_eq!(writer.private_content.export_agent(AGENT), flags);
-    // A flag written after the last import is data no cut carried.
+    // A label recorded after activation can also be kept without a fork.
     writer
         .private_content
         .mark("after-restore", Retention::Head, Source::Unattributed)
         .await;
     assert_eq!(
         call(&writer, "agent_data.diverged", cut(RESTORE_CUT)).await,
-        json!({"refs":[{"state":"advanced"}]})
+        json!({"refs":[{"state":"at_cut"}]})
     );
 }
 
@@ -239,16 +240,18 @@ async fn restore_on_a_computer_the_agent_moved_away_from_is_at_cut() {
     call(&first, "agent_data.import", restore_step()).await;
     assert_eq!(
         first.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::PersonBrowser])
+    );
+    call(&first, "agent_data.activate", restore_step()).await;
+    assert_eq!(
+        first.private_content.export_agent(AGENT),
         BTreeSet::from([Source::PersonBrowser, Source::DesktopApp])
     );
 }
 
-/// A computer holding the agent's flags with no record of them at a cut (for
-/// example, flagged before this build recorded them) falls back to comparing
-/// with the incoming cut's item. diverged carries no sourceCutId, so a
-/// restored cut's item isn't found, and its flags answer `advanced`.
+/// A flagged computer does not need a baseline or archive read to keep its labels.
 #[tokio::test]
-async fn restore_on_a_flagged_computer_without_a_record_answers_advanced() {
+async fn restore_on_a_flagged_computer_without_a_record_is_at_cut_without_door_io() {
     let door = Arc::new(FakeDoor::default());
     let writer = planes(&door);
     archive(&writer, &door, &[Source::PersonBrowser]).await;
@@ -257,10 +260,12 @@ async fn restore_on_a_flagged_computer_without_a_record_answers_advanced() {
         .private_content
         .import_agent(AGENT, &BTreeSet::from([Source::PersonBrowser]))
         .await;
+    door.calls.lock().unwrap().clear();
     assert_eq!(
         call(&earlier_holder, "agent_data.diverged", cut(RESTORE_CUT)).await,
-        json!({"refs":[{"state":"advanced"}]})
+        json!({"refs":[{"state":"at_cut"}]})
     );
+    assert!(door.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -273,7 +278,11 @@ async fn abort_after_a_restore_import_keeps_flags_from_before_the_archive() {
         .private_content
         .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
         .await;
-    call(&receiver, "agent_data.import", restore_step()).await;
+    let imported = call(&receiver, "agent_data.import", restore_step()).await;
+    assert_eq!(
+        receiver.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::DesktopApp])
+    );
     let before = door.calls.lock().unwrap().len();
     assert_eq!(
         call(&receiver, "agent_data.abort", restore_step()).await,
@@ -284,10 +293,10 @@ async fn abort_after_a_restore_import_keeps_flags_from_before_the_archive() {
         before,
         "abort reads nothing"
     );
-    // Import applied the union at once; abort is bookkeeping and removes nothing.
+    // Abort discards the parked archive labels without removing local evidence.
     assert_eq!(
         receiver.private_content.export_agent(AGENT),
-        BTreeSet::from([Source::PersonBrowser, Source::DesktopApp])
+        BTreeSet::from([Source::DesktopApp])
     );
     assert_eq!(
         call(&receiver, "agent_data.status", cut(RESTORE_CUT)).await,
@@ -295,6 +304,15 @@ async fn abort_after_a_restore_import_keeps_flags_from_before_the_archive() {
     );
     let e = refused(&receiver, "agent_data.activate", restore_step()).await;
     assert_eq!(e["code"], "invalid_state");
+    assert_eq!(
+        call(&receiver, "agent_data.import", restore_step()).await,
+        imported
+    );
+    assert_eq!(
+        receiver.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::DesktopApp])
+    );
+    assert_eq!(door.calls.lock().unwrap().len(), before);
 }
 
 #[tokio::test]
@@ -311,6 +329,17 @@ async fn source_cut_id_decodes_on_import_activate_and_abort_only() {
     abort["cutId"] = json!(ARCHIVE_CUT);
     assert_eq!(call(&planes, "agent_data.abort", abort).await, json!({}));
     call(&planes, "agent_data.import", restore_step()).await;
+    let mut different = restore_step();
+    different["sourceCutId"] = json!(CUT);
+    for changed in [different, cut(RESTORE_CUT)] {
+        let e = refused(&planes, "agent_data.activate", changed).await;
+        assert_eq!(e["code"], "invalid_request");
+        assert_eq!(e["message"], "sourceCutId differs from import");
+        assert_eq!(
+            call(&planes, "agent_data.status", cut(RESTORE_CUT)).await,
+            json!({"step":"imported"})
+        );
+    }
     call(&planes, "agent_data.activate", restore_step()).await;
     for method in [
         "agent_data.status",
@@ -329,7 +358,7 @@ async fn source_cut_id_decodes_on_import_activate_and_abort_only() {
     let state = planes.agent_data.state.lock().await;
     for op in ["agent_data.import", "agent_data.activate"] {
         assert_eq!(
-            state.cuts[RESTORE_CUT].replies[op].request["sourceCutId"],
+            state.document.cuts[RESTORE_CUT].replies[op].request["sourceCutId"],
             ARCHIVE_CUT
         );
     }

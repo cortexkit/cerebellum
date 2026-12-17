@@ -1411,10 +1411,6 @@ enum TerminalChoice {
     Silent(SilentDecision),
 }
 
-#[allow(
-    dead_code,
-    reason = "the checkpoint writer does not request authorization yet"
-)]
 pub(crate) enum AgentDataWrite {
     Intermediate,
     OutcomeBearing,
@@ -1781,10 +1777,6 @@ impl TerminalArbiter {
     /// The lock is released before returning; the caller performs I/O outside it.
     /// An intermediate write carries no reply and does not authorize the next write.
     /// An outcome-bearing write keeps stop protection through reply selection.
-    #[allow(
-        dead_code,
-        reason = "the checkpoint writer does not request authorization yet"
-    )]
     #[must_use = "a denied authorization must not start a replacement"]
     pub(crate) fn authorize_agent_data_write(&self, kind: AgentDataWrite) -> bool {
         let mut state = self.state.lock().unwrap();
@@ -1797,10 +1789,6 @@ impl TerminalArbiter {
 
     /// Release protection only when the replacement definitely did not happen,
     /// or recovery confirmed the prior image. This cannot reopen a terminal.
-    #[allow(
-        dead_code,
-        reason = "the checkpoint writer does not request authorization yet"
-    )]
     pub(crate) fn release_agent_data_outcome(&self) {
         self.state.lock().unwrap().agent_data_outcome = false;
     }

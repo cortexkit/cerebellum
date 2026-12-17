@@ -23,7 +23,6 @@ const EXPORTED: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const FRESH: &str = "ffffffffffffffffffffffffffffffff";
 const PROOF: &str = "abababababababababababababababababababababababababababababababab";
 const SESSION: &str = "283f99f2e03607d7dfd9b0100dd64601";
-const HOLDER: &str = "02020202020202020202020202020202";
 const FLOOR_3: &[u8] = br#"{"version":1,"floors":{"agent-data-cuts":3}}"#;
 
 /// A synthetic Entorhinal route that answers every agent is settled, and
@@ -252,47 +251,33 @@ async fn saved_records_answer_the_same_on_version_2_and_version_3() {
 }
 
 #[tokio::test]
-async fn version_3_serves_reads_and_refuses_every_fresh_write_before_any_work() {
+async fn version_3_serves_reads_but_will_not_activate_or_abort_a_stale_proof() {
     let scratch = Scratch::new();
     let path = materialize(&scratch, &record(3));
     let original = std::fs::read(&path).unwrap();
     let door = Arc::new(FakeDoor::default());
     let waiting = Arc::new(Settled::default());
     let planes = durable(&door, &waiting, &path);
-    let not_written = unavailable("checkpoint version 3 is not written by this build").message;
-
-    // Each of these passes every check a saved record settles. Without the
-    // refusal, the import would read the door and apply its labels, the
-    // export would upload, the late import and the prepare would ask
-    // Entorhinal, and every one would save.
-    let mut late = on(FRESH, &[AGENT]);
-    late["carried"] = json!({"kind":"late","agent_id":AGENT,"streams":[]});
-    let mut release = on(EXPORTED, &[AGENT]);
-    release["holder"] = json!(HOLDER);
-    for (method, params) in [
-        ("agent_data.import", on(FRESH, &[AGENT])),
-        ("agent_data.import", late),
-        ("agent_data.prepare", on(FRESH, &[AGENT])),
-        ("agent_data.export", on(PREPARED, &[AGENT])),
-        ("agent_data.activate", staged_import()),
-        ("agent_data.abort", on(STAGED, &[OTHER])),
-        ("agent_data.abort", on(FRESH, &[AGENT])),
-        ("agent_data.release", release),
-    ] {
-        let e = refused(&planes, method, params.clone()).await;
-        assert_eq!(e["code"], "unavailable", "{method}: {params}");
-        assert_eq!(e["message"], not_written, "{method}: {params}");
-        assert!(door.calls.lock().unwrap().is_empty(), "{method}: {params}");
-        assert_eq!(waiting.calls.load(Ordering::SeqCst), 0, "{method}");
-        assert_eq!(std::fs::read(&path).unwrap(), original, "{method}");
+    for _ in 0..2 {
+        for (method, params) in [
+            ("agent_data.activate", staged_import()),
+            ("agent_data.abort", on(STAGED, &[OTHER])),
+        ] {
+            let e = refused(&planes, method, params.clone()).await;
+            assert_eq!(e["code"], "digest_mismatch", "{method}: {params}");
+            assert_eq!(e["detail"]["reason"], "staging_digest_mismatch");
+            assert!(door.calls.lock().unwrap().is_empty(), "{method}: {params}");
+            assert_eq!(waiting.calls.load(Ordering::SeqCst), 0, "{method}");
+            assert_eq!(std::fs::read(&path).unwrap(), original, "{method}");
+        }
     }
 
-    // Reads answer. describe is exactly what earlier builds answer.
+    // The descriptor changes only the merge policy of the marks store.
     assert_eq!(
         serde_json::to_vec(&call(&planes, "agent_data.describe", json!({})).await).unwrap(),
         serde_json::to_vec(&json!({
             "ref_kinds":["agent"],
-            "stores":[{"name":"cerebellum-marks/v1","sync_class":"agent"}],
+            "stores":[{"name":"cerebellum-marks/v1","sync_class":"shared_merged"}],
             "external":false,
             "archive":true,
             "formats":{"writes":{"agent":"cerebellum-flags/1"},"reads":["cerebellum-flags/1"]},
@@ -320,11 +305,10 @@ async fn version_3_serves_reads_and_refuses_every_fresh_write_before_any_work() 
             json!({"step":step})
         );
     }
-    // The activated label is past `AGENT`'s recorded empty set; the staged
-    // label of `OTHER` is not held here at all.
+    // The activated label can be kept even past the recorded empty baseline.
     assert_eq!(
         call(&planes, "agent_data.diverged", on(FRESH, &[AGENT, OTHER])).await,
-        json!({"refs":[{"state":"advanced"},{"state":"at_cut"}]})
+        json!({"refs":[{"state":"at_cut"},{"state":"at_cut"}]})
     );
     assert_eq!(
         answer_for(&planes, AGENT),
@@ -348,8 +332,7 @@ async fn version_3_serves_reads_and_refuses_every_fresh_write_before_any_work() 
     assert_eq!(waiting.calls.load(Ordering::SeqCst), 0);
 }
 
-/// The same checkpoint without its activated label answers `at_cut`, so the
-/// `advanced` above comes from the activated label alone.
+/// Divergence stays at the cut without the activated label, but the query clears.
 #[tokio::test]
 async fn without_the_activated_label_the_same_agent_is_at_the_cut() {
     let mut document = record(3);
@@ -495,12 +478,10 @@ async fn startup_reads_the_activated_labels_and_the_label_file_never_stores_them
     );
 }
 
-/// With the local label file unreadable, this build keeps the earlier
-/// answers: `diverged` compares a fail-closed set, so it is `advanced`, and
-/// a version 2 activation is bookkeeping. On version 3 the activation is a
-/// fresh write, refused as every other.
+/// An unreadable local file blocks activation before either legacy
+/// confirmation or proof verification.
 #[tokio::test]
-async fn unreadable_local_labels_keep_the_earlier_diverged_and_activation() {
+async fn unreadable_local_labels_refuse_even_a_stale_proof_before_integrity_checks() {
     for version in [2, 3] {
         let scratch = Scratch::new();
         let mut document = json!({
@@ -529,24 +510,13 @@ async fn unreadable_local_labels_keep_the_earlier_diverged_and_activation() {
         assert_eq!(planes.private_content.health(), "unreadable");
         assert_eq!(
             call(&planes, "agent_data.diverged", params()).await,
-            json!({"refs":[{"state":"advanced"}]}),
+            json!({"refs":[{"state":"unknown"}]}),
             "v{version}"
         );
-        if version == 2 {
-            assert_eq!(
-                call(&planes, "agent_data.activate", params()).await,
-                json!({})
-            );
-            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(saved["format_version"], 2);
-            assert_eq!(saved["cuts"][CUT]["step"], "activated");
-            assert!(saved.get("activated").is_none());
-        } else {
-            let original = std::fs::read(&path).unwrap();
-            let e = refused(&planes, "agent_data.activate", params()).await;
-            assert_eq!(e["code"], "unavailable");
-            assert_eq!(std::fs::read(&path).unwrap(), original);
-        }
+        let original = std::fs::read(&path).unwrap();
+        let e = refused(&planes, "agent_data.activate", params()).await;
+        assert_eq!(e["code"], "unavailable");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_eq!(std::fs::read(&marks).unwrap(), b"unreadable");
         assert!(door.calls.lock().unwrap().is_empty());
     }

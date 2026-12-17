@@ -7,7 +7,13 @@ use std::{io, path::Path};
 /// The caller owns the checkpoint lock and has authorized this replacement.
 pub(in crate::agent_data) fn replace(path: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
     directory(path).map_err(ReplaceError::BeforeRename)?;
-    replace_atomically(path, bytes, |_| sync_checkpoint(path))
+    #[cfg(test)]
+    faults::run(path, faults::Point::BeforeReplace).map_err(ReplaceError::BeforeRename)?;
+    replace_atomically(path, bytes, |_| {
+        #[cfg(test)]
+        faults::run(path, faults::Point::AfterRename)?;
+        sync_checkpoint(path)
+    })
 }
 
 fn directory(path: &Path) -> io::Result<&Path> {
@@ -18,11 +24,59 @@ fn directory(path: &Path) -> io::Result<&Path> {
 /// Confirm the renamed entry after a replacement or to recover without
 /// rewriting it. On Windows the replace itself is the durability boundary.
 pub(in crate::agent_data) fn sync_checkpoint(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    faults::run(path, faults::Point::Sync)?;
     #[cfg(unix)]
     crate::private_content::sync_directory(directory(path)?)?;
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::agent_data) mod faults {
+    use super::*;
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Point {
+        BeforeReplace,
+        AfterRename,
+        Sync,
+        FloorRaise,
+    }
+
+    type Hook = dyn Fn(Point) -> io::Result<()> + Send + Sync;
+    static HOOKS: Mutex<BTreeMap<PathBuf, Arc<Hook>>> = Mutex::new(BTreeMap::new());
+
+    pub(crate) struct Installed(PathBuf);
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            HOOKS.lock().unwrap().remove(&self.0);
+        }
+    }
+
+    pub(crate) fn install(
+        path: &Path,
+        hook: impl Fn(Point) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Installed {
+        assert!(HOOKS
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), Arc::new(hook))
+            .is_none());
+        Installed(path.to_owned())
+    }
+
+    pub(in crate::agent_data) fn run(path: &Path, point: Point) -> io::Result<()> {
+        let hook = HOOKS.lock().unwrap().get(path).cloned();
+        hook.map_or(Ok(()), |hook| hook(point))
+    }
 }
 
 /// Make the directory chain durable before a floor raise or first version 3

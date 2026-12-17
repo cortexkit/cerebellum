@@ -107,7 +107,8 @@ impl Participant {
         payload: &Payload,
         cut: &str,
         step: Step,
-    ) -> Result<Item, ErrorBody> {
+        writes: &WriteContext,
+    ) -> Outcome<Item> {
         let bytes = serde_json::to_vec(payload).map_err(unavailable)?;
         let item = Item {
             session_ref: session_ref(&payload.agent_id, cut),
@@ -119,26 +120,42 @@ impl Participant {
         let mut offset = 0;
         for chunk in bytes.chunks(32 * 1024) {
             let end = offset + chunk.len() as u64;
-            match door.call("session.admit", json!({"sessionRef":item.session_ref,"fromOffset":offset,"bytes":door::hex(chunk)})).await {
+            let params =
+                json!({"sessionRef":item.session_ref,"fromOffset":offset,"bytes":door::hex(chunk)});
+            writes.authorize(crate::terminal_arbiter::AgentDataWrite::Intermediate)?;
+            match door.call("session.admit", params).await {
                 Ok(reply) if reply["durableOffset"].as_u64() == Some(end) => {}
-                Err(e) if e.code.as_str() == "offset_mismatch" && e.detail.as_ref().and_then(|d| d["expectedOffset"].as_u64()).is_some_and(|n| n >= end && n <= item.end_offset) => {
+                Err(e)
+                    if e.code.as_str() == "offset_mismatch"
+                        && e.detail
+                            .as_ref()
+                            .and_then(|d| d["expectedOffset"].as_u64())
+                            .is_some_and(|n| n >= end && n <= item.end_offset) =>
+                {
                     let reply = door.call("session.read", json!({"sessionRef":item.session_ref,"fromOffset":offset,"limit":chunk.len()})).await.map_err(unavailable)?;
                     if reply["bytes"].as_str() != Some(door::hex(chunk).as_str()) {
-                        return Err(detailed(RefusalCode::InvalidState, "admitted marks prefix differs", json!({"step":step})));
+                        return Err(detailed(
+                            RefusalCode::InvalidState,
+                            "admitted marks prefix differs",
+                            json!({"step":step}),
+                        )
+                        .into());
                     }
                 }
-                other => return Err(unavailable(other)),
+                other => return Err(unavailable(other).into()),
             }
             offset = end;
         }
+        let params = json!({"sessionRef":item.session_ref});
+        writes.authorize(crate::terminal_arbiter::AgentDataWrite::Intermediate)?;
         let cover = door
-            .call("session.cover", json!({"sessionRef":item.session_ref}))
+            .call("session.cover", params)
             .await
             .map_err(unavailable)?;
         if cover["durableOffset"].as_u64() != Some(item.end_offset)
             || cover["cloudOffset"].as_u64().unwrap_or(0) < item.end_offset
         {
-            return Err(unavailable("marks stream is not covered in the cloud yet"));
+            return Err(unavailable("marks stream is not covered in the cloud yet").into());
         }
         Ok(item)
     }

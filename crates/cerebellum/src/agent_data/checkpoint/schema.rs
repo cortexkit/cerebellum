@@ -41,9 +41,6 @@ const STAGE_PROOF_DOMAIN: &[u8] = b"cerebellum-agent-data-stage/1";
 /// the digest of the incoming stream bytes. It leaves out the cut's stored
 /// `refs`, which decoding requires to equal the request's refs and the
 /// payload keys.
-// No production caller yet: imports are still applied at once instead of
-// being staged, so only the frozen test vector calls this.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::agent_data) fn stage_proof(
     cut_id: &str,
     request: &Request,
@@ -81,7 +78,6 @@ pub(in crate::agent_data) fn decode(bytes: &[u8]) -> Result<Document, ErrorBody>
 /// Prepare the writer's in-memory view of legacy parked cuts. Check ref
 /// coverage, payload ownership and the saved request before marking any cut
 /// as already applied. Nothing here changes the document's disk version.
-#[allow(dead_code)]
 pub(in crate::agent_data) fn convert_legacy_stages(
     document: &mut Document,
 ) -> Result<(), ErrorBody> {
@@ -227,7 +223,7 @@ fn check_document(document: &Document, version: u64) -> Result<(), ErrorBody> {
         .try_for_each(|(id, cut)| check_cut(id, cut, version))
 }
 
-fn check_cut(id: &str, cut: &Cut, version: u64) -> Result<(), ErrorBody> {
+pub(in crate::agent_data) fn check_cut(id: &str, cut: &Cut, version: u64) -> Result<(), ErrorBody> {
     // Ref coverage: stored refs and payload keys name the same owners. Every
     // writer stores only agent refs, keyed by owner, so a second ref for one
     // owner could not have its own payload.

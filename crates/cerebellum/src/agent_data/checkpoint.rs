@@ -10,17 +10,14 @@
 //! format floor (the file that stops an older build from opening data it
 //! can't read).
 
-pub(super) mod schema;
-
-// The reader never calls these helpers. The writer will wire admission,
-// migration and replacement together with its stop and recovery handling.
-#[allow(dead_code)]
 pub(super) mod admission;
-#[allow(dead_code)]
 pub(super) mod replacement;
+pub(super) mod schema;
+mod writer;
+pub(super) use writer::Save;
 
 use super::*;
-use crate::private_content::{sync_directory, write_atomically, Activated};
+use crate::private_content::{sync_directory, Activated};
 use cerebellum_ability::package::parse_json_with_unique_members;
 use cerebellum_core::format_floor::{FormatFloor, FORMAT_FLOOR_FILE, FORMAT_FLOOR_FORMAT};
 use std::{
@@ -80,15 +77,38 @@ impl Default for Cut {
     }
 }
 
+impl Cut {
+    pub(super) fn finished(&self, next: Step, op: Op, canonical: &Value, reply: Value) -> Self {
+        self.clone().finish(next, op, canonical, reply)
+    }
+
+    pub(super) fn finish(mut self, next: Step, op: Op, canonical: &Value, reply: Value) -> Self {
+        self.step = next;
+        // Only the finished cut gives up its snapshot and staged bytes.
+        // Unrelated historical snapshots and parked imports are left intact.
+        if matches!(next, Step::Activated | Step::Released | Step::Aborted) {
+            self.payloads.clear();
+            self.refs = None;
+            self.stage = None;
+        }
+        self.replies.insert(
+            op.method().into(),
+            Reply {
+                request: canonical.clone(),
+                reply,
+            },
+        );
+        self
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Document {
     format_version: u64,
     pub cuts: BTreeMap<String, Cut>,
-    /// Version 2 only: each agent's local flag set right after its last
-    /// export or import on this computer. `diverged` answers `at_cut` while
-    /// the agent's flags here are still within that set. Version 1 files have
-    /// no such member; they are written back as version 2.
+    /// The labels recorded at an export or activation. Legacy files can also
+    /// hold baselines from immediate imports. Version 1 has no such member.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last: BTreeMap<String, BTreeSet<Source>>,
     /// Version 3 only, and always present there: the label categories that
@@ -110,8 +130,6 @@ impl Default for Document {
 }
 
 impl Document {
-    /// Whether this is a version 3 record, which this build reads but never
-    /// writes.
     pub(super) fn is_version_3(&self) -> bool {
         self.format_version >= VERSION_3
     }
@@ -123,11 +141,44 @@ impl Document {
 
     /// Begin a version 3 candidate after converting any parked legacy cuts.
     /// The caller still has to admit and commit this candidate.
-    #[allow(dead_code)]
     pub(super) fn upgrade_to_v3(&mut self) {
         self.format_version = VERSION_3;
         self.activated.get_or_insert_with(BTreeMap::new);
     }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub document: Document,
+    /// The operation whose final rename may not be durable yet.
+    pending: Option<WriteKey>,
+    /// A v3 checkpoint has been synced by this process after its own write.
+    wrote_v3: bool,
+}
+
+pub(super) type Guard = tokio::sync::OwnedMutexGuard<State>;
+
+pub(super) struct WriteKey {
+    pub op: Op,
+    pub canonical: Value,
+}
+
+/// Bound the final source-side image before the request can save a snapshot
+/// or upload anything. The caller replaces the preview with the actual cut
+/// before any save.
+pub(super) async fn admit_source(
+    mut document: Document,
+    id: &str,
+    preview: Cut,
+    growth: usize,
+) -> Result<Document, ErrorBody> {
+    document.cuts.insert(id.to_owned(), preview);
+    tokio::task::spawn_blocking(move || {
+        admission::admit(&document, growth)?;
+        Ok(document)
+    })
+    .await
+    .map_err(unavailable)?
 }
 
 impl Participant {
@@ -137,7 +188,7 @@ impl Participant {
     /// built, so nothing else holds the checkpoint lock yet.
     pub(crate) fn publish_view_at_start(&self, marks: &PrivateContent) {
         let view = match self.state.try_lock() {
-            Ok(memory) => self.read_now(&memory).ok(),
+            Ok(memory) => self.read_now(&memory.document).ok(),
             Err(_) => None,
         };
         marks.publish_activated(view.as_ref().map(Document::activated_view));
@@ -152,64 +203,6 @@ impl Participant {
             None => Ok(memory.clone()),
             Some(path) => read_synced(path, &self.directory_synced),
         }
-    }
-
-    pub(super) async fn load(&self, memory: &Document) -> Result<Document, ErrorBody> {
-        if self.requires_persistence && self.path.is_none() {
-            return Err(unavailable("no durable data home"));
-        }
-        let Some(path) = self.path.clone() else {
-            return Ok(memory.clone());
-        };
-        let synced = self.directory_synced.clone();
-        tokio::task::spawn_blocking(move || read_synced(&path, &synced))
-            .await
-            .map_err(unavailable)?
-    }
-
-    /// Persist `document`, then hand it back with the lock. Serializing and
-    /// writing the whole document both run on a blocking thread, so a large
-    /// checkpoint never occupies an async worker. A durable participant reads
-    /// its state from the file on every request, so only the in-memory one
-    /// keeps a copy under the lock.
-    pub(super) async fn save(
-        &self,
-        mut document: Document,
-        mut guard: tokio::sync::OwnedMutexGuard<Document>,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<Document>, Document), ErrorBody> {
-        // Version 2 has no place for activated labels or a staged import, so
-        // a document holding either is never written as version 2.
-        if document.activated.is_some() || document.cuts.values().any(|c| c.stage.is_some()) {
-            return Err(unavailable("checkpoint holds version 3 state"));
-        }
-        // Every write is version 2, including a version 1 file read back.
-        document.format_version = CHECKPOINT_WRITE_FORMAT.version;
-        let Some(path) = self.path.clone() else {
-            *guard = document.clone();
-            return Ok((guard, document));
-        };
-        tokio::task::spawn_blocking(move || {
-            let bytes = serde_json::to_vec(&document).map_err(unavailable)?;
-            if bytes.len() > SIZE_LIMIT {
-                return Err(unavailable("checkpoint file exceeds size limit"));
-            }
-            // Keep the checkpoint lock held until the actual disk write ends,
-            // even when the request waiting for this thread is cancelled.
-            // The floor names version 2 before the first version 2 write, so
-            // staging refuses a build that can't read it. A floor naming
-            // version 3 already stays as it is: raising never lowers it.
-            let floor = floor_path(&path);
-            read_floor(&floor)?;
-            FormatFloor::at(floor)
-                .raise(CHECKPOINT_WRITE_FORMAT)
-                .map_err(unavailable)?;
-            // Any failure, including a failed directory sync after the
-            // rename, is `unavailable`: the request may be retried.
-            write_atomically(&path, &bytes).map_err(unavailable)?;
-            Ok((guard, document))
-        })
-        .await
-        .map_err(unavailable)?
     }
 }
 

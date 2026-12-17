@@ -124,6 +124,36 @@ impl PrivateContent {
         sources
     }
 
+    /// Only a failed load hides the legacy permanent labels; other
+    /// fail-closed causes still allow those labels to be read and merged.
+    pub(crate) fn agent_labels_readable(&self) -> bool {
+        !self.state.lock().unwrap().load_failed
+    }
+
+    pub(crate) fn legacy_agent_labels<'a>(
+        &self,
+        owners: impl Iterator<Item = &'a String>,
+    ) -> Option<Activated> {
+        let state = self.state.lock().unwrap();
+        (!state.load_failed).then(|| {
+            owners
+                .map(|owner| {
+                    (
+                        owner.clone(),
+                        state
+                            .document
+                            .agents
+                            .get(owner)
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// Seed permanent legacy labels for tests of earlier checkpoints and local persistence.
+    #[cfg(test)]
     pub(crate) async fn import_agent(
         self: &Arc<Self>,
         agent: &str,

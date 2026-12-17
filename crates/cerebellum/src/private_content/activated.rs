@@ -7,9 +7,9 @@
 //! its document, and never writes it to the label file.
 //!
 //! The agent-data participant replaces the copy while it holds its
-//! checkpoint lock: at startup and on every request, after reading the
-//! checkpoint. A checkpoint it cannot read replaces it with `None`, and
-//! every query then answers marked until a later read succeeds.
+//! checkpoint lock: after reading the checkpoint or committing an activation.
+//! An unreadable image or a pending change to the view closes queries until
+//! the participant can publish a durable view again.
 //!
 //! Answers and move snapshots combine the two permanent sets, so an
 //! activated `Unattributed` closes a query exactly as a stored one does.
@@ -20,10 +20,11 @@ use super::*;
 pub(crate) type Activated = BTreeMap<String, BTreeSet<Source>>;
 
 impl PrivateContent {
-    /// Replace the activated labels. `None` means the move checkpoint can't
-    /// be read, so no query may clear a session.
+    /// Replace the activated labels. `None` closes the privacy barrier while
+    /// the checkpoint can't supply a trusted view.
     pub(crate) fn publish_activated(&self, view: Option<Activated>) {
-        self.state.lock().unwrap().activated = view;
+        let previous = std::mem::replace(&mut self.state.lock().unwrap().activated, view);
+        drop(previous);
     }
 }
 

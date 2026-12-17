@@ -1,0 +1,97 @@
+//! An agent-data write uses the terminal decision and deadline of its own call.
+
+use super::{unavailable, ErrorBody};
+use crate::{
+    call_context::CALL_DEADLINE,
+    terminal_arbiter::{AgentDataWrite, TerminalArbiter},
+};
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
+
+/// Leave time for terminal selection rather than starting another disk sync
+/// just as the call expires. This bounds the start, not the syscall itself.
+pub(super) const SYNC_RETRY_CUTOFF: Duration = Duration::from_millis(25);
+
+#[derive(Debug)]
+pub(super) enum Failure {
+    Refusal(ErrorBody),
+    Silent,
+}
+
+impl From<ErrorBody> for Failure {
+    fn from(error: ErrorBody) -> Self {
+        Self::Refusal(error)
+    }
+}
+
+pub(super) type Outcome<T> = Result<T, Failure>;
+
+#[derive(Clone)]
+pub(super) struct WriteContext {
+    terminal: Option<Arc<TerminalArbiter>>,
+    deadline: Option<Instant>,
+}
+
+impl WriteContext {
+    /// Task locals aren't inherited by blocking workers.
+    pub(super) fn capture() -> Self {
+        Self {
+            terminal: TerminalArbiter::current(),
+            deadline: CALL_DEADLINE.try_with(|deadline| *deadline).ok(),
+        }
+    }
+
+    pub(super) fn authorize(&self, kind: AgentDataWrite) -> Outcome<()> {
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| !terminal.authorize_agent_data_write(kind))
+        {
+            // The route already has its terminal outcome. Do not send a frame
+            // or let the detached worker start another effect.
+            return Err(Failure::Silent);
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_outcome(&self) {
+        if let Some(terminal) = &self.terminal {
+            terminal.release_agent_data_outcome();
+        }
+    }
+
+    pub(super) fn unknown_outcome(&self) -> Failure {
+        if let Some(terminal) = &self.terminal {
+            terminal.silence_agent_data_outcome();
+        }
+        Failure::Silent
+    }
+
+    pub(super) fn worker_failed(&self, error: tokio::task::JoinError) -> Failure {
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.silence_agent_data_outcome())
+        {
+            Failure::Silent
+        } else {
+            unavailable(error).into()
+        }
+    }
+
+    pub(super) fn retry_sync(&self, mut sync: impl FnMut() -> std::io::Result<()>) -> bool {
+        let Some(deadline) = self.deadline else {
+            // Direct calls have no terminal deadline. Try once without
+            // spinning indefinitely if the filesystem is still failing.
+            return sync().is_ok();
+        };
+        const PAUSE: Duration = Duration::from_millis(5);
+        while deadline.saturating_duration_since(Instant::now()) > SYNC_RETRY_CUTOFF {
+            if sync().is_ok() {
+                return true;
+            }
+            std::thread::sleep(PAUSE);
+        }
+        false
+    }
+}

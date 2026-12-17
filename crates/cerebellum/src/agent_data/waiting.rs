@@ -229,9 +229,8 @@ mod tests {
             participant.set_waiting_route(Arc::new(Reply(
                 json!({"agent_id":"agent-x","waiting":false,"since_ms":"690"}),
             )));
-            assert_eq!(
-                run(op).await.unwrap_err().code,
-                RefusalCode::AgentDataWaiting
+            assert!(
+                matches!(run(op).await, Err(crate::agent_data::Failure::Refusal(e)) if e.code == RefusalCode::AgentDataWaiting)
             );
             assert_eq!(run(Op::Status).await.unwrap()["step"], before);
 
