@@ -36,9 +36,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The checkpoint version this build reads and writes. Version 2 records each
-/// agent's flags at its last export or import (`checkpoint::Document::last`).
-pub const CHECKPOINT_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 2);
+/// The newest checkpoint version this build reads, as staging's floor check
+/// sees it. Version 3 adds activated labels and staged imports; this build
+/// decodes it, checks it against the floor and still refuses to serve it.
+pub const CHECKPOINT_READ_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 3);
+/// The checkpoint version this build writes and raises the floor to. Version
+/// 2 records each agent's flags at its last export or import
+/// (`checkpoint::Document::last`).
+const CHECKPOINT_WRITE_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 2);
 const FORMAT: &str = "cerebellum-marks/v1";
 /// The format `describe` names for the agent ref kind, so entorhinal can check
 /// that a receiving computer reads what this one writes.
@@ -59,6 +64,9 @@ pub(crate) struct Participant {
     requires_persistence: bool,
     door: Mutex<Option<Arc<dyn door::Door>>>,
     waiting: Mutex<waiting::Source>,
+    /// Whether the checkpoint directory has been synced since this process
+    /// started. Until it has, no request trusts what the directory holds.
+    directory_synced: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) fn error(code: RefusalCode, message: impl Into<String>) -> ErrorBody {
@@ -115,6 +123,7 @@ impl Participant {
             requires_persistence: false,
             door: Mutex::new(None),
             waiting: Mutex::new(waiting::Source::Isolated),
+            directory_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -133,13 +142,19 @@ impl Participant {
             }
             directory.join("cuts.json")
         });
-        Self {
+        let participant = Self {
             path,
             requires_persistence: true,
             // Startup sets the route; until then, queries answer private.
             waiting: Mutex::new(waiting::Source::Unwired),
             ..Self::in_memory()
+        };
+        // A failed sync is not reported here: every request retries it first
+        // and answers `unavailable` while it keeps failing.
+        if let Some(path) = &participant.path {
+            let _ = checkpoint::sync_at_start(path, &participant.directory_synced);
         }
+        participant
     }
 
     pub(crate) fn set_door(&self, door: Arc<dyn door::Door>) {

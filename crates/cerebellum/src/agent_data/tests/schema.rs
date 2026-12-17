@@ -227,6 +227,12 @@ async fn readable_older_records_serve_and_version_3_stays_refused_untouched() {
         let path = scratch.0.join("cuts.json");
         let original = bytes(&record);
         std::fs::write(&path, &original).unwrap();
+        // A version 3 file beside a floor naming it passes every load check
+        // but the last.
+        let floor = scratch
+            .0
+            .join(cerebellum_core::format_floor::FORMAT_FLOOR_FILE);
+        std::fs::write(&floor, br#"{"version":1,"floors":{"agent-data-cuts":3}}"#).unwrap();
         let door = Arc::new(FakeDoor::default());
         let planes = durable(&door, &path);
         let (ty, reply) = wire(
@@ -240,6 +246,11 @@ async fn readable_older_records_serve_and_version_3_stays_refused_untouched() {
             // queries from version 3's activated labels.
             assert_eq!(ty, FrameType::Error, "{name}");
             assert_eq!(reply["code"], "unavailable", "{name}");
+            assert_eq!(
+                reply["message"],
+                unavailable("checkpoint version 3 is not served by this build yet").message,
+                "{name}"
+            );
         } else {
             assert_eq!(ty, FrameType::Response, "{name}: {reply}");
             let step = record["cuts"][CUT]["step"].clone();
@@ -672,6 +683,96 @@ fn damaged_records_are_refused_at_decode() {
             Err(e) => assert_eq!(e.code, RefusalCode::Unavailable, "{name}"),
         }
     }
+}
+
+/// Version 3 is decoded in full, so each damaged version 3 record must be
+/// refused for its own damage, never merely for being version 3. The floor
+/// beside it names version 3, so an undamaged record would reach the final
+/// version 3 refusal instead.
+#[test]
+fn damaged_version_3_records_are_refused_at_load_for_their_own_reason() {
+    let reasons = BTreeMap::from([
+        ("activated missing", "activated is missing"),
+        ("activated null", "label map is not an object"),
+        ("stage null", "stage is not an object"),
+        ("repeated activated source", "label set repeats a category"),
+        (
+            "empty activated set",
+            "blank owner or empty set in activated",
+        ),
+        (
+            "blank activated owner",
+            "blank owner or empty set in activated",
+        ),
+        (
+            "stored refs alone lost a member",
+            "payloads do not cover exactly the stored refs",
+        ),
+        (
+            "staged payload missing",
+            "payloads do not cover exactly the stored refs",
+        ),
+        (
+            "abort reply on an imported cut",
+            "saved reply does not match the cut step",
+        ),
+        (
+            "stage on an activated cut",
+            "stage on a cut that is not waiting",
+        ),
+        (
+            "stage on a prepared cut",
+            "stage on a cut that is not waiting",
+        ),
+        (
+            "imported version 3 cut without stage",
+            "imported cut has no stage",
+        ),
+        ("uppercase proof", "malformed stage proof"),
+        ("short proof", "malformed stage proof"),
+        ("legacy stage false", "malformed legacy stage"),
+        ("stage with two forms", "member has the wrong type"),
+        ("empty stage", "member has the wrong type"),
+        (
+            "v3 import request not canonical",
+            "saved import request is invalid for its cut",
+        ),
+        ("repeated activated owner", "not JSON with unique members"),
+    ]);
+    let mut checked = BTreeSet::new();
+    for (name, record) in rejected_records() {
+        let version = serde_json::from_slice::<Value>(&record)
+            .ok()
+            .and_then(|v| v["format_version"].as_u64());
+        if version != Some(3) {
+            continue;
+        }
+        let why = reasons
+            .get(name)
+            .unwrap_or_else(|| panic!("no reason listed for {name}"));
+        let scratch = Scratch::new();
+        let path = scratch.0.join("cuts.json");
+        std::fs::write(&path, &record).unwrap();
+        std::fs::write(
+            scratch
+                .0
+                .join(cerebellum_core::format_floor::FORMAT_FLOOR_FILE),
+            br#"{"version":1,"floors":{"agent-data-cuts":3}}"#,
+        )
+        .unwrap();
+        let e = checkpoint::read(&path)
+            .err()
+            .unwrap_or_else(|| panic!("{name} was read"));
+        assert_eq!(e.code, RefusalCode::Unavailable, "{name}");
+        assert_eq!(
+            e.message,
+            unavailable(format!("checkpoint record is damaged: {why}")).message,
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), record, "{name}");
+        checked.insert(name);
+    }
+    assert_eq!(checked, reasons.keys().copied().collect());
 }
 
 #[tokio::test]

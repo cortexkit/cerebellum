@@ -4,7 +4,7 @@
   "ability-install-pending": 1,
   "ability-install-withdrawn": 1,
   "ability-use-ledger": 1,
-  "agent-data-cuts": 2,
+  "agent-data-cuts": 3,
   "agent-grants": 1,
   "app-approval-exceptions": 1,
   "audit-journal": 4,

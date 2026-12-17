@@ -10,11 +10,23 @@
 //! format floor (the file that stops an older build from opening data it
 //! can't read).
 
+pub(super) mod disk;
 pub(super) mod schema;
 
 use super::*;
-use cerebellum_core::format_floor::{FormatFloor, FORMAT_FLOOR_FILE};
-use std::{fs::File, io::Read};
+use cerebellum_ability::package::parse_json_with_unique_members;
+use cerebellum_core::format_floor::{FormatFloor, FORMAT_FLOOR_FILE, FORMAT_FLOOR_FORMAT};
+use std::{
+    fs::File,
+    io::Read,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// The largest checkpoint file read or written.
+const SIZE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The first checkpoint version with activated labels and staged imports.
+const VERSION_3: u64 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,7 +94,7 @@ pub(super) struct Document {
 impl Default for Document {
     fn default() -> Self {
         Self {
-            format_version: CHECKPOINT_FORMAT.version,
+            format_version: CHECKPOINT_WRITE_FORMAT.version,
             cuts: BTreeMap::new(),
             last: BTreeMap::new(),
             activated: None,
@@ -95,32 +107,15 @@ impl Participant {
         let Some(path) = self.path.clone() else {
             return Ok(memory.clone());
         };
+        let synced = self.directory_synced.clone();
         tokio::task::spawn_blocking(move || {
-            let file = match File::open(path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Document::default())
-                }
-                Err(e) => return Err(unavailable(e)),
-            };
-            let mut bytes = Vec::new();
-            file.take(16 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(unavailable)?;
-            if bytes.len() > 16 * 1024 * 1024 {
-                return Err(unavailable("checkpoint file exceeds size limit"));
+            // Until the directory has been synced in this process, an entry
+            // in it may still vanish in a crash, so nothing is read from it.
+            // A request retries the sync that startup could not finish.
+            if !synced.load(Ordering::SeqCst) {
+                sync_at_start(&path, &synced)?;
             }
-            let document = schema::decode(&bytes)?;
-            // A valid version 3 file is still refused: this build cannot yet
-            // answer label queries from its activated labels, and writing it
-            // back as version 2 would drop them and any staged import.
-            if CHECKPOINT_FORMAT
-                .refuse_newer(document.format_version)
-                .is_err()
-            {
-                return Err(unavailable("unsupported checkpoint version"));
-            }
-            Ok(document)
+            read(&path)
         })
         .await
         .map_err(unavailable)?
@@ -142,30 +137,149 @@ impl Participant {
             return Err(unavailable("checkpoint holds version 3 state"));
         }
         // Every write is version 2, including a version 1 file read back.
-        document.format_version = CHECKPOINT_FORMAT.version;
+        document.format_version = CHECKPOINT_WRITE_FORMAT.version;
         let Some(path) = self.path.clone() else {
             *guard = document.clone();
             return Ok((guard, document));
         };
         tokio::task::spawn_blocking(move || {
             let bytes = serde_json::to_vec(&document).map_err(unavailable)?;
-            if bytes.len() > 16 * 1024 * 1024 {
+            if bytes.len() > SIZE_LIMIT {
                 return Err(unavailable("checkpoint file exceeds size limit"));
             }
             // Keep the checkpoint lock held until the actual disk write ends,
             // even when the request waiting for this thread is cancelled.
             // The floor names version 2 before the first version 2 write, so
-            // staging refuses a build that can't read it.
-            let floor = FormatFloor::at(
-                path.parent()
-                    .expect("checkpoint directory")
-                    .join(FORMAT_FLOOR_FILE),
-            );
-            floor.raise(CHECKPOINT_FORMAT).map_err(unavailable)?;
-            crate::private_content::write_atomically(&path, &bytes).map_err(unavailable)?;
+            // staging refuses a build that can't read it. A floor naming
+            // version 3 already stays as it is: raising never lowers it.
+            let floor = floor_path(&path);
+            read_floor(&floor)?;
+            FormatFloor::at(floor)
+                .raise(CHECKPOINT_WRITE_FORMAT)
+                .map_err(unavailable)?;
+            // Any failure, including a failed directory sync after the
+            // rename, is `unavailable`: the request may be retried.
+            disk::replace(&path, &bytes).map_err(unavailable)?;
             Ok((guard, document))
         })
         .await
         .map_err(unavailable)?
+    }
+}
+
+/// Sync the checkpoint directory before anything in it is trusted, and
+/// remember a success in `synced`. A directory that does not exist yet is a
+/// fresh home with nothing to lose; any other error opening or syncing it is
+/// a failure.
+pub(super) fn sync_at_start(path: &Path, synced: &AtomicBool) -> Result<(), ErrorBody> {
+    let directory = path.parent().expect("checkpoint directory");
+    match disk::sync_directory(directory) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(unavailable(format!(
+                "checkpoint directory not synced: {:?}",
+                e.kind()
+            )))
+        }
+    }
+    synced.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+fn floor_path(checkpoint: &Path) -> PathBuf {
+    checkpoint
+        .parent()
+        .expect("checkpoint directory")
+        .join(FORMAT_FLOOR_FILE)
+}
+
+fn floor_refused(why: &'static str) -> ErrorBody {
+    unavailable(format!("checkpoint format floor is refused: {why}"))
+}
+
+/// The checkpoint version the floor file at `path` names, or 0 when the file
+/// or its checkpoint entry is absent.
+///
+/// The shared floor reader keeps only the last of two repeated members, so
+/// the original bytes are checked for repeats here first. A floor this build
+/// cannot read, or one naming a checkpoint version newer than it reads, is
+/// refused before it is trusted or raised.
+fn read_floor(path: &Path) -> Result<u64, ErrorBody> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FloorFile {
+        version: u64,
+        floors: BTreeMap<String, u64>,
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(unavailable(format!(
+                "checkpoint format floor unreadable: {:?}",
+                e.kind()
+            )))
+        }
+    };
+    let value = parse_json_with_unique_members(&bytes)
+        .map_err(|_| floor_refused("not JSON with unique members"))?;
+    let file: FloorFile =
+        serde_json::from_value(value).map_err(|_| floor_refused("not a floor file"))?;
+    if file.version != FORMAT_FLOOR_FORMAT.version {
+        return Err(floor_refused("unknown floor file version"));
+    }
+    let floor = file
+        .floors
+        .get(CHECKPOINT_READ_FORMAT.name)
+        .copied()
+        .unwrap_or(0);
+    if CHECKPOINT_READ_FORMAT.refuse_newer(floor).is_err() {
+        return Err(floor_refused("names a newer checkpoint version"));
+    }
+    Ok(floor)
+}
+
+/// Read and check the checkpoint at `path` together with its floor.
+///
+/// The file is decoded first, so a damaged record is refused for its own
+/// reason. The floor must then agree with the file: a floor naming version 3
+/// means a version 3 file was written, so a missing file is refused rather
+/// than read as empty, and a version 3 file needs a floor naming it. A floor
+/// of 3 beside a version 1 or 2 file is the image an interrupted first
+/// version 3 write leaves, and is read normally. A version 3 file that
+/// passes every check is still refused, last, because this build does not
+/// serve it yet; writing it back as version 2 would drop its activated
+/// labels and staged imports.
+pub(super) fn read(path: &Path) -> Result<Document, ErrorBody> {
+    let document = match File::open(path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(SIZE_LIMIT as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(unavailable)?;
+            if bytes.len() > SIZE_LIMIT {
+                return Err(unavailable("checkpoint file exceeds size limit"));
+            }
+            Some(schema::decode(&bytes)?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(unavailable(e)),
+    };
+    let floor = read_floor(&floor_path(path))?;
+    match document {
+        None if floor >= VERSION_3 => Err(floor_refused(
+            "names version 3 but the checkpoint is missing",
+        )),
+        None => Ok(Document::default()),
+        Some(document) if document.format_version >= VERSION_3 => {
+            if floor < VERSION_3 {
+                return Err(floor_refused("does not name the version 3 checkpoint"));
+            }
+            Err(unavailable(
+                "checkpoint version 3 is not served by this build yet",
+            ))
+        }
+        Some(document) => Ok(document),
     }
 }

@@ -25,8 +25,10 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The newest checkpoint version this decoder understands.
-pub(in crate::agent_data) const READABLE_VERSION: u64 = 3;
+/// The newest checkpoint version this decoder understands: the version the
+/// build reports to staging's floor check.
+pub(in crate::agent_data) const READABLE_VERSION: u64 =
+    crate::agent_data::CHECKPOINT_READ_FORMAT.version;
 
 /// Leads every stage proof, so the hash cannot be confused with any other
 /// digest taken over the same bytes.
