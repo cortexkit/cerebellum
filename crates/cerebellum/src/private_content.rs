@@ -257,6 +257,8 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        let path = format_tests::rename_target(&temporary, path);
         fs::rename(&temporary, path)?;
         // Windows cannot open a directory for syncing; its replace is the
         // durability boundary, as it is for the format floor writer.

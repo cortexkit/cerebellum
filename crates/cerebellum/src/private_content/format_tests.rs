@@ -1,6 +1,29 @@
 use super::*;
 use cerebellum_core::format_floor::read_floors;
 
+// Set on the blocking writer thread by the snapshot hook, consumed on that
+// same thread just before replacement. Never intercept a marker or another store.
+type Interrupt = (PathBuf, std::sync::mpsc::Sender<()>);
+thread_local! {
+    static INTERRUPT: std::cell::Cell<Option<Interrupt>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn rename_target<'a>(temporary: &Path, path: &'a Path) -> &'a Path {
+    let Some((expected, reached)) = INTERRUPT.take() else {
+        return path;
+    };
+    assert_eq!(path, expected);
+    let floor = path.with_file_name("format-floor.json");
+    let incoming: Value = serde_json::from_slice(&fs::read(temporary).unwrap()).unwrap();
+    assert_eq!(incoming["version"], 4);
+    assert_eq!(incoming["sessions"][0]["ref"], "new-head");
+    assert_eq!(read_floors(&floor).unwrap()[PRIVATE_CONTENT_FORMAT.name], 4);
+    reached.send(()).unwrap();
+    // Renaming a file onto its directory fails on all three platforms. Leave
+    // the temp file for write_atomically's normal error cleanup.
+    path.parent().unwrap()
+}
+
 const NOW: u64 = 20;
 const V3: &str = r#"{"version":3,"heads":{"legacy":{"desktop_app":{"at_ms":5,"agent_id":"a"}}},"runs":{},"agents":{"a":["signed_in_site"]}}"#;
 pub(super) const EMPTY_V4: &str = r#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#;
@@ -604,4 +627,127 @@ async fn a_failed_floor_raise_blocks_the_first_v4_replacement_of_a_legacy_file()
     assert_eq!(store.answer(&["unrelated"], NOW)["sources"], json!(SOURCES));
     assert_eq!(fs::read(scratch.floor()).unwrap(), floor);
     assert_eq!(fs::read(scratch.marks()).unwrap(), before);
+}
+
+/// Return the real files as they stood at shutdown, before exercising repair.
+async fn first_exact_save(legacy: bool, interrupt: bool) -> Value {
+    let scratch = Scratch::new();
+    if legacy {
+        fs::write(scratch.marks(), V3).unwrap();
+        fs::write(
+            scratch.floor(),
+            br#"{"version":1,"floors":{"private-content-marks":3}}"#,
+        )
+        .unwrap();
+    }
+    let store = scratch.open();
+    let (reached, observed) = std::sync::mpsc::channel();
+    if interrupt {
+        let target = scratch.marks();
+        *store.after_write_snapshot.lock().unwrap() = Some(Arc::new(move || {
+            INTERRUPT.set(Some((target.clone(), reached.clone())));
+        }));
+    }
+    let stamp = crate::private_content_marks_tests::head_stamp("new-head", "b");
+    store
+        .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, NOW)
+        .await;
+    let marker = scratch.0.join(MARKER_NAME);
+    if interrupt {
+        observed
+            .try_recv()
+            .expect("attempted replacement after raising the floor");
+        assert_eq!(store.health(), "unreadable");
+        assert_eq!(store.answer(&["unrelated"], NOW)["sources"], json!(SOURCES));
+        if legacy {
+            assert_eq!(fs::read(scratch.marks()).unwrap(), V3.as_bytes());
+        } else {
+            assert!(!scratch.marks().try_exists().unwrap());
+        }
+    } else {
+        assert_eq!(store.health(), "loaded");
+        let saved: Value = serde_json::from_slice(&fs::read(scratch.marks()).unwrap()).unwrap();
+        assert_eq!(saved["version"], 4);
+        assert_eq!(saved["sessions"][0]["ref"], "new-head");
+        assert_eq!(
+            saved["sessions"][0]["marks"]["desktop_app"]["agent_id"],
+            "b"
+        );
+    }
+    store.shut_down_cleanly_at(NOW);
+    drop(store);
+    assert_eq!(marker.try_exists().unwrap(), interrupt);
+    assert_eq!(
+        read_floors(&scratch.floor()).unwrap()[PRIVATE_CONTENT_FORMAT.name],
+        4
+    );
+    for entry in fs::read_dir(&scratch.0).unwrap() {
+        assert_ne!(
+            entry.unwrap().path().extension(),
+            Some(std::ffi::OsStr::new("tmp"))
+        );
+    }
+    let saved_floor = fs::read(scratch.floor()).unwrap();
+    let snapshot = json!({
+        "marks": scratch.marks().try_exists().unwrap().then(|| fs::read(scratch.marks()).unwrap()),
+        "floor": saved_floor,
+        "marker": interrupt.then(|| fs::read(marker).unwrap()),
+    });
+    if interrupt {
+        let restarted = scratch.open();
+        assert_eq!(
+            restarted.state.lock().unwrap().inherited_until_ms,
+            NOW + RETENTION_MS
+        );
+        assert_eq!(
+            restarted.answer(&["unrelated"], NOW)["sources"],
+            json!(SOURCES)
+        );
+        assert!(
+            restarted
+                .import_agent("c", &[Source::PersonBrowser].into())
+                .await
+        );
+        let repaired: Value = serde_json::from_slice(&fs::read(scratch.marks()).unwrap()).unwrap();
+        assert_eq!(repaired["version"], 4);
+        assert_eq!(repaired["sessions"], json!([]));
+        assert_eq!(repaired["agents"]["c"], json!(["person_browser"]));
+        let expected = if legacy {
+            serde_json::from_str::<Value>(V3).unwrap()["heads"].clone()
+        } else {
+            json!({})
+        };
+        assert_eq!(repaired["heads"], expected);
+        assert_eq!(fs::read(scratch.floor()).unwrap(), saved_floor);
+        assert_eq!(
+            restarted.answer(&["unrelated"], NOW + RETENTION_MS - 1)["sources"],
+            json!(SOURCES)
+        );
+        assert_eq!(
+            restarted.answer(&["unrelated"], NOW + RETENTION_MS)["sources"],
+            json!([])
+        );
+    }
+    snapshot
+}
+
+#[tokio::test]
+async fn failed_first_exact_rename_keeps_the_raised_floor_and_recovers_on_import() {
+    for legacy in [true, false] {
+        first_exact_save(legacy, true).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "export synthetic first-save bytes for both earlier readers"]
+async fn export_first_save_handoff() {
+    let cases = json!({
+        "committed": first_exact_save(false, false).await,
+        "upgraded": first_exact_save(true, false).await,
+        "interrupted": first_exact_save(true, true).await,
+        "missing": first_exact_save(false, true).await,
+    });
+    let path = std::env::var_os("CK_MARKS_WRITER_OUTPUT").expect("set a new output file path");
+    let out = fs::File::create_new(path).unwrap();
+    serde_json::to_writer(out, &cases).unwrap();
 }
