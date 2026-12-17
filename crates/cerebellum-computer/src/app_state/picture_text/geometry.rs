@@ -29,15 +29,12 @@ impl PictureTextRows {
                 omitted: false,
             };
         };
-        if text
-            .text_angle_deg
-            .is_some_and(|angle| !angle.is_finite() || angle.abs() > 1.0)
-        {
+        let Some(word_rotation) = WordRotation::from_degrees(text.text_angle_deg) else {
             return Self {
                 rows: Vec::new(),
                 omitted: true,
             };
-        }
+        };
 
         let image = ImageSize {
             width: f64::from(width),
@@ -68,7 +65,7 @@ impl PictureTextRows {
             }
             let bounds = match line.geometry {
                 RawLineGeometry::MacQuad(quad) => near_axis_quad(quad, image).map(|(_, rect)| rect),
-                RawLineGeometry::WindowsWords(words) => word_union(&words, image),
+                RawLineGeometry::WindowsWords(words) => word_union(&words, image, word_rotation),
             };
             let Some(bounds) = bounds else {
                 omitted = true;
@@ -232,7 +229,62 @@ fn near_axis_quad(quad: RawQuad, image: ImageSize) -> Option<(Corners, PixelBox)
     (envelope.nonempty() && near_axis).then_some((corners, envelope))
 }
 
-fn word_bounds(word: &RawRect, image: ImageSize) -> Option<PixelBox> {
+#[derive(Clone, Copy)]
+enum WordRotation {
+    Identity,
+    ClockwiseQuarter,
+    Half,
+    CounterclockwiseQuarter,
+    Oblique { sin: f64, cos: f64 },
+}
+
+impl WordRotation {
+    fn from_degrees(angle: Option<f64>) -> Option<Self> {
+        let angle = angle.unwrap_or(0.0);
+        if !angle.is_finite() {
+            return None;
+        }
+        let angle = angle % 360.0;
+        let angle = if angle > 180.0 {
+            angle - 360.0
+        } else if angle < -180.0 {
+            angle + 360.0
+        } else {
+            angle
+        };
+        Some(match angle {
+            0.0 => Self::Identity,
+            90.0 => Self::ClockwiseQuarter,
+            180.0 | -180.0 => Self::Half,
+            -90.0 => Self::CounterclockwiseQuarter,
+            angle => {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                Self::Oblique { sin, cos }
+            }
+        })
+    }
+
+    fn apply(self, (x, y): Point, image: ImageSize) -> Point {
+        // Windows reports the clockwise rotation needed to overlay its words on
+        // the image. In y-down JPEG coordinates, a positive angle turns right toward down.
+        let cx = image.width / 2.0;
+        let cy = image.height / 2.0;
+        match self {
+            Self::Identity => (x, y),
+            // Exact axis swaps and reflections avoid trigonometric drift at image edges.
+            Self::ClockwiseQuarter => ((cx + cy) - y, (cy - cx) + x),
+            Self::Half => (image.width - x, image.height - y),
+            Self::CounterclockwiseQuarter => ((cx - cy) + y, (cy + cx) - x),
+            Self::Oblique { sin, cos } => {
+                let dx = x - cx;
+                let dy = y - cy;
+                (cx + (dx * cos - dy * sin), cy + (dx * sin + dy * cos))
+            }
+        }
+    }
+}
+
+fn word_bounds(word: &RawRect, image: ImageSize, rotation: WordRotation) -> Option<PixelBox> {
     let right = word.x + word.width;
     let bottom = word.y + word.height;
     if !word.width.is_finite()
@@ -244,24 +296,58 @@ fn word_bounds(word: &RawRect, image: ImageSize) -> Option<PixelBox> {
     {
         return None;
     }
-    Some(PixelBox {
+    let bounds = PixelBox {
         top: word.y,
         left: word.x,
         bottom,
         right,
-    })
+    };
+    if matches!(rotation, WordRotation::Identity) {
+        return Some(bounds);
+    }
+    if !bounds.nonempty() {
+        return None;
+    }
+    let corners = bounds.corners().map(|point| rotation.apply(point, image));
+    if !corners.into_iter().all(|point| image.contains(point)) {
+        return None;
+    }
+    // Floating point can collapse a very small word even after raw validation.
+    let [a, b, c, d] = corners;
+    if ![
+        cross(a, b, c),
+        cross(b, c, d),
+        cross(c, d, a),
+        cross(d, a, b),
+    ]
+    .into_iter()
+    .all(|turn| turn > 0.0)
+    {
+        return None;
+    }
+    corners
+        .map(|(x, y)| PixelBox {
+            top: y,
+            left: x,
+            bottom: y,
+            right: x,
+        })
+        .into_iter()
+        .reduce(PixelBox::union)
 }
 
-fn word_union(words: &[RawRect], image: ImageSize) -> Option<PixelBox> {
+fn word_union(words: &[RawRect], image: ImageSize, rotation: WordRotation) -> Option<PixelBox> {
     let [first, rest @ ..] = words else {
         return None;
     };
     if words.len() > MAX_WORDS {
         return None;
     }
-    let bounds = rest.iter().try_fold(word_bounds(first, image)?, |a, b| {
-        Some(a.union(word_bounds(b, image)?))
-    })?;
+    let bounds = rest
+        .iter()
+        .try_fold(word_bounds(first, image, rotation)?, |a, b| {
+            Some(a.union(word_bounds(b, image, rotation)?))
+        })?;
     bounds.nonempty().then_some(bounds)
 }
 
@@ -589,16 +675,97 @@ mod tests {
     }
 
     #[test]
-    fn windows_angle_filter_is_inclusive_and_applies_to_the_entire_pass() {
-        for (angle, kept) in [
-            (None, true),
-            (Some(1.0), true),
-            (Some(-1.0), true),
-            (Some(1.01), false),
-            (Some(-1.01), false),
-            (Some(f64::NAN), false),
-            (Some(f64::INFINITY), false),
+    fn windows_3_3_degree_label_overlays_at_two_released_image_sizes() {
+        // The same off-center rectangle moves differently around each image center.
+        for (width, height, angle, expected) in [
+            (128, 64, 3.3, (17, 20, 28, 57)),
+            (128, 64, -3.3, (20, 19, 31, 56)),
+            (256, 128, 3.3, (13, 22, 24, 59)),
+            (256, 128, -3.3, (24, 17, 35, 55)),
+            (256, 128, 363.3, (13, 22, 24, 59)),
+            (256, 128, -363.3, (24, 17, 35, 55)),
         ] {
+            let rows = PictureTextRows::from_facts(
+                facts(
+                    vec![words("Save copy", vec![word(20.0, 20.0, 36.0, 8.0)])],
+                    OutlinePass::NotRun,
+                    Some(angle),
+                ),
+                width,
+                height,
+            );
+            let actual: Vec<_> = rows.rows().iter().map(PictureTextRow::bounds).collect();
+            assert_eq!(actual, [expected], "{width}x{height}, {angle} degrees");
+            assert!(!rows.omitted());
+        }
+    }
+
+    #[test]
+    fn windows_rotation_unions_corrected_words_not_the_raw_line_envelope() {
+        for angle in [30.0, -330.0] {
+            let rows = PictureTextRows::from_facts(
+                facts(
+                    vec![words(
+                        "Save copy",
+                        vec![word(20.0, 48.0, 14.0, 7.0), word(68.0, 57.0, 22.0, 12.0)],
+                    )],
+                    OutlinePass::NotRun,
+                    Some(angle),
+                ),
+                200,
+                100,
+            );
+            assert_eq!(rows.rows().len(), 1);
+            // Rotating the empty corners of the line envelope would give (8, 21, 62, 93).
+            assert_eq!(rows.rows()[0].bounds(), (8, 28, 62, 88));
+            assert!(!rows.omitted());
+        }
+    }
+
+    #[test]
+    fn windows_rotation_omits_only_rows_with_bad_raw_or_corrected_words() {
+        let rows = PictureTextRows::from_facts(
+            facts(
+                vec![
+                    words("Save copy", vec![word(20.0, 20.0, 36.0, 8.0)]),
+                    words(
+                        "Partly outside after rotation",
+                        vec![word(48.0, 11.0, 6.0, 8.0), word(0.0, 1.0, 6.0, 8.0)],
+                    ),
+                    // This word would fit after rotation, but its source is out of bounds.
+                    words("Raw outside", vec![word(-0.5, 16.0, 6.0, 6.0)]),
+                    words("Infinite width", vec![word(20.0, 20.0, f64::INFINITY, 8.0)]),
+                    words("NaN origin", vec![word(f64::NAN, 20.0, 10.0, 8.0)]),
+                    words(
+                        "Collapsed after rotation",
+                        vec![word(2.0, 20.0, f64::EPSILON * 2.0, 4.0)],
+                    ),
+                    mac("Mac", rect(12.0, 8.0, 24.0, 16.0).corners()),
+                ],
+                OutlinePass::Completed(vec![quad(rect(8.0, 4.0, 28.0, 20.0).corners())]),
+                Some(3.3),
+            ),
+            W,
+            H,
+        );
+        let actual: Vec<_> = rows
+            .rows()
+            .iter()
+            .map(|r| (r.label(), r.bounds(), r.inside_rectangle()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("Mac", (8, 12, 16, 24), true),
+                ("Save copy", (17, 20, 28, 57), false),
+            ]
+        );
+        assert!(rows.omitted());
+    }
+
+    #[test]
+    fn nonfinite_windows_angles_omit_the_entire_pass() {
+        for angle in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let rows = PictureTextRows::from_facts(
                 facts(
                     vec![
@@ -606,13 +773,67 @@ mod tests {
                         words("B", vec![word(20.0, 8.0, 4.0, 4.0)]),
                     ],
                     OutlinePass::NotRun,
+                    Some(angle),
+                ),
+                W,
+                H,
+            );
+            assert!(rows.rows().is_empty(), "{angle}");
+            assert!(rows.omitted(), "{angle}");
+        }
+    }
+
+    #[test]
+    fn windows_none_zero_and_full_turns_keep_exact_bounds() {
+        for angle in [
+            None,
+            Some(0.0),
+            Some(-0.0),
+            Some(360.0),
+            Some(-360.0),
+            Some(360.0 * 2.0_f64.powi(1000)),
+        ] {
+            let rows = PictureTextRows::from_facts(
+                facts(
+                    vec![words(
+                        "Save copy",
+                        vec![word(0.0, 0.0, 20.25, 16.0), word(32.75, 4.0, 31.25, 9.0)],
+                    )],
+                    OutlinePass::NotRun,
                     angle,
                 ),
                 W,
                 H,
             );
-            assert_eq!(rows.rows().len(), if kept { 2 } else { 0 }, "{angle:?}");
-            assert_eq!(rows.omitted(), !kept, "{angle:?}");
+            assert_eq!(rows.rows().len(), 1, "{angle:?}");
+            assert_eq!(rows.rows()[0].bounds(), (0, 0, 16, 64), "{angle:?}");
+            assert!(!rows.omitted(), "{angle:?}");
+        }
+    }
+
+    #[test]
+    fn windows_cardinal_rotations_keep_exact_edges() {
+        for (angle, expected) in [
+            (90.0, (0, 86, 20, 96)),
+            (-90.0, (44, 32, 64, 42)),
+            (180.0, (54, 76, 64, 96)),
+            (-180.0, (54, 76, 64, 96)),
+            (-270.0, (0, 86, 20, 96)),
+            (270.0, (44, 32, 64, 42)),
+            (450.0, (0, 86, 20, 96)),
+        ] {
+            let rows = PictureTextRows::from_facts(
+                facts(
+                    vec![words("Edge", vec![word(32.0, 0.0, 20.0, 10.0)])],
+                    OutlinePass::NotRun,
+                    Some(angle),
+                ),
+                W,
+                H,
+            );
+            assert_eq!(rows.rows().len(), 1, "{angle} degrees");
+            assert_eq!(rows.rows()[0].bounds(), expected, "{angle} degrees");
+            assert!(!rows.omitted(), "{angle} degrees");
         }
     }
 

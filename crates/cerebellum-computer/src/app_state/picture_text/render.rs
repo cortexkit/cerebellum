@@ -271,9 +271,9 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_angle_rejection_or_all_filtered_lines_render_nothing() {
+    fn a_nonfinite_angle_or_all_filtered_lines_render_nothing() {
         let angled = TextPass {
-            text_angle_deg: Some(1.01),
+            text_angle_deg: Some(f64::NAN),
             ..text_pass(vec![line("Save", 1)])
         };
         for rows in [
@@ -283,6 +283,26 @@ mod tests {
         ] {
             assert!(render_picture_text_suffix(BASE, IMAGE_ID, &rows).is_none());
         }
+    }
+
+    #[test]
+    fn corrected_windows_text_renders_as_an_observation_not_a_control_id() {
+        let pass = TextPass {
+            text_angle_deg: Some(3.3),
+            ..text_pass(vec![
+                line("Save copy", 40),
+                line("Outside after rotation", 1),
+            ])
+        };
+        assert_suffix(
+            BASE,
+            &rows_with(pass, OutlinePass::NotRun),
+            concat!(
+                "Text read from picture im1 (not control IDs):\n",
+                "r1 · “Save copy” · text\n",
+                "Some picture text was omitted.\n",
+            ),
+        );
     }
 
     #[test]

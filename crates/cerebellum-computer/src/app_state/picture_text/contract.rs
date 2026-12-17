@@ -20,6 +20,7 @@ pub struct TextPass {
     pub lines: Vec<RawLine>,
     pub offered_over_cap: bool,
     pub oversized_labels_skipped: u32,
+    /// Windows OCR's clockwise overlay angle in degrees around the image center.
     pub text_angle_deg: Option<f64>,
 }
 
