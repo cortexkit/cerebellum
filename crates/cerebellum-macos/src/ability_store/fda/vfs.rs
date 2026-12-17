@@ -850,4 +850,76 @@ mod tests {
             (ffi::SQLITE_INTERRUPT, Some(ffi::SQLITE_INTERRUPT))
         );
     }
+
+    #[test]
+    fn sleep_with_expired_deadline_returns_promptly_and_records_interrupt() {
+        let _guard = super::super::tests::FIXTURE_LOCK.lock().unwrap();
+        let mut context = test_context(None, Instant::now() - Duration::from_secs(1));
+        // SAFETY: zero is a valid value for each SQLite VFS field; sleep only
+        // accesses pAppData, which is set to the live context below.
+        let mut vfs: sqlite3_vfs = unsafe { std::mem::zeroed() };
+        vfs.pAppData = (&mut context as *mut Context).cast();
+        let started = Instant::now();
+        // SAFETY: vfs and its context remain live throughout this callback.
+        let slept = unsafe { sleep(&mut vfs, 10_000_000) };
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(slept, 0);
+        assert_eq!(context.failure(), Some(ffi::SQLITE_INTERRUPT));
+    }
+
+    #[test]
+    fn shm_lock_refuses_expired_lock_but_delegates_unlock() {
+        #[repr(C)]
+        struct TestFile {
+            file: sqlite3_file,
+            calls: Cell<usize>,
+            flags: Cell<c_int>,
+        }
+
+        unsafe extern "C" fn lock(
+            file: *mut sqlite3_file,
+            _: c_int,
+            _: c_int,
+            flags: c_int,
+        ) -> c_int {
+            // SAFETY: file points to the first field of a live TestFile.
+            let file = unsafe { &*file.cast::<TestFile>() };
+            file.calls.set(file.calls.get() + 1);
+            file.flags.set(flags);
+            ffi::SQLITE_BUSY
+        }
+
+        let _guard = super::super::tests::FIXTURE_LOCK.lock().unwrap();
+        let context = test_context(None, Instant::now() - Duration::from_secs(1));
+        let methods = sqlite3_io_methods {
+            xShmLock: Some(lock),
+            ..WAL_METHODS
+        };
+        let mut inner = TestFile {
+            file: sqlite3_file { pMethods: &methods },
+            calls: Cell::new(0),
+            flags: Cell::new(0),
+        };
+        let mut wrapped = WrappedFile {
+            methods: &WAL_METHODS,
+            inner: &mut inner.file,
+            context: &context,
+            shm: None,
+            wal: false,
+        };
+        let file = (&mut wrapped as *mut WrappedFile).cast();
+        // SAFETY: the wrapper and synthetic inner file are live for both calls.
+        unsafe {
+            assert_eq!(
+                shm_lock(file, 0, 1, ffi::SQLITE_SHM_LOCK | ffi::SQLITE_SHM_SHARED),
+                ffi::SQLITE_INTERRUPT
+            );
+            assert_eq!(inner.calls.get(), 0);
+            assert_eq!(context.failure(), Some(ffi::SQLITE_INTERRUPT));
+            let unlock = ffi::SQLITE_SHM_UNLOCK | ffi::SQLITE_SHM_SHARED;
+            assert_eq!(shm_lock(file, 0, 1, unlock), ffi::SQLITE_BUSY);
+            assert_eq!(inner.calls.get(), 1);
+            assert_eq!(inner.flags.get(), unlock);
+        }
+    }
 }
