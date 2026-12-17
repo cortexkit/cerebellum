@@ -1,0 +1,76 @@
+{
+  "queries": [
+    {
+      "answer": {
+        "private_content": false,
+        "sources": []
+      },
+      "fonso": "agent-x",
+      "session": "probe"
+    }
+  ],
+  "requests": [
+    {
+      "method": "agent_data.status",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "step": "activated"
+      }
+    },
+    {
+      "method": "agent_data.import",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "items": []
+      }
+    },
+    {
+      "method": "agent_data.activate",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {}
+    },
+    {
+      "method": "agent_data.diverged",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "refs": [
+          {
+            "state": "at_cut"
+          }
+        ]
+      }
+    }
+  ]
+}

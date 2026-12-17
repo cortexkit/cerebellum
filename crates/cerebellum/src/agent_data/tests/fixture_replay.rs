@@ -44,11 +44,11 @@ struct ExpectedQuery {
     answer: Value,
 }
 
-fn fixtures() -> PathBuf {
+pub(super) fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agent_data/tests/fixtures")
 }
 
-fn paired_cases(directory: &Path) -> Result<BTreeSet<String>, String> {
+pub(super) fn paired_cases(directory: &Path) -> Result<BTreeSet<String>, String> {
     let entries =
         fs::read_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
     let mut checkpoints = BTreeSet::new();
@@ -200,18 +200,25 @@ fn missing_fixture_pair_is_an_error() {
     assert_eq!(paired_cases(&home.0), Err("missing orphan.json".into()));
 }
 
-#[tokio::test]
-#[ignore = "requires writer-generated goldens copied into the reader checkout"]
-async fn replay_v3_fixtures() {
+pub(super) fn required_v3_cases() -> BTreeSet<String> {
     let manifest: Vec<String> =
         serde_json::from_str(include_str!("fixtures/required-v3.json")).unwrap();
     let required = manifest.iter().cloned().collect::<BTreeSet<_>>();
     assert!(!required.is_empty(), "empty v3 fixture manifest");
     assert_eq!(required.len(), manifest.len(), "duplicate v3 fixture stems");
+    required
+}
 
+#[tokio::test]
+#[ignore = "requires writer-generated goldens copied into the reader checkout"]
+async fn replay_v3_fixtures() {
     let directory = fixtures().join("v3");
     let actual = paired_cases(&directory).unwrap();
-    assert_eq!(actual, required, "v3 fixture pairs must match the manifest");
+    assert_eq!(
+        actual,
+        required_v3_cases(),
+        "v3 fixture pairs must match the manifest"
+    );
     for stem in actual {
         replay(&directory, &stem).await;
     }

@@ -15,6 +15,7 @@ mod schema;
 mod serve;
 mod versions;
 mod writer;
+mod writer_goldens;
 
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const AGENT: &str = "agent-x";

@@ -40,3 +40,20 @@ cargo test --locked -p cerebellum --lib agent_data::tests::fixture_replay::repla
 
 The ignored test fails without the directory, with missing or extra pairs,
 or on any disagreement with the expectations.
+
+In the writer checkout, the generator makes the checkpoints through the
+participant's wire routes and writes the reader expectations alongside them.
+Run the ignored generator in a writable checkout, or return the generated
+files from the build server. The default reproduction test checks both files
+of every pair byte for byte without rewriting them.
+
+```sh
+cargo test --locked -p cerebellum --lib agent_data::tests::writer_goldens::write_v3_goldens -- --ignored --exact
+cargo test --locked -p cerebellum --lib agent_data::tests::writer_goldens::reproduces_v3_goldens -- --exact
+```
+
+Run the `advanced` assertion on the reader revision. The writer deliberately
+answers `at_cut` for readable merged data regardless of additional labels.
+For the reader control, use an isolated copy of the `diverged` pair with only
+its `activated` map emptied: the same export baseline gives `at_cut` and the
+privacy query is clear. Do not edit the committed `last` baseline.
