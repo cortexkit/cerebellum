@@ -142,6 +142,78 @@ async fn a_version_1_checkpoint_is_read_and_written_back_as_version_2() {
 }
 
 #[tokio::test]
+async fn finished_version_one_snapshots_stay_inert_across_a_later_save() {
+    // The first writer kept the snapshot when it recorded the final step.
+    // Updating a different cut could carry it into a version 2 checkpoint.
+    for (step, method) in [
+        ("aborted", "agent_data.abort"),
+        ("activated", "agent_data.activate"),
+        ("released", "agent_data.release"),
+    ] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("cuts.json");
+        let mut request = params();
+        let mut replies = json!({});
+        // The source snapshot can outlive the local run that contributed a
+        // label. Reopening its history must not make that label permanent.
+        let mut sources = json!([]);
+        let expected = if step == "activated" {
+            replies["agent_data.import"] = json!({"request":params(), "reply":{"items":[]}});
+            json!({})
+        } else {
+            sources = json!(["person_browser"]);
+            let session = "283f99f2e03607d7dfd9b0100dd64601";
+            replies["agent_data.prepare"] = json!({
+                "request":params(), "reply":{"items":[{
+                    "sessionRef":session,"endOffset":57,"stream":"reserved:cerebellum",
+                    "digest":"0559714dd398612f7b91e4b27c1bb2db56f6d4e025b5ef831500eb713450fbe5",
+                    "ref_kind":"agent","ref":AGENT,"format":"cerebellum-marks/v1","frozen":false
+                }],"external":[]}
+            });
+            if step == "released" {
+                request["holder"] = json!("02020202020202020202020202020202");
+                replies["agent_data.export"] = json!({
+                    "request":params(), "reply":{"items":[{"sessionRef":session,"endOffset":57}]}
+                });
+                json!({"enforced":false})
+            } else {
+                json!({})
+            }
+        };
+        replies[method] = json!({"request":request, "reply":expected});
+        let finished = json!({
+            "step":step, "refs":params()["refs"], "replies":replies,
+            "payloads":{(AGENT):{"v":1,"agent_id":AGENT,"sources":sources}}
+        });
+        let original = serde_json::to_vec(&json!({
+            "format_version":1, "cuts":{(CUT):finished}
+        }))
+        .unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let door = Arc::new(FakeDoor::default());
+        for version in [1, 2] {
+            let receiver = durable(&door, &path);
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(saved(&path)["format_version"], version);
+            assert_eq!(
+                call(&receiver, "agent_data.status", params()).await,
+                json!({"step":step})
+            );
+            assert_eq!(call(&receiver, method, request.clone()).await, expected);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(receiver.private_content.export_agent(AGENT).is_empty());
+            assert!(door.calls.lock().unwrap().is_empty());
+            if version == 1 {
+                let mut other = params();
+                other["cutId"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+                call(&receiver, "agent_data.abort", other).await;
+                assert_eq!(saved(&path)["cuts"][CUT], finished);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn checkpoint_versions_this_build_cannot_read_are_unavailable() {
     for bytes in [
         &br#"{"format_version":3,"cuts":{}}"#[..],
