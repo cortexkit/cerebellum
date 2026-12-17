@@ -1,4 +1,5 @@
 use super::*;
+use cerebellum_computer::app_state::image::WindowImageCapture;
 use cerebellum_computer::app_state::render::{render_state_bounded, MAX_STATE_TEXT_BYTES};
 use cerebellum_computer::app_state::source::ReadLimitsHit;
 
@@ -9,6 +10,8 @@ use cerebellum_windows::desk_trace as read_state_desk_trace;
 
 #[cfg(test)]
 mod picture_text;
+#[cfg(test)]
+pub(crate) use picture_text::PictureTextWorkerTest;
 
 fn partial_read_note(limits: ReadLimitsHit, unreadable: usize) -> String {
     fn count(number: usize) -> String {
@@ -142,9 +145,15 @@ mod windows_focus_trace_tests {
 }
 
 enum ReadBackend<B> {
-    Legacy(B),
+    Legacy(LegacyReadBackend<B>),
     #[cfg(target_os = "linux")]
     Linux(LinuxReadBackend),
+}
+
+struct LegacyReadBackend<B> {
+    backend: B,
+    #[cfg(test)]
+    synthetic_capture: Option<WindowImageCapture>,
 }
 
 #[cfg(target_os = "linux")]
@@ -326,6 +335,16 @@ where
             None
         };
 
+        #[cfg(test)]
+        let (test_now, test_sleep, synthetic_capture) = crate::tool_result::PICTURE_TEXT_TEST
+            .try_with(|fixture| {
+                (
+                    fixture.now.clone(),
+                    fixture.sleep.clone(),
+                    fixture.capture.take(),
+                )
+            })
+            .unwrap_or_default();
         let source = self.app_state_source.clone();
         let read_grant = grant.clone();
         let expand_menus =
@@ -358,22 +377,34 @@ where
             // full tree for a full read, the zoomed subtree for a zoomed
             // read, in both cases before any filter narrows what is shown,
             // so a narrowed read gets the same recovery as a full one.
+            #[cfg(test)]
+            let now = || match &test_now {
+                Some(now) => now(),
+                None => std::time::Instant::now(),
+            };
+            #[cfg(not(test))]
+            let now = std::time::Instant::now;
+            #[cfg(test)]
+            let sleep = |delay| match &test_sleep {
+                Some(sleep) => sleep(delay),
+                None => std::thread::sleep(delay),
+            };
+            #[cfg(not(test))]
+            let sleep = std::thread::sleep;
             let reread_shell = |raw: &mut RawAppState| {
                 raw.reread_shell_windows(
                     source.as_ref(),
                     &read_grant,
                     RereadTiming {
                         phase: std::time::Duration::from_millis(crate::budgets::AX_TREE_PHASE_MS),
-                        now: &std::time::Instant::now,
+                        now: &now,
                         call_end: read_work.deadline(),
                     },
                     |delay| {
-                        if read_work.stopped()
-                            || std::time::Instant::now() + delay >= read_work.deadline()
-                        {
+                        if read_work.stopped() || now() + delay >= read_work.deadline() {
                             return false;
                         }
-                        std::thread::sleep(delay);
+                        sleep(delay);
                         !read_work.stopped()
                     },
                 );
@@ -815,8 +846,13 @@ where
                 |front| front.fronting,
             ),
         };
-        let backend = (!linux_read && parsed.include_image && image_permission_live)
-            .then(|| ReadBackend::Legacy(make_backend(&grant)));
+        let backend = (!linux_read && parsed.include_image && image_permission_live).then(|| {
+            ReadBackend::Legacy(LegacyReadBackend {
+                backend: make_backend(&grant),
+                #[cfg(test)]
+                synthetic_capture,
+            })
+        });
         #[cfg(target_os = "linux")]
         let backend = linux_backend.or(backend);
         match self
@@ -839,7 +875,7 @@ where
             )
             .await
         {
-            Ok((Some(image), _, fronting, background_fronting)) => {
+            Ok((Some(image), _, fronting, background_fronting, _)) => {
                 image_fronting = background_fronting.or(image_fronting);
                 if let Some(fronting) = fronting {
                     reply["image_fronting"] = json!(fronting);
@@ -875,7 +911,7 @@ where
                     "height_px": image.height_px,
                 });
             }
-            Ok((None, Some((reason, detail)), fronting, background_fronting)) => {
+            Ok((None, Some((reason, detail)), fronting, background_fronting, _)) => {
                 image_fronting = background_fronting.or(image_fronting);
                 reply["image_unavailable"] = json!({"reason": reason.as_str()});
                 if let Some(detail) = detail {
@@ -885,7 +921,7 @@ where
                     reply["image_fronting"] = json!(fronting);
                 }
             }
-            Ok((None, None, _, _)) => {
+            Ok((None, None, _, _, _)) => {
                 if parsed.include_image && !image_permission_live {
                     reply["image_unavailable"] = json!({
                         "reason": ImageUnavailable::ScreenRecordingNotLive.as_str(),
@@ -930,6 +966,7 @@ where
 
     /// Finalize one text-free state-read row, with or without an image.
     /// Pixels are released only through custody, after this same row is final.
+    /// The last field records whether the capture's owning PID matches the grant's PID.
     async fn journal_state_read(
         &self,
         identity: JournalIdentity,
@@ -944,6 +981,7 @@ where
             Option<(ImageUnavailable, Option<Value>)>,
             Option<ImageFronting>,
             Option<fronting::Fronting>,
+            bool,
         ),
         ImageUnavailable,
     > {
@@ -1001,16 +1039,21 @@ where
                 custody
                     .finalize_read(reservation, false)
                     .map_err(|_| ImageUnavailable::AuditUnavailable)?;
-                return Ok((None, None, None, None));
+                return Ok((None, None, None, None, false));
             };
+            let mut capture_owned_by_grant = false;
             let image = release_through_custody(&mut custody, || {
+                let mut check_owner = |result: Result<WindowImageCapture, ImageUnavailable>| {
+                    result
+                        .inspect(|capture| capture_owned_by_grant = capture.owning_pid == grant.pid)
+                };
                 #[cfg(not(target_os = "linux"))]
-                let ReadBackend::Legacy(backend) = backend;
+                let ReadBackend::Legacy(legacy) = backend;
                 #[cfg(target_os = "linux")]
-                let backend = match backend {
-                    ReadBackend::Legacy(backend) => backend,
+                let legacy = match backend {
+                    ReadBackend::Legacy(legacy) => legacy,
                     ReadBackend::Linux(backend) => {
-                        return capture_linux_image(
+                        return check_owner(capture_linux_image(
                             backend,
                             &mut make_driver(),
                             &grant,
@@ -1025,9 +1068,18 @@ where
                                 let own_input = own_input.clone();
                                 move || own_input.end_posting(posting)
                             },
-                        );
+                        ));
                     }
                 };
+                // Substitute pixels only after the backend was admitted and
+                // custody committed the real capture dispatch.
+                #[cfg(test)]
+                if image_plan.requested {
+                    if let Some(capture) = legacy.synthetic_capture {
+                        return check_owner(Ok(capture));
+                    }
+                }
+                let backend = legacy.backend;
                 if let Some(plan) = &image_plan.background_picture {
                     #[cfg(all(windows, feature = "desk-probe"))]
                     let began = image_phase.as_ref().map(|_| std::time::Instant::now());
@@ -1044,7 +1096,7 @@ where
                     if let Some((observed, began)) = image_phase.zip(began) {
                         let _ = observed.send(began.elapsed());
                     }
-                    return captured;
+                    return check_owner(captured);
                 }
                 // The observed bracket posts a heartbeat, just as keys does;
                 // do not mistake that input for the person's next action.
@@ -1070,7 +1122,7 @@ where
                 if let Some(posting) = posting {
                     own_input.end_posting(posting);
                 }
-                captured
+                check_owner(captured)
             });
             if !custody.finalized {
                 return Err(ImageUnavailable::AuditUnavailable);
@@ -1078,7 +1130,13 @@ where
             let fronting = trace.evidence.into_inner().fronting;
             let background_fronting = trace.background_fronting.get();
             Ok(match image {
-                Ok(image) => (Some(image), None, fronting, background_fronting),
+                Ok(image) => (
+                    Some(image),
+                    None,
+                    fronting,
+                    background_fronting,
+                    capture_owned_by_grant,
+                ),
                 Err(reason) => {
                     let detail = match reason {
                         ImageUnavailable::FrontingBoundExceeded => trace
@@ -1088,7 +1146,13 @@ where
                         _ => image_withholding::record(reason, trace.withholding.get())
                             .map(image_withholding::ImageWithholding::detail),
                     };
-                    (None, Some((reason, detail)), fronting, background_fronting)
+                    (
+                        None,
+                        Some((reason, detail)),
+                        fronting,
+                        background_fronting,
+                        false,
+                    )
                 }
             })
         })
