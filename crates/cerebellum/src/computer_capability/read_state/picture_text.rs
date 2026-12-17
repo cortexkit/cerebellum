@@ -20,10 +20,11 @@ use cerebellum_computer::app_state::picture_text::{read_picture_text_with, Pictu
 use cerebellum_computer::app_state::source::{
     AppStateSource, RawAppState, RereadTiming, ShellReread,
 };
+use cerebellum_computer::dispatch::RestoreStatus;
 use cerebellum_computer::platform::ProcessGrant;
 use tokio::sync::Semaphore;
 
-use super::{quarantine::CallWork, ParsedReadState};
+use super::{fronting, quarantine::CallWork, ParsedReadState};
 use crate::tool_result::RESULT_BIND;
 use crate::tool_result::{set_picture_text, PICTURE_TEXT};
 use crate::{CancelHandle, TerminalArbiter};
@@ -163,6 +164,43 @@ fn observe_during_wait(
     number.filter(|&number| number != 0 && observed_at < bound)
 }
 
+pub(in crate::computer_capability) fn released_picture_is_eligible(
+    image: &ReleasedImage,
+    retained_window_number: u32,
+    end: Option<&fronting::HookedEnd>,
+    background_fronting: Option<fronting::Fronting>,
+) -> bool {
+    if retained_window_number == 0 || image.window_id.parse::<u32>() != Ok(retained_window_number) {
+        return false;
+    }
+    // The fallback's report can describe restoration before cleanup is done.
+    // Only the background picture taken without a fallback qualifies.
+    if background_fronting.is_some() {
+        return false;
+    }
+    let bad_restore = |restore| {
+        matches!(
+            restore,
+            RestoreStatus::Failed { .. } | RestoreStatus::SkippedPerson { .. }
+        )
+    };
+    end.is_none_or(|end| {
+        end.refusal.is_none()
+            && end
+                .report
+                .as_ref()
+                .is_none_or(|report| !bad_restore(report.restore))
+            && end.decided.is_none_or(|decision| {
+                !bad_restore(decision.restore) && !decision.person_input_during_fronting
+            })
+            && matches!(end.finished, None | Some((None, false)))
+            && end
+                .cell
+                .as_ref()
+                .is_none_or(|cell| cell.picture_restore_is_quiescent())
+    })
+}
+
 #[derive(Clone)]
 struct StopContext {
     terminal: Option<Weak<TerminalArbiter>>,
@@ -195,7 +233,7 @@ impl Drop for StopOnDrop {
 /// Try to publish rows for the already authorized, registered picture. Before
 /// calling, prove the picture eligible and finish any temporary foreground switch
 /// and required restoration.
-pub(super) async fn supplement_released_picture(
+pub(in crate::computer_capability) async fn supplement_released_picture(
     image: &ReleasedImage,
     image_id: String,
     dispatch_deadline: Instant,

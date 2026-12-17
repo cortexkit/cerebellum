@@ -521,6 +521,50 @@ impl RestoreCell {
         self.inner().decided
     }
 
+    /// Proof for optional picture text. If cleanup is using the cell, skip
+    /// the supplement rather than wait for a decision or a lock.
+    #[cfg(test)]
+    pub(crate) fn picture_restore_is_quiescent(&self) -> bool {
+        self.inner.try_lock().is_ok_and(|inner| {
+            inner.decided.is_some_and(|decision| {
+                decision.restore == cerebellum_computer::dispatch::RestoreStatus::Restored
+                    && !decision.person_input_during_fronting
+            }) && inner.deciding.is_none()
+                && inner.pending_since.is_none()
+                && !inner.handoff_owed
+                && !inner.watch_holds
+                && inner.late_start.is_none()
+                && inner.lock.is_none()
+                && inner.reads_in_flight == 0
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_each_picture_restore_blocker(&self, mut check: impl FnMut(&'static str)) {
+        assert!(self.picture_restore_is_quiescent());
+        macro_rules! while_set {
+            ($field:ident, $blocked:expr, $before:expr) => {{
+                self.inner().$field = $blocked;
+                check(stringify!($field));
+                self.inner().$field = $before;
+            }};
+        }
+        let decision = self.decided();
+        while_set!(decided, None, decision);
+        while_set!(deciding, Some(DecidingRestore::begin()), None);
+        while_set!(pending_since, Some(1), None);
+        while_set!(handoff_owed, true, false);
+        while_set!(watch_holds, true, false);
+        while_set!(
+            late_start,
+            Some(Box::new(|| panic!("started a deferred restore"))),
+            None
+        );
+        while_set!(lock, Some(Box::new(())), None);
+        while_set!(reads_in_flight, 1, 0);
+        assert!(self.picture_restore_is_quiescent());
+    }
+
     #[cfg(windows)]
     pub(crate) fn settled_windows_restore(&self) -> bool {
         let inner = self.inner();
@@ -1504,6 +1548,11 @@ impl TerminalArbiter {
 
     pub fn current() -> Option<Arc<Self>> {
         CALL_TERMINAL.try_with(Arc::clone).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_restore_for_test(&self) -> Option<Arc<RestoreCell>> {
+        self.state.lock().unwrap().restore.clone()
     }
 
     pub(crate) fn begin_own_browser_startup(&self) -> bool {

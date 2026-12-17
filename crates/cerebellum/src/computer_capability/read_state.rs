@@ -9,7 +9,7 @@ use cerebellum_linux::desk_trace as read_state_desk_trace;
 use cerebellum_windows::desk_trace as read_state_desk_trace;
 
 #[cfg(test)]
-mod picture_text;
+pub(super) mod picture_text;
 #[cfg(test)]
 pub(crate) use picture_text::PictureTextWorkerTest;
 
@@ -979,11 +979,8 @@ where
                     "height_px": image.height_px,
                 });
                 #[cfg(test)]
-                if fronting.is_none()
-                    && _capture_owned_by_grant
-                    && window_number.is_some_and(|number| Some(number) == retained_window_number)
-                {
-                    picture_to_supplement = Some((image, image_id));
+                if _capture_owned_by_grant {
+                    picture_to_supplement = Some((image, image_id, background_fronting));
                 }
             }
             Ok((None, Some((reason, detail)), fronting, background_fronting, _)) => {
@@ -1009,6 +1006,8 @@ where
                 return refusal;
             }
         }
+        #[cfg(test)]
+        let mut picture_hook_end = None;
         if let Some(hooks) = &image_hooks {
             let end = hooks.end();
             image_fronting = Some(fronting::hooked_fronting(
@@ -1016,6 +1015,10 @@ where
                 fronting::Purpose::NeedsFront,
                 &end,
             ));
+            #[cfg(test)]
+            {
+                picture_hook_end = Some(end);
+            }
         }
         if linux_read && parsed.bring_to_front && reply.get("image_fronting").is_none() {
             reply["image_fronting"] = json!({
@@ -1036,11 +1039,18 @@ where
             sessions.remember_seen(&conversation_key, &grant, seen);
         }
         admission.decorate(&mut reply);
-        // Recognize only pictures known to have been taken without a focus
-        // switch. A reply saying focus was restored does not prove cleanup finished.
         #[cfg(test)]
-        if image_hooks.is_none() && fronting.is_none() {
-            if let Some((image, image_id)) = picture_to_supplement {
+        if let (Some((image, image_id, background_fronting)), Some(number)) =
+            (picture_to_supplement, retained_window_number)
+        {
+            // A one-way foreground switch owes no restore. A temporary
+            // switch needs proof from the hooks, not from the reply summary.
+            if picture_text::released_picture_is_eligible(
+                &image,
+                number,
+                picture_hook_end.as_ref(),
+                background_fronting,
+            ) {
                 Box::pin(picture_text::supplement_released_picture(
                     &image,
                     image_id,
