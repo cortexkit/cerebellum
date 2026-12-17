@@ -42,6 +42,8 @@ tokio::task_local! {
     pub(crate) static PICTURE_TEXT: PictureTextSlot;
     #[cfg(test)]
     pub(crate) static PICTURE_TEXT_TEST: PictureTextWorkerTest;
+    #[cfg(test)]
+    pub(crate) static PICTURE_TEXT_TEST_BASE_PADDING: Cell<Option<usize>>;
     /// Why this call's screenshot has no handle, for its text only: the bytes
     /// were returned, but too large for `image.resolve` to send back in one
     /// frame. The structured reply says the same through its own rule.
@@ -495,7 +497,46 @@ pub(crate) fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
 pub(crate) fn finish_arbitrated_response(
     planes: &Planes,
     request: &Frame,
+    response: Frame,
+) -> Frame {
+    finish_arbitrated_response_inner(
+        planes,
+        request,
+        response,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn finish_arbitrated_response_with_picture_text(
+    planes: &Planes,
+    request: &Frame,
+    response: Frame,
+    receipt: Option<&PictureTextReceipt>,
+) -> Frame {
+    match receipt {
+        Some(receipt) => {
+            let mut response =
+                finish_arbitrated_response_inner(planes, request, response, Some(receipt));
+            if response.header.ty == subc_protocol::FrameType::Response {
+                response.header.len = response
+                    .body
+                    .len()
+                    .try_into()
+                    .expect("wire body fits in u32");
+            }
+            response
+        }
+        None => finish_arbitrated_response(planes, request, response),
+    }
+}
+
+fn finish_arbitrated_response_inner(
+    planes: &Planes,
+    request: &Frame,
     mut response: Frame,
+    #[cfg(test)] picture_text_receipt: Option<&PictureTextReceipt>,
 ) -> Frame {
     if response.header.ty != subc_protocol::FrameType::Response {
         return response;
@@ -531,12 +572,20 @@ pub(crate) fn finish_arbitrated_response(
         || reply.get("structuredContent").is_some()
         || reply.get("held").is_some()
     {
+        #[cfg(test)]
+        if let Some(receipt) = picture_text_receipt {
+            return finish_picture_text_response(response, reply, receipt);
+        }
         return match serde_json::from_value::<ToolResult>(reply) {
             Ok(result) if result::validate(&result).is_ok() => response,
             _ => encoding_fallback(response),
         };
     }
 
+    #[cfg(test)]
+    if picture_text_receipt.is_some() && response.body.len() >= result::MAX_RESULT_BYTES {
+        return encoding_fallback(response);
+    }
     let body = match encode(reply) {
         Ok(body) => body,
         Err(_) => return encoding_fallback(response),
@@ -548,6 +597,92 @@ pub(crate) fn finish_arbitrated_response(
         }
         _ => encoding_fallback(response),
     }
+}
+
+#[cfg(test)]
+fn finish_picture_text_response(
+    mut response: Frame,
+    mut reply: Value,
+    receipt: &PictureTextReceipt,
+) -> Frame {
+    let under_limit = response.body.len() < result::MAX_RESULT_BYTES;
+    if !receipt.matches_committed_projection(response.header.ty, &reply) {
+        if !under_limit {
+            return encoding_fallback(response);
+        }
+        return match serde_json::from_value::<ToolResult>(reply) {
+            Ok(result) if result::validate(&result).is_ok() => response,
+            _ => encoding_fallback(response),
+        };
+    }
+    if under_limit && validate_preserving_picture(&mut reply) {
+        return response;
+    }
+
+    let truncate = |text: &mut Value| match text {
+        Value::String(text) if text.is_char_boundary(receipt.original_len) => {
+            text.truncate(receipt.original_len);
+            true
+        }
+        _ => false,
+    };
+    if !truncate(&mut reply["structuredContent"]["state_text"])
+        || !truncate(&mut reply["content"][0]["text"])
+    {
+        return encoding_fallback(response);
+    }
+
+    // Keep the full envelope: ToolResult does not model the arbiter's fronting report.
+    response.body.clear();
+    if serde_json::to_writer(&mut response.body, &reply).is_err()
+        || response.body.len() >= result::MAX_RESULT_BYTES
+    {
+        return encoding_fallback(response);
+    }
+    let Ok(result) = serde_json::from_value::<ToolResult>(reply) else {
+        return encoding_fallback(response);
+    };
+    if result::validate(&result).is_ok()
+        && matches!(result.content.first(), Some(ContentPart::Text { text }) if receipt.mark_removed(text))
+    {
+        response
+    } else {
+        encoding_fallback(response)
+    }
+}
+
+#[cfg(test)]
+fn validate_preserving_picture(reply: &mut Value) -> bool {
+    use serde::Deserialize as _;
+
+    // The receipt match already established at most one image. Lend its data
+    // to the typed validator so a failed check leaves the parsed envelope
+    // available for rollback without copying the picture.
+    let image = reply["content"]
+        .as_array()
+        .and_then(|parts| parts.iter().position(|part| part["type"] == "image"));
+    let Some(index) = image else {
+        return ToolResult::deserialize(&*reply)
+            .is_ok_and(|result| result::validate(&result).is_ok());
+    };
+    let Value::String(data) = &mut reply["content"][index]["data"] else {
+        return false;
+    };
+    let mut data = std::mem::take(data);
+    let valid = ToolResult::deserialize(&*reply).is_ok_and(|mut result| {
+        let Some(ContentPart::Image(image)) = result.content.get_mut(index) else {
+            return false;
+        };
+        std::mem::swap(&mut image.data, &mut data);
+        let valid = result::validate(&result).is_ok();
+        let ContentPart::Image(image) = &mut result.content[index] else {
+            unreachable!("validation does not change content");
+        };
+        std::mem::swap(&mut image.data, &mut data);
+        valid
+    });
+    reply["content"][index]["data"] = Value::String(data);
+    valid
 }
 
 /// Use a non-fallible, known-good reply when the negotiated envelope itself is
@@ -664,6 +799,15 @@ pub(crate) fn encode_with_held(
     reply: Value,
     held: Option<result::HeldReply>,
 ) -> Result<Vec<u8>, ModuleError> {
+    #[cfg(test)]
+    let reply = {
+        let mut reply = reply;
+        if let Ok(Some(padding)) = PICTURE_TEXT_TEST_BASE_PADDING.try_with(Cell::take) {
+            assert!(reply["image"]["data_b64"].is_string());
+            reply["fixture_padding"] = Value::String("x".repeat(padding));
+        }
+        reply
+    };
     let mut result = project(reply);
     if let Some(held) = held {
         result.is_error = None;
