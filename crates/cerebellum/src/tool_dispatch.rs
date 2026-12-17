@@ -1100,8 +1100,15 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
             #[cfg(test)]
             let settlement = {
                 let receipt = pending.observation.picture_text_receipt.take();
+                let rewrite = planes
+                    .call_record_workers
+                    .rewrite_settlement_frame
+                    .lock()
+                    .unwrap()
+                    .take();
+                let rewritten = rewrite.map(|rewrite| rewrite(out.clone()));
                 journal::call_records::Settlement::from_reply_with_picture_text(
-                    out,
+                    rewritten.as_ref().unwrap_or(out),
                     evidence,
                     receipt.as_deref().and_then(std::sync::OnceLock::get),
                 )

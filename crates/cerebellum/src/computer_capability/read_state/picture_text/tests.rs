@@ -275,10 +275,6 @@ fn planes(storage: InMemoryJournalStorage, source: Arc<Shell>, route: Route) -> 
 }
 
 fn capture(owning_pid: u32) -> WindowImageCapture {
-    let mut jpeg = Vec::new();
-    jpeg_encoder::Encoder::new(&mut jpeg, 90)
-        .encode(&[255; 8 * 8 * 3], 8, 8, jpeg_encoder::ColorType::Rgb)
-        .unwrap();
     WindowImageCapture {
         window_id: "42".into(),
         owning_pid,
@@ -286,12 +282,22 @@ fn capture(owning_pid: u32) -> WindowImageCapture {
         window_points: (8.0, 8.0),
         captured_px: (8, 8),
         exact_axes: true,
-        jpeg,
+        jpeg: fixture_jpeg(255),
     }
+}
+
+fn fixture_jpeg(luma: u8) -> Vec<u8> {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90)
+        .encode(&[luma; 8 * 8 * 3], 8, 8, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    jpeg
 }
 
 struct Read {
     body: Value,
+    frame: Frame,
+    rewritten: Option<Frame>,
     receipt: Option<PictureTextReceiptCell>,
     submitted: usize,
     captures: usize,
@@ -324,6 +330,8 @@ struct Request {
     view: Value,
     expired_dispatch: bool,
     record_display: bool,
+    settlement_variant: Option<SettlementVariant>,
+    base_padding: Option<usize>,
 }
 
 impl Default for Request {
@@ -335,6 +343,8 @@ impl Default for Request {
             view: json!({"include_image": true}),
             expired_dispatch: false,
             record_display: false,
+            settlement_variant: None,
+            base_padding: None,
         }
     }
 }
@@ -384,6 +394,10 @@ async fn wire_read(
     });
     let slot = options.scoped.then(PictureTextSlot::default);
     let receipt = slot.as_ref().map(|slot| slot.receipt.clone());
+    let rewritten = options.settlement_variant.map(|variant| {
+        assert!(options.keyed);
+        variant.install(planes, receipt.as_ref().unwrap().clone())
+    });
     let serve = async {
         crate::tool_display::started();
         let handler = Box::pin(async {
@@ -416,16 +430,24 @@ async fn wire_read(
         crate::tool_display::ACTIVE.scope(
             timing,
             PICTURE_TEXT_TEST.scope(fixture, async {
-                if let Some(slot) = slot {
-                    PICTURE_TEXT
-                        .scope(slot, async {
+                PICTURE_TEXT_TEST_BASE_PADDING
+                    .scope(Cell::new(options.base_padding), async {
+                        if let Some(slot) = slot {
+                            PICTURE_TEXT
+                                .scope(slot, async {
+                                    serve.await.unwrap();
+                                    PICTURE_TEXT
+                                        .with(|slot| assert!(slot.supplement.borrow().is_none()));
+                                })
+                                .await;
+                        } else {
                             serve.await.unwrap();
-                            PICTURE_TEXT.with(|slot| assert!(slot.supplement.borrow().is_none()));
-                        })
-                        .await
-                } else {
-                    serve.await.unwrap();
-                }
+                        }
+                        assert!(
+                            PICTURE_TEXT_TEST_BASE_PADDING.with(|padding| padding.get().is_none())
+                        );
+                    })
+                    .await;
             }),
         ),
     );
@@ -458,7 +480,7 @@ async fn wire_read(
         let result: result::ToolResult = serde_json::from_slice(&frame.body).unwrap();
         result::validate(&result).unwrap();
     }
-    if options.keyed {
+    if options.keyed && rewritten.is_none() {
         let Lookup::Own(snapshot) = planes
             .calls
             .lookup(&principal_label(facts.principal.as_ref()), CALL_KEY)
@@ -486,15 +508,18 @@ async fn wire_read(
     if options.record_display {
         drop(writer);
         let (egress, queue) = tokio::sync::mpsc::channel(1);
-        egress.send(frame).await.unwrap();
+        egress.send(frame.clone()).await.unwrap();
         drop(egress);
         crate::egress::drain_writer(tokio::io::sink(), queue, planes.egress_deadlines.clone())
             .await
             .unwrap();
     }
+    let rewritten = rewritten.map(|mut rewritten| rewritten.try_recv().unwrap());
     let delays = delays.lock().unwrap().clone();
     Read {
         body,
+        frame,
+        rewritten,
         receipt,
         submitted: recorder.submitted.load(Ordering::Relaxed),
         captures: recorder.captures.load(Ordering::Relaxed),
@@ -515,12 +540,13 @@ fn check_delivered_supplement(body: &Value, receipt: &PictureTextReceipt) -> Str
     assert_eq!(receipt.image_id, image_id);
     let hash: [u8; 32] = Sha256::digest(state_text.as_bytes()).into();
     assert_eq!(receipt.state_text_sha256, hash);
+    assert!(receipt.matches_committed_projection(FrameType::Response, body));
     let PictureTextDelivery::Direct {
         part_id,
         data_sha256,
     } = &receipt.delivery
     else {
-        panic!("the keyed read delivers a direct image");
+        return image_id.to_owned();
     };
     let picture = body["content"]
         .as_array()
@@ -626,6 +652,9 @@ enum BoundaryChange {
     InvalidEnvelope,
     RemoveRoute,
     TerminalStop,
+    CompetingStop,
+    EncodeSizeFallback,
+    Settlement(SettlementVariant),
 }
 
 impl BoundaryChange {
@@ -635,7 +664,12 @@ impl BoundaryChange {
 
     fn apply(self, candidate: &mut Value) -> bool {
         match self {
-            Self::None | Self::RemoveRoute | Self::TerminalStop => return false,
+            Self::None
+            | Self::RemoveRoute
+            | Self::TerminalStop
+            | Self::CompetingStop
+            | Self::EncodeSizeFallback
+            | Self::Settlement(_) => return false,
             Self::Text => {
                 let text = candidate["content"][0]["text"].as_str().unwrap();
                 assert!(text.contains(PICTURE_MARKER));
@@ -726,6 +760,8 @@ struct BoundaryRead {
     disclosed_bytes: usize,
     encoded_handle: String,
     committed_projection: Option<Value>,
+    storage: InMemoryCallRecordStorage,
+    rewritten: Option<Frame>,
 }
 
 fn boundary_request(corr: u64, keyed: bool) -> Frame {
@@ -766,6 +802,11 @@ async fn boundary_read(
     let storage = InMemoryJournalStorage::new();
     let mut planes = planes(storage.clone(), source.clone(), Route::default());
     planes.management = management.clone();
+    let records = InMemoryCallRecordStorage::new();
+    planes.calls = Arc::new(CallRecords::open(
+        Box::new(records.clone()),
+        crate::wall_clock_ms(),
+    ));
     let bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
     let principal = principal_label(bind.principal.as_ref());
     let request = boundary_request(1, keyed);
@@ -776,10 +817,18 @@ async fn boundary_read(
     let recorder = fixture.job.recorder.clone();
     let slot = PictureTextSlot::default();
     let receipt = slot.receipt.clone();
+    let rewritten = match change {
+        BoundaryChange::Settlement(variant) => Some(variant.install(&planes, receipt.clone())),
+        _ => None,
+    };
     let worker_planes = planes.clone();
     let (writer, mut replies) = tokio::sync::mpsc::channel(8);
     let (proxy, outgoing) = tokio::sync::mpsc::channel(8);
     let (sizing, encoded) = oneshot::channel();
+    let (forwarded, queued) = oneshot::channel();
+    let (ack_stop, stop_chosen) = oneshot::channel();
+    let competing_stop = matches!(change, BoundaryChange::CompetingStop);
+    let size_fallback = matches!(change, BoundaryChange::EncodeSizeFallback);
     let worker = PICTURE_TEXT_TEST.scope(
         fixture,
         PICTURE_TEXT.scope(slot, async move {
@@ -800,9 +849,14 @@ async fn boundary_read(
             assert_eq!(frame.header.ty, FrameType::Response);
             let mut body: Value = serde_json::from_slice(&frame.body).unwrap();
             assert!(body.get("fronting").is_none());
-            assert_eq!(body["structuredContent"]["outcome"], "completed");
+            let outcome = if size_fallback {
+                "result_too_large"
+            } else {
+                "completed"
+            };
+            assert_eq!(body["structuredContent"]["outcome"], outcome);
             PICTURE_TEXT.with(|slot| {
-                assert_eq!(slot.receipt.get().is_some(), recognize);
+                assert_eq!(slot.receipt.get().is_some(), recognize && !size_fallback);
                 if let Some(receipt) = slot.receipt.get() {
                     assert!(receipt.matches_committed_projection(frame.header.ty, &body));
                 }
@@ -810,7 +864,10 @@ async fn boundary_read(
             let encoded_bytes = frame.body.len();
             let encoded_handle = body["structuredContent"]["image_handle"]
                 .as_str()
-                .unwrap()
+                .unwrap_or_else(|| {
+                    assert!(size_fallback);
+                    ""
+                })
                 .to_owned();
             let committed_projection = change.rewrites_body().then(|| {
                 json!({
@@ -836,7 +893,7 @@ async fn boundary_read(
                 let chosen = terminal.chosen_body_for_test().unwrap();
                 assert_eq!(chosen["outcome"], "dispatch_outcome_unknown");
                 assert!(chosen.get("content").is_none());
-            } else {
+            } else if !competing_stop {
                 register_boundary_restore(&terminal);
             }
             if matches!(change, BoundaryChange::RemoveRoute) {
@@ -852,7 +909,13 @@ async fn boundary_read(
                     committed_projection,
                 ))
                 .unwrap();
-            if !stop {
+            if competing_stop {
+                // Queue the genuine handler reply before the stop contender runs.
+                // Keep the worker alive so the arbiter still has both contenders.
+                proxy.try_send(frame).unwrap();
+                forwarded.send(()).unwrap();
+                stop_chosen.await.unwrap();
+            } else if !stop {
                 proxy.send(frame).await.unwrap();
             }
             Ok(())
@@ -870,8 +933,16 @@ async fn boundary_read(
         end,
         end,
     ));
-    let ((), reply) = tokio::time::timeout(HANG_GUARD, async {
-        tokio::join!(managed, receive_fixture_reply(&planes, &mut replies))
+    let stop_contender = async {
+        if competing_stop {
+            queued.await.unwrap();
+            assert!(terminal.stop(TerminalCause::Cancelled));
+            ack_stop.send(()).unwrap();
+        }
+    };
+    let ((), (), reply) = tokio::time::timeout(HANG_GUARD, async {
+        // Poll the stop contender first once both it and the queued reply are ready.
+        tokio::join!(biased; stop_contender, managed, receive_fixture_reply(&planes, &mut replies))
     })
     .await
     .unwrap();
@@ -887,12 +958,16 @@ async fn boundary_read(
     );
     assert_eq!(reply.header.ty, FrameType::Response);
     assert!(encoded_bytes < result::MAX_RESULT_BYTES);
-    if matches!(change, BoundaryChange::TerminalStop) {
+    if matches!(
+        change,
+        BoundaryChange::TerminalStop | BoundaryChange::CompetingStop
+    ) {
         assert!(disclosed_bytes < encoded_bytes);
     } else {
         assert_eq!(reply.header.len as usize, reply.body.len());
         assert!(disclosed_bytes > encoded_bytes);
     }
+    let rewritten = rewritten.map(|mut rewritten| rewritten.try_recv().unwrap());
     BoundaryRead {
         planes,
         source,
@@ -903,6 +978,8 @@ async fn boundary_read(
         disclosed_bytes,
         encoded_handle,
         committed_projection,
+        storage: records,
+        rewritten,
     }
 }
 
@@ -1025,6 +1102,463 @@ fn assert_not_retained(reply: &Frame) {
     assert!(error.get("structuredContent").is_none());
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SettlementVariant {
+    Envelope,
+    LookalikeHeader,
+    NeitherPictureNorDescriptor,
+    OnlyTextPart,
+    NoImagePart,
+    TerminalWithCommittedStateText,
+    DescriptorId,
+    SubstitutedBody,
+    SecondImage,
+    DuplicateImage,
+    MissingHandle,
+    SubstitutedHandle,
+    OmissionReason,
+    ImagePartId,
+    ImagePartData,
+    MovedBody,
+    NoticeBeforeOrphan,
+    ChangedLabelInBothCopies,
+    FactsWithoutStateText,
+}
+
+impl SettlementVariant {
+    fn install(self, planes: &Planes, receipt: PictureTextReceiptCell) -> oneshot::Receiver<Frame> {
+        let (send, receive) = oneshot::channel();
+        let rewrite = Box::new(move |frame: Frame| {
+            let mut body: Value = serde_json::from_slice(&frame.body).unwrap();
+            let receipt = receipt
+                .get()
+                .expect("encoder must publish a genuine receipt");
+            assert!(receipt.matches_committed_projection(frame.header.ty, &body));
+            self.apply(&mut body, receipt.original_len);
+            let rewritten = with_boundary_body(frame, &body);
+            send.send(rewritten.clone()).unwrap();
+            rewritten
+        });
+        assert!(planes
+            .call_record_workers
+            .rewrite_settlement_frame
+            .lock()
+            .unwrap()
+            .replace(rewrite)
+            .is_none());
+        receive
+    }
+
+    fn apply(self, body: &mut Value, original_len: usize) {
+        let image_index = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|part| part["type"] == "image");
+        let notice = || json!({"type":"text", "text":"Notice without picture text."});
+        match self {
+            Self::Envelope => {
+                body["fixture_envelope"] = json!({"disclosure":"unchanged projection"})
+            }
+            Self::LookalikeHeader => {
+                let id = body["structuredContent"]["image"]["image_id"]
+                    .as_str()
+                    .unwrap();
+                let text = body["structuredContent"]["state_text"].as_str().unwrap();
+                let lookalike = format!(
+                    "{}Text read from picture {id} (not control IDs):\nOriginal text.\n",
+                    &text[..original_len]
+                );
+                body["structuredContent"] = json!({"outcome":"completed", "state_text":lookalike});
+                body["content"] = json!([{"type":"text", "text":lookalike}]);
+            }
+            Self::NeitherPictureNorDescriptor => {
+                body["structuredContent"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("image")
+                    .unwrap();
+                body["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(image_index.unwrap());
+            }
+            Self::OnlyTextPart => {
+                let text = body["content"][0].take();
+                *body = json!({"content":[text]});
+            }
+            Self::NoImagePart => {
+                body["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(image_index.unwrap());
+            }
+            Self::TerminalWithCommittedStateText => {
+                let text = body["structuredContent"]["state_text"].take();
+                *body = json!({
+                    "structuredContent":{"outcome":"cancelled", "state_text":text},
+                    "content":[{"type":"text", "text":"Cancelled."}],
+                    "isError":true, "errorCode":"cancelled",
+                });
+            }
+            Self::DescriptorId => {
+                body["structuredContent"]["image"]["image_id"] = json!("other-picture")
+            }
+            Self::SubstitutedBody => body["content"][0] = notice(),
+            Self::SecondImage | Self::DuplicateImage => {
+                let mut second = body["content"][image_index.unwrap()].clone();
+                if matches!(self, Self::SecondImage) {
+                    second["id"] = json!("other-picture");
+                    second["data"] = json!(cerebellum_core::serde_base64::encode(&fixture_jpeg(0)));
+                }
+                body["content"].as_array_mut().unwrap().push(second);
+            }
+            Self::MissingHandle => {
+                body["structuredContent"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("image_handle")
+                    .unwrap();
+            }
+            Self::SubstitutedHandle => {
+                body["structuredContent"]["image_handle"] = json!("other-handle")
+            }
+            Self::OmissionReason => {
+                body["structuredContent"]["image"]["delivery_reason"] = json!("reply_size_limit")
+            }
+            Self::ImagePartId => {
+                body["content"][image_index.unwrap()]["id"] = json!("other-picture")
+            }
+            Self::ImagePartData => {
+                body["content"][image_index.unwrap()]["data"] =
+                    json!(cerebellum_core::serde_base64::encode(&fixture_jpeg(0)));
+            }
+            Self::MovedBody => {
+                let text = std::mem::replace(&mut body["content"][0], notice());
+                body["content"].as_array_mut().unwrap().push(text);
+            }
+            Self::NoticeBeforeOrphan => {
+                let text = body["content"][0].take();
+                *body = json!({"content":[notice(), text]});
+            }
+            Self::ChangedLabelInBothCopies => {
+                let text = body["structuredContent"]["state_text"].as_str().unwrap();
+                assert!(text.contains("“Save copy”"));
+                let changed = text.replace("“Save copy”", "“save copy”");
+                body["structuredContent"]["state_text"] = json!(changed);
+                body["content"][0]["text"] = json!(changed);
+            }
+            Self::FactsWithoutStateText => {
+                body["structuredContent"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("state_text")
+                    .unwrap();
+                let parts = body["content"].as_array_mut().unwrap();
+                parts.remove(0);
+                assert!(parts.iter().any(|part| part["type"] == "text"));
+            }
+        }
+    }
+}
+
+async fn with_replay_observer<T>(
+    source: &Arc<Shell>,
+    replay: impl std::future::Future<Output = T>,
+) -> T {
+    let reads = source.reads.load(Ordering::Relaxed);
+    let observations = source.observations.load(Ordering::Relaxed);
+    let fixture = worker_test(source, &Arc::default(), Some(capture(PID)));
+    let recorder = fixture.job.recorder.clone();
+    let result = PICTURE_TEXT_TEST.scope(fixture, replay).await;
+    assert_eq!(source.reads.load(Ordering::Relaxed), reads);
+    assert_eq!(source.observations.load(Ordering::Relaxed), observations);
+    assert_eq!(recorder.captures.load(Ordering::Relaxed), 0);
+    assert_eq!(recorder.submitted.load(Ordering::Relaxed), 0);
+    result
+}
+
+async fn assert_retained_variant(
+    planes: &Planes,
+    expected: &Frame,
+    state: CallState,
+    cut: Option<usize>,
+    legacy: &Value,
+) {
+    let Lookup::Own(snapshot) = planes.calls.lookup(&replay_principal(planes), CALL_KEY) else {
+        panic!("expected a settled keyed read");
+    };
+    assert_eq!(snapshot.state, state);
+    let cached = snapshot.reply.as_ref().expect("body should be retained");
+    assert_eq!(cached.picture_text_original_len(), cut);
+    let original = cached.readdressed(expected.header.ver, CHANNEL, EPOCH, 1);
+    assert_eq!(original.body, expected.body);
+    for corr in [2, 3] {
+        let replay = replay_exchange(planes, boundary_request(corr, true)).await;
+        let mut header = expected.header;
+        header.corr = corr;
+        assert_eq!(replay.header, header);
+        assert_eq!(replay.body, expected.body);
+    }
+    let withdrawal = serde_json::to_vec(&withdraw_answer(&snapshot)).unwrap();
+    for corr in [4, 5] {
+        let reply = replay_exchange(planes, withdraw_request(corr)).await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        assert_eq!(reply.body, withdrawal);
+    }
+    legacy_reader(planes);
+    let reply = replay_exchange(planes, boundary_request(6, true)).await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert_eq!(
+        &serde_json::from_slice::<Value>(&reply.body).unwrap(),
+        legacy
+    );
+}
+
+async fn assert_unretained_variant(planes: &Planes) {
+    let snapshot = replay_snapshot(planes);
+    assert!(snapshot.reply.is_none());
+    assert_not_retained(&replay_exchange(planes, boundary_request(2, true)).await);
+    let first = replay_exchange(planes, withdraw_request(3)).await;
+    let repeat = replay_exchange(planes, withdraw_request(4)).await;
+    assert_eq!(first.header.ty, FrameType::Response);
+    assert_eq!(repeat.header.ty, FrameType::Response);
+    assert_eq!(
+        first.body,
+        serde_json::to_vec(&withdraw_answer(&snapshot)).unwrap()
+    );
+    assert_eq!(first.body, repeat.body);
+    let answer: Value = serde_json::from_slice(&first.body).unwrap();
+    assert_eq!(answer["result_retained"], false);
+    assert!(answer.get("result").is_none());
+    legacy_reader(planes);
+    assert_not_retained(&replay_exchange(planes, boundary_request(5, true)).await);
+}
+
+async fn settlement_variant(
+    management: &Arc<ManagementPlane>,
+    managed: bool,
+    variant: SettlementVariant,
+) {
+    let (planes, source, reply, rewritten, cut) = if managed {
+        let read = boundary_read(
+            management,
+            true,
+            true,
+            0,
+            BoundaryChange::Settlement(variant),
+        )
+        .await;
+        let cut = read.receipt.get().unwrap().original_len;
+        (
+            read.planes,
+            read.source,
+            read.reply,
+            read.rewritten.unwrap(),
+            cut,
+        )
+    } else {
+        let source = Arc::new(Shell::default());
+        let audit = InMemoryJournalStorage::new();
+        let mut planes = planes(audit.clone(), source.clone(), Route::default());
+        planes.management = management.clone();
+        let read = wire_read(
+            &planes,
+            &source,
+            capture(PID),
+            Request {
+                settlement_variant: Some(variant),
+                ..Default::default()
+            },
+        )
+        .await;
+        read.assert_activity(&source, 1, 1, 1);
+        assert_eq!(recorded_result(&audit)["image_returned"], true);
+        let cut = read.receipt.as_ref().unwrap().get().unwrap().original_len;
+        (planes, source, read.frame, read.rewritten.unwrap(), cut)
+    };
+    assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert_ne!(
+        reply.body, rewritten.body,
+        "{variant:?} did not vary the chosen frame"
+    );
+    let original: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert!(original["structuredContent"]["state_text"]
+        .as_str()
+        .unwrap()
+        .contains(PICTURE_MARKER));
+    with_replay_observer(&source, async {
+        match variant {
+            SettlementVariant::Envelope => {
+                let mut expected = original["structuredContent"].clone();
+                let text = expected["state_text"].as_str().unwrap();
+                expected["state_text"] = json!(&text[..cut]);
+                assert_retained_variant(
+                    &planes,
+                    &rewritten,
+                    CallState::Replied,
+                    Some(cut),
+                    &expected,
+                )
+                .await;
+            }
+            SettlementVariant::LookalikeHeader => {
+                let rewritten_body: Value = serde_json::from_slice(&rewritten.body).unwrap();
+                let expected = &rewritten_body["structuredContent"];
+                let text = expected["state_text"].as_str().unwrap();
+                assert!(text
+                    .lines()
+                    .any(|line| line.starts_with("Text read from picture ")));
+                assert!(text.ends_with("Original text.\n"));
+                assert_retained_variant(&planes, &rewritten, CallState::Replied, None, expected)
+                    .await;
+            }
+            _ => assert_unretained_variant(&planes).await,
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn keyed_picture_settlement_rejects_orphan_text_and_unbound_direct_pictures() {
+    use SettlementVariant::*;
+
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    for managed in [false, true] {
+        for variant in [
+            NeitherPictureNorDescriptor,
+            OnlyTextPart,
+            NoImagePart,
+            TerminalWithCommittedStateText,
+            DescriptorId,
+            SubstitutedBody,
+            SecondImage,
+            DuplicateImage,
+            ImagePartId,
+            ImagePartData,
+            MovedBody,
+            NoticeBeforeOrphan,
+            ChangedLabelInBothCopies,
+            FactsWithoutStateText,
+        ] {
+            settlement_variant(&management, managed, variant).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyed_picture_settlement_rejects_unbound_codemode_handles_and_omission_reasons() {
+    use SettlementVariant::*;
+
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    // Codemode cannot ask for consent. Grant the fixture app access on an attended call.
+    boundary_read(&management, true, false, 0, BoundaryChange::None).await;
+    crate::codemode::CALL_DETAIL
+        .scope(RefCell::new(Some(json!({}))), async {
+            for managed in [false, true] {
+                for variant in [MissingHandle, SubstitutedHandle, OmissionReason] {
+                    settlement_variant(&management, managed, variant).await;
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn keyed_picture_settlement_binds_the_projection_not_the_envelope_or_header_syntax() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    for managed in [false, true] {
+        for variant in [
+            SettlementVariant::Envelope,
+            SettlementVariant::LookalikeHeader,
+        ] {
+            settlement_variant(&management, managed, variant).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyed_picture_settlement_replays_the_real_size_fallback_without_a_cut() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    let padding = result::MAX_RESULT_BYTES;
+    for managed in [false, true] {
+        let (planes, source, frame) = if managed {
+            let read = boundary_read(
+                &management,
+                true,
+                true,
+                padding,
+                BoundaryChange::EncodeSizeFallback,
+            )
+            .await;
+            assert!(read.receipt.get().is_none());
+            (read.planes, read.source, read.reply)
+        } else {
+            let source = Arc::new(Shell::default());
+            let audit = InMemoryJournalStorage::new();
+            let planes = planes(audit.clone(), source.clone(), Route::default());
+            let read = wire_read(
+                &planes,
+                &source,
+                capture(PID),
+                Request {
+                    base_padding: Some(padding),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(recorded_result(&audit)["image_returned"], true);
+            assert_eq!(read.submitted, 1);
+            assert_eq!(read.captures, 1);
+            assert!(read.receipt.as_ref().unwrap().get().is_none());
+            (planes, source, read.frame)
+        };
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["errorCode"], "result_too_large");
+        let structured = &body["structuredContent"];
+        assert_eq!(structured["outcome"], "result_too_large");
+        assert!(structured.get("image").is_none());
+        assert!(structured.get("state_text").is_none());
+        assert!(!body.to_string().contains(PICTURE_MARKER));
+        with_replay_observer(
+            &source,
+            assert_retained_variant(&planes, &frame, CallState::Replied, None, structured),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn keyed_picture_settlement_replays_the_stop_that_beat_a_queued_supplement() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    let control = boundary_read(&management, true, false, 0, BoundaryChange::CompetingStop).await;
+    let read = boundary_read(&management, true, true, 0, BoundaryChange::CompetingStop).await;
+    let receipt = read
+        .receipt
+        .get()
+        .expect("the losing handler did encode a supplement");
+    let body = read.body();
+    let structured = &body["structuredContent"];
+    assert_eq!(structured["outcome"], "dispatch_outcome_unknown");
+    assert_eq!(structured["detail"]["reason"], "cancelled");
+    assert!(structured.get("image").is_none());
+    assert!(!receipt.contains_committed_text(&body));
+    assert!(control.receipt.get().is_none());
+    assert_eq!(read.reply.body, control.reply.body);
+    with_replay_observer(
+        &read.source,
+        assert_retained_variant(
+            &read.planes,
+            &read.reply,
+            CallState::Unknown,
+            None,
+            structured,
+        ),
+    )
+    .await;
+}
+
 async fn assert_matched_replays(planes: &Planes, ordinary: &Value) -> Value {
     let snapshot = replay_snapshot(planes);
     let cached = snapshot.reply.as_ref().unwrap();
@@ -1103,7 +1637,9 @@ async fn picture_text_replay_preserves_direct_delivery_and_cuts_the_ordinary_bas
         read.assert_activity(&source, 1, 1, 1);
         assert_eq!(recorded_result(&audit)["image_returned"], true);
         let audit_before = journal_state(&audit);
-        let answer = assert_matched_replays(&planes, &ordinary.body).await;
+        let v1_bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
+        let answer =
+            with_replay_observer(&source, assert_matched_replays(&planes, &ordinary.body)).await;
         let image_parts: Vec<_> = answer["result"]["content"]
             .as_array()
             .unwrap()
@@ -1117,13 +1653,8 @@ async fn picture_text_replay_preserves_direct_delivery_and_cuts_the_ordinary_bas
         );
 
         planes.calls = Arc::new(CallRecords::open(Box::new(storage), crate::wall_clock_ms()));
-        assert!(replay_snapshot(&planes).reply.is_none());
-        assert_not_retained(&replay_exchange(&planes, boundary_request(6, true)).await);
-        let withdrawn = replay_exchange(&planes, withdraw_request(7)).await;
-        assert_eq!(withdrawn.header.ty, FrameType::Response);
-        let answer: Value = serde_json::from_slice(&withdrawn.body).unwrap();
-        assert_eq!(answer["result_retained"], false);
-        assert!(answer.get("result").is_none());
+        planes.routes.insert(CHANNEL, EPOCH, v1_bind);
+        with_replay_observer(&source, assert_unretained_variant(&planes)).await;
         assert_eq!(source.reads.load(Ordering::Relaxed), 1);
         read.assert_activity(&source, 1, 1, 1);
         assert_eq!(journal_state(&audit), audit_before);
@@ -1136,7 +1667,7 @@ async fn picture_text_replay_preserves_managed_codemode_delivery() {
     // Let the attended fixture grant access first. Codemode detaches rather
     // than waiting for a new consent card.
     boundary_read(&management, true, false, 0, BoundaryChange::None).await;
-    let (read, ordinary) = crate::codemode::CALL_DETAIL
+    let (mut read, ordinary) = crate::codemode::CALL_DETAIL
         .scope(RefCell::new(Some(json!({}))), async {
             (
                 boundary_read(&management, true, true, 0, BoundaryChange::None).await,
@@ -1151,7 +1682,11 @@ async fn picture_text_replay_preserves_managed_codemode_delivery() {
     let expected_hash: [u8; 32] = Sha256::digest(read.encoded_handle.as_bytes()).into();
     assert_eq!(*handle_sha256, expected_hash);
     read.assert_retained(Some(receipt.original_len));
-    let answer = assert_matched_replays(&read.planes, &ordinary.body()).await;
+    let v1_bind = read.planes.routes.get(CHANNEL, EPOCH).unwrap();
+    let answer = with_replay_observer(&read.source, async {
+        assert_matched_replays(&read.planes, &ordinary.body()).await
+    })
+    .await;
     let structured = &answer["result"]["structuredContent"];
     assert_eq!(structured["image_handle"], read.encoded_handle);
     assert_eq!(structured["image"]["delivery_status"], "not_delivered");
@@ -1164,6 +1699,12 @@ async fn picture_text_replay_preserves_managed_codemode_delivery() {
         .all(|part| part["type"] != "image"));
     assert_eq!(read.source.reads.load(Ordering::Relaxed), 1);
     assert_eq!(read.source.observations.load(Ordering::Relaxed), 1);
+    read.planes.calls = Arc::new(CallRecords::open(
+        Box::new(read.storage),
+        crate::wall_clock_ms(),
+    ));
+    read.planes.routes.insert(CHANNEL, EPOCH, v1_bind);
+    with_replay_observer(&read.source, assert_unretained_variant(&read.planes)).await;
 }
 
 #[tokio::test]
@@ -1223,10 +1764,6 @@ async fn picture_text_replay_cuts_a_base_without_final_lf_only_with_a_receipt() 
             encoded,
         )
         .unwrap();
-        let evidence = DispatchEvidence {
-            committed: true,
-            ..Default::default()
-        };
         let now = crate::wall_clock_ms();
         let Begin::Execute(ticket) = planes.calls.begin_tool(
             &replay_principal(&planes),
@@ -1247,10 +1784,19 @@ async fn picture_text_replay_cuts_a_base_without_final_lf_only_with_a_receipt() 
         };
         planes.calls.settle(
             ticket,
-            Settlement::from_reply_with_picture_text(&frame, evidence, receipt.get()),
+            Settlement::from_reply_with_picture_text(
+                &frame,
+                DispatchEvidence::default(),
+                receipt.get(),
+            ),
             now,
         );
-        let cached = replay_snapshot(&planes).reply.unwrap();
+        let Lookup::Own(snapshot) = planes.calls.lookup(&replay_principal(&planes), CALL_KEY)
+        else {
+            panic!("expected a settled encoder fixture");
+        };
+        assert_eq!(snapshot.state, CallState::Unknown);
+        let cached = snapshot.reply.unwrap();
         assert_eq!(
             cached.picture_text_original_len(),
             supplement.then_some(BASE.len())
