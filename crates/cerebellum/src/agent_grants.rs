@@ -526,14 +526,14 @@ impl AgentGrants {
         now_ms: u64,
         matches: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
-        self.revoke_matching_inner(now_ms, true, |row, _| matches(row))
+        self.revoke_matching_inner(now_ms, false, matches)
     }
 
     fn revoke_matching_inner(
         &self,
         now_ms: u64,
-        save_if_absent: bool,
-        mut matches: impl FnMut(&AgentGrant, Option<u64>) -> bool,
+        timestamped: bool,
+        mut matches: impl FnMut(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
         let mut current = lock(&self.state);
         current.websites.refresh(self);
@@ -545,19 +545,15 @@ impl AgentGrants {
         for row in std::mem::take(&mut next.grants) {
             // A temporary website row can be withdrawn while its elapsed
             // lease lasts, whatever the wall clock says.
-            let (live, revoke_stamp) = if self.temporary_here(&row) {
-                let issuance = current.websites.issuance(&row);
-                (
-                    issuance.is_some(),
-                    issuance.and_then(|lease| lease.accepted_at_ms),
-                )
+            let revocable = if self.temporary_here(&row) {
+                // A timestamped revoke also removes the expired predecessor.
+                // Publication checks the exact row under this same lock, so
+                // a pending answer cannot reuse the revoked identity.
+                timestamped || current.websites.issuance(&row).is_some()
             } else {
-                (
-                    row.is_live(now_ms, self.machine_uuid.as_deref()),
-                    Some(row.granted_at_ms),
-                )
+                row.is_live(now_ms, self.machine_uuid.as_deref())
             };
-            if live && matches(&row, revoke_stamp) {
+            if revocable && matches(&row) {
                 if let GrantSubject::App(app) = &row.subject {
                     if row.setting_issued() {
                         lock(&self.app_approval_exceptions).withdraw(
@@ -572,7 +568,7 @@ impl AgentGrants {
                 retained.push(row);
             }
         }
-        if save_if_absent || !removed.is_empty() {
+        if !timestamped || !removed.is_empty() {
             next.grants = retained;
             self.publish(&mut current, next, now_ms, &[], None)?;
         }

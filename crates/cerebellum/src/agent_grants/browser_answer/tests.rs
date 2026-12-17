@@ -341,18 +341,33 @@ fn a_fresh_answer_replaces_only_the_same_identity_without_extending_expiry() {
 
 #[test]
 fn timestamped_revoke_removes_a_replacement_accepted_before_the_request() {
-    check_replacement_revoke(T + 1, T + 4, RevokeOutcome::Revoked);
+    check_replacement_revoke(T + 1, T + 4, T + 2, false, false);
 }
 
 #[test]
-fn timestamped_revoke_keeps_a_replacement_accepted_after_the_request() {
-    // The wall clock went back before settlement, but the person accepted
-    // after requesting the revoke. The settlement label is not the cutoff.
-    check_replacement_revoke(T + 3, T + 1, RevokeOutcome::KeptRegranted);
+fn timestamped_revoke_removes_a_replacement_accepted_after_the_request_stamp() {
+    // The answer's stamp is ahead of the revoke's, even though the row's
+    // recorded start time (when it settled) is behind the revoke's stamp.
+    check_replacement_revoke(T + 3, T + 1, T + 2, false, false);
 }
 
-fn check_replacement_revoke(accepted_at_ms: u64, settled_at_ms: u64, expected: RevokeOutcome) {
-    const REQUESTED_AT_MS: u64 = T + 2;
+#[test]
+fn timestamped_revoke_removes_a_timed_replacement_after_wall_clock_setback() {
+    check_replacement_revoke(T + 3, T + 4, T + 2, false, true);
+}
+
+#[test]
+fn timestamped_revoke_removes_an_always_replacement_after_wall_clock_setback() {
+    check_replacement_revoke(T + 3, T + 4, T + 2, true, true);
+}
+
+fn check_replacement_revoke(
+    acceptance_wall: u64,
+    settlement_wall: u64,
+    revoke_stamp: u64,
+    always: bool,
+    set_wall_back_before_revoke: bool,
+) {
     let wall = Arc::new(ManualWallClock::at(T));
     let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = open(&Arc::new(CountedStorage::default()))
@@ -362,44 +377,54 @@ fn check_replacement_revoke(accepted_at_ms: u64, settled_at_ms: u64, expected: R
     let old = &store.live_rows(None, T).unwrap()[0];
     let request = store.observe_website_time();
 
-    wall.set_ms_for_test(accepted_at_ms);
-    uptime.advance_ms(accepted_at_ms - T);
+    wall.set_ms_for_test(acceptance_wall);
+    uptime.advance_ms(acceptance_wall - T);
     let accepted = store.observe_website_time();
-    uptime.advance_ms(4 - (accepted_at_ms - T));
-    wall.set_ms_for_test(settled_at_ms);
+    uptime.advance_ms(4 - (acceptance_wall - T));
+    wall.set_ms_for_test(settlement_wall);
     let settled = store.observe_website_time();
-    let deadline = request
-        .deadline(
-            &settled,
-            settled.arrival_ns(),
-            accepted.wall_ms,
-            accepted.accepted_ms(),
-        )
-        .unwrap();
+    let deadline = (!always).then(|| {
+        request
+            .deadline(
+                &settled,
+                settled.arrival_ns(),
+                accepted.wall_ms,
+                accepted.accepted_ms(),
+            )
+            .unwrap()
+    });
     let mut replacement = row(SITE, "el-replacement");
-    replacement.expires_at_ms = Some(deadline.wall_ms());
+    replacement.expires_at_ms = deadline.as_ref().map(WebsiteDeadline::wall_ms);
     assert_eq!(
         store.apply_browser_answer(
             vec![(replacement, prior(old, T))],
             Some(accepted.wall_ms),
-            settled_at_ms,
-            Some(&deadline),
+            settlement_wall,
+            deadline.as_ref(),
         ),
         Ok(BrowserAnswerWrite::Applied(vec![id.clone()])),
     );
-    let installed = store.live_rows(None, settled_at_ms).unwrap();
+    let installed = store.live_rows(None, settlement_wall).unwrap();
     assert_eq!(installed.len(), 1);
-    assert_eq!(installed[0].granted_at_ms, settled_at_ms);
     assert_eq!(
-        store.revoke_with_stopping(&id, settled_at_ms, Some(REQUESTED_AT_MS)),
-        Ok((expected, false, None)),
+        installed[0].granted_at_ms,
+        if always {
+            acceptance_wall
+        } else {
+            settlement_wall
+        }
     );
-    let live = store.live_rows(None, settled_at_ms).unwrap();
-    if expected == RevokeOutcome::Revoked {
-        assert!(live.is_empty());
-    } else {
-        assert_eq!(live, installed);
+    if set_wall_back_before_revoke {
+        wall.set_ms_for_test(revoke_stamp);
+        uptime.advance_ms(1);
     }
+    let now = store.now_ms();
+    assert_eq!(store.live_rows(None, now).unwrap(), installed);
+    assert_eq!(
+        store.revoke_with_stopping(&id, now, Some(revoke_stamp)),
+        Ok((RevokeOutcome::Revoked, false, None)),
+    );
+    assert!(store.live_rows(None, now).unwrap().is_empty());
 }
 
 #[test]

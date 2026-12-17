@@ -108,17 +108,7 @@ impl AgentGrants {
         let Some(answered_at_ms) = answered_at_ms else {
             return Ok(BrowserAnswerWrite::NotApplied);
         };
-        let mut deadline = deadline.cloned();
-        if let Some(deadline) = &mut deadline {
-            deadline.accepted_at_ms = Some(answered_at_ms);
-        }
-        self.publish_browser_answer(
-            candidates,
-            answered_at_ms,
-            now_ms,
-            deadline.as_ref(),
-            waiting,
-        )
+        self.publish_browser_answer(candidates, answered_at_ms, now_ms, deadline, waiting)
     }
 
     /// Old cards without an answer timestamp can still make an isolated first

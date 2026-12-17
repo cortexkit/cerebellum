@@ -744,7 +744,7 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
 }
 
 #[test]
-fn durable_revoke_checks_current_row_against_request_time() {
+fn timestamped_revoke_ignores_request_time_from_another_clock() {
     let original = corpus_rows().remove(0);
     let id = original.id.clone();
     let requested = NOW - 10;
@@ -766,13 +766,13 @@ fn durable_revoke_checks_current_row_against_request_time() {
         (RevokeOutcome::NotFound, false)
     );
 
+    // A later revoke from another clock can have an earlier numeric stamp.
     let id = store.upsert(upgraded.clone(), NOW).unwrap();
     upgraded.granted_at_ms = requested + 1;
-    assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
+    assert_eq!(store.upsert(upgraded, NOW).unwrap(), id);
     assert_eq!(
         revoke(&planes, &id, Some(requested)).unwrap(),
-        (RevokeOutcome::KeptRegranted, false)
+        (RevokeOutcome::Revoked, false)
     );
-    upgraded.id = id;
-    assert_eq!(store.live_rows(None, NOW).unwrap(), vec![upgraded]);
+    assert!(store.live_rows(None, NOW).unwrap().is_empty());
 }

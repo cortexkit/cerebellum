@@ -16,17 +16,10 @@ pub(crate) const REVOKE: &str = "permissions.revoke";
 pub(crate) enum RevokeOutcome {
     NotFound,
     Revoked,
+    // Kept in the wire vocabulary for compatibility. Wall stamps do not
+    // prove a regrant happened after a revoke, so we no longer emit it.
+    #[allow(dead_code)]
     KeptRegranted,
-}
-
-impl RevokeOutcome {
-    pub(crate) fn for_live_row(granted_at_ms: u64, requested_at_ms: Option<u64>) -> Self {
-        if requested_at_ms.is_some_and(|requested| granted_at_ms > requested) {
-            Self::KeptRegranted
-        } else {
-            Self::Revoked
-        }
-    }
 }
 
 pub(crate) fn is_operation(method: &str) -> bool {
@@ -198,11 +191,7 @@ pub(crate) fn revoke(
     {
         use cerebellum_core::clock::MonotonicClock;
         let grants = planes.management.computer_grants();
-        let timed = grants.revoke_timed_takeover(
-            id,
-            planes.lease_clock.suspend_inclusive_now(),
-            requested_at_ms,
-        );
+        let timed = grants.revoke_timed_takeover(id, planes.lease_clock.suspend_inclusive_now());
         if timed != RevokeOutcome::NotFound {
             return Ok((timed, false));
         }
@@ -211,12 +200,13 @@ pub(crate) fn revoke(
         store.revoke_with_stopping(id, now, requested_at_ms)?;
     #[cfg(takeover_timed_approval_reviewed)]
     if let Some(agent) = _whole_computer_agent {
-        // Withdrawing whole-computer permission also withdraws older timed
-        // approvals. The reply still describes only the requested row.
+        // Withdrawing whole-computer permission also withdraws all timed
+        // approvals for that agent. Wall stamps cannot order an approval
+        // against the revoke. The reply describes only the requested row.
         planes
             .management
             .computer_grants()
-            .revoke_timed_takeover_for_agent(&agent, requested_at_ms);
+            .revoke_timed_takeover_for_agent(&agent);
     }
     Ok((outcome, stopping))
 }

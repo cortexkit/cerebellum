@@ -303,6 +303,84 @@ async fn after_a_clock_setback_an_expired_profile_grant_cannot_block_new_answers
 }
 
 #[tokio::test]
+async fn timestamped_revoke_retires_an_expired_profile_id_before_timed_settlement() {
+    check_revoke_before_profile_settlement(SiteThirtyMinutes).await;
+}
+
+#[tokio::test]
+async fn timestamped_revoke_retires_an_expired_profile_id_before_always_settlement() {
+    check_revoke_before_profile_settlement(OriginAlways).await;
+}
+
+async fn check_revoke_before_profile_settlement(choice: BrowserGrantChoice) {
+    // At a non-default port both choices replace the same origin row.
+    const SITE: &str = "https://first.example.org:8443";
+    let fixture = Fixture::new(false);
+    fixture.clock.set_ms_for_test(ASKED);
+    fixture.uptime.set_ms(MINUTE);
+    let store = fixture.planes.management.agent_grants();
+    fixture
+        .file("old", &[SITE], Browse, &[SiteThirtyMinutes])
+        .await;
+    fixture.advance_ms(MINUTE);
+    fixture
+        .feed(vec![fixture.answer(
+            "old",
+            SiteThirtyMinutes,
+            store.now_ms(),
+        )])
+        .await;
+    let [old] = fixture.rows().try_into().unwrap();
+    fixture.advance_ms(28 * MINUTE);
+    fixture.file("pending", &[SITE], Edit, &[choice]).await;
+    fixture.advance_ms(MINUTE);
+    let pending = fixture.answer("pending", choice, store.now_ms());
+    assert_eq!(fixture.rows(), vec![old.clone()]);
+
+    // The operator requested revoke while the old row was still live. The
+    // reader applies it after expiry but before the accepted answer arrives.
+    let requested = store.now_ms();
+    fixture.advance_ms(MINUTE);
+    assert!(fixture.rows().is_empty());
+    let outcome = crate::permissions::revoke(&fixture.planes, &old.id, Some(requested)).unwrap();
+    fixture.feed(vec![pending]).await;
+    assert!(
+        fixture.rows().is_empty(),
+        "the accepted replacement reused the revoked ID"
+    );
+    assert_eq!(fixture.effect("pending"), Some(WebsiteEffect::NotApplied));
+    assert_eq!(outcome, (crate::permissions::RevokeOutcome::Revoked, false));
+
+    let facts = fixture.planes.routes.get(4, 1).unwrap();
+    let holder = GrantHolder::Head {
+        agent_id: "browser-tests".into(),
+    };
+    let (_, question) = fixture
+        .planes
+        .management
+        .open_browser_grant_for_holder(
+            &facts.identity.conversation_key,
+            vec![SITE.into()],
+            vec![],
+            Some(3),
+            true,
+            Some("browser-tests"),
+            Some(&holder),
+        )
+        .await
+        .unwrap();
+    assert!(question.is_some(), "the next request must ask again");
+    fixture.file("fresh", &[SITE], Edit, &[choice]).await;
+    fixture.advance_ms(1);
+    fixture
+        .feed(vec![fixture.answer("fresh", choice, store.now_ms())])
+        .await;
+    let [fresh] = fixture.rows().try_into().unwrap();
+    assert_ne!(fresh.id, old.id);
+    assert_eq!(fresh.card_ref.as_deref(), Some("fresh"));
+}
+
+#[tokio::test]
 async fn a_rollback_reader_cannot_use_the_saved_profile_row_past_its_elapsed_lease() {
     let fixture = filed(SiteThirtyMinutes).await;
     fixture.advance_ms(MINUTE);

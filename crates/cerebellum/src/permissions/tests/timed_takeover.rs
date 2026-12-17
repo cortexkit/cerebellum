@@ -65,7 +65,7 @@ async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_ro
 }
 
 #[tokio::test]
-async fn durable_revoke_checks_timed_takeover_wall_time() {
+async fn timestamped_revoke_removes_a_timed_takeover_with_a_later_wall_stamp() {
     let (planes, _, _, _) = fixture(vec![]);
     let grants = planes.management.computer_grants();
     let service = CardService::new();
@@ -88,11 +88,6 @@ async fn durable_revoke_checks_timed_takeover_wall_time() {
     assert_eq!(listed[0]["granted_at_ms"], NOW);
     assert_eq!(
         revoke(&planes, id, Some(NOW - 1)).unwrap().0,
-        RevokeOutcome::KeptRegranted
-    );
-    assert_eq!(timed_takeover_rows(&planes, None), listed);
-    assert_eq!(
-        revoke(&planes, id, Some(NOW)).unwrap().0,
         RevokeOutcome::Revoked
     );
     assert!(timed_takeover_rows(&planes, None).is_empty());
@@ -103,7 +98,7 @@ async fn durable_revoke_checks_timed_takeover_wall_time() {
 }
 
 #[tokio::test]
-async fn revoking_one_timed_row_preserves_the_later_regrant_of_another() {
+async fn exact_timed_takeover_revoke_leaves_other_ids_alone() {
     for durable in [true, false] {
         let (planes, store, wall, _) = fixture(vec![]);
         let grants = planes.management.computer_grants();
@@ -141,10 +136,6 @@ async fn revoking_one_timed_row_preserves_the_later_regrant_of_another() {
         );
         if durable {
             assert_eq!(
-                revoke(&planes, &other_id, Some(NOW + 1)).unwrap().0,
-                RevokeOutcome::KeptRegranted
-            );
-            assert_eq!(
                 revoke(&planes, &old_id, Some(NOW + 1)).unwrap().0,
                 RevokeOutcome::Revoked
             );
@@ -156,6 +147,13 @@ async fn revoking_one_timed_row_preserves_the_later_regrant_of_another() {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, other_id);
         assert_eq!(remaining[0].granted_at_ms, NOW + 2);
+        if durable {
+            assert_eq!(
+                revoke(&planes, &other_id, Some(NOW + 1)).unwrap().0,
+                RevokeOutcome::Revoked
+            );
+            assert!(rows().is_empty());
+        }
     }
 }
 
@@ -317,7 +315,7 @@ async fn whole_computer_and_timed_takeover(timed_granted_at_ms: u64) -> (Planes,
 }
 
 #[tokio::test]
-async fn durable_whole_computer_revoke_withdraws_timed_rows_granted_by_request_time() {
+async fn timestamped_whole_computer_revoke_also_withdraws_timed_rows_at_or_before_its_stamp() {
     for granted in [NOW, NOW + 1] {
         let (planes, whole) = whole_computer_and_timed_takeover(granted).await;
         assert_eq!(
@@ -329,14 +327,13 @@ async fn durable_whole_computer_revoke_withdraws_timed_rows_granted_by_request_t
 }
 
 #[tokio::test]
-async fn durable_whole_computer_revoke_keeps_timed_rows_granted_after_request_time() {
+async fn timestamped_whole_computer_revoke_withdraws_timed_rows_with_later_wall_stamps() {
     let (planes, whole) = whole_computer_and_timed_takeover(NOW + 2).await;
-    let timed = timed_takeover_rows(&planes, None);
     assert_eq!(
         revoke(&planes, &whole, Some(NOW + 1)).unwrap().0,
         RevokeOutcome::Revoked
     );
-    assert_eq!(timed_takeover_rows(&planes, None), timed);
+    assert!(timed_takeover_rows(&planes, None).is_empty());
 }
 
 #[tokio::test]

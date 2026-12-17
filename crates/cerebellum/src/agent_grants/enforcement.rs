@@ -327,28 +327,26 @@ impl AgentGrants {
         // finished while the write was pending is not reported as stopping;
         // a later registration cannot start effects under the removed row.
         let active = lock(&self.active);
-        let mut outcome = RevokeOutcome::NotFound;
         let mut whole_computer_agent = None;
-        self.revoke_matching_inner(now_ms, requested_at_ms.is_none(), |row, revoke_stamp| {
+        // A wall stamp can come from another clock or straddle a clock
+        // setback. It cannot prove a grant was accepted after the revoke.
+        let removed = self.revoke_matching_inner(now_ms, requested_at_ms.is_some(), |row| {
             if row.id != id {
                 return false;
             }
-            // A timed website row's start label is when it settled. Keep it
-            // only if the answer proves the person accepted after this revoke.
-            outcome = revoke_stamp.map_or(RevokeOutcome::Revoked, |stamp| {
-                RevokeOutcome::for_live_row(stamp, requested_at_ms)
-            });
-            if outcome == RevokeOutcome::Revoked && row.subject == GrantSubject::WholeComputer {
+            if row.subject == GrantSubject::WholeComputer {
                 whole_computer_agent = Some(row.holder.agent_id().to_owned());
             }
-            outcome == RevokeOutcome::Revoked
+            true
         })?;
-        let stopping = outcome == RevokeOutcome::Revoked
-            && active
-                .iter()
-                .filter_map(std::sync::Weak::upgrade)
-                .any(|call| call.uses_row(id));
-        Ok((outcome, stopping, whole_computer_agent))
+        if removed.is_empty() {
+            return Ok((RevokeOutcome::NotFound, false, None));
+        }
+        let stopping = active
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|call| call.uses_row(id));
+        Ok((RevokeOutcome::Revoked, stopping, whole_computer_agent))
     }
 
     pub fn authorize(

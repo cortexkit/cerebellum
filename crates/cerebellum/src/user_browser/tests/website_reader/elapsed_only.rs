@@ -124,6 +124,77 @@ async fn a_new_chrome_card_is_not_blocked_by_an_expired_timed_rows_receipt() {
 }
 
 #[tokio::test]
+async fn timestamped_revoke_retires_an_expired_chrome_id_before_timed_settlement() {
+    check_revoke_before_chrome_settlement(SITE).await;
+}
+
+#[tokio::test]
+async fn timestamped_revoke_retires_an_expired_chrome_id_before_always_settlement() {
+    check_revoke_before_chrome_settlement(ALWAYS).await;
+}
+
+async fn check_revoke_before_chrome_settlement(choice: &str) {
+    // At a non-default port both choices replace the same origin row.
+    const ORIGIN_WITH_PORT: &str = "https://example.com:8443";
+    let (store, wall, uptime) = elapsed_store();
+    let first = saved_card("el_old", ORIGIN_WITH_PORT, Browse, &[SITE]);
+    let fixture = detach_offers(&store, &[first], None).await;
+    wall.advance_ms(MINUTE);
+    uptime.advance_ms(MINUTE);
+    drain(
+        &fixture,
+        vec![answer_accepted(
+            &store,
+            "el_old",
+            SITE,
+            Some(store.now_ms()),
+        )],
+    )
+    .await;
+    let [old] = rows(&store).try_into().unwrap();
+    let receipt = fixture.planes.consent.raised("el_old").unwrap();
+    wall.advance_ms(28 * MINUTE);
+    uptime.advance_ms(28 * MINUTE);
+    let upgrade = saved_card("el_pending", ORIGIN_WITH_PORT, Edit, &[choice]);
+    let fixture = detach_offers(&store, &[receipt, upgrade], None).await;
+    wall.advance_ms(MINUTE);
+    uptime.advance_ms(MINUTE);
+    let pending = answer_accepted(&store, "el_pending", choice, Some(store.now_ms()));
+    assert_eq!(rows(&store), vec![old.clone()]);
+
+    // Apply the revoke after the predecessor expires, but before reading
+    // the answer that was already accepted for its replacement.
+    let requested = store.now_ms();
+    wall.advance_ms(MINUTE);
+    uptime.advance_ms(MINUTE);
+    assert!(rows(&store).is_empty());
+    let outcome = crate::permissions::revoke(&fixture.planes, &old.id, Some(requested)).unwrap();
+    drain(&fixture, vec![pending]).await;
+    assert!(
+        rows(&store).is_empty(),
+        "the accepted replacement reused the revoked ID"
+    );
+    assert_eq!(
+        effect(&fixture, "el_pending"),
+        Some(WebsiteEffect::NotApplied)
+    );
+    assert_eq!(outcome, (crate::permissions::RevokeOutcome::Revoked, false));
+
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .tabs
+        .get_mut("handed")
+        .unwrap()
+        .url = format!("{ORIGIN_WITH_PORT}/");
+    let tab = fixture.claim(1).await;
+    let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(reply["reason"], "consent_declined", "{reply}");
+    assert_eq!(cards.len(), 1, "the next request must ask again");
+}
+
+#[tokio::test]
 async fn a_chrome_lease_survives_large_wall_jumps_before_receipt_and_during_use() {
     let stamp = T + MINUTE;
     for (receipt_wall, use_wall) in [

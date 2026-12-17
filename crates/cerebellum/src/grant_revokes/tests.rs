@@ -173,6 +173,27 @@ fn decodes_contract_revoke_bytes_with_or_without_informational_time() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn timestamped_revoke_confirms_removal_even_when_the_request_stamp_is_earlier() {
+    let (planes, holder, id) = planes_with_takeover();
+    let store = planes.management.agent_grants();
+    assert!(store.authorize(&holder, GrantDemand::Takeover).is_some());
+    let bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(
+        serde_json::to_vec(&json!({"revoke_id":"rvk_42", "module":"cerebellum",
+            "grant_id":id, "requested_at_ms":1_000_000}))
+        .unwrap(),
+    );
+    let gauges = Gauges::default();
+    read_one(&mut bus.clone(), &planes, &gauges).await.unwrap();
+
+    let state = bus.0.lock().unwrap();
+    assert_eq!(state.calls, ["publish", "published", "ack"]);
+    assert_eq!(state.confirms[0]["grant_id"], id);
+    assert_eq!(state.confirms[0]["outcome"], "revoked");
+    assert!(store.authorize(&holder, GrantDemand::Takeover).is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn publish_failure_leaves_the_revoke_unacked_then_redelivery_drains() {
     let (planes, holder, id) = planes_with_takeover();
     let store = planes.management.agent_grants();
