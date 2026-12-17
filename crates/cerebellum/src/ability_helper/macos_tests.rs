@@ -100,21 +100,40 @@ async fn missing_installed_directory_refuses_without_spawning() {
 #[tokio::test]
 async fn verified_child_with_another_revision_is_refused_and_reaped() {
     let image = TestImage::new();
-    let mut fixture = fixture(PEER_OK);
-    let spawned = observe_spawn(&mut fixture);
-    let manager = Manager::with_directory(
-        UnitKind::Fda,
-        "different-revision".into(),
-        Arc::new(AbilityHelperLauncher { fixture }),
-        Some(image.0.clone()),
-    );
-    assert!(matches!(
-        manager
-            .request(status(), Instant::now() + BOUND, &gate())
-            .await,
-        Err(Failure::RevisionMismatch)
-    ));
-    let (path, child) = spawned.lock().unwrap().take().unwrap();
+    let manager_for = |revision: &str| {
+        let mut fixture = fixture(PEER_OK);
+        let spawned = observe_spawn(&mut fixture);
+        let manager = Manager::with_directory(
+            UnitKind::Fda,
+            revision.into(),
+            Arc::new(AbilityHelperLauncher { fixture }),
+            Some(image.0.clone()),
+        );
+        (manager, spawned)
+    };
+
+    // macOS validates the large test binary on its first launch. Prove that
+    // this exact copy serves status before changing only the expected revision.
+    let (matching, spawned) = manager_for(CHILD_COMMIT);
+    let deadline = Instant::now() + crate::test_support::HANG_GUARD;
+    let reply = matching.request(status(), deadline, &gate()).await;
+    matching.invalidate().await;
+    let (path, child) = spawned.lock().unwrap().take().expect("matching child");
+    assert_eq!(path, image.path());
+    child.wait_until_reaped().await;
+    let Completion::Reply(Reply::Status { tokens }) = reply.expect("matching revision") else {
+        panic!("expected a status reply");
+    };
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].token, cerebellum_ability::Token::Mail);
+    assert_eq!(tokens[0].status, PermissionStatus::Granted);
+
+    let (manager, spawned) = manager_for("different-revision");
+    let result = manager
+        .request(status(), Instant::now() + BOUND, &gate())
+        .await;
+    assert_eq!(result.err(), Some(Failure::RevisionMismatch));
+    let (path, child) = spawned.lock().unwrap().take().expect("mismatched child");
     assert_eq!(path, manager.executable_path().unwrap());
     child.wait_until_reaped().await;
 }
