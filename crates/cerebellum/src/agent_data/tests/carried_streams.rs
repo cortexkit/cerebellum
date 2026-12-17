@@ -198,8 +198,8 @@ fn invalid_reason(refusal: &ErrorBody, descriptor: &Value) -> String {
     detail["reason"].as_str().unwrap().to_owned()
 }
 
-/// The crate's carried vectors decode for an agent ref, the participant
-/// advertises the feature they describe, each published refusal maps to the
+/// The crate's carried vectors decode for an agent ref, but the participant
+/// must not offer transfers yet. Each published refusal maps to the
 /// driver action (what Entorhinal does next) the vector names, and the vector
 /// requests are refused for the stream they name: it was never written here,
 /// and the others are trimmed.
@@ -219,9 +219,11 @@ async fn published_carried_vectors_decode_and_are_answered() {
     let entorhinal = Entorhinal::settled();
     let receiver = wired(&door, &entorhinal, None);
     assert_eq!(
-        call(&receiver, "agent_data.describe", json!({})).await["features"],
-        describe["result"]["features"]
+        describe["result"]["features"],
+        json!([cortexkit_role_agent_data::describe::CARRIED_IMPORT])
     );
+    let advertised = call(&receiver, "agent_data.describe", json!({})).await;
+    assert!(advertised.get("features").is_none(), "{advertised}");
     for addition in vectors["op_additions"].as_array().unwrap() {
         let op = Op::from_method(&format!("agent_data.{}", addition["op"].as_str().unwrap()));
         for code in addition["codes"].as_array().unwrap() {
@@ -925,7 +927,15 @@ async fn activate_with_a_changed_carried_value_is_refused_and_changes_nothing() 
     other_digest["digest"] = json!("0".repeat(64));
     let mut late = request.clone();
     late["carried"]["kind"] = json!("late");
+    // Both changes are valid on the wire but invalid for a fresh import
+    // here. On a repeat, the saved request determines the refusal first.
+    let mut renamed = request.clone();
+    renamed["carried"]["agent_id"] = json!(OTHER_AGENT);
+    let mut extra = descriptor.clone();
+    extra["sessionRef"] = json!("0badc0de0badc0de0badc0de0badc0de");
     let changed = [
+        renamed,
+        carried(MOVE_CUT, "move", json!([descriptor, extra])),
         carried(MOVE_CUT, "move", json!([other_digest])),
         carried(MOVE_CUT, "move", json!([])),
         late,
@@ -964,12 +974,24 @@ async fn activate_with_a_changed_carried_value_is_refused_and_changes_nothing() 
         json!({})
     );
     // After activation a changed value is still compared with the import's.
-    assert_eq!(
-        refused(&receiver, "agent_data.activate", cut_params(MOVE_CUT))
-            .await
-            .code,
-        RefusalCode::CarriedChanged
-    );
+    let activated = std::fs::read(&path).unwrap();
+    for params in &changed {
+        assert_eq!(
+            refused(&receiver, "agent_data.activate", params.clone())
+                .await
+                .code,
+            RefusalCode::CarriedChanged,
+            "{params}"
+        );
+        assert_eq!(
+            refused(&receiver, "agent_data.import", params.clone())
+                .await
+                .code,
+            RefusalCode::IdReused,
+            "{params}"
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), activated);
     assert!(door_calls(&door).is_empty());
     assert!(entorhinal.asked().is_empty());
     assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));

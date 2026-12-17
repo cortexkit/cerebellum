@@ -148,13 +148,15 @@ impl Participant {
         let mut memory = self.state.clone().lock_owned().await;
         let mut document = self.load(&memory).await?;
         if op == Op::Describe {
+            // Listing carried_import authorizes the driver to start transfers.
+            // Keep the previous reply until staging and activation are atomic
+            // and every driver understands the receiver's refusal codes.
             return Ok(json!({
                 "ref_kinds":["agent"],
                 "stores":[{"name":FORMAT,"sync_class":"agent"}],
                 "external":false,
                 "archive":true,
                 "formats":{"writes":{"agent":FLAGS_FORMAT},"reads":[FLAGS_FORMAT]},
-                "features":[cortexkit_role_agent_data::describe::CARRIED_IMPORT],
             }));
         }
         let refs = request.refs().expect("non-describe has refs");
@@ -197,10 +199,10 @@ impl Participant {
         // §7.11). They replace the cut read on diverged and import; activate
         // only checks that they are the ones import read.
         let carried = carried::of(&request);
-        if let Some(carried) = carried {
-            carried::check_shape(refs, carried)?;
-        }
         if op == Op::Diverged {
+            if let Some(carried) = carried {
+                carried::check_shape(refs, carried)?;
+            }
             // A ref answers from this computer's own copy where it can: the
             // contract's `at_cut` for a row store means its rows still match
             // the last cut it exported or imported. Flags recorded at that cut
@@ -248,6 +250,11 @@ impl Participant {
                 RefusalCode::IdReused,
                 "cut operation request changed",
             ));
+        }
+        // A decoded request that changes the saved import must get the
+        // replay refusal even if its new shape cannot start a fresh import.
+        if let Some(carried) = carried {
+            carried::check_shape(refs, carried)?;
         }
         let step = current.map_or(Step::None, |c| c.step);
         let next = step::advance(op, step).map_err(|e| match e {
