@@ -24,6 +24,8 @@ use subc_protocol::{
 use tokio::sync::mpsc;
 
 mod vectors;
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+mod versions;
 
 fn planes(configured: bool) -> Planes {
     Planes::with_browser_config_journaling(
@@ -402,6 +404,10 @@ async fn catalog_matches_hello_and_digest_is_stable() {
         .collect();
     assert_eq!(flat.len(), full.tools.len());
     for tool in &full.tools {
+        assert!(matches!(
+            tool.schema_pin(),
+            cortexkit_role_tool_provider::call::VersionedSchemaPin::Tp1(_)
+        ));
         let old = flat.iter().find(|old| old["name"] == tool.name).unwrap();
         assert_eq!(
             serde_json::to_vec(&old["schema"]).unwrap(),

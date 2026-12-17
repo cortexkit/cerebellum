@@ -31,6 +31,7 @@ use crate::classification::{
 };
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::snapshot_store::{BackendNodeIdentity, CommittedDocument, FrameDocument};
+use crate::tool_provider::argument_check::matches_schema;
 use crate::user_browser_bridge::{Route, Terminal, UserBrowserBridge};
 use crate::{AcceptedBindFacts, CancelHandle, Planes};
 
@@ -2059,67 +2060,6 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
         }
     }
     Ok(())
-}
-
-fn matches_schema(value: &Value, schema: &Value) -> bool {
-    if let Some(options) = schema
-        .get("anyOf")
-        .or_else(|| schema.get("oneOf"))
-        .and_then(Value::as_array)
-    {
-        return options.iter().any(|option| matches_schema(value, option));
-    }
-    if schema
-        .get("enum")
-        .and_then(Value::as_array)
-        .is_some_and(|values| !values.contains(value))
-    {
-        return false;
-    }
-    match schema["type"].as_str() {
-        Some("string") => value.as_str().is_some_and(|text| {
-            schema["minLength"]
-                .as_u64()
-                .is_none_or(|min| text.chars().count() as u64 >= min)
-                && schema["maxLength"]
-                    .as_u64()
-                    .is_none_or(|max| text.chars().count() as u64 <= max)
-        }),
-        Some("boolean") => value.is_boolean(),
-        Some("integer" | "number") => value.as_f64().is_some_and(|n| {
-            (schema["type"] != "integer" || value.is_i64() || value.is_u64())
-                && schema["minimum"].as_f64().is_none_or(|min| n >= min)
-                && schema["maximum"].as_f64().is_none_or(|max| n <= max)
-        }),
-        Some("array") => value.as_array().is_some_and(|array| {
-            schema["minItems"]
-                .as_u64()
-                .is_none_or(|min| array.len() as u64 >= min)
-                && schema["maxItems"]
-                    .as_u64()
-                    .is_none_or(|max| array.len() as u64 <= max)
-                && array
-                    .iter()
-                    .all(|value| matches_schema(value, &schema["items"]))
-        }),
-        Some("object") => value.as_object().is_some_and(|object| {
-            schema["required"].as_array().is_none_or(|fields| {
-                fields.iter().all(|field| {
-                    field
-                        .as_str()
-                        .is_some_and(|field| object.contains_key(field))
-                })
-            }) && object.iter().all(|(key, value)| {
-                schema["properties"]
-                    .get(key)
-                    .map_or(schema["additionalProperties"] != false, |schema| {
-                        matches_schema(value, schema)
-                    })
-            })
-        }),
-        Some("null") => value.is_null(),
-        _ => false,
-    }
 }
 
 struct InvocationGrant {

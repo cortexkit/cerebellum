@@ -2,9 +2,8 @@ use super::*;
 
 mod rendering;
 
-// `views.rs` imports the type only where it serves a stored definition; the
-// tests also build one when they regenerate a new pin's check document.
-use cortexkit_role_tool_provider::views::ViewTool;
+use cortexkit_role_tool_provider::catalog::structural_schema;
+use std::collections::BTreeSet;
 
 // The catalog advertises ability_use before an Occipital view is published for it.
 const TOOLS_WITHOUT_PUBLISHED_VIEWS: &[&str] = &[flat_tools::ABILITY_USE];
@@ -14,13 +13,17 @@ fn current_definitions() -> Vec<CatalogTool> {
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    let computer = cerebellum_computer::audit::ComputerCapability::ALL
+    definitions(&browser, &computer_names(false, false))
+}
+
+fn computer_names(click: bool, drag: bool) -> Vec<String> {
+    cerebellum_computer::audit::ComputerCapability::ALL
         .into_iter()
         .map(|capability| capability.capability_id().to_string())
         .filter(|name| crate::computer_capability::servable(name).is_some())
-        .filter(|name| name != "computer.takeover_click" && name != "computer.takeover_drag")
-        .collect::<Vec<_>>();
-    definitions(&browser, &computer)
+        .filter(|name| click || name != "computer.takeover_click")
+        .filter(|name| drag || name != "computer.takeover_drag")
+        .collect()
 }
 
 fn current_definitions_requiring_views() -> impl Iterator<Item = CatalogTool> {
@@ -136,13 +139,97 @@ fn every_published_pin_recomputes_from_its_stored_tool() {
             SchemaPin::parse(pin).unwrap().schema_digest,
             "{pin}"
         );
-        let view = published().remove(pin).unwrap();
+        let view = &published()[pin];
         assert!(view.check_pin(pin).unwrap(), "{pin}");
     }
     // Every current definition that requires a view still has a published pin.
     for tool in current_definitions_requiring_views() {
         assert!(kept.contains_key(&pin(&tool)));
     }
+}
+
+#[test]
+fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
+    let browser = browser_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect::<Vec<_>>();
+    let browser = flat_tools::browser_tool(&browser).unwrap();
+    let cases = [
+        (BROWSER_REGIONS_PUBLISHED, browser),
+        (
+            PUBLISHED,
+            flat_tools::computer_tool(&computer_names(false, true)).unwrap(),
+        ),
+        (
+            POINTER_FRONTING_PUBLISHED,
+            flat_tools::computer_tool(&computer_names(true, true)).unwrap(),
+        ),
+        (
+            POINTER_MOVE_SCROLL_PUBLISHED,
+            flat_tools::computer_tool(&computer_names(false, false)).unwrap(),
+        ),
+        (
+            LINUX_DESKTOP_PUBLISHED,
+            flat_tools::computer_tool(
+                &computer_names(true, true)
+                    .into_iter()
+                    .filter(|name| name != "computer.press_point")
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ),
+    ];
+    let mut expected = BTreeSet::new();
+    for (table, live) in cases {
+        let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
+        let live_schema = structural_schema(&live.schema);
+        let digest = schema_digest(&live.schema).unwrap();
+        let legacy = SchemaPin::new(&live.name, &digest, 1).encode().unwrap();
+        assert_eq!(
+            live_schema, kept[&legacy]["tool"]["input_schema"],
+            "{legacy}"
+        );
+
+        let pin = ViewTool::new_versioned(&live.name, live.schema, INITIAL_TOOL_VERSION)
+            .schema_pin()
+            .unwrap();
+        let VersionedSchemaPin::Tp2(parsed) = VersionedSchemaPin::parse(&pin).unwrap() else {
+            panic!("expected a major-version pin");
+        };
+        assert_eq!(parsed.schema_digest, digest);
+        assert_eq!(parsed.major, 1);
+        assert!(expected.insert(pin.clone()));
+
+        let request = ViewsRequest::new(vec![legacy.clone(), pin.clone()]);
+        let arguments = serde_json::to_value(&request).unwrap();
+        let reply: ViewsReply =
+            serde_json::from_value(answer(arguments.as_object().unwrap()).unwrap()).unwrap();
+        reply.validate_for(&request).unwrap();
+        let ViewEntry::Manifest(kept_view) = &reply.views[&legacy] else {
+            panic!("missing legacy view for {legacy}");
+        };
+        let versioned = kept_view.clone().with_tool(ViewTool::new_versioned(
+            &live.name,
+            live_schema,
+            INITIAL_TOOL_VERSION,
+        ));
+        assert_eq!(
+            serde_json::to_vec(&reply.views[&pin]).unwrap(),
+            serde_json::to_vec(&ViewEntry::Manifest(versioned)).unwrap()
+        );
+    }
+    let actual = published()
+        .keys()
+        .filter(|pin| {
+            matches!(
+                VersionedSchemaPin::parse(pin).unwrap(),
+                VersionedSchemaPin::Tp2(_)
+            )
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -190,7 +277,7 @@ fn browser_key_view_keeps_the_previous_pin_and_only_key_aware_rows_use_the_key()
 
 #[test]
 fn retained_views_use_the_new_catalog_at_the_next_revision() {
-    let pins = published().into_keys().collect::<Vec<_>>();
+    let pins = published().keys().cloned().collect::<Vec<_>>();
     let request = ViewsRequest::new(pins);
     let args = json!({"pins": request.pins});
     let reply: ViewsReply =
@@ -301,7 +388,7 @@ fn provider_view_tool_vectors_agree_with_what_views_serve() {
         }
     }
     let served = published();
-    for (pin, entry) in &served {
+    for (pin, entry) in served {
         assert!(entry.check_pin(pin).unwrap());
     }
 }
@@ -363,14 +450,55 @@ fn catalog_tools_without_published_views_resolve_to_unknown() {
             .iter()
             .find(|tool| tool.name == name)
             .unwrap_or_else(|| panic!("{name} is missing from the catalog"));
-        let pin = pin(tool);
-        let args = json!({"pins": [&pin]});
-        let reply: ViewsReply =
-            serde_json::from_value(answer(args.as_object().unwrap()).unwrap()).unwrap();
-        assert!(
-            matches!(reply.views[&pin], ViewEntry::Unknown),
-            "{name} should not have a published view"
+        let legacy = pin(tool);
+        assert_eq!(
+            legacy,
+            "tp1:ability_use:e6a408382d79f8b1bba8b6afeb45bb4682a90d31df31a21d1daf26b7d3555220:1"
         );
+        let versioned =
+            ViewTool::new_versioned(name, tool.input_schema.clone(), INITIAL_TOOL_VERSION)
+                .schema_pin()
+                .unwrap();
+        assert_unknown_views(vec![legacy, versioned]);
+    }
+}
+
+#[test]
+fn wait_only_and_historical_only_schemas_do_not_gain_versioned_views() {
+    let wait = flat_tools::computer_tool(&["computer.wait".into()]).unwrap();
+    let mut pins = vec![
+        ViewTool::new_versioned(wait.name, wait.schema, INITIAL_TOOL_VERSION)
+            .schema_pin()
+            .unwrap(),
+    ];
+    for (pin, view) in published() {
+        let VersionedSchemaPin::Tp1(_) = VersionedSchemaPin::parse(pin).unwrap() else {
+            continue;
+        };
+        if !VERSIONED_VIEW_SOURCES.contains(&pin.as_str()) {
+            let tool = view.tool.as_ref().unwrap();
+            pins.push(
+                ViewTool::new_versioned(
+                    &tool.name,
+                    tool.input_schema.clone(),
+                    INITIAL_TOOL_VERSION,
+                )
+                .schema_pin()
+                .unwrap(),
+            );
+        }
+    }
+    assert_unknown_views(pins);
+}
+
+fn assert_unknown_views(pins: Vec<String>) {
+    let request = ViewsRequest::new(pins);
+    let args = serde_json::to_value(&request).unwrap();
+    let reply: ViewsReply =
+        serde_json::from_value(answer(args.as_object().unwrap()).unwrap()).unwrap();
+    reply.validate_for(&request).unwrap();
+    for pin in request.pins {
+        assert!(matches!(reply.views[&pin], ViewEntry::Unknown), "{pin}");
     }
 }
 
@@ -427,8 +555,17 @@ fn row_badges_fit_short_slots_at_phone_width() {
 
 #[test]
 fn views_validate_requests_and_answer_only_requested_pins() {
-    let pins = published().into_keys().collect::<Vec<_>>();
-    assert_eq!(pins.len(), 8);
+    let pins = published().keys().cloned().collect::<Vec<_>>();
+    let (mut legacy, mut versioned) = (0, 0);
+    for pin in &pins {
+        match VersionedSchemaPin::parse(pin).unwrap() {
+            VersionedSchemaPin::Tp1(_) => legacy += 1,
+            VersionedSchemaPin::Tp2(_) => versioned += 1,
+            _ => panic!("unexpected pin scheme: {pin}"),
+        }
+    }
+    assert_eq!(legacy, 8);
+    assert_eq!(versioned, 5);
     let request = cortexkit_role_tool_provider::views::ViewsRequest::new(vec![
         pins[0].clone(),
         pins[0].clone(),
