@@ -273,11 +273,12 @@ async fn abort_after_a_restore_import_keeps_flags_from_before_the_archive() {
     let door = Arc::new(FakeDoor::default());
     let writer = planes(&door);
     archive(&writer, &door, &[Source::PersonBrowser]).await;
-    let receiver = planes(&door);
-    receiver
-        .private_content
-        .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
-        .await;
+    let home = Scratch::new();
+    let now = crate::wall_clock_ms();
+    let receiver = super::store_matrix::open(&home, &door, now);
+    super::store_matrix::seed(&receiver, AGENT, Source::DesktopApp).await;
+    let marks = super::store_matrix::marks_path(&home);
+    let private = std::fs::read(&marks).unwrap();
     let imported = call(&receiver, "agent_data.import", restore_step()).await;
     assert_eq!(
         receiver.private_content.export_agent(AGENT),
@@ -302,6 +303,20 @@ async fn abort_after_a_restore_import_keeps_flags_from_before_the_archive() {
         call(&receiver, "agent_data.status", cut(RESTORE_CUT)).await,
         json!({"step":"aborted"})
     );
+    let path = receiver.agent_data.path.as_ref().unwrap().clone();
+    let bytes = std::fs::read(&path).unwrap();
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["activated"], json!({}));
+    assert!(saved.get("last").is_none());
+    assert!(saved["cuts"][RESTORE_CUT].get("stage").is_none());
+    assert_eq!(saved["cuts"][RESTORE_CUT]["payloads"], json!({}));
+    receiver.private_content.shut_down_cleanly_at(now);
+    drop(receiver);
+    let receiver = super::store_matrix::open(&home, &door, now);
+    assert_eq!(
+        call(&receiver, "agent_data.abort", restore_step()).await,
+        json!({})
+    );
     let e = refused(&receiver, "agent_data.activate", restore_step()).await;
     assert_eq!(e["code"], "invalid_state");
     assert_eq!(
@@ -313,34 +328,57 @@ async fn abort_after_a_restore_import_keeps_flags_from_before_the_archive() {
         BTreeSet::from([Source::DesktopApp])
     );
     assert_eq!(door.calls.lock().unwrap().len(), before);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::read(&marks).unwrap(), private);
 }
 
 #[tokio::test]
 async fn source_cut_id_decodes_on_import_activate_and_abort_only() {
     let door = Arc::new(FakeDoor::default());
-    let planes = planes(&door);
-    // The restore cut publishes no cerebellum item, so import finds nothing.
-    door.sealed
-        .lock()
-        .unwrap()
-        .insert(RESTORE_CUT.into(), json!([]));
+    let source = planes(&door);
+    archive(&source, &door, &[Source::PersonBrowser]).await;
+    let home = Scratch::new();
+    let planes = durable_planes(&home, &door);
+    let path = planes.agent_data.path.as_ref().unwrap().clone();
     // An abort of a cut never seen succeeds whatever it carries.
     let mut abort = restore_step();
     abort["cutId"] = json!(ARCHIVE_CUT);
     assert_eq!(call(&planes, "agent_data.abort", abort).await, json!({}));
     call(&planes, "agent_data.import", restore_step()).await;
+    let staged = std::fs::read(&path).unwrap();
+    door.calls.lock().unwrap().clear();
     let mut different = restore_step();
     different["sourceCutId"] = json!(CUT);
-    for changed in [different, cut(RESTORE_CUT)] {
-        let e = refused(&planes, "agent_data.activate", changed).await;
+    let changed = [different, cut(RESTORE_CUT)];
+    for changed in &changed {
+        let e = refused(&planes, "agent_data.activate", changed.clone()).await;
         assert_eq!(e["code"], "invalid_request");
         assert_eq!(e["message"], "sourceCutId differs from import");
         assert_eq!(
             call(&planes, "agent_data.status", cut(RESTORE_CUT)).await,
             json!({"step":"imported"})
         );
+        assert_eq!(std::fs::read(&path).unwrap(), staged);
+        assert_eq!(answer_for(&planes, AGENT)["private_content"], false);
     }
     call(&planes, "agent_data.activate", restore_step()).await;
+    let finished = std::fs::read(&path).unwrap();
+    assert_eq!(
+        call(&planes, "agent_data.activate", restore_step()).await,
+        json!({})
+    );
+    for changed in changed {
+        assert_eq!(
+            refused(&planes, "agent_data.activate", changed).await["code"],
+            "id_reused"
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), finished);
+    assert_eq!(
+        answer_for(&planes, AGENT)["sources"],
+        json!(["person_browser"])
+    );
+    assert!(door.calls.lock().unwrap().is_empty());
     for method in [
         "agent_data.status",
         "agent_data.prepare",
@@ -355,10 +393,10 @@ async fn source_cut_id_decodes_on_import_activate_and_abort_only() {
     malformed["sourceCutId"] = json!("BBBB");
     let e = refused(&planes, "agent_data.import", malformed).await;
     assert_eq!(e["code"], "invalid_request");
-    let state = planes.agent_data.state.lock().await;
+    let saved: Value = serde_json::from_slice(&finished).unwrap();
     for op in ["agent_data.import", "agent_data.activate"] {
         assert_eq!(
-            state.document.cuts[RESTORE_CUT].replies[op].request["sourceCutId"],
+            saved["cuts"][RESTORE_CUT]["replies"][op]["request"]["sourceCutId"],
             ARCHIVE_CUT
         );
     }

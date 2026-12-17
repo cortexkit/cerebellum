@@ -133,6 +133,16 @@ async fn empty_import_bootstraps_v2_then_stages_and_only_activation_sets_last() 
     assert_eq!(saved["cuts"][CUT]["step"], "activated");
     assert!(saved["cuts"][CUT].get("stage").is_none());
     assert_eq!(saved["cuts"][CUT]["payloads"], json!({}));
+    let path = reopened.agent_data.path.as_ref().unwrap().clone();
+    let expected = include_bytes!("fixtures/v3/empty-activation.json");
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    drop(reopened);
+    let reopened = durable_planes(&home, &door);
+    assert_eq!(
+        call(&reopened, "agent_data.activate", params()).await,
+        json!({})
+    );
+    assert_eq!(fs::read(&path).unwrap(), expected);
 }
 
 #[cfg(unix)]
@@ -143,7 +153,7 @@ async fn migration_retries_parent_sync_and_syncs_a_surviving_bootstrap_before_fl
     empty_cut(&door, CUT);
     let home = Scratch::new();
     let planes = durable_planes(&home, &door);
-    let path = planes.agent_data.path.as_ref().unwrap();
+    let path = planes.agent_data.path.as_ref().unwrap().clone();
     let parent = home.0.join("cortexkit");
     directory_faults::fail(&parent, io::ErrorKind::Other);
     assert_eq!(
@@ -151,10 +161,19 @@ async fn migration_retries_parent_sync_and_syncs_a_surviving_bootstrap_before_fl
         RefusalCode::Unavailable
     );
     assert!(!path.exists());
-    assert!(!floor(path).exists());
+    assert!(!floor(&path).exists());
+    drop(planes);
+    let planes = durable_planes(&home, &door);
+    assert_eq!(
+        op_refusal(&planes, Op::Import).await.code,
+        RefusalCode::Unavailable,
+        "reopening does not make the pre-existing parent durable"
+    );
+    assert!(!path.exists());
+    assert!(!floor(&path).exists());
     directory_faults::clear(&parent);
 
-    let bootstrap = faults::install(path, |point| {
+    let bootstrap = faults::install(&path, |point| {
         if point == Point::AfterRename {
             Err(io::Error::other("bootstrap sync fault"))
         } else {
@@ -165,11 +184,11 @@ async fn migration_retries_parent_sync_and_syncs_a_surviving_bootstrap_before_fl
         op_refusal(&planes, Op::Import).await.code,
         RefusalCode::Unavailable
     );
-    assert_eq!(image(path), json!({"format_version":2,"cuts":{}}));
-    assert!(!floor(path).exists());
+    assert_eq!(image(&path), json!({"format_version":2,"cuts":{}}));
+    assert!(!floor(&path).exists());
     drop(bootstrap);
 
-    let pre_raise = faults::install(path, |point| match point {
+    let pre_raise = faults::install(&path, |point| match point {
         Point::Sync => Err(io::Error::other("entry not durable")),
         Point::FloorRaise | Point::BeforeReplace => panic!("a replacement preceded the entry sync"),
         _ => Ok(()),
@@ -178,11 +197,31 @@ async fn migration_retries_parent_sync_and_syncs_a_surviving_bootstrap_before_fl
         op_refusal(&planes, Op::Import).await.code,
         RefusalCode::Unavailable
     );
-    assert!(!floor(path).exists());
+    assert!(!floor(&path).exists());
     drop(pre_raise);
+
+    let raised = std::sync::atomic::AtomicBool::new(false);
+    let after_raise = faults::install(&path, move |point| match point {
+        Point::FloorRaise => {
+            raised.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        Point::Sync if raised.load(std::sync::atomic::Ordering::SeqCst) => Err(io::Error::other(
+            "directory not synced after the floor raise",
+        )),
+        Point::BeforeReplace => panic!("a v3 replacement preceded the post-raise sync"),
+        _ => Ok(()),
+    });
+    assert_eq!(
+        op_refusal(&planes, Op::Import).await.code,
+        RefusalCode::Unavailable
+    );
+    assert_eq!(read_floors(&floor(&path)).unwrap()["agent-data-cuts"], 3);
+    assert_eq!(image(&path), json!({"format_version":2,"cuts":{}}));
+    drop(after_raise);
     call(&planes, "agent_data.import", params()).await;
-    assert_eq!(read_floors(&floor(path)).unwrap()["agent-data-cuts"], 3);
-    assert_eq!(image(path)["cuts"][CUT]["step"], "imported");
+    assert_eq!(read_floors(&floor(&path)).unwrap()["agent-data-cuts"], 3);
+    assert_eq!(image(&path)["cuts"][CUT]["step"], "imported");
 }
 
 #[tokio::test]
@@ -416,16 +455,26 @@ async fn activation_is_atomic_for_two_agents_and_before_rename_failure_reopens_t
     assert_eq!(answer_for(&receiver, AGENT), closed_answer());
     assert_eq!(answer_for(&receiver, OTHER), closed_answer());
     assert!(frames.try_recv().is_err());
-    let late_run = crate::private_content_marks_tests::head_stamp("receiver-run", AGENT);
-    receiver
-        .private_content
-        .mark_exact_at(&late_run, Retention::Run, Source::DesktopApp, now)
-        .await;
-    assert_eq!(answer_for(&receiver, AGENT), closed_answer());
-    let private = fs::read(&marks).unwrap();
-    finish.send(()).unwrap();
-    first.await.unwrap();
-    assert_eq!(frames.try_recv().unwrap().header.ty, FrameType::Error);
+    // Poll a second authenticated request through another clone while the
+    // first clone's worker owns the checkpoint lock.
+    let private = {
+        let another_route = receiver.clone();
+        let mut status = std::pin::pin!(call(&another_route, "agent_data.status", request.clone()));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(status.as_mut(), &mut context).is_pending());
+        let late_run = crate::private_content_marks_tests::head_stamp("receiver-run", AGENT);
+        receiver
+            .private_content
+            .mark_exact_at(&late_run, Retention::Run, Source::DesktopApp, now)
+            .await;
+        assert_eq!(answer_for(&receiver, AGENT), closed_answer());
+        let private = fs::read(&marks).unwrap();
+        finish.send(()).unwrap();
+        first.await.unwrap();
+        assert_eq!(frames.try_recv().unwrap().header.ty, FrameType::Error);
+        assert_eq!(status.await, json!({"step":"imported"}));
+        private
+    };
     drop(hook);
     assert_eq!(fs::read(&path).unwrap(), old);
     assert_eq!(
@@ -528,6 +577,86 @@ async fn exact_uncertain_replay_can_restart_if_the_prior_image_survived() {
     assert_eq!(result.header.corr, 2);
     assert_eq!(image(path)["cuts"][CUT]["step"], "aborted");
     assert_eq!(image(path)["cuts"][OTHER_CUT]["step"], "aborted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_after_lost_activation_reply_replays_new_image_or_finishes_prior_image() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let door = Arc::new(FakeDoor::default());
+    let source = planes(&door);
+    source
+        .private_content
+        .import_agent(AGENT, &BTreeSet::from([Source::PersonBrowser]))
+        .await;
+    let prepared = call(&source, "agent_data.prepare", params()).await;
+    seal(&door, CUT, &prepared);
+
+    let home = Scratch::new();
+    let receiver = durable_planes(&home, &door);
+    let path = receiver.agent_data.path.as_ref().unwrap();
+    call(&receiver, "agent_data.import", params()).await;
+    let prior = fs::read(path).unwrap();
+    let installed = faults::install(path, |point| {
+        if point == Point::AfterRename {
+            Err(io::Error::other("could not confirm final sync"))
+        } else {
+            Ok(())
+        }
+    });
+    let (writer, mut frames) = mpsc::channel(8);
+    run_on_connection(
+        &receiver,
+        &writer,
+        1,
+        "agent_data.activate",
+        params(),
+        write_context::SYNC_RETRY_CUTOFF / 2,
+    )
+    .await;
+    assert!(frames.try_recv().is_err());
+    assert_eq!(answer_for(&receiver, AGENT), closed_answer());
+    let new = fs::read(path).unwrap();
+    assert_eq!(image(path)["cuts"][CUT]["step"], "activated");
+    let saved_floor = fs::read(floor(path)).unwrap();
+    drop(installed);
+    drop(receiver);
+    door.calls.lock().unwrap().clear();
+
+    // Materialize each possible surviving image in its own home, with no
+    // old participant or pending-write state left to influence the retry.
+    for (bytes, committed) in [(&new, true), (&prior, false)] {
+        let home = Scratch::new();
+        let participant = Participant::with_data_home(Some(&home.0));
+        let path = participant.path.as_ref().unwrap().clone();
+        drop(participant);
+        fs::write(&path, bytes).unwrap();
+        fs::write(floor(&path), &saved_floor).unwrap();
+        let receiver = durable_planes(&home, &door);
+        assert_eq!(answer_for(&receiver, AGENT)["private_content"], committed);
+        assert_eq!(
+            call(&receiver, "agent_data.status", params()).await["step"],
+            if committed { "activated" } else { "imported" }
+        );
+        let replaces = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&replaces);
+        let _installed = faults::install(&path, move |point| {
+            if point == Point::BeforeReplace {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        assert_eq!(
+            call(&receiver, "agent_data.activate", params()).await,
+            json!({})
+        );
+        assert_eq!(replaces.load(Ordering::SeqCst), usize::from(!committed));
+        assert_eq!(fs::read(&path).unwrap(), new);
+        assert_eq!(
+            answer_for(&receiver, AGENT)["sources"],
+            json!(["person_browser"])
+        );
+        assert!(door.calls.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

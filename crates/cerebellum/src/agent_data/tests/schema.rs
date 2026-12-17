@@ -863,11 +863,11 @@ async fn finished_rows_from_older_writers_replay_inertly_and_survive_later_saves
             for version in [1, 2] {
                 let name = format!("{step} {shape} v{version}");
                 let scratch = Scratch::new();
-                let path = scratch.0.join("cuts.json");
+                let door = Arc::new(FakeDoor::default());
+                let planes = durable_planes(&scratch, &door);
+                let path = planes.agent_data.path.as_ref().unwrap().clone();
                 let original = bytes(&json!({"format_version":version,"cuts":{(CUT):row.clone()}}));
                 std::fs::write(&path, &original).unwrap();
-                let door = Arc::new(FakeDoor::default());
-                let planes = durable(&door, &path);
                 assert_eq!(
                     call(&planes, "agent_data.status", two.clone()).await,
                     json!({"step":step}),
@@ -890,9 +890,32 @@ async fn finished_rows_from_older_writers_replay_inertly_and_survive_later_saves
                 } else {
                     row.clone()
                 };
+                assert_eq!(saved["format_version"], 2, "{name}");
                 assert_eq!(saved["cuts"][CUT], expected, "{name}");
                 assert!(saved.get("last").is_none(), "{name}");
-                let reopened = durable(&door, &path);
+                assert!(door.calls.lock().unwrap().is_empty(), "{name}");
+
+                let mut later = params();
+                let import_cut = "cccccccccccccccccccccccccccccccc";
+                later["cutId"] = json!(import_cut);
+                door.sealed
+                    .lock()
+                    .unwrap()
+                    .insert(import_cut.into(), json!([]));
+                call(&planes, "agent_data.import", later).await;
+                let migrated = std::fs::read(&path).unwrap();
+                let saved: Value = serde_json::from_slice(&migrated).unwrap();
+                assert_eq!(saved["format_version"], 3, "{name}");
+                assert_eq!(saved["cuts"][CUT], expected, "{name}");
+                assert_eq!(saved["activated"], json!({}), "{name}");
+                assert!(saved.get("last").is_none(), "{name}");
+                assert_eq!(door.calls.lock().unwrap().len(), 1, "{name}");
+                door.calls.lock().unwrap().clear();
+                for agent in [AGENT, OTHER] {
+                    assert!(planes.private_content.export_agent(agent).is_empty());
+                }
+                drop(planes);
+                let reopened = durable_planes(&scratch, &door);
                 assert_eq!(
                     call(&reopened, method, request.clone()).await,
                     reply,
@@ -904,9 +927,9 @@ async fn finished_rows_from_older_writers_replay_inertly_and_survive_later_saves
                     "{name}"
                 );
                 for agent in [AGENT, OTHER] {
-                    assert!(planes.private_content.export_agent(agent).is_empty());
                     assert!(reopened.private_content.export_agent(agent).is_empty());
                 }
+                assert_eq!(std::fs::read(&path).unwrap(), migrated, "{name}");
                 assert!(door.calls.lock().unwrap().is_empty(), "{name}");
             }
         }

@@ -13,6 +13,7 @@ mod fixture_replay;
 mod floor;
 mod schema;
 mod serve;
+mod store_matrix;
 mod versions;
 mod writer;
 mod writer_goldens;

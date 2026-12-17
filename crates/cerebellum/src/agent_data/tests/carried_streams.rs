@@ -764,6 +764,54 @@ async fn an_empty_carried_set_reads_nothing_and_still_records_the_cut() {
     );
 }
 
+#[tokio::test]
+async fn empty_carried_import_saves_a_proof_and_reopens_the_exact_empty_activation() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let entorhinal = Entorhinal::settled();
+    let receiver = wired(&door, &entorhinal, Some(&scratch));
+    let input = carried(CUT, "move", json!([]));
+    let path = cut_path(&scratch);
+    assert_eq!(
+        call(&receiver, "agent_data.import", input.clone()).await,
+        json!({"items":[]})
+    );
+    let staged: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        staged["cuts"][CUT]["payloads"],
+        json!({(AGENT):{"v":1,"agent_id":AGENT,"sources":[]}})
+    );
+    assert!(door::is_lower_hex(
+        staged["cuts"][CUT]["stage"]["proof"].as_str().unwrap()
+    ));
+    assert!(staged.get("last").is_none());
+    drop(receiver);
+
+    let receiver = wired(&door, &entorhinal, Some(&scratch));
+    call(&receiver, "agent_data.activate", input.clone()).await;
+    const REQUEST: &str = concat!(
+        r#"{"carried":{"agent_id":"agent-x","kind":"move","streams":[]},"#,
+        r#""cutId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","refs":[{"ref":"agent-x","ref_kind":"agent"}]}"#,
+    );
+    let expected = format!(
+        r#"{{"format_version":3,"cuts":{{"{CUT}":{{"step":"activated","refs":null,"payloads":{{}},"replies":{{"agent_data.activate":{{"request":{REQUEST},"reply":{{}}}},"agent_data.import":{{"request":{REQUEST},"reply":{{"items":[]}}}}}}}}}},"last":{{"{AGENT}":[]}},"activated":{{}}}}"#,
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    drop(receiver);
+    let receiver = wired(&door, &entorhinal, Some(&scratch));
+    assert_eq!(
+        call(&receiver, "agent_data.status", cut_params(CUT)).await,
+        json!({"step":"activated"})
+    );
+    assert_eq!(
+        call(&receiver, "agent_data.activate", input).await,
+        json!({})
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    assert!(door_calls(&door).is_empty());
+    assert!(flags(&receiver).is_empty());
+}
+
 /// A late import goes ahead only while Entorhinal names exactly its cut as
 /// waiting, and checks again before activate. Only a well-formed answer that
 /// the cut isn't waiting refuses not_waiting; every read that gives no such
