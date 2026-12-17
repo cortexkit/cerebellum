@@ -77,7 +77,10 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
         "answered_choice_id":"allow_30m","answered_at_ms":store.now_ms(),
         "answered_uptime_ms":store.accepted_uptime_ms()}))
     .unwrap()
-    .received_at(store.arrival_uptime_ns());
+    .received_at(
+        store.arrival_uptime_ns(),
+        crate::cingulate_client::features::test_answer_uptime(),
+    );
     assert_eq!(
         management
             .settle_browser_grant_sync(

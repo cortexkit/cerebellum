@@ -706,7 +706,9 @@ mod tests {
                 std::fs::write(root.join("registry.json"), br#"{"version":99,"cards":[]}"#)
                     .unwrap();
             }
-            let service = ScriptedCingulate::new().accept_execution_reports();
+            let service = ScriptedCingulate::new()
+                .accept_execution_reports()
+                .advertise_answer_uptime();
             let grant_storage = Arc::new(GrantStorage::default());
             let clock = Arc::new(ManualWallClock::at(100));
             let uptime = crate::agent_grants::TestWebsiteClock::new();

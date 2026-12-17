@@ -3487,7 +3487,7 @@ mod tests {
             }
         }
 
-        let peer = ScriptedCingulate::new();
+        let peer = ScriptedCingulate::new().advertise_answer_uptime();
         peer.then(
             wire::CONSENT_REQUEST,
             Reply::Result(json!({"elicitation_id": question.ask_id})),

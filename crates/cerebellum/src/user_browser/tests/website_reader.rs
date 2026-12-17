@@ -836,7 +836,9 @@ async fn a_cancelled_site_upgrade_cannot_replay_after_failed_void_writes() {
     let (store, _) = store_at(T + 2);
     let earlier = earlier_browse_receipt(&store).await;
     let prior = rows(&store);
-    let script = ScriptedCingulate::new().accept_execution_reports();
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
     let fixture = Fixture::with_saved_cards(
         Some(Arc::new(script.clone())),
         Some(store.clone()),
@@ -1122,7 +1124,7 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
         let (store, clock) = store_at(T + 2);
         let earlier = earlier_browse_receipt(&store).await;
         let previous = rows(&store);
-        let script = ScriptedCingulate::new();
+        let script = ScriptedCingulate::new().advertise_answer_uptime();
         let fixture = Fixture::with_saved_cards(
             Some(Arc::new(script.clone())),
             Some(store.clone()),
@@ -1143,9 +1145,10 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
         let card = desk.raised(ID).unwrap();
         clock.advance_ms(1);
         let answer = answer_accepted(&store, ID, SITE, Some(T + 3));
-        let record = Record::parse(answer.clone())
-            .unwrap()
-            .received_at(store.arrival_uptime_ns());
+        let record = Record::parse(answer.clone()).unwrap().received_at(
+            store.arrival_uptime_ns(),
+            crate::cingulate_client::features::test_answer_uptime(),
+        );
         // Background answer processing must defer to the two waiting calls.
         // The old permission remains live until a waiting call applies the answer.
         assert!(SiteCardEffects {
@@ -1206,7 +1209,7 @@ async fn a_settled_desk_offer_refuses_a_late_classification_waiter_with_a_live_r
         let late = ClassificationUse::new(&selected).unwrap();
         let action = website_demand(authorization::MUTATE_REVERSIBLE);
 
-        let script = ScriptedCingulate::new();
+        let script = ScriptedCingulate::new().advertise_answer_uptime();
         let fixture = Fixture::with_saved_cards(
             Some(Arc::new(script.clone())),
             Some(store.clone()),
@@ -1286,7 +1289,9 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
             let (store, clock, uptime) = timed_store_at(T + 2);
             let earlier = earlier_browse_receipt(&store).await;
             let old = rows(&store).pop().unwrap();
-            let script = ScriptedCingulate::new().accept_execution_reports();
+            let script = ScriptedCingulate::new()
+                .accept_execution_reports()
+                .advertise_answer_uptime();
             let fixture = Fixture::with_saved_cards(
                 Some(Arc::new(script.clone())),
                 Some(store.clone()),
@@ -1503,7 +1508,10 @@ async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leav
             clock.advance_ms(1);
             let record = Record::parse(answer_accepted(&store, ID, SITE, Some(T + 3)))
                 .unwrap()
-                .received_at(store.arrival_uptime_ns());
+                .received_at(
+                    store.arrival_uptime_ns(),
+                    crate::cingulate_client::features::test_answer_uptime(),
+                );
             assert!(desk.settle_website(&card, &record, &store, false).unwrap());
             assert!(read.is_live(), "the desk published a working handoff");
             assert!(!selected.is_live(), "the timed predecessor was replaced");
@@ -1605,7 +1613,7 @@ async fn only_the_last_site_holder_can_save_detach_proof() {
     for cancel_last in [false, true] {
         tokio::time::timeout(HANG_GUARD, async {
             let (store, _) = store_at(T);
-            let script = ScriptedCingulate::new();
+            let script = ScriptedCingulate::new().advertise_answer_uptime();
             let fixture =
                 Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
             let desk = &fixture.planes.consent;
@@ -2523,7 +2531,9 @@ async fn pagination_keeps_order_only_until_the_end_of_the_same_answers_walk() {
         let (store, _) = store_at(T + 2);
         let old = saved_card("el_old", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         let next = saved_card("el_next", PORT_ORIGIN, WebsiteAccessOffer::Browse, &[SITE]);
-        let script = ScriptedCingulate::new().accept_execution_reports();
+        let script = ScriptedCingulate::new()
+            .accept_execution_reports()
+            .advertise_answer_uptime();
         let fixture = detach_offers(&store, &[old, next], Some(&script)).await;
         let old_answer = answer("el_old", ALWAYS, Some(T));
         let next_answer = answer_accepted(&store, "el_next", SITE, Some(T + 1));

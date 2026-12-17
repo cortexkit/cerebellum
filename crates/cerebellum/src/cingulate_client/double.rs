@@ -123,12 +123,23 @@ impl ScriptedCingulate {
             secret_use_approval: true,
             card_picks: false,
             card_presence: false,
+            answer_uptime: false,
         }));
         service
     }
 
     pub fn report_features(&self, features: Option<super::features::CingulateFeatures>) {
         *self.features.lock().unwrap() = features;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advertise_answer_uptime(self: &Arc<Self>) -> Arc<Self> {
+        self.features
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .answer_uptime = true;
+        Arc::clone(self)
     }
 
     pub fn then(self: &Arc<Self>, method: &'static str, reply: Reply) -> &Arc<Self> {

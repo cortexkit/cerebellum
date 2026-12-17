@@ -104,6 +104,7 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
                     secret_use_approval: true,
                     card_picks: false,
                     card_presence: false,
+                    answer_uptime: false,
                 });
                 assert_eq!(serde_json::to_vec(&card.params).unwrap(), expected);
             }

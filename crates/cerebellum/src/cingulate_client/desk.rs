@@ -1456,7 +1456,7 @@ impl DeskSession<'_> {
         let received = self.desk.arrival_reading();
         let record = Record::parse(result)
             .ok_or(CallError::Transport { code: None })?
-            .received_at(received);
+            .received_at(received, self.route.features());
         if let Some(card) = lock(&self.desk.registry).get_mut(&record.elicitation_id) {
             if !website_kind(card.kind) && record.state == CardState::Answered {
                 card.lifecycle.answered = true;
@@ -2078,11 +2078,12 @@ impl DeskSession<'_> {
                 // its records is parsed or applied. Website records keep it
                 // while they wait for the rest of the walk.
                 let received = self.desk.arrival_reading();
+                let features = self.route.features();
                 let mut page = wire::AnswersPage::parse(&raw).ok_or(Ending::DeliveryFailed)?;
                 page.records = page
                     .records
                     .into_iter()
-                    .map(|record| record.received_at(received))
+                    .map(|record| record.received_at(received, features))
                     .collect();
                 if raw["records"]
                     .as_array()

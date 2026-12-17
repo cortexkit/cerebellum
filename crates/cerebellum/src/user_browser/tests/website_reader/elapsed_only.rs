@@ -3,12 +3,77 @@
 //! bounded by the reply's arrival, never shortened or ended by wall time.
 
 use super::*;
+use crate::cingulate_client::features::CingulateFeatures;
 
 /// An answer stamped `stamp` on the wall clock and accepted at elapsed `accepted`.
 fn accepted_at(id: &str, choice: &str, stamp: u64, accepted: u64) -> Value {
     let mut record = answer(id, choice, Some(stamp));
     record["answered_uptime_ms"] = json!(accepted);
     record
+}
+
+#[tokio::test]
+async fn chrome_direct_answer_uptime_capability_controls_timed_grants_only() {
+    for (choice, capability, granted) in [
+        (SITE, false, false),
+        (SITE, true, true),
+        (ALWAYS, false, true),
+    ] {
+        let (store, clock, uptime) = elapsed_store();
+        let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
+        *fixture.site.clock.lock().unwrap() = Some(clock);
+        *fixture.site.elapsed.lock().unwrap() = Some(uptime.clone());
+        fixture.site.features.lock().unwrap().answer_uptime = capability;
+        let tab = fixture.claim(1).await;
+        let (result, cards) = fixture.snapshot(1, &tab, choice).await;
+        let case = format!("{choice}, capability={capability}");
+        assert_eq!(cards.len(), 1, "{case}");
+        let answers = fixture.site.answers.lock().unwrap();
+        assert_eq!(answers[0]["answered_uptime_ms"], MINUTE + 1, "{case}");
+        assert_eq!(result["outcome"] == "ok", granted, "{case}: {result}");
+        assert_eq!(rows(&store).len(), usize::from(granted), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn chrome_delayed_answer_uptime_capability_is_read_on_the_receiving_route() {
+    for (choice, receiving, granted) in [
+        (SITE, Some(false), false),
+        (SITE, None, false),
+        (SITE, Some(true), true),
+        (ALWAYS, None, true),
+    ] {
+        let (store, clock, uptime) = elapsed_store();
+        let script = ScriptedCingulate::new().accept_execution_reports();
+        script.report_features(Some(CingulateFeatures {
+            answer_uptime: receiving != Some(true),
+            ..Default::default()
+        }));
+        let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[choice]);
+        let fixture = detach_offers(&store, &[card], Some(&script)).await;
+        script.report_features(receiving.map(|answer_uptime| CingulateFeatures {
+            answer_uptime,
+            ..Default::default()
+        }));
+        uptime.advance_ms(2 * MINUTE);
+        clock.advance_ms(2 * MINUTE);
+        let record = accepted_at("el_timed", choice, T + MINUTE, 2 * MINUTE);
+        script
+            .then(
+                wire::CONSENT_ANSWERS,
+                Reply::Result(json!({"records":[record],"cursor":1})),
+            )
+            .then(wire::CONSENT_ACK, Reply::Result(json!({"ok":true})));
+        crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1).await;
+        let case = format!("{choice}, receiving capability={receiving:?}");
+        assert_eq!(rows(&store).len(), usize::from(granted), "{case}");
+        if !granted {
+            assert_eq!(
+                effect(&fixture, "el_timed"),
+                Some(WebsiteEffect::NotApplied)
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -86,7 +151,9 @@ async fn a_chrome_acceptance_after_its_feed_page_arrived_is_refused() {
     for (delay_after_arrival, granted) in [(0, true), (MINUTE / 2, false)] {
         let case = format!("accepted {delay_after_arrival} ms after arrival");
         let (store, clock, uptime) = elapsed_store();
-        let script = ScriptedCingulate::new().accept_execution_reports();
+        let script = ScriptedCingulate::new()
+            .accept_execution_reports()
+            .advertise_answer_uptime();
         let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
         let fixture = detach_offers(&store, &[card], Some(&script)).await;
         uptime.advance_ms(MINUTE);
