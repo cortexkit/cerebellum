@@ -263,6 +263,7 @@ async fn uncertain_final_save_and_its_replay_are_silent_without_closing_the_conn
     assert!(frames.try_recv().is_err());
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(image(path)["cuts"][CUT]["step"], "aborted");
+    planes.agent_data.retry_view(&planes.private_content).await;
     assert_eq!(answer_for(&planes, AGENT), closed_answer());
     assert!(tokio::time::timeout_at(
         end + Duration::from_secs(1),

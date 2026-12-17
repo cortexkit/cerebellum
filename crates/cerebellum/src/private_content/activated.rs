@@ -7,7 +7,8 @@
 //! its document, and never writes it to the label file.
 //!
 //! The agent-data participant replaces the copy while it holds its
-//! checkpoint lock: after reading the checkpoint or committing an activation.
+//! checkpoint lock: at startup, after reading or committing a checkpoint on
+//! an agent-data request, and when a privacy query retries a failed read.
 //! An unreadable image or a pending change to the view closes queries until
 //! the participant can publish a durable view again.
 //!
@@ -25,6 +26,10 @@ impl PrivateContent {
     pub(crate) fn publish_activated(&self, view: Option<Activated>) {
         let previous = std::mem::replace(&mut self.state.lock().unwrap().activated, view);
         drop(previous);
+    }
+
+    pub(crate) fn activated_view_unavailable(&self) -> bool {
+        self.state.lock().unwrap().activated.is_none()
     }
 }
 

@@ -24,13 +24,16 @@ use std::{
     fs::File,
     io::Read,
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
+use tokio::time::Instant;
 
 /// The largest checkpoint file read or written.
 const SIZE_LIMIT: usize = 16 * 1024 * 1024;
 
 /// The first checkpoint version with activated labels and staged imports.
 const VERSION_3: u64 = 3;
+const VIEW_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,15 +186,59 @@ pub(super) async fn admit_source(
 
 impl Participant {
     /// Read the checkpoint at startup and give `marks` its activated labels
-    /// before the first query is answered. If it can't be read, every query
-    /// answers marked until a request reads it. Runs while the planes are
-    /// built, so nothing else holds the checkpoint lock yet.
+    /// before the first query is answered. If the checkpoint can't be read,
+    /// queries report content as private until a later read succeeds.
     pub(crate) fn publish_view_at_start(&self, marks: &PrivateContent) {
-        let view = match self.state.try_lock() {
-            Ok(memory) => self.read_now(&memory.document).ok(),
-            Err(_) => None,
+        match self.state.try_lock() {
+            Ok(guard) => {
+                let view = self
+                    .read_now(&guard.document)
+                    .ok()
+                    .map(|doc| doc.activated_view());
+                marks.publish_activated(view);
+            }
+            Err(_) => marks.publish_activated(None),
+        }
+    }
+
+    /// A privacy query can recover a missing view without waiting for an
+    /// agent-data request. Never wait behind a move that holds the lock.
+    pub(crate) async fn retry_view(self: &Arc<Self>, marks: &Arc<PrivateContent>) {
+        let Ok(guard) = self.state.clone().try_lock_owned() else {
+            return;
         };
-        marks.publish_activated(view.as_ref().map(Document::activated_view));
+        // A renamed image with an uncertain outcome needs agent-data
+        // recovery; a privacy query must not trust an ordinary read of it.
+        if guard.pending.is_some()
+            || !marks.activated_view_unavailable()
+            || self
+                .last_view_retry
+                .lock()
+                .unwrap()
+                .is_some_and(|last| last.elapsed() < VIEW_RETRY_INTERVAL)
+        {
+            return;
+        }
+        let participant = self.clone();
+        let marks = marks.clone();
+        // Keep the checkpoint lock through publication even if the query
+        // times out, so a retry can't overwrite a newer move's view.
+        let _ = tokio::task::spawn_blocking(move || {
+            let loaded = participant.read_now(&guard.document);
+            #[cfg(test)]
+            {
+                let hook = participant.after_retry_read.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            *participant.last_view_retry.lock().unwrap() = Some(Instant::now());
+            if let Ok(document) = loaded {
+                marks.publish_activated(Some(document.activated_view()));
+            }
+            drop(guard);
+        })
+        .await;
     }
 
     /// Read the checkpoint on this thread: the in-memory copy, or the file.

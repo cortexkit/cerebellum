@@ -48,6 +48,14 @@ async fn checked_query(planes: &Planes, requested: &Requested, deadline: Instant
             return None;
         }
     }
+    if planes.private_content.activated_view_unavailable() {
+        tokio::time::timeout_at(
+            deadline,
+            planes.agent_data.retry_view(&planes.private_content),
+        )
+        .await
+        .ok()?;
+    }
     match planes.agent_data.waiting_source() {
         waiting::Source::Isolated => {}
         waiting::Source::Unwired => return None,

@@ -587,7 +587,9 @@ impl PrivateContent {
     pub(crate) fn health(&self) -> &'static str {
         let state = self.state.lock().unwrap();
         let now = crate::wall_clock_ms();
-        if state.write_failed || state.marker_missing || state.load_failed || state.keyless {
+        if state.activated.is_none() {
+            "activated_view_unavailable"
+        } else if state.write_failed || state.marker_missing || state.load_failed || state.keyless {
             "unreadable"
         } else if now < state.inherited_until_ms {
             "unclean_shutdown"

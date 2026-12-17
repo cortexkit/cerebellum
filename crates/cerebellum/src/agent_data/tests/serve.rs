@@ -421,6 +421,131 @@ async fn an_activated_unattributed_label_closes_a_query_with_a_concrete_hit() {
     assert!(door.calls.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn privacy_query_recovers_the_view_after_a_failed_startup_read() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    std::fs::write(scratch.0.join(FORMAT_FLOOR_FILE), FLOOR_3).unwrap();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable(&door, &Arc::new(Settled::default()), &path);
+    let health = || {
+        json!(crate::control::health_report(
+            &planes.health,
+            &planes.routes,
+            Some(&planes),
+        ))["metrics"]["privateContentStore"]
+            .clone()
+    };
+    let stamp = head_stamp("recover-view", AGENT);
+    planes.routes.insert(2, 1, bind_tool_scope(&stamp));
+
+    assert_eq!(answer_for(&planes, AGENT), closed_answer());
+    assert_eq!(health(), "activated_view_unavailable");
+    materialize(&scratch, &record(3));
+
+    assert_eq!(
+        query_scopes(&planes, &stamp, None).await,
+        json!({"private_content":true,"sources":["desktop_app"]}),
+    );
+    assert_eq!(health(), "loaded");
+    assert_eq!(
+        answer_for(&planes, OTHER),
+        json!({"private_content":false,"sources":[]}),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_privacy_retry_does_not_reread_for_thirty_seconds() {
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    std::fs::write(scratch.0.join(FORMAT_FLOOR_FILE), FLOOR_3).unwrap();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable(&door, &Arc::new(Settled::default()), &path);
+    let stamp = head_stamp("retry-view", AGENT);
+    planes.routes.insert(2, 1, bind_tool_scope(&stamp));
+
+    // The first privacy retry still finds the checkpoint missing.
+    assert_eq!(query_scopes(&planes, &stamp, None).await, closed_answer());
+    assert_eq!(
+        planes.private_content.health(),
+        "activated_view_unavailable"
+    );
+
+    // If a second query reads the repaired file early, its answer changes.
+    materialize(&scratch, &record(3));
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert_eq!(query_scopes(&planes, &stamp, None).await, closed_answer());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        query_scopes(&planes, &stamp, None).await,
+        json!({"private_content":true,"sources":["desktop_app"]}),
+    );
+}
+
+#[tokio::test]
+async fn retry_publishes_before_a_request_can_publish_a_newer_view() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    use tokio::sync::oneshot;
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    std::fs::write(scratch.0.join(FORMAT_FLOOR_FILE), FLOOR_3).unwrap();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable(&door, &Arc::new(Settled::default()), &path);
+    materialize(&scratch, &record(3));
+
+    let (read, paused) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    *planes.agent_data.after_retry_read.lock().unwrap() = Some(Box::new(move || {
+        read.send(()).unwrap();
+        wait.blocking_recv().unwrap();
+    }));
+    let mut retry = tokio::spawn({
+        let participant = planes.agent_data.clone();
+        let marks = planes.private_content.clone();
+        async move { participant.retry_view(&marks).await }
+    });
+    tokio::select! {
+        reached = paused => reached.unwrap(),
+        done = &mut retry => panic!("retry finished before pausing: {done:?}"),
+    }
+
+    let mut newer = record(3);
+    newer["activated"][AGENT] = json!(["signed_in_site"]);
+    materialize(&scratch, &newer);
+    let request = Request::decode(Op::Describe.method(), &json!({})).unwrap();
+    let mut describe = std::pin::pin!(planes.agent_data.execute(&planes.private_content, request));
+    let retry_holds_checkpoint = planes.agent_data.state.try_lock().is_err();
+    let while_paused = if retry_holds_checkpoint {
+        // Poll once to start the real request without waiting on the retry.
+        poll_fn(|cx| Poll::Ready(describe.as_mut().poll(cx))).await
+    } else {
+        // If the lock is free, finish the newer read before the retry can
+        // publish, making a stale overwrite observable rather than a race.
+        Poll::Ready(describe.as_mut().await)
+    };
+    resume.send(()).unwrap();
+    retry.await.unwrap();
+
+    let waited = while_paused.is_pending();
+    match while_paused {
+        Poll::Pending => describe.await,
+        Poll::Ready(reply) => reply,
+    }
+    .unwrap();
+    assert_eq!(
+        answer_for(&planes, AGENT),
+        json!({"private_content":true,"sources":["signed_in_site"]}),
+        "the retry must not overwrite the newer view",
+    );
+    assert!(waited, "describe must wait for the retry to publish");
+}
+
 /// Startup reads the activated labels from the checkpoint, writes nothing
 /// there, and the label file never stores them.
 #[tokio::test]
