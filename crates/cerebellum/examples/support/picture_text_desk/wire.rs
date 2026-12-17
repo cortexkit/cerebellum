@@ -32,6 +32,58 @@ const CHANNEL: u16 = 41;
 const EPOCH: u32 = 1;
 const REPLY_WAIT: Duration = Duration::from_secs(60);
 
+#[cfg(target_os = "macos")]
+fn mac_picture_plane() -> Result<cerebellum::computer_capability::RunningComputerPlane, String> {
+    use cerebellum::computer::{dispatch::UserIdleEstimator, platform::MacOs26PlatformDriver};
+    use cerebellum::computer_capability::{computer_audit, ComputerPlane};
+
+    let audit = computer_audit(JournalPersistence::Isolated).map_err(|error| error.to_string())?;
+    let idle = Arc::new(Mutex::new(UserIdleEstimator::new()));
+    // The native picture bracket checks the driver's takeover review as well
+    // as the plane's admission. Give only this isolated driver a desk binding;
+    // the route below admits read_state, not any input capability.
+    Ok(ComputerPlane::with_synthetic_driver(audit, move || {
+        MacOs26PlatformDriver::default()
+            .without_expected_post_condition()
+            .with_takeover_dispatch_review_revision(Some("picture-text-desk-unreviewed".into()))
+            .with_shared_user_idle(Arc::clone(&idle))
+    })
+    .with_fronting_bracket_admitted(true)
+    .with_app_use_fronting_admitted(true))
+}
+
+#[cfg(windows)]
+fn require_picture_permissions(
+    report: &cerebellum::computer::platform::PermissionLivenessReport,
+) -> Result<(), String> {
+    use cerebellum::computer::platform::{PermissionLiveness, PermissionService};
+
+    for service in [
+        PermissionService::Accessibility,
+        PermissionService::ScreenRecording,
+    ] {
+        let state = report.state(service);
+        if state != PermissionLiveness::Live {
+            return Err(format!("Windows startup permission {service:?}: {state:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn read_arguments(target: &str, picture: bool) -> Value {
+    let mut arguments = json!({"action": "read_state", "target": target});
+    if picture {
+        arguments["include_image"] = json!(true);
+        // Background app-use mode is the default. In that mode this request
+        // uses the picture bracket, which restores focus after the capture.
+        #[cfg(target_os = "macos")]
+        {
+            arguments["bring_to_front"] = json!(true);
+        }
+    }
+    arguments
+}
+
 pub struct Wire {
     planes: Planes,
     corr: u64,
@@ -40,15 +92,29 @@ pub struct Wire {
 }
 
 impl Wire {
-    pub fn new(registry: PathBuf) -> Self {
+    pub fn new(registry: PathBuf) -> Result<Self, String> {
+        // The Windows constructor uses this same cached production startup
+        // context to install the UI Automation source and permission report.
+        #[cfg(windows)]
+        require_picture_permissions(&cerebellum::default_computer_context().permissions)?;
         let mut planes = Planes::with_browser_config_journaling(
             Arc::new(HealthState::new()),
             None,
             JournalPersistence::Isolated,
         );
-        // A development build carries no release review identifiers, so it
-        // admits no computer capability. Admit the one this test calls, as
-        // other live desk probes do; nothing is advertised from these planes.
+        #[cfg(target_os = "macos")]
+        {
+            planes.computer = Ok(Arc::new(mac_picture_plane()?));
+        }
+        #[cfg(windows)]
+        if !planes.computer_admitted.contains("computer.read_state") {
+            return Err("Windows startup did not admit computer.read_state".into());
+        }
+        planes
+            .computer
+            .as_ref()
+            .map_err(|error| error.to_string())?;
+        // Keep this route read-only even when the Windows build admits more.
         planes.computer_admitted = Arc::new(["computer.read_state".to_string()].into());
         let consent = Arc::new(QuietAllowing::default());
         let target = Arc::clone(&consent.target);
@@ -87,12 +153,12 @@ impl Wire {
             ),
         ));
         planes.routes.insert_for_test(CHANNEL, EPOCH, facts);
-        Self {
+        Ok(Self {
             planes,
             corr: 0,
             target,
             cards,
-        }
+        })
     }
 
     /// One `computer_use` read of `target`, with a picture when asked. The
@@ -100,11 +166,7 @@ impl Wire {
     pub async fn read(&mut self, target: &str, picture: bool) -> Result<Value, String> {
         self.corr += 1;
         let corr = self.corr;
-        let mut arguments = json!({"action": "read_state", "target": target});
-        if picture {
-            arguments["include_image"] = json!(true);
-        }
-        let body = json!({"name": "computer_use", "arguments": arguments});
+        let body = json!({"name": "computer_use", "arguments": read_arguments(target, picture)});
         let request = Frame::build(
             FrameType::Request,
             control_flags(),
@@ -151,5 +213,32 @@ impl Wire {
             start: image.process_generation,
             window: u64::from(window),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_picture_reads_request_temporary_fronting_but_plain_reads_do_not() {
+        assert_eq!(
+            read_arguments("scratch-app", true),
+            json!({"action": "read_state", "target": "scratch-app", "include_image": true, "bring_to_front": true})
+        );
+        assert_eq!(
+            read_arguments("scratch-app", false),
+            json!({"action": "read_state", "target": "scratch-app"})
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_setup_refuses_an_unresolved_startup_report() {
+        assert_eq!(
+            require_picture_permissions(&Default::default()),
+            Err("Windows startup permission Accessibility: Unresolved".into())
+        );
     }
 }

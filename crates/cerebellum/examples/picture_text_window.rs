@@ -4,8 +4,8 @@
 //! One process opens one to three windows, each drawing its own content with
 //! no accessibility children of its own: window A draws "Save copy" inside a
 //! rectangle, window B draws "Cancel" inside a rectangle, and the blank
-//! window draws nothing. Each title is synthetic, kept out of the drawn title
-//! bar so text recognition sees only the drawn label.
+//! window draws nothing. Each title is available to the platform's window
+//! reader but isn't drawn, so text recognition sees only the drawn label.
 //!
 //! Every click, key press or scroll any window receives is counted. The count
 //! is shown as dots along the bottom of each labelled window (red for clicks,
@@ -173,9 +173,7 @@ mod platform {
     /// Titled, closable, miniaturizable, full-size content view.
     const STYLE: u64 = 1 | 2 | 4 | (1 << 15);
     const BUFFERED: u64 = 2;
-    /// `NSFloatingWindowLevel`.
-const FLOATING_WINDOW_LEVEL: i64 = 3;
-const TITLE_HIDDEN: i64 = 1;
+    const TITLE_HIDDEN: i64 = 1;
     const UTF8: u64 = 4;
     // NSEventType values for the inputs that count.
     const LEFT_DOWN: u64 = 1;
@@ -459,16 +457,8 @@ const TITLE_HIDDEN: i64 = 1;
                     .unwrap_or_else(|p| p.into_inner())
                     .push((view as usize, *mode));
                 send!(ActId, window, "setContentView:", view);
-                // Float above the person's ordinary windows so a covered-window
-                // refusal can't hide the picture under test. Order the window in
-                // without activating the app or making the window key, so the
-                // person's front app keeps the keyboard.
-                send!(
-                    unsafe extern "C" fn(Id, Sel, i64),
-                    window,
-                    "setLevel:",
-                    FLOATING_WINDOW_LEVEL
-                );
+                // Order the window in without activating the app or making
+                // the window key, so the person's front app keeps the keyboard.
                 send!(ActId, window, "orderFront:", std::ptr::null_mut());
                 let number: i64 =
                     send!(unsafe extern "C" fn(Id, Sel) -> i64, window, "windowNumber");
@@ -477,11 +467,6 @@ const TITLE_HIDDEN: i64 = 1;
                 };
                 shown.push((*mode, number));
             }
-            // On macOS 27 the Dock keeps a full-screen window above every
-            // ordinary window, and the service reads a covered window only
-            // when its app is frontmost. Activate once, after all windows are
-            // in, so the last-ordered window is the front one under test.
-            send!(ActFlag, app, "activateIgnoringOtherApps:", 1);
             let ready = Ready {
                 pid: std::process::id(),
                 windows: shown,
@@ -567,12 +552,6 @@ mod platform {
         reserved: [u8; 32],
     }
 
-    #[repr(C)]
-    struct ThemeOptions {
-        flags: u32,
-        mask: u32,
-    }
-
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterClassW(class: *const WindowClass) -> u16;
@@ -633,22 +612,13 @@ mod platform {
         fn SetBkMode(dc: Handle, mode: i32) -> i32;
     }
 
-    #[link(name = "uxtheme")]
-    unsafe extern "system" {
-        fn SetWindowThemeAttribute(
-            window: Hwnd,
-            attribute: i32,
-            value: *const c_void,
-            size: u32,
-        ) -> i32;
-    }
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Handle;
     }
 
     const CLASS: &str = "CKPictureTextDeskWindow";
+    const WS_POPUP: u32 = 0x8000_0000;
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
     const WM_TIMER: u32 = 0x0113;
@@ -812,11 +782,15 @@ mod platform {
             for (index, mode) in args.modes.iter().enumerate() {
                 let offset = index as i32 * 40;
                 let title = wide(mode.title());
+                // A captioned window contributes a title bar and system menu
+                // to UI Automation even when the caption text is hidden.
+                // Use a top-level window without that chrome so the picture
+                // reader sees an empty accessibility shell around the drawing.
                 let window = CreateWindowExW(
                     0,
                     class.as_ptr(),
                     title.as_ptr(),
-                    0x00CF_0000, // WS_OVERLAPPEDWINDOW
+                    WS_POPUP,
                     160 + offset,
                     160 + offset,
                     540,
@@ -833,15 +807,6 @@ mod platform {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push((window as usize, *mode));
-                // Keep the title out of the drawn caption (WTNCA_NODRAWCAPTION
-                // and WTNCA_NODRAWICON); the window text stays the title.
-                let options = ThemeOptions { flags: 3, mask: 3 };
-                SetWindowThemeAttribute(
-                    window,
-                    1,
-                    (&options as *const ThemeOptions).cast(),
-                    std::mem::size_of::<ThemeOptions>() as u32,
-                );
                 ShowWindow(window, 4); // SW_SHOWNOACTIVATE
                 shown.push((*mode, window as usize as u64));
             }

@@ -77,6 +77,16 @@ fn run() -> i32 {
         eprintln!("REFUSED: set CK_DESK_PROBE_APPROVED=1 only with the person's approval");
         return Refusal::EXIT_CODE;
     }
+    #[cfg(windows)]
+    {
+        // The capture worker needs physical pixels for the window bounds.
+        // Match module startup before creating the worker threads.
+        cerebellum_windows::set_process_per_monitor_v2();
+        if !cerebellum_windows::per_monitor_v2() {
+            eprintln!("REFUSED: Windows capture requires Per-Monitor V2 DPI awareness");
+            return Refusal::EXIT_CODE;
+        }
+    }
     let scratch = match platform::scratch() {
         Ok(scratch) => scratch,
         Err(Refusal(why)) => {
@@ -275,8 +285,11 @@ mod desk {
             "picture-text desk test; scratch {}; isolated planes",
             scratch.display()
         ));
-        let desk = match Desk::new(scratch) {
-            Ok(desk) => desk,
+        let (desk, wire) = match Desk::new(scratch).and_then(|desk| {
+            let wire = Wire::new(scratch.join("cingulate-raised.json"))?;
+            Ok((desk, wire))
+        }) {
+            Ok(setup) => setup,
             Err(error) => {
                 log.line(&format!("UNMEASURABLE: {error}"));
                 eprintln!("UNMEASURABLE: see {}", log_path.display());
@@ -291,7 +304,7 @@ mod desk {
         };
         let mut run = Run {
             desk,
-            wire: Wire::new(scratch.join("cingulate-raised.json")),
+            wire,
             log,
             rows: Vec::new(),
             counters: Vec::new(),
