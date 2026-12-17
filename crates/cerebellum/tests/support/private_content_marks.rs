@@ -12,6 +12,8 @@ const DAY: u64 = 24 * 60 * 60 * 1000;
 
 #[path = "private_content_recorder.rs"]
 mod recorder;
+#[path = "private_content_rollback_vectors.rs"]
+mod rollback_vectors;
 
 fn principal(module: &str) -> Option<Principal> {
     Some(Principal::Reserved {
