@@ -75,6 +75,31 @@ fn assert_no_door(door: &FakeDoor) {
 }
 
 #[tokio::test]
+async fn shared_merged_divergence_allows_a_cut_with_different_labels() {
+    let home = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let source = planes(&door);
+    seed(&source, AGENT, Source::DesktopApp).await;
+    let prepared = call(&source, Op::Prepare.method(), params()).await;
+    seal(&door, CUT, &prepared);
+
+    let receiver = open(&home, &door, crate::wall_clock_ms());
+    seed(&receiver, AGENT, Source::SignedInSite).await;
+    // Agent-data CONTRACT.md §7.6, Merged stores: a shared_merged union
+    // import loses neither the local signed-in label nor the cut's desktop label.
+    assert_eq!(
+        call(&receiver, Op::Diverged.method(), params()).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    call(&receiver, Op::Import.method(), params()).await;
+    call(&receiver, Op::Activate.method(), params()).await;
+    assert_eq!(
+        receiver.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::DesktopApp, Source::SignedInSite])
+    );
+}
+
+#[tokio::test]
 async fn structural_damage_closes_the_store_but_stale_proof_only_blocks_finalization() {
     for damage in ["refs", "payload", "proof"] {
         let home = Scratch::new();

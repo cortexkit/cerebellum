@@ -1,5 +1,114 @@
 use super::*;
 
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn windows_uncertain_activation_stays_closed_until_replay_rewrites_the_survivor() {
+    let home = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let source = planes(&door);
+    source
+        .private_content
+        .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+        .await;
+    let prepared = call(&source, Op::Prepare.method(), params()).await;
+    seal(&door, CUT, &prepared);
+    let receiver = durable_planes(&home, &door);
+    call(&receiver, Op::Import.method(), params()).await;
+    let mut route = Route::new(receiver).await;
+    let path = path(&route);
+    let (mut renamed, hold) = pause();
+    let hold = Mutex::new(Some(hold));
+    let fault = faults::install(&path, move |point| {
+        if point == Point::AfterRename {
+            hold.lock().unwrap().take().unwrap()();
+            return Err(io::Error::other("write-through failed after the move"));
+        }
+        Ok(())
+    });
+    let running = route.start(1, Op::Activate, params()).await;
+    renamed.wait().await;
+    assert_eq!(image(&path)["cuts"][CUT]["step"], "activated");
+    assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
+    tokio::time::advance(running.deadline - Instant::now() - write_context::SYNC_RETRY_CUTOFF / 2)
+        .await;
+    renamed.resume();
+    assert_silent(&route, &running).await;
+    drop(fault);
+
+    let saved = fs::read(&path).unwrap();
+    fs::write(&path, b"undecodable survivor").unwrap();
+    let replay = route.start(2, Op::Activate, params()).await;
+    assert_silent(&route, &replay).await;
+    assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
+
+    fs::write(&path, &saved).unwrap();
+    let previous_entry = home.0.join("previous-checkpoint.json");
+    fs::hard_link(&path, &previous_entry).unwrap();
+    route.start(3, Op::Activate, params()).await;
+    assert_eq!(
+        route.body(3, FrameType::Response).await,
+        json!({"result":{}})
+    );
+    assert_eq!(
+        answer_for(&route.planes, AGENT)["sources"],
+        json!(["desktop_app"])
+    );
+    assert_eq!(fs::read(&previous_entry).unwrap(), saved);
+    fs::write(previous_entry, b"old entry").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    route.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn exact_replay_remains_silent_when_resync_succeeds_but_checkpoint_decode_fails() {
+    let home = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let mut route = Route::new(durable_planes(&home, &door)).await;
+    let path = path(&route);
+    let (mut renamed, hold) = pause();
+    let hold = Mutex::new(Some(hold));
+    let fault = faults::install(&path, move |point| {
+        if point == Point::AfterRename {
+            hold.lock().unwrap().take().unwrap()();
+            return Err(io::Error::other("post-rename sync fault"));
+        }
+        Ok(())
+    });
+    let running = route.start(1, Op::Abort, params()).await;
+    renamed.wait().await;
+    tokio::time::advance(running.deadline - Instant::now() - write_context::SYNC_RETRY_CUTOFF / 2)
+        .await;
+    renamed.resume();
+    assert_silent(&route, &running).await;
+    drop(fault);
+
+    let saved = fs::read(&path).unwrap();
+    fs::write(&path, b"undecodable checkpoint").unwrap();
+    // Both repeats must still use the pending key to attempt a resync.
+    for corr in [2, 3] {
+        let (mut resync, hook, points) = at_point(&path, Point::Sync, 1);
+        let replay = route.start(corr, Op::Abort, params()).await;
+        resync.wait().await;
+        resync.resume();
+        assert_silent(&route, &replay).await;
+        assert_eq!(*points.lock().unwrap(), vec![Point::Sync]);
+        assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
+        drop(hook);
+    }
+
+    fs::write(&path, &saved).unwrap();
+    route.start(4, Op::Abort, params()).await;
+    assert_eq!(
+        route.body(4, FrameType::Response).await,
+        json!({"result":{}})
+    );
+    route.status(5, "aborted").await;
+    assert_eq!(answer_for(&route.planes, AGENT)["private_content"], false);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    route.finish().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn persistent_sync_fault_stops_retries_at_the_cutoff_and_exact_replays_stay_silent() {
     let home = Scratch::new();
@@ -205,6 +314,15 @@ async fn cold_start_refuses_until_it_can_publish_the_surviving_activated_image()
     assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
     assert_eq!(fs::read(&path).unwrap(), saved);
     directory_faults::clear(dir);
+    #[cfg(windows)]
+    {
+        route
+            .planes
+            .agent_data
+            .retry_view(&route.planes.private_content)
+            .await;
+        assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
+    }
     route.status(4, "activated").await;
     assert_eq!(
         answer_for(&route.planes, AGENT)["sources"],

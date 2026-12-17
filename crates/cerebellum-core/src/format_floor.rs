@@ -451,10 +451,12 @@ fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
 
     let mut floors = read_floors(path)?;
     let current = floors.get(format.name).copied().unwrap_or(0);
-    if current >= format.version {
+    if current >= format.version && !cfg!(windows) {
         return Ok(());
     }
-    floors.insert(format.name.to_string(), format.version);
+    if current < format.version {
+        floors.insert(format.name.to_string(), format.version);
+    }
     let bytes = serde_json::to_vec_pretty(&FloorDocument {
         version: FORMAT_FLOOR_FORMAT.version,
         floors,
@@ -479,7 +481,14 @@ fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
         file.sync_all()
             .map_err(|error| io_error("temporary sync", &temporary, error))?;
         drop(file);
-        fs::rename(&temporary, path).map_err(|error| io_error("replace", path, error))?;
+        // On Windows a previous write-through move may have installed the
+        // floor but returned an error. Replacing an already sufficient floor
+        // through a fresh flushed temp confirms it before the caller writes.
+        #[cfg(windows)]
+        let renamed = cerebellum_windows::profile_fs::rename_write_through(&temporary, path, true);
+        #[cfg(not(windows))]
+        let renamed = fs::rename(&temporary, path);
+        renamed.map_err(|error| io_error("replace", path, error))?;
         sync_directory(&directory)
     })();
     if written.is_err() {
@@ -592,6 +601,26 @@ mod tests {
         floor.raise(ALPHA).unwrap();
         floor.clone().raise(ALPHA).unwrap();
         assert!(!scratch.floor_path().exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uncached_raise_replaces_an_already_sufficient_floor() {
+        let scratch = Scratch::new("windows-resync");
+        let path = scratch.floor_path();
+        let floor = FormatFloor::at(&path);
+        floor.raise(ALPHA).unwrap();
+        floor.raise(BETA).unwrap();
+        let original = fs::read(&path).unwrap();
+        let previous_entry = scratch.0.join("previous-floor.json");
+        fs::hard_link(&path, &previous_entry).unwrap();
+
+        // A previous rename might have reported a flush failure after it
+        // installed this file. No in-memory success may be assumed.
+        FormatFloor::at(&path).raise(ALPHA).unwrap();
+        assert_eq!(fs::read(&previous_entry).unwrap(), original);
+        fs::write(previous_entry, b"old entry").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]

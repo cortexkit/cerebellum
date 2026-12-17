@@ -301,6 +301,43 @@ async fn stops_that_win_before_the_final_authorization_never_replace_the_checkpo
 }
 
 #[tokio::test(start_paused = true)]
+async fn cancel_before_activation_authorization_returns_route_cancelled_without_publishing() {
+    let home = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let source = planes(&door);
+    source
+        .private_content
+        .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+        .await;
+    let prepared = call(&source, Op::Prepare.method(), params()).await;
+    seal(&door, CUT, &prepared);
+    let receiver = durable_planes(&home, &door);
+    call(&receiver, Op::Import.method(), params()).await;
+    let mut route = Route::new(receiver).await;
+    let path = path(&route);
+    let staged = fs::read(&path).unwrap();
+    let (mut paused, _hook, points) = at_point(&path, Point::BeforeFinalAuthorization, 1);
+    let running = route.start(1, Op::Activate, params()).await;
+    paused.wait().await;
+    Stop::Cancel.trigger(&route, &running, 1).await;
+    assert_eq!(running.terminal.watch_reply().await, Ok(true));
+    paused.resume();
+
+    assert_eq!(
+        route.body(1, FrameType::Response).await,
+        json!({"outcome":"cancelled"})
+    );
+    route.status(2, "imported").await;
+    assert_eq!(fs::read(&path).unwrap(), staged);
+    assert!(!points.lock().unwrap().contains(&Point::BeforeReplace));
+    assert_eq!(
+        answer_for(&route.planes, AGENT),
+        json!({"private_content":false,"sources":[]})
+    );
+    route.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stop_during_the_final_write_or_before_reply_selection_is_silent() {
     for (point, stop) in [Point::BeforeReplace, Point::BeforePublication]
         .into_iter()

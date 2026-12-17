@@ -464,6 +464,7 @@ dependencies = [
 name = "cerebellum-core"
 version = "0.1.0"
 dependencies = [
+ "cerebellum-windows",
  "cortexkit-lease",
  "cortexkit-store-types",
  "serde",

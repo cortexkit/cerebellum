@@ -153,10 +153,28 @@ impl Document {
 #[derive(Default)]
 pub(super) struct State {
     pub document: Document,
+    /// Advances when an agent-data request takes over reading or writing the checkpoint.
+    generation: u64,
     /// The operation whose final rename may not be durable yet.
     pending: Option<WriteKey>,
     /// A v3 checkpoint has been synced by this process after its own write.
     wrote_v3: bool,
+}
+
+#[derive(Default)]
+pub(super) enum ViewRetry {
+    #[default]
+    Never,
+    Reading,
+    Finished(Instant),
+}
+
+struct FinishViewRetry(Arc<Participant>);
+
+impl Drop for FinishViewRetry {
+    fn drop(&mut self) {
+        *self.0.view_retry.lock().unwrap() = ViewRetry::Finished(Instant::now());
+    }
 }
 
 pub(super) type Guard = tokio::sync::OwnedMutexGuard<State>;
@@ -204,27 +222,49 @@ impl Participant {
     /// A privacy query can recover a missing view without waiting for an
     /// agent-data request. Never wait behind a move that holds the lock.
     pub(crate) async fn retry_view(self: &Arc<Self>, marks: &Arc<PrivateContent>) {
-        let Ok(guard) = self.state.clone().try_lock_owned() else {
+        let Ok(guard) = self.state.try_lock() else {
             return;
         };
         // A renamed image with an uncertain outcome needs agent-data
         // recovery; a privacy query must not trust an ordinary read of it.
-        if guard.pending.is_some()
-            || !marks.activated_view_unavailable()
-            || self
-                .last_view_retry
-                .lock()
-                .unwrap()
-                .is_some_and(|last| last.elapsed() < VIEW_RETRY_INTERVAL)
-        {
+        if guard.pending.is_some() || !marks.activated_view_unavailable() {
             return;
         }
-        let participant = self.clone();
+        let Some(path) = self.path.clone() else {
+            if !self.requires_persistence {
+                marks.publish_activated(Some(guard.document.activated_view()));
+            }
+            return;
+        };
+        // Only agent-data requests can retry a failed Windows startup
+        // rewrite, since it is a replacement and must own the write lock.
+        if cfg!(windows) && !self.directory_synced.load(Ordering::SeqCst) {
+            return;
+        }
+        let generation = guard.generation;
+        {
+            let mut retry = self.view_retry.lock().unwrap();
+            match *retry {
+                ViewRetry::Reading => return,
+                ViewRetry::Finished(last) if last.elapsed() < VIEW_RETRY_INTERVAL => return,
+                _ => *retry = ViewRetry::Reading,
+            }
+        }
+        drop(guard);
+
+        let finish = FinishViewRetry(self.clone());
         let marks = marks.clone();
-        // Keep the checkpoint lock through publication even if the query
-        // times out, so a retry can't overwrite a newer move's view.
         let _ = tokio::task::spawn_blocking(move || {
-            let loaded = participant.read_now(&guard.document);
+            let participant = &finish.0;
+            #[cfg(test)]
+            {
+                let hook = participant.before_retry_read.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let loaded = read_synced(&path, &participant.directory_synced)
+                .map(|document| document.activated_view());
             #[cfg(test)]
             {
                 let hook = participant.after_retry_read.lock().unwrap().take();
@@ -232,11 +272,16 @@ impl Participant {
                     hook();
                 }
             }
-            *participant.last_view_retry.lock().unwrap() = Some(Instant::now());
-            if let Ok(document) = loaded {
-                marks.publish_activated(Some(document.activated_view()));
+            // A timed-out read can finish after a move has published a newer
+            // view. Never publish if a request took over since the read began.
+            if let Ok(view) = loaded {
+                if let Ok(guard) = participant.state.try_lock() {
+                    if guard.generation == generation {
+                        marks.publish_activated(Some(view));
+                    }
+                }
             }
-            drop(guard);
+            drop(finish);
         })
         .await;
     }
@@ -248,14 +293,18 @@ impl Participant {
         }
         match &self.path {
             None => Ok(memory.clone()),
+            #[cfg(windows)]
+            Some(path) if self.directory_synced.load(Ordering::SeqCst) => read(path),
+            #[cfg(windows)]
+            Some(_) => Err(unavailable("checkpoint startup rewrite has not completed")),
+            #[cfg(not(windows))]
             Some(path) => read_synced(path, &self.directory_synced),
         }
     }
 }
 
-/// Read the checkpoint at `path` once its directory has been synced in this
-/// process. Until then an entry in it may still vanish in a crash, so nothing
-/// is read from it; each read retries the sync that startup could not finish.
+/// Trust the checkpoint only after the startup durability check. Agent-data
+/// calls own the checkpoint lock and can retry a failed startup check.
 fn read_synced(path: &Path, synced: &AtomicBool) -> Result<Document, ErrorBody> {
     if !synced.load(Ordering::SeqCst) {
         sync_at_start(path, synced)?;
@@ -263,10 +312,10 @@ fn read_synced(path: &Path, synced: &AtomicBool) -> Result<Document, ErrorBody> 
     read(path)
 }
 
-/// Sync the checkpoint directory before anything in it is trusted, and
-/// remember a success in `synced`. A directory that does not exist yet is a
-/// fresh home with nothing to lose; any other error opening or syncing it is
-/// a failure.
+/// Establish durability before trusting existing entries. Unix syncs the
+/// directory; Windows validates and rewrites an existing checkpoint, since a
+/// previous process may have stopped after an unconfirmed move. A fresh home
+/// has no checkpoint entry to sync or rewrite.
 pub(super) fn sync_at_start(path: &Path, synced: &AtomicBool) -> Result<(), ErrorBody> {
     let directory = path.parent().expect("checkpoint directory");
     match sync_directory(directory) {
@@ -278,6 +327,10 @@ pub(super) fn sync_at_start(path: &Path, synced: &AtomicBool) -> Result<(), Erro
                 e.kind()
             )))
         }
+    }
+    #[cfg(windows)]
+    if path.try_exists().map_err(unavailable)? {
+        replacement::rewrite_survivor(path)?;
     }
     synced.store(true, Ordering::SeqCst);
     Ok(())
@@ -308,16 +361,24 @@ fn read_floor(path: &Path) -> Result<u64, ErrorBody> {
         version: u64,
         floors: BTreeMap<String, u64>,
     }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => {
-            return Err(unavailable(format!(
-                "checkpoint format floor unreadable: {:?}",
-                e.kind()
-            )))
-        }
+    let unreadable = |error: std::io::Error| {
+        unavailable(format!(
+            "checkpoint format floor unreadable: {:?}",
+            error.kind()
+        ))
     };
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(unreadable(e)),
+    };
+    let mut bytes = Vec::new();
+    file.take(SIZE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() > SIZE_LIMIT {
+        return Err(floor_refused("exceeds size limit"));
+    }
     let value = parse_json_with_unique_members(&bytes)
         .map_err(|_| floor_refused("not JSON with unique members"))?;
     let file: FloorFile =
@@ -345,6 +406,10 @@ fn read_floor(path: &Path) -> Result<u64, ErrorBody> {
 /// of 3 beside a version 1 or 2 file is the image an interrupted first
 /// version 3 write leaves, and is read normally.
 pub(super) fn read(path: &Path) -> Result<Document, ErrorBody> {
+    read_image(path).map(|(document, _)| document)
+}
+
+fn read_image(path: &Path) -> Result<(Document, Option<Vec<u8>>), ErrorBody> {
     let document = match File::open(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
@@ -354,7 +419,7 @@ pub(super) fn read(path: &Path) -> Result<Document, ErrorBody> {
             if bytes.len() > SIZE_LIMIT {
                 return Err(unavailable("checkpoint file exceeds size limit"));
             }
-            Some(schema::decode(&bytes)?)
+            Some((schema::decode(&bytes)?, bytes))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(unavailable(e)),
@@ -364,10 +429,10 @@ pub(super) fn read(path: &Path) -> Result<Document, ErrorBody> {
         None if floor >= VERSION_3 => Err(floor_refused(
             "names version 3 but the checkpoint is missing",
         )),
-        None => Ok(Document::default()),
-        Some(document) if document.is_version_3() && floor < VERSION_3 => {
+        None => Ok((Document::default(), None)),
+        Some((document, _)) if document.is_version_3() && floor < VERSION_3 => {
             Err(floor_refused("does not name the version 3 checkpoint"))
         }
-        Some(document) => Ok(document),
+        Some((document, bytes)) => Ok((document, Some(bytes))),
     }
 }

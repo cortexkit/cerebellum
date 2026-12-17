@@ -12,7 +12,7 @@ pub(in crate::agent_data) fn replace(path: &Path, bytes: &[u8]) -> Result<(), Re
     replace_atomically(path, bytes, |_| {
         #[cfg(test)]
         faults::run(path, faults::Point::AfterRename)?;
-        sync_checkpoint(path)
+        confirm_replacement(path)
     })
 }
 
@@ -21,9 +21,8 @@ fn directory(path: &Path) -> io::Result<&Path> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "checkpoint has no directory"))
 }
 
-/// Confirm the renamed entry after a replacement or to recover without
-/// rewriting it. On Windows the replace itself is the durability boundary.
-pub(in crate::agent_data) fn sync_checkpoint(path: &Path) -> io::Result<()> {
+/// A successful Windows write-through move needs no second flush.
+fn confirm_replacement(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     faults::run(path, faults::Point::Sync)?;
     #[cfg(unix)]
@@ -31,6 +30,57 @@ pub(in crate::agent_data) fn sync_checkpoint(path: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Reestablish durability before trusting the surviving checkpoint.
+pub(in crate::agent_data) fn sync_checkpoint(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        sync_survivor(path).map(drop)
+    }
+    #[cfg(not(windows))]
+    {
+        confirm_replacement(path)
+    }
+}
+
+/// Confirm the candidate after an uncertain rename. On Windows the error
+/// does not prove which image survived, even if a subsequent rewrite works.
+pub(in crate::agent_data) fn sync_replacement(path: &Path, candidate: &[u8]) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        Ok(sync_survivor(path)?.as_deref() == Some(candidate))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = candidate;
+        sync_checkpoint(path)?;
+        Ok(true)
+    }
+}
+
+#[cfg(windows)]
+fn sync_survivor(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    #[cfg(test)]
+    faults::run(path, faults::Point::Sync)?;
+    rewrite_survivor(path).map_err(|error| io::Error::other(error.message))
+}
+
+#[cfg(windows)]
+pub(in crate::agent_data) fn rewrite_survivor(
+    path: &Path,
+) -> Result<Option<Vec<u8>>, super::ErrorBody> {
+    let (_, bytes) = super::read_image(path)?;
+    if let Some(bytes) = &bytes {
+        // The read checked the image against the format floor that blocks
+        // older readers. Preserve the validated checkpoint bytes verbatim.
+        replace_atomically(path, bytes, |_| Ok(())).map_err(|error| match error {
+            ReplaceError::BeforeRename(error) | ReplaceError::AfterRename(error) => {
+                super::unavailable(error.kind())
+            }
+        })?;
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -155,6 +205,28 @@ mod tests {
         assert_eq!(fs::read_dir(&home.0).unwrap().count(), 1);
         sync_checkpoint(&path).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resync_validates_the_survivor_and_replaces_it_with_identical_bytes() {
+        let home = Scratch::new();
+        let path = home.0.join("cuts.json");
+        let invalid = b"not a checkpoint";
+        replace(&path, invalid).unwrap();
+        assert!(sync_checkpoint(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+
+        // A hard link to the survivor still names the previous file after a
+        // fresh replacement, even though its bytes are initially identical.
+        let valid = br#"{ "cuts": {}, "format_version": 2 }"#;
+        replace(&path, valid).unwrap();
+        let old_entry = home.0.join("survivor.json");
+        fs::hard_link(&path, &old_entry).unwrap();
+        sync_checkpoint(&path).unwrap();
+        assert_eq!(fs::read(&old_entry).unwrap(), valid);
+        fs::write(&old_entry, invalid).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), valid);
     }
 
     #[cfg(windows)]

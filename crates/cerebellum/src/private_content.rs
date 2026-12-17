@@ -248,8 +248,8 @@ fn load(path: &Path) -> io::Result<Option<Document>> {
 pub(crate) enum ReplaceError {
     /// The target was not replaced.
     BeforeRename(io::Error),
-    /// The new bytes are visible, but their survival across a crash is not
-    /// confirmed. Retry only the directory sync, not the replacement.
+    /// The target may have been replaced, but the result is not confirmed
+    /// durable. Recover the surviving image before publishing it.
     AfterRename(io::Error),
 }
 
@@ -272,12 +272,12 @@ pub(crate) fn replace_atomically(
     let directory = path
         .parent()
         .expect("directory of an atomically written file");
-    rename_into_place(path, directory, bytes).map_err(ReplaceError::BeforeRename)?;
+    rename_into_place(path, directory, bytes)?;
     sync_parent(directory).map_err(ReplaceError::AfterRename)
 }
 
-fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> io::Result<()> {
-    cerebellum_core::private_fs::create_dir_all(directory)?;
+fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
+    cerebellum_core::private_fs::create_dir_all(directory).map_err(ReplaceError::BeforeRename)?;
     let (temporary, mut file) = loop {
         let temporary = path.with_extension(format!(
             "{}.{}.tmp",
@@ -289,16 +289,60 @@ fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> io::Result<
             // A crash can strand a temporary file. Leave it alone, including
             // when the OS has reused the old process ID.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(ReplaceError::BeforeRename(error)),
         }
     };
+    // On Windows File::sync_all calls FlushFileBuffers for this open temp.
     let prepared = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = prepared.and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
+    let result = prepared
+        .map_err(ReplaceError::BeforeRename)
+        .and_then(|()| rename_prepared(&temporary, path));
+    if matches!(result, Err(ReplaceError::BeforeRename(_))) {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(not(windows))]
+fn rename_prepared(temporary: &Path, path: &Path) -> Result<(), ReplaceError> {
+    fs::rename(temporary, path).map_err(ReplaceError::BeforeRename)
+}
+
+#[cfg(windows)]
+fn rename_prepared(temporary: &Path, path: &Path) -> Result<(), ReplaceError> {
+    cerebellum_windows::profile_fs::rename_write_through(temporary, path, true)
+        .map_err(|error| windows_rename_failure(temporary, error))
+}
+
+#[cfg(windows)]
+fn windows_rename_failure(temporary: &Path, error: io::Error) -> ReplaceError {
+    // A write-through failure alone does not establish that the namespace
+    // is unchanged. Only a source that is still present proves that here.
+    match temporary.try_exists() {
+        Ok(true) => ReplaceError::BeforeRename(error),
+        Ok(false) | Err(_) => ReplaceError::AfterRename(error),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_move_error_with_a_vanished_temp_has_an_unknown_outcome() {
+    let home = format_tests::Scratch::new();
+    let target = home.marks();
+    let temp = target.with_extension("tmp");
+    fs::write(&temp, b"new image").unwrap();
+    let error = || io::Error::other("injected write-through failure");
+    assert!(matches!(
+        windows_rename_failure(&temp, error()),
+        ReplaceError::BeforeRename(_)
+    ));
+    rename_prepared(&temp, &target).unwrap();
+    assert!(matches!(
+        windows_rename_failure(&temp, error()),
+        ReplaceError::AfterRename(_)
+    ));
+    assert_eq!(fs::read(target).unwrap(), b"new image");
 }
 
 /// Make the entries of `directory` durable. Windows cannot open a directory

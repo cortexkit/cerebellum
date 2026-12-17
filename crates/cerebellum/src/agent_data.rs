@@ -59,10 +59,12 @@ pub(crate) struct Participant {
     requires_persistence: bool,
     door: Mutex<Option<Arc<dyn door::Door>>>,
     waiting: Mutex<waiting::Source>,
-    /// Whether the checkpoint directory has been synced since this process
-    /// started. Until it has, no request trusts what the directory holds.
+    /// Whether this process has established the durability of any checkpoint
+    /// left at startup. Until then no request trusts the surviving entry.
     directory_synced: Arc<std::sync::atomic::AtomicBool>,
-    last_view_retry: Mutex<Option<tokio::time::Instant>>,
+    view_retry: Mutex<checkpoint::ViewRetry>,
+    #[cfg(test)]
+    before_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -123,7 +125,9 @@ impl Participant {
             door: Mutex::new(None),
             waiting: Mutex::new(waiting::Source::Isolated),
             directory_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            last_view_retry: Mutex::new(None),
+            view_retry: Mutex::default(),
+            #[cfg(test)]
+            before_retry_read: Mutex::new(None),
             #[cfg(test)]
             after_retry_read: Mutex::new(None),
         }
@@ -152,8 +156,8 @@ impl Participant {
             waiting: Mutex::new(waiting::Source::Unwired),
             ..Self::in_memory()
         };
-        // A failed sync is not reported here: every request retries it first
-        // and answers `unavailable` while it keeps failing.
+        // A failed sync is not reported here: agent-data requests retry it
+        // first and answer `unavailable` while it keeps failing.
         if let Some(path) = &participant.path {
             let _ = checkpoint::sync_at_start(path, &participant.directory_synced);
         }

@@ -21,6 +21,7 @@ impl Participant {
         writes: &WriteContext,
         request: &Request,
     ) -> Outcome<(Guard, Document)> {
+        guard.generation += 1;
         let Some(path) = self.path.clone() else {
             let loaded = self.read_now(&guard.document);
             marks.publish_activated(loaded.as_ref().ok().map(Document::activated_view));
@@ -53,21 +54,27 @@ impl Participant {
                     });
                 }
             }
-            let loaded = read_synced(&path, &synced);
+            let loaded = read_synced(&path, &synced).and_then(|mut document| {
+                schema::convert_legacy_stages(&mut document)?;
+                Ok(document)
+            });
             marks.publish_activated(loaded.as_ref().ok().map(Document::activated_view));
+            let document = match loaded {
+                Ok(document) => document,
+                Err(_) if replay => return Err(writes.unknown_outcome()),
+                Err(error) => return Err(error.into()),
+            };
             if let (Some(key), Some(cut)) = (guard.pending.take(), cut) {
-                let saved = loaded
-                    .as_ref()
-                    .ok()
-                    .and_then(|document| document.cuts.get(&cut)?.replies.get(key.op.method()));
+                let saved = document
+                    .cuts
+                    .get(&cut)
+                    .and_then(|cut| cut.replies.get(key.op.method()));
                 if saved.is_none_or(|reply| reply.request != key.canonical) {
                     // The surviving image has no result for this request.
                     // Let the usual refusal or fresh-write path decide it.
                     writes.release_outcome();
                 }
             }
-            let mut document = loaded?;
-            schema::convert_legacy_stages(&mut document)?;
             Ok((guard, document))
         })
         .await
@@ -236,7 +243,12 @@ fn replace_final(
                 marks.publish_activated(None);
                 closed = true;
             }
-            if !writes.retry_sync(|| replacement::sync_checkpoint(path)) {
+            let mut candidate_survived = false;
+            if !writes.retry_sync(|| {
+                candidate_survived = replacement::sync_replacement(path, bytes)?;
+                Ok(())
+            }) || !candidate_survived
+            {
                 return Err(writes.unknown_outcome());
             }
         }
