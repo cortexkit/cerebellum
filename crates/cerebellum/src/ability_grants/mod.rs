@@ -17,7 +17,11 @@ pub(crate) use catalog::{CatalogRowEffect, GrantPair};
 pub use coverage::{AllowedReach, OutOfReach};
 pub(crate) use invocation::{GuardRefusal, InvocationGuard};
 pub use removal::{MissingAbility, NamedResolution};
-pub use row::{AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach, WindowsIdentity};
+pub use row::{
+    AppCommandReach, AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach,
+    WindowsIdentity,
+};
+pub use storage::ABILITY_GRANT_STORE_FORMAT;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

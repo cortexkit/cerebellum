@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use super::storage::Fault;
 use super::*;
 
+mod app_commands;
 mod coverage;
 mod invocation;
 mod removal;

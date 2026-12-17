@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use cerebellum_ability::app_command::AppCommand;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -42,6 +43,33 @@ pub struct Reach {
     pub apps: Vec<AppReach>,
     pub sites: Vec<String>,
     pub stores: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "objects"
+    )]
+    pub app_commands: Vec<AppCommandReach>,
+}
+
+/// A checked command declaration as recorded in a grant's reach snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppCommandReach {
+    pub platform: String,
+    pub app: String,
+    pub command: String,
+    pub operation: String,
+    pub outside: bool,
+}
+
+impl AppCommandReach {
+    pub(crate) fn matches(&self, command: AppCommand) -> bool {
+        let spec = command.spec();
+        self.platform == spec.platform
+            && self.app == spec.app
+            && self.command == spec.command
+            && self.outside == spec.outside
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

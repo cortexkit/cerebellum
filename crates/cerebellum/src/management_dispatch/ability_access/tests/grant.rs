@@ -1,5 +1,7 @@
 use super::*;
 
+mod app_commands;
+
 use crate::ability_grants::{
     card_text::FleetIdentity,
     turn_on::{CallAnswer, CallChoices, TurnOnSettlement},

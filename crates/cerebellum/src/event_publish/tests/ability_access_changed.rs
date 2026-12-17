@@ -12,6 +12,7 @@ fn grant_row(agent_id: &str) -> GrantRow {
         agent_id: agent_id.into(),
         ability: ABILITY.into(),
         reach: Reach {
+            app_commands: vec![],
             apps: Vec::new(),
             sites: Vec::new(),
             stores: vec!["calendar".into()],

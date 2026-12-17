@@ -6,7 +6,7 @@ mod values;
 
 use std::sync::Arc;
 
-use cerebellum_ability::package::Package;
+use cerebellum_ability::package::{CheckedCommand, Package};
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::Instant};
 
@@ -261,6 +261,14 @@ impl Call<'_> {
         }
 
         let request = values::Arguments::parse(arguments)?;
+        if crate::ability::app_command_ability_hidden(
+            self.planes.management.abilities.platform,
+            request.ability,
+        ) {
+            // An unreviewed command build is not an uninstall. Do not remove
+            // rows for the reserved built-in just because it is hidden here.
+            return Err(self.unknown_ability(store, agent, false)?);
+        }
         let (resolved, grant) = {
             let catalog = reconcile::catalog(self.planes, request.ability)?;
             let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
@@ -281,26 +289,7 @@ impl Call<'_> {
                     (ability, *grant)
                 }
                 NamedResolution::Missing(missing) if missing.code() == "ability_unknown" => {
-                    // A built-in unlisted on this platform does not take the catalog lock
-                    // during lookup, but its suggestions still include applied roots.
-                    let listing_catalog = reconcile::installations(self.planes)?;
-                    let _listing_commit = if catalog.is_none() {
-                        listing_catalog
-                            .map(reconcile::Reconciler::serving)
-                            .transpose()?
-                    } else {
-                        None
-                    };
-                    let abilities = listed_abilities(
-                        store,
-                        self.planes,
-                        listing_catalog,
-                        agent,
-                        ListView::Unknown,
-                    )?;
-                    return Err(Failure::Reply(
-                        json!({"outcome": "ability_unknown", "detail": {"abilities": abilities}}),
-                    ));
+                    return Err(self.unknown_ability(store, agent, catalog.is_some())?);
                 }
                 NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
                 NamedResolution::Invalid(error) => return Err(Failure::Reply(error.reply())),
@@ -321,7 +310,16 @@ impl Call<'_> {
             .as_str()
             .expect("validated operation name");
         audit.operation = Some(action.to_owned());
-        let prepared = values::prepare(package, operation, request.input, self.deadline)?;
+        let command = package
+            .commands()
+            .iter()
+            .find(|command| command.operation() == action);
+        let prepared = if let Some(command) = command {
+            values::check_deadline(self.deadline)?;
+            values::PreparedInput::HostCommand(command)
+        } else {
+            values::prepare(package, operation, request.input, self.deadline)?
+        };
 
         let version = AbilityVersion::from_package(package);
         let (row, stamp) = match grant
@@ -351,11 +349,32 @@ impl Call<'_> {
         let result =
             Box::pin(self.invoke(prepared, operation, selected, &guard, &mut audit.progress))
                 .await?;
-        values::check_output(package, action, &result, self.deadline)?;
+        if command.is_none() {
+            values::check_output(package, action, &result, self.deadline)?;
+        }
         audit.stamp = Some(stamp);
         Ok(
             json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
         )
+    }
+
+    fn unknown_ability(
+        &self,
+        store: &crate::ability_grants::AbilityGrants,
+        agent: &str,
+        catalog_locked: bool,
+    ) -> Result<Failure, StoreError> {
+        // A built-in lookup doesn't need the catalog lock, but its suggestions
+        // also include installed abilities.
+        let catalog = reconcile::installations(self.planes)?;
+        let _commit = catalog
+            .filter(|_| !catalog_locked)
+            .map(reconcile::Reconciler::serving)
+            .transpose()?;
+        let abilities = listed_abilities(store, self.planes, catalog, agent, ListView::Unknown)?;
+        Ok(Failure::Reply(
+            json!({"outcome": "ability_unknown", "detail": {"abilities": abilities}}),
+        ))
     }
 
     async fn invoke(
@@ -453,7 +472,46 @@ impl Call<'_> {
                     Err(refusal("ability_host_unavailable"))
                 }
             }
+            values::PreparedInput::HostCommand(command) => self.invoke_host_command(command, guard),
         }
+    }
+
+    fn invoke_host_command(
+        &self,
+        command: &CheckedCommand,
+        guard: &InvocationGuard,
+    ) -> Result<Value, Failure> {
+        if !crate::ability::app_commands_reviewed(self.planes.management.abilities.platform) {
+            guard.end("ability_unknown");
+            return Err(refusal("ability_unknown"));
+        }
+        if let Err(reason) = guard.check() {
+            guard.end(reason.code());
+            return Err(reason.into());
+        }
+        if !guard.reach().app_commands().is_ok_and(|commands| {
+            commands.iter().any(|granted| {
+                granted.operation == command.operation() && granted.matches(command.command())
+            })
+        }) {
+            guard.end("ability_out_of_reach");
+            return Err(refusal("ability_out_of_reach"));
+        }
+        #[cfg(test)]
+        if let Some(invoke) = &self
+            .planes
+            .management
+            .ability_access_fixture
+            .invoke_app_command
+        {
+            let result = invoke(command.command());
+            guard.end("ok");
+            return Ok(result);
+        }
+        // Until a host adapter is available, a command must never fall back
+        // to the personal-store reader or execute a guest module.
+        guard.end("internal_error");
+        Err(refusal("internal_error"))
     }
 
     async fn turn_on(

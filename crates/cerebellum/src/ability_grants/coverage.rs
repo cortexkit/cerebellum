@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{AppReach, GrantRow, Picks, Reach};
+use super::{AppCommandReach, AppReach, GrantRow, Picks, Reach};
 
 /// Dispatch authority for a covering row, projected onto the current version.
 #[derive(Debug, Eq, PartialEq)]
@@ -8,6 +8,7 @@ pub struct AllowedReach {
     apps: Vec<AppReach>,
     sites: Vec<String>,
     stores: BTreeMap<String, Vec<String>>,
+    app_commands: Vec<AppCommandReach>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +31,10 @@ impl AllowedReach {
 
     pub fn store_ids(&self, token: &str) -> Result<&[String], OutOfReach> {
         nonempty(self.stores.get(token).ok_or(OutOfReach)?)
+    }
+
+    pub fn app_commands(&self) -> Result<&[AppCommandReach], OutOfReach> {
+        nonempty(&self.app_commands)
     }
 }
 
@@ -56,6 +61,10 @@ impl GrantRow {
                 .stores
                 .iter()
                 .all(|token| self.reach.stores.contains(token))
+            && current
+                .app_commands
+                .iter()
+                .all(|command| self.reach.app_commands.contains(command))
     }
 
     /// Return the old picks still offered by the new reach and fresh listings.
@@ -69,6 +78,7 @@ impl GrantRow {
             apps,
             sites,
             mut stores,
+            ..
         } = self.picked_reach(current);
         stores.retain(|token, ids| {
             ids.retain(|id| store_id_is_listed(token, id));
@@ -110,6 +120,14 @@ impl GrantRow {
                         && current.stores.contains(token)
                 })
                 .map(|(token, ids)| (token.clone(), ids.clone()))
+                .collect(),
+            // Command picks are all-or-nothing. The covering reach records
+            // the complete authorized list without separate saved picks.
+            app_commands: current
+                .app_commands
+                .iter()
+                .filter(|command| self.reach.app_commands.contains(command))
+                .cloned()
                 .collect(),
         }
     }

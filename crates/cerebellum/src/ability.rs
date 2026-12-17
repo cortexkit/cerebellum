@@ -29,6 +29,16 @@ mod outlook;
 mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
 
+pub(crate) const MAIL_DRAFTS: &str = "@cortexkit/ability-mail-drafts";
+
+pub(crate) const fn app_commands_reviewed(platform: Platform) -> bool {
+    cfg!(app_commands_reviewed) && matches!(platform, Platform::MacOs)
+}
+
+pub(crate) fn app_command_ability_hidden(platform: Platform, name: &str) -> bool {
+    name == MAIL_DRAFTS && !app_commands_reviewed(platform)
+}
+
 pub(crate) const fn platform() -> Platform {
     if cfg!(target_os = "macos") {
         Platform::MacOs

@@ -8,7 +8,10 @@ mod packaged;
 use std::{collections::BTreeMap, sync::Arc};
 
 use cerebellum_ability::{
-    package::{builtin_manifest, parse_builtin, Package, PackageError},
+    package::{
+        builtin_guide, builtin_mail_drafts_manifest, builtin_manifest, parse_builtin, Package,
+        PackageError,
+    },
     Platform,
 };
 use serde_json::{json, Map, Value};
@@ -222,9 +225,26 @@ fn ability_name_parts(ability: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn builtins(platform: Platform) -> impl Iterator<Item = Package> {
-    platform.tokens().iter().map(|&token| {
-        parse_builtin(builtin_manifest(token)).expect("the compiled-in ability manifest is valid")
-    })
+    builtins_with_guides(platform).map(|(package, _)| package)
+}
+
+fn builtins_with_guides(platform: Platform) -> impl Iterator<Item = (Package, &'static str)> {
+    platform
+        .tokens()
+        .iter()
+        .map(|&token| (builtin_manifest(token), builtin_guide(token)))
+        .chain(crate::ability::app_commands_reviewed(platform).then(|| {
+            (
+                builtin_mail_drafts_manifest(),
+                include_str!("ability_access/mail_drafts.md"),
+            )
+        }))
+        .map(|(manifest, guide)| {
+            (
+                parse_builtin(manifest).expect("the compiled-in ability manifest is valid"),
+                guide,
+            )
+        })
 }
 
 pub(crate) enum ResolvedPackage {
@@ -327,6 +347,7 @@ fn surviving_ids(offer: &OfferedPicks, row: &GrantRow, version: &AbilityVersion)
             .filter(|option| match offer.target(section.key, &option.id) {
                 Some(Target::App(app)) => picks.apps.contains(app),
                 Some(Target::Site(site)) => picks.sites.contains(site),
+                Some(Target::AppCommand(command)) => row.reach.app_commands.contains(command),
                 Some(Target::Store { token, id }) => picks
                     .stores
                     .get(token.as_str())
@@ -474,6 +495,13 @@ async fn dispatch(
         return Ok(Some(json!({"result": {"state": state.as_str()}})));
     }
 
+    if crate::ability::app_command_ability_hidden(
+        planes.management.abilities.platform,
+        params.ability,
+    ) {
+        store.check_usable()?;
+        return Ok(Some(refusal("ability_unknown")));
+    }
     let (resolved, grant) = {
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         match store.resolve_named(
@@ -551,10 +579,15 @@ fn catalog_refusal(code: &str) -> Value {
 type TestResolver = Box<dyn Fn(&str) -> Option<Package> + Send + Sync>;
 
 #[cfg(test)]
+type TestAppCommand =
+    Box<dyn Fn(cerebellum_ability::app_command::AppCommand) -> Value + Send + Sync>;
+
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Fixtures {
     resolve: Option<TestResolver>,
     before_grant_commit: Option<crate::RouteTestHandler>,
+    pub(crate) invoke_app_command: Option<TestAppCommand>,
 }
 
 #[cfg(test)]

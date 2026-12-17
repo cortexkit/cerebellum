@@ -59,3 +59,15 @@ fn packaged_input_fills_top_level_defaults_and_checks_the_window_without_overflo
         "from_ms/to_ms"
     );
 }
+
+#[test]
+fn moduleless_package_without_a_store_refuses_native_preparation() {
+    use cerebellum_ability::package::{builtin_mail_drafts_manifest, parse_builtin};
+
+    let package = parse_builtin(builtin_mail_drafts_manifest()).unwrap();
+    let input = json!({"to": ["test@example.com"], "subject": "Subject", "body": "Body"});
+    assert!(matches!(
+        values::prepare(&package, &operations(&package)[0], &input, None),
+        Err(Failure::Reply(body)) if body["outcome"] == "internal_error"
+    ));
+}

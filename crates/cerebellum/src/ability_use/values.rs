@@ -1,4 +1,8 @@
-use cerebellum_ability::{package::Package, schema::SchemaValidationError, Token, ValidationError};
+use cerebellum_ability::{
+    package::{CheckedCommand, Package},
+    schema::SchemaValidationError,
+    Token, ValidationError,
+};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
@@ -46,6 +50,7 @@ impl<'a> Arguments<'a> {
 pub(super) enum PreparedInput<'a> {
     Native(StoreCall<'a>),
     Packaged { input: Value, module: &'a [u8] },
+    HostCommand(&'a CheckedCommand),
 }
 
 pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), Failure> {
@@ -87,7 +92,7 @@ pub(super) fn prepare<'a>(
         let token = package.manifest()["reach"]["stores"][0]
             .as_str()
             .and_then(Token::parse)
-            .expect("native token from built-in name");
+            .ok_or_else(|| refusal("internal_error"))?;
         PreparedInput::Native(
             StoreCall::prepare(token, action, input, None).map_err(|(_, error)| invalid(error))?,
         )
