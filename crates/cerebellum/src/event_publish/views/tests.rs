@@ -411,6 +411,9 @@ async fn handler_reply(planes: &crate::Planes, pin: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn every_bucket_value_is_byte_equal_to_the_real_tool_views_handler() {
+    use cortexkit_role_tool_provider::call::ToolMajorPin;
+    use cortexkit_role_tool_provider::views::{ViewEntry, ViewsReply, ViewsRequest};
+
     let planes = handler_planes().await;
     let transport = startup_transport(FakeBucket::default());
     planes.calls.events.connect_and_reconcile(transport.clone());
@@ -424,9 +427,31 @@ async fn every_bucket_value_is_byte_equal_to_the_real_tool_views_handler() {
         .keys()
         .all(|pin| replies.iter().any(|(served, _)| served == pin)));
     assert_eq!(transport.bucket.values.lock().unwrap().len(), replies.len());
+    let unkept = ToolMajorPin::new("browser_use", "0".repeat(64), 1)
+        .encode()
+        .unwrap();
+    let reply: ViewsReply = serde_json::from_slice(&handler_reply(&planes, &unkept).await).unwrap();
+    reply
+        .validate_for(&ViewsRequest::new(vec![unkept.clone()]))
+        .unwrap();
+    assert!(matches!(reply.views[&unkept], ViewEntry::Unknown));
+    assert!(!transport
+        .bucket
+        .values
+        .lock()
+        .unwrap()
+        .contains_key(&key(&unkept)));
     for (pin, _) in replies {
         let reply = handler_reply(&planes, &pin).await;
         assert!(reply.len() <= value_cap(), "{pin}: {} bytes", reply.len());
+        let decoded: ViewsReply = serde_json::from_slice(&reply).unwrap();
+        decoded
+            .validate_for(&ViewsRequest::new(vec![pin.clone()]))
+            .unwrap();
+        assert!(
+            matches!(decoded.views[&pin], ViewEntry::Manifest(_)),
+            "{pin}"
+        );
         assert_eq!(
             transport.bucket.values.lock().unwrap()[&key(&pin)],
             reply,

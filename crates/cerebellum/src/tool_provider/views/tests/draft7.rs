@@ -203,12 +203,12 @@ fn candidates_replace_only_templates_on_every_kept_pin() {
     let served = answer(request.as_object().unwrap()).unwrap();
     for (pin, old) in kept {
         let next = candidate(old.clone());
-        assert!(next.check_pin(&pin).unwrap(), "{pin}");
+        assert!(next.check_pin(pin).unwrap(), "{pin}");
         assert!(next.template_revision > old.template_revision, "{pin}");
         assert_eq!(next.record_schema, old.record_schema, "{pin}");
         assert_eq!(next.reads, old.reads, "{pin}");
         assert_eq!(next.tool, old.tool, "{pin}");
-        assert_eq!(served["views"][&pin], serde_json::to_value(&old).unwrap());
+        assert_eq!(served["views"][pin], serde_json::to_value(old).unwrap());
         for profile in ["row", "page"] {
             assert_ne!(
                 next.template[profile]["source"],
@@ -226,7 +226,7 @@ fn candidates_replace_only_templates_on_every_kept_pin() {
 fn candidates_pass_the_registry_and_render_without_private_data() {
     assert_eq!(tool_catalog_digest(), CATALOG_DIGEST);
     for (pin, kept) in published() {
-        let next = candidate(kept);
+        let next = candidate(kept.clone());
         let tool = next.tool.as_ref().unwrap();
         let schema = &tool.input_schema;
         let reports = check_view(&next.template, &next.record_schema, schema).unwrap();
@@ -326,8 +326,8 @@ fn export_draft7_checker_inputs() {
     let output = std::env::var_os("CK_TOOL_VIEW_CHECK_OUTPUT").expect("set the output directory");
     let output = std::path::Path::new(&output);
     std::fs::create_dir_all(output).unwrap();
-    for (index, (pin, kept)) in published().into_iter().enumerate() {
-        let view = candidate(kept);
+    for (index, (pin, kept)) in published().iter().enumerate() {
+        let view = candidate(kept.clone());
         let tool = view.tool.as_ref().unwrap();
         let (plane, samples) = samples(&tool.name);
         let rendered = samples
@@ -366,7 +366,7 @@ fn export_view_answers(
     views: &BTreeMap<String, ViewManifest>,
 ) {
     for (pin, view) in views {
-        let parsed = SchemaPin::parse(pin).unwrap();
+        let parsed = VersionedSchemaPin::parse(pin).unwrap();
         let catalog = view.template["row"]["catalog"]["digest"]
             .as_str()
             .unwrap()
@@ -383,15 +383,71 @@ fn export_view_answers(
         reply
             .validate_for(&ViewsRequest::new(vec![pin.clone()]))
             .unwrap();
-        let filename = format!(
-            "tool-views_{status}_catalog-{}_template-revision-{}_{}_{}_semantics-{}.json",
+        let prefix = format!(
+            "tool-views_{status}_catalog-{}_template-revision-{}",
             &catalog[..8],
             view.template_revision,
-            parsed.tool,
-            parsed.schema_digest,
-            parsed.semantics
         );
+        let filename = match parsed {
+            VersionedSchemaPin::Tp1(pin) => format!(
+                "{prefix}_{}_{}_semantics-{}.json",
+                pin.tool, pin.schema_digest, pin.semantics
+            ),
+            VersionedSchemaPin::Tp2(pin) => format!(
+                "{prefix}_{}_{}_major-{}.json",
+                pin.tool, pin.schema_digest, pin.major
+            ),
+            _ => panic!("unsupported published pin scheme"),
+        };
         std::fs::write(output.join(filename), bytes).unwrap();
+    }
+}
+
+#[test]
+fn export_keeps_legacy_names_and_writes_separate_major_tagged_views() {
+    let output = std::env::temp_dir().join(format!(
+        "cerebellum-tool-view-export-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&output).unwrap();
+    let views = published();
+    export_view_answers(&output, "currently-served", views);
+    let files = std::fs::read_dir(&output)
+        .unwrap()
+        .map(|file| {
+            let file = file.unwrap();
+            (file.file_name(), std::fs::read(file.path()).unwrap())
+        })
+        .collect::<BTreeMap<_, _>>();
+    std::fs::remove_dir_all(&output).unwrap();
+
+    assert_eq!(files.len(), 11, "each exported pin must have its own file");
+    for (pin, view) in views {
+        let parsed = VersionedSchemaPin::parse(pin).unwrap();
+        let (digest, suffix) = match &parsed {
+            VersionedSchemaPin::Tp1(pin) => (&pin.schema_digest, "semantics-1"),
+            VersionedSchemaPin::Tp2(pin) => (&pin.schema_digest, "major-1"),
+            _ => panic!("unsupported published pin scheme"),
+        };
+        let filename = format!(
+            "tool-views_currently-served_catalog-fca1248f_template-revision-{}_{}_{}_{suffix}.json",
+            view.template_revision,
+            parsed.tool(),
+            digest
+        );
+        let reply: ViewsReply =
+            serde_json::from_slice(&files[std::ffi::OsStr::new(&filename)]).unwrap();
+        reply
+            .validate_for(&ViewsRequest::new(vec![pin.clone()]))
+            .unwrap();
+        let ViewEntry::Manifest(exported) = &reply.views[pin] else {
+            panic!("{pin} was not exported as a view");
+        };
+        assert_eq!(exported, view, "{pin}");
     }
 }
 
@@ -415,5 +471,5 @@ fn export_phone_reader_provider_views() {
         assert_eq!(view.template["row"]["catalog"]["digest"], CATALOG_DIGEST);
     }
     export_view_answers(&output, "primary", &primary);
-    export_view_answers(&output, "currently-served", &current);
+    export_view_answers(&output, "currently-served", current);
 }

@@ -1,16 +1,17 @@
 //! Display views for the apps' tool rows, served by `tool.views`.
 //!
-//! A view is keyed by a schema pin: `tp1:<tool>:<schema digest>:<semantics>`,
-//! which names one version of one tool's definition. Old transcripts keep the
+//! A view is keyed by a tp1 or tp2 schema pin, which names one identity for a
+//! tool's definition. Old transcripts keep the
 //! pin their call was made with, so once a pin's view is published it must keep
 //! being served, with the same record schema, reads and tool definition, even
-//! after the tool's definition changes. `published-v1.json` is that permanent
-//! list, and it stores each pin's tool definition as data: the display server
+//! after the tool's definition changes. The published tables store each pin's
+//! tool definition as data: the display server
 //! recomputes the pin from it, so a pin that has left the current catalog still
 //! renders.
 
 use super::*;
 use cortexkit_role_tool_provider::views::{ViewEntry, ViewManifest, ViewsReply, ViewsRequest};
+use std::sync::LazyLock;
 
 const PUBLISHED: &str = include_str!("../../resources/tool-views/published-v1.json");
 const POINTER_FRONTING_PUBLISHED: &str =
@@ -22,6 +23,16 @@ const BROWSER_FILTERED_WAIT_PUBLISHED: &str =
 const BROWSER_KEYS_PUBLISHED: &str = include_str!("../../resources/tool-views/published-v5.json");
 const BROWSER_REGIONS_PUBLISHED: &str =
     include_str!("../../resources/tool-views/published-v6.json");
+
+// Freeze the source identities for the first versioned views. Tests match these
+// schemas against the flat builders; later catalog changes must not unpublish them.
+const VERSIONED_VIEW_SOURCES: [&str; 4] = [
+    "tp1:browser_use:5b46497176a6e025850b51f527aa4d833d1b38cff32f9df6743b6ca7bb6a9a65:1",
+    "tp1:computer_use:9ee42a746247a28d0b25686acd76b0687e8b6c7f439d0776fd5d6fd9cc67b9a2:1",
+    "tp1:computer_use:3e33782bc32be6f74ca93bf1e6f7283076e388ad22fa9a1df475ef9086ee8370:1",
+    "tp1:computer_use:60bc251692df735e657a97e196b3e10d0ae73d003b4da6a5765d2843a0d4de11:1",
+];
+
 const BROWSER_ROW: &str = include_str!("../../resources/tool-views/browser-row.ui");
 const BROWSER_PAGE: &str = include_str!("../../resources/tool-views/browser-page.ui");
 const COMPUTER_ROW: &str = include_str!("../../resources/tool-views/computer-row.ui");
@@ -94,7 +105,7 @@ fn view(pin: &str, entry: &Value) -> ViewManifest {
         .with_tool(tool)
 }
 
-fn published() -> BTreeMap<String, ViewManifest> {
+fn build_published() -> BTreeMap<String, ViewManifest> {
     let mut entries: BTreeMap<String, Value> =
         serde_json::from_str(PUBLISHED).expect("published views");
     for table in [
@@ -113,29 +124,53 @@ fn published() -> BTreeMap<String, ViewManifest> {
             );
         }
     }
-    entries
+    let mut views: BTreeMap<_, _> = entries
         .into_iter()
         .map(|(pin, entry)| {
             let view = view(&pin, &entry);
             (pin, view)
         })
-        .collect()
+        .collect();
+    for source in VERSIONED_VIEW_SOURCES {
+        let kept = views
+            .get(source)
+            .expect("versioned view has a frozen source");
+        let tool = kept.tool.as_ref().expect("frozen view has a tool");
+        assert!(kept.check_pin(source).expect("valid frozen identity"));
+        let tool =
+            ViewTool::new_versioned(&tool.name, tool.input_schema.clone(), INITIAL_TOOL_VERSION);
+        let pin = tool.schema_pin().expect("valid versioned view identity");
+        let versioned = kept.clone().with_tool(tool);
+        assert!(
+            views.insert(pin, versioned).is_none(),
+            "a published pin must never be replaced"
+        );
+    }
+    views
+}
+
+fn published() -> &'static BTreeMap<String, ViewManifest> {
+    static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(build_published);
+    &VIEWS
 }
 
 /// Keep the bucket payload on the same builder and JSON encoding as tool.views.
 pub(super) fn published_replies() -> Vec<(String, Vec<u8>)> {
     published()
-        .into_keys()
+        .keys()
         .map(|pin| {
-            let reply = answer(json!({"pins": [&pin]}).as_object().expect("request object"))
+            let reply = answer(json!({"pins": [pin]}).as_object().expect("request object"))
                 .expect("published pin request");
-            (pin, serde_json::to_vec(&reply).expect("views serialize"))
+            (
+                pin.clone(),
+                serde_json::to_vec(&reply).expect("views serialize"),
+            )
         })
         .collect()
 }
 
 pub(super) fn answer(arguments: &Map<String, Value>) -> Result<Value, ErrorBody> {
-    answer_with_views(arguments, &published())
+    answer_with_views(arguments, published())
 }
 
 /// Resolve a request against one immutable publication set. Capture harnesses
@@ -164,6 +199,9 @@ fn answer_with_views(
             })
             .collect(),
     );
+    reply
+        .validate_writer_for(&request)
+        .expect("published views match their requested pins");
     Ok(serde_json::to_value(reply).expect("views serialize"))
 }
 
