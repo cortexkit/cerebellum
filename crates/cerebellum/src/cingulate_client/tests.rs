@@ -2363,6 +2363,7 @@ fn every_kind_has_one_subject_and_kinds_never_collide() {
 }
 
 mod agent_permission_cards;
+mod answer_uptime_samples;
 mod features;
 mod no_expiry;
 mod secret_use;
