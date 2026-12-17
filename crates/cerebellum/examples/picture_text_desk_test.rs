@@ -23,12 +23,13 @@
 //!
 //! Requirements: `CK_DESK_PROBE_APPROVED=1` and an explicit scratch
 //! `XDG_DATA_HOME`. On macOS that is an owner-only (0700) folder directly
-//! under `/tmp/cereb-desk`; the log goes to `/tmp/cereb-desk/run-*.log`. On
-//! Windows it is the protected `%ProgramData%\cereb-desk\<name>` folder the
-//! driver and window program are staged in; the log goes there. Without
-//! them the driver exits 2 before launching anything.
+//! under `/tmp/cereb-desk`; `CK_DESK_PROBE_LOG` names a new
+//! `/tmp/cereb-desk/run-*.log`. On Windows the protected
+//! `%ProgramData%\cereb-desk\<name>` folder holds the driver, window program
+//! and log. If a requirement is missing, the driver exits 2 before
+//! launching anything.
 //!
-//! The terminal shows only row names, PASS or FAIL and timings. The log
+//! Standard output shows only row names, PASS or FAIL and timings. The log
 //! holds each row's detail and every reply with image bytes replaced by
 //! their length and hash. Exit codes: 0 all rows passed, 1 a row failed,
 //! 2 refused or not measurable (including a window left running).
@@ -62,7 +63,10 @@ mod private_directory;
 mod platform;
 
 fn main() {
-    std::process::exit(run());
+    let code = run();
+    #[cfg(target_os = "macos")]
+    eprintln!("exit: {code}");
+    std::process::exit(code);
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -121,7 +125,7 @@ mod desk {
 
     impl Log {
         fn line(&mut self, text: &str) {
-            // A failed log write must not hide a row on the terminal.
+            // A failed detail-log write must not hide a row from stdout.
             let _ = writeln!(self.0, "{text}");
             let _ = self.0.flush();
         }
@@ -298,7 +302,7 @@ mod desk {
 
     pub fn run(scratch: &Path) -> i32 {
         #[cfg(target_os = "macos")]
-        let opened = platform::open_log();
+        let opened = platform::open_log().inspect_err(|error| eprintln!("{error}"));
         #[cfg(windows)]
         let opened = platform::open_log(scratch);
         let Ok((log_path, log)) = opened else {
@@ -334,13 +338,17 @@ mod desk {
             rows: Vec::new(),
             counters: Vec::new(),
         };
-        // Ctrl-C stops the checks; the cleanup below still closes the
-        // windows. On Windows, Ctrl-C ends the console process instead.
-        #[cfg(unix)]
+        // macOS's `open` launches the app outside the terminal's foreground
+        // job. Handle SIGTERM so an abort still closes the test windows.
+        #[cfg(target_os = "macos")]
         let outcome = runtime.block_on(async {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut terminate = signal(SignalKind::terminate())
+                .map_err(|error| format!("cannot watch for SIGTERM: {error}"))?;
+            run.log.line(&format!("driver PID: {}", std::process::id()));
             tokio::select! {
                 outcome = run.all() => outcome,
-                _ = tokio::signal::ctrl_c() => Err("interrupted".to_string()),
+                _ = terminate.recv() => Err("interrupted".to_string()),
             }
         });
         #[cfg(windows)]

@@ -29,15 +29,25 @@ pub fn scratch() -> Result<PathBuf, Refusal> {
     )
 }
 
-/// The private log beside the scratch folder, created new and owner-only.
+fn log_path(value: Option<std::ffi::OsString>) -> std::io::Result<PathBuf> {
+    let path = value.map(PathBuf::from).unwrap_or_default();
+    if path.parent() != Some(Path::new(SCRATCH_PARENT))
+        || !path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with("run-") && name.ends_with(".log"))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "CK_DESK_PROBE_LOG must name a new /tmp/cereb-desk/run-*.log file",
+        ));
+    }
+    Ok(path)
+}
+
+/// Use the path named at launch so the operator can find diagnostics without a terminal.
 pub fn open_log() -> std::io::Result<(PathBuf, std::fs::File)> {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let path = Path::new(SCRATCH_PARENT).join(format!(
-        "run-picture-text-{seconds}-{}.log",
-        std::process::id()
-    ));
+    let path = log_path(std::env::var_os("CK_DESK_PROBE_LOG"))?;
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -111,7 +121,9 @@ impl Desk {
             .map_err(|error| error.to_string())?
             .with_file_name(EXECUTABLE);
         if !std::fs::symlink_metadata(&program).is_ok_and(|metadata| metadata.is_file()) {
-            return Err(format!("{EXECUTABLE} must be built beside the driver"));
+            return Err(format!(
+                "{EXECUTABLE} must be staged beside the driver executable"
+            ));
         }
         for bundle in [&PRIMARY, &SECONDARY] {
             stage_bundle(data, &program, bundle).map_err(|error| error.to_string())?;
@@ -328,5 +340,30 @@ fn close_process(launch: &Launch) -> Result<String, String> {
         Ok(format!("pid {pid} killed after it did not quit"))
     } else {
         Err(format!("LEFT RUNNING: pid {pid} survived its kill"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_path_must_be_named_in_the_desk_root() {
+        let allowed = "/tmp/cereb-desk/run-picture-text.log";
+        assert_eq!(log_path(Some(allowed.into())).unwrap(), Path::new(allowed));
+        assert!(log_path(None).is_err());
+        for invalid in [
+            "run-picture-text.log",
+            "/tmp/run-picture-text.log",
+            "/tmp/cereb-desk/picture-text.log",
+            "/tmp/cereb-desk/run-picture-text.txt",
+            "/tmp/cereb-desk/data/run-picture-text.log",
+            "/tmp/cereb-desk/../run-picture-text.log",
+        ] {
+            assert!(
+                log_path(Some(invalid.into())).is_err(),
+                "accepted {invalid}"
+            );
+        }
     }
 }
