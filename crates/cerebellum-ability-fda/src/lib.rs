@@ -734,7 +734,7 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::json;
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::BTreeMap,
         fs,
         io::{BufRead, BufReader, Read, Write},
@@ -2135,6 +2135,70 @@ mod tests {
             assert_opens(opens, &identities, &identities[..1]);
             assert_eq!(store_bytes(dir), before);
         }
+    }
+
+    #[test]
+    fn growing_wal_after_preflight_refuses_the_read_without_rows() {
+        let fx = Fixture::new();
+        drop(WalWriter::start(&fx));
+        let wal = fx.home.join("Library/Messages/chat.db-wal");
+        let original_len = fs::metadata(&wal).unwrap().len();
+        let oversized_len = 64 * 1024 * 1024 + 1;
+        let mut store = fx.store();
+        assert_eq!(fixture_chat(&mut store).unwrap(), committed_page());
+
+        let path = wal.clone();
+        let opens = with_sqlite_test(
+            &mut store,
+            SqliteOpenTest {
+                before_wal_access: Some(Box::new(move || {
+                    assert!(original_len < oversized_len);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)?
+                        .set_len(oversized_len)
+                })),
+                ..Default::default()
+            },
+        );
+        assert_error(fixture_chat(&mut store), FAILED);
+        assert_eq!(fs::metadata(&wal).unwrap().len(), oversized_len);
+        let identities = [
+            identity(&fx.home.join(CHAT_DB)),
+            identity(&wal),
+            identity(&fx.home.join("Library/Messages/chat.db-shm")),
+        ];
+        assert_opens(opens, &identities, &identities[..2]);
+    }
+
+    #[test]
+    fn deadline_during_private_wal_index_recovery_is_a_source_timeout() {
+        let fx = Fixture::new();
+        drop(WalWriter::start(&fx));
+        let mut store = fx.store();
+        let frame_read = Rc::new(Cell::new(false));
+        let reached = Rc::clone(&frame_read);
+        store.test_open = Some(Box::new(move |preflight, deadline| {
+            preflight.open_read_only_for_test(
+                deadline,
+                SqliteOpenTest {
+                // Let SQLite read the header, then advance only the WAL read
+                // callback's clock at the first frame. The outer SQL deadline
+                // could otherwise hide a missing check by refusing the result later.
+                    wal_read_now: Some(Box::new(move |offset| {
+                        if offset == 0 {
+                            Instant::now()
+                        } else {
+                            reached.set(true);
+                            deadline
+                        }
+                    })),
+                    ..Default::default()
+                },
+            )
+        }));
+        assert_error(fixture_chat(&mut store), ErrorCode::AbilitySourceTimeout);
+        assert!(frame_read.get(), "SQLite did not begin reading WAL frames");
     }
 
     #[test]

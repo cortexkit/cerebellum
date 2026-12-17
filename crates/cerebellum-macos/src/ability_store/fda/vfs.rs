@@ -413,7 +413,14 @@ unsafe extern "C" fn read(
         if wrapped.wal {
             let state = &*wrapped.context;
             // Index recovery scans the WAL below SQLite's SQL progress handler.
-            if Instant::now() >= state.deadline {
+            let now = Instant::now();
+            #[cfg(any(test, feature = "test-support"))]
+            let now = state
+                .test
+                .wal_read_now
+                .as_ref()
+                .map_or(now, |clock| clock(offset));
+            if now >= state.deadline {
                 return state.fail(ffi::SQLITE_INTERRUPT);
             }
             if offset < 0 || amount < 0 || offset.saturating_add(i64::from(amount)) > MAX_WAL_BYTES
@@ -583,3 +590,72 @@ const WAL_METHODS: sqlite3_io_methods = sqlite3_io_methods {
     xShmUnmap: Some(shm_unmap),
     ..READ_METHODS
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn wal_read_ending_past_the_limit_does_not_reach_the_inner_vfs() {
+        // The delegate fills the buffer so the test can tell if even part of
+        // an out-of-bounds read was forwarded to it.
+        unsafe extern "C" fn fill(
+            _: *mut sqlite3_file,
+            output: *mut c_void,
+            amount: c_int,
+            _: i64,
+        ) -> c_int {
+            // SAFETY: both calls in this test pass a buffer of `amount` bytes.
+            unsafe { output.cast::<u8>().write_bytes(1, amount as usize) };
+            ffi::SQLITE_OK
+        }
+
+        let context = Context {
+            unix: ptr::null_mut(),
+            files: Files {
+                main: Identity {
+                    device: 0,
+                    inode: 0,
+                },
+                wal: None,
+            },
+            failure: Cell::new(None),
+            saw_wal: Cell::new(false),
+            saw_shm: Cell::new(false),
+            deadline: Instant::now() + Duration::from_secs(10),
+            test: SqliteOpenTest::default(),
+            before_wal_access: RefCell::new(None),
+        };
+        let methods = sqlite3_io_methods {
+            xRead: Some(fill),
+            ..READ_METHODS
+        };
+        let mut inner = sqlite3_file { pMethods: &methods };
+        let mut wrapped = WrappedFile {
+            methods: &READ_METHODS,
+            inner: &mut inner,
+            context: &context,
+            shm: None,
+            wal: true,
+        };
+        let file = (&mut wrapped as *mut WrappedFile).cast();
+        let mut bytes = [0_u8; 2];
+        // SAFETY: the live wrapper has the C file prefix. The two-byte buffer
+        // remains writable for the duration of both synchronous callbacks.
+        unsafe {
+            assert_eq!(
+                read(file, bytes.as_mut_ptr().cast(), 2, MAX_WAL_BYTES - 2),
+                ffi::SQLITE_OK
+            );
+            assert_eq!(bytes, [1, 1]);
+            bytes.fill(0);
+            assert_eq!(
+                read(file, bytes.as_mut_ptr().cast(), 2, MAX_WAL_BYTES - 1),
+                ffi::SQLITE_IOERR_READ
+            );
+        }
+        assert_eq!(context.failure(), Some(ffi::SQLITE_IOERR_READ));
+        assert_eq!(bytes, [0, 0]);
+    }
+}

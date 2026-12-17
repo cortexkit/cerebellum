@@ -373,5 +373,7 @@ impl SqliteOpenResult {
 pub struct SqliteOpenTest {
     pub open_result: Option<SqliteOpenResult>,
     pub before_wal_access: Option<Box<dyn FnOnce() -> io::Result<()>>>,
+    /// Clock used by the WAL read callback, with the requested byte offset.
+    pub wal_read_now: Option<Box<dyn Fn(i64) -> Instant>>,
     pub opens: Rc<RefCell<Vec<SqliteVnodeOpen>>>,
 }
