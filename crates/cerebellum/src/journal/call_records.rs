@@ -546,14 +546,16 @@ impl CallRecordStorage for FilesystemCallRecordStorage {
 /// A terminal reply held in memory so a resend gets the same bytes.
 #[derive(Debug, Clone)]
 pub struct CachedReply {
-    frame: Frame,
+    frame: Arc<Frame>,
     pub(crate) action: Option<ReplayAction>,
+    #[cfg(test)]
+    picture_text_original_len: Option<usize>,
 }
 
 impl CachedReply {
     /// The recorded reply, readdressed to the request now being answered.
     pub fn readdressed(&self, ver: u8, channel: u16, epoch: u32, corr: u64) -> Frame {
-        let mut frame = self.frame.clone();
+        let mut frame = self.frame.as_ref().clone();
         frame.header.ver = ver;
         frame.header.channel = channel;
         frame.header.epoch = epoch;
@@ -566,6 +568,28 @@ impl CachedReply {
         (self.frame.header.ty == FrameType::Response)
             .then(|| serde_json::from_slice(&self.frame.body).ok())
             .flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn picture_text_original_len(&self) -> Option<usize> {
+        self.picture_text_original_len
+    }
+
+    fn replace_body(&mut self, body: Vec<u8>) {
+        if let Some(frame) = Arc::get_mut(&mut self.frame) {
+            frame.body = body;
+        } else {
+            // Snapshots keep the old reply. Share neither its body nor a copy
+            // of it with the replacement, which needs only the header.
+            self.frame = Arc::new(Frame {
+                header: self.frame.header,
+                body,
+            });
+        }
+        #[cfg(test)]
+        {
+            self.picture_text_original_len = None;
+        }
     }
 }
 
@@ -581,7 +605,7 @@ pub struct Settlement {
     /// a withdrawal can close it. Kept in memory only: a module restart closes
     /// every open consent question, so after one there is nothing to close.
     ask_id: Option<String>,
-    reply: CachedReply,
+    reply: Option<CachedReply>,
 }
 
 /// What the handler observed while the call ran, beside its reply.
@@ -618,13 +642,44 @@ impl Settlement {
     /// Only closed codes are taken, each checked to look like one, so a reply
     /// that put text where a code belongs records nothing for it.
     pub fn from_reply(frame: &Frame, evidence: DispatchEvidence) -> Self {
-        let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
-        let reply = CachedReply {
-            frame: frame.clone(),
+        Self::from_reply_inner(
+            frame,
+            evidence,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_reply_with_picture_text(
+        frame: &Frame,
+        evidence: DispatchEvidence,
+        receipt: Option<&crate::tool_result::PictureTextReceipt>,
+    ) -> Self {
+        Self::from_reply_inner(frame, evidence, receipt)
+    }
+
+    fn from_reply_inner(
+        frame: &Frame,
+        evidence: DispatchEvidence,
+        #[cfg(test)] receipt: Option<&crate::tool_result::PictureTextReceipt>,
+    ) -> Self {
+        let parsed = serde_json::from_slice::<Value>(&frame.body);
+        let body = parsed.as_ref().unwrap_or(&Value::Null);
+        #[cfg(test)]
+        let retention = picture_text_retention(frame.header.ty, parsed.as_ref().ok(), receipt);
+        let cache = || CachedReply {
+            frame: Arc::new(frame.clone()),
             action: None,
+            #[cfg(test)]
+            picture_text_original_len: retention.flatten(),
         };
+        #[cfg(test)]
+        let reply = retention.map(|_| cache());
+        #[cfg(not(test))]
+        let reply = Some(cache());
         let is_error = frame.header.ty == FrameType::Error;
-        let structured = body.get("structuredContent").unwrap_or(&body);
+        let structured = body.get("structuredContent").unwrap_or(body);
         let outcome = if is_error {
             code(body.get("code"))
         } else {
@@ -705,6 +760,33 @@ impl Settlement {
         );
         settlement.refusal_reason = Some("call_record_admission_timeout".to_string());
         settlement
+    }
+}
+
+/// Withhold replies that fail the receipt's picture-and-text checks but still
+/// carry a picture descriptor or the committed text. Keep the original length
+/// only for the matching supplement, so a replay without the picture can
+/// restore the original text.
+#[cfg(test)]
+fn picture_text_retention(
+    ty: FrameType,
+    body: Option<&Value>,
+    receipt: Option<&crate::tool_result::PictureTextReceipt>,
+) -> Option<Option<usize>> {
+    let Some(receipt) = receipt else {
+        return Some(None);
+    };
+    let body = body?;
+    if receipt.matches_removed_projection(ty, body) {
+        Some(None)
+    } else if receipt.matches_committed_projection(ty, body) {
+        Some(Some(receipt.original_len))
+    } else if receipt.contains_committed_text(body)
+        || body["structuredContent"].get("image").is_some()
+    {
+        None
+    } else {
+        Some(None)
     }
 }
 
@@ -1526,8 +1608,9 @@ impl CallRecords {
             settlement.state = entry.record.state;
             settlement.outcome = entry.record.outcome.clone();
             settlement.refusal_reason = entry.record.refusal_reason.clone();
-            settlement.reply.frame.body =
-                serde_json::to_vec(&result).expect("handoff result serializes");
+            if let Some(reply) = &mut settlement.reply {
+                reply.replace_body(serde_json::to_vec(&result).expect("handoff result serializes"));
+            }
         } else if let Some((state, outcome)) = entry
             .record
             .handoff
@@ -1562,12 +1645,14 @@ impl CallRecords {
         }
         let record = entry.record.clone();
         let _ = self.write(inner, &record, now_ms);
-        let size = settlement.reply.frame.body.len();
-        if size <= CACHE_MAX_REPLY_BYTES {
+        if let Some(mut reply) = settlement
+            .reply
+            .filter(|reply| reply.frame.body.len() <= CACHE_MAX_REPLY_BYTES)
+        {
+            let size = reply.frame.body.len();
             if let Some(entry) = inner.entries.get_mut(&ticket.key) {
-                settlement.reply.action =
-                    entry.replay_tool.as_ref().map(|tool| tool.action.clone());
-                entry.reply = Some(settlement.reply);
+                reply.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
+                entry.reply = Some(reply);
                 entry.reply_bytes = size;
                 entry.cached_at = Some(Instant::now());
                 inner.cached_bytes += size;
@@ -2291,6 +2376,27 @@ mod tests {
     }
 
     #[test]
+    fn reply_cache_byte_limit_remains_inclusive_without_a_picture_receipt() {
+        for (size, retained) in [(4_194_304, true), (4_194_305, false)] {
+            let records = CallRecords::in_memory();
+            let ticket = executed(records.begin("direct", "key", "c", 1));
+            let mut frame = reply(json!({"outcome": "ok"}));
+            // Exercise the cache limit independently of the smaller tool-result limit.
+            frame.body.resize(size, b' ');
+            records.settle(ticket, Settlement::from_reply(&frame, ran()), 2);
+            match records.begin("direct", "key", "c", 2) {
+                Begin::Replay(reply) if retained => {
+                    assert_eq!(reply.picture_text_original_len(), None);
+                    assert_eq!(reply.frame.body.len(), size);
+                    assert!(Arc::ptr_eq(&reply.frame, &reply.clone().frame));
+                }
+                Begin::NotRetained { .. } if !retained => {}
+                _ => panic!("unexpected cache disposition for {size} bytes"),
+            }
+        }
+    }
+
+    #[test]
     fn only_code_shaped_values_are_recorded() {
         let settlement = Settlement::from_reply(
             &reply(json!({
@@ -2384,6 +2490,21 @@ mod tests {
             calls.begin(owner, "held", "chat", 4),
             Begin::Replay(_)
         ));
+        let Lookup::Own(snapshot) = calls.lookup(owner, "held") else {
+            panic!("the caller's held reply must have a snapshot");
+        };
+        let original = snapshot.reply.expect("the held reply is retained");
+        let resent = original.readdressed(frame.header.ver, 19, 3, 5);
+        assert_eq!(
+            (
+                resent.header.channel,
+                resent.header.epoch,
+                resent.header.corr
+            ),
+            (19, 3, 5)
+        );
+        assert_eq!(resent.body, frame.body);
+        assert_eq!(original.frame.as_ref(), &frame);
 
         calls
             .finish_handoff(owner, "held", HandoffEnding::LoginObserved, 5)
@@ -2392,6 +2513,13 @@ mod tests {
         assert_eq!(final_record.state, CallState::Replied);
         assert_eq!(final_record.outcome.as_deref(), Some("login_observed"));
         assert_eq!(final_record.refusal_reason, None);
+        let Lookup::Own(snapshot) = calls.lookup(owner, "held") else {
+            panic!("the caller's settled reply must have a snapshot");
+        };
+        let replacement = snapshot.reply.expect("the late reply is retained");
+        assert_eq!(replacement.frame.header, frame.header);
+        assert_eq!(replacement.result().unwrap()["outcome"], "login_observed");
+        assert_eq!(original.frame.as_ref(), &frame);
     }
 
     #[test]

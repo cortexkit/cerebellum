@@ -1426,6 +1426,8 @@ pub(crate) struct TerminalState {
     /// `release` alone.
     restore: Option<Arc<RestoreCell>>,
     pub(crate) settlement: Option<PendingSettlement>,
+    #[cfg(test)]
+    pub(crate) picture_text_receipt: Option<crate::tool_result::PictureTextReceiptCell>,
     /// Run once, under this state's lock, at the moment the terminal is
     /// chosen, then dropped. They hold this lock while they run, so each must
     /// be constant-time and non-blocking: no I/O, no await, and no lock but
@@ -1530,6 +1532,8 @@ impl TerminalArbiter {
                 release: None,
                 restore: None,
                 settlement: None,
+                #[cfg(test)]
+                picture_text_receipt: None,
                 on_terminal: Vec::new(),
                 reply_watchers: Vec::new(),
             }),
@@ -2213,8 +2217,14 @@ pub(crate) async fn run_arbitrated_route(
             },
         }
     }
+    #[cfg(test)]
+    let picture_text_receipt;
     let (chosen, release, mut restore, pending) = {
         let mut state = terminal.state.lock().unwrap();
+        #[cfg(test)]
+        {
+            picture_text_receipt = state.picture_text_receipt.take();
+        }
         (
             state.chosen.clone(),
             state.release.take(),
@@ -2383,6 +2393,10 @@ pub(crate) async fn run_arbitrated_route(
                 }
             }
         } else {
+            // This is the chosen frame after all disclosures, and the receipt
+            // is available here even if there is no keyed settlement ticket.
+            #[cfg(test)]
+            drop(picture_text_receipt);
             chosen =
                 crate::tool_result::finish_arbitrated_response(&planes, &terminal.request, chosen);
             let _ = tokio::time::timeout_at(connection_end, async {

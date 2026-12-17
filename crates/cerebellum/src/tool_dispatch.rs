@@ -276,6 +276,33 @@ pub(super) async fn handle_keyed_tool_request(
         std::cell::Cell::new(false),
         handle_keyed_tool_request_inner(frame, writer, planes),
     );
+    #[cfg(test)]
+    let request = async {
+        // A read fixture may scope its own slot to inspect the receipt from
+        // the actual dispatch. Other requests always get a fresh slot.
+        let fixture_receipt = tool_result::PICTURE_TEXT_TEST
+            .try_with(|_| ())
+            .ok()
+            .and_then(|_| {
+                tool_result::PICTURE_TEXT
+                    .try_with(|slot| Arc::clone(&slot.receipt))
+                    .ok()
+            });
+        let slot = fixture_receipt
+            .is_none()
+            .then(tool_result::PictureTextSlot::default);
+        if let Some(terminal) = TerminalArbiter::current() {
+            let mut state = terminal.state.lock().unwrap();
+            if state.chosen.is_none() {
+                state.picture_text_receipt =
+                    fixture_receipt.or_else(|| slot.as_ref().map(|slot| Arc::clone(&slot.receipt)));
+            }
+        }
+        match slot {
+            Some(slot) => tool_result::PICTURE_TEXT.scope(slot, request).await,
+            None => request.await,
+        }
+    };
     tool_result::RESULT_BIND
         .scope(
             result_bind,
@@ -838,6 +865,8 @@ pub(super) struct CallObservation {
     /// writes. Attribution only: admission reads the route's own facts.
     pub(super) origin: cerebellum_core::journal::CallOriginRecord,
     pub(super) call_key: Option<String>,
+    #[cfg(test)]
+    picture_text_receipt: Option<tool_result::PictureTextReceiptCell>,
 }
 
 impl CallObservation {
@@ -855,6 +884,8 @@ impl CallObservation {
             commit_point: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             origin: cerebellum_core::journal::CallOriginRecord::Absent,
             call_key: None,
+            #[cfg(test)]
+            picture_text_receipt: None,
             terminal: terminal.as_ref().map(Arc::downgrade),
         }
     }
@@ -871,6 +902,12 @@ impl CallObservation {
 
     fn with_key(mut self, key: String) -> Self {
         self.call_key = Some(key);
+        #[cfg(test)]
+        {
+            self.picture_text_receipt = tool_result::PICTURE_TEXT
+                .try_with(|slot| Arc::clone(&slot.receipt))
+                .ok();
+        }
         self
     }
 }
@@ -997,6 +1034,16 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
             // Freeze the evidence and reply before detaching the write, so late
             // worker completion cannot replace the terminal settlement.
             let calls = Arc::clone(&planes.calls);
+            #[cfg(test)]
+            let settlement = {
+                let receipt = pending.observation.picture_text_receipt.take();
+                journal::call_records::Settlement::from_reply_with_picture_text(
+                    out,
+                    evidence,
+                    receipt.as_deref().and_then(std::sync::OnceLock::get),
+                )
+            };
+            #[cfg(not(test))]
             let settlement = journal::call_records::Settlement::from_reply(out, evidence);
             // Register before queueing: a caller can withdraw as soon as this
             // frame is sent, even if the settlement exhausts its wait budget.

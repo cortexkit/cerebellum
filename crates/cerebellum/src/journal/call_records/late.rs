@@ -846,7 +846,7 @@ impl CallRecords {
         // A resend must not receive login_pending after its entry was acked:
         // that would create another hold with no remaining settlement to pull.
         if let Some(reply) = entry.reply.as_mut() {
-            reply.frame.body = serde_json::to_vec(&result).expect("handoff result serializes");
+            reply.replace_body(serde_json::to_vec(&result).expect("handoff result serializes"));
             inner.cached_bytes -= entry.reply_bytes;
             entry.reply_bytes = reply.frame.body.len();
             inner.cached_bytes += entry.reply_bytes;

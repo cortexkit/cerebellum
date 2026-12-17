@@ -85,6 +85,7 @@ pub(crate) struct PictureTextReceipt {
     pub(crate) image_id: String,
     pub(crate) state_text_sha256: [u8; 32],
     pub(crate) delivery: PictureTextDelivery,
+    removed_state_text_sha256: OnceLock<[u8; 32]>,
 }
 
 #[cfg(test)]
@@ -96,6 +97,123 @@ pub(crate) enum PictureTextDelivery {
     Program {
         handle_sha256: [u8; 32],
     },
+}
+
+#[cfg(test)]
+impl PictureTextReceipt {
+    pub(crate) fn new(
+        original_len: usize,
+        image_id: String,
+        state_text_sha256: [u8; 32],
+        delivery: PictureTextDelivery,
+    ) -> Self {
+        Self {
+            original_len,
+            image_id,
+            state_text_sha256,
+            delivery,
+            removed_state_text_sha256: OnceLock::new(),
+        }
+    }
+
+    /// Record the ordinary text only after the final response has successfully
+    /// rolled back the exact committed projection and passed validation.
+    pub(crate) fn mark_removed(&self, ordinary_state_text: &str) -> bool {
+        self.removed_state_text_sha256
+            .set(Sha256::digest(ordinary_state_text.as_bytes()).into())
+            .is_ok()
+    }
+
+    pub(crate) fn matches_committed_projection(
+        &self,
+        ty: subc_protocol::FrameType,
+        body: &Value,
+    ) -> bool {
+        self.removed_state_text_sha256.get().is_none()
+            && self.matches_projection(ty, body, &self.state_text_sha256)
+    }
+
+    pub(crate) fn matches_removed_projection(
+        &self,
+        ty: subc_protocol::FrameType,
+        body: &Value,
+    ) -> bool {
+        self.removed_state_text_sha256
+            .get()
+            .is_some_and(|hash| self.matches_projection(ty, body, hash))
+    }
+
+    // Bind only the projection, not the surrounding envelope. The encoder has
+    // already validated the committed image data; compare it in place.
+    fn matches_projection(
+        &self,
+        ty: subc_protocol::FrameType,
+        body: &Value,
+        hash: &[u8; 32],
+    ) -> bool {
+        if ty != subc_protocol::FrameType::Response
+            || body.get("held").is_some_and(|held| !held.is_null())
+        {
+            return false;
+        }
+        let Some(content) = body.get("content").and_then(Value::as_array) else {
+            return false;
+        };
+        let structured = &body["structuredContent"];
+        let image = &structured["image"];
+        if image["image_id"].as_str() != Some(&self.image_id)
+            || !has_sha256(structured["state_text"].as_str(), hash)
+            || !has_sha256(content.first().and_then(picture_text_part), hash)
+        {
+            return false;
+        }
+        let mut images = content.iter().filter(|part| part["type"] == "image");
+        let first = images.next();
+        match &self.delivery {
+            PictureTextDelivery::Direct {
+                part_id,
+                data_sha256,
+            } => {
+                image["delivery_status"] != "not_delivered"
+                    && images.next().is_none()
+                    && first.is_some_and(|part| {
+                        part["id"].as_str() == Some(part_id)
+                            && has_sha256(part["data"].as_str(), data_sha256)
+                    })
+            }
+            PictureTextDelivery::Program { handle_sha256 } => {
+                first.is_none()
+                    && image["delivery_status"] == "not_delivered"
+                    && image["delivery_reason"] == "codemode"
+                    && has_sha256(structured["image_handle"].as_str(), handle_sha256)
+            }
+        }
+    }
+
+    /// Even a misplaced copy of the supplemented text must not be replayed.
+    pub(crate) fn contains_committed_text(&self, body: &Value) -> bool {
+        has_sha256(
+            body["structuredContent"]["state_text"].as_str(),
+            &self.state_text_sha256,
+        ) || body["content"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .filter_map(picture_text_part)
+                .any(|text| has_sha256(Some(text), &self.state_text_sha256))
+        })
+    }
+}
+
+#[cfg(test)]
+fn picture_text_part(part: &Value) -> Option<&str> {
+    (part["type"] == "text")
+        .then(|| part["text"].as_str())
+        .flatten()
+}
+
+#[cfg(test)]
+fn has_sha256(text: Option<&str>, expected: &[u8; 32]) -> bool {
+    text.is_some_and(|text| &<[u8; 32]>::from(Sha256::digest(text.as_bytes())) == expected)
 }
 
 #[cfg(test)]
@@ -521,12 +639,12 @@ fn append_picture_text(
     let (structured, body) = picture_text_copies(result)?;
     structured.push_str(&suffix);
     body.push_str(&suffix);
-    let receipt = PictureTextReceipt {
+    let receipt = PictureTextReceipt::new(
         original_len,
         image_id,
-        state_text_sha256: Sha256::digest(structured.as_bytes()).into(),
+        Sha256::digest(structured.as_bytes()).into(),
         delivery,
-    };
+    );
     Some((cell, receipt))
 }
 
@@ -1036,6 +1154,27 @@ mod tests {
             };
             let hash: [u8; 32] = Sha256::digest(handle.as_bytes()).into();
             assert_eq!(*handle_sha256, hash);
+            let published = receipt.get().unwrap();
+            let response = subc_protocol::FrameType::Response;
+            assert!(published.matches_committed_projection(response, &delivered));
+            for (field, substitute) in [
+                ("/structuredContent/image_handle", FAKE_HANDLE),
+                ("/structuredContent/image/delivery_status", "delivered"),
+                ("/structuredContent/image/delivery_reason", "invalid_image"),
+            ] {
+                let mut changed = delivered.clone();
+                *changed.pointer_mut(field).unwrap() = json!(substitute);
+                assert!(!published.matches_committed_projection(response, &changed));
+                assert!(published.contains_committed_text(&changed));
+            }
+            let mut rolled_back = delivered;
+            rolled_back["structuredContent"]["state_text"] = json!(base);
+            rolled_back["content"][0]["text"] = json!(base);
+            assert!(!published.matches_removed_projection(response, &rolled_back));
+            assert!(published.mark_removed(&base));
+            assert!(published.matches_removed_projection(response, &rolled_back));
+            rolled_back["structuredContent"]["image_handle"] = json!(FAKE_HANDLE);
+            assert!(!published.matches_removed_projection(response, &rolled_back));
 
             for case in [
                 "no_mint",

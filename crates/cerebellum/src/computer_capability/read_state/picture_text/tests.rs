@@ -8,12 +8,14 @@ use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_capability::ComputerPlane;
 use crate::computer_grants::{self, AppCode};
 use crate::journal::call_records::{
-    principal_label, CallRecords, CallState, InMemoryCallRecordStorage, Lookup,
+    principal_label, Begin, CallRecords, CallState, DispatchEvidence, InMemoryCallRecordStorage,
+    Lookup, Settlement,
 };
 use crate::management::{ManagementPlane, TargetResolver};
 use crate::test_support::HANG_GUARD;
 use crate::tool_result::{
-    PictureTextDelivery, PictureTextReceipt, PictureTextSlot, PICTURE_TEXT_TEST,
+    PictureTextDelivery, PictureTextReceipt, PictureTextReceiptCell, PictureTextSlot,
+    PICTURE_TEXT_TEST,
 };
 use crate::{
     AcceptedBindFacts, CancelHandle, JournalPersistence, PlaneJournalStorage, Planes,
@@ -287,6 +289,7 @@ fn capture(owning_pid: u32) -> WindowImageCapture {
 
 struct Read {
     body: Value,
+    receipt: Option<PictureTextReceiptCell>,
     submitted: usize,
     captures: usize,
     supplement_id: Option<String>,
@@ -380,9 +383,23 @@ async fn wire_read(
     let receipt = slot.as_ref().map(|slot| slot.receipt.clone());
     let serve = async {
         crate::tool_display::started();
-        let handler = Box::pin(crate::tool_dispatch::handle_keyed_tool_request(
-            request, &writer, planes,
-        ));
+        let handler = Box::pin(async {
+            if options.scoped {
+                crate::tool_dispatch::handle_keyed_tool_request(request, &writer, planes).await
+            } else {
+                // Bypass the dispatcher that opens the slot, but still give
+                // the unscoped read a negotiated result route.
+                let bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
+                crate::tool_result::RESULT_BIND
+                    .scope(
+                        Some((crate::flat_tools::COMPUTER_USE.into(), bind)),
+                        crate::tool_dispatch::handle_keyed_tool_request_inner(
+                            request, &writer, planes,
+                        ),
+                    )
+                    .await
+            }
+        });
         if options.expired_dispatch {
             let end = tokio::time::Instant::now();
             *source.now.lock().unwrap() = end.into_std();
@@ -460,7 +477,15 @@ async fn wire_read(
         // Replied requires the audit to record that this call dispatched the read.
         // A successful body alone is recorded as Unknown.
         assert_eq!(snapshot.state, CallState::Replied);
-        assert_eq!(snapshot.reply.unwrap().result().unwrap(), body);
+        let cached = snapshot.reply.unwrap();
+        assert_eq!(cached.result().unwrap(), body);
+        assert_eq!(
+            cached.picture_text_original_len(),
+            receipt
+                .as_deref()
+                .and_then(std::sync::OnceLock::get)
+                .map(|receipt| receipt.original_len),
+        );
     }
     if options.record_display {
         drop(writer);
@@ -474,6 +499,7 @@ async fn wire_read(
     let delays = delays.lock().unwrap().clone();
     Read {
         body,
+        receipt,
         submitted: recorder.submitted.load(Ordering::Relaxed),
         captures: recorder.captures.load(Ordering::Relaxed),
         supplement_id,
@@ -577,6 +603,144 @@ async fn keyed_synthetic_capture_is_committed_finalized_registered_and_encoded()
 #[tokio::test]
 async fn unkeyed_synthetic_capture_submits_for_the_same_registered_image() {
     admitted_capture(false).await;
+}
+
+fn settled_picture_cut(
+    ty: FrameType,
+    body: &Value,
+    receipt: &PictureTextReceipt,
+) -> Option<Option<usize>> {
+    let records = CallRecords::in_memory();
+    let Begin::Execute(ticket) = records.begin("caller", CALL_KEY, "conversation", 1) else {
+        panic!("expected a fresh record");
+    };
+    let frame = Frame::build(
+        ty,
+        crate::wire::control_flags(),
+        CHANNEL,
+        EPOCH,
+        1,
+        serde_json::to_vec(body).unwrap(),
+    )
+    .unwrap();
+    records.settle(
+        ticket,
+        Settlement::from_reply_with_picture_text(
+            &frame,
+            DispatchEvidence::default(),
+            Some(receipt),
+        ),
+        2,
+    );
+    let Lookup::Own(snapshot) = records.lookup("caller", CALL_KEY) else {
+        panic!("expected a settled record");
+    };
+    snapshot.reply.map(|cached| {
+        let frame = cached.readdressed(frame.header.ver, CHANNEL, EPOCH, 2);
+        assert_eq!(frame.body, serde_json::to_vec(body).unwrap());
+        cached.picture_text_original_len()
+    })
+}
+
+#[tokio::test]
+async fn picture_text_receipt_settlement_binds_both_texts_and_the_sole_picture() {
+    let source = Arc::new(Shell::default());
+    let planes = planes(
+        InMemoryJournalStorage::new(),
+        source.clone(),
+        Route::default(),
+    );
+    let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
+    let receipt = read.receipt.as_ref().unwrap().get().unwrap();
+    let mut disclosed = read.body.clone();
+    disclosed["fronting"] = json!({"restore": "restored"});
+    assert_eq!(
+        settled_picture_cut(FrameType::Response, &disclosed, receipt),
+        Some(Some(receipt.original_len))
+    );
+
+    let mut two_pictures = disclosed.clone();
+    let image = two_pictures["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "image")
+        .unwrap()
+        .clone();
+    two_pictures["content"].as_array_mut().unwrap().push(image);
+    assert_eq!(
+        settled_picture_cut(FrameType::Response, &two_pictures, receipt),
+        None
+    );
+
+    let committed_part = &disclosed["content"][0];
+    let orphan = json!({"content": [{"type": "text", "text": "Notice"}, committed_part]});
+    assert_eq!(
+        settled_picture_cut(FrameType::Error, &orphan, receipt),
+        None
+    );
+
+    let mut different_text = disclosed;
+    different_text["structuredContent"]["state_text"] = json!("A different state");
+    different_text["content"][0]["text"] = json!("A different state");
+    assert_eq!(
+        settled_picture_cut(FrameType::Response, &different_text, receipt),
+        None
+    );
+
+    let ordinary = json!({"code": "cancelled", "message": "Cancelled."});
+    assert_eq!(
+        settled_picture_cut(FrameType::Error, &ordinary, receipt),
+        Some(None)
+    );
+}
+
+#[tokio::test]
+async fn picture_text_receipt_settlement_requires_the_single_proven_removal_hash() {
+    let source = Arc::new(Shell::default());
+    let planes = planes(
+        InMemoryJournalStorage::new(),
+        source.clone(),
+        Route::default(),
+    );
+    let read = wire_read(&planes, &source, capture(PID), Request::default()).await;
+    let receipt = read.receipt.as_ref().unwrap().get().unwrap();
+    let text = read.body["structuredContent"]["state_text"]
+        .as_str()
+        .unwrap();
+    let base = &text[..receipt.original_len];
+    let with_text = |text| {
+        let mut body = read.body.clone();
+        body["structuredContent"]["state_text"] = json!(text);
+        body["content"][0]["text"] = json!(text);
+        body
+    };
+    let ordinary = with_text(base);
+    let other = with_text("A different state");
+    assert_eq!(
+        settled_picture_cut(FrameType::Response, &ordinary, receipt),
+        None
+    );
+    assert!(receipt.mark_removed(base));
+    assert!(!receipt.mark_removed("A different state"));
+    assert_eq!(
+        settled_picture_cut(FrameType::Response, &ordinary, receipt),
+        Some(None)
+    );
+    assert_eq!(
+        settled_picture_cut(FrameType::Response, &other, receipt),
+        None
+    );
+    assert_eq!(
+        settled_picture_cut(FrameType::Response, &read.body, receipt),
+        None
+    );
+    let mut wrong_picture = ordinary;
+    wrong_picture["structuredContent"]["image"]["image_id"] = json!("another-image");
+    assert_eq!(
+        settled_picture_cut(FrameType::Response, &wrong_picture, receipt),
+        None
+    );
 }
 
 async fn admitted_capture(keyed: bool) {
@@ -1847,6 +2011,13 @@ async fn read_while_recognition_is_held(end: EndRead) {
         assert_eq!(sessions.resolve_image(conversation, &first_image).unwrap().pid, PID);
         assert!(sessions.last_seen(conversation, &grant).is_some());
         assert_slot_empty();
+        if let Some(terminal) = &terminal {
+            let state = terminal.state.lock().unwrap();
+            assert!(state.settlement.is_none());
+            PICTURE_TEXT.with(|slot| {
+                assert!(Arc::ptr_eq(state.picture_text_receipt.as_ref().unwrap(), &slot.receipt));
+            });
+        }
 
         let expired_reply = match end {
             EndRead::Cancel => {

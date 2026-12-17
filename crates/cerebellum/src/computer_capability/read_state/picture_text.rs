@@ -607,15 +607,15 @@ mod tests {
         assert!(observer.get().is_none());
         assert!(slot
             .receipt
-            .set(PictureTextReceipt {
-                original_len: 7,
-                image_id: IMAGE_ID.into(),
-                state_text_sha256: [11; 32],
-                delivery: PictureTextDelivery::Direct {
+            .set(PictureTextReceipt::new(
+                7,
+                IMAGE_ID.into(),
+                [11; 32],
+                PictureTextDelivery::Direct {
                     part_id: "part".into(),
                     data_sha256: [17; 32],
                 },
-            })
+            ))
             .is_ok());
         let observed = observer.get().unwrap();
         assert_eq!(observed.original_len, 7);
@@ -630,14 +630,14 @@ mod tests {
         };
         assert_eq!(part_id, "part");
         assert_eq!(*data_sha256, [17; 32]);
-        let Err(refused) = slot.receipt.set(PictureTextReceipt {
-            original_len: 7,
-            image_id: IMAGE_ID.into(),
-            state_text_sha256: [11; 32],
-            delivery: PictureTextDelivery::Program {
+        let Err(refused) = slot.receipt.set(PictureTextReceipt::new(
+            7,
+            IMAGE_ID.into(),
+            [11; 32],
+            PictureTextDelivery::Program {
                 handle_sha256: [23; 32],
             },
-        }) else {
+        )) else {
             panic!("published receipt was overwritten");
         };
         assert!(

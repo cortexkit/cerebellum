@@ -411,8 +411,10 @@ impl CallRecords {
         entry.resumed_result = true;
         if size <= CACHE_MAX_REPLY_BYTES {
             entry.reply = Some(CachedReply {
-                frame: reply,
+                frame: Arc::new(reply),
                 action: entry.replay_tool.as_ref().map(|tool| tool.action.clone()),
+                #[cfg(test)]
+                picture_text_original_len: None,
             });
             entry.reply_bytes = size;
             entry.cached_at = Some(Instant::now());
