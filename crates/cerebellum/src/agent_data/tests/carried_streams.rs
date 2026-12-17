@@ -401,6 +401,58 @@ async fn a_carried_stream_is_read_in_pages_and_bytes_past_its_end_are_ignored() 
     assert_eq!(flags(&receiver), BTreeSet::from([Source::DesktopApp]));
 }
 
+#[tokio::test]
+async fn a_short_carried_page_resumes_at_the_returned_end_and_checks_the_whole_digest() {
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let end = descriptor["end"].as_u64().unwrap();
+    let session = &descriptor["sessionRef"];
+    let bytes = door.streams.lock().unwrap()[session.as_str().unwrap()].clone();
+    assert!(end > 7 && end < 32 * 1024);
+    let receiver = wired(&door, &Entorhinal::settled(), None);
+    let local = BTreeSet::from([Source::DesktopApp]);
+    assert!(receiver.private_content.import_agent(AGENT, &local).await);
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+    let expired = crate::call_context::CALL_DEADLINE
+        .scope(
+            tokio::time::Instant::now(),
+            refused(&receiver, "agent_data.import", request.clone()),
+        )
+        .await;
+    assert_eq!(expired.code, RefusalCode::CutNotReady);
+    assert!(door_calls(&door).is_empty());
+    assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+    door.plain_pages.lock().unwrap().insert(
+        0,
+        Ok(json!({"fromOffset":0,"endOffset":7,"streamEnd":end,"bytes":door::hex(&bytes[..7])})),
+    );
+    let reads = [plain_read(session, 0, end), plain_read(session, 7, end - 7)];
+    assert_eq!(
+        call(&receiver, "agent_data.diverged", request.clone()).await,
+        json!({"refs":[{"state":"advanced"}]})
+    );
+    assert_eq!(door_calls(&door), reads);
+
+    // The first page is still correct. A change to a later page must reject
+    // the whole import, not commit the first page or its checkpoint.
+    let name = session.as_str().unwrap();
+    door.streams.lock().unwrap().get_mut(name).unwrap()[7] ^= 1;
+    let refusal = refused(&receiver, "agent_data.import", request.clone()).await;
+    assert_eq!(invalid_reason(&refusal, &descriptor), "digest_mismatch");
+    assert_eq!(door_calls(&door), reads);
+    assert_eq!(flags(&receiver), local);
+    assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+
+    door.streams.lock().unwrap().insert(name.to_owned(), bytes);
+    let imported = call(&receiver, "agent_data.import", request).await;
+    assert_eq!(imported["items"][0]["digest"], descriptor["digest"]);
+    assert_eq!(door_calls(&door), reads);
+    assert_eq!(
+        flags(&receiver),
+        BTreeSet::from([Source::DesktopApp, Source::PersonBrowser])
+    );
+}
+
 /// `streams: []` means the agent had no flags: nothing is read, flags here
 /// stay, and import and activate still record the cut.
 #[tokio::test]
@@ -561,9 +613,8 @@ async fn a_late_import_and_its_activate_need_the_waiting_cut() {
     assert_eq!(entorhinal.asked().len(), asked);
 }
 
-/// Every way the named stream can fail to match its descriptor refuses
-/// `carried_stream_invalid` naming the stream, on import and on diverged,
-/// with no flags, step or checkpoint change. Temporary door failures retry.
+/// A stream mismatch names the stream. An inconsistent page is a retryable
+/// service failure, not proof of a mismatch. Neither changes the checkpoint.
 #[tokio::test]
 async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
     let scratch = Scratch::new();
@@ -628,6 +679,12 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
         (foreign.clone(), None, "wrong_agent", 1),
         (
             good.clone(),
+            Some(page(json!({"endOffset":0,"bytes":""}))),
+            "unavailable",
+            1,
+        ),
+        (
+            good.clone(),
             Some(Err(refusal("digest_unindexed"))),
             "digest_unindexed",
             1,
@@ -647,13 +704,27 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
         (
             good.clone(),
             Some(page(json!({"fromOffset":1}))),
-            "offset_out_of_range",
+            "unavailable",
             1,
         ),
         (
             good.clone(),
             Some(page(json!({"endOffset":end - 1}))),
-            "offset_out_of_range",
+            "unavailable",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(
+                json!({"endOffset":end + 1, "streamEnd":end + 1, "bytes":"00".repeat(end as usize + 1)}),
+            )),
+            "unavailable",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(json!({"streamEnd":null}))),
+            "unavailable",
             1,
         ),
         (
@@ -665,7 +736,7 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
         (
             good.clone(),
             Some(page(json!({"bytes":"00"}))),
-            "offset_out_of_range",
+            "unavailable",
             1,
         ),
         (
@@ -685,13 +756,13 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
         (
             good.clone(),
             Some(page(json!({"bytes":"zz".repeat(end as usize + 1)}))),
-            "offset_out_of_range",
+            "unavailable",
             1,
         ),
         (
             good.clone(),
             Some(page(json!({"bytes":"zz".repeat(4 * 1024 * 1024)}))),
-            "offset_out_of_range",
+            "unavailable",
             1,
         ),
         (
@@ -699,7 +770,7 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
             Some(page(
                 json!({"bytes":format!("{}00", door::hex(&door.streams.lock().unwrap()[session.as_str().unwrap()]))}),
             )),
-            "offset_out_of_range",
+            "unavailable",
             1,
         ),
         (unreadable, None, "incompatible_version", 1),
@@ -720,12 +791,14 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
                     .insert(0, first_page.clone());
             }
             let refusal = refused(&receiver, method, request.clone()).await;
-            let outcome = if refusal.code == RefusalCode::CarriedStreamInvalid {
-                invalid_reason(&refusal, &descriptor)
-            } else {
-                refusal.code.as_str().to_owned()
-            };
-            assert_eq!(outcome, expected, "{method} {descriptor} {first_page:?}");
+            match expected {
+                "unavailable" => assert_eq!(refusal.code, RefusalCode::Unavailable, "{method}"),
+                "cut_not_ready" => assert_eq!(refusal.code, RefusalCode::CutNotReady, "{method}"),
+                "incompatible_version" => {
+                    assert_eq!(refusal.code, RefusalCode::IncompatibleVersion, "{method}")
+                }
+                _ => assert_eq!(invalid_reason(&refusal, &descriptor), expected, "{method}"),
+            }
             let calls = door_calls(&door);
             assert_eq!(calls.len(), reads, "{method} {descriptor}");
             assert!(calls

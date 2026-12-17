@@ -7,6 +7,8 @@ use std::{path::PathBuf, time::Duration};
 use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 
+pub(super) const REQUEST_LIMIT: Duration = Duration::from_secs(15);
+
 pub(crate) trait Door: Send + Sync {
     fn call<'a>(
         &'a self,
@@ -126,7 +128,7 @@ impl Door for DaemonDoor {
         params: Value,
     ) -> BoxFuture<'a, Result<Value, ErrorBody>> {
         Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(15), self.request(method, params))
+            tokio::time::timeout(REQUEST_LIMIT, self.request(method, params))
                 .await
                 .map_err(|_| unavailable("session door deadline exceeded"))?
         })

@@ -27,6 +27,13 @@ use tokio::time::Instant;
 /// agents are waiting, across all of its refs.
 const WAITING_READ_LIMIT: Duration = Duration::from_secs(5);
 
+fn deadline(limit: Duration) -> Instant {
+    let end = Instant::now() + limit;
+    crate::call_context::CALL_DEADLINE
+        .try_with(|inbound| end.min(*inbound))
+        .unwrap_or(end)
+}
+
 /// The `carried` member of a request, on the ops that accept it.
 pub(super) fn of(request: &Request) -> Option<&Carried> {
     match request {
@@ -86,6 +93,30 @@ fn door_refusal(op: Op, stream: &CarriedStream, refusal: ErrorBody) -> ErrorBody
     }
 }
 
+/// A short page can make progress. Only the stream's reported end, not the
+/// page size, can prove that the transferred range is no longer available.
+fn carried_page(
+    stream: &CarriedStream,
+    offset: u64,
+    limit: u64,
+    reply: &Value,
+) -> Result<Vec<u8>, ErrorBody> {
+    let broken = || unavailable("inconsistent session.read page");
+    if reply["streamEnd"].as_u64().ok_or_else(broken)? < stream.end {
+        return Err(invalid(stream, reason::OFFSET_OUT_OF_RANGE));
+    }
+    let next = reply["endOffset"].as_u64().ok_or_else(broken)?;
+    if reply["fromOffset"].as_u64() != Some(offset) || next <= offset || next > offset + limit {
+        return Err(broken());
+    }
+    // Bound the allocation before decoding the two hex digits per byte.
+    let text = reply["bytes"]
+        .as_str()
+        .filter(|text| text.len() as u64 == 2 * (next - offset))
+        .ok_or_else(broken)?;
+    door::unhex(text).map_err(|_| invalid(stream, reason::DIGEST_MISMATCH))
+}
+
 impl Participant {
     /// Reads and checks the carried stream for `agent`, the request's only
     /// ref. `streams: []` means the agent had no flags: nothing is read and
@@ -112,36 +143,26 @@ impl Participant {
         }
         let door = self.door().map_err(|_| transfer::cut_not_ready())?;
         let end = stream.end;
+        // Short pages must not multiply the time spent holding the checkpoint
+        // lock. Keep the budget of the original full-page reads.
+        let pages = end.div_ceil(transfer::READ_PAGE_BYTES) as u32;
+        let deadline = deadline(door::REQUEST_LIMIT * pages);
         let mut bytes = Vec::with_capacity(end as usize);
         while (bytes.len() as u64) < end {
+            if Instant::now() >= deadline {
+                return Err(transfer::cut_not_ready());
+            }
             let offset = bytes.len() as u64;
             let limit = (end - offset).min(transfer::READ_PAGE_BYTES);
-            let reply = door
-                .call(
-                    "session.read",
-                    json!({"sessionRef":stream.session_ref,"fromOffset":offset,"limit":limit}),
-                )
+            let read = door.call(
+                "session.read",
+                json!({"sessionRef":stream.session_ref,"fromOffset":offset,"limit":limit}),
+            );
+            let reply = tokio::time::timeout_at(deadline, read)
                 .await
+                .map_err(|_| transfer::cut_not_ready())?
                 .map_err(|e| door_refusal(op, stream, e))?;
-            // A plain read carries no digest. The stream may have grown past
-            // `end`; only `[0, end)` is read and hashed.
-            if reply["fromOffset"].as_u64() != Some(offset)
-                || reply["endOffset"].as_u64() != Some(offset + limit)
-                || reply["streamEnd"]
-                    .as_u64()
-                    .is_none_or(|stream_end| stream_end < end)
-            {
-                return Err(invalid(stream, reason::OFFSET_OUT_OF_RANGE));
-            }
-            // Two hex digits per requested byte: a page of any other length
-            // is refused before it is decoded, so an oversized reply never
-            // gets a decoded copy.
-            let text = reply["bytes"]
-                .as_str()
-                .filter(|text| text.len() as u64 == 2 * limit)
-                .ok_or_else(|| invalid(stream, reason::OFFSET_OUT_OF_RANGE))?;
-            let chunk = door::unhex(text).map_err(|_| invalid(stream, reason::DIGEST_MISMATCH))?;
-            bytes.extend(chunk);
+            bytes.extend(carried_page(stream, offset, limit, &reply)?);
         }
         if door::hex(&Sha256::digest(&bytes)) != stream.digest {
             return Err(invalid(stream, reason::DIGEST_MISMATCH));
@@ -160,10 +181,7 @@ impl Participant {
     }
 
     fn waiting_reader(&self) -> Result<Option<WaitingReader>, ErrorBody> {
-        let end = Instant::now() + WAITING_READ_LIMIT;
-        let deadline = crate::call_context::CALL_DEADLINE
-            .try_with(|inbound| end.min(*inbound))
-            .unwrap_or(end);
+        let deadline = deadline(WAITING_READ_LIMIT);
         match self.waiting_source() {
             WaitingSource::Isolated => Ok(None),
             // Startup wires the route before serving moves; until then, retry.
