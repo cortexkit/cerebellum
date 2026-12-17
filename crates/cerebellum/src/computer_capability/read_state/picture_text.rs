@@ -81,6 +81,8 @@ struct RecognitionTimingTest {
     now: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
     admitted: std::sync::Mutex<Vec<String>>,
     submitted_at: std::sync::Mutex<Vec<(Instant, Instant)>>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    published_at: std::sync::Mutex<Vec<Instant>>,
     before_publication: std::sync::Mutex<Option<PublicationPause>>,
 }
 
@@ -372,6 +374,7 @@ pub(in crate::computer_capability) async fn supplement_released_picture(
         #[cfg(test)]
         {
             let pause = recorder
+                .as_ref()
                 .and_then(|recorder| recorder.timing.before_publication.lock().unwrap().take());
             if let Some(PublicationPause { ready, resume }) = pause {
                 let _ = ready.send(());
@@ -380,6 +383,16 @@ pub(in crate::computer_capability) async fn supplement_released_picture(
         }
         if stop.keep_going() {
             set_picture_text(image_id, rows);
+            #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+            if let Some(recorder) = &recorder {
+                let published_at = Instant::now();
+                recorder
+                    .timing
+                    .published_at
+                    .lock()
+                    .unwrap()
+                    .push(published_at);
+            }
         }
     }
 }
@@ -431,6 +444,10 @@ fn read_facts(
 #[cfg(all(test, target_os = "linux"))]
 #[path = "picture_text/tests.rs"]
 mod custody_tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+#[path = "picture_text/native_tests.rs"]
+mod native_tests;
 
 #[cfg(test)]
 mod tests {
