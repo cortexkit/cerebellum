@@ -177,7 +177,7 @@ impl Drop for Scratch {
 }
 
 #[tokio::test]
-async fn format_floor_stays_two_until_the_first_agent_attributed_write() {
+async fn format_floor_stays_two_for_bare_refs_and_raises_on_the_first_exact_write() {
     let scratch = Scratch::new();
     let path = scratch.0.join(FILE_NAME);
     let v2 = br#"{"version":2,"heads":{"legacy":{"person_browser":1}},"runs":{}}"#;
@@ -193,16 +193,24 @@ async fn format_floor_stays_two_until_the_first_agent_attributed_write() {
             ["private-content-marks"]
     };
     assert_eq!(floor(), 2);
+    store
+        .mark_at("bare-ref", Retention::Head, Source::DesktopApp, 1)
+        .await;
+    assert_eq!(floor(), 2);
+
     let mut stamp = crate::private_content_marks_tests::head_stamp("still-legacy", "agent-x");
     stamp.attributes.agent_id = None;
     store
         .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, 1)
         .await;
-    assert_eq!(floor(), 2);
-    assert_eq!(
-        load(&path).unwrap().unwrap().heads["still-legacy"][&Source::DesktopApp].agent(),
-        None
-    );
+    assert_eq!(floor(), 4);
+    let document = load(&path).unwrap().unwrap();
+    assert!(!document.heads.contains_key("still-legacy"));
+    assert!(matches!(
+        document.sessions.heads[&SessionKey::from_stamp(&stamp).unwrap()].marks
+            [&Source::DesktopApp],
+        Mark::Legacy(1)
+    ));
     let stamp = crate::private_content_marks_tests::head_stamp("new", "agent-x");
     let failures = store
         .record_exact(
@@ -214,15 +222,20 @@ async fn format_floor_stays_two_until_the_first_agent_attributed_write() {
         )
         .unwrap();
     assert!(store.write(failures, 2).await);
-    assert_eq!(floor(), 3);
+    assert_eq!(floor(), 4);
+    let document = load(&path).unwrap().unwrap();
+    assert!(!document.heads.contains_key("new"));
+    let mark = &document.sessions.heads[&SessionKey::from_stamp(&stamp).unwrap()].marks
+        [&Source::SignedInSite];
+    assert_eq!((mark.time(), mark.agent()), (2, Some("agent-x")));
     assert_eq!(
-        load(&path).unwrap().unwrap().heads["legacy"][&Source::PersonBrowser].agent(),
+        document.heads["legacy"][&Source::PersonBrowser].agent(),
         None
     );
     store.shut_down_cleanly_at(2);
     let reloaded = Arc::new(PrivateContent::open_at(path, 2));
     assert_eq!(
-        reloaded.export_agent("agent-x"),
+        reloaded.export_agent_at("agent-x", 2),
         BTreeSet::from([Source::SignedInSite, Source::Unattributed])
     );
 }

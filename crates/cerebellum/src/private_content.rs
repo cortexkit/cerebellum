@@ -791,6 +791,11 @@ impl PrivateContent {
             }
         }
         document.version = document.version.max(version);
+        // Select from the snapshot being written. An import can trigger a
+        // retry of pending exact marks, but importing flags alone adds no rows.
+        if !document.sessions.is_empty() {
+            document.version = document.version.max(PRIVATE_CONTENT_FORMAT.version);
+        }
         let bytes = format::write_document(&document)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(io::Error::other("private-content marks exceed size limit"));

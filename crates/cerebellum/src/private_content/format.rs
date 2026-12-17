@@ -30,6 +30,10 @@ pub(super) struct Sessions {
 }
 
 impl Sessions {
+    pub(super) fn is_empty(&self) -> bool {
+        self.heads.is_empty() && self.runs.is_empty()
+    }
+
     pub(super) fn merge(&mut self, other: &Self) {
         for (ours, theirs) in [
             (&mut self.heads, &other.heads),
@@ -365,7 +369,7 @@ impl Serialize for VetoRows<'_> {
 
 pub(super) fn write_document(document: &Document) -> serde_json::Result<Vec<u8>> {
     if document.version < PRIVATE_CONTENT_FORMAT.version {
-        if document.sessions.heads.is_empty() && document.sessions.runs.is_empty() {
+        if document.sessions.is_empty() {
             return serde_json::to_vec(document);
         }
         // Only the bytes project to bare refs. Both the live records and the
