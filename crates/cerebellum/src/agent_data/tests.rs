@@ -11,6 +11,7 @@ mod archive;
 mod carried_streams;
 mod fixture_replay;
 mod floor;
+mod route_matrix;
 mod schema;
 mod serve;
 mod store_matrix;

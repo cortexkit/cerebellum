@@ -48,6 +48,10 @@ pub(in crate::agent_data) mod faults {
         AfterRename,
         Sync,
         FloorRaise,
+        BeforeSnapshotAuthorization,
+        BeforeFinalAuthorization,
+        BeforePublication,
+        AfterPublication,
     }
 
     type Hook = dyn Fn(Point) -> io::Result<()> + Send + Sync;

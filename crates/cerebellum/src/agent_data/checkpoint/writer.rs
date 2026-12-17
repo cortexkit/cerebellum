@@ -112,10 +112,22 @@ impl Participant {
             prepare_file(&path, home.as_deref(), &guard, &document, writes)?;
             match save {
                 Save::PrepareSnapshot => {
+                    #[cfg(test)]
+                    replacement::faults::run(
+                        &path,
+                        replacement::faults::Point::BeforeSnapshotAuthorization,
+                    )
+                    .map_err(unavailable)?;
                     writes.authorize(kind)?;
                     replace_intermediate(&path, &bytes)?;
                 }
                 Save::Final { key, previous_view } => {
+                    #[cfg(test)]
+                    replacement::faults::run(
+                        &path,
+                        replacement::faults::Point::BeforeFinalAuthorization,
+                    )
+                    .map_err(unavailable)?;
                     writes.authorize(kind)?;
                     // Remember the authorized write before entering the
                     // filesystem, including if the blocking worker unwinds.
@@ -229,9 +241,15 @@ fn replace_final(
             }
         }
     }
+    #[cfg(test)]
+    replacement::faults::run(path, replacement::faults::Point::BeforePublication)
+        .expect("publication observation cannot fail");
     if closed {
         marks.publish_activated(Some(document.activated_view()));
     }
+    #[cfg(test)]
+    replacement::faults::run(path, replacement::faults::Point::AfterPublication)
+        .expect("publication observation cannot fail");
     // Outcome authorization remains held until reply selection.
     Ok(())
 }
