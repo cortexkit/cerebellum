@@ -83,10 +83,14 @@ mod launch_facts;
 mod named_pipe;
 #[cfg(windows)]
 mod named_pipe_server;
+#[cfg(windows)]
+mod ocr;
 #[cfg(any(windows, test))]
 mod path_names;
 #[cfg(any(windows, test))]
 mod pe_product;
+#[cfg(all(windows, any(test, feature = "picture-text-fixture")))]
+mod picture_text_fixture;
 #[cfg(windows)]
 mod pointer_facts;
 #[cfg(windows)]
@@ -149,6 +153,8 @@ pub use browser_session_facts::{
     current_local_app_data_path, current_process_session_connection, SessionConnection,
     SESSION_STATE_ACTIVE,
 };
+#[cfg(all(windows, feature = "picture-text-fixture"))]
+pub use capture_facts::picture_text_fixture_wic_jpegs;
 #[cfg(windows)]
 pub use capture_facts::{
     capture_support, first_window_jpeg, per_monitor_v2, set_process_per_monitor_v2,
@@ -196,7 +202,11 @@ pub use named_pipe::{
 #[cfg(windows)]
 pub use named_pipe_server::create_named_pipe_instance;
 #[cfg(windows)]
+pub use ocr::{recognize_picture_text, OcrLine, OcrTextPass, OcrWordRect};
+#[cfg(windows)]
 pub use path_names::read_normalized_path_order;
+#[cfg(all(windows, feature = "picture-text-fixture"))]
+pub use picture_text_fixture::picture_text_fixture_bgra;
 #[cfg(windows)]
 pub use pointer_facts::{
     cursor_position, gui_thread_capture, mouse_wheel_routing, virtual_screen, window_at_point,
