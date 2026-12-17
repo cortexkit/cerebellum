@@ -489,12 +489,12 @@ async fn two_short_carried_pages_share_the_digest_and_inbound_deadline() {
         0,
         Ok(json!({"fromOffset":0,"endOffset":1,"streamEnd":end,"bytes":door::hex(&[first])})),
     );
-    // Every call takes less than its own 15s cap. Including the digest, the
-    // second page takes the total beyond both tested shared deadlines.
-    *door.read_delay.lock().unwrap() = Duration::from_secs(11);
+    // Each call fits its own 15s cap, but the second page arrives after or
+    // exactly at the shared deadline. A ready reply cannot beat that cutoff.
     let receiver = wired(&door, &Entorhinal::settled(), None);
     let request = carried(MOVE_CUT, "move", json!([descriptor]));
-    for inbound_secs in [60, 24] {
+    for (inbound_secs, delay_secs) in [(60, 11), (24, 11), (24, 8)] {
+        *door.read_delay.lock().unwrap() = Duration::from_secs(delay_secs);
         let start = tokio::time::Instant::now();
         let refusal = crate::call_context::CALL_DEADLINE
             .scope(
@@ -949,6 +949,14 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
             good.clone(),
             Some(page(json!({"endOffset":0,"bytes":""}))),
             "unavailable",
+            2,
+        ),
+        // A zero-byte read at the stream's real end is a valid EOF reply,
+        // unlike a stalled read when the door still reports enough data.
+        (
+            good.clone(),
+            Some(page(json!({"endOffset":0,"bytes":"","streamEnd":0}))),
+            "offset_out_of_range",
             2,
         ),
         (

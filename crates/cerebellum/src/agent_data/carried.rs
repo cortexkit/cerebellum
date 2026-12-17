@@ -103,10 +103,14 @@ async fn carried_call(
     if Instant::now() >= deadline {
         return Err(timed_out());
     }
-    tokio::time::timeout_at(deadline, door.call(method, params))
+    let reply = tokio::time::timeout_at(deadline, door.call(method, params))
         .await
-        .map_err(|_| timed_out())?
-        .map_err(|e| door_refusal(stream, e))
+        .map_err(|_| timed_out())?;
+    // A reply and its timeout can become ready on the same poll.
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    reply.map_err(|e| door_refusal(stream, e))
 }
 
 fn check_index(stream: &CarriedStream, reply: &Value) -> Result<(), ErrorBody> {
@@ -136,7 +140,8 @@ fn carried_page(
     let stream_end = reply["streamEnd"].as_u64().ok_or_else(broken)?;
     let next = reply["endOffset"].as_u64().ok_or_else(broken)?;
     if reply["fromOffset"].as_u64() != Some(offset)
-        || next <= offset
+        || next < offset
+        || (next == offset && next != stream_end)
         || next > offset + limit
         || next > stream_end
     {
@@ -160,7 +165,6 @@ impl Participant {
     /// the payload is empty.
     pub(super) async fn read_carried(
         &self,
-        _op: Op,
         agent: &str,
         carried: &Carried,
     ) -> Result<(Option<Item>, Payload), ErrorBody> {

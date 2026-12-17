@@ -216,7 +216,7 @@ impl Participant {
                 } else if let Some(last) = document.last.get(&r.r#ref) {
                     local.is_subset(last)
                 } else if let Some(carried) = carried {
-                    let (_, incoming) = self.read_carried(op, &r.r#ref, carried).await?;
+                    let (_, incoming) = self.read_carried(&r.r#ref, carried).await?;
                     local.is_subset(&incoming.sources)
                 } else {
                     let (_, incoming) = self.download(op, &r.r#ref, id, id).await?;
@@ -353,7 +353,7 @@ impl Participant {
                 let mut payloads = BTreeMap::new();
                 for r in refs.as_slice() {
                     let (item, payload) = match carried {
-                        Some(carried) => self.read_carried(op, &r.r#ref, carried).await?,
+                        Some(carried) => self.read_carried(&r.r#ref, carried).await?,
                         None => self.download(op, &r.r#ref, id, stream_cut).await?,
                     };
                     payloads.insert(r.r#ref.clone(), payload);

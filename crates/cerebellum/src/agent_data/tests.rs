@@ -112,7 +112,7 @@ fn digest_reply(bytes: &[u8]) -> Value {
         // The carried reader compares at end and does not use this state.
         "midstate":{
             "chaining":"6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19",
-            "tail":door::hex(&bytes[bytes.len() / 64 * 64..]),
+            "tail":"",
         },
     })
 }

@@ -2,8 +2,8 @@
 
 use super::{error, unavailable, ErrorBody, RefusalCode};
 use crate::login_capture::vault::BoxFuture;
-use serde::{de, Deserialize};
-use serde_json::{json, Map, Value};
+use cerebellum_ability::package::parse_json_with_unique_members;
+use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
 use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
@@ -98,51 +98,22 @@ impl DaemonDoor {
 }
 
 pub(super) fn decode_result(method: &str, params: &Value, body: &[u8]) -> Result<Value, ErrorBody> {
-    if matches!(
+    // A duplicated member can conceal a conflicting offset or digest if
+    // decoded directly into a JSON value, which keeps only the last value.
+    let plain = matches!(
         (method, params.get("cutId")),
         ("session.digest", _) | ("session.read", None)
-    ) {
-        #[derive(Deserialize)]
-        struct Envelope {
-            #[serde(deserialize_with = "unique_object")]
-            result: Value,
-        }
-        if !body.trim_ascii_start().starts_with(b"{") {
-            return Err(unavailable("invalid door reply envelope"));
-        }
-        return serde_json::from_slice::<Envelope>(body)
-            .map(|reply| reply.result)
-            .map_err(unavailable);
-    }
-    let reply: Value = serde_json::from_slice(body).map_err(unavailable)?;
+    );
+    let mut reply: Value = if plain {
+        parse_json_with_unique_members(body).map_err(|_| unavailable("invalid session reply"))?
+    } else {
+        serde_json::from_slice(body).map_err(unavailable)?
+    };
     reply
-        .get("result")
-        .cloned()
-        .ok_or_else(|| unavailable("door reply has no result"))
-}
-
-/// A duplicated member can conceal a conflicting offset or digest if the
-/// result is decoded directly into a JSON value, which keeps only one value.
-fn unique_object<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
-    struct Object;
-    impl<'de> de::Visitor<'de> for Object {
-        type Value = Value;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a session result object")
-        }
-
-        fn visit_map<A: de::MapAccess<'de>>(self, mut fields: A) -> Result<Value, A::Error> {
-            let mut value = Map::new();
-            while let Some((key, field)) = fields.next_entry::<String, Value>()? {
-                if value.insert(key, field).is_some() {
-                    return Err(de::Error::custom("duplicate member in session result"));
-                }
-            }
-            Ok(Value::Object(value))
-        }
-    }
-    deserializer.deserialize_map(Object)
+        .as_object_mut()
+        .and_then(|object| object.remove("result"))
+        .filter(|result| !plain || result.is_object())
+        .ok_or_else(|| unavailable("door reply has no valid result"))
 }
 
 async fn receive(

@@ -209,7 +209,11 @@ mod tests {
             .unwrap();
             write_frame(&mut stream, &reply).await.unwrap();
         };
-        let (reply, ()) = tokio::join!(route.call(METHOD, json!({"agent_id":"agent-x"})), serve);
+        let (reply, ()) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+            tokio::join!(route.call(METHOD, json!({"agent_id":"agent-x"})), serve)
+        })
+        .await
+        .expect("the loopback waiting check finished");
         assert_eq!(reply, Err(CallError::Transport));
     }
 }
