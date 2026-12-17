@@ -99,14 +99,21 @@ async fn profile_delayed_answer_uptime_capability_is_read_on_the_receiving_route
 
 #[tokio::test]
 async fn malformed_profile_answer_uptime_refuses_timed_grants_but_not_always() {
-    let max_ms = u64::MAX / 1_000_000;
+    // A saturated deadline would still have a whole millisecond left, so the
+    // check for sub-millisecond leases cannot hide an unchecked overflow.
+    let overflow_ms = u64::MAX / 1_000_000 - 1;
     for (case, reading, request_ms, wait_ms) in [
         ("string", Some(json!("25")), 0, 30),
         ("negative", Some(json!(-1)), 0, 30),
         ("fraction", Some(json!(1.5)), 0, 30),
         ("zero", Some(json!(0)), 0, 30),
         ("max", Some(json!(u64::MAX)), 0, 30),
-        ("nanosecond overflow", Some(json!(max_ms)), max_ms - 1, 1),
+        (
+            "nanosecond overflow",
+            Some(json!(overflow_ms)),
+            overflow_ms - 1,
+            1,
+        ),
         ("missing", None, 0, 30),
     ] {
         for choice in [SiteThirtyMinutes, OriginAlways] {
@@ -204,14 +211,10 @@ async fn profile_acceptance_can_equal_either_clock_bound_but_not_exceed_arrival(
     for (acceptance, granted) in [(MINUTE, true), (arrival, true), (arrival + TICK, false)] {
         let fixture = filed(SiteThirtyMinutes).await;
         fixture.advance_ms(2 * TICK);
-        fixture
-            .feed(vec![accepted(
-                "ahead",
-                SiteThirtyMinutes,
-                ASKED + TICK,
-                acceptance,
-            )])
-            .await;
+        let record = accepted("ahead", SiteThirtyMinutes, ASKED + TICK, acceptance);
+        // Settle a tick after arrival so the late acceptance would give a
+        // 30-minute lease, not one the store would reject as too long.
+        feed_with_settlement_delay(&fixture, record, TICK).await;
         assert_eq!(reads_first(&fixture), granted, "acceptance {acceptance}");
         assert_eq!(fixture.rows().len(), usize::from(granted));
         if !granted {
@@ -269,6 +272,11 @@ async fn after_a_clock_setback_an_expired_profile_grant_cannot_block_new_answers
     fixture.uptime.set_ms(MINUTE);
     fixture
         .file("ahead", &[SITE], Browse, &[SiteThirtyMinutes])
+        .await;
+    // An overlapping unanswered offer keeps the receipt for "ahead" alive
+    // after its answer settles and its lease expires.
+    fixture
+        .file("overlapping", &[SITE], Edit, &[SiteThirtyMinutes])
         .await;
     fixture.advance_ms(MINUTE);
     let accepted_before_setback = accepted("ahead", SiteThirtyMinutes, ASKED + MINUTE, 2 * MINUTE);
@@ -402,6 +410,33 @@ async fn an_always_answer_stamped_in_the_future_still_grants_nothing() {
     assert!(!reads_first(&fixture));
 }
 
+/// Deliver the answer on the first page, then advance both clocks while the
+/// drain is waiting for the last page, before it can apply the answer.
+async fn feed_with_settlement_delay(fixture: &Fixture, record: Value, delay_ms: u64) {
+    let (called, started) = tokio::sync::oneshot::channel();
+    let (send_page, page) = tokio::sync::oneshot::channel();
+    fixture
+        .service
+        .then(
+            "consent.answers",
+            Reply::Result(json!({"records":[record],"cursor":3,"continuation":1})),
+        )
+        .then(
+            "consent.answers",
+            Reply::Controlled {
+                called,
+                reply: page,
+            },
+        )
+        .then("consent.ack", Reply::Result(json!({"cursor":3})));
+    let second_page = async {
+        started.await.unwrap();
+        fixture.advance_ms(delay_ms);
+        send_page.send(json!({"records":[],"cursor":3})).unwrap();
+    };
+    tokio::join!(fixture.call("test.drain", json!({})), second_page);
+}
+
 /// The arrival bound is read when the feed page carrying the answer arrives,
 /// not when the answer is applied after the rest of the walk. An acceptance
 /// reported after that page arrived is refused even though it precedes the
@@ -419,30 +454,7 @@ async fn an_acceptance_after_its_feed_page_arrived_is_refused() {
             ASKED + MINUTE,
             arrival + delay_after_arrival,
         );
-        let (called, started) = tokio::sync::oneshot::channel();
-        let (send_page, page) = tokio::sync::oneshot::channel();
-        fixture
-            .service
-            .then(
-                "consent.answers",
-                Reply::Result(json!({"records":[record],"cursor":3,"continuation":1})),
-            )
-            .then(
-                "consent.answers",
-                Reply::Controlled {
-                    called,
-                    reply: page,
-                },
-            )
-            .then("consent.ack", Reply::Result(json!({"cursor":3})));
-        let second_page = async {
-            started.await.unwrap();
-            // A minute passes before the rest of the walk arrives and the
-            // answer is applied.
-            fixture.advance_ms(MINUTE);
-            send_page.send(json!({"records":[],"cursor":3})).unwrap();
-        };
-        tokio::join!(fixture.call("test.drain", json!({})), second_page);
+        feed_with_settlement_delay(&fixture, record, MINUTE).await;
         let case = format!("accepted {delay_after_arrival} ms after arrival");
         assert_eq!(reads_first(&fixture), granted, "{case}");
         assert_eq!(fixture.rows().len(), usize::from(granted), "{case}");
