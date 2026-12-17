@@ -133,15 +133,14 @@ impl Participant {
             {
                 return Err(invalid(stream, reason::OFFSET_OUT_OF_RANGE));
             }
-            let chunk = reply["bytes"]
+            // Two hex digits per requested byte: a page of any other length
+            // is refused before it is decoded, so an oversized reply never
+            // gets a decoded copy.
+            let text = reply["bytes"]
                 .as_str()
-                .ok_or_else(|| invalid(stream, reason::OFFSET_OUT_OF_RANGE))
-                .and_then(|text| {
-                    door::unhex(text).map_err(|_| invalid(stream, reason::DIGEST_MISMATCH))
-                })?;
-            if chunk.len() as u64 != limit {
-                return Err(invalid(stream, reason::OFFSET_OUT_OF_RANGE));
-            }
+                .filter(|text| text.len() as u64 == 2 * limit)
+                .ok_or_else(|| invalid(stream, reason::OFFSET_OUT_OF_RANGE))?;
+            let chunk = door::unhex(text).map_err(|_| invalid(stream, reason::DIGEST_MISMATCH))?;
             bytes.extend(chunk);
         }
         if door::hex(&Sha256::digest(&bytes)) != stream.digest {
@@ -188,7 +187,8 @@ impl Participant {
         for r in refs.as_slice() {
             match reader.read(&r.r#ref).await {
                 Ok(Waiting::NotWaiting) => {}
-                Err(Unread::Deadline | Unread::Route) => {
+                // Retried: the answer may come once the store or route is up.
+                Err(Unread::Deadline | Unread::Route | Unread::StoreUnavailable) => {
                     return Err(unavailable("agent.waiting_for could not be read"))
                 }
                 // A refused or unreadable answer counts as waiting.
@@ -206,6 +206,11 @@ impl Participant {
 
     /// A late import or its activate goes ahead only while Entorhinal records
     /// exactly this cut as waiting for the agent. Other kinds need no check.
+    ///
+    /// Only a well-formed answer refuses `not_waiting`: `waiting: false`, or
+    /// `waiting: true` naming another cut. A read that gives no such answer
+    /// (refused, malformed, about another agent, timed out, or with no route
+    /// to ask) refuses `unavailable`, which the driver retries.
     pub(super) async fn require_late_cut(
         &self,
         carried: &Carried,
@@ -220,16 +225,21 @@ impl Participant {
                 "the cut is not waiting for this agent's flags",
             )
         };
-        // No Entorhinal can have recorded a waiting cut for an isolated participant.
+        let unread = || unavailable("agent.waiting_for gave no answer for this agent");
+        // An isolated participant has no route to ask.
         let Some(mut reader) = self.waiting_reader()? else {
-            return Err(not_waiting());
+            return Err(unread());
         };
         match reader.read(&carried.agent_id).await {
             Ok(Waiting::Pending { cut_id, .. }) if cut_id == cut => Ok(()),
-            Err(Unread::Deadline | Unread::Route) => {
-                Err(unavailable("agent.waiting_for could not be read"))
-            }
-            _ => Err(not_waiting()),
+            Ok(Waiting::Pending { .. }) => Err(not_waiting()),
+            Ok(Waiting::NotWaiting) => Err(not_waiting()),
+            Err(Unread::Deadline) => Err(unread()),
+            Err(Unread::Route) => Err(unread()),
+            Err(Unread::StoreUnavailable) => Err(unread()),
+            Err(Unread::Refused) => Err(unread()),
+            Err(Unread::OtherAgent) => Err(unread()),
+            Err(Unread::Malformed) => Err(unread()),
         }
     }
 }

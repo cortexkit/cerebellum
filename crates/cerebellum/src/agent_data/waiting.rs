@@ -18,6 +18,8 @@ use std::sync::Arc;
 use tokio::time::{timeout_at, Instant};
 
 pub(crate) const METHOD: &str = "agent.waiting_for";
+/// The refusal Entorhinal sends while its waiting table can't be read.
+const STORE_UNAVAILABLE: &str = "store_unavailable";
 
 /// Where a participant learns whether a move is still arriving.
 #[derive(Clone)]
@@ -57,6 +59,9 @@ pub(crate) enum Unread {
     /// Entorhinal refused the call, for example because it does not know the
     /// method or does not admit this caller.
     Refused,
+    /// Entorhinal answered `store_unavailable`: its waiting table can't be
+    /// read yet, as right after it starts. Retrying later can succeed.
+    StoreUnavailable,
     /// The answer named a different agent.
     OtherAgent,
     /// The answer was not one of the two shapes read here, or contradicted
@@ -133,6 +138,9 @@ impl WaitingReader {
             Ok(Err(CallError::Transport)) => {
                 self.route = None;
                 return Err(Unread::Route);
+            }
+            Ok(Err(CallError::Refused(code, _))) if code == STORE_UNAVAILABLE => {
+                return Err(Unread::StoreUnavailable)
             }
             Ok(Err(CallError::Refused(..))) => return Err(Unread::Refused),
             Ok(Ok(reply)) => reply,

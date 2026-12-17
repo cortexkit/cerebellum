@@ -20,8 +20,8 @@ const LATE_CUT: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const MOVE_CUT: &str = "ffffffffffffffffffffffffffffffff";
 const OTHER_AGENT: &str = "agent-y";
 
-/// A synthetic Entorhinal route answering `agent.waiting_for`. The answer's
-/// `agent_id` is replaced by the agent asked about.
+/// A synthetic Entorhinal route answering `agent.waiting_for`. An answer
+/// without `agent_id` gets the agent asked about.
 struct Entorhinal {
     answer: Arc<Mutex<Result<Value, CallError>>>,
     asked: Arc<Mutex<Vec<(String, Value)>>>,
@@ -90,7 +90,9 @@ impl CatalogReadRoute for EntorhinalRoute {
             .push((method.to_owned(), params.clone()));
         let mut reply = self.answer.lock().unwrap().clone();
         if let Ok(Value::Object(fields)) = &mut reply {
-            fields.insert("agent_id".into(), params["agent_id"].clone());
+            fields
+                .entry("agent_id")
+                .or_insert_with(|| params["agent_id"].clone());
         }
         Box::pin(async move { reply })
     }
@@ -439,8 +441,9 @@ async fn an_empty_carried_set_reads_nothing_and_still_records_the_cut() {
 }
 
 /// A late import goes ahead only while Entorhinal names exactly its cut as
-/// waiting, and checks again before activate. A refusal reads no stream and
-/// changes nothing; a route that can't be reached is retried.
+/// waiting, and checks again before activate. Only a well-formed answer that
+/// the cut isn't waiting refuses not_waiting; every read that gives no such
+/// answer is retried. A refusal reads no stream and changes nothing.
 #[tokio::test]
 async fn a_late_import_and_its_activate_need_the_waiting_cut() {
     let scratch = Scratch::new();
@@ -450,50 +453,91 @@ async fn a_late_import_and_its_activate_need_the_waiting_cut() {
     let entorhinal = Entorhinal::waiting_for(MOVE_CUT);
     let mut receiver = wired(&door, &entorhinal, Some(&path));
     let request = carried(LATE_CUT, "late", json!([descriptor]));
+    let answers = || {
+        [
+            (Ok(pending(MOVE_CUT)), RefusalCode::NotWaiting),
+            (
+                Ok(json!({"agent_id":AGENT,"waiting":false})),
+                RefusalCode::NotWaiting,
+            ),
+            (
+                Err(CallError::Refused("caller_forbidden".into(), None)),
+                RefusalCode::Unavailable,
+            ),
+            (
+                Err(CallError::Refused("store_unavailable".into(), None)),
+                RefusalCode::Unavailable,
+            ),
+            (Err(CallError::Transport), RefusalCode::Unavailable),
+            // About another agent.
+            (
+                Ok(json!({"agent_id":OTHER_AGENT,"waiting":true,"cut_id":LATE_CUT})),
+                RefusalCode::Unavailable,
+            ),
+            // Malformed: waiting with no cut, an extra member, not an object.
+            (
+                Ok(json!({"agent_id":AGENT,"waiting":true})),
+                RefusalCode::Unavailable,
+            ),
+            (
+                Ok(json!({"agent_id":AGENT,"waiting":true,"cut_id":LATE_CUT,"extra":1})),
+                RefusalCode::Unavailable,
+            ),
+            (Ok(json!("waiting")), RefusalCode::Unavailable),
+        ]
+    };
 
-    for (answer, code) in [
-        (Ok(pending(MOVE_CUT)), RefusalCode::NotWaiting),
-        (
-            Ok(json!({"agent_id":AGENT,"waiting":false})),
-            RefusalCode::NotWaiting,
-        ),
-        (
-            Err(CallError::Refused("caller_forbidden".into(), None)),
-            RefusalCode::NotWaiting,
-        ),
-        (Err(CallError::Transport), RefusalCode::Unavailable),
-    ] {
-        entorhinal.set(answer);
+    for (answer, code) in answers() {
+        entorhinal.set(answer.clone());
         let refusal = refused(&receiver, "agent_data.import", request.clone()).await;
-        assert_eq!(refusal.code, code);
+        assert_eq!(refusal.code, code, "{answer:?}");
         assert!(door_calls(&door).is_empty());
         assert!(flags(&receiver).is_empty());
         assert!(!path.exists(), "a refused import saves nothing");
     }
-
+    // A route that can't be opened, and participants with no route to ask.
     entorhinal.set(Ok(pending(LATE_CUT)));
+    entorhinal.unreachable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        refused(&receiver, "agent_data.import", request.clone())
+            .await
+            .code,
+        RefusalCode::Unavailable
+    );
+    entorhinal.unreachable.store(false, Ordering::SeqCst);
+    for participant in [Participant::in_memory(), Participant::unwired_for_test()] {
+        let mut planes = planes(&door);
+        planes.agent_data = Arc::new(participant);
+        planes.agent_data.set_door(door.clone());
+        assert_eq!(
+            refused(&planes, "agent_data.import", request.clone())
+                .await
+                .code,
+            RefusalCode::Unavailable
+        );
+    }
+    assert!(door_calls(&door).is_empty());
+
     let imported = call(&receiver, "agent_data.import", request.clone()).await;
     assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
     assert_eq!(door_calls(&door).len(), 1);
     let asked = entorhinal.asked();
-    assert_eq!(asked.len(), 5);
+    assert_eq!(asked.len(), answers().len() + 1);
     assert!(asked
         .iter()
         .all(|call| *call == ("agent.waiting_for".into(), json!({"agent_id":AGENT}))));
 
-    // The waiting row moved on before activate: refused, nothing changes,
+    // The same answers before activate, after a restart: nothing changes,
     // and activate succeeds once the row names this cut again.
-    entorhinal.set(Ok(json!({"agent_id":AGENT,"waiting":false})));
     let saved = std::fs::read(&path).unwrap();
     reopen(&mut receiver, &door, &entorhinal, &path);
-    assert_eq!(
-        refused(&receiver, "agent_data.activate", request.clone())
-            .await
-            .code,
-        RefusalCode::NotWaiting
-    );
-    assert_eq!(status(&receiver, LATE_CUT).await, "imported");
-    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    for (answer, code) in answers() {
+        entorhinal.set(answer.clone());
+        let refusal = refused(&receiver, "agent_data.activate", request.clone()).await;
+        assert_eq!(refusal.code, code, "{answer:?}");
+        assert_eq!(status(&receiver, LATE_CUT).await, "imported");
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
     entorhinal.set(Ok(pending(LATE_CUT)));
     assert_eq!(
         call(&receiver, "agent_data.activate", request.clone()).await,
@@ -626,7 +670,7 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
         ),
         (
             good.clone(),
-            Some(page(json!({"bytes":"zz"}))),
+            Some(page(json!({"bytes":"zz".repeat(end as usize)}))),
             "digest_mismatch",
             1,
         ),
@@ -634,6 +678,28 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
             good.clone(),
             Some(page(json!({"bytes":"00".repeat(end as usize)}))),
             "digest_mismatch",
+            1,
+        ),
+        // Pages longer than requested are refused by their length before
+        // decoding: decoding this invalid hex would report digest_mismatch.
+        (
+            good.clone(),
+            Some(page(json!({"bytes":"zz".repeat(end as usize + 1)}))),
+            "offset_out_of_range",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(json!({"bytes":"zz".repeat(4 * 1024 * 1024)}))),
+            "offset_out_of_range",
+            1,
+        ),
+        (
+            good.clone(),
+            Some(page(
+                json!({"bytes":format!("{}00", door::hex(&door.streams.lock().unwrap()[session.as_str().unwrap()]))}),
+            )),
+            "offset_out_of_range",
             1,
         ),
         (unreadable, None, "incompatible_version", 1),
@@ -911,7 +977,7 @@ async fn a_source_refuses_to_export_flags_while_its_agent_is_waiting() {
     entorhinal.unreachable.store(false, Ordering::SeqCst);
 
     // Two agents share one route and one deadline.
-    entorhinal.set(Ok(json!({"agent_id":AGENT,"waiting":false})));
+    entorhinal.set(Ok(json!({"waiting":false})));
     let opens = entorhinal.opens.load(Ordering::SeqCst);
     let asked = entorhinal.asked().len();
     let two = json!({"refs":[{"ref_kind":"agent","ref":AGENT},{"ref_kind":"agent","ref":OTHER_AGENT}],"cutId":CUT});
@@ -960,4 +1026,86 @@ async fn a_source_refuses_to_export_flags_while_its_agent_is_waiting() {
         RefusalCode::Unavailable
     );
     assert!(door_calls(&door).is_empty());
+}
+
+/// Entorhinal answers `store_unavailable` while its waiting table can't be
+/// read, as right after it starts. That is no answer about waiting: every
+/// operation that asks refuses `unavailable`, which the driver retries,
+/// changes nothing, and succeeds on retry once the table can be read.
+#[tokio::test]
+async fn a_waiting_store_that_is_not_ready_yet_is_retried_on_every_operation() {
+    let store_unavailable = || Err(CallError::Refused("store_unavailable".into(), None));
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let entorhinal = Entorhinal::answering(store_unavailable());
+    let receiver = wired(&door, &entorhinal, Some(&path));
+    let request = carried(LATE_CUT, "late", json!([descriptor]));
+
+    // A late import: nothing read, flagged or saved until the store answers.
+    assert_eq!(
+        refused(&receiver, "agent_data.import", request.clone())
+            .await
+            .code,
+        RefusalCode::Unavailable
+    );
+    assert!(door_calls(&door).is_empty());
+    assert!(flags(&receiver).is_empty());
+    assert!(!path.exists());
+    entorhinal.set(Ok(pending(LATE_CUT)));
+    call(&receiver, "agent_data.import", request.clone()).await;
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
+    door_calls(&door);
+
+    // Its activate, after the import was recorded.
+    entorhinal.set(store_unavailable());
+    let saved = std::fs::read(&path).unwrap();
+    assert_eq!(
+        refused(&receiver, "agent_data.activate", request.clone())
+            .await
+            .code,
+        RefusalCode::Unavailable
+    );
+    assert_eq!(status(&receiver, LATE_CUT).await, "imported");
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    entorhinal.set(Ok(pending(LATE_CUT)));
+    assert_eq!(
+        call(&receiver, "agent_data.activate", request).await,
+        json!({})
+    );
+    assert!(door_calls(&door).is_empty());
+    assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
+
+    // Prepare and export on a source: no snapshot, upload or save.
+    let source_path = scratch.0.join("source-cuts.json");
+    let source = wired(&door, &entorhinal, Some(&source_path));
+    assert!(
+        source
+            .private_content
+            .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+            .await
+    );
+    entorhinal.set(store_unavailable());
+    assert_eq!(
+        refused(&source, "agent_data.prepare", params()).await.code,
+        RefusalCode::Unavailable
+    );
+    assert!(door_calls(&door).is_empty());
+    assert!(!source_path.exists());
+    entorhinal.set(Ok(json!({"agent_id":AGENT,"waiting":false})));
+    call(&source, "agent_data.prepare", params()).await;
+    door_calls(&door);
+    entorhinal.set(store_unavailable());
+    let saved = std::fs::read(&source_path).unwrap();
+    assert_eq!(
+        refused(&source, "agent_data.export", params()).await.code,
+        RefusalCode::Unavailable
+    );
+    assert!(door_calls(&door).is_empty());
+    assert_eq!(std::fs::read(&source_path).unwrap(), saved);
+    assert_eq!(status(&source, CUT).await, "prepared");
+    entorhinal.set(Ok(json!({"agent_id":AGENT,"waiting":false})));
+    call(&source, "agent_data.export", params()).await;
+    assert_eq!(status(&source, CUT).await, "exported");
 }
