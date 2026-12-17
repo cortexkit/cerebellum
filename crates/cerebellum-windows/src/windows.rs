@@ -11,7 +11,10 @@ use windows_sys::Win32::{
     },
     Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
     Storage::FileSystem::SYNCHRONIZE,
-    System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
+    System::RemoteDesktop::{
+        ProcessIdToSessionId, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+        WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE,
+    },
     System::Threading::{
         GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     },
@@ -342,6 +345,53 @@ pub fn current_session_provenance() -> SessionProvenance {
     // SAFETY: no arguments and no pointers; returns a session id or a sentinel.
     let console_session_id = unsafe { WTSGetActiveConsoleSessionId() };
     crate::session::classify(session_id, console_session_id)
+}
+
+/// Read the raw level-1 WTS session flag for a session on this machine.
+pub fn session_lock_flag(session_id: u32) -> Option<i32> {
+    struct WtsBuffer(windows_sys::core::PWSTR);
+
+    impl Drop for WtsBuffer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: WTS supplied the allocation in the output below.
+                unsafe { WTSFreeMemory(self.0.cast()) };
+            }
+        }
+    }
+
+    let mut buffer = WtsBuffer(std::ptr::null_mut());
+    let mut bytes = 0;
+    // SAFETY: Both outputs are writable and the server handle selects this machine.
+    let success = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            WTSSessionInfoEx,
+            &mut buffer.0,
+            &mut bytes,
+        )
+    };
+    if success == 0 || buffer.0.is_null() || (bytes as usize) < mem::size_of::<WTSINFOEXW>() {
+        return None;
+    }
+    let info = buffer.0.cast::<WTSINFOEXW>();
+    // SAFETY: The live buffer is large enough for both fields. Read them
+    // without assuming alignment, and access the union only at level 1.
+    unsafe {
+        if (&raw const (*info).Level).read_unaligned() != 1 {
+            return None;
+        }
+        Some((&raw const (*info).Data.WTSInfoExLevel1.SessionFlags).read_unaligned())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reads_current_session_lock_flag_without_panicking() {
+    // The test runner may not have an interactive desktop, so an unavailable
+    // reading is also valid.
+    let _ = session_lock_flag(windows_sys::Win32::System::RemoteDesktop::WTS_CURRENT_SESSION);
 }
 
 use crate::window_list::{

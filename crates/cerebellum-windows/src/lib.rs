@@ -233,8 +233,8 @@ pub use window_state_facts::{
 #[cfg(target_os = "windows")]
 pub use windows::{
     current_session_provenance, enumerate_top_level_windows, enumerated_window_visibility,
-    process_start_time, retain_process_handle, retain_process_handle_for_image, ProcessHandleError,
-    ProcessStartTime, RetainedProcessHandle, WindowVisibility,
+    process_start_time, retain_process_handle, retain_process_handle_for_image, session_lock_flag,
+    ProcessHandleError, ProcessStartTime, RetainedProcessHandle, WindowVisibility,
 };
 
 // Pure data, so it is reachable wherever the readers that carry it are.
