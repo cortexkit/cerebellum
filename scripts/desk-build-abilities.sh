@@ -72,6 +72,13 @@ build_sign_place() (
   cargo build "${cargo_args[@]}" -p cerebellum-ability-pim --features desk-probe --bin "$pim"
   cargo build "${cargo_args[@]}" -p cerebellum-ability-fda --features desk-probe --bin "$fda"
 
+  # A shared native dependency can pull desktop frameworks into the readers
+  # even when their Cargo trees are unchanged. Check both before signing any.
+  local helper
+  for helper in "$pim" "$fda"; do
+    ./scripts/release/check-helper-image.sh --unsigned "$build_dir/$helper" "${helper##*-}" || return 1
+  done
+
   # Match stage.sh's signing identity, but not the module's identifier: the
   # staged and installed helpers accept only ck-cerebellum, so they refuse
   # this driver. Only the helpers access protected data.
@@ -81,6 +88,9 @@ build_sign_place() (
   codesign "${sign_args[@]}" --identifier "$pim" \
     --entitlements crates/cerebellum-ability-pim/entitlements.plist "$build_dir/$pim"
   codesign "${sign_args[@]}" --identifier "$fda" "$build_dir/$fda"
+  for helper in "$pim" "$fda"; do
+    ./scripts/release/check-helper-image.sh "$build_dir/$helper" "${helper##*-}" || return 1
+  done
 
   mkdir -p -- "$desk_root"
   mkdir -m 700 -- "$desk_dir"

@@ -65,6 +65,15 @@ sign fda
 build pim "$pim_info" pim-iconv -C 'link-arg=-Wl,-needed-liconv'
 refuses 'PIM with unused libiconv' '+/usr/lib/libiconv.2.dylib' --unsigned "$scratch/pim-iconv" pim
 
+# Only browser setup needs to query the user at the console.
+for role in pim fda; do
+  build "$role" "$root/crates/cerebellum-ability-$role/Info.plist" "$role-console" \
+    -C 'link-arg=-Wl,-needed_framework,SystemConfiguration'
+  refuses "$role with the console framework" \
+    '+/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration' \
+    --unsigned "$scratch/$role-console" "$role"
+done
+
 # Reject earlier wording for each permission, including the version that
 # mentioned contact groups but omitted accounts.
 for key in NSCalendarsFullAccessUsageDescription NSRemindersFullAccessUsageDescription NSContactsUsageDescription; do

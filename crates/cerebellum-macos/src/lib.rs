@@ -66,6 +66,8 @@ pub use applications::{
 };
 #[cfg(target_os = "macos")]
 mod code_signing;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod console;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod event_tap;
 #[cfg(target_os = "macos")]
@@ -280,6 +282,8 @@ pub use code_signing::{
     code_satisfies_requirement_blocking, code_signing_identity, current_process_leaf_sha1,
     BundleCodeReading, CodeSigningError, CodeSigningIdentity, RequirementCheck,
 };
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub use console::{console_user_id, effective_user_id};
 #[cfg(target_os = "macos")]
 pub use directory_identity::{directory_identity, DirectoryIdentity, DirectoryIdentityError};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
@@ -323,7 +327,7 @@ pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 #[cfg(target_os = "macos")]
 pub use network_sandbox::{apply_helper_sandbox, HelperSandbox};
 #[cfg(target_os = "macos")]
-pub use passwd::{console_user_id, effective_user_id, home as user_home_for_uid};
+pub use passwd::home as user_home_for_uid;
 #[cfg(target_os = "macos")]
 pub use peer_attestation::{
     local_socket_peer_audit_token, local_socket_peer_pid, parent_peer_satisfies_requirement,
