@@ -9,6 +9,24 @@ use test_support::HANG_GUARD;
 
 const FIXTURE_AGENT: &str = "fixture-agent";
 const DAY: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const EMPTY_V4_MARKS: &str = r#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#;
+pub(crate) const FRESH_AND_V4: [Option<&str>; 2] = [None, Some(EMPTY_V4_MARKS)];
+
+pub(crate) fn store_cases<T: Copy>(
+    cases: impl IntoIterator<Item = T>,
+) -> impl Iterator<Item = (Option<&'static str>, T)> {
+    cases.into_iter().flat_map(|case| {
+        [
+            None,
+            Some(r#"{"version":1,"scopes":{}}"#),
+            Some(r#"{"version":2,"heads":{},"runs":{}}"#),
+            Some(r#"{"version":3,"heads":{},"runs":{}}"#),
+            Some(EMPTY_V4_MARKS),
+        ]
+        .into_iter()
+        .map(move |seed| (seed, case))
+    })
+}
 
 #[path = "private_content_recorder.rs"]
 mod recorder;
@@ -739,7 +757,17 @@ async fn content_free_refusals_do_not_mark_a_known_live_scope() {
 /// marks all its runs.
 #[tokio::test]
 async fn run_marks_reach_their_head_and_its_other_runs() {
-    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let scratch = Scratch::new();
+    for scratch in [None, Some(&scratch)] {
+        check_sibling_inheritance(scratch).await;
+    }
+}
+
+async fn check_sibling_inheritance(scratch: Option<&Scratch>) {
+    let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    if let Some(scratch) = scratch {
+        planes.private_content = Arc::new(durable_store(scratch.path()));
+    }
     let first = run(&planes, "run-one", 2);
     let second = run(&planes, "run-two", 3);
     let head = first.codemode_head.as_ref().unwrap().scope.as_ref();
@@ -752,6 +780,10 @@ async fn run_marks_reach_their_head_and_its_other_runs() {
         json!({"state_text":"run app"}),
     )
     .await;
+    assert_eq!(
+        query(&planes, "head").await["sources"],
+        json!(["desktop_app"])
+    );
     assert_eq!(
         query_scopes(&planes, first_stamp, head).await["sources"],
         json!(["desktop_app"])
@@ -784,23 +816,36 @@ async fn run_marks_reach_their_head_and_its_other_runs() {
     assert!(document.0.contains(&"head".to_owned()), "{document:?}");
     assert!(document.1.contains(&"run-one".to_owned()), "{document:?}");
     assert!(!document.1.contains(&"run-two".to_owned()), "{document:?}");
+    if let Some(scratch) = scratch {
+        planes.private_content.wait_for_writer().await;
+        let disk = scratch.document();
+        assert_eq!(disk["version"], 4);
+        assert_eq!(disk["runs"], json!({}));
+        let refs: Vec<_> = disk["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["ref"].as_str().unwrap())
+            .collect();
+        assert_eq!(refs, ["head", "run-one"]);
+    }
 }
 
 /// A supervisor-verified link lets a routeless run's marks reach its head,
 /// and the head's other runs inherit those marks.
 #[tokio::test]
 async fn a_routeless_run_marks_its_verified_parent() {
-    for exact in [false, true] {
+    for (exact, seed) in [(false, None), (true, None), (true, Some(EMPTY_V4_MARKS))] {
         let scratch = Scratch::new();
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
         let head = head_stamp("named-head", FIXTURE_AGENT);
         let child = program_stamp("routeless-run", FIXTURE_AGENT, &head);
         let sibling = program_stamp("sibling-run", FIXTURE_AGENT, &head);
         let now = wall_clock_ms();
-        if exact {
-            scratch.seed_v4();
-        } else {
+        if !exact {
             std::fs::write(scratch.path(), json!({"version":3,"heads":{},"runs":{"routeless-run":{"desktop_app":{"at_ms":now,"agent_id":FIXTURE_AGENT}}}}).to_string()).unwrap();
+        } else if let Some(seed) = seed {
+            std::fs::write(scratch.path(), seed).unwrap();
         }
         planes.private_content = Arc::new(durable_store(scratch.path()));
         if exact {
@@ -808,6 +853,12 @@ async fn a_routeless_run_marks_its_verified_parent() {
                 .private_content
                 .mark_exact_at(&child, Retention::Run, Source::DesktopApp, now)
                 .await;
+            let before = scratch.document();
+            assert_eq!(before["version"], 4);
+            let sessions = before["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), 1, "no head write before the paired query");
+            assert_eq!(sessions[0]["ref"], "routeless-run");
+            assert_eq!(sessions[0]["retention"], "run");
         }
         let expected = if exact {
             json!(["desktop_app"])
@@ -838,6 +889,8 @@ async fn a_routeless_run_marks_its_verified_parent() {
         if exact {
             assert_eq!(parent["marks"]["desktop_app"]["agent_id"], FIXTURE_AGENT);
             assert_eq!(parent["vetoes"], json!([]));
+            assert_eq!(document["runs"], json!({}));
+            assert_eq!(document["sessions"].as_array().unwrap().len(), 2);
         } else {
             assert_eq!(parent["marks"], json!({}));
             assert_eq!(parent["vetoes"].as_array().unwrap().len(), 1);
@@ -939,7 +992,7 @@ async fn linked_parent_marks_a_run_without_a_cerebellum_route() {
 
 #[tokio::test]
 async fn an_omitted_or_substituted_linked_parent_cannot_receive_marks() {
-    for exact in [false, true] {
+    for (exact, seed) in [(false, None), (true, None), (true, Some(EMPTY_V4_MARKS))] {
         let scratch = Scratch::new();
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
         let head = head_stamp("actual-head", FIXTURE_AGENT);
@@ -948,10 +1001,10 @@ async fn an_omitted_or_substituted_linked_parent_cannot_receive_marks() {
         let child_tuple = exact_scope(&child);
         let substitute_tuple = exact_scope(&substitute);
         let now = wall_clock_ms();
-        if exact {
-            scratch.seed_v4();
-        } else {
+        if !exact {
             std::fs::write(scratch.path(), json!({"version":2,"heads":{"substitute-head":{"signed_in_site":now}},"runs":{"routeless-run":{"desktop_app":now}}}).to_string()).unwrap();
+        } else if let Some(seed) = seed {
+            std::fs::write(scratch.path(), seed).unwrap();
         }
         planes.private_content = Arc::new(durable_store(scratch.path()));
         if exact {
@@ -1078,11 +1131,7 @@ impl Scratch {
     }
 
     fn seed_v4(&self) {
-        std::fs::write(
-            self.path(),
-            br#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#,
-        )
-        .unwrap();
+        std::fs::write(self.path(), EMPTY_V4_MARKS).unwrap();
     }
 
     fn document(&self) -> Value {
@@ -1626,11 +1675,9 @@ async fn a_corrupt_store_is_never_written_over_and_stays_marked() {
 /// mark it held: the retry merges before writing.
 #[tokio::test]
 async fn a_store_readable_on_retry_keeps_its_marks() {
-    for recovered_version in [3, 4] {
+    for (recovered_version, seed) in [(3, None), (4, None), (4, Some(EMPTY_V4_MARKS))] {
         let scratch = Scratch::new();
-        if recovered_version == 4 {
-            scratch.seed_v4();
-        } else {
+        if recovered_version == 3 {
             std::fs::write(
                 scratch.path(),
                 json!({"version":3,"heads":{"earlier":{"person_browser":{
@@ -1639,6 +1686,8 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
                 .to_string(),
             )
             .unwrap();
+        } else if let Some(seed) = seed {
+            std::fs::write(scratch.path(), seed).unwrap();
         }
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
         planes.private_content = Arc::new(durable_store(scratch.path()));
@@ -1693,6 +1742,10 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
         let document = scratch.document();
         assert_eq!(document["version"], 4);
         assert_eq!(document["heads"], recovered["heads"]);
+        if recovered_version == 4 {
+            assert_eq!(document["sessions"][0], recovered["sessions"][0]);
+            assert_eq!(document["sessions"][0]["ref"], "earlier");
+        }
         let later = document["sessions"].as_array().unwrap().last().unwrap();
         assert_eq!(later["owner"], "prefrontal");
         assert_eq!(later["ref"], "later");
