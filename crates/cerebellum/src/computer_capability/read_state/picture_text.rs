@@ -72,6 +72,22 @@ pub(crate) struct PictureTextTestRecorder {
     pub(crate) submitted: AtomicUsize,
     pub(crate) captures: AtomicUsize,
     pub(crate) observe: Option<Box<ObserveFacts>>,
+    timing: RecognitionTimingTest,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct RecognitionTimingTest {
+    now: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+    admitted: std::sync::Mutex<Vec<String>>,
+    submitted_at: std::sync::Mutex<Vec<(Instant, Instant)>>,
+    before_publication: std::sync::Mutex<Option<PublicationPause>>,
+}
+
+#[cfg(test)]
+struct PublicationPause {
+    ready: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 pub(super) fn route_allows_picture_text(
@@ -207,13 +223,20 @@ struct StopContext {
     cancel: CancelHandle,
     deadline: Instant,
     latch: Arc<AtomicBool>,
+    #[cfg(test)]
+    now: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
 
 impl StopContext {
     fn keep_going(&self) -> bool {
-        !self.latch.load(Ordering::Acquire)
-            && Instant::now() < self.deadline
-            && !request_stopped(self.terminal.as_ref(), &self.cancel)
+        if self.latch.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(test)]
+        let now = self.now.as_deref().map_or_else(Instant::now, |now| now());
+        #[cfg(not(test))]
+        let now = Instant::now();
+        now < self.deadline && !request_stopped(self.terminal.as_ref(), &self.cancel)
     }
 }
 
@@ -230,6 +253,11 @@ impl Drop for StopOnDrop {
     }
 }
 
+fn recognition_deadline(now: Instant, dispatch_deadline: Instant) -> Option<Instant> {
+    let publication_end = dispatch_deadline.checked_sub(PUBLICATION_MARGIN)?;
+    (now < publication_end).then(|| publication_end.min(now + MAX_RECOGNITION_TIME))
+}
+
 /// Try to publish rows for the already authorized, registered picture. Before
 /// calling, prove the picture eligible and finish any temporary foreground switch
 /// and required restoration.
@@ -241,15 +269,33 @@ pub(in crate::computer_capability) async fn supplement_released_picture(
     cancel: &CancelHandle,
     fixture: Option<PictureTextJobTest>,
 ) {
-    let Some(publication_end) = dispatch_deadline.checked_sub(PUBLICATION_MARGIN) else {
-        return;
-    };
+    #[cfg(test)]
+    let recorder = fixture
+        .as_ref()
+        .map(|fixture| Arc::clone(&fixture.recorder));
+    #[cfg(test)]
+    let clock = recorder
+        .as_ref()
+        .and_then(|recorder| recorder.timing.now.clone());
+    #[cfg(test)]
+    let now = || clock.as_deref().map_or_else(Instant::now, |now| now());
+    #[cfg(not(test))]
+    let now = Instant::now;
     let weak_terminal = terminal.map(Arc::downgrade);
-    if Instant::now() >= publication_end
+    if recognition_deadline(now(), dispatch_deadline).is_none()
         || request_stopped(weak_terminal.as_ref(), cancel)
         || PICTURE_TEXT.try_with(|_| ()).is_err()
     {
         return;
+    }
+    #[cfg(test)]
+    if let Some(recorder) = &recorder {
+        recorder
+            .timing
+            .admitted
+            .lock()
+            .unwrap()
+            .push(image_id.clone());
     }
     #[cfg(test)]
     let permit_pool = fixture
@@ -264,16 +310,19 @@ pub(in crate::computer_capability) async fn supplement_released_picture(
         return;
     };
     #[cfg(test)]
-    let (passes, recorder) = fixture.map_or((None, None), |fixture| {
-        (fixture.passes, Some(fixture.recorder))
-    });
+    let passes = fixture.and_then(|fixture| fixture.passes);
     let watch = terminal.map(|terminal| terminal.watch_reply());
-    let deadline = publication_end.min(Instant::now() + MAX_RECOGNITION_TIME);
+    let submitted_at = now();
+    let Some(deadline) = recognition_deadline(submitted_at, dispatch_deadline) else {
+        return;
+    };
     let stop = StopContext {
         terminal: weak_terminal,
         cancel: cancel.clone(),
         deadline,
         latch: Arc::default(),
+        #[cfg(test)]
+        now: clock,
     };
     if !stop.keep_going() {
         return;
@@ -281,8 +330,16 @@ pub(in crate::computer_capability) async fn supplement_released_picture(
     let _stop_on_drop = StopOnDrop(stop.latch.clone());
     let worker_stop = stop.clone();
     #[cfg(test)]
-    if let Some(recorder) = &recorder {
+    let worker_recorder = recorder.clone();
+    #[cfg(test)]
+    if let Some(recorder) = &worker_recorder {
         recorder.submitted.fetch_add(1, Ordering::Relaxed);
+        recorder
+            .timing
+            .submitted_at
+            .lock()
+            .unwrap()
+            .push((submitted_at, deadline));
     }
     let job = tokio::task::spawn_blocking(move || {
         // The permit follows the blocking job, not the optional wait for it.
@@ -293,7 +350,7 @@ pub(in crate::computer_capability) async fn supplement_released_picture(
             #[cfg(test)]
             passes.as_deref(),
             #[cfg(test)]
-            recorder.as_deref(),
+            worker_recorder.as_deref(),
         )
     });
     let terminal_chosen = async {
@@ -312,6 +369,15 @@ pub(in crate::computer_capability) async fn supplement_released_picture(
         result = job => result,
     };
     if let Ok(Some(rows)) = result {
+        #[cfg(test)]
+        {
+            let pause = recorder
+                .and_then(|recorder| recorder.timing.before_publication.lock().unwrap().take());
+            if let Some(PublicationPause { ready, resume }) = pause {
+                let _ = ready.send(());
+                let _ = resume.await;
+            }
+        }
         if stop.keep_going() {
             set_picture_text(image_id, rows);
         }
@@ -381,9 +447,9 @@ mod tests {
     use std::sync::{mpsc, Mutex};
     use tokio::sync::oneshot;
 
-    const IMAGE_ID: &str = "fixture-picture";
+    pub(super) const IMAGE_ID: &str = "fixture-picture";
 
-    fn released_picture() -> ReleasedImage {
+    pub(super) fn released_picture() -> ReleasedImage {
         let mut jpeg = Vec::new();
         jpeg_encoder::Encoder::new(&mut jpeg, 90)
             .encode(&[255; 8 * 8 * 3], 8, 8, jpeg_encoder::ColorType::Rgb)
@@ -411,6 +477,28 @@ mod tests {
         panic_in_text: bool,
     }
 
+    impl Passes {
+        pub(super) fn held() -> (Self, oneshot::Receiver<()>, mpsc::Sender<()>) {
+            let (entered, entry) = oneshot::channel();
+            let (release, resume) = mpsc::channel();
+            (
+                Self {
+                    held: Mutex::new(Some(HeldText { entered, resume })),
+                    ..Self::default()
+                },
+                entry,
+                release,
+            )
+        }
+
+        pub(super) fn calls(&self) -> (usize, usize) {
+            (
+                self.text_calls.load(Ordering::Relaxed),
+                self.outline_calls.load(Ordering::Relaxed),
+            )
+        }
+    }
+
     impl PictureTextPasses for Passes {
         fn text(&self, bgra: &[u8], width: u32, height: u32) -> Pass<TextPass> {
             assert!(PICTURE_TEXT.try_with(|_| ()).is_err());
@@ -421,7 +509,7 @@ mod tests {
             let held = self.held.lock().unwrap().take();
             if let Some(HeldText { entered, resume }) = held {
                 let _ = entered.send(());
-                let _ = resume.recv();
+                let _ = resume.recv_timeout(crate::test_support::HANG_GUARD);
             }
             Pass::Completed(TextPass {
                 lines: vec![RawLine {
@@ -496,14 +584,14 @@ mod tests {
         Instant::now() + Duration::from_secs(5)
     }
 
-    fn assert_slot_empty() {
+    pub(super) fn assert_slot_empty() {
         PICTURE_TEXT.with(|slot| {
             assert!(slot.supplement.borrow().is_none());
             assert!(slot.receipt.get().is_none());
         });
     }
 
-    fn returns_now(future: impl Future<Output = ()>) -> bool {
+    pub(super) fn returns_now(future: impl Future<Output = ()>) -> bool {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         std::pin::pin!(future).poll(&mut context).is_ready()
     }
@@ -623,12 +711,8 @@ mod tests {
     }
 
     async fn end_wait_while_text_is_held(end: EndWait) {
-        let (entered, entry) = oneshot::channel();
-        let (release, resume) = mpsc::channel();
-        let fixture = Fixture::new(Passes {
-            held: Mutex::new(Some(HeldText { entered, resume })),
-            ..Passes::default()
-        });
+        let (passes, entry, release) = Passes::held();
+        let fixture = Fixture::new(passes);
         let terminal = matches!(end, EndWait::TerminalChoice).then(|| {
             Arc::new(TerminalArbiter::new(
                 crate::Frame::build_with_version(
@@ -653,7 +737,9 @@ mod tests {
                 assert_slot_empty();
                 assert_eq!(fixture.permit.available_permits(), 0);
                 assert!(returns_now(fixture.run(dispatch_end(), None)));
-                assert_eq!(fixture.passes.text_calls.load(Ordering::Relaxed), 1);
+                assert_eq!(fixture.recorder.timing.admitted.lock().unwrap().len(), 2);
+                assert_eq!(fixture.recorder.submitted.load(Ordering::Relaxed), 1);
+                assert_eq!(fixture.passes.calls(), (1, 0));
 
                 match end {
                     EndWait::Cancel => fixture.cancel.cancel(),

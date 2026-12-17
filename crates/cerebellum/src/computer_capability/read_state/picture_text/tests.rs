@@ -1,4 +1,9 @@
-use super::{tests::Passes, PictureTextWorkerTest, SyntheticCapture, PICTURE_TEXT};
+use super::tests::{assert_slot_empty, released_picture, returns_now, Passes, IMAGE_ID};
+use super::{
+    read_picture_text, recognize, supplement_released_picture, PictureTextInput,
+    PictureTextJobTest, PictureTextTestRecorder, PictureTextWorkerTest, PublicationPause,
+    RecognitionTimingTest, StopContext, SyntheticCapture, PICTURE_TEXT,
+};
 use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_capability::ComputerPlane;
 use crate::computer_grants::{self, AppCode};
@@ -6,8 +11,15 @@ use crate::journal::call_records::{principal_label, CallState, Lookup};
 use crate::management::{ManagementPlane, TargetResolver};
 use crate::test_support::HANG_GUARD;
 use crate::tool_result::{PictureTextSlot, PICTURE_TEXT_TEST};
-use crate::{AcceptedBindFacts, JournalPersistence, PlaneJournalStorage, Planes};
-use cerebellum_computer::app_state::image::WindowImageCapture;
+use crate::{
+    AcceptedBindFacts, CancelHandle, JournalPersistence, PlaneJournalStorage, Planes,
+    TerminalArbiter, TerminalCause,
+};
+use cerebellum_computer::app_state::image::{ImageMapping, ReleasedImage, WindowImageCapture};
+use cerebellum_computer::app_state::picture_text::{
+    render_picture_text_suffix, OutlinePass, Pass, PictureTextPasses, RawLine, RawLineGeometry,
+    RawRect, TextPass,
+};
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementHandle, ElementReadError, RawAppState, RawElement,
     ReadBounds,
@@ -31,6 +43,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};
+use tokio::sync::oneshot;
 
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 1;
@@ -1009,4 +1022,753 @@ async fn capture_owner_is_reported_without_changing_custody_release() {
         assert_eq!(image.unwrap().jpeg, expected_jpeg);
         assert_eq!(recorded_result(&storage)["image_returned"], true);
     }
+}
+
+fn ms(milliseconds: u64) -> Duration {
+    Duration::from_millis(milliseconds)
+}
+
+fn read_request(corr: u64) -> Frame {
+    Frame::build(
+        FrameType::Request,
+        crate::wire::control_flags(),
+        CHANNEL,
+        EPOCH,
+        corr,
+        serde_json::to_vec(&json!({"name":"computer_use", "arguments": {
+            "action":"read_state", "target":APP, "include_image":true
+        }}))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+fn fixed_recorder(now: &Arc<Mutex<Instant>>) -> PictureTextTestRecorder {
+    let now = now.clone();
+    PictureTextTestRecorder {
+        timing: RecognitionTimingTest {
+            now: Some(Arc::new(move || *now.lock().unwrap())),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_margin_and_short_envelope_bound_real_submissions() {
+    let start = tokio::time::Instant::now().into_std();
+    let now = Arc::new(Mutex::new(start));
+    let cancel = CancelHandle::pending();
+    let image = released_picture();
+    for (dispatch_ms, subdeadline_ms) in [
+        (0, None),
+        (49, None),
+        (50, None),
+        (200, Some(150)),
+        (5000, Some(500)),
+    ] {
+        let passes = Arc::new(Passes::default());
+        let job = PictureTextJobTest {
+            passes: Some(passes.clone()),
+            recorder: Arc::new(fixed_recorder(&now)),
+            ..Default::default()
+        };
+        let envelope_end = start + ms(dispatch_ms);
+        let work = crate::call_context::CALL_DEADLINE.sync_scope(envelope_end.into(), || {
+            super::CallWork::new(None, ms(10_000), None, None)
+        });
+        assert!(work.deadline() > envelope_end);
+        assert_eq!(work.dispatch_deadline(), envelope_end);
+        PICTURE_TEXT
+            .scope(PictureTextSlot::default(), async {
+                supplement_released_picture(
+                    &image,
+                    IMAGE_ID.into(),
+                    work.dispatch_deadline(),
+                    None,
+                    &cancel,
+                    Some(job.clone()),
+                )
+                .await;
+                assert_eq!(supplement_id().is_some(), subdeadline_ms.is_some());
+            })
+            .await;
+        let expected: Vec<_> = subdeadline_ms
+            .into_iter()
+            .map(|delay| (start, start + ms(delay)))
+            .collect();
+        assert_eq!(*job.recorder.timing.submitted_at.lock().unwrap(), expected);
+        assert_eq!(
+            job.recorder.submitted.load(Ordering::Relaxed),
+            expected.len()
+        );
+        assert_eq!(passes.calls(), (expected.len(), expected.len()));
+        assert_eq!(job.permit.available_permits(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_before_admission_submits_nothing() {
+    let passes = Arc::new(Passes::default());
+    let job = PictureTextJobTest {
+        passes: Some(passes.clone()),
+        ..Default::default()
+    };
+    let cancel = CancelHandle::pending();
+    cancel.cancel();
+    let image = released_picture();
+    PICTURE_TEXT
+        .scope(PictureTextSlot::default(), async {
+            assert!(returns_now(supplement_released_picture(
+                &image,
+                IMAGE_ID.into(),
+                Instant::now() + ms(5000),
+                None,
+                &cancel,
+                Some(job.clone())
+            )));
+            assert_slot_empty();
+        })
+        .await;
+    assert!(job.recorder.timing.admitted.lock().unwrap().is_empty());
+    assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 0);
+    assert_eq!(passes.calls(), (0, 0));
+    assert_eq!(job.permit.available_permits(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn successful_join_at_exact_expiry_or_after_terminal_stop_does_not_publish() {
+    for stop_terminal in [false, true] {
+        let (ready, joined) = oneshot::channel();
+        let (unpause, resume) = oneshot::channel();
+        let start = tokio::time::Instant::now().into_std();
+        let now = Arc::new(Mutex::new(start));
+        let recorder = fixed_recorder(&now);
+        *recorder.timing.before_publication.lock().unwrap() =
+            Some(PublicationPause { ready, resume });
+        let passes = Arc::new(Passes::default());
+        let job = PictureTextJobTest {
+            passes: Some(passes.clone()),
+            recorder: Arc::new(recorder),
+            ..Default::default()
+        };
+        let terminal = stop_terminal.then(|| Arc::new(TerminalArbiter::new(read_request(1))));
+        let image = released_picture();
+        let cancel = CancelHandle::pending();
+        PICTURE_TEXT.scope(PictureTextSlot::default(), async {
+            let mut caller = Box::pin(supplement_released_picture(&image, IMAGE_ID.into(), start + ms(200), terminal.as_ref(), &cancel, Some(job.clone())));
+            tokio::select! {
+                result = joined => result.unwrap(),
+                () = &mut caller => panic!("the caller returned before joining a successful worker"),
+            }
+            assert_eq!(passes.calls(), (1, 1));
+            assert_eq!(job.permit.available_permits(), 1);
+            assert_slot_empty();
+            if let Some(terminal) = &terminal {
+                assert!(terminal.stop(TerminalCause::Draining));
+            } else {
+                *now.lock().unwrap() = start + ms(150);
+            }
+            unpause.send(()).unwrap();
+            assert!(returns_now(caller));
+            assert_slot_empty();
+        }).await;
+        assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn timeout_and_drop_latch_a_job_still_queued_on_the_blocking_pool() {
+    for timeout in [false, true] {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (occupied, occupier_started) = oneshot::channel();
+                let (release, resume) = std::sync::mpsc::channel();
+                let occupier = tokio::task::spawn_blocking(move || {
+                    occupied.send(()).unwrap();
+                    let _ = resume.recv_timeout(HANG_GUARD);
+                });
+                occupier_started.await.unwrap();
+
+                let start = tokio::time::Instant::now().into_std();
+                let now = Arc::new(Mutex::new(start));
+                let passes = Arc::new(Passes::default());
+                let job = PictureTextJobTest {
+                    passes: Some(passes.clone()),
+                    recorder: Arc::new(fixed_recorder(&now)),
+                    ..Default::default()
+                };
+                let image = released_picture();
+                let cancel = CancelHandle::pending();
+                PICTURE_TEXT
+                    .scope(PictureTextSlot::default(), async {
+                        let mut caller = Box::pin(supplement_released_picture(
+                            &image,
+                            IMAGE_ID.into(),
+                            start + ms(200),
+                            None,
+                            &cancel,
+                            Some(job.clone()),
+                        ));
+                        assert!(!returns_now(caller.as_mut()));
+                        assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 1);
+                        assert_eq!(job.permit.available_permits(), 0);
+                        assert_eq!(passes.calls(), (0, 0));
+                        if timeout {
+                            tokio::time::advance(ms(151)).await;
+                            assert!(returns_now(caller.as_mut()));
+                        }
+                        drop(caller);
+
+                        // The worker still sees time left and no cancellation. Only
+                        // the caller's latch can stop it once the pool runs it.
+                        assert_eq!(*now.lock().unwrap(), start);
+                        assert!(!cancel.is_cancelled());
+                        assert_eq!(job.permit.available_permits(), 0);
+                        release.send(()).unwrap();
+                        occupier.await.unwrap();
+                        let _drained = tokio::time::timeout(HANG_GUARD, job.permit.acquire())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(passes.calls(), (0, 0));
+                        assert_slot_empty();
+                    })
+                    .await;
+            });
+    }
+}
+
+#[tokio::test]
+async fn worker_stops_between_passes_if_its_weak_arbiter_is_gone() {
+    let (passes, entered, release) = Passes::held();
+    let passes = Arc::new(passes);
+    let terminal = Arc::new(TerminalArbiter::new(read_request(1)));
+    let stop = StopContext {
+        terminal: Some(Arc::downgrade(&terminal)),
+        cancel: CancelHandle::pending(),
+        deadline: Instant::now() + HANG_GUARD,
+        latch: Arc::default(),
+        now: None,
+    };
+    let worker = tokio::task::spawn_blocking({
+        let passes = passes.clone();
+        move || {
+            let recorder = PictureTextTestRecorder {
+                observe: Some(Box::new(|facts| {
+                    assert!(matches!(facts.text, Pass::Completed(_)));
+                    assert!(matches!(facts.outlines, OutlinePass::NotRun));
+                })),
+                ..Default::default()
+            };
+            let input = PictureTextInput::from_released(&released_picture()).unwrap();
+            recognize(
+                input,
+                || stop.keep_going(),
+                Some(passes.as_ref()),
+                Some(&recorder),
+            )
+        }
+    });
+    tokio::time::timeout(HANG_GUARD, entered)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(terminal);
+    release.send(()).unwrap();
+    assert!(tokio::time::timeout(HANG_GUARD, worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_some());
+    assert_eq!(passes.calls(), (1, 0));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PassBuffer {
+    address: usize,
+    size: (u32, u32),
+    pixels: Vec<u8>,
+}
+
+impl PassBuffer {
+    fn new(bgra: &[u8], width: u32, height: u32) -> Self {
+        Self {
+            address: bgra.as_ptr() as usize,
+            size: (width, height),
+            pixels: bgra.to_vec(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct BufferPasses {
+    text: Mutex<Vec<PassBuffer>>,
+    outlines: Mutex<Vec<PassBuffer>>,
+}
+
+const BOUNDARY_MARKER: &str = "Boundary sample";
+
+impl PictureTextPasses for BufferPasses {
+    fn text(&self, bgra: &[u8], width: u32, height: u32) -> Pass<TextPass> {
+        self.text
+            .lock()
+            .unwrap()
+            .push(PassBuffer::new(bgra, width, height));
+        Pass::Completed(TextPass {
+            lines: vec![RawLine {
+                label: BOUNDARY_MARKER.into(),
+                geometry: RawLineGeometry::WindowsWords(vec![RawRect {
+                    x: 1.0,
+                    y: 1.0,
+                    width: 3.0,
+                    height: 2.0,
+                }]),
+            }],
+            offered_over_cap: false,
+            oversized_labels_skipped: 0,
+            text_angle_deg: None,
+        })
+    }
+
+    fn outlines(&self, bgra: &[u8], width: u32, height: u32) -> OutlinePass {
+        self.outlines
+            .lock()
+            .unwrap()
+            .push(PassBuffer::new(bgra, width, height));
+        OutlinePass::Completed(Vec::new())
+    }
+}
+
+fn two_tone_picture() -> (ReleasedImage, Vec<u8>) {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 100)
+        .encode(
+            &[[32; 16 * 16 * 3], [224; 16 * 16 * 3]].concat(),
+            16,
+            32,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .unwrap();
+    // Each half has constant luma and neutral chroma. Its 8-by-8 blocks
+    // contain only DC, and quality 100 gives a unit DC quantizer. The
+    // inverse transform and level shift recover each sample exactly.
+    let expected_bgra = [
+        [32, 32, 32, 255].repeat(16 * 16),
+        [224, 224, 224, 255].repeat(16 * 16),
+    ]
+    .concat();
+    let image = ReleasedImage {
+        window_id: "42".into(),
+        window_frame: [0.0, 0.0, 16.0, 32.0],
+        jpeg,
+        width_px: 16,
+        height_px: 32,
+        mapping: ImageMapping::for_window((0.0, 0.0), (16.0, 32.0), (16, 32), (16, 32)).unwrap(),
+    };
+    (image, expected_bgra)
+}
+
+fn corrupt_entropy(jpeg: &mut Vec<u8>) {
+    let sos = jpeg
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xDA])
+        .unwrap();
+    let length = usize::from(u16::from_be_bytes([jpeg[sos + 2], jpeg[sos + 3]]));
+    let eoi = jpeg.len() - 2;
+    // The stuffed bytes preserve the scan's structure but cannot start a Huffman code.
+    jpeg.splice(sos + 2 + length..eoi, [0xFF, 0x00].repeat(16));
+}
+
+fn ordinary_picture_reply(image: &ReleasedImage) -> Value {
+    json!({
+        "outcome":"completed", "state_text":"Fixture window shows only an empty shell.\n",
+        "image": {"image_id":IMAGE_ID, "mime":"image/jpeg", "width_px":image.width_px,
+            "height_px":image.height_px, "data_b64":cerebellum_core::serde_base64::encode(&image.jpeg)},
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn released_size_limits_reject_before_submission() {
+    let passes = Arc::new(BufferPasses::default());
+    let (image, _) = two_tone_picture();
+    for (width, height, jpeg_len, expected_jobs) in [
+        (0, 16, image.jpeg.len(), 0),
+        (8, 0, image.jpeg.len(), 0),
+        (4096, 16, image.jpeg.len(), 1),
+        (4097, 16, image.jpeg.len(), 0),
+        (8, 4096, image.jpeg.len(), 1),
+        (8, 4097, image.jpeg.len(), 0),
+        (2048, 2048, image.jpeg.len(), 1),
+        (2048, 2049, image.jpeg.len(), 0),
+        (16, 32, 4 * 1024 * 1024, 1),
+        (16, 32, 4 * 1024 * 1024 + 1, 0),
+    ] {
+        let job = PictureTextJobTest {
+            passes: Some(passes.clone()),
+            ..Default::default()
+        };
+        let mut input = image.clone();
+        input.width_px = width;
+        input.height_px = height;
+        input.jpeg.resize(jpeg_len, 0);
+        PICTURE_TEXT
+            .scope(PictureTextSlot::default(), async {
+                supplement_released_picture(
+                    &input,
+                    IMAGE_ID.into(),
+                    Instant::now() + ms(5000),
+                    None,
+                    &CancelHandle::pending(),
+                    Some(job.clone()),
+                )
+                .await;
+                assert_slot_empty();
+            })
+            .await;
+        // The sizes at the limit submit even though their JPEG is subsequently
+        // rejected for disagreeing dimensions or for bytes after its EOI.
+        assert_eq!(
+            job.recorder.submitted.load(Ordering::Relaxed),
+            expected_jobs,
+            "{width}×{height}, {jpeg_len} bytes"
+        );
+        assert_eq!(job.permit.available_permits(), 1);
+    }
+    assert!(passes.text.lock().unwrap().is_empty());
+    assert!(passes.outlines.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn caller_boundary_decodes_the_matching_jpeg_once_and_keeps_bad_twins_ordinary() {
+    for (mismatch, corrupt, expected_calls) in
+        [(true, false, 0), (false, false, 1), (false, true, 0)]
+    {
+        let (mut image, expected_bgra) = two_tone_picture();
+        if mismatch {
+            image.height_px += 1;
+        }
+        if corrupt {
+            corrupt_entropy(&mut image.jpeg);
+        }
+        let ordinary = ordinary_picture_reply(&image);
+        let encoded_ordinary =
+            crate::tool_result::encode_with_held(ordinary.clone(), None).unwrap();
+        let passes = Arc::new(BufferPasses::default());
+        let job = PictureTextJobTest {
+            passes: Some(passes.clone()),
+            ..Default::default()
+        };
+        PICTURE_TEXT.scope(PictureTextSlot::default(), async {
+            supplement_released_picture(&image, IMAGE_ID.into(), Instant::now() + ms(5000), None, &CancelHandle::pending(), Some(job.clone())).await;
+            if expected_calls == 0 {
+                assert_slot_empty();
+                assert_eq!(crate::tool_result::encode_with_held(ordinary.clone(), None).unwrap(), encoded_ordinary);
+            } else {
+                let base = ordinary["state_text"].as_str().unwrap();
+                PICTURE_TEXT.with(|slot| {
+                    let supplement = slot.supplement.borrow();
+                    let supplement = supplement.as_ref().unwrap();
+                    assert_eq!(supplement.image_id, IMAGE_ID);
+                    let suffix = render_picture_text_suffix(base, &supplement.image_id, &supplement.rows).unwrap();
+                    assert_eq!(suffix, "Text read from picture fixture-picture (not control IDs):\nr1 · “Boundary sample” · text\n");
+                });
+            }
+        }).await;
+        assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 1);
+        assert_eq!(job.permit.available_permits(), 1);
+        let text = passes.text.lock().unwrap();
+        let outlines = passes.outlines.lock().unwrap();
+        assert_eq!(
+            (text.len(), outlines.len()),
+            (expected_calls, expected_calls)
+        );
+        assert_eq!(
+            *text, *outlines,
+            "both passes must borrow the same packed buffer"
+        );
+        if let [observed] = text.as_slice() {
+            assert_eq!(observed.size, (16, 32));
+            assert_eq!(observed.pixels, expected_bgra);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn linux_without_a_test_pass_keeps_the_ordinary_picture() {
+    let facts = read_picture_text(&[], 0, 0, &|| panic!("there is no Linux reader"));
+    assert!(matches!(facts.text, Pass::Unavailable));
+    assert!(matches!(facts.outlines, OutlinePass::NotRun));
+    let image = released_picture();
+    let ordinary = ordinary_picture_reply(&image);
+    let encoded = crate::tool_result::encode_with_held(ordinary.clone(), None).unwrap();
+    let observed = Arc::new(AtomicUsize::new(0));
+    let count = observed.clone();
+    let job = PictureTextJobTest {
+        recorder: Arc::new(PictureTextTestRecorder {
+            observe: Some(Box::new(move |facts| {
+                assert!(matches!(facts.text, Pass::Unavailable));
+                assert!(matches!(facts.outlines, OutlinePass::NotRun));
+                count.fetch_add(1, Ordering::Relaxed);
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    PICTURE_TEXT
+        .scope(PictureTextSlot::default(), async {
+            supplement_released_picture(
+                &image,
+                IMAGE_ID.into(),
+                Instant::now() + ms(5000),
+                None,
+                &CancelHandle::pending(),
+                Some(job.clone()),
+            )
+            .await;
+            assert_slot_empty();
+            assert_eq!(
+                crate::tool_result::encode_with_held(ordinary, None).unwrap(),
+                encoded
+            );
+        })
+        .await;
+    assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 1);
+    assert_eq!(observed.load(Ordering::Relaxed), 1);
+    assert_eq!(job.permit.available_permits(), 1);
+}
+
+async fn timing_read(
+    planes: &Planes,
+    source: &Arc<Shell>,
+    corr: u64,
+    job: PictureTextJobTest,
+) -> Option<Frame> {
+    let (writer, mut replies) = tokio::sync::mpsc::channel(8);
+    let fixture = PictureTextWorkerTest {
+        job,
+        ..worker_test(source, &Arc::default(), Some(capture(PID)))
+    };
+    crate::call_context::ROUTE_GUARD
+        .scope(
+            Arc::new(planes.health.enter_request()),
+            PICTURE_TEXT_TEST.scope(
+                fixture,
+                Box::pin(crate::tool_dispatch::handle_keyed_tool_request(
+                    read_request(corr),
+                    &writer,
+                    planes,
+                )),
+            ),
+        )
+        .await
+        .unwrap();
+    replies.try_recv().ok()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EndRead {
+    Cancel,
+    TerminalStop,
+    Drop,
+    Expire,
+}
+
+fn assert_ordinary_picture(frame: &Frame, image_id: &str) -> Value {
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["structuredContent"]["outcome"], "completed", "{body}");
+    assert_eq!(body["structuredContent"]["image"]["image_id"], image_id);
+    assert_eq!(
+        body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "image")
+            .count(),
+        1
+    );
+    let text = body["structuredContent"]["state_text"].as_str().unwrap();
+    assert!(text.contains("only an empty shell"), "{text}");
+    assert!(!text.contains("Text read from picture"), "{text}");
+    body
+}
+
+async fn read_while_recognition_is_held(end: EndRead) {
+    let source = Arc::new(Shell::default());
+    let planes = planes(
+        InMemoryJournalStorage::new(),
+        source.clone(),
+        Route::default(),
+    );
+    let facts = planes.routes.get(CHANNEL, EPOCH).unwrap();
+    let conversation = &facts.identity.conversation_key;
+    let sessions = planes.management.app_state_sessions();
+    let TargetResolution::Resolved(grant) = Running.resolve(APP) else {
+        unreachable!()
+    };
+    let serializer = &planes.computer.as_ref().unwrap().serializer;
+    let ordinary_capacity = serializer.permits.available();
+    assert!(serializer.quarantine.is_empty());
+    assert!(sessions.last_seen(conversation, &grant).is_none());
+
+    let registration = planes.cancellations.register((CHANNEL, EPOCH, 1));
+    let terminal =
+        (!matches!(end, EndRead::Expire)).then(|| Arc::new(TerminalArbiter::new(read_request(1))));
+    let weak = terminal.as_ref().map(Arc::downgrade);
+    *registration.handle.0.terminal.lock().unwrap() = weak.clone();
+    let (passes, entry, release) = Passes::held();
+    let passes = Arc::new(passes);
+    // Keep virtual time stationary during the ordinary read's off-runtime work.
+    let (clock_held, clock_held_rx) = oneshot::channel();
+    let (release_clock, clock_resume) = std::sync::mpsc::channel();
+    let clock_guard = tokio::task::spawn_blocking(move || {
+        clock_held.send(()).unwrap();
+        let _ = clock_resume.recv_timeout(HANG_GUARD);
+    });
+    clock_held_rx.await.unwrap();
+    let start = tokio::time::Instant::now();
+    let now = Arc::new(Mutex::new(start.into_std()));
+    let (facts_read, mut observed) = oneshot::channel();
+    let mut recorder = fixed_recorder(&now);
+    let facts_read = Mutex::new(Some(facts_read));
+    recorder.observe = Some(Box::new(move |facts| {
+        if let Some(send) = facts_read.lock().unwrap().take() {
+            let _ = send.send(matches!(facts.outlines, OutlinePass::NotRun));
+        }
+    }));
+    let job = PictureTextJobTest {
+        passes: Some(passes.clone()),
+        recorder: Arc::new(recorder),
+        ..Default::default()
+    };
+    PICTURE_TEXT.scope(PictureTextSlot::default(), async {
+        let mut caller = Box::pin(async {
+            let read = timing_read(&planes, &source, 1, job.clone());
+            match &terminal {
+                Some(terminal) => crate::CALL_TERMINAL.scope(terminal.clone(), read).await,
+                None => read.await,
+            }
+        });
+        let cards = planes.consent_test.as_ref().unwrap();
+        tokio::select! {
+            question = cards.card(CHANNEL, EPOCH) => assert!(cards.answer(question.header.corr, ScriptedAnswer::Answered(json!({"decision":"allow_30m"})))),
+            _ = &mut caller => panic!("the read returned before asking for the fixture grant"),
+        }
+        tokio::select! {
+            result = entry => result.unwrap(),
+            _ = &mut caller => panic!("the read returned before starting its pass"),
+        }
+        assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 1);
+        assert_eq!(job.permit.available_permits(), 0);
+        assert_eq!(serializer.permits.available(), ordinary_capacity - 2);
+        assert!(!serializer.quarantine.is_empty());
+        let first_image = job.recorder.timing.admitted.lock().unwrap()[0].clone();
+        assert_eq!(sessions.image_window(conversation, &first_image), Some(42));
+        assert_eq!(sessions.resolve_image(conversation, &first_image).unwrap().pid, PID);
+        assert!(sessions.last_seen(conversation, &grant).is_some());
+        assert_slot_empty();
+
+        let expired_reply = match end {
+            EndRead::Cancel => {
+                registration.handle.cancel();
+                assert!(terminal.as_ref().unwrap().answered_by_cancel());
+                assert!(returns_now(async { let _ = caller.as_mut().await; }));
+                None
+            }
+            EndRead::TerminalStop => {
+                assert!(terminal.as_ref().unwrap().stop(TerminalCause::Draining));
+                assert!(!registration.handle.is_cancelled());
+                assert!(returns_now(async { let _ = caller.as_mut().await; }));
+                None
+            }
+            EndRead::Drop => None,
+            EndRead::Expire => {
+                let [(_, deadline)] = job.recorder.timing.submitted_at.lock().unwrap()[..] else {
+                    panic!("expected one timed submission");
+                };
+                assert_eq!(deadline, start.into_std() + ms(500));
+                *now.lock().unwrap() = deadline;
+                tokio::time::advance(ms(501)).await;
+                Some(assert_ordinary_picture(&caller.as_mut().await.unwrap(), &first_image))
+            }
+        };
+        drop(caller);
+        drop(terminal);
+        drop(registration);
+        assert!(weak.is_none_or(|terminal| terminal.upgrade().is_none()));
+        if !matches!(end, EndRead::Expire) {
+            assert_eq!(tokio::time::Instant::now(), start, "{end:?} waited for the timer");
+        }
+        assert_eq!(serializer.permits.available(), ordinary_capacity);
+        assert!(serializer.quarantine.is_empty());
+        assert_eq!(job.permit.available_permits(), 0);
+        assert_eq!(sessions.image_window(conversation, &first_image), Some(42));
+        assert!(sessions.last_seen(conversation, &grant).is_some());
+        assert_slot_empty();
+
+        let _second = planes.cancellations.register((CHANNEL, EPOCH, 2));
+        let second = PICTURE_TEXT.scope(PictureTextSlot::default(), async {
+            let reply = timing_read(&planes, &source, 2, job.clone()).await.unwrap();
+            assert_slot_empty();
+            reply
+        }).await;
+        let second_image = {
+            let admitted = job.recorder.timing.admitted.lock().unwrap();
+            let [first, second] = admitted.as_slice() else { panic!("the second read did not reach picture-text admission") };
+            assert_eq!(first, &first_image);
+            assert_ne!(first, second);
+            second.clone()
+        };
+        let ordinary = assert_ordinary_picture(&second, &second_image);
+        if let Some(expired_reply) = expired_reply {
+            assert_eq!(ordinary["structuredContent"]["state_text"], expired_reply["structuredContent"]["state_text"]);
+        }
+        assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 1);
+        assert_eq!(passes.calls(), (1, 0));
+        assert_eq!(job.permit.available_permits(), 0);
+
+        release.send(()).unwrap();
+        drop(job.permit.acquire().await.unwrap());
+        assert!(observed.try_recv().unwrap(), "a stopped worker must report NotRun for outlines");
+        assert_eq!(passes.calls(), (1, 0));
+        assert_slot_empty();
+
+        let _third = planes.cancellations.register((CHANNEL, EPOCH, 3));
+        let third = timing_read(&planes, &source, 3, job.clone()).await.unwrap();
+        let third_image = job.recorder.timing.admitted.lock().unwrap()[2].clone();
+        assert_eq!(third.header.ty, FrameType::Response);
+        assert_eq!(sessions.image_window(conversation, &third_image), Some(42));
+        assert_eq!(supplement_id().as_deref(), Some(third_image.as_str()));
+        assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 2);
+        assert_eq!(passes.calls(), (2, 1));
+        assert_eq!(job.permit.available_permits(), 1);
+    }).await;
+    release_clock.send(()).unwrap();
+    clock_guard.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_managed_read_releases_everything_but_recognition_capacity() {
+    read_while_recognition_is_held(EndRead::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_a_managed_read_releases_everything_but_recognition_capacity() {
+    read_while_recognition_is_held(EndRead::TerminalStop).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_managed_read_releases_everything_but_recognition_capacity() {
+    read_while_recognition_is_held(EndRead::Drop).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiring_a_held_worker_preserves_the_ordinary_read_and_blocks_only_recognition() {
+    read_while_recognition_is_held(EndRead::Expire).await;
 }
