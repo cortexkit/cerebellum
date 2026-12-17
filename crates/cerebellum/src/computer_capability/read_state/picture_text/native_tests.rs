@@ -24,7 +24,11 @@ fn encode_picture(pixels: &[u8], color: jpeg_encoder::ColorType) -> ReleasedImag
     jpeg_encoder::Encoder::new(&mut jpeg, 90)
         .encode(pixels, WIDTH, HEIGHT, color)
         .expect("encode the synthetic picture at JPEG quality 90");
-    let (width, height) = (u32::from(WIDTH), u32::from(HEIGHT));
+    released_fixture(jpeg, u32::from(WIDTH), u32::from(HEIGHT))
+}
+
+fn released_fixture(jpeg: Vec<u8>, width: u32, height: u32) -> ReleasedImage {
+    let captured = (u32::from(WIDTH), u32::from(HEIGHT));
     let (w, h) = (f64::from(WIDTH), f64::from(HEIGHT));
     ReleasedImage {
         window_id: "42".into(),
@@ -32,8 +36,7 @@ fn encode_picture(pixels: &[u8], color: jpeg_encoder::ColorType) -> ReleasedImag
         jpeg,
         width_px: width,
         height_px: height,
-        mapping: ImageMapping::for_window((0.0, 0.0), (w, h), (width, height), (width, height))
-            .unwrap(),
+        mapping: ImageMapping::for_window((0.0, 0.0), (w, h), captured, (width, height)).unwrap(),
     }
 }
 
@@ -107,6 +110,7 @@ struct FactRecord {
 
 struct Attempt {
     name: &'static str,
+    image_size: (u32, u32),
     facts: Option<FactRecord>,
     published: Option<PictureTextSupplement>,
     suffix: Option<String>,
@@ -139,9 +143,15 @@ impl Attempt {
             .find(|row| row.label() == "Save copy")
             .unwrap_or_else(|| panic!("{}: published rows lack the fixture label", self.name));
         let (top, left, bottom, right) = row.bounds();
+        // The label box is in the delivered JPEG, not the original window.
+        let (min_x, min_y, max_x, max_y) = match self.image_size {
+            (800, 400) => (420, 160, 660, 218),
+            (400, 200) => (210, 80, 330, 109),
+            size => panic!("unexpected fixture size {size:?}"),
+        };
         assert!(
-            left >= 420 && top >= 160 && right <= 660 && bottom <= 218,
-            "{}: fixture label is outside its expected box",
+            left >= min_x && top >= min_y && right <= max_x && bottom <= max_y,
+            "{}: label ({left}, {top}) to ({right}, {bottom}) is outside its expected box",
             self.name
         );
         assert_eq!(row.inside_rectangle(), enclosed, "{}", self.name);
@@ -241,6 +251,7 @@ async fn run_attempt(
     drop(released);
     Attempt {
         name,
+        image_size: (image.width_px, image.height_px),
         facts,
         published,
         suffix,
@@ -301,6 +312,26 @@ fn native_picture_text_renders_within_the_submission_budget() {
         assert_eq!(blank.completed_facts().text_lines, Some(0));
         assert!(blank.published.is_none());
         assert!(blank.suffix.is_none());
+
+        #[cfg(target_os = "windows")]
+        {
+            // Exercise the same encoder as real Windows captures. A decoder
+            // check alone cannot show whether either size publishes a row.
+            let [full, half] = cerebellum_windows::picture_text_fixture_wic_jpegs().unwrap();
+            for (name, image) in [
+                ("WIC 800x400", released_fixture(full, 800, 400)),
+                ("WIC 400x200", released_fixture(half, 400, 200)),
+            ] {
+                let attempt = run_attempt(name, &image, &permit).await;
+                attempt.completed_facts();
+                assert!(
+                    attempt
+                        .save_copy_rendered_in(false)
+                        .is_some_and(|elapsed| elapsed < MAX_RECOGNITION_TIME),
+                    "{name}: expected the label within 500 ms"
+                );
+            }
+        }
 
         #[cfg(target_os = "macos")]
         {
