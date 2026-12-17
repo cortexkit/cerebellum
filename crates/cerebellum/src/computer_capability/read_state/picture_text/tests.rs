@@ -332,6 +332,7 @@ struct Request {
     record_display: bool,
     settlement_variant: Option<SettlementVariant>,
     base_padding: Option<usize>,
+    expected_delivery: FixtureDelivery,
 }
 
 impl Default for Request {
@@ -345,6 +346,7 @@ impl Default for Request {
             record_display: false,
             settlement_variant: None,
             base_padding: None,
+            expected_delivery: FixtureDelivery::Direct,
         }
     }
 }
@@ -396,7 +398,11 @@ async fn wire_read(
     let receipt = slot.as_ref().map(|slot| slot.receipt.clone());
     let rewritten = options.settlement_variant.map(|variant| {
         assert!(options.keyed);
-        variant.install(planes, receipt.as_ref().unwrap().clone())
+        variant.install(
+            planes,
+            receipt.as_ref().unwrap().clone(),
+            options.expected_delivery,
+        )
     });
     let serve = async {
         crate::tool_display::started();
@@ -465,7 +471,11 @@ async fn wire_read(
     );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     let supplement_id = match receipt.as_ref().and_then(|cell| cell.get()) {
-        Some(receipt) => Some(check_delivered_supplement(&body, receipt)),
+        Some(receipt) => Some(check_delivered_supplement(
+            &body,
+            receipt,
+            options.expected_delivery,
+        )),
         None => {
             assert!(!body.to_string().contains(PICTURE_MARKER));
             None
@@ -528,7 +538,17 @@ async fn wire_read(
     }
 }
 
-fn check_delivered_supplement(body: &Value, receipt: &PictureTextReceipt) -> String {
+#[derive(Clone, Copy)]
+enum FixtureDelivery {
+    Direct,
+    Program,
+}
+
+fn check_delivered_supplement(
+    body: &Value,
+    receipt: &PictureTextReceipt,
+    expected: FixtureDelivery,
+) -> String {
     let structured = &body["structuredContent"];
     let image_id = structured["image"]["image_id"].as_str().unwrap();
     let state_text = structured["state_text"].as_str().unwrap();
@@ -540,24 +560,45 @@ fn check_delivered_supplement(body: &Value, receipt: &PictureTextReceipt) -> Str
     assert_eq!(receipt.image_id, image_id);
     let hash: [u8; 32] = Sha256::digest(state_text.as_bytes()).into();
     assert_eq!(receipt.state_text_sha256, hash);
-    assert!(receipt.matches_committed_projection(FrameType::Response, body));
-    let PictureTextDelivery::Direct {
-        part_id,
-        data_sha256,
-    } = &receipt.delivery
-    else {
-        return image_id.to_owned();
-    };
-    let picture = body["content"]
+    let mut pictures = body["content"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|part| part["type"] == "image")
-        .unwrap();
-    assert_eq!(picture["id"], image_id);
-    assert_eq!(part_id, image_id);
-    let hash: [u8; 32] = Sha256::digest(picture["data"].as_str().unwrap().as_bytes()).into();
-    assert_eq!(*data_sha256, hash);
+        .filter(|part| part["type"] == "image");
+    match expected {
+        FixtureDelivery::Direct => {
+            let PictureTextDelivery::Direct {
+                part_id,
+                data_sha256,
+            } = &receipt.delivery
+            else {
+                panic!("the keyed read must deliver a direct image");
+            };
+            let picture = pictures.next().expect("missing inline image");
+            assert!(pictures.next().is_none());
+            assert_eq!(picture["id"], image_id);
+            assert_eq!(part_id, image_id);
+            let hash: [u8; 32] =
+                Sha256::digest(picture["data"].as_str().unwrap().as_bytes()).into();
+            assert_eq!(*data_sha256, hash);
+        }
+        FixtureDelivery::Program => {
+            let PictureTextDelivery::Program { handle_sha256 } = &receipt.delivery else {
+                panic!("the program read must deliver a minted handle");
+            };
+            let handle = structured["image_handle"]
+                .as_str()
+                .expect("missing image handle");
+            assert!(!handle.is_empty());
+            let hash: [u8; 32] = Sha256::digest(handle.as_bytes()).into();
+            assert_eq!(*handle_sha256, hash);
+            assert_eq!(structured["image"]["delivery_status"], "not_delivered");
+            assert_eq!(structured["image"]["delivery_reason"], "codemode");
+            assert!(structured["image"].get("data_b64").is_none());
+            assert!(pictures.next().is_none());
+        }
+    }
+    assert!(receipt.matches_committed_projection(FrameType::Response, body));
     image_id.to_owned()
 }
 
@@ -654,7 +695,7 @@ enum BoundaryChange {
     TerminalStop,
     CompetingStop,
     EncodeSizeFallback,
-    Settlement(SettlementVariant),
+    Settlement(SettlementVariant, FixtureDelivery),
 }
 
 impl BoundaryChange {
@@ -669,7 +710,7 @@ impl BoundaryChange {
             | Self::TerminalStop
             | Self::CompetingStop
             | Self::EncodeSizeFallback
-            | Self::Settlement(_) => return false,
+            | Self::Settlement(..) => return false,
             Self::Text => {
                 let text = candidate["content"][0]["text"].as_str().unwrap();
                 assert!(text.contains(PICTURE_MARKER));
@@ -818,7 +859,9 @@ async fn boundary_read(
     let slot = PictureTextSlot::default();
     let receipt = slot.receipt.clone();
     let rewritten = match change {
-        BoundaryChange::Settlement(variant) => Some(variant.install(&planes, receipt.clone())),
+        BoundaryChange::Settlement(variant, expected_delivery) => {
+            Some(variant.install(&planes, receipt.clone(), expected_delivery))
+        }
         _ => None,
     };
     let worker_planes = planes.clone();
@@ -1126,14 +1169,20 @@ enum SettlementVariant {
 }
 
 impl SettlementVariant {
-    fn install(self, planes: &Planes, receipt: PictureTextReceiptCell) -> oneshot::Receiver<Frame> {
+    fn install(
+        self,
+        planes: &Planes,
+        receipt: PictureTextReceiptCell,
+        expected_delivery: FixtureDelivery,
+    ) -> oneshot::Receiver<Frame> {
         let (send, receive) = oneshot::channel();
         let rewrite = Box::new(move |frame: Frame| {
+            assert_eq!(frame.header.ty, FrameType::Response);
             let mut body: Value = serde_json::from_slice(&frame.body).unwrap();
             let receipt = receipt
                 .get()
                 .expect("encoder must publish a genuine receipt");
-            assert!(receipt.matches_committed_projection(frame.header.ty, &body));
+            check_delivered_supplement(&body, receipt, expected_delivery);
             self.apply(&mut body, receipt.original_len);
             let rewritten = with_boundary_body(frame, &body);
             send.send(rewritten.clone()).unwrap();
@@ -1221,7 +1270,9 @@ impl SettlementVariant {
                     .unwrap();
             }
             Self::SubstitutedHandle => {
-                body["structuredContent"]["image_handle"] = json!("other-handle")
+                let handle = &mut body["structuredContent"]["image_handle"];
+                assert_ne!(*handle, "other-handle");
+                *handle = json!("other-handle");
             }
             Self::OmissionReason => {
                 body["structuredContent"]["image"]["delivery_reason"] = json!("reply_size_limit")
@@ -1339,6 +1390,7 @@ async fn settlement_variant(
     management: &Arc<ManagementPlane>,
     managed: bool,
     variant: SettlementVariant,
+    expected_delivery: FixtureDelivery,
 ) {
     let (planes, source, reply, rewritten, cut) = if managed {
         let read = boundary_read(
@@ -1346,7 +1398,7 @@ async fn settlement_variant(
             true,
             true,
             0,
-            BoundaryChange::Settlement(variant),
+            BoundaryChange::Settlement(variant, expected_delivery),
         )
         .await;
         let cut = read.receipt.get().unwrap().original_len;
@@ -1368,6 +1420,7 @@ async fn settlement_variant(
             capture(PID),
             Request {
                 settlement_variant: Some(variant),
+                expected_delivery,
                 ..Default::default()
             },
         )
@@ -1442,7 +1495,7 @@ async fn keyed_picture_settlement_rejects_orphan_text_and_unbound_direct_picture
             ChangedLabelInBothCopies,
             FactsWithoutStateText,
         ] {
-            settlement_variant(&management, managed, variant).await;
+            settlement_variant(&management, managed, variant, FixtureDelivery::Direct).await;
         }
     }
 }
@@ -1458,7 +1511,8 @@ async fn keyed_picture_settlement_rejects_unbound_codemode_handles_and_omission_
         .scope(RefCell::new(Some(json!({}))), async {
             for managed in [false, true] {
                 for variant in [MissingHandle, SubstitutedHandle, OmissionReason] {
-                    settlement_variant(&management, managed, variant).await;
+                    settlement_variant(&management, managed, variant, FixtureDelivery::Program)
+                        .await;
                 }
             }
         })
@@ -1473,7 +1527,7 @@ async fn keyed_picture_settlement_binds_the_projection_not_the_envelope_or_heade
             SettlementVariant::Envelope,
             SettlementVariant::LookalikeHeader,
         ] {
-            settlement_variant(&management, managed, variant).await;
+            settlement_variant(&management, managed, variant, FixtureDelivery::Direct).await;
         }
     }
 }
@@ -2005,7 +2059,7 @@ async fn managed_picture_text_boundary_preserves_the_ordinary_reply_at_the_limit
     assert_eq!(below.reply.body.len(), below.disclosed_bytes);
     assert_eq!(below.body()["fronting"]["restore"], "restored");
     let receipt = below.receipt.get().unwrap();
-    check_delivered_supplement(&below.body(), receipt);
+    check_delivered_supplement(&below.body(), receipt, FixtureDelivery::Direct);
     below.assert_retained(Some(receipt.original_len));
 
     for keyed in [true, false] {
@@ -3620,7 +3674,7 @@ async fn read_while_recognition_is_held(end: EndRead) {
         let body = serde_json::from_slice(&third.body).unwrap();
         PICTURE_TEXT.with(|slot| {
             assert!(slot.supplement.borrow().is_none());
-            assert_eq!(check_delivered_supplement(&body, slot.receipt.get().unwrap()), third_image);
+            assert_eq!(check_delivered_supplement(&body, slot.receipt.get().unwrap(), FixtureDelivery::Direct), third_image);
         });
         assert_eq!(job.recorder.submitted.load(Ordering::Relaxed), 2);
         assert_eq!(passes.calls(), (2, 1));
