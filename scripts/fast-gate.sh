@@ -386,15 +386,6 @@ is_desk_suite() {
   return 1
 }
 
-# Run a command with its standard output also copied to a log, keeping the
-# command's own exit status.
-run_teed() {
-  local log="$1"
-  shift
-  "$@" | tee "$log"
-  return "${PIPESTATUS[0]}"
-}
-
 suite_will_run() {
   local wanted="$1" suite
   if [ "${#suites[@]}" -eq 0 ]; then
