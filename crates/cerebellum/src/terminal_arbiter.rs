@@ -1491,6 +1491,8 @@ pub struct TerminalArbiter {
     late_fronting_recorder: std::sync::Mutex<Option<LateFrontingRecorder>>,
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     route_namespace: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) picture_text_boundary_bytes_for_test: std::sync::OnceLock<usize>,
 }
 
 tokio::task_local! {
@@ -1547,6 +1549,8 @@ impl TerminalArbiter {
             late_fronting_recorder: std::sync::Mutex::new(None),
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            picture_text_boundary_bytes_for_test: std::sync::OnceLock::new(),
         }
     }
 
@@ -2393,11 +2397,22 @@ pub(crate) async fn run_arbitrated_route(
                 }
             }
         } else {
-            // This is the chosen frame after all disclosures, and the receipt
-            // is available here even if there is no keyed settlement ticket.
             #[cfg(test)]
-            drop(picture_text_receipt);
-            chosen =
+            terminal
+                .picture_text_boundary_bytes_for_test
+                .set(chosen.body.len())
+                .unwrap();
+            #[cfg(test)]
+            let chosen = crate::tool_result::finish_arbitrated_response_with_picture_text(
+                &planes,
+                &terminal.request,
+                chosen,
+                picture_text_receipt
+                    .as_deref()
+                    .and_then(std::sync::OnceLock::get),
+            );
+            #[cfg(not(test))]
+            let chosen =
                 crate::tool_result::finish_arbitrated_response(&planes, &terminal.request, chosen);
             let _ = tokio::time::timeout_at(connection_end, async {
                 if let Some(mut pending) = pending {

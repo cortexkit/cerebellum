@@ -15,7 +15,7 @@ use crate::management::{ManagementPlane, TargetResolver};
 use crate::test_support::HANG_GUARD;
 use crate::tool_result::{
     PictureTextDelivery, PictureTextReceipt, PictureTextReceiptCell, PictureTextSlot,
-    PICTURE_TEXT_TEST,
+    PICTURE_TEXT_TEST, PICTURE_TEXT_TEST_BASE_PADDING,
 };
 use crate::{
     AcceptedBindFacts, CancelHandle, JournalPersistence, PlaneJournalStorage, Planes,
@@ -45,7 +45,7 @@ use cerebellum_core::journal::{
 use cortexkit_role_tool_provider::{result, TOOL_RESULT_V1_CAPABILITY};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -426,19 +426,7 @@ async fn wire_read(
             }),
         ),
     );
-    let cards = planes.consent_test.as_ref().unwrap();
-    let answer_and_receive = async {
-        tokio::select! {
-            reply = replies.recv() => reply,
-            question = cards.card(CHANNEL, EPOCH) => {
-                assert!(cards.answer(
-                    question.header.corr,
-                    ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
-                ));
-                replies.recv().await
-            }
-        }
-    };
+    let answer_and_receive = receive_fixture_reply(planes, &mut replies);
     let ((), frame) =
         tokio::time::timeout(HANG_GUARD, async { tokio::join!(call, answer_and_receive) })
             .await
@@ -539,6 +527,23 @@ fn check_delivered_supplement(body: &Value, receipt: &PictureTextReceipt) -> Str
     image_id.to_owned()
 }
 
+async fn receive_fixture_reply(
+    planes: &Planes,
+    replies: &mut tokio::sync::mpsc::Receiver<Frame>,
+) -> Option<Frame> {
+    let cards = planes.consent_test.as_ref().unwrap();
+    tokio::select! {
+        reply = replies.recv() => reply,
+        question = cards.card(CHANNEL, EPOCH) => {
+            assert!(cards.answer(
+                question.header.corr,
+                ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
+            ));
+            replies.recv().await
+        }
+    }
+}
+
 fn worker_test(
     source: &Arc<Shell>,
     delays: &Arc<Mutex<Vec<Duration>>>,
@@ -603,6 +608,573 @@ async fn keyed_synthetic_capture_is_committed_finalized_registered_and_encoded()
 #[tokio::test]
 async fn unkeyed_synthetic_capture_submits_for_the_same_registered_image() {
     admitted_capture(false).await;
+}
+
+#[derive(Clone, Copy)]
+enum BoundaryChange {
+    None,
+    Text,
+    Picture,
+    InvalidEnvelope,
+    RemoveRoute,
+    TerminalStop,
+}
+
+impl BoundaryChange {
+    fn rewrites_body(self) -> bool {
+        matches!(self, Self::Text | Self::Picture | Self::InvalidEnvelope)
+    }
+
+    fn apply(self, candidate: &mut Value) -> bool {
+        match self {
+            Self::None | Self::RemoveRoute | Self::TerminalStop => return false,
+            Self::Text => {
+                let text = candidate["content"][0]["text"].as_str().unwrap();
+                assert!(text.contains(PICTURE_MARKER));
+                candidate["content"][0]["text"] = json!(text.replace(PICTURE_MARKER, "save copy"));
+            }
+            Self::Picture => {
+                let image = candidate["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|part| part["type"] == "image")
+                    .unwrap();
+                let mut data = image["data"].as_str().unwrap().to_owned();
+                assert!(data.starts_with('/'));
+                data.replace_range(..1, "A");
+                image["data"] = json!(data);
+            }
+            Self::InvalidEnvelope => candidate["isError"] = json!(true),
+        }
+        true
+    }
+}
+
+struct BoundaryRestoreHost(u32);
+
+impl crate::terminal_arbiter::RestoreHost for BoundaryRestoreHost {
+    fn now_ms(&mut self) -> u64 {
+        5
+    }
+
+    fn pause_ms(&mut self, _: u64) {
+        panic!("the fixture restores immediately");
+    }
+
+    fn frontmost_pid(&mut self) -> Option<u32> {
+        Some(self.0)
+    }
+
+    fn request_front(&mut self, pid: u32) -> bool {
+        assert_eq!(pid, PID + 1);
+        self.0 = pid;
+        true
+    }
+
+    fn hardware_input_snapshot(
+        &mut self,
+    ) -> Option<crate::computer::dispatch::HardwareInputSnapshot> {
+        Some(crate::computer::dispatch::HardwareInputSnapshot {
+            coverage_start_ms: 0,
+            last_input_ms: None,
+        })
+    }
+}
+
+fn register_boundary_restore(terminal: &TerminalArbiter) {
+    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose, RestoreObligation};
+
+    // The picture was captured without fronting. Add an independent, fake
+    // restore obligation before the arbiter chooses the genuine handler frame.
+    let cell = terminal
+        .register_restore(RestoreObligation {
+            previous_pid: PID + 1,
+            target_pid: PID,
+            target_name: APP.into(),
+            mode: FrontingMode::Foreground,
+            purpose: FrontingPurpose::BringToFront,
+            lock: Box::new(()),
+            host: Box::new(BoundaryRestoreHost(PID)),
+            gate: None,
+        })
+        .unwrap();
+    assert!(cell.begin_front_attempt(0));
+    cell.front_confirmed();
+    cell.front_attempt_returned();
+    assert_eq!(
+        cell.decide().restore,
+        crate::computer::dispatch::RestoreStatus::Restored
+    );
+}
+
+struct BoundaryRead {
+    planes: Planes,
+    source: Arc<Shell>,
+    principal: String,
+    reply: Frame,
+    receipt: PictureTextReceiptCell,
+    encoded_bytes: usize,
+    disclosed_bytes: usize,
+    encoded_handle: String,
+    committed_projection: Option<Value>,
+}
+
+fn boundary_request(corr: u64, keyed: bool) -> Frame {
+    let mut request = read_request(corr);
+    if keyed {
+        let mut body: Value = serde_json::from_slice(&request.body).unwrap();
+        body["call_key"] = json!(CALL_KEY);
+        request = with_boundary_body(request, &body);
+    }
+    request
+}
+
+fn with_boundary_body(frame: Frame, body: &Value) -> Frame {
+    let h = frame.header;
+    Frame::build_with_version(
+        h.ver,
+        h.ty,
+        h.flags,
+        h.channel,
+        h.epoch,
+        h.corr,
+        serde_json::to_vec(body).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn boundary_read(
+    management: &Arc<ManagementPlane>,
+    keyed: bool,
+    recognize: bool,
+    padding: usize,
+    change: BoundaryChange,
+) -> BoundaryRead {
+    let source = Arc::new(Shell {
+        number: recognize.then_some(42),
+        ..Default::default()
+    });
+    let storage = InMemoryJournalStorage::new();
+    let mut planes = planes(storage.clone(), source.clone(), Route::default());
+    planes.management = management.clone();
+    let bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
+    let principal = principal_label(bind.principal.as_ref());
+    let request = boundary_request(1, keyed);
+    let terminal = Arc::new(TerminalArbiter::new(request.clone()));
+    let cancellation = planes.cancellations.register((CHANNEL, EPOCH, 1));
+    let guard = Arc::new(planes.health.enter_request());
+    let fixture = worker_test(&source, &Arc::default(), Some(capture(PID)));
+    let recorder = fixture.job.recorder.clone();
+    let slot = PictureTextSlot::default();
+    let receipt = slot.receipt.clone();
+    let worker_planes = planes.clone();
+    let (writer, mut replies) = tokio::sync::mpsc::channel(8);
+    let (proxy, outgoing) = tokio::sync::mpsc::channel(8);
+    let (sizing, encoded) = oneshot::channel();
+    let worker = PICTURE_TEXT_TEST.scope(
+        fixture,
+        PICTURE_TEXT.scope(slot, async move {
+            let (handler_writer, mut handler_replies) = tokio::sync::mpsc::channel(8);
+            let handler = Box::pin(crate::tool_dispatch::handle_keyed_tool_request(
+                request,
+                &handler_writer,
+                &worker_planes,
+            ));
+            PICTURE_TEXT_TEST_BASE_PADDING
+                .scope(Cell::new(Some(padding)), async {
+                    handler.await.unwrap();
+                    assert!(PICTURE_TEXT_TEST_BASE_PADDING.with(|padding| padding.get().is_none()));
+                })
+                .await;
+            let frame = handler_replies.try_recv().unwrap();
+            assert!(handler_replies.try_recv().is_err());
+            assert_eq!(frame.header.ty, FrameType::Response);
+            let mut body: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert!(body.get("fronting").is_none());
+            assert_eq!(body["structuredContent"]["outcome"], "completed");
+            PICTURE_TEXT.with(|slot| {
+                assert_eq!(slot.receipt.get().is_some(), recognize);
+                if let Some(receipt) = slot.receipt.get() {
+                    assert!(receipt.matches_committed_projection(frame.header.ty, &body));
+                }
+            });
+            let encoded_bytes = frame.body.len();
+            let encoded_handle = body["structuredContent"]["image_handle"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let committed_projection = change.rewrites_body().then(|| {
+                json!({
+                    "structuredContent": {
+                        "state_text": body["structuredContent"]["state_text"],
+                        "image": body["structuredContent"]["image"],
+                    },
+                    "content": body["content"],
+                })
+            });
+            let changed = change.apply(&mut body);
+            let frame = if changed {
+                with_boundary_body(frame, &body)
+            } else {
+                frame
+            };
+            let terminal = TerminalArbiter::current().unwrap();
+            let stop = matches!(change, BoundaryChange::TerminalStop);
+            if stop {
+                // Choose a real stop after the handler encoded its reply, but
+                // before making the handler's frame available to the arbiter.
+                assert!(terminal.stop(TerminalCause::Cancelled));
+                let chosen = terminal.chosen_body_for_test().unwrap();
+                assert_eq!(chosen["outcome"], "dispatch_outcome_unknown");
+                assert!(chosen.get("content").is_none());
+            } else {
+                register_boundary_restore(&terminal);
+            }
+            if matches!(change, BoundaryChange::RemoveRoute) {
+                // The handler already encoded its reply. Lose only the bind so
+                // settlement still sees the response chosen by the arbiter.
+                worker_planes.routes.remove(CHANNEL, EPOCH).unwrap();
+            }
+            sizing
+                .send((
+                    encoded_bytes,
+                    usize::from(changed),
+                    encoded_handle,
+                    committed_projection,
+                ))
+                .unwrap();
+            if !stop {
+                proxy.send(frame).await.unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let end = tokio::time::Instant::now() + HANG_GUARD;
+    let managed = Box::pin(crate::terminal_arbiter::run_arbitrated_route(
+        worker,
+        outgoing,
+        writer,
+        planes.clone(),
+        cancellation,
+        guard,
+        terminal.clone(),
+        end,
+        end,
+    ));
+    let ((), reply) = tokio::time::timeout(HANG_GUARD, async {
+        tokio::join!(managed, receive_fixture_reply(&planes, &mut replies))
+    })
+    .await
+    .unwrap();
+    let reply = reply.unwrap();
+    let disclosed_bytes = *terminal.picture_text_boundary_bytes_for_test.get().unwrap();
+    let (encoded_bytes, changes, encoded_handle, committed_projection) = encoded.await.unwrap();
+    assert_eq!(changes, usize::from(change.rewrites_body()));
+    assert!(terminal.witness.committed());
+    assert_eq!(recorded_result(&storage)["image_returned"], true);
+    assert_eq!(
+        recorder.submitted.load(Ordering::Relaxed),
+        usize::from(recognize)
+    );
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert!(encoded_bytes < result::MAX_RESULT_BYTES);
+    if matches!(change, BoundaryChange::TerminalStop) {
+        assert!(disclosed_bytes < encoded_bytes);
+    } else {
+        assert_eq!(reply.header.len as usize, reply.body.len());
+        assert!(disclosed_bytes > encoded_bytes);
+    }
+    BoundaryRead {
+        planes,
+        source,
+        principal,
+        reply,
+        receipt,
+        encoded_bytes,
+        disclosed_bytes,
+        encoded_handle,
+        committed_projection,
+    }
+}
+
+impl BoundaryRead {
+    fn body(&self) -> Value {
+        serde_json::from_slice(&self.reply.body).unwrap()
+    }
+
+    fn lookup(&self) -> Lookup {
+        self.planes.calls.lookup(&self.principal, CALL_KEY)
+    }
+
+    fn assert_retained(&self, len: Option<usize>) {
+        let Lookup::Own(snapshot) = self.lookup() else {
+            panic!("the managed call did not settle");
+        };
+        assert_eq!(snapshot.state, CallState::Replied);
+        let cached = snapshot.reply.unwrap();
+        assert_eq!(cached.picture_text_original_len(), len);
+        assert_eq!(
+            cached
+                .readdressed(self.reply.header.ver, CHANNEL, EPOCH, 1)
+                .body,
+            self.reply.body
+        );
+    }
+
+    async fn exchange(&self, request: Frame) -> Frame {
+        let corr = request.header.corr;
+        let _cancel = self.planes.cancellations.register((CHANNEL, EPOCH, corr));
+        let (writer, mut replies) = tokio::sync::mpsc::channel(8);
+        let handler = Box::pin(crate::tool_dispatch::handle_keyed_tool_request(
+            request,
+            &writer,
+            &self.planes,
+        ));
+        tokio::time::timeout(
+            HANG_GUARD,
+            crate::call_context::ROUTE_GUARD
+                .scope(Arc::new(self.planes.health.enter_request()), handler),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let reply = replies.try_recv().unwrap();
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "exchange {corr}: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert!(replies.try_recv().is_err());
+        reply
+    }
+
+    async fn assert_ordinary_replays_and_withdrawal(&self) {
+        let reads = self.source.reads.load(Ordering::Relaxed);
+        let body = self.body();
+        let v1 = self.exchange(boundary_request(2, true)).await;
+        assert_eq!(v1.body, self.reply.body);
+
+        let withdraw = with_boundary_body(
+            read_request(3),
+            &json!({"name":"tool.withdraw", "arguments":{"call_key":CALL_KEY}}),
+        );
+        let withdrawn = self.exchange(withdraw).await;
+        let withdrawn: Value = serde_json::from_slice(&withdrawn.body).unwrap();
+        assert_eq!(
+            withdrawn,
+            json!({"answer":"completed", "result_retained":true, "result":body})
+        );
+
+        let mut legacy_bind = self.planes.routes.get(CHANNEL, EPOCH).unwrap();
+        legacy_bind
+            .consumer_capabilities
+            .retain(|cap| cap != TOOL_RESULT_V1_CAPABILITY);
+        self.planes.routes.insert(CHANNEL, EPOCH, legacy_bind);
+        let legacy = self.exchange(boundary_request(4, true)).await;
+        let legacy: Value = serde_json::from_slice(&legacy.body).unwrap();
+        assert_eq!(legacy, body["structuredContent"]);
+        assert_eq!(self.source.reads.load(Ordering::Relaxed), reads);
+    }
+}
+
+fn assert_boundary_matches_ordinary(read: &BoundaryRead, ordinary: &BoundaryRead) {
+    let mut body = read.body();
+    let receipt = read.receipt.get().unwrap();
+    assert!(receipt.matches_removed_projection(read.reply.header.ty, &body));
+    assert!(!receipt.contains_committed_text(&body));
+    let mut control = ordinary.body();
+    assert_eq!(body["fronting"]["restore"], "restored");
+    // Independent captures allocate different picture IDs and mint different
+    // handles. Verify each handle survived, then align only those identifiers.
+    assert_eq!(
+        body["structuredContent"]["image_handle"],
+        read.encoded_handle
+    );
+    assert_eq!(
+        control["structuredContent"]["image_handle"],
+        ordinary.encoded_handle
+    );
+    control["structuredContent"]["image_handle"] = json!(read.encoded_handle);
+    let previous_id = control["structuredContent"]["image"]["image_id"].take();
+    let image_id = &body["structuredContent"]["image"]["image_id"];
+    control["structuredContent"]["image"]["image_id"] = image_id.clone();
+    let caption = control["content"][1]["text"].as_str().unwrap();
+    let previous_caption = format!("Image {},", previous_id.as_str().unwrap());
+    assert!(caption
+        .lines()
+        .any(|line| line.starts_with(&previous_caption)));
+    let caption = caption.replacen(
+        &previous_caption,
+        &format!("Image {},", image_id.as_str().unwrap()),
+        1,
+    );
+    control["content"][1]["text"] = json!(caption);
+    let images: Vec<_> = control["content"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|part| part["type"] == "image")
+        .collect();
+    assert_eq!(images.len(), 1);
+    for image in images {
+        assert_eq!(image["id"], previous_id);
+        let alt = image["alt"].as_str().unwrap();
+        let old_prefix = format!("Image {} (", previous_id.as_str().unwrap());
+        let dimensions = alt.strip_prefix(&old_prefix).unwrap();
+        image["alt"] = json!(format!(
+            "Image {} ({dimensions}",
+            image_id.as_str().unwrap()
+        ));
+        image["id"] = image_id.clone();
+    }
+    if serde_json::to_vec(&control).unwrap() != read.reply.body {
+        // Avoid dumping megabytes of padding if a comparison fails.
+        let expected = control["structuredContent"]["fixture_padding"].take();
+        let actual = body["structuredContent"]["fixture_padding"].take();
+        assert!(expected == actual, "rollback changed the ordinary padding");
+        assert_eq!(control, body);
+        panic!("rollback changed the ordinary wire serialization");
+    }
+}
+
+#[tokio::test]
+async fn managed_picture_text_boundary_preserves_the_ordinary_reply_at_the_limit() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    let small = boundary_read(&management, true, true, 0, BoundaryChange::None).await;
+    let padding = result::MAX_RESULT_BYTES - small.disclosed_bytes;
+    let below = boundary_read(&management, true, true, padding - 1, BoundaryChange::None).await;
+    assert_eq!(below.disclosed_bytes, result::MAX_RESULT_BYTES - 1);
+    assert_eq!(below.reply.body.len(), below.disclosed_bytes);
+    assert_eq!(below.body()["fronting"]["restore"], "restored");
+    let receipt = below.receipt.get().unwrap();
+    check_delivered_supplement(&below.body(), receipt);
+    below.assert_retained(Some(receipt.original_len));
+
+    for keyed in [true, false] {
+        let at = boundary_read(&management, keyed, true, padding, BoundaryChange::None).await;
+        let ordinary =
+            boundary_read(&management, keyed, false, padding, BoundaryChange::None).await;
+        assert_eq!(at.disclosed_bytes, result::MAX_RESULT_BYTES);
+        assert!(ordinary.disclosed_bytes < result::MAX_RESULT_BYTES);
+        assert_eq!(ordinary.reply.body.len(), ordinary.disclosed_bytes);
+        assert!(ordinary.encoded_bytes < at.encoded_bytes);
+        assert_boundary_matches_ordinary(&at, &ordinary);
+        if keyed {
+            at.assert_retained(None);
+            ordinary.assert_retained(None);
+            at.assert_ordinary_replays_and_withdrawal().await;
+            ordinary.assert_ordinary_replays_and_withdrawal().await;
+        } else {
+            assert!(!matches!(at.lookup(), Lookup::Own(_)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn managed_picture_text_boundary_preserves_a_plain_terminal_stop() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    let expected = json!({
+        "outcome": "dispatch_outcome_unknown",
+        "effect_status": "effect_indeterminate",
+        "detail": {
+            "dispatched": true,
+            "step": "dispatch",
+            "held_state": "none_held",
+            "reason": "cancelled",
+        },
+        "remedy": "read the state before retrying",
+    });
+    let control = boundary_read(&management, true, false, 0, BoundaryChange::TerminalStop).await;
+    let read = boundary_read(&management, true, true, 0, BoundaryChange::TerminalStop).await;
+    assert!(control.receipt.get().is_none());
+    assert!(read.receipt.get().is_some());
+    for stop in [&control, &read] {
+        assert_eq!(stop.body()["structuredContent"], expected);
+        let Lookup::Own(snapshot) = stop.lookup() else {
+            panic!("the terminal stop did not settle");
+        };
+        assert_eq!(snapshot.state, CallState::Unknown);
+        let cached = snapshot.reply.expect("retain the genuine terminal stop");
+        assert_eq!(cached.picture_text_original_len(), None);
+        assert_eq!(cached.result().unwrap(), stop.body());
+    }
+    assert_eq!(read.reply.body, control.reply.body);
+    assert_eq!(read.reply.header.len as usize, read.reply.body.len());
+}
+
+#[tokio::test]
+async fn managed_picture_text_boundary_rolls_back_after_the_route_binding_is_removed() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    let small = boundary_read(&management, true, true, 0, BoundaryChange::None).await;
+    let padding = result::MAX_RESULT_BYTES - small.disclosed_bytes;
+    let read = boundary_read(
+        &management,
+        true,
+        true,
+        padding,
+        BoundaryChange::RemoveRoute,
+    )
+    .await;
+    assert!(read.planes.routes.get(CHANNEL, EPOCH).is_none());
+    assert_eq!(read.disclosed_bytes, result::MAX_RESULT_BYTES);
+    assert!(
+        read.reply.body.len() < result::MAX_RESULT_BYTES,
+        "finalizer returned {} unchecked bytes after the route binding disappeared",
+        read.reply.body.len(),
+    );
+    let ordinary = boundary_read(
+        &management,
+        true,
+        false,
+        padding,
+        BoundaryChange::RemoveRoute,
+    )
+    .await;
+    assert_boundary_matches_ordinary(&read, &ordinary);
+    read.assert_retained(None);
+}
+
+#[tokio::test]
+async fn managed_picture_text_boundary_refuses_unproven_or_still_invalid_rollbacks() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    let small = boundary_read(&management, true, true, 0, BoundaryChange::None).await;
+    let padding = result::MAX_RESULT_BYTES - small.disclosed_bytes;
+    for (change, padding) in [
+        (BoundaryChange::Text, padding),
+        (BoundaryChange::Picture, padding),
+        (BoundaryChange::InvalidEnvelope, 0),
+    ] {
+        let read = boundary_read(&management, true, true, padding, change).await;
+        if matches!(change, BoundaryChange::InvalidEnvelope) {
+            assert!(read.disclosed_bytes < result::MAX_RESULT_BYTES);
+        } else {
+            assert_eq!(read.disclosed_bytes, result::MAX_RESULT_BYTES);
+        }
+        let body = read.body();
+        assert_eq!(body["errorCode"], "outcome_unknown");
+        assert_eq!(
+            body["content"],
+            json!([{"type":"text", "text":"Outcome unknown."}])
+        );
+        assert!(body["structuredContent"]["image"].is_null());
+        assert!(body["structuredContent"]["state_text"].is_null());
+        let receipt = read.receipt.get().unwrap();
+        assert!(!receipt.matches_removed_projection(read.reply.header.ty, &body));
+        assert!(receipt.matches_committed_projection(
+            read.reply.header.ty,
+            read.committed_projection.as_ref().unwrap(),
+        ));
+        let Lookup::Own(snapshot) = read.lookup() else {
+            panic!("the managed fallback did not settle");
+        };
+        assert_eq!(snapshot.state, CallState::Unknown);
+        if let Some(cached) = snapshot.reply {
+            assert_eq!(cached.picture_text_original_len(), None);
+            assert_eq!(cached.result().unwrap(), body);
+        }
+    }
 }
 
 fn settled_picture_cut(
