@@ -141,7 +141,9 @@ async fn explicit_handoff_blocks_only_actions_until_resumed_or_the_prompt_clears
 async fn navigation_waiting_for_consent_cannot_dispatch_after_present() {
     let (called, entered) = tokio::sync::oneshot::channel();
     let (release, reply) = tokio::sync::oneshot::channel();
-    let script = ScriptedCingulate::new().accept_execution_reports();
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
     script
         .then(
             wire::CONSENT_REQUEST,

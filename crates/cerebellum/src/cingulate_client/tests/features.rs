@@ -1,5 +1,5 @@
 use super::*;
-use crate::cingulate_client::features::{discover, CingulateFeatures};
+use crate::cingulate_client::features::{discover, test_answer_uptime, CingulateFeatures};
 use subc_protocol::manifest::CapabilityDeclarations;
 
 #[tokio::test]
@@ -7,8 +7,12 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
     use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse};
     use subc_transport::{read_frame, write_frame};
     for mode in [
+        "answer-uptime-only",
+        "no-catalog-reply",
         "absent",
         "error",
+        "no-cingulate-entry",
+        "undeclared",
         "present",
         "single-use-only",
         "no-expiry-only",
@@ -34,7 +38,10 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     module_id: Some("cingulate".into())
                 }
             );
-            let entry = CatalogEntry::new(
+            if mode == "no-catalog-reply" {
+                return;
+            }
+            let mut entry = CatalogEntry::new(
                 if mode == "other-module" {
                     "unrelated"
                 } else {
@@ -45,14 +52,17 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
             )
             .with_capabilities(Some(CapabilityDeclarations {
                 provides: match mode {
-                    "present" => vec![
+                    // A capability list on an error frame is not an advertisement.
+                    "present" | "error" => vec![
                         "consent-option-group/v1".into(),
                         "consent-single-use/v1".into(),
                         "consent-no-expiry/v1".into(),
                         "secret-use-approval/v1".into(),
                         "consent-card-picks/v1".into(),
                         "card-presence/v1".into(),
+                        "answer-uptime/v1".into(),
                     ],
+                    "answer-uptime-only" => vec!["answer-uptime/v1".into()],
                     "single-use-only" => vec!["consent-single-use/v1".into()],
                     "no-expiry-only" => vec!["consent-no-expiry/v1".into()],
                     "secret-use-only" => vec!["secret-use-approval/v1".into()],
@@ -64,6 +74,9 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "secret-use-approval/v10".into(),
                         "consent-card-picks/v10".into(),
                         "card-presence/v10".into(),
+                        "answer-uptime/v10".into(),
+                        "answer-uptime/v1-extra".into(),
+                        "Answer-uptime/v1".into(),
                     ],
                     "other-module" => vec![
                         "consent-option-group/v1".into(),
@@ -72,15 +85,23 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "secret-use-approval/v1".into(),
                         "consent-card-picks/v1".into(),
                         "card-presence/v1".into(),
+                        "answer-uptime/v1".into(),
                     ],
                     _ => vec![],
                 },
                 requires: vec![],
                 must_never_reach: vec![],
             }));
+            if mode == "undeclared" {
+                entry = entry.with_capabilities(None);
+            }
             let response = ClientControlResponse::CatalogList {
                 generation: 1,
-                modules: vec![entry],
+                modules: if mode == "no-cingulate-entry" {
+                    vec![]
+                } else {
+                    vec![entry]
+                },
                 subc_ops: vec![],
             };
             let body = if mode == "malformed" {
@@ -114,7 +135,9 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     secret_use_approval: true,
                     card_picks: true,
                     card_presence: true,
+                    answer_uptime: true,
                 }),
+                "answer-uptime-only" => test_answer_uptime(),
                 "single-use-only" => Some(CingulateFeatures {
                     single_use: true,
                     ..Default::default()
@@ -135,12 +158,37 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     card_presence: true,
                     ..Default::default()
                 }),
-                "absent" | "other-module" | "unknown" => Some(CingulateFeatures::default()),
+                "absent" | "no-cingulate-entry" | "undeclared" | "other-module" | "unknown" =>
+                    Some(CingulateFeatures::default()),
                 _ => None,
             },
             "{mode}"
         );
         peer.await.unwrap();
+    }
+}
+
+#[test]
+fn answer_uptime_capability_does_not_change_raw_records_or_trust_parsed_only_records() {
+    let raw = json!({
+        "elicitation_id":"example",
+        "state":"answered",
+        "answered_choice_id":"allow_30m",
+        "answered_uptime_ms":25,
+    });
+    let parsed = Record::parse(raw.clone()).unwrap();
+    assert_eq!(parsed.answered_uptime_ms(), None);
+    assert_eq!(parsed.raw, raw);
+
+    for (features, expected) in [
+        (None, None),
+        (Some(CingulateFeatures::default()), None),
+        (test_answer_uptime(), Some(25)),
+    ] {
+        let received = parsed.clone().received_at(Some(26_000_000), features);
+        assert_eq!(received.answered_uptime_ms(), expected);
+        assert_eq!(received.received_uptime_ns, Some(26_000_000));
+        assert_eq!(received.raw, raw);
     }
 }
 
@@ -223,6 +271,7 @@ async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_sa
             secret_use_approval: false,
             card_picks: false,
             card_presence: false,
+            answer_uptime: false,
         }),
         false,
     )
@@ -239,6 +288,7 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
             secret_use_approval: false,
             card_picks: false,
             card_presence: false,
+            answer_uptime: false,
         }),
         true,
     )

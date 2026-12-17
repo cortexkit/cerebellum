@@ -1060,6 +1060,7 @@ async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profi
     let service = ScriptedCingulate::new().accept_execution_reports();
     service.report_features(Some(CingulateFeatures {
         card_picks: true,
+        answer_uptime: true,
         ..Default::default()
     }));
     let planes = asked_ahead_device_check_planes(&service);

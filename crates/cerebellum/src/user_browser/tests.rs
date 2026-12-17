@@ -369,7 +369,9 @@ impl Fixture {
         let planes = planes.with_cingulate(opener, registry_store);
         // The site double accepts answers on this computer, so it reports the
         // suspend-inclusive clock of the grant store that will apply them.
-        *site.uptime.lock().unwrap() = planes.management.unified_agent_grants().cloned();
+        let uptime = planes.management.unified_agent_grants().cloned();
+        site.features.lock().unwrap().answer_uptime = uptime.is_some();
+        *site.uptime.lock().unwrap() = uptime;
         let planes = Arc::new(planes);
         for channel in [1, 2] {
             let frame = tool_frame(channel, 1, json!({"action":"status"}));

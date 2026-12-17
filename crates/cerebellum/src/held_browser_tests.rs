@@ -221,6 +221,7 @@ async fn fixture_with_consent(
     journal::call_records::InMemoryCallRecordStorage,
 ) {
     let consent = tests::ScriptedConsent::new();
+    consent.script.advertise_answer_uptime();
     if detached {
         detach(&consent, "browser-card");
     } else {
@@ -1318,6 +1319,7 @@ async fn safety_level_agent_browser_prioritizes_all_sites_and_sends_device_check
         .any(|method| method == CONSENT_REQUEST));
 
     consent.script.report_features(Some(CingulateFeatures {
+        answer_uptime: true,
         option_group: true,
         card_picks: true,
         ..Default::default()

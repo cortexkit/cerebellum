@@ -227,6 +227,7 @@ pub struct Record {
     /// any settlement or ordering. Not part of the wire format: `None` for a
     /// record parsed anywhere else, and never filled in later.
     pub(crate) received_uptime_ns: Option<u64>,
+    answered_uptime_ms: Option<u64>,
 }
 
 impl Record {
@@ -314,22 +315,32 @@ impl Record {
             detached: object.get("detached").and_then(Value::as_bool) == Some(true),
             raw: value,
             received_uptime_ns: None,
+            answered_uptime_ms: None,
         })
     }
 
     /// This record as delivered in a reply that arrived when the consent
-    /// desk's elapsed clock read `received_uptime_ns`.
-    pub(crate) fn received_at(mut self, received_uptime_ns: Option<u64>) -> Self {
+    /// desk's elapsed clock read `received_uptime_ns`. Only a declaration on
+    /// the receiving route vouches for the meaning of the wire field.
+    pub(crate) fn received_at(
+        mut self,
+        received_uptime_ns: Option<u64>,
+        features: Option<super::features::CingulateFeatures>,
+    ) -> Self {
         self.received_uptime_ns = received_uptime_ns;
+        self.answered_uptime_ms = super::features::negotiated(features)
+            .answer_uptime
+            .then(|| self.raw.get("answered_uptime_ms").and_then(Value::as_u64))
+            .flatten();
         self
     }
 
     /// The suspend-inclusive uptime, in whole milliseconds since boot rounded
-    /// down, at which the computer that raised the card accepted its answer.
-    /// `None` when the record carries no such reading or carries one that is
-    /// not an unsigned integer. This is the only place that reads the field.
+    /// down, at which the local computer first accepted the answer. `None`
+    /// unless the receiving route advertised the capability and the record
+    /// carried an unsigned integer.
     pub fn answered_uptime_ms(&self) -> Option<u64> {
-        self.raw.get("answered_uptime_ms")?.as_u64()
+        self.answered_uptime_ms
     }
 
     pub fn is_settled(&self) -> bool {

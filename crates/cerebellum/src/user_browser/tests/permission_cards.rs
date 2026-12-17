@@ -594,7 +594,9 @@ async fn a_late_thirty_minute_answer_keeps_its_original_deadline() {
                 .with_clock(clock)
                 .with_lease_clock(uptime.clone()),
         );
-        let script = ScriptedCingulate::new().accept_execution_reports();
+        let script = ScriptedCingulate::new()
+            .accept_execution_reports()
+            .advertise_answer_uptime();
         let fixture = Fixture::with_agent_grants(Some(Arc::new(Arc::clone(&script))), Some(store));
         let tab = fixture.claim(1).await;
         script
@@ -710,6 +712,7 @@ async fn apply_detached_site_answer(
     let answered_at = store.now_ms();
     let answer =
         super::website_reader::answer_accepted(store, "el_late_site", choice, Some(answered_at));
+    script.advertise_answer_uptime();
     script
         .then(
             wire::CONSENT_ANSWERS,
@@ -944,6 +947,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         secret_use_approval: true,
         card_picks: false,
         card_presence: false,
+        answer_uptime: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")
@@ -1594,7 +1598,10 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
         }
         let record = Record::parse(answer_accepted(&store, "el_card", choice, Some(T)))
             .unwrap()
-            .received_at(store.arrival_uptime_ns());
+            .received_at(
+                store.arrival_uptime_ns(),
+                crate::cingulate_client::features::test_answer_uptime(),
+            );
         let lock = fixture.planes.consent.settlement_lock(&card.session);
         let _settlement = lock.lock().await;
         let settled = fixture

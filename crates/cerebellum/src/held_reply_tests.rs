@@ -439,6 +439,7 @@ async fn declared_terminal_refusals_never_hold() {
 #[tokio::test]
 async fn approved_consent_resumes_basal_call_and_keeps_cached_result_until_acknowledged() {
     let consent = tests::ScriptedConsent::new();
+    consent.script.advertise_answer_uptime();
     detach(&consent, "approved-site");
     let planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
@@ -782,6 +783,7 @@ async fn scope_end_fixture_calls(
     calls: Option<Arc<journal::call_records::CallRecords>>,
 ) -> (Planes, tests::ScriptedConsent) {
     let consent = tests::ScriptedConsent::new();
+    consent.script.advertise_answer_uptime();
     detach(&consent, "scope-card");
     let mut planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
@@ -1618,6 +1620,7 @@ async fn consent_drain_cannot_overtake_the_held_custody_write() {
     });
     let release = ReleaseCustody(gate.clone());
     let consent = tests::ScriptedConsent::new();
+    consent.script.advertise_answer_uptime();
     detach(&consent, "racing-card");
     let mut planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
@@ -1707,6 +1710,7 @@ impl journal::call_records::CallRecordStorage for FailingStorage {
 #[tokio::test]
 async fn failed_consent_custody_settlement_does_not_ack_the_answer() {
     let consent = tests::ScriptedConsent::new();
+    consent.script.advertise_answer_uptime();
     detach(&consent, "failed-custody");
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut planes = attach_consent(

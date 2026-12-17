@@ -3,6 +3,7 @@
 //! bounded by the reply's arrival, never shortened or ended by wall time.
 
 use super::*;
+use crate::cingulate_client::features::CingulateFeatures;
 
 const HOUR: u64 = 60 * MINUTE;
 /// The wall time when the card is requested: ten hours, so the wall clock can
@@ -30,6 +31,70 @@ fn accepted(id: &str, choice: BrowserGrantChoice, stamp: u64, accepted: u64) -> 
     let mut record = answer(id, choice, stamp);
     record["answered_uptime_ms"] = json!(accepted);
     record
+}
+
+#[tokio::test]
+async fn profile_direct_answer_uptime_capability_controls_timed_grants_only() {
+    for (choice, capability, granted) in [
+        (SiteThirtyMinutes, false, false),
+        (SiteThirtyMinutes, true, true),
+        (OriginAlways, false, true),
+    ] {
+        let fixture = Fixture::new(false);
+        fixture.service.report_features(Some(CingulateFeatures {
+            answer_uptime: capability,
+            ..Default::default()
+        }));
+        let (_, settlement) = fixture.in_call(choice, || {}).await;
+        let case = format!("{choice:?}, capability={capability}");
+        assert_eq!(
+            settlement,
+            if granted {
+                BrowserGrantSettlement::Granted(choice)
+            } else {
+                BrowserGrantSettlement::NotGranted
+            },
+            "{case}"
+        );
+        assert_eq!(fixture.rows().len(), usize::from(granted), "{case}");
+        if !granted {
+            assert_eq!(fixture.effect("held"), Some(WebsiteEffect::NotApplied));
+        }
+    }
+}
+
+#[tokio::test]
+async fn profile_delayed_answer_uptime_capability_is_read_on_the_receiving_route() {
+    for (choice, receiving, granted) in [
+        (SiteThirtyMinutes, Some(false), false),
+        (SiteThirtyMinutes, None, false),
+        (SiteThirtyMinutes, Some(true), true),
+        (OriginAlways, None, true),
+    ] {
+        let fixture = Fixture::new(false);
+        fixture.clock.set_ms_for_test(ASKED);
+        fixture.uptime.set_ms(MINUTE);
+        fixture.service.report_features(Some(CingulateFeatures {
+            answer_uptime: receiving != Some(true),
+            ..Default::default()
+        }));
+        fixture.file("ahead", &[FIRST], Browse, &[choice]).await;
+        fixture
+            .service
+            .report_features(receiving.map(|answer_uptime| CingulateFeatures {
+                answer_uptime,
+                ..Default::default()
+            }));
+        fixture.advance_ms(2 * MINUTE);
+        let record = accepted("ahead", choice, ASKED + MINUTE, 2 * MINUTE);
+        fixture.feed(vec![record]).await;
+        let case = format!("{choice:?}, receiving capability={receiving:?}");
+        assert_eq!(reads_first(&fixture), granted, "{case}");
+        assert_eq!(fixture.rows().len(), usize::from(granted), "{case}");
+        if !granted {
+            assert_eq!(fixture.effect("ahead"), Some(WebsiteEffect::NotApplied));
+        }
+    }
 }
 
 #[tokio::test]
