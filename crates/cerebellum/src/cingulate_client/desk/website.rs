@@ -514,6 +514,8 @@ fn admission<'a>(
     let Some(row) = row else {
         // A feed proves which answer was earlier, not when a row was revoked.
         // The offer must have seen the absence and the same consumed receipt.
+        // A backward wall-clock adjustment between asking and approving can
+        // deny a legitimate Allow. Fail closed if we cannot order the answer.
         return if before.is_some_and(|before| before < answered_at) {
             Insert
         } else {
@@ -850,6 +852,9 @@ impl ConsentDesk {
         let granted_at_ms = deadline
             .as_ref()
             .map_or(start, |deadline| deadline.granted_at_ms);
+        store
+            .resume_pending_write()
+            .map_err(|error| error.to_string())?;
         let previous = exact_row(store, &selection.identity)?;
         let mut registry = lock(&self.registry);
         if registry.get(&current.elicitation_id) != Some(&current) {
@@ -961,8 +966,8 @@ impl ConsentDesk {
         };
         // Record what the write did, still inside this ordering lock. A store
         // that already holds this card's rows says nothing new, so it leaves
-        // the effect unknown. A failed save keeps the effect in memory for the
-        // next save and changes nothing about the grant.
+        // the effect unknown. A failed save adds no authority, but a
+        // withdrawal can still take effect.
         let effect = match &result {
             Ok(BrowserAnswerWrite::Applied(_)) => WebsiteEffect::applied(&installed),
             Ok(BrowserAnswerWrite::NotApplied | BrowserAnswerWrite::ExpiredDuringSave) | Err(_) => {

@@ -1,0 +1,195 @@
+use super::{
+    lock, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, GrantState,
+    GrantSubject, GrantWriteDirection, GrantWriteFailure,
+};
+
+impl AgentGrants {
+    /// Retry reconciliation on a write path, never on a grant lookup.
+    pub(crate) fn resume_pending_write(&self) -> Result<(), AgentGrantStoreError> {
+        self.recover_for_write(&mut lock(&self.state))
+    }
+
+    pub(super) fn recover_for_write(
+        &self,
+        state: &mut GrantState,
+    ) -> Result<(), AgentGrantStoreError> {
+        if state.after_recovery.is_some() {
+            self.storage.retry_recovery()?;
+            state.stored = Ok(state.after_recovery.take().expect("fenced projection"));
+            self.note_availability(true);
+        }
+        state.stored.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
+    pub(super) fn save_transition(
+        &self,
+        state: &mut GrantState,
+        next: &mut AgentGrantStoreState,
+    ) -> Result<(), AgentGrantStoreError> {
+        use GrantWriteDirection::{Narrowing, Widening};
+        let current = state.stored.as_ref().map_err(Clone::clone)?;
+        let (narrows, widens) = self.durable_changes(current, next);
+        if !widens {
+            if let Err(failure) = self.save_without_temporary_websites(next, Narrowing) {
+                let narrowed = self.narrowed_projection(current, next);
+                return Err(self.failed_transition(state, failure, Some(narrowed)));
+            }
+            return Ok(());
+        }
+        if narrows {
+            // Hold the state lock through both saves. If the second fails,
+            // publish only the withdrawal, never the unconfirmed authority.
+            let mut narrowed = self.narrowed_projection(current, next);
+            if let Err(failure) = self.save_without_temporary_websites(&mut narrowed, Narrowing) {
+                return Err(self.failed_transition(state, failure, Some(narrowed)));
+            }
+            if let Err(failure) = self.save_without_temporary_websites(next, Widening) {
+                self.publish_withdrawal(state, narrowed);
+                return Err(self.failed_transition(state, failure, None));
+            }
+            return Ok(());
+        }
+        self.save_without_temporary_websites(next, Widening)
+            .map_err(|failure| self.failed_transition(state, failure, None))
+    }
+
+    fn failed_transition(
+        &self,
+        state: &mut GrantState,
+        failure: GrantWriteFailure,
+        narrowed: Option<AgentGrantStoreState>,
+    ) -> AgentGrantStoreError {
+        match failure {
+            GrantWriteFailure::NotReplaced(error) => error,
+            GrantWriteFailure::Reconciled(error) => {
+                if let Some(narrowed) = narrowed {
+                    self.publish_withdrawal(state, narrowed);
+                }
+                error
+            }
+            GrantWriteFailure::Fenced { original, recovery } => {
+                if let Some(narrowed) = narrowed {
+                    self.publish_withdrawal(state, narrowed);
+                }
+                let fence = AgentGrantStoreError::Unreadable {
+                    detail: format!("grant write requires recovery: {original}; {recovery}"),
+                };
+                state.after_recovery = std::mem::replace(&mut state.stored, Err(fence)).ok();
+                self.note_availability(false);
+                original
+            }
+        }
+    }
+
+    fn publish_withdrawal(&self, state: &mut GrantState, narrowed: AgentGrantStoreState) {
+        state
+            .websites
+            .publish(&narrowed.grants, &[], None, self.machine_uuid.as_deref());
+        state.stored = Ok(narrowed);
+        self.changed
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    fn note_availability(&self, available: bool) {
+        if self.reports_durable_health {
+            crate::computer_grants::ComputerGrants::note_durable_store_availability(available);
+        }
+        self.changed
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    fn durable_changes(
+        &self,
+        current: &AgentGrantStoreState,
+        next: &AgentGrantStoreState,
+    ) -> (bool, bool) {
+        let loses_authority = |from: &AgentGrantStoreState, to: &AgentGrantStoreState| {
+            from.grants
+                .iter()
+                .filter(|row| self.is_durable(row))
+                .any(|old| {
+                    same_row(to, old)
+                        .filter(|row| self.is_durable(row))
+                        .is_none_or(|new| !covers_terms(new, old))
+                })
+        };
+        (
+            loses_authority(current, next),
+            loses_authority(next, current),
+        )
+    }
+
+    fn narrowed_projection(
+        &self,
+        current: &AgentGrantStoreState,
+        next: &AgentGrantStoreState,
+    ) -> AgentGrantStoreState {
+        let grants = current
+            .grants
+            .iter()
+            .filter_map(|old| {
+                let new = same_row(next, old)?;
+                if !self.is_durable(old) {
+                    // Keep an existing elapsed lease, but never issue a new one
+                    // when the approval was not confirmed.
+                    Some(old.clone())
+                } else if !self.is_durable(new) {
+                    None
+                } else if covers_terms(old, new) {
+                    Some(new.clone())
+                } else if covers_terms(new, old) {
+                    Some(old.clone())
+                } else {
+                    // Signature changes (or mixed scope changes) need a removal
+                    // before installing the incomparable replacement.
+                    None
+                }
+            })
+            .collect();
+        AgentGrantStoreState {
+            version: current.version,
+            grants,
+        }
+    }
+
+    pub(super) fn is_durable(&self, row: &AgentGrant) -> bool {
+        !row.temporary_website()
+            || self
+                .machine_uuid
+                .as_deref()
+                .is_some_and(|machine| machine != row.machine_uuid)
+    }
+}
+
+fn same_row<'a>(state: &'a AgentGrantStoreState, row: &AgentGrant) -> Option<&'a AgentGrant> {
+    state
+        .grants
+        .iter()
+        .find(|other| other.id == row.id && other.same_identity(row))
+}
+
+/// Compare terms of one exact identity; never infer overlap across different
+/// origins, holders, machines, or signers.
+fn covers_terms(broader: &AgentGrant, narrower: &AgentGrant) -> bool {
+    let covers_duration = match (broader.expires_at_ms, narrower.expires_at_ms) {
+        (None, _) => true,
+        (Some(a), Some(b)) => a >= b,
+        (Some(_), None) => false,
+    };
+    covers_duration
+        && match &broader.subject {
+            GrantSubject::App(_) => {
+                (!narrower.setting_issued() || broader.setting_issued())
+                    && (broader.designated_requirement == narrower.designated_requirement
+                        || narrower.designated_requirement.is_none())
+            }
+            GrantSubject::WholeComputer => true,
+            _ => {
+                broader.max_level >= narrower.max_level
+                    && narrower
+                        .hazards
+                        .iter()
+                        .all(|hazard| broader.hazards.contains(hazard))
+            }
+        }
+}

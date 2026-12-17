@@ -564,7 +564,8 @@ fn interleaved_rows_keep_their_order_even_on_a_failed_write() {
     let original = state.clone();
     for refuse in [true, false] {
         fixture.storage.fail.store(refuse, Ordering::Relaxed);
-        let result = store.save_without_temporary_websites(&mut state);
+        let result =
+            store.save_without_temporary_websites(&mut state, GrantWriteDirection::Widening);
         assert_eq!(state, original);
         assert_eq!(result.is_err(), refuse);
         if refuse {

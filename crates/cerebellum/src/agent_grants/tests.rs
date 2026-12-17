@@ -13,6 +13,8 @@ use super::*;
 
 mod durable_projection;
 mod elapsed_only;
+#[cfg(unix)]
+mod pending_write;
 
 const NOW: u64 = 1_000;
 const MACHINE: &str = "this-machine";

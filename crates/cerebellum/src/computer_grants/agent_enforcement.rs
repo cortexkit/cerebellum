@@ -58,8 +58,12 @@ impl ComputerGrants {
     }
 
     pub(crate) fn note_durable_store_health(store: &crate::agent_grants::AgentGrants) {
+        Self::note_durable_store_availability(store.store_error().is_none());
+    }
+
+    pub(crate) fn note_durable_store_availability(available: bool) {
         super::DURABLE_STORE_STATE.store(
-            if store.store_error().is_none() {
+            if available {
                 super::STORE_STATE_LOADED
             } else {
                 super::STORE_STATE_UNREADABLE

@@ -196,19 +196,16 @@ pub(crate) fn revoke(
             return Ok((timed, false));
         }
     }
-    let (outcome, stopping, _whole_computer_agent) =
-        store.revoke_with_stopping(id, now, requested_at_ms)?;
-    #[cfg(takeover_timed_approval_reviewed)]
-    if let Some(agent) = _whole_computer_agent {
+    store.revoke_with_stopping(id, now, requested_at_ms, |_agent| {
         // Withdrawing whole-computer permission also withdraws all timed
-        // approvals for that agent. Wall stamps cannot order an approval
-        // against the revoke. The reply describes only the requested row.
+        // approvals for that agent, even when the durable revoke had to be
+        // recovered and is still reported as failed.
+        #[cfg(takeover_timed_approval_reviewed)]
         planes
             .management
             .computer_grants()
-            .revoke_timed_takeover_for_agent(&agent);
-    }
-    Ok((outcome, stopping))
+            .revoke_timed_takeover_for_agent(_agent);
+    })
 }
 
 #[cfg(takeover_timed_approval_reviewed)]

@@ -9,6 +9,30 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
+/// Establish a private directory before the first durable write into it.
+#[cfg(not(windows))]
+pub fn create_dir_all_durable(path: &Path) -> io::Result<()> {
+    create_dir_all_and_sync(path, sync_directory)
+}
+
+#[cfg(not(windows))]
+fn create_dir_all_and_sync(
+    path: &Path,
+    mut sync: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    create_dir_all(path)?;
+    // A previous attempt (or another subsystem) may already have created a
+    // directory without syncing its parent. Flush its entry even if it exists.
+    for ancestor in path.ancestors() {
+        sync(if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -372,7 +396,7 @@ mod tests {
         let scratch = std::env::temp_dir().join(format!("private-fs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
         let nested = scratch.join("journal");
-        create_dir_all(&nested).unwrap();
+        create_dir_all_durable(&nested).unwrap();
         assert_eq!(
             fs::metadata(&scratch).unwrap().permissions().mode() & 0o777,
             0o700
@@ -387,6 +411,37 @@ mod tests {
             fs::metadata(file_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn durable_creation_retries_syncing_existing_ancestors_after_failure() {
+        let scratch =
+            std::env::temp_dir().join(format!("private-fs-durable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let journal = scratch.join("journal");
+        let nested = journal.join("nested");
+        let mut synced = Vec::new();
+        let error = create_dir_all_and_sync(&nested, |path| {
+            assert!(path.is_dir());
+            synced.push(path.to_path_buf());
+            if path == journal {
+                Err(io::Error::other("injected ancestor sync failure"))
+            } else {
+                sync_directory(path)
+            }
+        });
+        assert!(error.is_err());
+        assert_eq!(synced, [nested.clone(), journal.clone()]);
+
+        synced.clear();
+        create_dir_all_and_sync(&nested, |path| {
+            synced.push(path.to_path_buf());
+            sync_directory(path)
+        })
+        .unwrap();
+        assert_eq!(&synced[..3], [nested, journal, scratch.clone()]);
+        assert!(synced.contains(&std::env::temp_dir()));
         fs::remove_dir_all(scratch).unwrap();
     }
 

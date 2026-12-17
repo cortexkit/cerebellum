@@ -1,15 +1,16 @@
 //! Agent-owned grants and their read-only legacy projection.
 //!
-//! Opening or listing never writes. The first mutation saves the legacy
-//! projection and its change atomically; the presence of that file is the migration
-//! marker, even when it contains no rows. Legacy files are then ignored. No save
-//! includes this computer's temporary website permissions: they live only in memory.
+//! Listing never writes. Opening first reconciles any interrupted write and
+//! otherwise leaves disk untouched. The grant file, even when empty, records
+//! that the legacy projection has migrated. No save includes this computer's
+//! temporary website permissions: they live only in memory.
 
 pub(crate) mod browser_answer;
 mod enforcement;
 mod legacy;
 mod storage;
 mod website_lease;
+mod write;
 pub(crate) use enforcement::classification::{ClassificationUpgrade, ClassificationUse};
 pub use enforcement::{GrantDemand, GrantUse};
 #[cfg(test)]
@@ -24,6 +25,8 @@ pub use legacy::{LegacyGrantSource, LegacyGrantStores};
 #[cfg(all(test, unix))]
 pub(crate) use storage::fail_next_grant_directory_sync;
 pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentGrantStorage};
+#[doc(hidden)]
+pub use storage::{GrantWriteDirection, GrantWriteFailure};
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -272,6 +275,7 @@ pub struct AgentGrants {
     app_approval_exceptions: Mutex<AppApprovalExceptions>,
     clock: Arc<dyn crate::browser_standing_grants::WallClock>,
     lease_clock: Option<Arc<WebsiteClock>>,
+    reports_durable_health: bool,
     changed: tokio::sync::watch::Sender<u64>,
     active: Mutex<Vec<std::sync::Weak<crate::grant_enforcement::CallGrants>>>,
     pub(crate) revoke_drain: crate::grant_revokes::FirstDrain,
@@ -279,6 +283,7 @@ pub struct AgentGrants {
 
 struct GrantState {
     stored: Result<AgentGrantStoreState, AgentGrantStoreError>,
+    after_recovery: Option<AgentGrantStoreState>,
     websites: WebsiteLeases,
 }
 
@@ -305,11 +310,13 @@ impl AgentGrants {
             machine_uuid,
             state: Mutex::new(GrantState {
                 stored: state,
+                after_recovery: None,
                 websites: WebsiteLeases::default(),
             }),
             app_approval_exceptions: Mutex::new(AppApprovalExceptions::in_memory()),
             clock: Arc::new(crate::browser_standing_grants::SystemWallClock),
             lease_clock: None,
+            reports_durable_health: false,
             changed: tokio::sync::watch::channel(0).0,
             active: Mutex::new(Vec::new()),
             revoke_drain: Default::default(),
@@ -317,10 +324,10 @@ impl AgentGrants {
     }
 
     pub fn open_durable(machine_uuid: Option<String>) -> Result<Self, AgentGrantStoreError> {
-        Ok(Self::open_filesystem(
-            FilesystemAgentGrantStorage::production()?,
-            machine_uuid,
-        ))
+        let mut grants =
+            Self::open_filesystem(FilesystemAgentGrantStorage::production()?, machine_uuid);
+        grants.reports_durable_health = true;
+        Ok(grants)
     }
 
     pub(crate) fn open_filesystem(
@@ -387,7 +394,9 @@ impl AgentGrants {
         relevant: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<LiveGrant>, AgentGrantStoreError> {
         let mut state = lock(&self.state);
-        let GrantState { stored, websites } = &mut *state;
+        let GrantState {
+            stored, websites, ..
+        } = &mut *state;
         let mut refreshed = false;
         Ok(stored
             .as_ref()
@@ -435,6 +444,7 @@ impl AgentGrants {
         };
         let agent_id = row.holder.agent_id().to_owned();
         let mut state = lock(&self.state);
+        self.recover_for_write(&mut state)?;
         let mut next = state.stored.as_ref().map_err(Clone::clone)?.clone();
         upsert_row(&mut next, row)?;
         self.publish(&mut state, next, now_ms, &[], None)?;
@@ -457,6 +467,7 @@ impl AgentGrants {
             return Ok(false);
         }
         let mut state = lock(&self.state);
+        self.recover_for_write(&mut state)?;
         let current = state.stored.as_ref().map_err(Clone::clone)?;
         if !lock(&self.app_approval_exceptions).may_grant(row.holder.agent_id(), app)
             || current
@@ -472,8 +483,8 @@ impl AgentGrants {
         Ok(true)
     }
 
-    /// Upsert every row of one answer in a single durable write: either all of
-    /// them are stored and published together, or none is.
+    /// Publish all new authority together. A mixed write can durably withdraw
+    /// old authority first, even if the new authority cannot be saved.
     pub fn upsert_all(
         &self,
         rows: Vec<AgentGrant>,
@@ -509,6 +520,7 @@ impl AgentGrants {
             return Err(AgentGrantStoreError::NoMachineIdentity);
         }
         let mut state = lock(&self.state);
+        self.recover_for_write(&mut state)?;
         let mut next = state.stored.as_ref().map_err(Clone::clone)?.clone();
         let ids = rows
             .into_iter()
@@ -528,7 +540,7 @@ impl AgentGrants {
         now_ms: u64,
         matches: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
-        self.revoke_matching_inner(now_ms, false, matches)
+        self.revoke_matching_inner(now_ms, false, matches, || {})
     }
 
     fn revoke_matching_inner(
@@ -536,8 +548,10 @@ impl AgentGrants {
         now_ms: u64,
         exact_withdrawal: bool,
         mut matches: impl FnMut(&AgentGrant) -> bool,
+        withdrawal_applied: impl FnOnce(),
     ) -> Result<Vec<String>, AgentGrantStoreError> {
         let mut current = lock(&self.state);
+        self.recover_for_write(&mut current)?;
         current.websites.refresh(self);
         let mut next = current.stored.as_ref().map_err(Clone::clone)?.clone();
         let mut removed = Vec::new();
@@ -572,12 +586,27 @@ impl AgentGrants {
         }
         next.grants = retained;
         if exact_withdrawal && removed.is_empty() {
-            // After a failed directory sync and a restart, the absent row may
-            // reflect a rename that was visible but not yet durable. Save the
-            // grant state before confirming absence, without changing memory.
-            self.save_without_temporary_websites(&mut next)?;
+            // Save before confirming absence. This also records the current
+            // grant state when no grant file has been written yet.
+            self.save_transition(&mut current, &mut next)?;
         } else {
-            self.publish(&mut current, next, now_ms, &[], None)?;
+            let result = self.publish(&mut current, next, now_ms, &[], None);
+            let projection = current
+                .stored
+                .as_ref()
+                .ok()
+                .or(current.after_recovery.as_ref());
+            if !removed.is_empty()
+                && projection.is_some_and(|projection| {
+                    !projection.grants.iter().any(|row| {
+                        self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
+                            && removed.contains(&row.id)
+                    })
+                })
+            {
+                withdrawal_applied();
+            }
+            result?;
         }
         Ok(removed)
     }
@@ -610,9 +639,7 @@ impl AgentGrants {
         next.grants
             .retain(|row| self.temporary_here(row) || row.unexpired(now_ms));
         next.check()?;
-        // Publish only after the durable write succeeds, so a failed mutation
-        // neither changes enforcement nor marks a legacy projection migrated.
-        self.save_without_temporary_websites(&mut next)?;
+        self.save_transition(state, &mut next)?;
         let ready = enforcement::classification::prepare(
             self,
             state,
@@ -650,13 +677,11 @@ impl AgentGrants {
     fn save_without_temporary_websites(
         &self,
         state: &mut AgentGrantStoreState,
-    ) -> Result<(), AgentGrantStoreError> {
-        let machine = self.machine_uuid.as_deref();
-        let temporary = |row: &AgentGrant| {
-            row.temporary_website() && machine.is_none_or(|machine| machine == row.machine_uuid)
-        };
+        direction: GrantWriteDirection,
+    ) -> Result<(), GrantWriteFailure> {
+        let temporary = |row: &AgentGrant| !self.is_durable(row);
         if !state.grants.iter().any(temporary) {
-            return self.storage.save(state);
+            return self.storage.save_with_recovery(state, direction);
         }
         let mut durable = AgentGrantStoreState {
             version: state.version,
@@ -670,7 +695,7 @@ impl AgentGrants {
                 durable.grants.push(row);
             }
         }
-        let saved = self.storage.save(&durable);
+        let saved = self.storage.save_with_recovery(&durable, direction);
         // Rebuild in the original allocation in one pass. Inserting each
         // temporary row separately would keep shifting the permanent rows.
         let mut remaining = durable.grants.into_iter();

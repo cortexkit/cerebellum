@@ -509,6 +509,9 @@ impl ManagementPlane {
         let granted_at_ms = deadline
             .as_ref()
             .map_or(start, |deadline| deadline.granted_at_ms);
+        if store.resume_pending_write().is_err() {
+            return storage_failure;
+        }
         let mut selected = Vec::new();
         for site in sites(pending, choice) {
             let Some(prior) = observed.sites.get(&site) else {
@@ -650,6 +653,8 @@ fn admission<'a>(
     let Some(answered_at) = answered_at else {
         return Unproven;
     };
+    // A backward wall-clock adjustment between asking and approving can
+    // refuse a legitimate Allow. Fail closed if we cannot order the answer.
     let observed_unchanged = prior.row.as_ref() == row
         && prior.receipt.as_ref() == latest
         && before_request < answered_at;

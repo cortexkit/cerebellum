@@ -70,6 +70,9 @@ impl AgentGrants {
             return Some(row.granted_at_ms);
         }
         let mut state = lock(&self.state);
+        if state.stored.is_err() {
+            return None;
+        }
         state.websites.refresh(self);
         state
             .websites
@@ -77,7 +80,8 @@ impl AgentGrants {
             .map(|lease| lease.answer_stamp_ms)
     }
 
-    /// Write every row in an answer or write none. Each row's terms (including
+    /// Publish all new authority in an answer together. Withdrawals can stand
+    /// even if the answer cannot add authority. Each row's terms (including
     /// its expiry, if any) must come from the frozen choice and answer time.
     /// Pass `None` when the service did not supply an actual answer time, not
     /// the delivery time or a lower bound such as the card's raise time.
@@ -200,6 +204,7 @@ impl AgentGrants {
         }
 
         let mut state = lock(&self.state);
+        self.recover_for_write(&mut state)?;
         let current = state.stored.as_ref().map_err(Clone::clone)?;
         let mut already_applied = 0;
         for (row, admission) in &candidates {

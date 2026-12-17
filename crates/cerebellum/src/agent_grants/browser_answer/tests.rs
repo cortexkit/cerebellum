@@ -421,8 +421,10 @@ fn check_replacement_revoke(
     let now = store.now_ms();
     assert_eq!(store.live_rows(None, now).unwrap(), installed);
     assert_eq!(
-        store.revoke_with_stopping(&id, now, Some(revoke_stamp)),
-        Ok((RevokeOutcome::Revoked, false, None)),
+        store.revoke_with_stopping(&id, now, Some(revoke_stamp), |_| panic!(
+            "website withdrawal is not whole-computer"
+        )),
+        Ok((RevokeOutcome::Revoked, false)),
     );
     assert!(store.live_rows(None, now).unwrap().is_empty());
 }
@@ -462,8 +464,10 @@ fn timestamped_revoke_removes_a_timed_grant_without_an_acceptance_wall_stamp() {
     let requested = store.now_ms();
     assert_eq!(store.live_rows(None, requested).unwrap().len(), 1);
     assert_eq!(
-        store.revoke_with_stopping(&ids[0], requested, Some(requested)),
-        Ok((RevokeOutcome::Revoked, false, None)),
+        store.revoke_with_stopping(&ids[0], requested, Some(requested), |_| panic!(
+            "website withdrawal is not whole-computer"
+        )),
+        Ok((RevokeOutcome::Revoked, false)),
     );
     assert!(store.live_rows(None, requested).unwrap().is_empty());
 }

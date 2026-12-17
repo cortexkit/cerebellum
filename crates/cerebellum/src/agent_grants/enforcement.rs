@@ -320,33 +320,45 @@ impl AgentGrants {
         id: &str,
         now_ms: u64,
         _requested_at_ms: Option<u64>,
-    ) -> Result<(crate::permissions::RevokeOutcome, bool, Option<String>), AgentGrantStoreError>
-    {
+        on_whole_computer_withdrawal: impl FnOnce(&str),
+    ) -> Result<(crate::permissions::RevokeOutcome, bool), AgentGrantStoreError> {
         use crate::permissions::RevokeOutcome;
         // Serialize use registration with durable revocation. Work that has
         // finished while the write was pending is not reported as stopping;
         // a later registration cannot start effects under the removed row.
         let active = lock(&self.active);
         let mut whole_computer_agent = None;
+        let mut applied = false;
         // A wall stamp can come from another clock or straddle a clock
         // setback. It cannot prove a grant was accepted after the revoke.
-        let removed = self.revoke_matching_inner(now_ms, true, |row| {
-            if row.id != id {
-                return false;
-            }
-            if row.subject == GrantSubject::WholeComputer {
-                whole_computer_agent = Some(row.holder.agent_id().to_owned());
-            }
-            true
-        })?;
-        if removed.is_empty() {
-            return Ok((RevokeOutcome::NotFound, false, None));
+        let result = self.revoke_matching_inner(
+            now_ms,
+            true,
+            |row| {
+                if row.id != id {
+                    return false;
+                }
+                if row.subject == GrantSubject::WholeComputer {
+                    whole_computer_agent = Some(row.holder.agent_id().to_owned());
+                }
+                true
+            },
+            || applied = true,
+        );
+        let stopping = applied
+            && active
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .any(|call| call.uses_row(id));
+        drop(active);
+        if let (true, Some(agent)) = (applied, whole_computer_agent) {
+            on_whole_computer_withdrawal(&agent);
         }
-        let stopping = active
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .any(|call| call.uses_row(id));
-        Ok((RevokeOutcome::Revoked, stopping, whole_computer_agent))
+        let removed = result?;
+        if removed.is_empty() {
+            return Ok((RevokeOutcome::NotFound, false));
+        }
+        Ok((RevokeOutcome::Revoked, stopping))
     }
 
     pub fn authorize(

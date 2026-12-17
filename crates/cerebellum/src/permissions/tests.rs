@@ -737,7 +737,15 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
         },
     ));
     started.await.unwrap();
-    let revoke = std::thread::spawn(move || store.revoke_with_stopping("grt_02", NOW, None));
+    let revoke = std::thread::spawn(move || {
+        let mut agent = None;
+        let (outcome, stopping) = store
+            .revoke_with_stopping("grt_02", NOW, None, |withdrawn| {
+                agent = Some(withdrawn.to_owned());
+            })
+            .unwrap();
+        (outcome, stopping, agent)
+    });
     tokio::time::timeout(HANG_GUARD, writing.notified())
         .await
         .unwrap();
@@ -745,7 +753,7 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
     action.await.unwrap();
     resume.send(()).unwrap();
     assert_eq!(
-        revoke.join().unwrap().unwrap(),
+        revoke.join().unwrap(),
         (RevokeOutcome::Revoked, false, Some("agent-alf".into()))
     );
 }

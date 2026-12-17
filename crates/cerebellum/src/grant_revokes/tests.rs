@@ -304,15 +304,11 @@ async fn grant_directory_sync_failure_leaves_revoke_unconfirmed_and_unacked() {
         "the revoke succeeded despite a directory sync failure"
     );
     fixture.assert_pending();
-    assert_eq!(
-        store.live_rows(None, store.now_ms()).unwrap()[0].id,
-        "grt_02"
-    );
-
+    assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
     read_one(&mut fixture.bus.clone(), &planes, &gauges)
         .await
         .unwrap();
-    fixture.assert_confirmed("revoked");
+    fixture.assert_confirmed("not_found");
     assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
 }
 
@@ -326,8 +322,8 @@ async fn grant_directory_sync_failure_leaves_revoke_unacked_after_reopening_repl
     fail_next_grant_directory_sync();
     let first = permissions::revoke(&original, "grt_02", None);
     drop(original);
-    // The failed save may have replaced the file without making its rename
-    // durable. Reopen the store and redeliver the exact same ID.
+    // Narrowing recovery keeps the withdrawal without confirming the failed
+    // save. Reopen the store and redeliver the exact same ID.
     let reopened = fixture.open();
     let store = reopened.management.agent_grants();
     assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());

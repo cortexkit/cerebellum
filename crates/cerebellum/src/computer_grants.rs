@@ -387,7 +387,7 @@ pub fn this_machine_uuid() -> Option<String> {
     }
 }
 
-/// The last load result of the operator's durable store, for the health reply.
+/// Whether the operator's durable store can currently serve grants.
 ///
 /// Process-wide because the health lane reads only atomics; only the
 /// filesystem store opened by a running module reports here.
@@ -398,7 +398,7 @@ const STORE_STATE_UNREADABLE: u8 = 2;
 static DURABLE_STORE_STATE: AtomicU8 = AtomicU8::new(STORE_STATE_NOT_OPENED);
 
 /// The health reply's `computerGrantStore`: whether "always" grants are in
-/// force (`loaded`), withheld because the store could not be read
+/// force (`loaded`), withheld because the store could not be read or recovered
 /// (`unreadable`), or the store has not been opened in this process.
 pub fn durable_grant_store_health() -> &'static str {
     match DURABLE_STORE_STATE.load(Ordering::Acquire) {

@@ -1,0 +1,390 @@
+use super::super::storage::{fail_grant_write_after, fail_grant_write_at, FaultPoint};
+use super::*;
+use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
+use crate::authorization::{Severity, COMPOSE, OBSERVE};
+
+const SITE: &str = "https://example.com";
+
+fn website(level: u8, card: &str) -> AgentGrant {
+    AgentGrant {
+        subject: GrantSubject::Origin(SITE.into()),
+        browser_target: Some(BrowserTarget::UserBrowser),
+        max_level: level,
+        card_ref: Some(card.into()),
+        expires_at_ms: None,
+        team_id: None,
+        designated_requirement: None,
+        ..row()
+    }
+}
+
+fn reopen(path: &std::path::Path) -> AgentGrants {
+    open(
+        Arc::new(FilesystemAgentGrantStorage::new(path)),
+        &empty_legacy(),
+    )
+}
+
+fn answer(
+    store: &AgentGrants,
+    grant: AgentGrant,
+    previous: Option<&AgentGrant>,
+) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
+    let admission = previous.map_or(BrowserAnswerAdmission::Insert, |previous| {
+        BrowserAnswerAdmission::Replace {
+            previous,
+            previous_answer_not_after_ms: previous.granted_at_ms,
+        }
+    });
+    store.apply_browser_answer(vec![(grant, admission)], Some(NOW + 1), NOW + 1, None)
+}
+
+#[test]
+fn failed_always_insert_is_not_active_after_reopen() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let store = reopen(&path);
+    fail_next_grant_directory_sync();
+    assert!(matches!(
+        answer(&store, website(COMPOSE, "el-insert"), None),
+        Err(AgentGrantStoreError::WriteFailed { .. })
+    ));
+    assert!(store.live_rows(None, NOW + 1).unwrap().is_empty());
+    drop(store);
+
+    assert!(reopen(&path).live_rows(None, NOW + 1).unwrap().is_empty());
+    assert!(!path.exists(), "restore absence, not an empty migration");
+}
+
+#[test]
+fn failed_always_upgrade_does_not_broaden_after_reopen() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let store = reopen(&path);
+    store.upsert(website(OBSERVE, "el-original"), NOW).unwrap();
+    let previous = store.live_rows(None, NOW).unwrap().remove(0);
+    fail_next_grant_directory_sync();
+    assert!(matches!(
+        answer(&store, website(COMPOSE, "el-upgrade"), Some(&previous)),
+        Err(AgentGrantStoreError::WriteFailed { .. })
+    ));
+    assert_eq!(
+        store.live_rows(None, NOW + 1).unwrap(),
+        std::slice::from_ref(&previous)
+    );
+    drop(store);
+
+    let reopened = Arc::new(reopen(&path));
+    assert_eq!(
+        reopened.live_rows(None, NOW + 1).unwrap(),
+        std::slice::from_ref(&previous)
+    );
+    assert!(reopened
+        .authorize(
+            &previous.holder,
+            GrantDemand::Browser {
+                target: BrowserTarget::UserBrowser,
+                origin: SITE.into(),
+                severity: Severity::new(COMPOSE, false, false),
+                hazards: Default::default(),
+            },
+        )
+        .is_none());
+}
+
+#[test]
+fn failed_revoke_is_gone_in_memory_and_after_reopen() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let store = reopen(&path);
+    let id = store.upsert(website(OBSERVE, "el-withdraw"), NOW).unwrap();
+    fail_next_grant_directory_sync();
+    assert!(matches!(
+        store.revoke(&id, NOW + 1),
+        Err(AgentGrantStoreError::WriteFailed { .. })
+    ));
+    assert!(store.live_rows(None, NOW + 1).unwrap().is_empty());
+    drop(store);
+    assert!(reopen(&path).live_rows(None, NOW + 1).unwrap().is_empty());
+}
+
+#[test]
+fn recovered_whole_computer_withdrawal_still_notifies_its_cascade() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let store = reopen(&path);
+    let id = store
+        .upsert(
+            AgentGrant {
+                subject: GrantSubject::WholeComputer,
+                ..row()
+            },
+            NOW,
+        )
+        .unwrap();
+    let mut withdrawn = None;
+    fail_next_grant_directory_sync();
+    assert!(matches!(
+        store.revoke_with_stopping(&id, NOW + 1, None, |agent| withdrawn =
+            Some(agent.to_owned())),
+        Err(AgentGrantStoreError::WriteFailed { .. })
+    ));
+    assert_eq!(withdrawn.as_deref(), Some("head"));
+    assert!(store.live_rows(None, NOW + 1).unwrap().is_empty());
+}
+
+#[test]
+fn intervening_write_does_not_save_unconfirmed_inserts_or_upgrades() {
+    for upgrade in [false, true] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+        let store = reopen(&path);
+        let original = upgrade.then(|| {
+            store.upsert(website(OBSERVE, "el-original"), NOW).unwrap();
+            store.live_rows(None, NOW).unwrap().remove(0)
+        });
+        fail_next_grant_directory_sync();
+        assert!(answer(&store, website(COMPOSE, "el-failed"), original.as_ref()).is_err());
+        let app_id = store.upsert(row(), NOW + 1).unwrap();
+        drop(store);
+
+        let rows = reopen(&path).live_rows(None, NOW + 1).unwrap();
+        assert_eq!(
+            rows.iter().find(|row| row.browser_target.is_some()),
+            original.as_ref()
+        );
+        assert!(rows.iter().any(|row| row.id == app_id));
+    }
+}
+
+#[test]
+fn retry_recovers_the_store_before_recording_a_fresh_write() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let id = reopen(&path).upsert(row(), NOW).unwrap();
+    let store = Arc::new(reopen(&path));
+    let previous = store.live_rows(None, NOW).unwrap().remove(0);
+    let marker = FilesystemAgentGrantStorage::new(&path).marker_path();
+    fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+    assert!(matches!(
+        answer(&store, website(COMPOSE, "el-failed"), None),
+        Err(AgentGrantStoreError::WriteFailed { .. })
+    ));
+    assert!(marker.is_file());
+    assert!(store.store_error().is_some());
+    assert!(!store.can_record());
+    assert!(matches!(
+        store.live_rows(None, NOW + 1),
+        Err(AgentGrantStoreError::Unreadable { .. })
+    ));
+    assert!(store
+        .browser_answer_row(
+            &previous.holder,
+            &GrantSubject::Origin(SITE.into()),
+            BrowserTarget::UserBrowser
+        )
+        .is_err());
+
+    fail_grant_write_at(&[FaultPoint::RecoveryBefore]);
+    assert!(answer(&store, website(COMPOSE, "el-retry"), None).is_err());
+    assert!(
+        store.store_error().is_some(),
+        "retry must remain fenced on another failure"
+    );
+    assert!(matches!(
+        answer(&store, website(COMPOSE, "el-retry"), None),
+        Ok(BrowserAnswerWrite::Applied(_))
+    ));
+    assert!(store.store_error().is_none());
+    assert!(!marker.exists());
+    drop(store);
+    let rows = reopen(&path).live_rows(None, NOW + 1).unwrap();
+    assert!(rows.iter().any(|row| row.id == id));
+    assert!(rows
+        .iter()
+        .any(|row| row.card_ref.as_deref() == Some("el-retry")));
+    assert!(!rows
+        .iter()
+        .any(|row| row.card_ref.as_deref() == Some("el-failed")));
+}
+
+#[test]
+fn startup_must_recover_before_serving_the_first_lookup() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+    assert!(answer(&reopen(&path), website(COMPOSE, "el-failed"), None).is_err());
+    assert!(path.is_file(), "the failed replace installed the new bytes");
+
+    fail_grant_write_at(&[FaultPoint::RecoveryBefore]);
+    let unavailable = reopen(&path);
+    assert!(unavailable.store_error().is_some());
+    assert!(unavailable.live_rows(None, NOW + 1).is_err());
+    assert!(reopen(&path).live_rows(None, NOW + 1).unwrap().is_empty());
+    assert!(!path.exists());
+}
+
+#[test]
+fn corrupt_pending_marker_blocks_loading_even_valid_live_grants() {
+    for damage_bytes in [false, true] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+        let marker = FilesystemAgentGrantStorage::new(&path).marker_path();
+        fail_grant_write_at(&[FaultPoint::Cleanup]);
+        assert!(matches!(
+            answer(&reopen(&path), website(COMPOSE, "el-grant"), None),
+            Ok(BrowserAnswerWrite::Applied(_))
+        ));
+        let mut bytes = fs::read(&marker).unwrap();
+        if damage_bytes {
+            let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let first = value["after"]["bytes"][0].as_u64().unwrap();
+            value["after"]["bytes"][0] = serde_json::json!(first ^ 1);
+            bytes = serde_json::to_vec(&value).unwrap();
+        } else {
+            bytes.truncate(bytes.len() / 2);
+        }
+        fs::write(&marker, &bytes).unwrap();
+        let live_bytes = fs::read(&path).unwrap();
+        let store = reopen(&path);
+        assert!(matches!(
+            store.live_rows(None, NOW + 1),
+            Err(AgentGrantStoreError::Corrupt { .. })
+        ));
+        assert!(!store.can_record());
+        assert!(store.upsert(row(), NOW + 1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), live_bytes);
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn marker_file_and_directory_syncs_must_succeed_before_replacing_grants() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let store = reopen(&path);
+    store.upsert(website(OBSERVE, "el-original"), NOW).unwrap();
+    let old = store.live_rows(None, NOW).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    for point in [FaultPoint::MarkerFileSync, FaultPoint::Marker] {
+        fail_grant_write_at(&[point]);
+        assert!(answer(&store, website(COMPOSE, "el-failed"), old.first()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!FilesystemAgentGrantStorage::new(&path)
+            .marker_path()
+            .exists());
+        assert_eq!(store.live_rows(None, NOW + 1).unwrap(), old);
+    }
+    assert_eq!(reopen(&path).live_rows(None, NOW + 1).unwrap(), old);
+}
+
+#[test]
+fn startup_completes_pending_withdrawal_even_if_the_old_file_survived() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let store = reopen(&path);
+    let id = store.upsert(website(COMPOSE, "el-withdraw"), NOW).unwrap();
+    let before = fs::read(&path).unwrap();
+    fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+    assert!(store.revoke(&id, NOW + 1).is_err());
+    assert!(store.live_rows(None, NOW + 1).is_err());
+    drop(store);
+
+    // Model a crash that leaves the durable marker but loses the rename whose
+    // directory sync failed. The first lookup must not see the original row.
+    fs::write(&path, before).unwrap();
+    assert!(reopen(&path).live_rows(None, NOW + 1).unwrap().is_empty());
+}
+
+#[test]
+fn mixed_write_keeps_withdrawal_when_widening_fails() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let store = reopen(&path);
+    store.upsert(website(COMPOSE, "el-original"), NOW).unwrap();
+    let narrowed = website(OBSERVE, "el-narrowed");
+    let mut added = website(COMPOSE, "el-added");
+    added.subject = GrantSubject::Origin("https://other.example".into());
+    fail_grant_write_after(FaultPoint::Grant, 1);
+    assert!(matches!(
+        store.upsert_all(vec![narrowed, added], NOW + 1),
+        Err(AgentGrantStoreError::WriteFailed { .. })
+    ));
+    let rows = store.live_rows(None, NOW + 1).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].card_ref.as_deref(), Some("el-narrowed"));
+    assert_eq!(rows[0].max_level, OBSERVE);
+    drop(store);
+    assert_eq!(reopen(&path).live_rows(None, NOW + 1).unwrap(), rows);
+}
+
+#[test]
+fn leftover_marker_can_drop_confirmed_widening_but_cannot_undo_withdrawal() {
+    for narrowing in [false, true] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+        let marker = FilesystemAgentGrantStorage::new(&path).marker_path();
+        let store = reopen(&path);
+        if narrowing {
+            let id = store.upsert(website(COMPOSE, "el-original"), NOW).unwrap();
+            fail_grant_write_at(&[FaultPoint::Cleanup]);
+            assert_eq!(store.revoke(&id, NOW + 1), Ok(true));
+            assert!(store.live_rows(None, NOW + 1).unwrap().is_empty());
+        } else {
+            fail_grant_write_at(&[FaultPoint::Cleanup]);
+            assert!(matches!(
+                answer(&store, website(COMPOSE, "el-confirmed"), None),
+                Ok(BrowserAnswerWrite::Applied(_))
+            ));
+            assert_eq!(store.live_rows(None, NOW + 1).unwrap().len(), 1);
+        }
+        assert!(marker.is_file());
+        drop(store);
+
+        assert!(reopen(&path).live_rows(None, NOW + 1).unwrap().is_empty());
+        assert!(!marker.exists());
+        assert_eq!(path.is_file(), narrowing);
+    }
+}
+
+#[test]
+fn cleanup_retries_before_next_write_without_undoing_confirmation() {
+    for cleanup in [FaultPoint::Cleanup, FaultPoint::CleanupSync] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+        let store = reopen(&path);
+        fail_grant_write_at(&[cleanup]);
+        assert!(matches!(
+            answer(&store, website(COMPOSE, "el-confirmed"), None),
+            Ok(BrowserAnswerWrite::Applied(_))
+        ));
+        fail_grant_write_at(&[FaultPoint::CleanupSync]);
+        assert!(matches!(
+            store.upsert(row(), NOW + 1),
+            Err(AgentGrantStoreError::WriteFailed { .. })
+        ));
+        assert_eq!(store.live_rows(None, NOW + 1).unwrap().len(), 1);
+        store.upsert(row(), NOW + 1).unwrap();
+        assert_eq!(store.live_rows(None, NOW + 1).unwrap().len(), 2);
+        drop(store);
+        let rows = reopen(&path).live_rows(None, NOW + 1).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|row| row.card_ref.as_deref() == Some("el-confirmed")));
+    }
+}
+
+#[test]
+fn failed_first_directory_barrier_never_writes_a_grant_and_can_be_retried() {
+    let scratch = Scratch::new();
+    let parent = scratch.0.join("new/journal");
+    let path = parent.join(AGENT_GRANT_STORE_FILE);
+    let store = reopen(&path);
+    fail_grant_write_at(&[FaultPoint::FirstDirectory]);
+    assert!(store.upsert(row(), NOW).is_err());
+    assert!(!parent.exists());
+    assert!(store.live_rows(None, NOW).unwrap().is_empty());
+    store.upsert(row(), NOW).unwrap();
+    assert_eq!(reopen(&path).live_rows(None, NOW).unwrap().len(), 1);
+}
