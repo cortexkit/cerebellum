@@ -5,7 +5,8 @@ use std::panic::UnwindSafe;
 use objc2::rc::{autoreleasepool, Allocated, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{exception, extern_class, extern_methods, AnyThread};
-use objc2_core_graphics::{CGImage, CGPoint};
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSObject, NSString, NSUTF8StringEncoding};
 
 use crate::macos::bgra_image;
