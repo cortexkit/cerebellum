@@ -53,7 +53,7 @@ async fn checked_query(planes: &Planes, requested: &Requested, deadline: Instant
         waiting::Source::Unwired => return None,
         waiting::Source::Wired(opener) => {
             let mut reader = waiting::WaitingReader::new(opener, deadline);
-            if reader.read(agent).await != Ok(waiting::Waiting::NotWaiting) {
+            if !reader.is_exactly_settled(agent).await {
                 return None;
             }
         }

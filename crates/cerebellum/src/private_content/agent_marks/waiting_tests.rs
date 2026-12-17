@@ -186,6 +186,11 @@ async fn an_answer_for_another_agent_does_not_clear() {
 
 #[tokio::test]
 async fn refusals_failures_and_malformed_answers_are_private() {
+    use crate::ability_catalog::route::decode_response;
+    use cortexkit_role_agent_data::waiting_for::METHOD;
+
+    let duplicate =
+        format!(r#"{{"result":{{"agent_id":"{AGENT}","waiting":true,"waiting":false}}}}"#);
     let answers: Vec<Result<Value, CallError>> = vec![
         // Entorhinal's sample refusal for a caller it does not admit.
         Err(CallError::Refused("caller_forbidden".into(), None)),
@@ -194,7 +199,8 @@ async fn refusals_failures_and_malformed_answers_are_private() {
         Ok(json!({"agent_id":AGENT,"waiting":"false"})),
         Ok(json!({"agent_id":AGENT})),
         Ok(json!({"agent_id":AGENT,"waiting":false,"cut_id":"11223344556677889900aabbccddeeff"})),
-        Ok(json!({"agent_id":AGENT,"waiting":false,"since_ms":690})),
+        Ok(json!({"agent_id":AGENT,"waiting":true,"cut_id":"malformed"})),
+        decode_response(METHOD, duplicate.as_bytes()),
         Ok(json!({"agent_id":AGENT,"waiting":false,"extra":true})),
         Ok(json!({"agent_id":null,"waiting":false})),
         Ok(json!([{"agent_id":AGENT,"waiting":false}])),
@@ -211,6 +217,21 @@ async fn refusals_failures_and_malformed_answers_are_private() {
             "{shown}"
         );
         assert_eq!(entorhinal.asked_about(), [AGENT], "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn settled_answers_with_optional_metadata_do_not_clear_private_content() {
+    for answer in [
+        json!({"agent_id":AGENT,"waiting":false,"since_ms":690}),
+        json!({"agent_id":AGENT,"waiting":false,"since_ms":null}),
+        json!({"agent_id":AGENT,"waiting":false,"cut_id":null}),
+    ] {
+        let entorhinal = Entorhinal::answering(move |_| Ok(answer.clone()));
+        let planes = wired(&entorhinal);
+        let here = bind_head(&planes, 2, "here", AGENT);
+        assert_eq!(text(&query_scopes(&planes, &here, None).await), ALL_SOURCES);
+        assert_eq!(entorhinal.asked_about(), [AGENT]);
     }
 }
 
@@ -616,10 +637,10 @@ fn entorhinal_samples_decode_to_their_typed_answers() {
     assert_eq!(
         decode(
             AGENT,
-            &json!({"agent_id":AGENT,"waiting":true,"cut_id":"c1"})
+            &json!({"agent_id":AGENT,"waiting":true,"cut_id":"11223344556677889900aabbccddeeff"})
         ),
         Ok(Waiting::Pending {
-            cut_id: "c1".into(),
+            cut_id: "11223344556677889900aabbccddeeff".into(),
             since_ms: None,
         })
     );
