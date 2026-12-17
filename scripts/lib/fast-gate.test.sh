@@ -439,6 +439,37 @@ mac_remote_dispatch() {
     ! grep -Fxq -- --vcpus "$scratch/argv" && ! grep -Fxq -- --net "$scratch/argv"
 }
 
+mac_remote_queue() {
+  local expected actual
+  base=fixture
+  repo_root="$scratch/fake root"
+  ck() {
+    printf '%s\n' "$@" >>"$scratch/mac-queue"
+    return "$expected"
+  }
+  # A previous dispatcher slept between submissions. Keep this test local
+  # and immediate even if that retry loop returns.
+  sleep() { echo 'unexpected retry' >>"$scratch/mac-queue"; }
+  for expected in 0 101 200 201 202 203 204; do
+    : >"$scratch/mac-queue"
+    actual=0
+    run_mac_remote_part || actual=$?
+    if [ "$actual" != "$expected" ]; then
+      echo "Mac job exit $expected became $actual"
+      return 1
+    fi
+    python3 - "$scratch/mac-queue" "$repo_root" <<'PY' || return 1
+from pathlib import Path
+import sys
+
+args = Path(sys.argv[1]).read_text().splitlines()
+assert args == ["motor", "run", "--platform", "macos", "--queue-wait", "10800",
+                "--timeout", "3600", "--cwd", sys.argv[2], "--",
+                "./scripts/fast-gate.sh", "--part", "mac", "--vm", "--base", "fixture"], args
+PY
+  done
+}
+
 remote_vm_arg_validation() {
   local args status
   for args in '--part linux --vm' '--part linux --remote' '--remote' '--vm' '--part mac --remote --vm'; do
@@ -715,6 +746,7 @@ check 'Linux cross-checks every x86_64 Windows target and keeps ARM64 default ch
 check '--part mac keeps platform binaries and excludes Linux-only checks' mac_mode
 check '--part mac --vm defers desk phases with NOT VERIFIED; --remote/--vm reject anything but --part mac' remote_vm_arg_validation
 check '--part mac --remote dispatches to the macOS VM with a 60 min timeout, without vcpus or net' mac_remote_dispatch
+check 'one Mac submission waits for capacity and preserves the exact result' mac_remote_queue
 check '--vm defers exactly the window-server desk suites' vm_local_only_predicate
 check 'Mac clippy, then the desk-probe builds, precede tests; a lint failure stops both; Linux-only changes skip them' mac_clippy_pipeline
 check 'the VM form builds and unit-tests but defers the desk suite and probe example build as NOT VERIFIED' mac_vm_pipeline
