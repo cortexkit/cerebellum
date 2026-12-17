@@ -489,24 +489,12 @@ pub(crate) fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
     encode_with_held(reply, None)
 }
 
-/// Apply the route's negotiated result format to a terminal reply chosen outside
-/// the tool handler's task-local scope. Ordinary handler replies already arrive
-/// encoded; terminal fallbacks and old cached replies can still be legacy JSON.
-/// In either case the bytes that leave must decode and validate as the format
-/// the caller declared.
-pub(crate) fn finish_arbitrated_response(
-    planes: &Planes,
-    request: &Frame,
-    mut response: Frame,
-) -> Frame {
-    if response.header.ty != subc_protocol::FrameType::Response {
-        return response;
-    }
+fn route_negotiates_tool_result(planes: &Planes, request: &Frame) -> bool {
     let Ok(request_body) = serde_json::from_slice::<Value>(&request.body) else {
-        return response;
+        return false;
     };
     let tool = request_body["name"].as_str();
-    let negotiated = tool.is_some_and(|tool| {
+    tool.is_some_and(|tool| {
         matches!(
             tool,
             crate::flat_tools::BROWSER_USE
@@ -520,8 +508,28 @@ pub(crate) fn finish_arbitrated_response(
             cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
                 facts.consumer_capabilities(),
             )
-        });
-    if !negotiated {
+        })
+}
+
+fn has_tool_result_shape(reply: &Value) -> bool {
+    reply.get("content").is_some()
+        || reply.get("structuredContent").is_some()
+        || reply.get("held").is_some()
+}
+
+/// Apply the route's negotiated result format to a terminal reply chosen outside
+/// the tool handler's task-local scope. Ordinary handler replies already arrive
+/// encoded; terminal fallbacks and old cached replies can still be legacy JSON.
+/// In either case the bytes that leave must decode and validate as the format
+/// the caller declared.
+pub(crate) fn finish_arbitrated_response(
+    planes: &Planes,
+    request: &Frame,
+    response: Frame,
+) -> Frame {
+    if response.header.ty != subc_protocol::FrameType::Response
+        || !route_negotiates_tool_result(planes, request)
+    {
         return response;
     }
 
@@ -529,19 +537,20 @@ pub(crate) fn finish_arbitrated_response(
         Ok(reply) => reply,
         Err(_) => return encoding_fallback(response),
     };
-    if reply.get("content").is_some()
-        || reply.get("structuredContent").is_some()
-        || reply.get("held").is_some()
-    {
+    if has_tool_result_shape(&reply) {
         return match serde_json::from_value::<ToolResult>(reply) {
             Ok(result) if result::validate(&result).is_ok() => response,
             _ => encoding_fallback(response),
         };
     }
 
+    project_plain_terminal_response(response, reply)
+}
+
+fn project_plain_terminal_response(mut response: Frame, reply: Value) -> Frame {
     let body = match encode(reply) {
-        Ok(body) => body,
-        Err(_) => return encoding_fallback(response),
+        Ok(body) if body.len() < result::MAX_RESULT_BYTES => body,
+        _ => return encoding_fallback(response),
     };
     match serde_json::from_slice::<ToolResult>(&body) {
         Ok(result) if result::validate(&result).is_ok() => {
@@ -566,12 +575,18 @@ pub(crate) fn finish_arbitrated_response_with_picture_text(
         return response;
     }
 
-    // The encoder publishes a receipt only for a negotiated tool-result/v1 reply.
-    // The route binding can disappear before settlement, but the chosen reply
-    // still needs checking.
     let mut response = match serde_json::from_slice::<Value>(&response.body) {
-        Ok(reply) => finish_picture_text_response(response, reply, receipt),
-        Err(_) => encoding_fallback(response),
+        // Check already encoded replies even if the route binding disappeared.
+        Ok(reply) if has_tool_result_shape(&reply) => {
+            finish_picture_text_response(response, reply, receipt)
+        }
+        // A terminal stop can win after the handler has published a receipt.
+        // The receipt does not negotiate a new format for the plain stop body.
+        Ok(_) if !route_negotiates_tool_result(planes, request) => return response,
+        Ok(reply) if response.body.len() < result::MAX_RESULT_BYTES => {
+            project_plain_terminal_response(response, reply)
+        }
+        _ => encoding_fallback(response),
     };
     response.header.len = response
         .body

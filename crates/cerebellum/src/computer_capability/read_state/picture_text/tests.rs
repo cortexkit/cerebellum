@@ -617,6 +617,7 @@ enum BoundaryChange {
     Picture,
     InvalidEnvelope,
     RemoveRoute,
+    TerminalStop,
 }
 
 impl BoundaryChange {
@@ -626,7 +627,7 @@ impl BoundaryChange {
 
     fn apply(self, candidate: &mut Value) -> bool {
         match self {
-            Self::None | Self::RemoveRoute => return false,
+            Self::None | Self::RemoveRoute | Self::TerminalStop => return false,
             Self::Text => {
                 let text = candidate["content"][0]["text"].as_str().unwrap();
                 assert!(text.contains(PICTURE_MARKER));
@@ -819,7 +820,17 @@ async fn boundary_read(
                 frame
             };
             let terminal = TerminalArbiter::current().unwrap();
-            register_boundary_restore(&terminal);
+            let stop = matches!(change, BoundaryChange::TerminalStop);
+            if stop {
+                // Choose a real stop after the handler encoded its reply, but
+                // before making the handler's frame available to the arbiter.
+                assert!(terminal.stop(TerminalCause::Cancelled));
+                let chosen = terminal.chosen_body_for_test().unwrap();
+                assert_eq!(chosen["outcome"], "dispatch_outcome_unknown");
+                assert!(chosen.get("content").is_none());
+            } else {
+                register_boundary_restore(&terminal);
+            }
             if matches!(change, BoundaryChange::RemoveRoute) {
                 // The handler already encoded its reply. Lose only the bind so
                 // settlement still sees the response chosen by the arbiter.
@@ -833,7 +844,9 @@ async fn boundary_read(
                     committed_projection,
                 ))
                 .unwrap();
-            proxy.send(frame).await.unwrap();
+            if !stop {
+                proxy.send(frame).await.unwrap();
+            }
             Ok(())
         }),
     );
@@ -865,9 +878,13 @@ async fn boundary_read(
         usize::from(recognize)
     );
     assert_eq!(reply.header.ty, FrameType::Response);
-    assert_eq!(reply.header.len as usize, reply.body.len());
     assert!(encoded_bytes < result::MAX_RESULT_BYTES);
-    assert!(disclosed_bytes > encoded_bytes);
+    if matches!(change, BoundaryChange::TerminalStop) {
+        assert!(disclosed_bytes < encoded_bytes);
+    } else {
+        assert_eq!(reply.header.len as usize, reply.body.len());
+        assert!(disclosed_bytes > encoded_bytes);
+    }
     BoundaryRead {
         planes,
         source,
@@ -1053,6 +1070,38 @@ async fn managed_picture_text_boundary_preserves_the_ordinary_reply_at_the_limit
             assert!(!matches!(at.lookup(), Lookup::Own(_)));
         }
     }
+}
+
+#[tokio::test]
+async fn managed_picture_text_boundary_preserves_a_plain_terminal_stop() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    let expected = json!({
+        "outcome": "dispatch_outcome_unknown",
+        "effect_status": "effect_indeterminate",
+        "detail": {
+            "dispatched": true,
+            "step": "dispatch",
+            "held_state": "none_held",
+            "reason": "cancelled",
+        },
+        "remedy": "read the state before retrying",
+    });
+    let control = boundary_read(&management, true, false, 0, BoundaryChange::TerminalStop).await;
+    let read = boundary_read(&management, true, true, 0, BoundaryChange::TerminalStop).await;
+    assert!(control.receipt.get().is_none());
+    assert!(read.receipt.get().is_some());
+    for stop in [&control, &read] {
+        assert_eq!(stop.body()["structuredContent"], expected);
+        let Lookup::Own(snapshot) = stop.lookup() else {
+            panic!("the terminal stop did not settle");
+        };
+        assert_eq!(snapshot.state, CallState::Unknown);
+        let cached = snapshot.reply.expect("retain the genuine terminal stop");
+        assert_eq!(cached.picture_text_original_len(), None);
+        assert_eq!(cached.result().unwrap(), stop.body());
+    }
+    assert_eq!(read.reply.body, control.reply.body);
+    assert_eq!(read.reply.header.len as usize, read.reply.body.len());
 }
 
 #[tokio::test]
