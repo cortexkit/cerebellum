@@ -30,7 +30,7 @@ mod format_tests;
 
 pub(crate) const QUERY: &str = "private_content.query";
 pub(crate) const CAPABILITY: &str = "private-content-marks/v2";
-/// Highest readable format. Writes retain the loaded version and physical floor.
+/// Highest readable format. Adding a reader must not switch on a new writer.
 pub const PRIVATE_CONTENT_FORMAT: DurableFormat = DurableFormat::new("private-content-marks", 4);
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const REFRESH_MS: u64 = 60 * 60 * 1000;
@@ -794,7 +794,7 @@ impl PrivateContent {
         // Select from the snapshot being written. An import can trigger a
         // retry of pending exact marks, but importing flags alone adds no rows.
         if !document.sessions.is_empty() {
-            document.version = document.version.max(PRIVATE_CONTENT_FORMAT.version);
+            document.version = document.version.max(format::EXACT_SESSION_VERSION);
         }
         let bytes = format::write_document(&document)?;
         if bytes.len() as u64 > MAX_BYTES {
