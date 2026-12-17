@@ -1,55 +1,13 @@
 //! Owner-only checkpoint replacement with an explicit durability boundary.
 
-use cerebellum_core::private_fs;
-use std::{
-    fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug)]
-pub(in crate::agent_data) enum ReplaceError {
-    /// The target was not replaced.
-    BeforeRename(io::Error),
-    /// The new bytes are visible, but their survival across a crash is not
-    /// confirmed. Retry only the directory sync, not the replacement.
-    AfterRename(io::Error),
-}
+use crate::private_content::{replace_atomically, ReplaceError};
+use std::{io, path::Path};
 
 /// Replace the checkpoint with bytes already checked by size admission.
 /// The caller owns the checkpoint lock and has authorized this replacement.
 pub(in crate::agent_data) fn replace(path: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
-    let directory = directory(path).map_err(ReplaceError::BeforeRename)?;
-    rename_into_place(path, directory, bytes).map_err(ReplaceError::BeforeRename)?;
-    sync_checkpoint(path).map_err(ReplaceError::AfterRename)
-}
-
-fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> io::Result<()> {
-    private_fs::create_dir_all(directory)?;
-    let (temporary, mut file) = loop {
-        let temporary: PathBuf = path.with_extension(format!(
-            "replace.{}.{}.tmp",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        match private_fs::create_new_file(&temporary) {
-            Ok(file) => break (temporary, file),
-            // A crash can strand a temporary file. Leave it alone, including
-            // when the OS has reused the old process ID.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let prepared = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = prepared.and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+    directory(path).map_err(ReplaceError::BeforeRename)?;
+    replace_atomically(path, bytes, |_| sync_checkpoint(path))
 }
 
 fn directory(path: &Path) -> io::Result<&Path> {
@@ -93,6 +51,7 @@ pub(in crate::agent_data) fn sync_migration_chain(data_home: &Path) -> io::Resul
 mod tests {
     use super::*;
     use crate::agent_data::tests::Scratch;
+    use std::fs;
 
     #[test]
     fn failed_rename_keeps_the_old_target_and_removes_only_the_new_temporary() {
@@ -164,7 +123,7 @@ mod tests {
         let home = Scratch::new();
         let parent = cerebellum_core::format_floor::module_directory(&home.0);
         let agent_data = parent.join("agent-data");
-        private_fs::create_dir_all(&agent_data).unwrap();
+        cerebellum_core::private_fs::create_dir_all(&agent_data).unwrap();
         let dirs = [home.0.clone(), home.0.join("cortexkit"), parent, agent_data];
         let kinds = [
             io::ErrorKind::PermissionDenied,

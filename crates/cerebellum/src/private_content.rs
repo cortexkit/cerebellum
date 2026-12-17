@@ -244,33 +244,61 @@ fn load(path: &Path) -> io::Result<Option<Document>> {
     Ok(Some(document))
 }
 
-/// Written atomically, owner-only: a temporary file, synced, renamed over the
-/// target, then the directory synced, so a crash leaves the old file or the
-/// new one. Both the label store and the agent-data move checkpoint write
-/// this way. An error from the final directory sync comes after the rename:
-/// the new bytes are in place, but may not be durable yet.
+#[derive(Debug)]
+pub(crate) enum ReplaceError {
+    /// The target was not replaced.
+    BeforeRename(io::Error),
+    /// The new bytes are visible, but their survival across a crash is not
+    /// confirmed. Retry only the directory sync, not the replacement.
+    AfterRename(io::Error),
+}
+
+/// Write an owner-only file atomically, without distinguishing the phase of
+/// a failure. A failed directory sync still returns its original I/O error.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_atomically(path, bytes, sync_directory).map_err(|error| match error {
+        ReplaceError::BeforeRename(error) | ReplaceError::AfterRename(error) => error,
+    })
+}
+
+/// Write and sync an owner-only temporary file, then rename it over the
+/// target. The caller supplies its directory sync so it can also use the
+/// same sync to recover durability after a rename.
+pub(crate) fn replace_atomically(
+    path: &Path,
+    bytes: &[u8],
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), ReplaceError> {
     let directory = path
         .parent()
         .expect("directory of an atomically written file");
-    let temporary = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let renamed = (|| -> io::Result<()> {
-        cerebellum_core::private_fs::create_dir_all(directory)?;
-        let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if renamed.is_err() {
-        let _ = fs::remove_file(&temporary);
+    rename_into_place(path, directory, bytes).map_err(ReplaceError::BeforeRename)?;
+    sync_parent(directory).map_err(ReplaceError::AfterRename)
+}
+
+fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> io::Result<()> {
+    cerebellum_core::private_fs::create_dir_all(directory)?;
+    let (temporary, mut file) = loop {
+        let temporary = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match cerebellum_core::private_fs::create_new_file(&temporary) {
+            Ok(file) => break (temporary, file),
+            // A crash can strand a temporary file. Leave it alone, including
+            // when the OS has reused the old process ID.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let prepared = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = prepared.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
     }
-    renamed?;
-    sync_directory(directory)
+    result
 }
 
 /// Make the entries of `directory` durable. Windows cannot open a directory
