@@ -1362,6 +1362,8 @@ impl OwnBrowserStartup {
 
 pub(crate) struct TerminalState {
     pub(crate) chosen: Option<Frame>,
+    silent: Option<SilentDecision>,
+    agent_data_outcome: bool,
     pub(crate) cause: Option<TerminalCause>,
     pub(crate) possibly_dispatched: bool,
     own_browser_startup: OwnBrowserStartup,
@@ -1390,6 +1392,32 @@ pub(crate) struct TerminalState {
     on_terminal: Vec<TerminalHook>,
     /// Told, when the terminal is chosen, whether a stop chose it.
     reply_watchers: Vec<tokio::sync::oneshot::Sender<bool>>,
+}
+
+impl TerminalState {
+    fn decided(&self) -> bool {
+        self.chosen.is_some() || self.silent.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SilentDecision {
+    AgentDataOutcomeUnknown,
+}
+
+enum TerminalChoice {
+    Reply(Frame),
+    Stop(TerminalCause),
+    Silent(SilentDecision),
+}
+
+#[allow(
+    dead_code,
+    reason = "the checkpoint writer does not request authorization yet"
+)]
+pub(crate) enum AgentDataWrite {
+    Intermediate,
+    OutcomeBearing,
 }
 
 type TerminalHook = Box<dyn FnOnce() + Send>;
@@ -1469,6 +1497,8 @@ impl TerminalArbiter {
             gate_dispatched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             state: std::sync::Mutex::new(TerminalState {
                 chosen: None,
+                silent: None,
+                agent_data_outcome: false,
                 cause: None,
                 possibly_dispatched: false,
                 own_browser_startup: OwnBrowserStartup::NotStarted,
@@ -1747,11 +1777,55 @@ impl TerminalArbiter {
         Ok(cell)
     }
 
-    fn choose(&self, result: Option<Frame>, cause: TerminalCause) -> bool {
+    /// Authorize one checkpoint write against the same decision that stops the route.
+    /// The lock is released before returning; the caller performs I/O outside it.
+    /// An intermediate write carries no reply and does not authorize the next write.
+    /// An outcome-bearing write keeps stop protection through reply selection.
+    #[allow(
+        dead_code,
+        reason = "the checkpoint writer does not request authorization yet"
+    )]
+    #[must_use = "a denied authorization must not start a replacement"]
+    pub(crate) fn authorize_agent_data_write(&self, kind: AgentDataWrite) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.chosen.is_some() {
+        if state.decided() || state.agent_data_outcome {
             return false;
         }
+        state.agent_data_outcome = matches!(kind, AgentDataWrite::OutcomeBearing);
+        true
+    }
+
+    /// Release protection only when the replacement definitely did not happen,
+    /// or recovery confirmed the prior image. This cannot reopen a terminal.
+    #[allow(
+        dead_code,
+        reason = "the checkpoint writer does not request authorization yet"
+    )]
+    pub(crate) fn release_agent_data_outcome(&self) {
+        self.state.lock().unwrap().agent_data_outcome = false;
+    }
+
+    /// End an authorized outcome-bearing write without a frame if its result
+    /// cannot safely be reported. An already selected terminal is unchanged.
+    pub(crate) fn silence_agent_data_outcome(&self) -> bool {
+        self.choose(TerminalChoice::Silent(
+            SilentDecision::AgentDataOutcomeUnknown,
+        ))
+    }
+
+    fn choose(&self, choice: TerminalChoice) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.decided() {
+            return false;
+        }
+        let choice = match choice {
+            TerminalChoice::Stop(_) if state.agent_data_outcome => {
+                TerminalChoice::Silent(SilentDecision::AgentDataOutcomeUnknown)
+            }
+            TerminalChoice::Silent(_) if !state.agent_data_outcome => return false,
+            other => other,
+        };
+        state.agent_data_outcome = false;
         let open_app_possible = state.open_app_launch.as_ref().map(|launch| launch.stop());
         let dispatched = self.gate.stop();
         let committed = self.witness.committed();
@@ -1762,6 +1836,16 @@ impl TerminalArbiter {
         for hook in std::mem::take(&mut state.on_terminal) {
             hook();
         }
+        let (result, cause) = match choice {
+            TerminalChoice::Reply(reply) => (Some(reply), TerminalCause::Deadline),
+            TerminalChoice::Stop(cause) => (None, cause),
+            TerminalChoice::Silent(decision) => {
+                state.silent = Some(decision);
+                state.reply_watchers.clear();
+                self.changed.notify_one();
+                return true;
+            }
+        };
         state.cause = result.is_none().then_some(cause);
         for watcher in std::mem::take(&mut state.reply_watchers) {
             let _ = watcher.send(result.is_none());
@@ -1852,7 +1936,7 @@ impl TerminalArbiter {
     /// non-blocking; see `TerminalState::on_terminal`.
     pub fn publish_or_close(&self, close: Box<dyn FnOnce() + Send>) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.chosen.is_some() {
+        if state.decided() {
             return false;
         }
         state.on_terminal.push(close);
@@ -1860,7 +1944,7 @@ impl TerminalArbiter {
     }
 
     pub fn stop(&self, cause: TerminalCause) -> bool {
-        self.choose(None, cause)
+        self.choose(TerminalChoice::Stop(cause))
     }
 
     pub(crate) fn arm_open_app(&self) -> Arc<cerebellum_computer::app_state::LaunchLatch> {
@@ -1873,7 +1957,7 @@ impl TerminalArbiter {
     }
 
     fn complete(&self, frame: Frame) -> bool {
-        self.choose(Some(frame), TerminalCause::Deadline)
+        self.choose(TerminalChoice::Reply(frame))
     }
 
     /// Whether a Cancel frame for this call has already chosen its reply.
@@ -1901,7 +1985,7 @@ impl TerminalArbiter {
         let mut state = self.state.lock().unwrap();
         if state.chosen.is_some() {
             let _ = watcher.send(state.cause.is_some());
-        } else {
+        } else if state.silent.is_none() {
             state.reply_watchers.push(watcher);
         }
         chosen
@@ -1909,7 +1993,7 @@ impl TerminalArbiter {
 
     fn preserve_stop_refusal(&self, reply: Frame) {
         let mut state = self.state.lock().unwrap();
-        if state.reply_finalized || state.possibly_dispatched {
+        if state.silent.is_some() || state.reply_finalized || state.possibly_dispatched {
             return;
         }
         let Some(cause) = state.cause else {
@@ -2114,7 +2198,7 @@ pub(crate) async fn run_arbitrated_route(
         }
     };
     loop {
-        if terminal.state.lock().unwrap().chosen.is_some() {
+        if terminal.state.lock().unwrap().decided() {
             break;
         }
         tokio::select! {
@@ -2145,6 +2229,9 @@ pub(crate) async fn run_arbitrated_route(
                     if terminal_frame(&out, request) { if !terminal.complete(out.clone()) { terminal.preserve_stop_refusal(out); } }
                     else { let _ = tokio::time::timeout_at(connection_end, send(&writer, out)).await; }
                 }
+                // A worker can unwind after authorizing a replacement. Without
+                // a selected reply or definitive failure, the outcome is unknown.
+                terminal.silence_agent_data_outcome();
                 break;
             },
             _ = terminal.changed.notified() => {},
@@ -2164,15 +2251,22 @@ pub(crate) async fn run_arbitrated_route(
             },
         }
     }
-    let (chosen, release, mut restore, pending) = {
+    let (chosen, silent, release, mut restore, pending) = {
         let mut state = terminal.state.lock().unwrap();
         (
             state.chosen.clone(),
+            state.silent,
             state.release.take(),
             late_fronting::TakenRestore::take(&mut state, &terminal),
             state.settlement.take(),
         )
     };
+    if let Some(SilentDecision::AgentDataOutcomeUnknown) = silent {
+        outgoing.close();
+        if let Some(delivery) = terminal.delivery() {
+            planes.egress_deadlines.delivered(&[delivery]);
+        }
+    }
     if let Some(mut chosen) = chosen {
         let cooperative_end = (release.is_none() && restore.is_none() && !finished).then(|| {
             tokio::time::Instant::now() + Duration::from_millis(budgets::RELEASE_BUDGET_MS)
@@ -2380,11 +2474,17 @@ pub(crate) async fn run_arbitrated_route(
     drop(guard);
     drop(cancellation);
     // Keep the route future and its lane leases alive until it really ends.
-    // A detached worker's terminal reply has already been chosen, so any
-    // later terminal it produces must be discarded.
+    // A detached worker cannot replace a terminal decision.
     let detached = (!finished).then(|| planes.health.enter_detached_worker());
     tokio::spawn(async move {
         let mut detached = detached;
+        if silent.is_some() {
+            drop(outgoing);
+            if !finished {
+                let _ = job.await;
+            }
+            return;
+        }
         loop {
             tokio::select! {
                 out = outgoing.recv() => match out {
@@ -2761,6 +2861,248 @@ mod consent_execution_tests {
 
 #[cfg(test)]
 mod arbiter_egress_tests;
+
+#[cfg(test)]
+mod agent_data_write_tests {
+    use super::*;
+
+    const STOPS: [TerminalCause; 4] = [
+        TerminalCause::Deadline,
+        TerminalCause::Cancelled,
+        TerminalCause::Draining,
+        TerminalCause::RouteClosed,
+    ];
+
+    fn frame(ty: FrameType, body: &[u8]) -> Frame {
+        Frame::build_with_version(
+            crate::PROTOCOL_VERSION,
+            ty,
+            control_flags(),
+            1,
+            1,
+            1,
+            body.to_vec(),
+        )
+        .unwrap()
+    }
+
+    fn request() -> Frame {
+        frame(
+            FrameType::Request,
+            br#"{"method":"agent_data.abort","params":{}}"#,
+        )
+    }
+
+    fn result() -> Frame {
+        frame(FrameType::Response, br#"{"result":{}}"#)
+    }
+
+    fn assert_silent(terminal: &TerminalArbiter) {
+        let state = terminal.state.lock().unwrap();
+        assert_eq!(state.silent, Some(SilentDecision::AgentDataOutcomeUnknown));
+        assert!(state.chosen.is_none());
+    }
+
+    #[test]
+    fn stop_before_authorization_or_during_intermediate_write_keeps_refusal() {
+        for cause in STOPS {
+            for intermediate_started in [false, true] {
+                let terminal = TerminalArbiter::new(request());
+                if intermediate_started {
+                    assert!(terminal.authorize_agent_data_write(AgentDataWrite::Intermediate));
+                }
+                assert!(terminal.stop(cause));
+                assert!(!terminal.authorize_agent_data_write(AgentDataWrite::Intermediate));
+                assert!(!terminal.authorize_agent_data_write(AgentDataWrite::OutcomeBearing));
+                assert!(!terminal.silence_agent_data_outcome());
+                let state = terminal.state.lock().unwrap();
+                assert!(state.silent.is_none());
+                let refusal: Value =
+                    serde_json::from_slice(&state.chosen.as_ref().unwrap().body).unwrap();
+                assert_eq!(refusal["outcome"], cause.name());
+            }
+        }
+    }
+
+    #[test]
+    fn stop_after_outcome_authorization_selects_an_irrevocable_silence() {
+        for cause in STOPS {
+            let terminal = TerminalArbiter::new(request());
+            assert!(
+                !terminal.silence_agent_data_outcome(),
+                "silence needs authorization"
+            );
+            assert!(terminal.authorize_agent_data_write(AgentDataWrite::OutcomeBearing));
+            assert!(terminal.stop(cause));
+            terminal.release_agent_data_outcome();
+            assert!(!terminal.complete(result()));
+            assert!(!terminal.stop(cause));
+            assert!(!terminal.authorize_agent_data_write(AgentDataWrite::Intermediate));
+            assert_silent(&terminal);
+        }
+    }
+
+    #[test]
+    fn releasing_outcome_protection_allows_definitive_failure_or_another_write() {
+        let terminal = TerminalArbiter::new(request());
+        assert!(terminal.authorize_agent_data_write(AgentDataWrite::OutcomeBearing));
+        assert!(!terminal.authorize_agent_data_write(AgentDataWrite::Intermediate));
+        terminal.release_agent_data_outcome();
+        assert!(terminal.authorize_agent_data_write(AgentDataWrite::Intermediate));
+        // A replay that found the prior checkpoint can proceed as a fresh write.
+        assert!(terminal.authorize_agent_data_write(AgentDataWrite::OutcomeBearing));
+        terminal.release_agent_data_outcome();
+        assert!(!terminal.silence_agent_data_outcome());
+        let error = frame(FrameType::Error, br#"{"code":"unavailable"}"#);
+        assert!(terminal.complete(error.clone()));
+        let state = terminal.state.lock().unwrap();
+        assert_eq!(state.chosen.as_ref(), Some(&error));
+        assert!(state.silent.is_none());
+    }
+
+    #[test]
+    fn reply_selection_ends_outcome_protection_without_silencing_success() {
+        let terminal = TerminalArbiter::new(request());
+        assert!(terminal.authorize_agent_data_write(AgentDataWrite::OutcomeBearing));
+        let result = result();
+        assert!(terminal.complete(result.clone()));
+        assert!(!terminal.stop(TerminalCause::Deadline));
+        assert!(!terminal.silence_agent_data_outcome());
+        let state = terminal.state.lock().unwrap();
+        assert_eq!(state.chosen.as_ref(), Some(&result));
+        assert!(state.silent.is_none());
+        assert!(!state.agent_data_outcome);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_wakes_the_route_and_retires_only_its_delivery_before_the_worker_finishes() {
+        for stop_at_deadline in [false, true] {
+            let planes =
+                crate::isolated_test_planes(&Arc::new(cerebellum_core::health::HealthState::new()));
+            let request = request();
+            let id = request_id(&request);
+            let now = tokio::time::Instant::now();
+            let envelope_end = now + Duration::from_secs(10);
+            let connection_end = envelope_end + Duration::from_secs(1);
+            let delivery = planes.egress_deadlines.arm(id, connection_end);
+            // Even another delivery generation for this correlation is not ours to retire.
+            let other = planes
+                .egress_deadlines
+                .arm(id, connection_end + Duration::from_secs(10));
+            let terminal = Arc::new(TerminalArbiter::new(request).with_delivery(Some(delivery)));
+            let watched = terminal.watch_reply();
+            let (writer, mut frames) = mpsc::channel(8);
+            let (proxy, outgoing) = mpsc::channel(8);
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let (finish, held) = tokio::sync::oneshot::channel();
+            let (late, attempted) = tokio::sync::oneshot::channel();
+            let worker = async move {
+                let terminal = TerminalArbiter::current().unwrap();
+                assert!(terminal.authorize_agent_data_write(AgentDataWrite::OutcomeBearing));
+                ready.send(()).unwrap();
+                held.await.unwrap();
+                late.send(proxy.send(result()).await.is_err()).unwrap();
+                Ok(())
+            };
+            let running = tokio::spawn(run_arbitrated_route(
+                worker,
+                outgoing,
+                writer,
+                planes.clone(),
+                planes.cancellations.register(id),
+                Arc::new(planes.health.enter_request()),
+                Arc::clone(&terminal),
+                envelope_end,
+                connection_end,
+            ));
+            started.await.unwrap();
+            let must_end_by = if stop_at_deadline {
+                connection_end
+            } else {
+                assert!(terminal.silence_agent_data_outcome());
+                now + Duration::from_secs(1)
+            };
+            tokio::time::timeout_at(must_end_by, running)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_silent(&terminal);
+            assert!(watched.await.is_err());
+            assert!(terminal.watch_reply().await.is_err());
+            assert!(!terminal.complete(result()));
+            {
+                let pending = planes.egress_deadlines.pending.lock().unwrap();
+                assert_eq!(pending.len(), 1);
+                assert!(pending.contains_key(&other));
+            }
+            assert!(tokio::time::timeout_at(
+                connection_end + Duration::from_secs(1),
+                planes.egress_deadlines.expired()
+            )
+            .await
+            .is_err());
+            assert_eq!(planes.health.detached_workers(), 1);
+            finish.send(()).unwrap();
+            assert!(
+                attempted.await.unwrap(),
+                "late result still had an egress receiver"
+            );
+            assert!(frames.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn protected_worker_unwind_is_silent_but_ordinary_no_reply_is_not() {
+        for protected in [false, true] {
+            let planes =
+                crate::isolated_test_planes(&Arc::new(cerebellum_core::health::HealthState::new()));
+            let request = request();
+            let id = request_id(&request);
+            let envelope_end = tokio::time::Instant::now() + Duration::from_secs(10);
+            let connection_end = envelope_end + Duration::from_secs(1);
+            let delivery = planes.egress_deadlines.arm(id, connection_end);
+            let terminal = Arc::new(TerminalArbiter::new(request).with_delivery(Some(delivery)));
+            let (writer, mut frames) = mpsc::channel(8);
+            let (proxy, outgoing) = mpsc::channel::<Frame>(8);
+            let worker = async move {
+                let _proxy = proxy;
+                if protected {
+                    let terminal = TerminalArbiter::current().unwrap();
+                    assert!(terminal.authorize_agent_data_write(AgentDataWrite::OutcomeBearing));
+                    panic!("checkpoint worker unwound before reporting its write outcome");
+                }
+                Ok(())
+            };
+            run_arbitrated_route(
+                worker,
+                outgoing,
+                writer,
+                planes.clone(),
+                planes.cancellations.register(id),
+                Arc::new(planes.health.enter_request()),
+                Arc::clone(&terminal),
+                envelope_end,
+                connection_end,
+            )
+            .await;
+            if protected {
+                assert_silent(&terminal);
+            } else {
+                assert!(!terminal.state.lock().unwrap().decided());
+            }
+            assert_eq!(
+                planes
+                    .egress_deadlines
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .contains_key(&delivery),
+                !protected
+            );
+            assert!(frames.try_recv().is_err());
+        }
+    }
+}
 
 #[cfg(test)]
 mod terminal_suffix_tests {
