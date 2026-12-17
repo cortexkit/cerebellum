@@ -17,11 +17,7 @@ fn routes_disagree<'a>(
         .filter_map(|facts| facts.scope.as_ref())
         .any(|stamp| {
             keys.iter().any(|key| key.matches(stamp))
-                && stamp
-                    .attributes
-                    .agent_id
-                    .as_deref()
-                    .is_some_and(|id| id != agent)
+                && stamp.attributes.agent_id.as_deref() != Some(agent)
         })
 }
 
