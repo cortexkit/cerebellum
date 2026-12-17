@@ -511,12 +511,21 @@ fn admission<'a>(
     let Some(answered_at) = answered_at else {
         return Unproven;
     };
+    let Some(row) = row else {
+        // A feed proves which answer was earlier, not when a row was revoked.
+        // The offer must have seen the absence and the same consumed receipt.
+        return if before.is_some_and(|before| before < answered_at) {
+            Insert
+        } else {
+            Unproven
+        };
+    };
     // A request that observed this exact row already expired need not order
     // itself by that row's answer stamp. Other receipts, including any that
     // changed since the request, still need the same ordering proof.
     let receipt = receipt.filter(|receipt| {
         !(unchanged.is_some_and(|(_, expired)| expired)
-            && row.is_some_and(|row| row.card_ref.as_ref() == Some(&receipt.id)))
+            && row.card_ref.as_ref() == Some(&receipt.id))
     });
     let receipt_before = receipt.and_then(|receipt| {
         let at = receipt.answered_at.filter(|at| *at < answered_at)?;
@@ -530,29 +539,11 @@ fn admission<'a>(
     });
     if receipt.is_some() && receipt_before.is_none()
         // An exact row observed before a request is an upper bound even for a
-        // legacy receipt with no recorded answer time. It proves nothing for
-        // a row that was already absent at that observation.
-        && !(before.is_some() && row.is_some() && receipt.is_some_and(|receipt| receipt.answered_at.is_none()))
+        // legacy receipt with no recorded answer time.
+        && !(before.is_some() && receipt.is_some_and(|receipt| receipt.answered_at.is_none()))
     {
         return Unproven;
     }
-    if row.is_none()
-        && observation
-            .and_then(|observation| observation.identities.get(identity))
-            .is_some_and(|prior| prior.row.is_some())
-    {
-        return Unproven;
-    }
-    let Some(row) = row else {
-        // A feed proves which answer was earlier, not when a row was revoked.
-        // With a consumed receipt and no row, only a new request that already
-        // observed that absence can insert.
-        return if receipt_before.is_some() && before.is_some_and(|before| before < answered_at) {
-            Insert
-        } else {
-            Unproven
-        };
-    };
     let feed_before = || {
         row.card_ref
             .as_deref()

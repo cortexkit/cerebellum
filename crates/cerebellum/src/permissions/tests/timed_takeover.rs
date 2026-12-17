@@ -232,6 +232,55 @@ async fn withdrawing_timed_takeover_does_not_withdraw_another_apps_card() {
 }
 
 #[tokio::test]
+async fn exact_timed_takeover_revoke_cancels_the_first_pending_card() {
+    let (planes, _, _, _) = fixture(vec![]);
+    let grants = planes.management.computer_grants();
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    let target = planes
+        .management
+        .resolve_process("com.apple.TextEdit")
+        .unwrap();
+    grants.set_takeover_timed(true);
+    let cancel = crate::CancelHandle::pending();
+    let withdraw_then_answer = async {
+        let card = service.card(1, 1).await;
+        let body: Value = serde_json::from_slice(&card.body).unwrap();
+        let raised = consent
+            .carrier
+            .as_ref()
+            .unwrap()
+            .desk()
+            .raised(body["id"].as_str().unwrap())
+            .unwrap();
+        let subject: Value = serde_json::from_str(&raised.subject).unwrap();
+        assert_eq!(subject[0], "timed_takeover");
+        let id = subject[1].as_str().unwrap();
+        assert!(timed_takeover_rows(&planes, None).is_empty());
+        let reply = operator_revoke_response(&planes, id).await;
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
+        ));
+        reply
+    };
+    let (result, reply) = tokio::join!(
+        grants.require_takeover_dispatch_for_process(
+            TakeoverAction::Move,
+            &target,
+            "TextEdit".into(),
+            &consent,
+            &cancel,
+            planes.lease_clock.as_ref(),
+        ),
+        withdraw_then_answer
+    );
+    assert_eq!(reply, json!({"outcome":"revoked"}));
+    assert!(matches!(result, Err(ConsentRefusal::GrantedNotExecuted)));
+    assert!(timed_takeover_rows(&planes, None).is_empty());
+}
+
+#[tokio::test]
 async fn withdrawing_timed_takeover_prevents_a_pending_answer_from_restoring_it() {
     let (planes, store, _, _) = fixture(vec![]);
     let grants = planes.management.computer_grants();

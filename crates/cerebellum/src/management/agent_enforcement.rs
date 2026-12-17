@@ -653,13 +653,21 @@ fn admission<'a>(
     let observed_unchanged = prior.row.as_ref() == row
         && prior.receipt.as_ref() == latest
         && before_request < answered_at;
-    let observed_expired = observed_unchanged && row.is_some() && prior.order_stamp.is_none();
+    let Some(row) = row else {
+        // The offer must have seen both the absence and this consumed receipt.
+        // Receipt identity proves that order even if the wall clock moved back.
+        return if observed_unchanged && latest.is_some() {
+            Insert
+        } else {
+            Unproven
+        };
+    };
+    let observed_expired = observed_unchanged && prior.order_stamp.is_none();
     // A request raised after this exact row expired does not inherit its wall
     // stamp or its matching receipt's. Competing and already pending cards
     // still have to prove their order against the receipt they found.
-    let latest = latest.filter(|receipt| {
-        !(observed_expired && row.is_some_and(|row| row.card_ref.as_ref() == Some(&receipt.card)))
-    });
+    let latest = latest
+        .filter(|receipt| !(observed_expired && row.card_ref.as_ref() == Some(&receipt.card)));
     let feed_precedes = latest.is_some_and(|receipt| {
         receipt.answered_at.is_some_and(|at| {
             crate::cingulate_client::desk::agent_answer_precedes(
@@ -670,19 +678,10 @@ fn admission<'a>(
     });
     if latest.is_some_and(|receipt| match receipt.answered_at {
         Some(at) => at >= answered_at || !(observed_unchanged || feed_precedes),
-        None => !(observed_unchanged && row.is_some()),
+        None => !observed_unchanged,
     }) {
         return Unproven;
     }
-    let Some(row) = row else {
-        // Even ordered feed rows cannot show the row had already been revoked
-        // when this request went out. Only an observed absence can show that.
-        return if observed_unchanged && latest.is_some() {
-            Insert
-        } else {
-            Unproven
-        };
-    };
     let bound = if observed_unchanged {
         before_request.max(prior.order_stamp.unwrap_or(0))
     } else if let Some(receipt) =

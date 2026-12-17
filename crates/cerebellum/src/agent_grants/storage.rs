@@ -116,7 +116,10 @@ impl AgentGrantStorage for FilesystemAgentGrantStorage {
 }
 
 pub(super) fn save_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     cerebellum_core::private_fs::create_dir_all(directory)?;
     let temporary = directory.join(format!(
         ".agent-grants.{}.{}.tmp",
@@ -128,14 +131,39 @@ pub(super) fn save_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)?;
-        if let Ok(directory) = File::open(directory) {
-            let _ = directory.sync_all();
+        #[cfg(windows)]
+        {
+            cerebellum_windows::profile_fs::rename_write_through(&temporary, path, true)
         }
-        Ok(())
+        #[cfg(not(windows))]
+        {
+            fs::rename(&temporary, path)?;
+            sync_grant_directory(directory)
+        }
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+#[cfg(not(windows))]
+fn sync_grant_directory(directory: &Path) -> std::io::Result<()> {
+    #[cfg(all(test, unix))]
+    if FAIL_NEXT_DIRECTORY_SYNC.replace(false) {
+        return Err(std::io::Error::other(
+            "injected grant directory sync failure",
+        ));
+    }
+    cerebellum_core::private_fs::sync_directory(directory)
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_grant_directory_sync() {
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
 }

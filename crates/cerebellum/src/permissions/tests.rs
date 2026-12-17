@@ -238,6 +238,13 @@ async fn call(
         serde_json::from_slice(&reply.body).unwrap(),
     )
 }
+
+pub(crate) async fn operator_revoke_response(planes: &Planes, id: &str) -> Value {
+    let (kind, reply) = call(planes, aggregator(), REVOKE, json!({"id": id})).await;
+    assert_eq!(kind, FrameType::Response);
+    reply
+}
+
 fn vector(name: &str) -> Value {
     serde_json::from_slice(
         &std::fs::read(format!(

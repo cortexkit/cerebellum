@@ -490,9 +490,7 @@ fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
 
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> Result<(), FloorError> {
-    fs::File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| io_error("directory sync", path, error))
+    crate::private_fs::sync_directory(path).map_err(|error| io_error("directory sync", path, error))
 }
 
 /// Directories cannot be opened for syncing on this platform; the rename is

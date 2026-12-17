@@ -396,3 +396,5 @@ fn browser_scope_label(row: &AgentGrant, mut label: String) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::operator_revoke_response;

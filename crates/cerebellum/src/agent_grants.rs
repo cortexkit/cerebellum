@@ -21,6 +21,8 @@ mod enforcement_tests;
 mod tests;
 
 pub use legacy::{LegacyGrantSource, LegacyGrantStores};
+#[cfg(all(test, unix))]
+pub(crate) use storage::fail_next_grant_directory_sync;
 pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentGrantStorage};
 
 use std::collections::BTreeSet;
@@ -532,7 +534,7 @@ impl AgentGrants {
     fn revoke_matching_inner(
         &self,
         now_ms: u64,
-        timestamped: bool,
+        exact_withdrawal: bool,
         mut matches: impl FnMut(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
         let mut current = lock(&self.state);
@@ -546,10 +548,10 @@ impl AgentGrants {
             // A temporary website row can be withdrawn while its elapsed
             // lease lasts, whatever the wall clock says.
             let revocable = if self.temporary_here(&row) {
-                // A timestamped revoke also removes the expired predecessor.
+                // Exact withdrawal also removes the expired predecessor.
                 // Publication checks the exact row under this same lock, so
                 // a pending answer cannot reuse the revoked identity.
-                timestamped || current.websites.issuance(&row).is_some()
+                exact_withdrawal || current.websites.issuance(&row).is_some()
             } else {
                 row.is_live(now_ms, self.machine_uuid.as_deref())
             };
@@ -568,8 +570,13 @@ impl AgentGrants {
                 retained.push(row);
             }
         }
-        if !timestamped || !removed.is_empty() {
-            next.grants = retained;
+        next.grants = retained;
+        if exact_withdrawal && removed.is_empty() {
+            // After a failed directory sync and a restart, the absent row may
+            // reflect a rename that was visible but not yet durable. Save the
+            // grant state before confirming absence, without changing memory.
+            self.save_without_temporary_websites(&mut next)?;
+        } else {
             self.publish(&mut current, next, now_ms, &[], None)?;
         }
         Ok(removed)

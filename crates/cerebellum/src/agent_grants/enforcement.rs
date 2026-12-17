@@ -319,7 +319,7 @@ impl AgentGrants {
         &self,
         id: &str,
         now_ms: u64,
-        requested_at_ms: Option<u64>,
+        _requested_at_ms: Option<u64>,
     ) -> Result<(crate::permissions::RevokeOutcome, bool, Option<String>), AgentGrantStoreError>
     {
         use crate::permissions::RevokeOutcome;
@@ -330,7 +330,7 @@ impl AgentGrants {
         let mut whole_computer_agent = None;
         // A wall stamp can come from another clock or straddle a clock
         // setback. It cannot prove a grant was accepted after the revoke.
-        let removed = self.revoke_matching_inner(now_ms, requested_at_ms.is_some(), |row| {
+        let removed = self.revoke_matching_inner(now_ms, true, |row| {
             if row.id != id {
                 return false;
             }

@@ -412,11 +412,12 @@ impl ComputerGrants {
             .timed_takeover
             .entries
             .retain(|_, entry| entry.is_live(now, now_ms));
+        // A first card names an entry even before an approval can be listed.
         if !state
             .timed_takeover
             .entries
             .values()
-            .any(|entry| entry.id == id && entry.wall_window.is_some())
+            .any(|entry| entry.id == id)
         {
             return RevokeOutcome::NotFound;
         }

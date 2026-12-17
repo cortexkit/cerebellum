@@ -303,16 +303,69 @@ async fn after_a_clock_setback_an_expired_profile_grant_cannot_block_new_answers
 }
 
 #[tokio::test]
+async fn fresh_profile_answer_after_a_setback_can_follow_a_consumed_receipt_without_a_row() {
+    const SITE: &str = "https://first.example.org:8443";
+    for choice in [SiteThirtyMinutes, OriginAlways] {
+        let fixture = Fixture::new(false);
+        let store = fixture.planes.management.agent_grants();
+        fixture.clock.set_ms_for_test(ASKED);
+        fixture.uptime.set_ms(MINUTE);
+        fixture
+            .file("overlapping", &[SITE], Edit, &[SiteThirtyMinutes])
+            .await;
+        fixture
+            .file("first", &[SITE], Browse, &[SiteThirtyMinutes])
+            .await;
+        fixture.advance_ms(MINUTE);
+        let first_stamp = store.now_ms();
+        fixture
+            .feed(vec![fixture.answer(
+                "first",
+                SiteThirtyMinutes,
+                first_stamp,
+            )])
+            .await;
+        let [first] = fixture.rows().try_into().unwrap();
+        // The outstanding card keeps the consumed receipt alive after revoke.
+        assert!(store.revoke(&first.id, store.now_ms()).unwrap());
+
+        fixture.clock.set_ms_for_test(ASKED - HOUR);
+        fixture.file("fresh", &[SITE], Browse, &[choice]).await;
+        fixture.advance_ms(MINUTE);
+        assert!(store.now_ms() < first_stamp);
+        fixture
+            .feed(vec![fixture.answer("fresh", choice, store.now_ms())])
+            .await;
+        let rows = fixture.rows();
+        assert_eq!(
+            rows.len(),
+            1,
+            "fresh {choice:?} answer did not install a row"
+        );
+        assert_ne!(rows[0].id, first.id);
+        assert_eq!(rows[0].card_ref.as_deref(), Some("fresh"));
+        assert_eq!(rows[0].expires_at_ms.is_some(), choice == SiteThirtyMinutes);
+    }
+}
+
+#[tokio::test]
 async fn timestamped_revoke_retires_an_expired_profile_id_before_timed_settlement() {
-    check_revoke_before_profile_settlement(SiteThirtyMinutes).await;
+    check_revoke_before_profile_settlement(SiteThirtyMinutes, false).await;
 }
 
 #[tokio::test]
 async fn timestamped_revoke_retires_an_expired_profile_id_before_always_settlement() {
-    check_revoke_before_profile_settlement(OriginAlways).await;
+    check_revoke_before_profile_settlement(OriginAlways, false).await;
 }
 
-async fn check_revoke_before_profile_settlement(choice: BrowserGrantChoice) {
+#[tokio::test]
+async fn operator_revoke_retires_an_expired_profile_id_before_settlement() {
+    for choice in [SiteThirtyMinutes, OriginAlways] {
+        check_revoke_before_profile_settlement(choice, true).await;
+    }
+}
+
+async fn check_revoke_before_profile_settlement(choice: BrowserGrantChoice, operator: bool) {
     // At a non-default port both choices replace the same origin row.
     const SITE: &str = "https://first.example.org:8443";
     let fixture = Fixture::new(false);
@@ -342,14 +395,20 @@ async fn check_revoke_before_profile_settlement(choice: BrowserGrantChoice) {
     let requested = store.now_ms();
     fixture.advance_ms(MINUTE);
     assert!(fixture.rows().is_empty());
-    let outcome = crate::permissions::revoke(&fixture.planes, &old.id, Some(requested)).unwrap();
+    if operator {
+        let reply = crate::permissions::operator_revoke_response(&fixture.planes, &old.id).await;
+        assert_eq!(reply, serde_json::json!({"outcome": "revoked"}));
+    } else {
+        let outcome =
+            crate::permissions::revoke(&fixture.planes, &old.id, Some(requested)).unwrap();
+        assert_eq!(outcome, (crate::permissions::RevokeOutcome::Revoked, false));
+    }
     fixture.feed(vec![pending]).await;
     assert!(
         fixture.rows().is_empty(),
         "the accepted replacement reused the revoked ID"
     );
     assert_eq!(fixture.effect("pending"), Some(WebsiteEffect::NotApplied));
-    assert_eq!(outcome, (crate::permissions::RevokeOutcome::Revoked, false));
 
     let facts = fixture.planes.routes.get(4, 1).unwrap();
     let holder = GrantHolder::Head {

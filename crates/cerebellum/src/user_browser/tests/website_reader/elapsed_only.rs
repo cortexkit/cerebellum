@@ -124,16 +124,67 @@ async fn a_new_chrome_card_is_not_blocked_by_an_expired_timed_rows_receipt() {
 }
 
 #[tokio::test]
+async fn fresh_chrome_answer_after_a_setback_can_follow_a_consumed_receipt_without_a_row() {
+    const ORIGIN_WITH_PORT: &str = "https://example.com:8443";
+    for choice in [SITE, ALWAYS] {
+        let (store, wall, uptime) = elapsed_store();
+        let first = saved_card("el_first", ORIGIN_WITH_PORT, Browse, &[SITE]);
+        let fixture = detach_offers(&store, &[first], None).await;
+        wall.advance_ms(MINUTE);
+        uptime.advance_ms(MINUTE);
+        let first_stamp = store.now_ms();
+        drain(
+            &fixture,
+            vec![answer_accepted(&store, "el_first", SITE, Some(first_stamp))],
+        )
+        .await;
+        let [first] = rows(&store).try_into().unwrap();
+        let receipt = fixture.planes.consent.raised("el_first").unwrap();
+        assert!(receipt.applied);
+        assert!(store.revoke(&first.id, store.now_ms()).unwrap());
+
+        wall.set_ms_for_test(T - 60 * MINUTE);
+        let fresh = saved_card("el_fresh", ORIGIN_WITH_PORT, Edit, &[choice]);
+        let fixture = detach_offers(&store, &[receipt, fresh], None).await;
+        wall.advance_ms(MINUTE);
+        uptime.advance_ms(MINUTE);
+        assert!(store.now_ms() < first_stamp);
+        drain(
+            &fixture,
+            vec![answer_accepted(
+                &store,
+                "el_fresh",
+                choice,
+                Some(store.now_ms()),
+            )],
+        )
+        .await;
+        let rows = rows(&store);
+        assert_eq!(rows.len(), 1, "fresh {choice} answer did not install a row");
+        assert_ne!(rows[0].id, first.id);
+        assert_eq!(rows[0].card_ref.as_deref(), Some("el_fresh"));
+        assert_eq!(rows[0].expires_at_ms.is_some(), choice == SITE);
+    }
+}
+
+#[tokio::test]
 async fn timestamped_revoke_retires_an_expired_chrome_id_before_timed_settlement() {
-    check_revoke_before_chrome_settlement(SITE).await;
+    check_revoke_before_chrome_settlement(SITE, false).await;
 }
 
 #[tokio::test]
 async fn timestamped_revoke_retires_an_expired_chrome_id_before_always_settlement() {
-    check_revoke_before_chrome_settlement(ALWAYS).await;
+    check_revoke_before_chrome_settlement(ALWAYS, false).await;
 }
 
-async fn check_revoke_before_chrome_settlement(choice: &str) {
+#[tokio::test]
+async fn operator_revoke_retires_an_expired_chrome_id_before_settlement() {
+    for choice in [SITE, ALWAYS] {
+        check_revoke_before_chrome_settlement(choice, true).await;
+    }
+}
+
+async fn check_revoke_before_chrome_settlement(choice: &str, operator: bool) {
     // At a non-default port both choices replace the same origin row.
     const ORIGIN_WITH_PORT: &str = "https://example.com:8443";
     let (store, wall, uptime) = elapsed_store();
@@ -168,7 +219,14 @@ async fn check_revoke_before_chrome_settlement(choice: &str) {
     wall.advance_ms(MINUTE);
     uptime.advance_ms(MINUTE);
     assert!(rows(&store).is_empty());
-    let outcome = crate::permissions::revoke(&fixture.planes, &old.id, Some(requested)).unwrap();
+    if operator {
+        let reply = crate::permissions::operator_revoke_response(&fixture.planes, &old.id).await;
+        assert_eq!(reply, serde_json::json!({"outcome": "revoked"}));
+    } else {
+        let outcome =
+            crate::permissions::revoke(&fixture.planes, &old.id, Some(requested)).unwrap();
+        assert_eq!(outcome, (crate::permissions::RevokeOutcome::Revoked, false));
+    }
     drain(&fixture, vec![pending]).await;
     assert!(
         rows(&store).is_empty(),
@@ -178,7 +236,6 @@ async fn check_revoke_before_chrome_settlement(choice: &str) {
         effect(&fixture, "el_pending"),
         Some(WebsiteEffect::NotApplied)
     );
-    assert_eq!(outcome, (crate::permissions::RevokeOutcome::Revoked, false));
 
     fixture
         .state
