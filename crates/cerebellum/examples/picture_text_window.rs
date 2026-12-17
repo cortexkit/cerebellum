@@ -477,6 +477,11 @@ const TITLE_HIDDEN: i64 = 1;
                 };
                 shown.push((*mode, number));
             }
+            // On macOS 27 the Dock keeps a full-screen window above every
+            // ordinary window, and the service reads a covered window only
+            // when its app is frontmost. Activate once, after all windows are
+            // in, so the last-ordered window is the front one under test.
+            send!(ActFlag, app, "activateIgnoringOtherApps:", 1);
             let ready = Ready {
                 pid: std::process::id(),
                 windows: shown,
