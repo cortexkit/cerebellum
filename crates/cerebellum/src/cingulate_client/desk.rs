@@ -1677,7 +1677,9 @@ impl DeskSession<'_> {
         if let Some(terminal) = crate::terminal_arbiter::TerminalArbiter::current() {
             terminal.set_step(crate::terminal_arbiter::CallStep::Consent);
         }
-        let read = match self.wait_on(elicitation_id, park, cancelled).await {
+        // Keep the timeout and cancellation futures out of the park future's
+        // inline state so nested polling uses less of the route's stack.
+        let read = match Box::pin(self.wait_on(elicitation_id, park, cancelled)).await {
             Woke::Read(read) => read,
             Woke::GiveUp => return self.park_detach(&card).await,
             Woke::Cancelled(LetGo::Detach) => {
