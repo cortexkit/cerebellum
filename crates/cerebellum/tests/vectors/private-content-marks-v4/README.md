@@ -16,6 +16,11 @@ raising the version to v4:
 cargo test --locked -p cerebellum --lib private_content_marks_tests::rollback_vectors::
 ```
 
+After the writer upgrade, the same filter checks that a new delivery adds
+an exact row to each legacy input without projecting it into the legacy
+members. The original marks remain legacy vetoes. The lower-version
+serializer has a separate typed-input test under `private_content::format_tests`.
+
 For the historical exercise, copy this vector directory to the same relative
 path in a separate worktree at `758f75145`. From that worktree's root, apply the
 one-line registration patch and run the historical filter:

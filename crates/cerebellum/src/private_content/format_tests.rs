@@ -411,6 +411,116 @@ async fn unsupported_floor_file_version_is_a_separate_write_refusal() {
 }
 
 #[tokio::test]
+async fn imports_alone_keep_empty_and_v2_stores_at_v3_until_an_exact_write() {
+    let v2 = r#"{"version":2,"heads":{"legacy":{"desktop_app":5}},"runs":{}}"#;
+    for seed in [None, Some(v2)] {
+        let scratch = Scratch::new();
+        if let Some(raw) = seed {
+            fs::write(scratch.marks(), raw).unwrap();
+        }
+        let store = scratch.open();
+        assert!(
+            store
+                .import_agent("a", &[Source::SignedInSite].into())
+                .await
+        );
+        let mut expected = json!({
+            "version":3,"heads":{},"runs":{},"agents":{"a":["signed_in_site"]}
+        });
+        if seed.is_some() {
+            expected["heads"] = json!({"legacy":{"desktop_app":5}});
+        }
+        let saved =
+            || serde_json::from_slice::<Value>(&fs::read(scratch.marks()).unwrap()).unwrap();
+        let floor = || read_floors(&scratch.floor()).unwrap()[PRIVATE_CONTENT_FORMAT.name];
+        assert_eq!(saved(), expected);
+        assert_eq!(floor(), 3);
+
+        let mut stamp = crate::private_content_marks_tests::head_stamp("first-exact", "a");
+        stamp.scope_epoch = 0;
+        store
+            .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, NOW)
+            .await;
+        expected["version"] = json!(4);
+        expected["sessions"] = json!([{
+            "owner":"prefrontal","ref":"first-exact","scope_epoch":0,"retention":"head",
+            "marks":{"desktop_app":{"at_ms":NOW,"agent_id":"a"}},"vetoes":[]
+        }]);
+        assert_eq!(saved(), expected);
+        assert_eq!(floor(), 4);
+    }
+}
+
+#[test]
+fn lower_version_serializer_projects_typed_marks_without_inventing_categories() {
+    use super::format::SessionMarks;
+
+    let key = |scope_ref: &str, scope_epoch| SessionKey {
+        owner: "prefrontal".into(),
+        scope_ref: scope_ref.into(),
+        scope_epoch,
+    };
+    let mut document = Document::empty();
+    document.sessions.runs.insert(
+        key("opaque:/✦", 0),
+        SessionMarks {
+            marks: [(Source::DesktopApp, Mark::Legacy(NOW))].into(),
+            ..SessionMarks::default()
+        },
+    );
+    let mut expected = json!({
+        "version":2,"heads":{},"runs":{"opaque:/✦":{"desktop_app":NOW}}
+    });
+    let bytes = format::write_document(&document).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+
+    // The test chooses the legacy version directly. Production selection
+    // promotes any snapshot containing these exact rows before serializing it.
+    document.version = 3;
+    document.sessions.heads.insert(
+        key("parent", 7),
+        SessionMarks {
+            vetoes: [(Some("a".into()), Mark::new(NOW, Some("a")))].into(),
+            ..SessionMarks::default()
+        },
+    );
+    document.sessions.heads.insert(
+        key("known", 1),
+        SessionMarks {
+            marks: [(Source::PersonBrowser, Mark::new(NOW, Some("a")))].into(),
+            ..SessionMarks::default()
+        },
+    );
+    expected["version"] = json!(3);
+    expected["heads"] = json!({
+        "known":{"person_browser":{"at_ms":NOW,"agent_id":"a"}},
+        "parent":{"unattributed":{"at_ms":NOW,"agent_id":"a"}}
+    });
+    let bytes = format::write_document(&document).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+
+    document
+        .sessions
+        .heads
+        .get_mut(&key("parent", 7))
+        .unwrap()
+        .vetoes
+        .insert(Some("b".into()), Mark::new(NOW + 1, Some("b")));
+    expected["heads"]["parent"]["unattributed"] = json!(NOW + 1);
+    let bytes = format::write_document(&document).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+
+    let scratch = Scratch::new();
+    fs::write(scratch.marks(), bytes).unwrap();
+    let reopened = scratch.open();
+    assert_eq!(reopened.health(), "loaded");
+    assert_eq!(
+        reopened.export_agent_at("c", NOW + RETENTION_MS),
+        [Source::Unattributed].into()
+    );
+}
+
+#[tokio::test]
 async fn a_v4_document_or_physical_floor_keeps_imports_at_v4() {
     let floor = br#"{"version":1,"floors":{"private-content-marks":4}}"#;
     for (seed, physical_floor) in [(None, true), (Some(V3), true), (Some(EMPTY_V4), false)] {
@@ -466,4 +576,32 @@ async fn a_failed_floor_raise_leaves_the_existing_v4_marks_untouched() {
     assert_eq!(store.health(), "unreadable");
     assert!(!scratch.floor().exists());
     assert_eq!(fs::read_to_string(scratch.marks()).unwrap(), raw);
+}
+
+#[tokio::test]
+async fn a_failed_floor_raise_blocks_the_first_v4_replacement_of_a_legacy_file() {
+    let scratch = Scratch::new();
+    let floor = br#"{"version":1,"floors":{"private-content-marks":3}}"#;
+    fs::write(scratch.marks(), V3).unwrap();
+    fs::write(scratch.floor(), floor).unwrap();
+    let store = scratch.open();
+    assert_eq!(store.health(), "loaded");
+    assert!(
+        store
+            .import_agent("b", &[Source::SignedInSite].into())
+            .await
+    );
+    let before = fs::read(scratch.marks()).unwrap();
+    // The writer has already checked floor 3. Only a raise needs the lock.
+    let lock = scratch.0.join(".format-floor.json.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let stamp = crate::private_content_marks_tests::head_stamp("first-exact", "a");
+    store
+        .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, NOW)
+        .await;
+    assert_eq!(store.health(), "unreadable");
+    assert_eq!(store.answer(&["unrelated"], NOW)["sources"], json!(SOURCES));
+    assert_eq!(fs::read(scratch.floor()).unwrap(), floor);
+    assert_eq!(fs::read(scratch.marks()).unwrap(), before);
 }

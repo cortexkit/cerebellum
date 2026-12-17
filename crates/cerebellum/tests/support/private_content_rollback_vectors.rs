@@ -131,7 +131,35 @@ async fn v4_vectors_keep_their_format_and_rows_after_an_unrelated_delivery() {
 }
 
 #[tokio::test]
-async fn legacy_vectors_project_the_exact_delivery_at_the_legacy_floor() {
+async fn identical_v3_mark_still_needs_a_v4_row_and_remains_a_legacy_veto() {
+    let legacy = json!({"desktop_app":{"at_ms":NOW,"agent_id":FIXTURE_AGENT}});
+    let original = json!({"version":3,"heads":{"same":legacy},"runs":{}}).to_string();
+    let floor = floor_at(3).to_string();
+    let (scratch, planes) = seed(original.as_bytes(), floor.as_bytes());
+    let stamp = head_stamp("same", FIXTURE_AGENT);
+    assert_eq!(
+        planes.private_content.answer_exact_at(&stamp, NOW),
+        closed()
+    );
+
+    deliver(&planes, &stamp, true).await;
+    let saved = scratch.document();
+    assert_eq!(saved["version"], 4);
+    assert_eq!(saved["heads"], json!({"same":legacy}));
+    assert_eq!(saved["runs"], json!({}));
+    assert_eq!(
+        saved["sessions"],
+        json!([{"owner":"prefrontal","ref":"same","scope_epoch":1,"retention":"head",
+            "marks":legacy,"vetoes":[]}])
+    );
+
+    let restarted = reload(&scratch, &planes);
+    assert_eq!(restarted.answer_exact_at(&stamp, NOW), closed());
+    assert_eq!(scratch.document(), saved);
+}
+
+#[tokio::test]
+async fn legacy_vectors_remain_legacy_when_an_unrelated_delivery_raises_the_floor() {
     let vectors: [&[u8]; 3] = [
         include_bytes!("../vectors/private-content-marks-v4/v1-control.json"),
         include_bytes!("../vectors/private-content-marks-v4/v2-control.json"),
@@ -152,11 +180,10 @@ async fn legacy_vectors_project_the_exact_delivery_at_the_legacy_floor() {
         let store = &planes.private_content;
         assert_eq!(store.answer_exact_at(&prior, NOW), closed());
         assert_eq!(store.answer_exact_at(&delivery, NOW), clean());
-        // An unknown-attribution delivery can project to v2. A named delivery
-        // on the v3 control must keep its attribution in the projected mark.
+        // Even an unknown-attribution exact delivery requires v4.
         let attributed = version == 3;
         deliver(&planes, &delivery, attributed).await;
-        let (projected_mark, live_answer) = if attributed {
+        let (mark, exact_answer) = if attributed {
             (
                 json!({"at_ms":NOW,"agent_id":FIXTURE_AGENT}),
                 desktop_mark(),
@@ -164,25 +191,28 @@ async fn legacy_vectors_project_the_exact_delivery_at_the_legacy_floor() {
         } else {
             (json!(NOW), closed())
         };
-        assert_eq!(store.answer_exact_at(&delivery, NOW), live_answer);
+        assert_eq!(store.answer_exact_at(&delivery, NOW), exact_answer);
         assert_eq!(store.answer_exact_at(&next_epoch, NOW), clean());
 
         let mut expected: Value = serde_json::from_slice(bytes).unwrap();
-        let output_version = version.max(2);
         if version == 1 {
             expected = json!({"version":2,"heads":expected["scopes"],"runs":{}});
         }
-        expected["heads"][DELIVERY] = json!({"desktop_app":projected_mark});
+        expected["version"] = json!(4);
+        expected["sessions"] = json!([{
+            "owner":"prefrontal","ref":DELIVERY,"scope_epoch":1,"retention":"head",
+            "marks":{"desktop_app":mark},"vetoes":[]
+        }]);
         assert_eq!(scratch.document(), expected);
         let floor = fs::read(scratch.path().with_file_name("format-floor.json")).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&floor).unwrap(),
-            floor_at(output_version)
+            floor_at(4)
         );
 
         let restarted = reload(&scratch, &planes);
         assert_eq!(restarted.answer_exact_at(&prior, NOW), closed());
-        assert_eq!(restarted.answer_exact_at(&delivery, NOW), closed());
-        assert_eq!(restarted.answer_exact_at(&next_epoch, NOW), closed());
+        assert_eq!(restarted.answer_exact_at(&delivery, NOW), exact_answer);
+        assert_eq!(restarted.answer_exact_at(&next_epoch, NOW), clean());
     }
 }
