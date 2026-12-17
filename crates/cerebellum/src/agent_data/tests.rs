@@ -4,6 +4,7 @@ use crate::{
     HealthState,
 };
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use subc_protocol::{FrameType, Principal, RouteTarget};
 
 mod archive;
@@ -97,7 +98,23 @@ struct FakeDoor {
     cut_pages: Mutex<BTreeMap<usize, Result<Value, ErrorBody>>>,
     /// Replaces the reply to a plain `session.read` (no `cutId`) at an offset.
     plain_pages: Mutex<BTreeMap<usize, Result<Value, ErrorBody>>>,
+    /// Overrides the digest index independently of the bytes served to reads.
+    digest_reply: Mutex<Option<Result<Value, ErrorBody>>>,
+    /// Untyped response bodies to exercise the session door's wire decoder.
+    raw_replies: Mutex<BTreeMap<&'static str, Vec<u8>>>,
+    read_delay: Mutex<Duration>,
     fail_cover: std::sync::atomic::AtomicBool,
+}
+
+fn digest_reply(bytes: &[u8]) -> Value {
+    json!({
+        "end":bytes.len(),"digest":door::hex(&Sha256::digest(bytes)),"floor":0,
+        // The carried reader compares at end and does not use this state.
+        "midstate":{
+            "chaining":"6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19",
+            "tail":door::hex(&bytes[bytes.len() / 64 * 64..]),
+        },
+    })
 }
 
 impl door::Door for FakeDoor {
@@ -118,7 +135,27 @@ impl door::Door for FakeDoor {
                 ));
             }
             let session = params["sessionRef"].as_str().unwrap();
+            if matches!(method, "session.digest" | "session.read") {
+                let delay = *self.read_delay.lock().unwrap();
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            if let Some(raw) = self.raw_replies.lock().unwrap().get(method) {
+                return door::decode_result(method, &params, raw);
+            }
             let mut streams = self.streams.lock().unwrap();
+            if method == "session.digest" {
+                if let Some(reply) = self.digest_reply.lock().unwrap().as_ref() {
+                    return reply.clone();
+                }
+                let end = usize::try_from(params["end"].as_u64().unwrap()).unwrap();
+                let bytes = streams
+                    .get(session)
+                    .and_then(|bytes| bytes.get(..end))
+                    .ok_or_else(|| refusal("offset_out_of_range"))?;
+                return Ok(digest_reply(bytes));
+            }
             let bytes = streams.entry(session.into()).or_default();
             match method {
                 "session.admit" => {

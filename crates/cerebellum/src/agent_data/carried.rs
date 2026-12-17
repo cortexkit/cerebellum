@@ -4,8 +4,9 @@
 //!
 //! The driver names at most one stream per agent here, because prepare writes
 //! one stream per marked agent and none for an unmarked one. The stream is
-//! read with a plain `session.read` from offset 0, without a `cutId`, and
-//! checked against the descriptor's end and digest before any flag is applied.
+//! checked against the digest index at the descriptor's end, then read with
+//! a plain `session.read` from offset 0, without a `cutId`. The bytes are
+//! independently checked against the digest before any flag is applied.
 //! Its name always comes from the descriptor, never from a cut id.
 //!
 //! This module also holds the two `agent.waiting_for` checks that guard moves
@@ -81,20 +82,50 @@ fn invalid(stream: &CarriedStream, why: &str) -> ErrorBody {
 /// that matches the descriptor is not a digest mismatch.
 const WRONG_AGENT: &str = "wrong_agent";
 
-/// Door refusals that say the descriptor does not match the stream. Anything
-/// else is handled like an ordinary cut read, so temporary failures still
-/// retry.
-fn door_refusal(op: Op, stream: &CarriedStream, refusal: ErrorBody) -> ErrorBody {
+fn door_refusal(stream: &CarriedStream, refusal: ErrorBody) -> ErrorBody {
     match refusal.code.as_str() {
         code @ (reason::DIGEST_UNINDEXED | reason::BELOW_FLOOR | reason::OFFSET_OUT_OF_RANGE) => {
             invalid(stream, code)
         }
-        _ => transfer::read_refusal(op, refusal),
+        reason::DIGEST_MISMATCH | "verify_failed" => invalid(stream, reason::DIGEST_MISMATCH),
+        _ => unavailable("session door did not verify or serve the carried stream"),
     }
 }
 
-/// A short page can make progress. Only the stream's reported end, not the
-/// page size, can prove that the transferred range is no longer available.
+async fn carried_call(
+    door: &dyn door::Door,
+    deadline: Instant,
+    stream: &CarriedStream,
+    method: &str,
+    params: Value,
+) -> Result<Value, ErrorBody> {
+    let timed_out = || unavailable("carried stream read deadline exceeded");
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    tokio::time::timeout_at(deadline, door.call(method, params))
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|e| door_refusal(stream, e))
+}
+
+fn check_index(stream: &CarriedStream, reply: &Value) -> Result<(), ErrorBody> {
+    let broken = || unavailable("inconsistent session.digest reply");
+    if reply["end"].as_u64() != Some(stream.end) || reply["floor"].as_u64() != Some(0) {
+        return Err(broken());
+    }
+    let digest = reply["digest"]
+        .as_str()
+        .filter(|text| text.len() == 64 && door::is_lower_hex(text))
+        .ok_or_else(broken)?;
+    if digest != stream.digest {
+        return Err(invalid(stream, reason::DIGEST_MISMATCH));
+    }
+    Ok(())
+}
+
+/// A short page can make progress. Only a coherent reply that reports an
+/// earlier stream end can prove that the transferred range is no longer available.
 fn carried_page(
     stream: &CarriedStream,
     offset: u64,
@@ -102,11 +133,13 @@ fn carried_page(
     reply: &Value,
 ) -> Result<Vec<u8>, ErrorBody> {
     let broken = || unavailable("inconsistent session.read page");
-    if reply["streamEnd"].as_u64().ok_or_else(broken)? < stream.end {
-        return Err(invalid(stream, reason::OFFSET_OUT_OF_RANGE));
-    }
+    let stream_end = reply["streamEnd"].as_u64().ok_or_else(broken)?;
     let next = reply["endOffset"].as_u64().ok_or_else(broken)?;
-    if reply["fromOffset"].as_u64() != Some(offset) || next <= offset || next > offset + limit {
+    if reply["fromOffset"].as_u64() != Some(offset)
+        || next <= offset
+        || next > offset + limit
+        || next > stream_end
+    {
         return Err(broken());
     }
     // Bound the allocation before decoding the two hex digits per byte.
@@ -114,7 +147,11 @@ fn carried_page(
         .as_str()
         .filter(|text| text.len() as u64 == 2 * (next - offset))
         .ok_or_else(broken)?;
-    door::unhex(text).map_err(|_| invalid(stream, reason::DIGEST_MISMATCH))
+    let bytes = door::unhex(text).map_err(|_| broken())?;
+    if stream_end < stream.end {
+        return Err(invalid(stream, reason::OFFSET_OUT_OF_RANGE));
+    }
+    Ok(bytes)
 }
 
 impl Participant {
@@ -123,7 +160,7 @@ impl Participant {
     /// the payload is empty.
     pub(super) async fn read_carried(
         &self,
-        op: Op,
+        _op: Op,
         agent: &str,
         carried: &Carried,
     ) -> Result<(Option<Item>, Payload), ErrorBody> {
@@ -138,30 +175,37 @@ impl Participant {
                 "marks stream must be read whole",
             ));
         }
-        if !(1..=transfer::MAX_MARKS_BYTES).contains(&stream.end) {
+        if stream.end > transfer::MAX_MARKS_BYTES {
             return Err(invalid(stream, reason::OFFSET_OUT_OF_RANGE));
         }
-        let door = self.door().map_err(|_| transfer::cut_not_ready())?;
+        let door = self.door()?;
         let end = stream.end;
         // Short pages must not multiply the time spent holding the checkpoint
-        // lock. Keep the budget of the original full-page reads.
+        // lock. Budget one index call and the original full-page reads.
         let pages = end.div_ceil(transfer::READ_PAGE_BYTES) as u32;
-        let deadline = deadline(door::REQUEST_LIMIT * pages);
+        let deadline = deadline(door::REQUEST_LIMIT * (1 + pages));
+        let indexed = carried_call(
+            door.as_ref(),
+            deadline,
+            stream,
+            "session.digest",
+            json!({"sessionRef":stream.session_ref,"end":end}),
+        )
+        .await?;
+        check_index(stream, &indexed)?;
+
         let mut bytes = Vec::with_capacity(end as usize);
         while (bytes.len() as u64) < end {
-            if Instant::now() >= deadline {
-                return Err(transfer::cut_not_ready());
-            }
             let offset = bytes.len() as u64;
             let limit = (end - offset).min(transfer::READ_PAGE_BYTES);
-            let read = door.call(
+            let reply = carried_call(
+                door.as_ref(),
+                deadline,
+                stream,
                 "session.read",
                 json!({"sessionRef":stream.session_ref,"fromOffset":offset,"limit":limit}),
-            );
-            let reply = tokio::time::timeout_at(deadline, read)
-                .await
-                .map_err(|_| transfer::cut_not_ready())?
-                .map_err(|e| door_refusal(op, stream, e))?;
+            )
+            .await?;
             bytes.extend(carried_page(stream, offset, limit, &reply)?);
         }
         if door::hex(&Sha256::digest(&bytes)) != stream.digest {
