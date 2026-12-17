@@ -115,7 +115,8 @@ async fn carried_call(
 
 fn check_index(stream: &CarriedStream, reply: &Value) -> Result<(), ErrorBody> {
     let broken = || unavailable("inconsistent session.digest reply");
-    if reply["end"].as_u64() != Some(stream.end) || reply["floor"].as_u64() != Some(0) {
+    let floor = reply["floor"].as_u64().ok_or_else(broken)?;
+    if reply["end"].as_u64() != Some(stream.end) || floor > stream.end {
         return Err(broken());
     }
     let digest = reply["digest"]
@@ -124,6 +125,11 @@ fn check_index(stream: &CarriedStream, reply: &Value) -> Result<(), ErrorBody> {
         .ok_or_else(broken)?;
     if digest != stream.digest {
         return Err(invalid(stream, reason::DIGEST_MISMATCH));
+    }
+    // The index retains the digest of the original bytes after a trim, but
+    // the reader can no longer retrieve the whole document from offset zero.
+    if floor > 0 {
+        return Err(invalid(stream, reason::BELOW_FLOOR));
     }
     Ok(())
 }

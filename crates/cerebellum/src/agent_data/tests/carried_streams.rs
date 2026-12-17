@@ -604,6 +604,29 @@ async fn a_zero_end_carried_stream_checks_the_index_and_decodes_no_bytes() {
 }
 
 #[tokio::test]
+async fn a_trim_after_export_cannot_be_retried_from_zero() {
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let end = descriptor["end"].as_u64().unwrap();
+    assert!(end > 1);
+    let receiver = wired(&door, &Entorhinal::settled(), None);
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+    for floor in [1, end] {
+        *door.digest_reply.lock().unwrap() = Some(Ok(json!({
+            "floor": floor, "end":end, "digest":descriptor["digest"]
+        })));
+        let refusal = refused(&receiver, "agent_data.import", request.clone()).await;
+        assert_eq!(invalid_reason(&refusal, &descriptor), "below_floor");
+        assert_eq!(
+            door_calls(&door),
+            [indexed_digest(&descriptor["sessionRef"], end)]
+        );
+        assert!(flags(&receiver).is_empty());
+        assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+    }
+}
+
+#[tokio::test]
 async fn malformed_carried_digest_replies_retry_without_reading_bytes() {
     let door = Arc::new(FakeDoor::default());
     let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
@@ -617,7 +640,8 @@ async fn malformed_carried_digest_replies_retry_without_reading_bytes() {
     for (field, bad) in [
         ("end", json!(end + 1)),
         ("end", json!(null)),
-        ("floor", json!(1)),
+        ("floor", json!(end + 1)),
+        ("floor", Value::Null),
         ("digest", json!("0".repeat(63))),
         ("digest", json!("Z".repeat(64))),
         ("digest", json!("A".repeat(64))),
@@ -1191,6 +1215,38 @@ async fn a_carried_value_this_participant_could_not_have_written_is_invalid() {
     assert_eq!(flags(&receiver), BTreeSet::from([Source::DesktopApp]));
 }
 
+#[tokio::test]
+async fn unsupported_refs_still_refuse_fresh_reads_and_writes_before_any_work() {
+    let door = Arc::new(FakeDoor::default());
+    let entorhinal = Entorhinal::settled();
+    let receiver = wired(&door, &entorhinal, None);
+    let mut request = cut_params(MOVE_CUT);
+    request["refs"][0]["ref_kind"] = json!("other");
+    for (op, code) in [
+        (Op::Busy, RefusalCode::UnknownRef),
+        (Op::Status, RefusalCode::InvalidRequest),
+        (Op::Diverged, RefusalCode::InvalidRequest),
+        (Op::Prepare, RefusalCode::UnknownRef),
+        (Op::Import, RefusalCode::InvalidRequest),
+        (Op::Abort, RefusalCode::InvalidRequest),
+    ] {
+        let params = if op == Op::Busy {
+            json!({"refs":request["refs"]})
+        } else {
+            request.clone()
+        };
+        Request::decode(op.method(), &params).expect("valid on the wire");
+        let err = refused(&receiver, op.method(), params).await;
+        assert_eq!(err.code, code, "{op:?}");
+        if code == RefusalCode::UnknownRef {
+            assert_eq!(err.detail.as_ref(), Some(&request["refs"][0]));
+        }
+    }
+    assert!(door_calls(&door).is_empty());
+    assert!(entorhinal.asked().is_empty());
+    assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+}
+
 /// Activate must name exactly the carried streams its import read, or none
 /// when import read the cut, also after a restart. Any other change to a
 /// repeated request is still `id_reused`.
@@ -1210,13 +1266,18 @@ async fn activate_with_a_changed_carried_value_is_refused_and_changes_nothing() 
     other_digest["digest"] = json!("0".repeat(64));
     let mut late = request.clone();
     late["carried"]["kind"] = json!("late");
-    // Both changes are valid on the wire but invalid for a fresh import
+    // These changes are valid on the wire but invalid for a fresh import
     // here. On a repeat, the saved request determines the refusal first.
     let mut renamed = request.clone();
     renamed["carried"]["agent_id"] = json!(OTHER_AGENT);
+    let mut changed_kind = renamed.clone();
+    changed_kind["refs"][0]["ref_kind"] = json!("other");
+    let mut kind_only = request.clone();
+    kind_only["refs"][0]["ref_kind"] = json!("other");
     let mut extra = descriptor.clone();
     extra["sessionRef"] = json!("0badc0de0badc0de0badc0de0badc0de");
     let changed = [
+        changed_kind,
         renamed,
         carried(MOVE_CUT, "move", json!([descriptor, extra])),
         carried(MOVE_CUT, "move", json!([other_digest])),
@@ -1227,6 +1288,12 @@ async fn activate_with_a_changed_carried_value_is_refused_and_changes_nothing() 
     let saved = std::fs::read(&path).unwrap();
     for _restart in 0..2 {
         reopen(&mut receiver, &door, &entorhinal, &path);
+        assert_eq!(
+            refused(&receiver, "agent_data.import", kind_only.clone())
+                .await
+                .code,
+            RefusalCode::IdReused
+        );
         for params in &changed {
             assert_eq!(
                 refused(&receiver, "agent_data.activate", params.clone())

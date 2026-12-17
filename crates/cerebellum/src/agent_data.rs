@@ -23,6 +23,7 @@ use crate::{
 use cerebellum_core::format_floor::DurableFormat;
 use cortexkit_role_agent_data::{
     errors::{ErrorBody, RefusalCode},
+    refs::Refs,
     request::Request,
     step::{self, Step},
     Op,
@@ -87,6 +88,23 @@ pub(crate) fn bind_admitted(
 
 fn is_driver(principal: &Option<subc_protocol::Principal>) -> bool {
     matches!(principal, Some(subc_protocol::Principal::Reserved {module_id}) if cortexkit_role_agent_data::caller_admitted(&format!("reserved:{module_id}")))
+}
+
+fn check_ref_kinds(op: Op, refs: &Refs) -> Result<(), ErrorBody> {
+    let Some(other) = refs.as_slice().iter().find(|r| r.ref_kind != "agent") else {
+        return Ok(());
+    };
+    if matches!(op, Op::Busy | Op::Prepare | Op::Export | Op::Release) {
+        return Err(detailed(
+            RefusalCode::UnknownRef,
+            "only agent refs are held here",
+            serde_json::to_value(other).unwrap(),
+        ));
+    }
+    Err(error(
+        RefusalCode::InvalidRequest,
+        "only agent refs are supported",
+    ))
 }
 
 impl Participant {
@@ -160,22 +178,8 @@ impl Participant {
             }));
         }
         let refs = request.refs().expect("non-describe has refs");
-        for r in refs.as_slice() {
-            if r.ref_kind != "agent" {
-                return Err(
-                    if matches!(op, Op::Busy | Op::Prepare | Op::Export | Op::Release) {
-                        detailed(
-                            RefusalCode::UnknownRef,
-                            "only agent refs are held here",
-                            serde_json::to_value(r).unwrap(),
-                        )
-                    } else {
-                        error(RefusalCode::InvalidRequest, "only agent refs are supported")
-                    },
-                );
-            }
-        }
         if op == Op::Busy {
+            check_ref_kinds(op, refs)?;
             return Ok(
                 json!({"refs":refs.as_slice().iter().map(|_| json!({"state":"idle"})).collect::<Vec<_>>()}),
             );
@@ -193,6 +197,7 @@ impl Participant {
         };
         let current = document.cuts.get(id);
         if op == Op::Status {
+            check_ref_kinds(op, refs)?;
             return Ok(json!({"step":current.map_or(Step::None, |c| c.step)}));
         }
         // Streams named by exact name instead of by this cut (contract
@@ -200,6 +205,7 @@ impl Participant {
         // only checks that they are the ones import read.
         let carried = carried::of(&request);
         if op == Op::Diverged {
+            check_ref_kinds(op, refs)?;
             if let Some(carried) = carried {
                 carried::check_shape(refs, carried)?;
             }
@@ -251,8 +257,9 @@ impl Participant {
                 "cut operation request changed",
             ));
         }
-        // A decoded request that changes the saved import must get the
-        // replay refusal even if its new shape cannot start a fresh import.
+        // A decoded change to a saved request is a replay error, even if its
+        // ref kind or carried streams could not start a new operation.
+        check_ref_kinds(op, refs)?;
         if let Some(carried) = carried {
             carried::check_shape(refs, carried)?;
         }

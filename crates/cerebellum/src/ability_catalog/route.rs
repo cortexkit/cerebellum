@@ -150,15 +150,18 @@ pub(crate) fn decode_response(method: &str, body: &[u8]) -> Result<Value, CallEr
         result: Value,
     }
 
-    let envelope: ResultEnvelope = if method == METHOD {
+    if method == METHOD {
         // Check before parsing into Value, which would let the last `waiting`
-        // field hide an earlier, contradictory value.
-        let unique = parse_json_with_unique_members(body).map_err(|_| CallError::Transport)?;
-        serde_json::from_value(unique)
-    } else {
-        serde_json::from_slice(body)
+        // field hide an earlier, contradictory value. Require a named result:
+        // a derived struct would also accept a positional array.
+        let mut unique = parse_json_with_unique_members(body).map_err(|_| CallError::Transport)?;
+        return unique
+            .as_object_mut()
+            .and_then(|object| object.remove("result"))
+            .ok_or(CallError::Transport);
     }
-    .map_err(|_| CallError::Transport)?;
+    let envelope: ResultEnvelope =
+        serde_json::from_slice(body).map_err(|_| CallError::Transport)?;
     Ok(envelope.result)
 }
 
@@ -186,6 +189,22 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_route_rejects_conflicting_duplicate_waiting_members() {
+        let body = br#"{"result":{"agent_id":"agent-x","waiting":true,"waiting":false}}"#;
+        assert_eq!(waiting_call(body).await, Err(CallError::Transport));
+    }
+
+    #[tokio::test]
+    async fn waiting_route_requires_an_object_around_the_settled_answer() {
+        let valid = br#"{"result":{"agent_id":"agent-x","waiting":false}}"#;
+        assert_eq!(
+            waiting_call(valid).await,
+            Ok(json!({"agent_id":"agent-x","waiting":false}))
+        );
+        let positional = br#"[{"agent_id":"agent-x","waiting":false}]"#;
+        assert_eq!(waiting_call(positional).await, Err(CallError::Transport));
+    }
+
+    async fn waiting_call(body: &[u8]) -> Result<Value, CallError> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut route = DaemonRoute {
             stream: TcpStream::connect(listener.local_addr().unwrap())
@@ -204,7 +223,7 @@ mod tests {
                 request.header.channel,
                 request.header.epoch,
                 request.header.corr,
-                br#"{"result":{"agent_id":"agent-x","waiting":true,"waiting":false}}"#.to_vec(),
+                body.to_vec(),
             )
             .unwrap();
             write_frame(&mut stream, &reply).await.unwrap();
@@ -214,6 +233,6 @@ mod tests {
         })
         .await
         .expect("the loopback waiting check finished");
-        assert_eq!(reply, Err(CallError::Transport));
+        reply
     }
 }
