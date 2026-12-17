@@ -10,7 +10,9 @@ const VALID: &str = r#"{"to":["test@example.com"],"subject":"s","body":"b"}"#;
 const PRIVATE: &str = "draft-no-echo-f711";
 
 fn accepted(raw: impl AsRef<[u8]>) -> MailDraft {
-    let CommandArgs::MailCreateDraft(draft) = decode(COMMAND, raw.as_ref()).unwrap();
+    let CommandArgs::MailCreateDraft(draft) = decode(COMMAND, raw.as_ref()).unwrap() else {
+        panic!("the draft command selected a different decoder");
+    };
     draft
 }
 
@@ -109,6 +111,8 @@ fn checks_structure_in_a_fixed_order_before_values() {
         let mut missing = good.clone();
         missing.as_object_mut().unwrap().remove(key);
         refused(missing.to_string(), "", MemberMissing);
+        missing["from"] = json!("sender@example.com");
+        refused(missing.to_string(), "", MemberMissing);
     }
     for (key, pointer) in [("to", "/to"), ("subject", "/subject"), ("body", "/body")] {
         let mut wrong_type = good.clone();
@@ -134,6 +138,16 @@ fn checks_structure_in_a_fixed_order_before_values() {
     refused(r#"{"to":null,"subject":1,"body":1}"#, "/to", WrongType);
     refused(r#"{"to":null,"subject":1}"#, "", MemberMissing);
     refused(r#"{"to":[],"subject":"s","body":1}"#, "/body", WrongType);
+    refused(
+        r#"{"to":[],"subject":"s","body":1,"from":1}"#,
+        "/body",
+        WrongType,
+    );
+    refused(
+        r#"{"to":["test@example.com"],"subject":"s","body":"","from":"bad"}"#,
+        "/body",
+        LengthOutOfRange,
+    );
 }
 
 #[test]
@@ -335,6 +349,7 @@ fn pins_draft_reason_spellings() {
         (WrongType, "wrong_type"),
         (CountOutOfRange, "count_out_of_range"),
         (AddressInvalid, "address_invalid"),
+        (FromInvalid, "from_invalid"),
         (NotUnique, "not_unique"),
         (LengthOutOfRange, "length_out_of_range"),
         (TextControl, "text_control"),

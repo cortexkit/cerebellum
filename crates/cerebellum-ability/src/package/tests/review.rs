@@ -111,7 +111,7 @@ fn ordinary_review_keeps_the_installed_digest_and_name_rules() {
     namespace["namespace"] = json!("demo_drafts");
     refused_value(&namespace, "", MemberUnknown);
     let reserved = "@cortexkit/ability-mail-drafts";
-    for name in BUILTIN_NAMES.into_iter().chain([reserved]) {
+    for name in BUILTIN_NAMES {
         ordinary["name"] = json!(name);
         refused_value(&ordinary, "/name", BuiltinName);
     }
@@ -139,7 +139,7 @@ fn command_entry_shape_is_checked_before_member_types_and_values() {
         (Value::Null, COMMANDS, WrongType),
         (json!({"0":entry}), COMMANDS, WrongType),
         (json!([]), COMMANDS, CountOutOfRange),
-        (json!([entry, entry]), COMMANDS, CountOutOfRange),
+        (json!([entry, entry, entry]), COMMANDS, CountOutOfRange),
         (json!([[]]), ENTRY, WrongType),
         (json!([{}]), ENTRY, MemberMissing),
         (json!([{"Outside":true}]), ENTRY, MemberUnknown),
@@ -163,7 +163,7 @@ fn command_entry_shape_is_checked_before_member_types_and_values() {
     let invalid_values = [
         ("platform", json!("MacOS")),
         ("app", json!("com.acme.app")),
-        ("command", json!("send")),
+        ("command", json!("other")),
         ("outside", json!(false)),
         ("operation", json!("draft.compose")),
     ];

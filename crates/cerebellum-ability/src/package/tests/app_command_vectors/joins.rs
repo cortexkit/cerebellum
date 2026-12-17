@@ -13,7 +13,7 @@ const READS_FIELD: &str = "/body/ability/actions/reads";
 const NAME_FIELD: &str = "/name";
 const VERSION_FIELD: &str = "/version";
 
-fn join_field(
+pub(super) fn join_field(
     catalog: &Value,
     manifest: &Value,
     acts: usize,

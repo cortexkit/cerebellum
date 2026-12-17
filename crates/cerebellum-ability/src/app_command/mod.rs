@@ -2,13 +2,15 @@
 
 mod draft;
 mod draft_error;
+pub mod raw;
 
-pub use draft::MailDraft;
+pub use draft::{address_eq, address_parts, valid_domain, MailDraft};
 pub use draft_error::{DraftError, DraftReason};
 
 /// A checked argument value selected by the host registry.
 pub enum CommandArgs {
     MailCreateDraft(MailDraft),
+    MailSend(MailDraft),
 }
 
 /// Decode the original request bytes with the registry-selected argument rules.
@@ -16,6 +18,7 @@ pub enum CommandArgs {
 pub fn decode(command: AppCommand, raw: &[u8]) -> Result<CommandArgs, DraftError> {
     match command.spec().decoder() {
         AppCommand::MailCreateDraft => draft::decode(raw).map(CommandArgs::MailCreateDraft),
+        AppCommand::MailSend => draft::decode(raw).map(CommandArgs::MailSend),
     }
 }
 
@@ -23,6 +26,7 @@ pub fn decode(command: AppCommand, raw: &[u8]) -> Result<CommandArgs, DraftError
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppCommand {
     MailCreateDraft,
+    MailSend,
 }
 
 /// Metadata fixed by the host, independent of the package declaring a command.
@@ -30,7 +34,10 @@ pub struct AppCommandSpec {
     pub platform: &'static str,
     pub app: &'static str,
     pub command: &'static str,
+    /// Host effect class, independent of the operation name in the package.
+    pub operation: &'static str,
     pub outside: bool,
+    pub card: &'static str,
     /// Fixed host label for contract review, not live consent text.
     pub label: &'static str,
     decoder: AppCommand,
@@ -47,16 +54,32 @@ const MAIL_CREATE_DRAFT: AppCommandSpec = AppCommandSpec {
     platform: "macos",
     app: "com.apple.mail",
     command: "create_draft",
+    operation: "create",
     // Mail can sync drafts before anyone sends them.
     outside: true,
+    card: "none",
     label: "Create a draft email in Mail",
     decoder: AppCommand::MailCreateDraft,
 };
 
+const MAIL_SEND: AppCommandSpec = AppCommandSpec {
+    platform: "macos",
+    app: "com.apple.mail",
+    command: "send",
+    operation: "send",
+    outside: true,
+    card: "email_rules",
+    label: "Send an email in Mail",
+    decoder: AppCommand::MailSend,
+};
+
 impl AppCommand {
+    pub const ALL: [Self; 2] = [Self::MailCreateDraft, Self::MailSend];
+
     pub const fn spec(self) -> &'static AppCommandSpec {
         match self {
             Self::MailCreateDraft => &MAIL_CREATE_DRAFT,
+            Self::MailSend => &MAIL_SEND,
         }
     }
 }

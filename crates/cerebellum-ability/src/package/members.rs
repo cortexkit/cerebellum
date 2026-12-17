@@ -16,7 +16,7 @@ pub(super) struct Checked<'a> {
     pub(super) name: &'a str,
     pub(super) namespace: Option<&'a str>,
     pub(super) operation_schemas: BTreeMap<String, OperationSchemas>,
-    pub(super) command: Option<CheckedCommand>,
+    pub(super) commands: Vec<CheckedCommand>,
 }
 
 pub(super) fn check(manifest: &Value, grammar: Grammar) -> Result<Checked<'_>, PackageError> {
@@ -33,7 +33,7 @@ pub(super) fn check(manifest: &Value, grammar: Grammar) -> Result<Checked<'_>, P
             "platforms",
         ],
         // An installed package names its namespace in the catalog entry instead.
-        if grammar == Grammar::Builtin {
+        if grammar.is_builtin() {
             &["namespace"]
         } else {
             &[]
@@ -73,14 +73,15 @@ pub(super) fn check(manifest: &Value, grammar: Grammar) -> Result<Checked<'_>, P
     if platforms.is_empty() {
         return Err(invalid("/platforms", CountOutOfRange));
     }
-    let command = declaration
-        .map(|declaration| declaration.bind(&root["operations"], platforms))
-        .transpose()?;
+    let commands = match declaration {
+        Some(declaration) => declaration.bind(&root["operations"], platforms)?,
+        None => Vec::new(),
+    };
     Ok(Checked {
         name,
         namespace,
         operation_schemas,
-        command,
+        commands,
     })
 }
 
@@ -194,7 +195,7 @@ fn reach(value: &Value, grammar: Grammar) -> Result<Option<review::Declaration<'
         value,
         "/reach",
         &["apps", "sites", "stores"],
-        if grammar == Grammar::Review {
+        if grammar.allows_commands() {
             &["app_commands"]
         } else {
             &[]
