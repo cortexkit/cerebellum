@@ -118,15 +118,16 @@ fn tp2(name: &str, digest: &str, major: u64) -> String {
 }
 
 fn legacy_pin(tool: &CatalogTool) -> String {
-    let pin = tool.schema_pin();
-    assert!(matches!(pin, VersionedSchemaPin::Tp1(_)));
-    pin.encode().unwrap()
+    SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
+        .encode()
+        .unwrap()
 }
 
 fn versioned_pin(tool: &CatalogTool) -> String {
-    ViewTool::new_versioned(&tool.name, tool.input_schema.clone(), INITIAL)
-        .schema_pin()
-        .unwrap()
+    let advertised = tool.schema_pin();
+    assert!(matches!(advertised, VersionedSchemaPin::Tp2(_)));
+    assert_eq!(tool.version, Some(super::expected_tool_version(&tool.name)));
+    advertised.encode().unwrap()
 }
 
 fn assert_no_echo(reply: &Frame) {
@@ -178,9 +179,19 @@ async fn assert_noncurrent_history(wire: &Wire, tool: &CatalogTool, history: &[&
     for &pin in history.iter().filter(|&&pin| pin != current) {
         let pin_fields = SchemaPin::parse(pin).unwrap();
         assert_eq!(pin_fields.tool, tool.name);
-        // The old pin wins even when the current argument schema would reject the value.
+        let bad = json!({"action":SENTINEL});
         wire.assert_early_refusal(
-            call(&tool.name, json!({"action":SENTINEL}), Some(pin)),
+            call(&tool.name, bad.clone(), Some(pin)),
+            "invalid_request",
+            argument_detail("arguments.action", "unsupported_value"),
+        )
+        .await;
+        // A kept digest alone is insufficient to pass the legacy pin check.
+        let wrong_semantics = SchemaPin::new(&tool.name, &pin_fields.schema_digest, 2)
+            .encode()
+            .unwrap();
+        wire.assert_early_refusal(
+            call(&tool.name, bad, Some(&wrong_semantics)),
             "tool_schema_changed",
             pin_detail(tool, pin_fields.schema_digest, &tool.schema_digest),
         )
@@ -189,16 +200,16 @@ async fn assert_noncurrent_history(wire: &Wire, tool: &CatalogTool, history: &[&
 }
 
 #[tokio::test]
-async fn browser_status_accepts_exact_legacy_exact_versioned_and_unkept_pins() {
+async fn browser_status_accepts_shipped_legacy_exact_versioned_and_unkept_pins() {
     let wire = Wire::new(planes(true));
     bind(&wire.planes, CHANNEL, "prefrontal").await;
     let tool = wire.tool(BROWSER).await;
-    let legacy = legacy_pin(&tool);
     let current = versioned_pin(&tool);
     let unkept = tp2(BROWSER, OTHER_DIGEST, 1);
     assert_ne!(unkept, current);
 
-    let request = ViewsRequest::new(vec![current.clone(), unkept.clone()]);
+    let ability = versioned_pin(&wire.tool(ABILITY).await);
+    let request = ViewsRequest::new(vec![current.clone(), unkept.clone(), ability.clone()]);
     let reply = wire
         .exchange(json!({"name":"tool.views","arguments":request}))
         .await;
@@ -207,13 +218,16 @@ async fn browser_status_accepts_exact_legacy_exact_versioned_and_unkept_pins() {
     reply.validate_for(&request).unwrap();
     assert!(matches!(reply.views[&current], ViewEntry::Manifest(_)));
     assert!(matches!(reply.views[&unkept], ViewEntry::Unknown));
+    assert!(matches!(reply.views[&ability], ViewEntry::Unknown));
 
     let journal = wire.planes.browser.journal_export_for_test().await;
     let args = json!({"action":"status"});
     let unpinned = wire.exchange(call(BROWSER, args.clone(), None)).await;
     structured(&unpinned, "no_session");
-    for (index, pin) in [None, Some(legacy.as_str()), Some(&current), Some(&unkept)]
+    assert!(BROWSER_HISTORY.contains(&legacy_pin(&tool).as_str()));
+    for (index, pin) in [None, Some(current.as_str()), Some(unkept.as_str())]
         .into_iter()
+        .chain(BROWSER_HISTORY.map(Some))
         .enumerate()
     {
         let request = call(BROWSER, args.clone(), pin);
@@ -582,6 +596,7 @@ async fn computer_pins_follow_each_admitted_action_set_without_sending_input() {
         assert_noncurrent_history(&wire, &tool, &COMPUTER_HISTORY).await;
 
         let current = versioned_pin(&tool);
+        assert_cross_set_computer_pins(&wire, &tool, &legacy, &current).await;
         let other = tp2(COMPUTER, OTHER_DIGEST, 1);
         let wrong_major = tp2(COMPUTER, OTHER_DIGEST, 2);
         let bad = json!({"action":SENTINEL});
@@ -636,6 +651,102 @@ async fn computer_pins_follow_each_admitted_action_set_without_sending_input() {
             assert_native_invalid(&keyed, "action", "unsupported_value");
             assert_eq!(keyed.body, reply.body);
             wire.assert_settled(&key, "invalid_request", &keyed);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn assert_cross_set_computer_pins(
+    wire: &Wire,
+    tool: &CatalogTool,
+    current_legacy: &str,
+    current: &str,
+) {
+    let actions = |schema: &Value| {
+        schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let live_actions = actions(&tool.input_schema);
+    for (set, kept) in COMPUTER_HISTORY.into_iter().enumerate() {
+        if kept == current_legacy {
+            continue;
+        }
+        let legacy = SchemaPin::parse(kept).unwrap();
+        let versioned = tp2(COMPUTER, &legacy.schema_digest, INITIAL.major);
+        let request = ViewsRequest::new(vec![kept.into(), versioned.clone(), current.into()]);
+        let response = wire
+            .exchange(json!({"name":"tool.views","arguments":request}))
+            .await;
+        assert_eq!(response.header.ty, FrameType::Response);
+        let reply: ViewsReply = serde_json::from_slice(&response.body).unwrap();
+        reply.validate_for(&request).unwrap();
+        let action_enum = |pin: &str| {
+            let ViewEntry::Manifest(view) = &reply.views[pin] else {
+                panic!("expected a kept view for {pin}");
+            };
+            actions(&view.tool.as_ref().unwrap().input_schema)
+        };
+        let kept_actions = action_enum(kept);
+        assert_eq!(action_enum(&versioned), kept_actions);
+        assert_eq!(action_enum(current), live_actions);
+
+        let admits = |actions: &[Value], action| actions.contains(&json!(action));
+        assert!(admits(&kept_actions, "takeover_move"));
+        assert!(admits(&live_actions, "takeover_move"));
+        let click = "takeover_click";
+        let drag = "takeover_drag";
+        assert_eq!(admits(&kept_actions, click), set == 1);
+        assert_eq!(admits(&kept_actions, drag), set != 2);
+        assert!(
+            [click, drag]
+                .into_iter()
+                .any(|action| { admits(&kept_actions, action) != admits(&live_actions, action) }),
+            "the two action sets must differ in click or drag"
+        );
+
+        for (scheme, pin) in [kept, versioned.as_str()].into_iter().enumerate() {
+            let point = json!({"x":1,"y":1});
+            for (action, args) in [
+                ("takeover_move", json!({"to":point})),
+                (click, json!({"x":1,"y":1})),
+                (drag, json!({"from":point,"to":point})),
+            ] {
+                let mut args = args;
+                args["action"] = json!(action);
+                args["image_id"] = json!(SENTINEL);
+                let request = call(COMPUTER, args.clone(), Some(pin));
+                if !admits(&live_actions, action) {
+                    if admits(&kept_actions, action) {
+                        wire.assert_early_refusal(
+                            request,
+                            "invalid_request",
+                            argument_detail("arguments.action", "unsupported_value"),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+
+                // A shared action and a live-only action reach the same flow
+                // refusal as the exact pin, before any platform input handler.
+                let control = wire.exchange(call(COMPUTER, args, Some(current))).await;
+                assert_eq!(
+                    structured(&control, "consent_unavailable")["detail"],
+                    json!({"reason":"takeover_not_for_flows"})
+                );
+                let before = wire.storage.contents();
+                let reply = wire.exchange(request.clone()).await;
+                structured(&reply, "consent_unavailable");
+                assert_eq!(reply.body, control.body);
+                assert_eq!(wire.storage.contents(), before);
+                let key = format!("version:cross-set:{set}:{scheme}:{action}");
+                let reply = wire.exchange(with_key(request, Some(&key))).await;
+                structured(&reply, "consent_unavailable");
+                assert_eq!(reply.body, control.body);
+                wire.assert_settled(&key, "consent_unavailable", &reply);
+            }
         }
     }
 }

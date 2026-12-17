@@ -10,7 +10,9 @@
 //! renders.
 
 use super::*;
-use cortexkit_role_tool_provider::views::{ViewEntry, ViewManifest, ViewsReply, ViewsRequest};
+use cortexkit_role_tool_provider::views::{
+    ViewEntry, ViewManifest, ViewTool, ViewsReply, ViewsRequest,
+};
 use std::sync::LazyLock;
 
 const PUBLISHED: &str = include_str!("../../resources/tool-views/published-v1.json");
@@ -34,6 +36,29 @@ const VERSIONED_VIEW_SOURCES: [&str; 5] = [
     "tp1:computer_use:60bc251692df735e657a97e196b3e10d0ae73d003b4da6a5765d2843a0d4de11:1",
     "tp1:computer_use:cc555e755e3d90bb6374d365b15cdf8709814c0d294a1b6dd523bb85cc266ab4:1",
 ];
+
+// Grandfather only the identities shipped before the catalog began declaring
+// versions. Adding a display view must not make its pin valid for calls.
+// Browser history: original (1.0.0), filtered wait (1.1.0), keys (1.2.0),
+// and regions (1.3.0). The regions schema rejects an empty snapshot_id because
+// an empty ID never identified a usable snapshot. The three computer schemas
+// are concurrent action-set variants at 1.0.0, not successive minor versions.
+const SHIPPED_LEGACY_PINS: [&str; 7] = [
+    "tp1:browser_use:1a91daf0ea738488ff8e10dbc4844f04ab333a5fbcf535823aca083c70aaabfc:1",
+    "tp1:browser_use:87247b7d017d8d89804236fe6077abf3b065475fe7b650e5243a7b7b01e0587c:1",
+    "tp1:browser_use:e1b534c70f50f0f50b03ab190ee62389011feac9a04dba6d54f965ac4228b786:1",
+    "tp1:browser_use:5b46497176a6e025850b51f527aa4d833d1b38cff32f9df6743b6ca7bb6a9a65:1",
+    "tp1:computer_use:9ee42a746247a28d0b25686acd76b0687e8b6c7f439d0776fd5d6fd9cc67b9a2:1",
+    "tp1:computer_use:3e33782bc32be6f74ca93bf1e6f7283076e388ad22fa9a1df475ef9086ee8370:1",
+    "tp1:computer_use:60bc251692df735e657a97e196b3e10d0ae73d003b4da6a5765d2843a0d4de11:1",
+];
+
+pub(super) fn shipped_legacy_pins() -> &'static [SchemaPin] {
+    static PINS: LazyLock<[SchemaPin; SHIPPED_LEGACY_PINS.len()]> = LazyLock::new(|| {
+        SHIPPED_LEGACY_PINS.map(|pin| SchemaPin::parse(pin).expect("valid shipped identity"))
+    });
+    PINS.as_slice()
+}
 
 const BROWSER_ROW: &str = include_str!("../../resources/tool-views/browser-row.ui");
 const BROWSER_PAGE: &str = include_str!("../../resources/tool-views/browser-page.ui");
