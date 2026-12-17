@@ -197,14 +197,15 @@ fn invalid_reason(refusal: &ErrorBody, descriptor: &Value) -> String {
 }
 
 /// The crate's carried vectors decode for an agent ref, the participant
-/// advertises the feature they describe, and the vector imports are refused
-/// for the stream they name: it was never written here, and the second one is
-/// trimmed.
+/// advertises the feature they describe, each published refusal maps to the
+/// driver action (what Entorhinal does next) the vector names, and the vector
+/// requests are refused for the stream they name: it was never written here,
+/// and the others are trimmed.
 #[tokio::test]
 async fn published_carried_vectors_decode_and_are_answered() {
     let vectors = pinned_release_vector_file(
         "carried-streams.json",
-        "592eec986ce7d52bfe945c3b1975dd0b81ec52578648fda15239561927054dfd",
+        "5463f8f6eb20c8fdb2827fa5255d48be98704392dc3dd2616a7d0e0d619089d2",
     );
     let describe = vectors["replies"]
         .as_array()
@@ -225,6 +226,21 @@ async fn published_carried_vectors_decode_and_are_answered() {
             let code: RefusalCode = serde_json::from_value(code.clone()).unwrap();
             assert!(allowed_refusals(op.unwrap()).contains(&code), "{addition}");
         }
+    }
+    for sample in vectors["refusals"].as_array().unwrap() {
+        let op = Op::from_method(&format!("agent_data.{}", sample["op"].as_str().unwrap()));
+        let body: ErrorBody = serde_json::from_value(sample["body"].clone()).unwrap();
+        use cortexkit_role_agent_data::errors::{driver_action_for, DriverAction};
+        let expected = match sample["driver"].as_str().unwrap() {
+            "abort" => DriverAction::Abort,
+            "terminal_for_step" => DriverAction::TerminalForStep,
+            other => panic!("unexpected driver action {other}"),
+        };
+        assert_eq!(
+            driver_action_for(op.unwrap(), &body.code),
+            expected,
+            "{sample}"
+        );
     }
     let sample = |name: &str| {
         let mut sample = vectors["requests"]
@@ -260,7 +276,7 @@ async fn published_carried_vectors_decode_and_are_answered() {
             .code,
         RefusalCode::CutUnknown
     );
-    sample("compare local data with the exact carried streams");
+    let compare = sample("compare local data with the exact carried streams");
     assert!(flags(&receiver).is_empty());
     for cut in [&late, &trimmed] {
         assert_eq!(
@@ -268,6 +284,22 @@ async fn published_carried_vectors_decode_and_are_answered() {
             "none"
         );
     }
+    // Flagged here with no record of a cut, diverged must compare the
+    // trimmed stream, and the flags format can only be read whole.
+    assert!(
+        receiver
+            .private_content
+            .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+            .await
+    );
+    assert_eq!(
+        refused(&receiver, "agent_data.diverged", compare["params"].clone())
+            .await
+            .code,
+        RefusalCode::FloorUnsupported
+    );
+    // Only the late import's missing stream was read.
+    assert_eq!(door_calls(&door).len(), 1);
 }
 
 /// A carried move imports the stream an earlier cut wrote, named exactly and
