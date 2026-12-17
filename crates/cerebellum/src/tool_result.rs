@@ -497,46 +497,7 @@ pub(crate) fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
 pub(crate) fn finish_arbitrated_response(
     planes: &Planes,
     request: &Frame,
-    response: Frame,
-) -> Frame {
-    finish_arbitrated_response_inner(
-        planes,
-        request,
-        response,
-        #[cfg(test)]
-        None,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn finish_arbitrated_response_with_picture_text(
-    planes: &Planes,
-    request: &Frame,
-    response: Frame,
-    receipt: Option<&PictureTextReceipt>,
-) -> Frame {
-    match receipt {
-        Some(receipt) => {
-            let mut response =
-                finish_arbitrated_response_inner(planes, request, response, Some(receipt));
-            if response.header.ty == subc_protocol::FrameType::Response {
-                response.header.len = response
-                    .body
-                    .len()
-                    .try_into()
-                    .expect("wire body fits in u32");
-            }
-            response
-        }
-        None => finish_arbitrated_response(planes, request, response),
-    }
-}
-
-fn finish_arbitrated_response_inner(
-    planes: &Planes,
-    request: &Frame,
     mut response: Frame,
-    #[cfg(test)] picture_text_receipt: Option<&PictureTextReceipt>,
 ) -> Frame {
     if response.header.ty != subc_protocol::FrameType::Response {
         return response;
@@ -572,20 +533,12 @@ fn finish_arbitrated_response_inner(
         || reply.get("structuredContent").is_some()
         || reply.get("held").is_some()
     {
-        #[cfg(test)]
-        if let Some(receipt) = picture_text_receipt {
-            return finish_picture_text_response(response, reply, receipt);
-        }
         return match serde_json::from_value::<ToolResult>(reply) {
             Ok(result) if result::validate(&result).is_ok() => response,
             _ => encoding_fallback(response),
         };
     }
 
-    #[cfg(test)]
-    if picture_text_receipt.is_some() && response.body.len() >= result::MAX_RESULT_BYTES {
-        return encoding_fallback(response);
-    }
     let body = match encode(reply) {
         Ok(body) => body,
         Err(_) => return encoding_fallback(response),
@@ -597,6 +550,35 @@ fn finish_arbitrated_response_inner(
         }
         _ => encoding_fallback(response),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn finish_arbitrated_response_with_picture_text(
+    planes: &Planes,
+    request: &Frame,
+    response: Frame,
+    receipt: Option<&PictureTextReceipt>,
+) -> Frame {
+    let Some(receipt) = receipt else {
+        return finish_arbitrated_response(planes, request, response);
+    };
+    if response.header.ty != subc_protocol::FrameType::Response {
+        return response;
+    }
+
+    // The encoder publishes a receipt only for a negotiated tool-result/v1 reply.
+    // The route binding can disappear before settlement, but the chosen reply
+    // still needs checking.
+    let mut response = match serde_json::from_slice::<Value>(&response.body) {
+        Ok(reply) => finish_picture_text_response(response, reply, receipt),
+        Err(_) => encoding_fallback(response),
+    };
+    response.header.len = response
+        .body
+        .len()
+        .try_into()
+        .expect("wire body fits in u32");
+    response
 }
 
 #[cfg(test)]

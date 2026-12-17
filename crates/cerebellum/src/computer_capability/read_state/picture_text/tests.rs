@@ -616,12 +616,17 @@ enum BoundaryChange {
     Text,
     Picture,
     InvalidEnvelope,
+    RemoveRoute,
 }
 
 impl BoundaryChange {
+    fn rewrites_body(self) -> bool {
+        matches!(self, Self::Text | Self::Picture | Self::InvalidEnvelope)
+    }
+
     fn apply(self, candidate: &mut Value) -> bool {
         match self {
-            Self::None => return false,
+            Self::None | Self::RemoveRoute => return false,
             Self::Text => {
                 let text = candidate["content"][0]["text"].as_str().unwrap();
                 assert!(text.contains(PICTURE_MARKER));
@@ -705,6 +710,7 @@ fn register_boundary_restore(terminal: &TerminalArbiter) {
 struct BoundaryRead {
     planes: Planes,
     source: Arc<Shell>,
+    principal: String,
     reply: Frame,
     receipt: PictureTextReceiptCell,
     encoded_bytes: usize,
@@ -751,6 +757,8 @@ async fn boundary_read(
     let storage = InMemoryJournalStorage::new();
     let mut planes = planes(storage.clone(), source.clone(), Route::default());
     planes.management = management.clone();
+    let bind = planes.routes.get(CHANNEL, EPOCH).unwrap();
+    let principal = principal_label(bind.principal.as_ref());
     let request = boundary_request(1, keyed);
     let terminal = Arc::new(TerminalArbiter::new(request.clone()));
     let cancellation = planes.cancellations.register((CHANNEL, EPOCH, 1));
@@ -795,7 +803,7 @@ async fn boundary_read(
                 .as_str()
                 .unwrap()
                 .to_owned();
-            let committed_projection = (!matches!(change, BoundaryChange::None)).then(|| {
+            let committed_projection = change.rewrites_body().then(|| {
                 json!({
                     "structuredContent": {
                         "state_text": body["structuredContent"]["state_text"],
@@ -812,6 +820,11 @@ async fn boundary_read(
             };
             let terminal = TerminalArbiter::current().unwrap();
             register_boundary_restore(&terminal);
+            if matches!(change, BoundaryChange::RemoveRoute) {
+                // The handler already encoded its reply. Lose only the bind so
+                // settlement still sees the response chosen by the arbiter.
+                worker_planes.routes.remove(CHANNEL, EPOCH).unwrap();
+            }
             sizing
                 .send((
                     encoded_bytes,
@@ -844,10 +857,7 @@ async fn boundary_read(
     let reply = reply.unwrap();
     let disclosed_bytes = *terminal.picture_text_boundary_bytes_for_test.get().unwrap();
     let (encoded_bytes, changes, encoded_handle, committed_projection) = encoded.await.unwrap();
-    assert_eq!(
-        changes,
-        usize::from(!matches!(change, BoundaryChange::None))
-    );
+    assert_eq!(changes, usize::from(change.rewrites_body()));
     assert!(terminal.witness.committed());
     assert_eq!(recorded_result(&storage)["image_returned"], true);
     assert_eq!(
@@ -861,6 +871,7 @@ async fn boundary_read(
     BoundaryRead {
         planes,
         source,
+        principal,
         reply,
         receipt,
         encoded_bytes,
@@ -876,10 +887,7 @@ impl BoundaryRead {
     }
 
     fn lookup(&self) -> Lookup {
-        let facts = self.planes.routes.get(CHANNEL, EPOCH).unwrap();
-        self.planes
-            .calls
-            .lookup(&principal_label(facts.principal.as_ref()), CALL_KEY)
+        self.planes.calls.lookup(&self.principal, CALL_KEY)
     }
 
     fn assert_retained(&self, len: Option<usize>) {
@@ -1045,6 +1053,38 @@ async fn managed_picture_text_boundary_preserves_the_ordinary_reply_at_the_limit
             assert!(!matches!(at.lookup(), Lookup::Own(_)));
         }
     }
+}
+
+#[tokio::test]
+async fn managed_picture_text_boundary_rolls_back_after_the_route_binding_is_removed() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    let small = boundary_read(&management, true, true, 0, BoundaryChange::None).await;
+    let padding = result::MAX_RESULT_BYTES - small.disclosed_bytes;
+    let read = boundary_read(
+        &management,
+        true,
+        true,
+        padding,
+        BoundaryChange::RemoveRoute,
+    )
+    .await;
+    assert!(read.planes.routes.get(CHANNEL, EPOCH).is_none());
+    assert_eq!(read.disclosed_bytes, result::MAX_RESULT_BYTES);
+    assert!(
+        read.reply.body.len() < result::MAX_RESULT_BYTES,
+        "finalizer returned {} unchecked bytes after the route binding disappeared",
+        read.reply.body.len(),
+    );
+    let ordinary = boundary_read(
+        &management,
+        true,
+        false,
+        padding,
+        BoundaryChange::RemoveRoute,
+    )
+    .await;
+    assert_boundary_matches_ordinary(&read, &ordinary);
+    read.assert_retained(None);
 }
 
 #[tokio::test]
