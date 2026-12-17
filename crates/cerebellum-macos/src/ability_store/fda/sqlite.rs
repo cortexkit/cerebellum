@@ -28,6 +28,7 @@ static READER: Mutex<()> = Mutex::new(());
 // Values from sqlite3.h, absent from the non-bundled 3.14 bindings.
 const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
 const SQLITE_DBCONFIG_TRUSTED_SCHEMA: c_int = 1017;
+pub(super) const MAX_WAL_BYTES: i64 = 64 * 1024 * 1024;
 
 /// A preflight I/O error, with the phase that produced it. A caller reporting
 /// store presence can distinguish a missing sidecar from a missing main file.
@@ -61,6 +62,12 @@ impl SqlitePreflight {
             let wal_name = sidecar(name, "-wal");
             let shm_name = sidecar(name, "-shm");
             let wal = open_regular(parent, &wal_name).map_err(Sidecar)?;
+            if wal.metadata().map_err(Sidecar)?.len() > MAX_WAL_BYTES as u64 {
+                return Err(Sidecar(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WAL exceeds read limit",
+                )));
+            }
             let shm = open_regular(parent, &shm_name).map_err(Sidecar)?;
             Some(WalFiles {
                 wal: Identity::read(&wal).map_err(Sidecar)?,

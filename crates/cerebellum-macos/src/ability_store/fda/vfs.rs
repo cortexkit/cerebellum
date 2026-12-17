@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use rusqlite::ffi::{self, sqlite3_file, sqlite3_io_methods, sqlite3_vfs};
 
+use super::sqlite::MAX_WAL_BYTES;
 use super::vnode::{self, Identity, Snapshot};
 #[cfg(any(test, feature = "test-support"))]
 use super::SqliteOpenTest;
@@ -180,6 +181,7 @@ struct WrappedFile {
     inner: *mut sqlite3_file,
     context: *const Context,
     shm: Option<RawFd>,
+    wal: bool,
 }
 
 unsafe fn context<'a>(vfs: *mut sqlite3_vfs) -> &'a Context {
@@ -274,6 +276,7 @@ unsafe extern "C" fn open(
             inner,
             context: state,
             shm: None,
+            wal,
         });
         if !out_flags.is_null() {
             *out_flags = actual_flags;
@@ -382,9 +385,9 @@ macro_rules! file_delegate {
     };
 }
 
-file_delegate!(read, xRead, ffi::SQLITE_IOERR_READ, !0;
+file_delegate!(read_inner, xRead, ffi::SQLITE_IOERR_READ, !0;
     output: *mut c_void, amount: c_int, offset: i64);
-file_delegate!(file_size, xFileSize, ffi::SQLITE_IOERR_FSTAT, !0; output: *mut i64);
+file_delegate!(file_size_inner, xFileSize, ffi::SQLITE_IOERR_FSTAT, !0; output: *mut i64);
 file_delegate!(lock, xLock, ffi::SQLITE_IOERR_LOCK, !0; level: c_int);
 file_delegate!(unlock, xUnlock, ffi::SQLITE_IOERR_UNLOCK, !0; level: c_int);
 file_delegate!(reserved, xCheckReservedLock, ffi::SQLITE_IOERR_CHECKRESERVEDLOCK, !0;
@@ -397,6 +400,44 @@ file_delegate!(shm_lock, xShmLock, ffi::SQLITE_IOERR_SHMLOCK, !0;
 // Constants absent from the non-bundled 3.14 bindings (`sqlite3.h`).
 const SQLITE_IOCAP_IMMUTABLE: c_int = 0x00002000;
 pub(super) const SQLITE_READONLY_CANTINIT: c_int = ffi::SQLITE_READONLY | (5 << 8);
+
+unsafe extern "C" fn read(
+    file: *mut sqlite3_file,
+    output: *mut c_void,
+    amount: c_int,
+    offset: i64,
+) -> c_int {
+    // SAFETY: the live wrapper and output buffer come from SQLite's xRead call.
+    unsafe {
+        let wrapped = &*file.cast::<WrappedFile>();
+        if wrapped.wal {
+            let state = &*wrapped.context;
+            // Index recovery scans the WAL below SQLite's SQL progress handler.
+            if Instant::now() >= state.deadline {
+                return state.fail(ffi::SQLITE_INTERRUPT);
+            }
+            if offset < 0 || amount < 0 || offset.saturating_add(i64::from(amount)) > MAX_WAL_BYTES
+            {
+                return state.fail(ffi::SQLITE_IOERR_READ);
+            }
+        }
+        read_inner(file, output, amount, offset)
+    }
+}
+
+unsafe extern "C" fn file_size(file: *mut sqlite3_file, output: *mut i64) -> c_int {
+    // SAFETY: SQLite passes a live wrapper and a size output slot. The slot is
+    // initialized by unix only on success.
+    unsafe {
+        let status = file_size_inner(file, output);
+        let wrapped = &*file.cast::<WrappedFile>();
+        // A writer may have grown the preflighted WAL since the size check.
+        if status == ffi::SQLITE_OK && wrapped.wal && *output > MAX_WAL_BYTES {
+            return (&*wrapped.context).fail(ffi::SQLITE_IOERR_FSTAT);
+        }
+        status
+    }
+}
 
 unsafe extern "C" fn write(_: *mut sqlite3_file, _: *const c_void, _: c_int, _: i64) -> c_int {
     ffi::SQLITE_READONLY
@@ -461,13 +502,20 @@ unsafe extern "C" fn shm_map(
             }))
         });
         match (status, checked) {
-            (_, None) | (ffi::SQLITE_OK | ffi::SQLITE_READONLY, Some(None)) => {
+            (_, None)
+            | (ffi::SQLITE_OK | ffi::SQLITE_READONLY | SQLITE_READONLY_CANTINIT, Some(None)) => {
                 *out = ptr::null_mut();
                 state.fail(ffi::SQLITE_IOERR_SHMMAP)
             }
-            (SQLITE_READONLY_CANTINIT | ffi::SQLITE_READONLY_RECOVERY, _) => {
-                // SQLite can recover into a private WAL index on CANTINIT. This
-                // reader must report the original error, not use a fallback.
+            (SQLITE_READONLY_CANTINIT, Some(Some(fd))) => {
+                // SQLite rebuilds the index in memory, still using the checked
+                // SHM descriptor for its read lock and writer detection.
+                *out = ptr::null_mut();
+                wrapped.shm = Some(fd);
+                state.saw_shm.set(true);
+                status
+            }
+            (ffi::SQLITE_READONLY_RECOVERY, _) => {
                 *out = ptr::null_mut();
                 state.fail(status);
                 ffi::SQLITE_IOERR_SHMMAP

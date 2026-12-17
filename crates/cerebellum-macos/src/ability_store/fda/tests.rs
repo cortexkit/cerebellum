@@ -79,6 +79,15 @@ struct Writer {
 
 impl Writer {
     fn wal(path: &Path) -> Self {
+        let mut writer = Self::open(path);
+        writer.write(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\n\
+             CREATE TABLE fixture (value TEXT); INSERT INTO fixture VALUES ('committed');\n",
+        );
+        writer
+    }
+
+    fn open(path: &Path) -> Self {
         // A separate writer process gives the fixture its own Unix locks and
         // shared-memory state. The shell opens no user startup script.
         let mut child = Command::new("/usr/bin/sqlite3")
@@ -91,12 +100,7 @@ impl Writer {
             .spawn()
             .unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        let mut writer = Self { child, output };
-        writer.write(
-            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\n\
-             CREATE TABLE fixture (value TEXT); INSERT INTO fixture VALUES ('committed');\n",
-        );
-        writer
+        Self { child, output }
     }
 
     fn write(&mut self, sql: &str) {
@@ -199,6 +203,65 @@ fn wal_reader_sees_committed_rows_and_does_not_change_live_files() {
     let fixture = Fixture::new();
     let _writer = Writer::wal(&fixture.file(""));
     view(&fixture, &["committed"], &["", "-wal", "-shm"]);
+}
+
+#[test]
+fn private_wal_reader_sees_commits_after_writer_exits_without_checkpoint() {
+    let fixture = Fixture::new();
+    drop(Writer::wal(&fixture.file("")));
+    view(&fixture, &["committed"], &["", "-wal", "-shm"]);
+}
+
+#[test]
+fn private_wal_reader_keeps_a_consistent_snapshot_when_a_writer_commits() {
+    let fixture = Fixture::new();
+    drop(Writer::wal(&fixture.file("")));
+    let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+    let mut writer = None;
+    let mut values = Vec::<String>::new();
+    let result = reader.query("SELECT value FROM fixture ORDER BY rowid", [], |row| {
+        values.push(row.get(0)?);
+        if writer.is_none() {
+            let mut active = Writer::open(&fixture.file(""));
+            active.write("PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE; UPDATE fixture SET value = 'replaced'; INSERT INTO fixture VALUES ('new'); COMMIT;");
+            writer = Some(active);
+        }
+        Ok(())
+    });
+    assert!(
+        writer.is_some(),
+        "fixture never committed during the active read"
+    );
+    match result {
+        Ok(()) => assert_eq!(values, ["committed"]),
+        Err(error) => assert!(
+            matches!(
+                error.sqlite_error_code(),
+                Some(
+                    ffi::ErrorCode::DatabaseBusy
+                        | ffi::ErrorCode::DatabaseLocked
+                        | ffi::ErrorCode::OperationInterrupted
+                )
+            ),
+            "{error:?}"
+        ),
+    }
+}
+
+#[test]
+fn private_wal_reader_refuses_oversized_wal_before_sqlite_opens() {
+    let fixture = Fixture::new();
+    drop(Writer::wal(&fixture.file("")));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.file("-wal"))
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(matches!(
+        SqlitePreflight::read(&fixture.root(), Path::new(NAME)),
+        Err(SqlitePreflightError::Sidecar(error)) if error.kind() == std::io::ErrorKind::InvalidData
+    ));
 }
 
 #[test]

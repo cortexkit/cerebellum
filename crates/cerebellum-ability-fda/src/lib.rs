@@ -263,6 +263,19 @@ impl Store for FdaStore {
         scope: &Value,
         deadline: Instant,
     ) -> Result<Value> {
+        #[cfg(feature = "desk-probe")]
+        if token == Token::Mail && op == "desk.mailbox_counts" {
+            if !args.as_object().is_some_and(|args| args.is_empty()) {
+                return Err(FAILED);
+            }
+            let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
+            if scope.ids().len() != 1 {
+                return Err(FAILED);
+            }
+            return self.read(token, deadline, |_, reader| {
+                mail_index_count(reader, &scope)
+            });
+        }
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
         let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
         self.read(token, deadline, |root, reader| match (token, op) {
@@ -420,6 +433,26 @@ fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "desk-probe")]
+fn mail_index_count(reader: &SqliteReader, scope: &BoundScope) -> Result<Value> {
+    check_bound(reader, scope)?;
+    let mailbox = scope.ids().first().ok_or(FAILED)?;
+    let mut count = None;
+    // Count all matching message rows in the local index, including deleted rows.
+    reader
+        .query(
+            "SELECT count(*) FROM main.messages m JOIN main.mailboxes b ON b.ROWID = m.mailbox
+         WHERE b.url = ?1 COLLATE BINARY",
+            [mailbox],
+            |row| {
+                count = Some(row.get::<_, u64>(0)?);
+                Ok(())
+            },
+        )
+        .map_err(sql_error)?;
+    Ok(serde_json::json!({"count": count.ok_or(FAILED)?}))
 }
 
 fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope) -> Result<Value> {
@@ -627,7 +660,9 @@ fn mail_get(
         truncated,
     });
     item.normalize().map_err(|_| FAILED)?;
-    serde_json::to_value(item).map_err(|_| FAILED)
+    serde_json::to_value(item)
+        .map(|item| serde_json::json!({"item":item}))
+        .map_err(|_| FAILED)
 }
 
 fn mail_body(
@@ -862,6 +897,58 @@ mod tests {
 
     fn failure() -> Value {
         json!({"type":"error","code":"ability_source_failed"})
+    }
+
+    fn host_result(
+        helper: &mut Session,
+        token: Token,
+        op: &str,
+        args: Value,
+        scope: Value,
+    ) -> Value {
+        let reply = helper.call(token, op, args.clone(), scope.clone());
+        assert_eq!(reply["type"], "result");
+        let args = validate_args(token, op, &args).unwrap();
+        let scope = validate_scope(token, &scope).unwrap();
+        cerebellum_ability::page::validate_result(token, op, &args, &scope, reply["value"].clone())
+            .unwrap_or_else(|error| panic!("host refused {token:?} {op}: {error}"))
+    }
+
+    #[test]
+    fn desk_mail_index_count_is_feature_gated_and_limited_to_one_mailbox() {
+        let fx = Fixture::new();
+        fx.database(MAIL_DB, Token::Mail).execute_batch(
+            "INSERT INTO mailboxes VALUES (1, 'imap://fixture/Inbox'), (2, 'imap://fixture/Other');
+             INSERT INTO messages VALUES (1, 1, 0, NULL, NULL, 0, 0, 0),
+                (2, 1, 0, NULL, NULL, 0, 0, 1), (3, 2, 0, NULL, NULL, 0, 0, 0);",
+        ).unwrap();
+        let mut helper = fx.start();
+        let scope = json!({"mailbox":["imap://fixture/Inbox"]});
+        let reply = helper.call(Token::Mail, "desk.mailbox_counts", json!({}), scope.clone());
+        if cfg!(feature = "desk-probe") {
+            assert_eq!(reply, json!({"type":"result", "value":{"count":2}}));
+        } else {
+            assert_eq!(reply, failure());
+        }
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "desk.mailbox_counts",
+                json!({"extra":true}),
+                scope
+            ),
+            failure()
+        );
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "desk.mailbox_counts",
+                json!({}),
+                json!({"mailbox":["imap://fixture/Inbox","imap://fixture/Other"]})
+            ),
+            failure()
+        );
+        helper.close();
     }
 
     #[test]
@@ -1329,18 +1416,19 @@ mod tests {
         let decoded = json!({"id":"decoded","conversation":"chat-a","sent_ms":978307202000_i64,"from_me":true,
                              "sender":null,"text":"hello","text_state":"ok","truncated":[]});
         assert_eq!(
-            helper.call(
+            host_result(
+                &mut helper,
                 Token::Messages,
                 "messages.list",
                 json!({"conversation":"chat-a"}),
                 scope.clone()
             ),
-            json!({"type":"result","value":{"items":[plain, decoded,
+            json!({"items":[plain, decoded,
                 {"id":"broken","conversation":"chat-a","sent_ms":978307201000_i64,"from_me":false,
                  "sender":"Alpha","text":null,"text_state":"undecodable","truncated":[]},
                 {"id":"zero","conversation":"chat-a","sent_ms":null,"from_me":null,
                  "sender":null,"text":null,"text_state":"absent","truncated":[]}
-            ]}})
+            ]})
         );
         assert_eq!(
             helper.call(
@@ -1731,26 +1819,26 @@ mod tests {
             "to":[{"name":null,"address":"first@example.test"},{"name":"Second","address":"second@example.test"}],
             "cc":[{"name":null,"address":"cc@example.test"}],"subject":"Index subject",
             "read":true,"flagged":false,"truncated":[]});
-        assert_eq!(
-            helper.call(
-                Token::Mail,
-                "messages.list",
-                json!({"mailbox":a,"since_ms":1700000}),
-                scope.clone()
-            ),
-            json!({"type":"result","value":{"items":[expected_a]}})
+        let listed = host_result(
+            &mut helper,
+            Token::Mail,
+            "messages.list",
+            json!({"mailbox":a,"since_ms":1700000}),
+            scope.clone(),
         );
-        let mut expected_get = expected_a;
+        assert_eq!(listed, json!({"items":[expected_a]}));
+        let mut expected_get = listed["items"][0].clone();
         expected_get["body"] = json!("body for A");
         expected_get["body_state"] = json!("ok");
         assert_eq!(
-            helper.call(
+            host_result(
+                &mut helper,
                 Token::Mail,
                 "messages.get",
                 json!({"id":"2001"}),
                 scope.clone()
             ),
-            json!({"type":"result","value":expected_get})
+            json!({"item":expected_get})
         );
         assert_eq!(
             helper.call(
@@ -1759,9 +1847,9 @@ mod tests {
                 json!({"id":"2002"}),
                 scope.clone()
             ),
-            json!({"type":"result","value":{"id":"2002","mailbox":"imap://account-B/Inbox","date_ms":1800000,
+            json!({"type":"result","value":{"item":{"id":"2002","mailbox":"imap://account-B/Inbox","date_ms":1800000,
                 "from":null,"to":[],"cc":[],"subject":null,"read":false,"flagged":true,
-                "body":"body for B","body_state":"ok","truncated":[]}})
+                "body":"body for B","body_state":"ok","truncated":[]}}})
         );
         for (id, mailbox, date, state) in [
             (
@@ -1779,9 +1867,9 @@ mod tests {
         ] {
             assert_eq!(
                 helper.call(Token::Mail, "messages.get", json!({"id":id}), scope.clone()),
-                json!({"type":"result","value":{"id":id,"mailbox":mailbox,"date_ms":date,
+                json!({"type":"result","value":{"item":{"id":id,"mailbox":mailbox,"date_ms":date,
                     "from":null,"to":[],"cc":[],"subject":null,"read":null,"flagged":null,
-                    "body":null,"body_state":state,"truncated":[]}})
+                    "body":null,"body_state":state,"truncated":[]}}})
             );
         }
         let not_found = json!({"type":"error","code":"ability_item_not_found"});
@@ -1811,8 +1899,8 @@ mod tests {
         fs::rename(&segment, &displaced).unwrap();
         symlink(displaced, segment).unwrap();
         let reply = helper.call(Token::Mail, "messages.get", json!({"id":"2002"}), scope);
-        assert_eq!(reply["value"]["body"], Value::Null);
-        assert_eq!(reply["value"]["body_state"], "undecodable");
+        assert_eq!(reply["value"]["item"]["body"], Value::Null);
+        assert_eq!(reply["value"]["item"]["body_state"], "undecodable");
         helper.close();
     }
 
