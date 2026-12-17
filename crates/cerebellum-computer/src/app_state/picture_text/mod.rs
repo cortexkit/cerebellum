@@ -3,6 +3,8 @@
 mod contract;
 mod decode;
 mod geometry;
+#[cfg(target_os = "macos")]
+mod macos;
 mod render;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -16,7 +18,18 @@ pub use decode::{DecodedPicture, PictureTextInput};
 pub use geometry::{PictureTextRow, PictureTextRows};
 pub use render::{has_picture_text_prefix, render_picture_text_suffix};
 
+#[cfg(target_os = "macos")]
+pub fn read_picture_text(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    keep_going: &dyn Fn() -> bool,
+) -> PictureTextFacts {
+    contract::read_picture_text_with(&macos::VisionPasses, bgra, width, height, keep_going)
+}
+
 /// Without a native reader, leave the picture untouched and report no facts.
+#[cfg(not(target_os = "macos"))]
 pub fn read_picture_text(
     _bgra: &[u8],
     _width: u32,
