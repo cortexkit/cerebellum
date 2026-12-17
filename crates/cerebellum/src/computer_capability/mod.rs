@@ -118,6 +118,8 @@ use image_freshness::{ImageFreshnessSource, NativeImageFreshnessSource};
 mod read_image;
 mod read_image_background;
 mod read_state;
+#[cfg(test)]
+pub(crate) use read_state::PictureTextWorkerTest;
 #[cfg(target_os = "macos")]
 mod select_all;
 use read_image::ImageReadPlan;

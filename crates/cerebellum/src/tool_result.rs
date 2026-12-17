@@ -8,6 +8,8 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
+use crate::computer_capability::PictureTextWorkerTest;
+#[cfg(test)]
 use cerebellum_computer::app_state::picture_text::PictureTextRows;
 #[cfg(test)]
 use std::sync::{Arc, OnceLock};
@@ -36,6 +38,8 @@ tokio::task_local! {
     /// Optional picture rows for this result only, separate from the internal reply.
     #[cfg(test)]
     pub(crate) static PICTURE_TEXT: PictureTextSlot;
+    #[cfg(test)]
+    pub(crate) static PICTURE_TEXT_TEST: PictureTextWorkerTest;
     /// Why this call's screenshot has no handle, for its text only: the bytes
     /// were returned, but too large for `image.resolve` to send back in one
     /// frame. The structured reply says the same through its own rule.

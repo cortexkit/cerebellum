@@ -1,11 +1,17 @@
 //! Optional recognition after the ordinary read has released an eligible picture.
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::future::pending;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 use cerebellum_computer::app_state::image::ReleasedImage;
+#[cfg(test)]
+use cerebellum_computer::app_state::image::WindowImageCapture;
 use cerebellum_computer::app_state::picture_text::{
     read_picture_text, DecodedPicture, PictureTextFacts, PictureTextInput, PictureTextRows,
 };
@@ -25,6 +31,34 @@ static PICTURE_TEXT_PERMIT: LazyLock<Arc<Semaphore>> =
 pub(crate) struct PictureTextWorkerTest {
     pub(crate) permit: Arc<Semaphore>,
     pub(crate) passes: Option<Arc<dyn PictureTextPasses>>,
+    pub(crate) recorder: Arc<PictureTextTestRecorder>,
+    pub(crate) now: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+    pub(crate) sleep: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
+    pub(crate) capture: RefCell<Option<WindowImageCapture>>,
+}
+
+#[cfg(test)]
+impl Default for PictureTextWorkerTest {
+    fn default() -> Self {
+        Self {
+            permit: Arc::new(Semaphore::new(1)),
+            passes: None,
+            recorder: Arc::default(),
+            now: None,
+            sleep: None,
+            capture: RefCell::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+type ObserveFacts = dyn Fn(&PictureTextFacts) + Send + Sync;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct PictureTextTestRecorder {
+    pub(crate) submitted: AtomicUsize,
+    pub(crate) observe: Option<Box<ObserveFacts>>,
 }
 
 #[derive(Clone)]
@@ -90,7 +124,9 @@ pub(super) async fn supplement_released_picture(
         return;
     };
     #[cfg(test)]
-    let passes = fixture.and_then(|fixture| fixture.passes);
+    let (passes, recorder) = fixture.map_or((None, None), |fixture| {
+        (fixture.passes, Some(fixture.recorder))
+    });
     let watch = terminal.map(|terminal| terminal.watch_reply());
     let deadline = publication_end.min(Instant::now() + MAX_RECOGNITION_TIME);
     let stop = StopContext {
@@ -104,6 +140,10 @@ pub(super) async fn supplement_released_picture(
     }
     let _stop_on_drop = StopOnDrop(stop.latch.clone());
     let worker_stop = stop.clone();
+    #[cfg(test)]
+    if let Some(recorder) = &recorder {
+        recorder.submitted.fetch_add(1, Ordering::Relaxed);
+    }
     let job = tokio::task::spawn_blocking(move || {
         // The permit follows the blocking job, not the optional wait for it.
         let _permit = permit;
@@ -112,6 +152,8 @@ pub(super) async fn supplement_released_picture(
             || worker_stop.keep_going(),
             #[cfg(test)]
             passes.as_deref(),
+            #[cfg(test)]
+            recorder.as_deref(),
         )
     });
     let terminal_chosen = async {
@@ -140,6 +182,7 @@ fn recognize(
     input: PictureTextInput,
     keep_going: impl Fn() -> bool,
     #[cfg(test)] passes: Option<&dyn PictureTextPasses>,
+    #[cfg(test)] recorder: Option<&PictureTextTestRecorder>,
 ) -> Option<PictureTextRows> {
     if !keep_going() {
         return None;
@@ -154,6 +197,10 @@ fn recognize(
         #[cfg(test)]
         passes,
     );
+    #[cfg(test)]
+    if let Some(observe) = recorder.and_then(|recorder| recorder.observe.as_deref()) {
+        observe(&facts);
+    }
     let rows = PictureTextRows::from_facts(facts, picture.width, picture.height);
     (!rows.rows().is_empty()).then_some(rows)
 }
@@ -174,6 +221,10 @@ fn read_facts(
     }
     read_picture_text(bgra, *width, *height, keep_going)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "picture_text/tests.rs"]
+mod custody_tests;
 
 #[cfg(test)]
 mod tests {
@@ -257,15 +308,28 @@ mod tests {
         image: ReleasedImage,
         permit: Arc<Semaphore>,
         passes: Arc<Passes>,
+        recorder: Arc<PictureTextTestRecorder>,
+        observed: Arc<AtomicUsize>,
         cancel: CancelHandle,
     }
 
     impl Fixture {
         fn new(passes: Passes) -> Self {
+            let observed = Arc::new(AtomicUsize::new(0));
+            let count = observed.clone();
             Self {
                 image: released_picture(),
                 permit: Arc::new(Semaphore::new(1)),
                 passes: Arc::new(passes),
+                recorder: Arc::new(PictureTextTestRecorder {
+                    observe: Some(Box::new(move |facts| {
+                        if let Pass::Completed(text) = &facts.text {
+                            count.store(text.lines.len(), Ordering::Relaxed);
+                        }
+                    })),
+                    ..Default::default()
+                }),
+                observed,
                 cancel: CancelHandle::pending(),
             }
         }
@@ -280,6 +344,8 @@ mod tests {
                 Some(PictureTextWorkerTest {
                     permit: self.permit.clone(),
                     passes: Some(self.passes.clone()),
+                    recorder: self.recorder.clone(),
+                    ..Default::default()
                 }),
             )
             .await;
@@ -357,6 +423,7 @@ mod tests {
         let fixture = Fixture::new(Passes::default());
         fixture.run(dispatch_end(), None).await;
         assert_eq!(fixture.passes.text_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.recorder.submitted.load(Ordering::Relaxed), 0);
 
         PICTURE_TEXT
             .scope(PictureTextSlot::default(), async {
@@ -378,6 +445,8 @@ mod tests {
             .await;
         assert_eq!(fixture.passes.text_calls.load(Ordering::Relaxed), 1);
         assert_eq!(fixture.passes.outline_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.recorder.submitted.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.observed.load(Ordering::Relaxed), 1);
         assert_eq!(fixture.permit.available_permits(), 1);
     }
 
