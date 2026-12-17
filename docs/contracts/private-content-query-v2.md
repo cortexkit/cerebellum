@@ -81,9 +81,18 @@ for a nested field. The reasons are `missing_field`, `unknown_field`,
    program's linked head and copies the program's marks to that head, even if
    the program did not open a browser route. An older flag without a complete
    identity can make the answer more restrictive, never authorize an image.
-4. Head flags and imported Fonso flags have no expiry. Program and automation
-   marks last 24 hours after their last read. A failed write, unreadable store
-   or unresolved shutdown marker makes all sources count as private.
+4. Saved head flags and imported Fonso flags do not expire. Program and
+   automation flags expire 24 hours after the last recorded read. Repeated
+   reads update memory immediately but can share a disk write for up to an
+   hour. After a clean restart, the last saved timestamp applies, so a flag
+   can expire up to an hour earlier than it would without the restart.
+
+A failed write or unreadable store makes every source count as private until
+the service recovers. If the service starts with a marker from an unclean
+shutdown, it treats every source as private for at least 24 hours from that
+start. A clean restart during that interval preserves its end time. The marker
+does not recover a lost write: after the interval, only flags that reached
+disk or were recorded again still apply.
 
 The [wire samples](../../crates/cerebellum/tests/vectors/private-content-query-v2/)
 include a marked head, an unmarked automation, an unknown owner with the same
