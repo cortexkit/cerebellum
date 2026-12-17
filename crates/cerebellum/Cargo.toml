@@ -221,6 +221,18 @@ required-features = ["desk-probe"]
 name = "mouse_up_routing_probe"
 required-features = ["desk-probe"]
 
+# The attended picture-text desk test: a disposable window program and the
+# driver that reads it through an isolated module instance. Desk-only.
+[[example]]
+name = "picture_text_window"
+required-features = ["desk-probe"]
+test = true
+
+[[example]]
+name = "picture_text_desk_test"
+required-features = ["desk-probe"]
+test = true
+
 [[example]]
 name = "cdp_idle_drain"
 test = true

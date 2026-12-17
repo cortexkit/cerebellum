@@ -30,6 +30,10 @@ mod readback;
 mod setup;
 
 #[cfg(all(windows, feature = "desk-probe"))]
+#[path = "support/windows_private_directory.rs"]
+mod private_directory;
+
+#[cfg(all(windows, feature = "desk-probe"))]
 #[path = "support/windows_desk_check/mod.rs"]
 mod windows;
 

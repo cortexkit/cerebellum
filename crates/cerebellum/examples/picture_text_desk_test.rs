@@ -1,0 +1,334 @@
+//! Attended desk test: Browser and Computer Use reads text from the picture
+//! of a real, disposable window. Desk-only: never run in CI, and run only
+//! with the person present, after they have approved it.
+//!
+//! The driver is its own scratch module: it builds the module's planes in
+//! this process with isolated storage and calls `computer_use` on a bound
+//! tool route whose consumer reads tool-result/v1 results, exactly as an
+//! agent's session would. It never talks to the running module or daemon,
+//! and never reads the operator's settings or journal.
+//!
+//! It launches its own window program (`picture_text_window`) and checks:
+//!
+//! - a: window A's picture yields the approved header for the returned
+//!   picture and a row reading "Save copy";
+//! - b: the header's picture is the reply's only picture, and the module's
+//!   record of where it came from matches window A's process id, start time
+//!   and window number as the driver itself reads them;
+//! - c: with windows A and B open, a read of A never mentions "Cancel" and
+//!   a read of B never mentions "Save copy";
+//! - d: the blank window adds no rows and leaves the plain reply unchanged;
+//! - e: a read without a picture runs no recognition;
+//! - f: the window program's input counter stays zero throughout.
+//!
+//! Requirements: `CK_DESK_PROBE_APPROVED=1` and an explicit scratch
+//! `XDG_DATA_HOME`. On macOS that is an owner-only (0700) folder directly
+//! under `/tmp/cereb-desk`; the log goes to `/tmp/cereb-desk/run-*.log`. On
+//! Windows it is the protected `%ProgramData%\cereb-desk\<name>` folder the
+//! driver and window program are staged in; the log goes there. Without
+//! them the driver exits 2 before launching anything.
+//!
+//! The terminal shows only row names, PASS or FAIL and timings. The log
+//! holds each row's detail and every reply with image bytes replaced by
+//! their length and hash. Exit codes: 0 all rows passed, 1 a row failed,
+//! 2 refused or not measurable (including a window left running).
+
+#[path = "support/picture_text_desk/protocol.rs"]
+#[allow(dead_code)]
+mod protocol;
+
+#[path = "support/picture_text_desk/checks.rs"]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+mod checks;
+
+#[path = "support/picture_text_desk/consent.rs"]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+mod consent;
+
+#[cfg(any(target_os = "macos", windows))]
+#[path = "support/picture_text_desk/wire.rs"]
+mod wire;
+
+#[cfg(target_os = "macos")]
+#[path = "support/picture_text_desk/macos.rs"]
+mod platform;
+
+#[cfg(windows)]
+#[path = "support/windows_private_directory.rs"]
+mod private_directory;
+
+#[cfg(windows)]
+#[path = "support/picture_text_desk/windows.rs"]
+mod platform;
+
+fn main() {
+    std::process::exit(run());
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn run() -> i32 {
+    checks::Refusal::EXIT_CODE
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn run() -> i32 {
+    use checks::Refusal;
+    if std::env::var("CK_DESK_PROBE_APPROVED").as_deref() != Ok("1") {
+        eprintln!("REFUSED: set CK_DESK_PROBE_APPROVED=1 only with the person's approval");
+        return Refusal::EXIT_CODE;
+    }
+    let scratch = match platform::scratch() {
+        Ok(scratch) => scratch,
+        Err(Refusal(why)) => {
+            eprintln!("REFUSED: {why}");
+            return Refusal::EXIT_CODE;
+        }
+    };
+    // The serve path polls deep futures; give it a thread with room to spare
+    // instead of the main thread's platform default (1 MiB on Windows).
+    std::thread::Builder::new()
+        .name("picture-text-desk".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || desk::run(&scratch))
+        .and_then(|thread| thread.join().map_err(|_| std::io::Error::other("panicked")))
+        .unwrap_or_else(|error| {
+            eprintln!("UNMEASURABLE: {error}");
+            Refusal::EXIT_CODE
+        })
+}
+
+#[cfg(any(target_os = "macos", windows))]
+mod desk {
+    use super::checks::{self, reply_facts, Row, SourceWindow};
+    use super::platform::{self, Desk, Launch};
+    use super::protocol::{Counter, Mode};
+    use super::wire::Wire;
+    use std::io::Write;
+    use std::path::Path;
+    use std::time::Instant;
+
+    struct Log(std::fs::File);
+
+    impl Log {
+        fn line(&mut self, text: &str) {
+            // A failed log write must not hide a row on the terminal.
+            let _ = writeln!(self.0, "{text}");
+            let _ = self.0.flush();
+        }
+    }
+
+    struct Run {
+        desk: Desk,
+        wire: Wire,
+        log: Log,
+        rows: Vec<Row>,
+        counters: Vec<(String, Option<Counter>)>,
+    }
+
+    impl Run {
+        fn row(&mut self, row: Row) {
+            println!("{}", row.stdout_line());
+            self.log.line(&row.log_line());
+            self.rows.push(row);
+        }
+
+        fn sample(&mut self, when: &str, launch: &Launch) {
+            let counter = self.desk.counter(launch);
+            self.log.line(&format!("counter {when}: {counter:?}"));
+            self.counters.push((when.to_owned(), counter));
+        }
+
+        fn launch(&mut self, modes: &[Mode]) -> Result<(Launch, String), String> {
+            let launch = self.desk.launch(modes)?;
+            self.log.line(&format!(
+                "launched {modes:?}: pid {} start {} windows {:?}",
+                launch.ready.pid, launch.start, launch.ready.windows
+            ));
+            let target = match self.desk.target(&launch) {
+                Ok(target) => target,
+                Err(error) => {
+                    let closed = self.desk.close(launch);
+                    return Err(format!("{error}; close: {closed:?}"));
+                }
+            };
+            *self.wire.target.lock().unwrap() = Some(target.clone());
+            Ok((launch, target))
+        }
+
+        fn close(&mut self, launch: Launch) -> Result<(), String> {
+            let closed = self.desk.close(launch)?;
+            self.log.line(&format!("closed: {closed}"));
+            let cards = std::mem::take(&mut *self.wire.cards.lock().unwrap());
+            self.log
+                .line(&format!("cards: {}", serde_json::json!(cards)));
+            Ok(())
+        }
+
+        /// One read; the full reply goes to the log with image bytes hashed.
+        async fn read(
+            &mut self,
+            label: &str,
+            target: &str,
+            picture: bool,
+        ) -> (Result<checks::ReplyFacts, String>, std::time::Duration) {
+            let began = Instant::now();
+            let reply = self.wire.read(target, picture).await;
+            let elapsed = began.elapsed();
+            match &reply {
+                Ok(body) => self.log.line(&format!(
+                    "reply {label} picture={picture} {}ms: {}",
+                    elapsed.as_millis(),
+                    checks::redact(body)
+                )),
+                Err(error) => self.log.line(&format!("reply {label} failed: {error}")),
+            }
+            (reply.map(|body| reply_facts(&body)), elapsed)
+        }
+
+        fn recorded(&self, facts: &checks::ReplyFacts) -> Option<SourceWindow> {
+            facts
+                .image_id
+                .as_deref()
+                .and_then(|id| self.wire.recorded_source(id))
+        }
+
+        async fn window_a(&mut self) -> Result<(), String> {
+            let (launch, target) = self.launch(&[Mode::A])?;
+            self.sample("A launched", &launch);
+            let (facts, elapsed) = self.read("A", &target, true).await;
+            let expected = self.desk.window(&launch, Mode::A);
+            self.log.line(&format!("driver window A: {expected:?}"));
+            let rectangle_allowed = cfg!(target_os = "macos");
+            let verdict = facts
+                .clone()
+                .and_then(|facts| checks::judge_save_copy(&facts, rectangle_allowed));
+            self.row(Row::new(checks::ROW_A, verdict, elapsed));
+            let verdict = facts.and_then(|facts| {
+                let recorded = self.recorded(&facts);
+                self.log.line(&format!("module record: {recorded:?}"));
+                checks::judge_source(&facts, recorded.as_ref(), &expected?)
+            });
+            self.row(Row::new(checks::ROW_B, verdict, elapsed));
+            let (facts, elapsed) = self.read("A plain", &target, false).await;
+            let verdict = facts.and_then(|facts| checks::judge_no_picture(&facts));
+            self.row(Row::new(checks::ROW_E, verdict, elapsed));
+            self.sample("A after reads", &launch);
+            self.close(launch)
+        }
+
+        async fn both(
+            &mut self,
+            modes: [Mode; 2],
+            forbidden: &str,
+            name: &'static str,
+        ) -> Result<(), String> {
+            let front = modes[1];
+            let (launch, target) = self.launch(&modes)?;
+            self.sample("both launched", &launch);
+            let (facts, elapsed) = self.read(front.word(), &target, true).await;
+            let expected = self.desk.window(&launch, front);
+            self.log.line(&format!("driver front window: {expected:?}"));
+            let verdict = facts.and_then(|facts| {
+                let recorded = self.recorded(&facts);
+                self.log.line(&format!("module record: {recorded:?}"));
+                checks::judge_exclusion(&facts, recorded.as_ref(), &expected?, forbidden)
+            });
+            self.row(Row::new(name, verdict, elapsed));
+            self.sample("both after read", &launch);
+            self.close(launch)
+        }
+
+        async fn blank(&mut self) -> Result<(), String> {
+            let (launch, target) = self.launch(&[Mode::Blank])?;
+            self.sample("blank launched", &launch);
+            let (facts, elapsed) = self.read("blank", &target, true).await;
+            let verdict = facts.and_then(|facts| checks::judge_blank(&facts));
+            self.row(Row::new(checks::ROW_D, verdict, elapsed));
+            self.sample("blank after read", &launch);
+            self.close(launch)
+        }
+
+        async fn all(&mut self) -> Result<(), String> {
+            self.window_a().await?;
+            self.both([Mode::B, Mode::A], "Cancel", checks::ROW_C_A)
+                .await?;
+            self.both([Mode::A, Mode::B], "Save copy", checks::ROW_C_B)
+                .await?;
+            self.blank().await?;
+            let verdict = checks::judge_counter(&self.counters);
+            self.row(Row::new(checks::ROW_F, verdict, std::time::Duration::ZERO));
+            Ok(())
+        }
+    }
+
+    pub fn run(scratch: &Path) -> i32 {
+        #[cfg(target_os = "macos")]
+        let opened = platform::open_log();
+        #[cfg(windows)]
+        let opened = platform::open_log(scratch);
+        let Ok((log_path, log)) = opened else {
+            eprintln!("UNMEASURABLE: cannot create the private log");
+            return 2;
+        };
+        let mut log = Log(log);
+        log.line(&format!(
+            "picture-text desk test; scratch {}; isolated planes",
+            scratch.display()
+        ));
+        let desk = match Desk::new(scratch) {
+            Ok(desk) => desk,
+            Err(error) => {
+                log.line(&format!("UNMEASURABLE: {error}"));
+                eprintln!("UNMEASURABLE: see {}", log_path.display());
+                return 2;
+            }
+        };
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        else {
+            return 2;
+        };
+        let mut run = Run {
+            desk,
+            wire: Wire::new(scratch.join("cingulate-raised.json")),
+            log,
+            rows: Vec::new(),
+            counters: Vec::new(),
+        };
+        // Ctrl-C stops the checks; the cleanup below still closes the
+        // windows. On Windows, Ctrl-C ends the console process instead.
+        #[cfg(unix)]
+        let outcome = runtime.block_on(async {
+            tokio::select! {
+                outcome = run.all() => outcome,
+                _ = tokio::signal::ctrl_c() => Err("interrupted".to_string()),
+            }
+        });
+        #[cfg(windows)]
+        let outcome = runtime.block_on(run.all());
+        // After an interrupt or an early stop, close whatever is still open.
+        let mut code = match &outcome {
+            Ok(()) if run.rows.iter().all(|row| row.pass) => 0,
+            Ok(()) => 1,
+            Err(_) => 2,
+        };
+        if let Err(error) = outcome {
+            run.log.line(&format!("stopped: {error}"));
+        }
+        for closed in run.desk.close_all() {
+            run.log.line(&format!("cleanup: {closed}"));
+            if closed.starts_with("LEFT RUNNING") {
+                code = 2;
+            }
+        }
+        if let Err(error) = run.desk.remove_data() {
+            run.log.line(&format!("scratch data not removed: {error}"));
+            code = 2;
+        }
+        let _ = std::fs::remove_file(scratch.join("cingulate-raised.json"));
+        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+        eprintln!("log: {}", log_path.display());
+        code
+    }
+}

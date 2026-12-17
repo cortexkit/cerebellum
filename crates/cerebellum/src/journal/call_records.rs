@@ -662,7 +662,9 @@ impl Settlement {
     fn from_reply_inner(
         frame: &Frame,
         evidence: DispatchEvidence,
-        #[cfg(any(test, feature = "desk-probe"))] receipt: Option<&crate::tool_result::PictureTextReceipt>,
+        #[cfg(any(test, feature = "desk-probe"))] receipt: Option<
+            &crate::tool_result::PictureTextReceipt,
+        >,
     ) -> Self {
         let parsed = serde_json::from_slice::<Value>(&frame.body);
         let body = parsed.as_ref().unwrap_or(&Value::Null);
