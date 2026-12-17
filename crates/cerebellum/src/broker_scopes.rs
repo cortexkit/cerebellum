@@ -1,7 +1,7 @@
 //! Model Runner names sessions. Only the supervisor can say which ones are
 //! current and whether one is the linked parent of another.
 
-use crate::scope_watch::{BrokerScopeFailure, ScopeKey, ScopeRevocation};
+use crate::scope_watch::{broker_wall_clock_ms, BrokerScopeFailure, ScopeKey, ScopeRevocation};
 use serde_json::{Map, Value};
 use subc_protocol::scope::{ParentState, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::Principal;
@@ -112,26 +112,29 @@ impl Requested {
         // resync limit, with or without an inbound deadline.
         let limit = Instant::now() + crate::scope_watch::BROKER_RESYNC_WAIT_LIMIT;
         let end = Some(end.map_or(limit, |end| end.min(limit)));
-        let current = || {
-            scopes
-                .with_current_capture_epochs(self.keys(), || ())
-                .is_some()
-        };
-        if !current() {
-            return Err(NotVerified);
-        }
-        // Either session can end while the other lookup waits for a sync.
-        let failure = |error| {
-            if error == ResyncDeadline && !current() {
-                NotVerified
-            } else {
-                error
+        scopes
+            .with_current_capture_epochs(self.keys(), || ())
+            .ok_or(NotVerified)?;
+        // A resync timeout is uncertain only if neither epoch has been
+        // retired and any already-read child has not expired.
+        let failure = |error, child_expiry: Option<u64>| {
+            if error != ResyncDeadline {
+                return error;
             }
+            scopes
+                .with_current_capture_epochs(self.keys(), || {
+                    if child_expiry.is_some_and(|at| at <= broker_wall_clock_ms()) {
+                        NotVerified
+                    } else {
+                        ResyncDeadline
+                    }
+                })
+                .unwrap_or(NotVerified)
         };
         let child = scopes
             .describe_broker_scope(&self.scope, end)
             .await
-            .map_err(failure)?;
+            .map_err(|error| failure(error, None))?;
         let parent = match (&self.parent, &child.parent, child.parent_state) {
             (None, None, None) if child.attributes.run_id.is_none() => None,
             // A flow can be linked for attribution, but it never borrows a
@@ -150,18 +153,18 @@ impl Requested {
                     && key.owner == child.owner
                     && key.scope_ref != child.scope_ref =>
             {
-                let head = scopes
-                    .describe_broker_scope(key, end)
-                    .await
-                    .map_err(failure)?;
                 // A valid link is not proof that the two sessions belong to
-                // the same Fonso. Check before either operation uses the pair.
+                // the same agent. Without a child ID, no head can match.
                 let agent = child
                     .attributes
                     .agent_id
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .ok_or(NotVerified)?;
+                let head = scopes
+                    .describe_broker_scope(key, end)
+                    .await
+                    .map_err(|error| failure(error, child.expires_at_ms))?;
                 if head.kind != ScopeKind::Head
                     || head.parent.is_some()
                     || head.parent_state.is_some()
@@ -207,7 +210,7 @@ impl Verified<'_> {
     pub(crate) fn read<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
         self.scopes
             .with_current_capture_epochs(self.request.keys(), || {
-                let now = crate::wall_clock_ms();
+                let now = broker_wall_clock_ms();
                 if self.end.is_some_and(|end| Instant::now() >= end)
                     || self
                         .stamps()
@@ -225,6 +228,7 @@ mod tests {
     use super::*;
     use crate::scope_watch::ControlAnswer;
     use serde_json::json;
+    use subc_protocol::scope::ScopeAttributes;
 
     fn identity() -> Value {
         json!({"owner": {"kind":"reserved", "module_id":"prefrontal"}, "ref":"r", "scope_epoch":0})
@@ -335,6 +339,7 @@ mod tests {
             ScopeStamp::new(owner.clone(), "head", 0, ScopeKind::Head).with_owner_authorized(true);
         let child = ScopeStamp::new(owner.clone(), "child", 2, ScopeKind::Worker)
             .with_owner_authorized(true)
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some("fixture-agent".into())))
             .with_parent(Some(ScopeParent::new(owner.clone(), "head", 0)))
             .with_parent_state(Some(ParentState::Linked));
         let request = Requested {

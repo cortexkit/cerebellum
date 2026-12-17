@@ -2286,6 +2286,141 @@ async fn private_content_query_after_restart_does_not_authorize_an_image() {
     );
 }
 
+const LINKED_QUERY_BUDGET: Duration = Duration::from_millis(500);
+
+async fn query_linked_child_with_unsynced_head(
+    planes: &Planes,
+    child: &ScopeStamp,
+    head: &ScopeStamp,
+    on_head_retry: impl FnOnce(),
+) -> (Value, usize) {
+    let child_tuple = exact_scope(child);
+    let head_tuple = exact_scope(head);
+    let mut supervisor = Supervisor::connect(planes);
+    let start = tokio::time::Instant::now();
+    let query = scope_watch::BROKER_TEST_WALL_ORIGIN.scope(
+        start,
+        crate::call_context::CALL_DEADLINE.scope(
+            start + LINKED_QUERY_BUDGET,
+            query_wire(planes, &child_tuple, Some(&head_tuple)),
+        ),
+    );
+    tokio::pin!(query);
+    let mut child_described = false;
+    let mut head_probes = 0;
+    let mut on_head_retry = Some(on_head_retry);
+    let answer = loop {
+        let target = if child_described {
+            &head_tuple
+        } else {
+            &child_tuple
+        };
+        tokio::select! {
+            answer = &mut query => break answer,
+            corr = supervisor.describe(target) => {
+                let reply = if child_described {
+                    head_probes += 1;
+                    if head_probes == 2 {
+                        on_head_retry.take().unwrap()();
+                    }
+                    json!({"op":"scope.describe", "status":"not_live", "daemon_incarnation":"restarted",
+                        "owner_synced":false, "owner_configured":true})
+                } else {
+                    child_described = true;
+                    json!({"op":"scope.describe", "status":"live", "daemon_incarnation":"restarted",
+                        "owner_synced":true, "owner_configured":true,
+                        "scope_epoch":child.scope_epoch, "scope":child})
+                };
+                assert!(planes.scopes.control.deliver(corr, scope_watch::ControlAnswer::Response(reply)));
+            }
+        }
+    };
+    assert!(child_described);
+    supervisor.assert_idle();
+    (answer, head_probes)
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_content_query_linked_child_without_agent_does_not_probe_head() {
+    for agent_id in [None, Some(String::new())] {
+        let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+        let head = head_stamp("head", FIXTURE_AGENT);
+        let mut child = program_stamp("child", FIXTURE_AGENT, &head);
+        child.attributes.agent_id = agent_id;
+
+        let (answer, head_probes) =
+            query_linked_child_with_unsynced_head(&planes, &child, &head, || {}).await;
+        assert_eq!(
+            answer,
+            json!({"private_content":true,"sources":ALL_SOURCES})
+        );
+        assert_eq!(head_probes, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_content_query_linked_child_expires_during_head_resync() {
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let head = head_stamp("head", FIXTURE_AGENT);
+    let mut child = program_stamp("child", FIXTURE_AGENT, &head);
+    child.expires_at_ms = Some(475);
+
+    let start = tokio::time::Instant::now();
+    let (answer, head_probes) =
+        query_linked_child_with_unsynced_head(&planes, &child, &head, || {}).await;
+    assert!(
+        head_probes > 1,
+        "the child was live when the head lookup started"
+    );
+    assert_eq!(start.elapsed(), LINKED_QUERY_BUDGET);
+    assert_eq!(
+        answer,
+        json!({"private_content":true,"sources":ALL_SOURCES})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_content_query_linked_child_still_live_at_head_resync_deadline() {
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let head = head_stamp("head", FIXTURE_AGENT);
+    let mut child = program_stamp("child", FIXTURE_AGENT, &head);
+    child.expires_at_ms = Some(501);
+
+    let start = tokio::time::Instant::now();
+    let (answer, head_probes) =
+        query_linked_child_with_unsynced_head(&planes, &child, &head, || {}).await;
+    assert!(head_probes > 1);
+    assert_eq!(start.elapsed(), LINKED_QUERY_BUDGET);
+    assert_eq!(
+        answer,
+        json!({"outcome":"session_unverified","context":null,"session":null,"detail":{"retry":true}})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_content_query_linked_child_or_head_epoch_advances_during_resync() {
+    let head = head_stamp("head", FIXTURE_AGENT);
+    let child = program_stamp("child", FIXTURE_AGENT, &head);
+    for stamp in [&child, &head] {
+        let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+        let mut newer = stamp.clone();
+        newer.scope_epoch += 1;
+
+        let (answer, head_probes) =
+            query_linked_child_with_unsynced_head(&planes, &child, &head, || {
+                planes.scopes.note_capture_epoch(&newer);
+            })
+            .await;
+        assert!(head_probes > 1, "the epoch advanced during a head retry");
+        assert_eq!(
+            answer,
+            json!({"private_content":true,"sources":ALL_SOURCES}),
+            "{}",
+            stamp.scope_ref
+        );
+    }
+}
+
 fn assert_pixels(resolved: &Frame) {
     assert_eq!(resolved.header.ty, FrameType::Response);
     assert!(resolved.header.flags.is_binary());

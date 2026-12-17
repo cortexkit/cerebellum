@@ -508,6 +508,23 @@ fn capture_fence_key(owner: &Principal, scope_ref: &str) -> (String, String) {
     )
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BROKER_TEST_WALL_ORIGIN: tokio::time::Instant;
+}
+
+pub(crate) fn broker_wall_clock_ms() -> u64 {
+    // Pausing Tokio's clock does not pause SystemTime. Let broker tests
+    // advance stamp expiry and the resync deadline on the same clock.
+    #[cfg(test)]
+    if let Ok(now) = BROKER_TEST_WALL_ORIGIN
+        .try_with(|origin| u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX))
+    {
+        return now;
+    }
+    crate::wall_clock_ms()
+}
+
 /// Return the supervisor's stamp only for the exact live session requested.
 ///
 /// The answer must be `live` at the key's epoch and carry the daemon's stamp
@@ -949,7 +966,7 @@ impl ScopeRevocation {
                         awaiting_sync = true;
                     } else {
                         self.fence_broker_answer(key, answer.as_ref());
-                        return live_stamp(Some(reply), key, crate::wall_clock_ms())
+                        return live_stamp(Some(reply), key, broker_wall_clock_ms())
                             .ok_or(NotVerified);
                     }
                 }
