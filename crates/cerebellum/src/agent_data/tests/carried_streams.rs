@@ -500,6 +500,9 @@ async fn an_empty_carried_set_reads_nothing_and_still_records_the_cut() {
 /// answer is retried. A refusal reads no stream and changes nothing.
 #[tokio::test]
 async fn a_late_import_and_its_activate_need_the_waiting_cut() {
+    use crate::ability_catalog::route::decode_response;
+    use cortexkit_role_agent_data::waiting_for::METHOD;
+
     let scratch = Scratch::new();
     let path = scratch.0.join("cuts.json");
     let door = Arc::new(FakeDoor::default());
@@ -507,6 +510,9 @@ async fn a_late_import_and_its_activate_need_the_waiting_cut() {
     let entorhinal = Entorhinal::waiting_for(MOVE_CUT);
     let mut receiver = wired(&door, &entorhinal, Some(&path));
     let request = carried(LATE_CUT, "late", json!([descriptor]));
+    let duplicate = format!(
+        r#"{{"result":{{"agent_id":"{AGENT}","waiting":false,"waiting":true,"cut_id":"{LATE_CUT}"}}}}"#
+    );
     let answers = || {
         [
             (Ok(pending(MOVE_CUT)), RefusalCode::NotWaiting),
@@ -526,6 +532,32 @@ async fn a_late_import_and_its_activate_need_the_waiting_cut() {
             // About another agent.
             (
                 Ok(json!({"agent_id":OTHER_AGENT,"waiting":true,"cut_id":LATE_CUT})),
+                RefusalCode::Unavailable,
+            ),
+            (Ok(pending("malformed")), RefusalCode::Unavailable),
+            (
+                Ok(pending("EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE")),
+                RefusalCode::Unavailable,
+            ),
+            (Ok(pending("ee")), RefusalCode::Unavailable),
+            (
+                Ok(json!({"agent_id":AGENT,"waiting":false,"since_ms":690})),
+                RefusalCode::NotWaiting,
+            ),
+            (
+                Ok(json!({"agent_id":AGENT,"waiting":false,"since_ms":null})),
+                RefusalCode::NotWaiting,
+            ),
+            (
+                Ok(json!({"agent_id":AGENT,"waiting":false,"cut_id":null})),
+                RefusalCode::NotWaiting,
+            ),
+            (
+                Ok(json!({"agent_id":AGENT,"waiting":false,"cut_id":LATE_CUT})),
+                RefusalCode::Unavailable,
+            ),
+            (
+                decode_response(METHOD, duplicate.as_bytes()),
                 RefusalCode::Unavailable,
             ),
             // Malformed: waiting with no cut, an extra member, not an object.
@@ -548,9 +580,12 @@ async fn a_late_import_and_its_activate_need_the_waiting_cut() {
         assert!(door_calls(&door).is_empty());
         assert!(flags(&receiver).is_empty());
         assert!(!path.exists(), "a refused import saves nothing");
+        assert_eq!(status(&receiver, LATE_CUT).await, "none");
     }
     // A route that can't be opened, and participants with no route to ask.
-    entorhinal.set(Ok(pending(LATE_CUT)));
+    let pending_with_null_since =
+        json!({"agent_id":AGENT,"waiting":true,"cut_id":LATE_CUT,"since_ms":null});
+    entorhinal.set(Ok(pending_with_null_since.clone()));
     entorhinal.unreachable.store(true, Ordering::SeqCst);
     assert_eq!(
         refused(&receiver, "agent_data.import", request.clone())
@@ -591,8 +626,10 @@ async fn a_late_import_and_its_activate_need_the_waiting_cut() {
         assert_eq!(refusal.code, code, "{answer:?}");
         assert_eq!(status(&receiver, LATE_CUT).await, "imported");
         assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert!(door_calls(&door).is_empty());
+        assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
     }
-    entorhinal.set(Ok(pending(LATE_CUT)));
+    entorhinal.set(Ok(pending_with_null_since));
     assert_eq!(
         call(&receiver, "agent_data.activate", request.clone()).await,
         json!({})

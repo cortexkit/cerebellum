@@ -13,11 +13,12 @@ use crate::ability_catalog::{
     reader::{CallError, CatalogReadRoute},
     route::CatalogOpener,
 };
-use serde_json::{json, Map, Value};
+use cortexkit_role_agent_data::waiting_for::{WaitingForReply, METHOD};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::time::{timeout_at, Instant};
 
-pub(crate) const METHOD: &str = "agent.waiting_for";
 /// The refusal Entorhinal sends while its waiting table can't be read.
 const STORE_UNAVAILABLE: &str = "store_unavailable";
 
@@ -64,8 +65,8 @@ pub(crate) enum Unread {
     StoreUnavailable,
     /// The answer named a different agent.
     OtherAgent,
-    /// The answer was not one of the two shapes read here, or contradicted
-    /// itself, such as `waiting: false` with a cut.
+    /// The answer did not meet the wire contract, or was contradictory:
+    /// `waiting: false` with a cut.
     Malformed,
 }
 
@@ -109,6 +110,20 @@ impl WaitingReader {
     }
 
     pub(crate) async fn read(&mut self, agent_id: &str) -> Result<Waiting, Unread> {
+        decode(agent_id, &self.read_reply(agent_id).await?)
+    }
+
+    /// The private-content query requires an exact `waiting: false` reply
+    /// with no optional members, even when `WaitingForReply` accepts them.
+    pub(crate) async fn is_exactly_settled(&mut self, agent_id: &str) -> bool {
+        let Ok(reply) = self.read_reply(agent_id).await else {
+            return false;
+        };
+        reply.as_object().is_some_and(|object| object.len() == 2)
+            && decode(agent_id, &reply) == Ok(Waiting::NotWaiting)
+    }
+
+    async fn read_reply(&mut self, agent_id: &str) -> Result<Value, Unread> {
         self.check_deadline()?;
         if self.route.is_none() {
             // One route per query: a route that failed or broke is not
@@ -146,7 +161,7 @@ impl WaitingReader {
             Ok(Ok(reply)) => reply,
         };
         self.check_deadline()?;
-        decode(agent_id, &reply)
+        Ok(reply)
     }
 
     fn check_deadline(&self) -> Result<(), Unread> {
@@ -157,40 +172,74 @@ impl WaitingReader {
     }
 }
 
-/// Reads the unwrapped result of `agent.waiting_for` for `agent_id`. Only
-/// `{"agent_id", "waiting": false}` and `{"agent_id", "waiting": true,
-/// "cut_id", optional "since_ms"}` are accepted; extra fields, a `null` where
-/// a value belongs, or a cut on a `waiting: false` answer are malformed.
+/// Interpret an unwrapped `WaitingForReply`. A cut contradicts `waiting: false`
+/// and must not be used to conclude the agent isn't waiting.
 pub(crate) fn decode(agent_id: &str, reply: &Value) -> Result<Waiting, Unread> {
-    let object = reply.as_object().ok_or(Unread::Malformed)?;
-    if object.keys().any(|field| {
-        !matches!(
-            field.as_str(),
-            "agent_id" | "waiting" | "cut_id" | "since_ms"
-        )
-    }) {
-        return Err(Unread::Malformed);
+    let reply = WaitingForReply::deserialize(reply).map_err(|_| Unread::Malformed)?;
+    if reply.agent_id != agent_id {
+        return Err(Unread::OtherAgent);
     }
-    match object.get("agent_id") {
-        Some(Value::String(id)) if id == agent_id => {}
-        Some(Value::String(_)) => return Err(Unread::OtherAgent),
-        _ => return Err(Unread::Malformed),
-    }
-    match object.get("waiting") {
-        Some(Value::Bool(false)) if object.len() == 2 => Ok(Waiting::NotWaiting),
-        Some(Value::Bool(true)) => pending(object),
+    match (reply.waiting, reply.cut_id) {
+        (false, None) => Ok(Waiting::NotWaiting),
+        (true, Some(cut_id)) => Ok(Waiting::Pending {
+            cut_id: cut_id.as_str().to_owned(),
+            since_ms: reply.since_ms,
+        }),
         _ => Err(Unread::Malformed),
     }
 }
 
-fn pending(object: &Map<String, Value>) -> Result<Waiting, Unread> {
-    let cut_id = match object.get("cut_id") {
-        Some(Value::String(cut)) if !cut.is_empty() => cut.clone(),
-        _ => return Err(Unread::Malformed),
-    };
-    let since_ms = match object.get("since_ms") {
-        None => None,
-        Some(value) => Some(value.as_u64().ok_or(Unread::Malformed)?),
-    };
-    Ok(Waiting::Pending { cut_id, since_ms })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ability_catalog::{reader::CatalogReadReply, route::OpenedRoute};
+    use crate::agent_data::{Op, PrivateContent, RefusalCode, Request};
+
+    #[derive(Clone)]
+    struct Reply(Value);
+
+    impl CatalogOpener for Reply {
+        fn open(&self) -> OpenedRoute<'_> {
+            Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn CatalogReadRoute>) })
+        }
+    }
+
+    impl CatalogReadRoute for Reply {
+        fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_> {
+            assert_eq!(method, METHOD);
+            assert_eq!(params, json!({"agent_id":"agent-x"}));
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn source_prepare_and_export_accept_typed_settled_metadata_but_not_malformed_replies() {
+        let participant = Participant::in_memory();
+        let marks = Arc::new(PrivateContent::in_memory());
+        let params = json!({
+            "refs":[{"ref_kind":"agent","ref":"agent-x"}],
+            "cutId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        });
+        let run =
+            |op: Op| participant.execute(&marks, Request::decode(op.method(), &params).unwrap());
+        for (op, before, after, since_ms) in [
+            (Op::Prepare, "none", "prepared", json!(690)),
+            (Op::Export, "prepared", "exported", Value::Null),
+        ] {
+            participant.set_waiting_route(Arc::new(Reply(
+                json!({"agent_id":"agent-x","waiting":false,"since_ms":"690"}),
+            )));
+            assert_eq!(
+                run(op).await.unwrap_err().code,
+                RefusalCode::AgentDataWaiting
+            );
+            assert_eq!(run(Op::Status).await.unwrap()["step"], before);
+
+            participant.set_waiting_route(Arc::new(Reply(
+                json!({"agent_id":"agent-x","waiting":false,"since_ms":since_ms}),
+            )));
+            assert_eq!(run(op).await.unwrap()["items"], json!([]));
+            assert_eq!(run(Op::Status).await.unwrap()["step"], after);
+        }
+    }
 }
