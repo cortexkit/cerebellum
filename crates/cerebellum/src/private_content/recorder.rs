@@ -163,19 +163,19 @@ impl State {
     }
 
     fn exact_answer(&self, agent: &str, now: u64, child: Hits, parent: Hits) -> Value {
-        let imported = self.document.agents.get(agent);
+        let imported = self.permanent_labels(agent);
         if self.fails_closed(now)
             || child.transferable_veto
             || child.rename_veto
             || parent.transferable_veto
             || parent.rename_veto
-            || imported.is_some_and(|marks| marks.contains(&Source::Unattributed))
+            || imported.contains(&Source::Unattributed)
         {
             return closed_answer();
         }
         let mut sources = child.concrete;
         sources.extend(parent.concrete);
-        sources.extend(imported.into_iter().flatten());
+        sources.extend(imported);
         json!({"private_content": !sources.is_empty(), "sources": sources})
     }
 }

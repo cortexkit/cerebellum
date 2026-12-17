@@ -9,6 +9,11 @@
 //! Abort therefore removes nothing, neither the flags held here before the
 //! archive nor the ones the restore added; an extra flag only makes content
 //! more private.
+//!
+//! This build reads version 3 checkpoints, written by a newer build that
+//! stages an import and makes its labels effective only at activation. It
+//! answers queries and `diverged` with their activated labels, replays their
+//! saved replies and refuses every other operation on them; see `execute`.
 
 mod carried;
 mod checkpoint;
@@ -38,7 +43,7 @@ use std::{
 
 /// The newest checkpoint version this build reads, as staging's floor check
 /// sees it. Version 3 adds activated labels and staged imports; this build
-/// decodes it, checks it against the floor and still refuses to serve it.
+/// reads and serves it but never writes it.
 pub const CHECKPOINT_READ_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 3);
 /// The checkpoint version this build writes and raises the floor to. Version
 /// 2 records each agent's flags at its last export or import
@@ -175,11 +180,17 @@ impl Participant {
         request: Request,
     ) -> Result<Value, ErrorBody> {
         let op = request.op();
-        if self.requires_persistence && self.path.is_none() {
-            return Err(unavailable("no durable data home"));
-        }
         let mut memory = self.state.clone().lock_owned().await;
-        let mut document = self.load(&memory).await?;
+        let loaded = self.load(&memory).await;
+        // Every request reads the checkpoint, so the label store's activated
+        // labels follow it; while it can't be read, every query answers marked.
+        marks.publish_activated(
+            loaded
+                .as_ref()
+                .ok()
+                .map(checkpoint::Document::activated_view),
+        );
+        let mut document = loaded?;
         if op == Op::Describe {
             // Listing carried_import authorizes the driver to start transfers.
             // Keep the previous reply until staging and activation are atomic
@@ -298,6 +309,16 @@ impl Participant {
                 )
             },
         )?;
+        // This build reads version 3 but never writes it: writing it back as
+        // version 2 would drop its activated labels and staged imports, and
+        // only a newer build can stage or activate. So every operation that
+        // got past the checks above, which a saved record answers alone, is
+        // refused before it waits, reads a stream or changes anything.
+        if document.is_version_3() {
+            return Err(unavailable(
+                "checkpoint version 3 is not written by this build",
+            ));
+        }
         // Checked before any snapshot, stream read or change here.
         match (op, carried) {
             (Op::Prepare | Op::Export, _) => self.refuse_waiting_source(refs).await?,

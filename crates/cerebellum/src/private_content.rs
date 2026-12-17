@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
+mod activated;
+pub(crate) use activated::Activated;
 mod agent_marks;
 mod delivery;
 mod format;
@@ -243,31 +245,75 @@ fn load(path: &Path) -> io::Result<Option<Document>> {
 }
 
 /// Written atomically, owner-only: a temporary file, synced, renamed over the
-/// target, then the directory synced.
+/// target, then the directory synced, so a crash leaves the old file or the
+/// new one. Both the label store and the agent-data move checkpoint write
+/// this way. An error from the final directory sync comes after the rename:
+/// the new bytes are in place, but may not be durable yet.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = path.parent().expect("private-content directory");
+    let directory = path
+        .parent()
+        .expect("directory of an atomically written file");
     let temporary = path.with_extension(format!(
         "{}.{}.tmp",
         std::process::id(),
         TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = (|| -> io::Result<()> {
+    let renamed = (|| -> io::Result<()> {
         cerebellum_core::private_fs::create_dir_all(directory)?;
         let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)?;
-        // Windows cannot open a directory for syncing; its replace is the
-        // durability boundary, as it is for the format floor writer.
-        #[cfg(unix)]
-        File::open(directory)?.sync_all()?;
-        Ok(())
+        fs::rename(&temporary, path)
     })();
-    if written.is_err() {
-        let _ = fs::remove_file(temporary);
+    if renamed.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    written
+    renamed?;
+    sync_directory(directory)
+}
+
+/// Make the entries of `directory` durable. Windows cannot open a directory
+/// for syncing; its replace is the durability boundary, as it is for the
+/// format floor writer, so there only a test fault can make this fail.
+pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    directory_faults::check(directory)?;
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+/// Deterministic directory sync faults for tests, keyed by directory so tests
+/// running in parallel never see each other's faults.
+#[cfg(test)]
+pub(crate) mod directory_faults {
+    use std::{
+        collections::BTreeMap,
+        io,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    static FAILING: Mutex<BTreeMap<PathBuf, io::ErrorKind>> = Mutex::new(BTreeMap::new());
+
+    /// Every later sync of `directory` fails with `kind` until [`clear`].
+    pub(crate) fn fail(directory: &Path, kind: io::ErrorKind) {
+        FAILING.lock().unwrap().insert(directory.to_owned(), kind);
+    }
+
+    pub(crate) fn clear(directory: &Path) {
+        FAILING.lock().unwrap().remove(directory);
+    }
+
+    pub(super) fn check(directory: &Path) -> io::Result<()> {
+        match FAILING.lock().unwrap().get(directory) {
+            Some(kind) => Err(io::Error::new(*kind, "injected directory fault")),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The in-use marker. A successor that finds it answers every query as marked
@@ -356,6 +402,11 @@ struct State {
     /// until then.
     inherited_until_ms: u64,
     started_ms: u64,
+    /// The label categories activated moves made effective, per agent, as the
+    /// agent-data checkpoint last read them. Kept apart from `document`, so
+    /// the label file never stores them. `None` while that checkpoint can't
+    /// be read: every query then answers marked. See [`activated`].
+    activated: Option<activated::Activated>,
 }
 
 impl State {
@@ -372,6 +423,7 @@ impl State {
             keyless: false,
             inherited_until_ms: 0,
             started_ms,
+            activated: Some(activated::Activated::new()),
         }
     }
 
@@ -380,6 +432,7 @@ impl State {
             || self.keyless
             || self.marker_missing
             || self.load_failed
+            || self.activated.is_none()
             || now < self.inherited_until_ms
     }
 }
@@ -435,7 +488,7 @@ impl PrivateContent {
     }
 
     pub(crate) fn production() -> Self {
-        match cerebellum_core::platform_dirs::data_home() {
+        let store = match cerebellum_core::platform_dirs::data_home() {
             Some(home) => Self::open(
                 cerebellum_core::format_floor::module_directory(&home)
                     .join("private-content")
@@ -448,7 +501,12 @@ impl PrivateContent {
                 store.state.lock().unwrap().marker_missing = true;
                 store
             }
-        }
+        };
+        // Startup reads the move checkpoint's activated labels right after
+        // this (see `agent_data::Participant::publish_view_at_start`); until
+        // then no query can clear a session.
+        store.publish_activated(None);
+        store
     }
 
     /// Opens the store at startup, before the first route is served: loads

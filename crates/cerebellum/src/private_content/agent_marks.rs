@@ -86,12 +86,7 @@ impl PrivateContent {
     pub(crate) fn export_agent_at(&self, agent: &str, now: u64) -> BTreeSet<Source> {
         let mut state = self.state.lock().unwrap();
         prune(&mut state.document, now);
-        let mut sources = state
-            .document
-            .agents
-            .get(agent)
-            .cloned()
-            .unwrap_or_default();
+        let mut sources = state.permanent_labels(agent);
         let mut exact = state
             .document
             .sessions

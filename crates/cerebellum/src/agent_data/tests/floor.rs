@@ -3,8 +3,8 @@
 //! it waits for the checkpoint directory to be synced before reading it.
 
 use super::*;
+use crate::private_content::directory_faults as faults;
 use cerebellum_core::format_floor::{read_floors, FORMAT_FLOOR_FILE};
-use checkpoint::disk::faults;
 
 const OTHER_CUT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const V1: &[u8] = br#"{"format_version":1,"cuts":{}}"#;
@@ -27,10 +27,6 @@ fn floor_naming(version: u64) -> Vec<u8> {
 
 fn floor_refused(why: &str) -> String {
     unavailable(format!("checkpoint format floor is refused: {why}")).message
-}
-
-fn not_served() -> String {
-    unavailable("checkpoint version 3 is not served by this build yet").message
 }
 
 fn other_cut() -> Value {
@@ -152,14 +148,6 @@ fn refused_pairs() -> Vec<(Case, String)> {
             ("version 3 beside floor 2", Some(V3), Some(floor_naming(2))),
             unnamed,
         ),
-        (
-            (
-                "valid version 3 beside floor 3",
-                Some(V3),
-                Some(floor_naming(3)),
-            ),
-            not_served(),
-        ),
     ]
 }
 
@@ -189,6 +177,10 @@ fn readable_pairs() -> Vec<(Case, u64)> {
             1,
         ),
         (("version 2 without a floor file", Some(V2), None), 2),
+        (
+            ("version 3 beside floor 3", Some(V3), Some(floor_naming(3))),
+            3,
+        ),
     ]
 }
 
@@ -261,7 +253,7 @@ async fn an_untrusted_floor_answers_unavailable_to_every_op_and_changes_nothing(
             assert_eq!(e["code"], "unavailable", "{}: {method}", case.0);
             assert_eq!(e["message"], reason, "{}: {method}", case.0);
         }
-        // Nothing was written, created or removed.
+        // Nothing was written, created or removed, and no query is cleared.
         assert_eq!(entries(&scratch.0), before, "{}", case.0);
         assert_eq!(std::fs::read(&path).ok().as_deref(), case.1, "{}", case.0);
         assert_eq!(
@@ -270,7 +262,7 @@ async fn an_untrusted_floor_answers_unavailable_to_every_op_and_changes_nothing(
             "{}",
             case.0
         );
-        assert!(planes.private_content.export_agent(AGENT).is_empty());
+        assert_eq!(answer_for(&planes, AGENT), closed_answer(), "{}", case.0);
     }
     assert!(door.calls.lock().unwrap().is_empty());
 }
@@ -387,6 +379,11 @@ async fn startup_reads_nothing_until_the_checkpoint_directory_syncs() {
         faults::fail(&directory, kind);
         let mut planes = planes(&door);
         planes.agent_data = Arc::new(Participant::with_data_home(Some(&home.0)));
+        // Startup could not read the checkpoint, so no query is cleared.
+        planes
+            .agent_data
+            .publish_view_at_start(&planes.private_content);
+        assert_eq!(answer_for(&planes, AGENT), closed_answer(), "{kind:?}");
         // The fault persists: every op, every time, is refused before the
         // checkpoint is read, and nothing is written.
         for _ in 0..2 {
@@ -421,12 +418,15 @@ async fn startup_reads_nothing_until_the_checkpoint_directory_syncs() {
             entries(&directory),
             BTreeSet::from(["cuts.json".to_owned()])
         );
-        // Once the directory syncs, the next request reads the checkpoint.
+        assert_eq!(answer_for(&planes, AGENT), closed_answer(), "{kind:?}");
+        // Once the directory syncs, the next request reads the checkpoint,
+        // and queries are answered from it again.
         faults::clear(&directory);
         assert_eq!(
             call(&planes, "agent_data.status", params()).await,
             json!({"step":"aborted"})
         );
+        assert_eq!(answer_for(&planes, AGENT)["private_content"], false);
         // Later failures of the same kind no longer block reads: the
         // directory was synced in this process.
         faults::fail(&directory, kind);

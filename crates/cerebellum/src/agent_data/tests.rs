@@ -11,6 +11,7 @@ mod archive;
 mod carried_streams;
 mod floor;
 mod schema;
+mod serve;
 mod versions;
 
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -309,6 +310,20 @@ fn seal(door: &FakeDoor, id: &str, prepared: &Value) {
 
 fn refusal(code: &str) -> ErrorBody {
     serde_json::from_value(json!({"code":code,"message":"test door refusal"})).unwrap()
+}
+
+/// The answer every query gets while it may not be cleared.
+fn closed_answer() -> Value {
+    json!({"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]})
+}
+
+/// What the label store answers now for a session of `agent` with no marks
+/// of its own.
+fn answer_for(planes: &Planes, agent: &str) -> Value {
+    planes.private_content.answer_exact_at(
+        &crate::private_content_marks_tests::head_stamp("probe", agent),
+        crate::wall_clock_ms(),
+    )
 }
 
 async fn op_refusal(planes: &Planes, op: Op) -> ErrorBody {
@@ -964,12 +979,19 @@ async fn cut_steps_and_replays_survive_restart_and_checkpoint_failure_is_retryab
     .await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(e["code"], "unavailable");
-    assert_eq!(
-        source
+    // The checkpoint holds labels that activated moves made effective, so
+    // while it can't be read no query is cleared, until a request reads it.
+    let unmarked = |planes: &Planes| {
+        !planes
             .private_content
-            .answer(&["public"], crate::wall_clock_ms())["private_content"],
-        false
-    );
+            .answer(&["public"], crate::wall_clock_ms())["private_content"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!unmarked(&source));
+    std::fs::remove_file(&path).unwrap();
+    call(&source, "agent_data.describe", json!({})).await;
+    assert!(unmarked(&source));
 }
 
 fn pinned_release_vector_file(name: &str, sha256: &str) -> Value {

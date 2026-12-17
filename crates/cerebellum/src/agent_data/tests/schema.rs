@@ -221,14 +221,13 @@ fn every_checkpoint_version_decodes_in_its_written_encoding() {
 }
 
 #[tokio::test]
-async fn readable_older_records_serve_and_version_3_stays_refused_untouched() {
+async fn readable_records_of_every_version_serve_untouched() {
     for (name, record) in accepted_records() {
         let scratch = Scratch::new();
         let path = scratch.0.join("cuts.json");
         let original = bytes(&record);
         std::fs::write(&path, &original).unwrap();
-        // A version 3 file beside a floor naming it passes every load check
-        // but the last.
+        // A floor naming version 3 is read beside every version.
         let floor = scratch
             .0
             .join(cerebellum_core::format_floor::FORMAT_FLOOR_FILE);
@@ -241,21 +240,10 @@ async fn readable_older_records_serve_and_version_3_stays_refused_untouched() {
             json!({"method":"agent_data.status","params":params()}),
         )
         .await;
-        if record["format_version"] == 3 {
-            // Decoded, but not served until this build can answer label
-            // queries from version 3's activated labels.
-            assert_eq!(ty, FrameType::Error, "{name}");
-            assert_eq!(reply["code"], "unavailable", "{name}");
-            assert_eq!(
-                reply["message"],
-                unavailable("checkpoint version 3 is not served by this build yet").message,
-                "{name}"
-            );
-        } else {
-            assert_eq!(ty, FrameType::Response, "{name}: {reply}");
-            let step = record["cuts"][CUT]["step"].clone();
-            assert_eq!(reply["result"]["step"], step, "{name}");
-        }
+        assert_eq!(ty, FrameType::Response, "{name}: {reply}");
+        let step = record["cuts"][CUT]["step"].clone();
+        let step = if step.is_null() { json!("none") } else { step };
+        assert_eq!(reply["result"]["step"], step, "{name}");
         assert_eq!(std::fs::read(&path).unwrap(), original, "{name}");
         assert!(door.calls.lock().unwrap().is_empty(), "{name}");
     }
@@ -687,8 +675,7 @@ fn damaged_records_are_refused_at_decode() {
 
 /// Version 3 is decoded in full, so each damaged version 3 record must be
 /// refused for its own damage, never merely for being version 3. The floor
-/// beside it names version 3, so an undamaged record would reach the final
-/// version 3 refusal instead.
+/// beside it names version 3, so an undamaged record would load.
 #[test]
 fn damaged_version_3_records_are_refused_at_load_for_their_own_reason() {
     let reasons = BTreeMap::from([
@@ -782,6 +769,14 @@ async fn damaged_records_answer_unavailable_untouched_with_no_door_call() {
         let scratch = Scratch::new();
         let path = scratch.0.join("cuts.json");
         std::fs::write(&path, &record).unwrap();
+        // Beside a floor naming version 3, every readable version loads, so
+        // each record is refused for its own damage.
+        let floor = br#"{"version":1,"floors":{"agent-data-cuts":3}}"#;
+        let floor_path = scratch
+            .0
+            .join(cerebellum_core::format_floor::FORMAT_FLOOR_FILE);
+        std::fs::write(&floor_path, floor).unwrap();
+        let why = decode(&record).err().map(|e| e.message);
         let planes = durable(&door, &path);
         // A replay of the saved import would answer from the record, so it
         // must be refused like every other operation.
@@ -805,9 +800,11 @@ async fn damaged_records_answer_unavailable_untouched_with_no_door_call() {
             .await;
             assert_eq!(ty, FrameType::Error, "{name}: {method}");
             assert_eq!(e["code"], "unavailable", "{name}: {method}");
+            assert_eq!(e["message"].as_str(), why.as_deref(), "{name}: {method}");
         }
         assert_eq!(std::fs::read(&path).unwrap(), record, "{name}");
-        assert!(planes.private_content.export_agent(AGENT).is_empty());
+        assert_eq!(std::fs::read(&floor_path).unwrap(), floor, "{name}");
+        assert_eq!(answer_for(&planes, AGENT), closed_answer(), "{name}");
     }
     assert!(door.calls.lock().unwrap().is_empty());
 }

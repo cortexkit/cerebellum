@@ -10,10 +10,10 @@
 //! format floor (the file that stops an older build from opening data it
 //! can't read).
 
-pub(super) mod disk;
 pub(super) mod schema;
 
 use super::*;
+use crate::private_content::{sync_directory, write_atomically, Activated};
 use cerebellum_ability::package::parse_json_with_unique_members;
 use cerebellum_core::format_floor::{FormatFloor, FORMAT_FLOOR_FILE, FORMAT_FLOOR_FORMAT};
 use std::{
@@ -102,23 +102,54 @@ impl Default for Document {
     }
 }
 
+impl Document {
+    /// Whether this is a version 3 record, which this build reads but never
+    /// writes.
+    pub(super) fn is_version_3(&self) -> bool {
+        self.format_version >= VERSION_3
+    }
+
+    /// The labels activated moves made effective here; none before version 3.
+    pub(super) fn activated_view(&self) -> Activated {
+        self.activated.clone().unwrap_or_default()
+    }
+}
+
 impl Participant {
+    /// Read the checkpoint at startup and give `marks` its activated labels
+    /// before the first query is answered. If it can't be read, every query
+    /// answers marked until a request reads it. Runs while the planes are
+    /// built, so nothing else holds the checkpoint lock yet.
+    pub(crate) fn publish_view_at_start(&self, marks: &PrivateContent) {
+        let view = match self.state.try_lock() {
+            Ok(memory) => self.read_now(&memory).ok(),
+            Err(_) => None,
+        };
+        marks.publish_activated(view.as_ref().map(Document::activated_view));
+    }
+
+    /// Read the checkpoint on this thread: the in-memory copy, or the file.
+    fn read_now(&self, memory: &Document) -> Result<Document, ErrorBody> {
+        if self.requires_persistence && self.path.is_none() {
+            return Err(unavailable("no durable data home"));
+        }
+        match &self.path {
+            None => Ok(memory.clone()),
+            Some(path) => read_synced(path, &self.directory_synced),
+        }
+    }
+
     pub(super) async fn load(&self, memory: &Document) -> Result<Document, ErrorBody> {
+        if self.requires_persistence && self.path.is_none() {
+            return Err(unavailable("no durable data home"));
+        }
         let Some(path) = self.path.clone() else {
             return Ok(memory.clone());
         };
         let synced = self.directory_synced.clone();
-        tokio::task::spawn_blocking(move || {
-            // Until the directory has been synced in this process, an entry
-            // in it may still vanish in a crash, so nothing is read from it.
-            // A request retries the sync that startup could not finish.
-            if !synced.load(Ordering::SeqCst) {
-                sync_at_start(&path, &synced)?;
-            }
-            read(&path)
-        })
-        .await
-        .map_err(unavailable)?
+        tokio::task::spawn_blocking(move || read_synced(&path, &synced))
+            .await
+            .map_err(unavailable)?
     }
 
     /// Persist `document`, then hand it back with the lock. Serializing and
@@ -159,12 +190,22 @@ impl Participant {
                 .map_err(unavailable)?;
             // Any failure, including a failed directory sync after the
             // rename, is `unavailable`: the request may be retried.
-            disk::replace(&path, &bytes).map_err(unavailable)?;
+            write_atomically(&path, &bytes).map_err(unavailable)?;
             Ok((guard, document))
         })
         .await
         .map_err(unavailable)?
     }
+}
+
+/// Read the checkpoint at `path` once its directory has been synced in this
+/// process. Until then an entry in it may still vanish in a crash, so nothing
+/// is read from it; each read retries the sync that startup could not finish.
+fn read_synced(path: &Path, synced: &AtomicBool) -> Result<Document, ErrorBody> {
+    if !synced.load(Ordering::SeqCst) {
+        sync_at_start(path, synced)?;
+    }
+    read(path)
 }
 
 /// Sync the checkpoint directory before anything in it is trusted, and
@@ -173,7 +214,7 @@ impl Participant {
 /// a failure.
 pub(super) fn sync_at_start(path: &Path, synced: &AtomicBool) -> Result<(), ErrorBody> {
     let directory = path.parent().expect("checkpoint directory");
-    match disk::sync_directory(directory) {
+    match sync_directory(directory) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -247,10 +288,7 @@ fn read_floor(path: &Path) -> Result<u64, ErrorBody> {
 /// means a version 3 file was written, so a missing file is refused rather
 /// than read as empty, and a version 3 file needs a floor naming it. A floor
 /// of 3 beside a version 1 or 2 file is the image an interrupted first
-/// version 3 write leaves, and is read normally. A version 3 file that
-/// passes every check is still refused, last, because this build does not
-/// serve it yet; writing it back as version 2 would drop its activated
-/// labels and staged imports.
+/// version 3 write leaves, and is read normally.
 pub(super) fn read(path: &Path) -> Result<Document, ErrorBody> {
     let document = match File::open(path) {
         Ok(file) => {
@@ -272,13 +310,8 @@ pub(super) fn read(path: &Path) -> Result<Document, ErrorBody> {
             "names version 3 but the checkpoint is missing",
         )),
         None => Ok(Document::default()),
-        Some(document) if document.format_version >= VERSION_3 => {
-            if floor < VERSION_3 {
-                return Err(floor_refused("does not name the version 3 checkpoint"));
-            }
-            Err(unavailable(
-                "checkpoint version 3 is not served by this build yet",
-            ))
+        Some(document) if document.is_version_3() && floor < VERSION_3 => {
+            Err(floor_refused("does not name the version 3 checkpoint"))
         }
         Some(document) => Ok(document),
     }

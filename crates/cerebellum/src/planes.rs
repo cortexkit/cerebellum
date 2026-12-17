@@ -551,6 +551,12 @@ impl Planes {
             #[cfg(test)]
             consent_test: None,
         };
+        // Queries count the labels activated moves made effective, which the
+        // move checkpoint holds: read them before the first query. If the
+        // checkpoint can't be read, every query answers marked until it can.
+        planes
+            .agent_data
+            .publish_view_at_start(&planes.private_content);
         #[cfg(windows)]
         let planes = planes.with_windows_desktop(&computer_context);
         planes
