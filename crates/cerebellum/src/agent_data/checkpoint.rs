@@ -168,6 +168,13 @@ impl Participant {
         // times out, so a retry can't overwrite a newer move's view.
         let _ = tokio::task::spawn_blocking(move || {
             let loaded = participant.read_now(&memory);
+            #[cfg(test)]
+            {
+                let hook = participant.after_retry_read.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             *participant.last_view_retry.lock().unwrap() = Some(Instant::now());
             if let Ok(document) = loaded {
                 marks.publish_activated(Some(document.activated_view()));

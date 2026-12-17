@@ -73,6 +73,8 @@ pub(crate) struct Participant {
     /// started. Until it has, no request trusts what the directory holds.
     directory_synced: Arc<std::sync::atomic::AtomicBool>,
     last_view_retry: Mutex<Option<tokio::time::Instant>>,
+    #[cfg(test)]
+    after_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub(crate) fn error(code: RefusalCode, message: impl Into<String>) -> ErrorBody {
@@ -131,6 +133,8 @@ impl Participant {
             waiting: Mutex::new(waiting::Source::Isolated),
             directory_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_view_retry: Mutex::new(None),
+            #[cfg(test)]
+            after_retry_read: Mutex::new(None),
         }
     }
 
