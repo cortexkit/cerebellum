@@ -7598,6 +7598,9 @@ async fn a_definitive_scope_end_closes_the_browser_and_question_but_keeps_agent_
         describe_answer("ended", Some(4), true, true),
         describe_answer("live", Some(5), true, true),
         describe_answer("not_live", None, true, true),
+        // A scope missing after the owner has synced its sessions is gone,
+        // even if the daemon no longer lists the owner as configured.
+        describe_answer("not_live", None, true, false),
     ] {
         let (planes, _launcher) = blocking_grant_fixture().await;
         let ask_id = scoped_browser(&planes).await;
@@ -7962,15 +7965,11 @@ async fn a_non_definitive_answer_leaves_the_browser_the_grants_and_the_question(
     );
     for (ty, answer) in [
         restart_like,
-        // An owner reported as not configured, as right after the daemon
-        // rescans its owner configuration, whether or not it has synced.
+        // Until the owner syncs its sessions, a missing scope is inconclusive,
+        // even if the daemon no longer lists the owner as configured.
         (
             FrameType::Response,
             describe_answer("not_live", None, false, false),
-        ),
-        (
-            FrameType::Response,
-            describe_answer("not_live", None, true, false),
         ),
         (
             FrameType::Response,
