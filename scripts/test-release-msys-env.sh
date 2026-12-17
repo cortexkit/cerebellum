@@ -59,7 +59,13 @@ esac
     VSCMD_ARG_HOST_ARCH="$arch" VSCMD_ARG_VCVARS_SPECTRE=spectre VisualStudioVersion=17.0 DevEnvDir=untrusted \
     WindowsSdkDir=untrusted WindowsSdkVersion=untrusted WindowsSDKLibVersion=untrusted \
     UniversalCRTSdkDir=untrusted UCRTVersion=untrusted LIB=untrusted LIBPATH=untrusted INCLUDE=untrusted \
-    release_build --preflight
+    bash -c 'set -x; type -a link.exe; uname -a; echo "PROCESSOR_ARCHITECTURE=$PROCESSOR_ARCHITECTURE"' >&2 || true
+    set +e
+    ( set -x; release_build --preflight ) 2>&1
+    status=$?
+    set -e
+    printf 'DIAG developer-prompt preflight exit status: %s\n' "$status" >&2
+    exit "$status"
 )
 echo 'MSYS developer prompt: scanner linked with Git Bash coreutils link.exe first on PATH'
 finished=1
