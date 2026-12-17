@@ -72,30 +72,27 @@ impl WebsiteTime {
     /// settlement. Nothing else can stand in for the acceptance reading: the
     /// answer's wall time, the delivery time and the raise time can't.
     ///
-    /// `start_ms` is the answer's wall stamp. It only bounds the wall expiry
-    /// the row shows: the settlement's wall time plus the elapsed time left,
-    /// kept after the stamp and no more than 30 minutes after it, so a row
-    /// always passes the store's own row checks. That wall expiry is a label;
-    /// the elapsed deadline alone decides whether the permission is live.
+    /// The row's wall labels use local settlement time, not the answer stamp.
+    /// Round the time left down so a wall-only reader cannot round the lease up.
+    /// The elapsed deadline alone decides whether the permission is live here.
     pub(crate) fn deadline(
         &self,
         settled: &Self,
         received_uptime_ns: Option<u64>,
-        start_ms: u64,
+        answer_stamp_ms: u64,
         answered_uptime_ms: Option<u64>,
     ) -> Option<WebsiteDeadline> {
         let uptime_ns =
             self.verified_answer_end_ns(settled, received_uptime_ns, answered_uptime_ms)?;
-        if uptime_ns <= settled.uptime_ns {
+        answer_stamp_ms.checked_add(THIRTY_MINUTES_MS)?;
+        let left_ms = uptime_ns.checked_sub(settled.uptime_ns)? / NANOS_PER_MS;
+        if left_ms == 0 {
             return None;
         }
-        let left_ms = (uptime_ns - settled.uptime_ns) / NANOS_PER_MS;
-        let wall_ms = settled.wall_ms.checked_add(left_ms)?.clamp(
-            start_ms.checked_add(1)?,
-            start_ms.checked_add(THIRTY_MINUTES_MS)?,
-        );
         Some(WebsiteDeadline {
-            wall_ms,
+            granted_at_ms: settled.wall_ms,
+            answer_stamp_ms,
+            wall_ms: settled.wall_ms.checked_add(left_ms)?,
             uptime_ns,
             epoch: Arc::clone(settled.epoch.as_ref()?),
         })
@@ -106,6 +103,8 @@ impl WebsiteTime {
     #[cfg(test)]
     pub(super) fn fixture_deadline(&self, wall_ms: u64) -> Option<WebsiteDeadline> {
         Some(WebsiteDeadline {
+            granted_at_ms: self.wall_ms,
+            answer_stamp_ms: self.wall_ms,
             wall_ms,
             uptime_ns: self.uptime_ns.checked_add(
                 wall_ms
@@ -133,6 +132,8 @@ impl WebsiteTime {
 
 #[derive(Clone)]
 pub(crate) struct WebsiteDeadline {
+    pub(crate) granted_at_ms: u64,
+    pub(super) answer_stamp_ms: u64,
     pub(super) wall_ms: u64,
     uptime_ns: u64,
     epoch: Arc<()>,
@@ -181,8 +182,10 @@ impl WebsiteLeases {
                 epoch: None,
             };
         };
-        let uptime_ns = clock.suspend_inclusive_now().as_nanos();
+        // Pair wall time with an elapsed reading taken no earlier than it, so
+        // time between the two reads can only shorten the wall expiry label.
         let wall_ms = store.now_ms();
+        let uptime_ns = clock.suspend_inclusive_now().as_nanos();
         let valid = uptime_ns != 0;
         let continuous = self.last_uptime_ns.is_none_or(|last| uptime_ns >= last);
         self.last_uptime_ns = valid.then_some(uptime_ns);

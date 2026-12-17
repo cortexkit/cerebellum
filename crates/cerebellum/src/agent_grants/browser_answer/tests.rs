@@ -278,7 +278,10 @@ fn restart_drops_timed_website_rows_but_keeps_always_and_app_rows() {
 fn a_fresh_answer_replaces_only_the_same_identity_without_extending_expiry() {
     let storage = Arc::new(CountedStorage::default());
     let clock = Arc::new(ManualWallClock::at(T));
-    let store = open(&storage).with_clock(clock.clone());
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    let store = open(&storage)
+        .with_clock(clock.clone())
+        .with_lease_clock(uptime.clone());
     let mut domain = row(SITE, "el-domain");
     domain.subject = GrantSubject::Domain("example.com".into());
     let mut agent = row(SITE, "el-agent");
@@ -299,16 +302,14 @@ fn a_fresh_answer_replaces_only_the_same_identity_without_extending_expiry() {
     let expiry = answered + THIRTY_MINUTES_MS;
     browse.expires_at_ms = Some(expiry);
     let request = store.observe_website_time();
+    uptime.advance_ms(answered - T);
+    let accepted = store.accepted_uptime_ms();
     let delivered = answered + 29 * 60 * 1000;
+    uptime.advance_ms(delivered - answered);
     clock.advance_ms(delivered - T);
     let delivery = store.observe_website_time();
     let deadline = request
-        .deadline(
-            &delivery,
-            delivery.arrival_ns(),
-            answered,
-            delivery.accepted_ms(),
-        )
+        .deadline(&delivery, delivery.arrival_ns(), answered, accepted)
         .unwrap();
     assert_eq!(
         store.apply_browser_answer(
@@ -320,7 +321,7 @@ fn a_fresh_answer_replaces_only_the_same_identity_without_extending_expiry() {
         Ok(BrowserAnswerWrite::Applied(vec![id.clone()])),
     );
     browse.id = id.clone();
-    browse.granted_at_ms = answered;
+    browse.granted_at_ms = delivered;
     let rows = store.live_rows(None, delivered).unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows.iter().find(|row| row.id == id), Some(&browse));

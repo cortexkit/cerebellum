@@ -29,17 +29,17 @@ pub(crate) enum BrowserAnswerWrite {
     /// The batch is already stored. Does not confer authority to use it:
     /// call sites must still revalidate against live permission before dispatch.
     AlreadyApplied,
-    /// The batch was durably written and published, replacing whatever it
-    /// replaced, but its timed deadline passed on the elapsed clock while the
-    /// write was in progress. Its rows can never authorize anything, so no
-    /// caller may report them as a live permission. Order later answers
-    /// against it exactly as against `Applied`: the write did happen.
+    /// The store saved the durable projection and published the batch, but the
+    /// timed deadline passed on the elapsed clock during the save. The batch
+    /// grants nothing, but still counts when checking whether a pending
+    /// request's observation changed.
     ExpiredDuringSave,
     NotApplied,
 }
 
 impl AgentGrants {
-    /// Ordering needs the stored grant row, even if it has expired.
+    /// Keep the exact stored row for replacement and replay checks, even when
+    /// its lease no longer supplies ordering evidence.
     pub(crate) fn browser_answer_row(
         &self,
         holder: &GrantHolder,
@@ -60,6 +60,21 @@ impl AgentGrants {
                     && self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
             })
             .cloned())
+    }
+
+    /// A live timed answer retains its original wall stamp separately from its
+    /// settlement label. Once its issuance ends, neither stamp orders a new
+    /// request, though the row still occupies its stored identity.
+    pub(crate) fn browser_answer_order_stamp(&self, row: &AgentGrant) -> Option<u64> {
+        if !self.temporary_here(row) {
+            return Some(row.granted_at_ms);
+        }
+        let mut state = lock(&self.state);
+        state.websites.refresh(self);
+        state
+            .websites
+            .issuance(row)
+            .map(|lease| lease.answer_stamp_ms)
     }
 
     /// Write every row in an answer or write none. Each row's terms (including
@@ -123,7 +138,8 @@ impl AgentGrants {
         now_ms: u64,
         deadline: Option<&WebsiteDeadline>,
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
-        if rows.iter().any(|row| row.granted_at_ms != raised_at_ms) {
+        let start = deadline.map_or(raised_at_ms, |deadline| deadline.granted_at_ms);
+        if rows.iter().any(|row| row.granted_at_ms != start) {
             return Ok(BrowserAnswerWrite::NotApplied);
         }
         self.publish_browser_answer(
@@ -152,6 +168,7 @@ impl AgentGrants {
         if deadline.is_none() && answered_at_ms > now_ms {
             return Ok(BrowserAnswerWrite::NotApplied);
         }
+        let granted_at_ms = deadline.map_or(answered_at_ms, |deadline| deadline.granted_at_ms);
         let Some((first, _)) = candidates.first() else {
             return Ok(BrowserAnswerWrite::NotApplied);
         };
@@ -166,9 +183,10 @@ impl AgentGrants {
                     // The wall expiry only labels the row: the lease's elapsed
                     // deadline is checked below, before and after the save.
                     || row.expires_at_ms.is_some_and(|expires| {
-                        answered_at_ms
-                            .checked_add(THIRTY_MINUTES_MS)
-                            .is_none_or(|max| expires > max)
+                        answered_at_ms.checked_add(THIRTY_MINUTES_MS).is_none()
+                            || !expires.checked_sub(granted_at_ms).is_some_and(|duration| {
+                                (1..=THIRTY_MINUTES_MS).contains(&duration)
+                            })
                     })
                     || candidates[..index]
                         .iter()
@@ -216,7 +234,7 @@ impl AgentGrants {
         let ids: Vec<_> = candidates
             .into_iter()
             .map(|(mut row, _)| {
-                row.granted_at_ms = answered_at_ms;
+                row.granted_at_ms = granted_at_ms;
                 upsert_row(&mut next, row)
             })
             .collect::<Result<_, _>>()?;

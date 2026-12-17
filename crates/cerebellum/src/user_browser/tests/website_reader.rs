@@ -394,7 +394,8 @@ async fn an_in_call_decline_records_that_nothing_was_applied() {
 #[tokio::test]
 async fn a_drained_answer_records_its_effect_once_across_replay() {
     const PORT: &str = "https://example.com:8443";
-    let timed = Some(T + 30 * MINUTE);
+    let settled_at = T + 2;
+    let timed = Some(settled_at + 30 * MINUTE);
     let cases = [
         (
             ORIGIN,
@@ -405,7 +406,7 @@ async fn a_drained_answer_records_its_effect_once_across_replay() {
                 WebsiteScope::Origin(ORIGIN.into()),
                 4,
                 &authorization::HazardClass::ALL,
-                T,
+                settled_at,
                 timed,
             ),
         ),
@@ -414,7 +415,7 @@ async fn a_drained_answer_records_its_effect_once_across_replay() {
             Full,
             PUBLIC,
             false,
-            applied(WebsiteScope::AllPublicSites, 3, &[], T, timed),
+            applied(WebsiteScope::AllPublicSites, 3, &[], settled_at, timed),
         ),
         (
             ORIGIN,
@@ -601,7 +602,7 @@ async fn public_browse_and_named_site_edit_remain_independent() {
             GrantSubject::AllSites,
             authorization::COMPOSE,
             "el_public_browse",
-            T,
+            T + 2,
         ),
         (
             edit,
@@ -1847,7 +1848,7 @@ async fn rollback_writer_browse_does_not_authorize_typing_but_mixed_public_edit_
         assert_eq!(granted.len(), 1, "{level:?} {choice}");
         assert_eq!(granted[0].max_level, max_level);
         assert_eq!(granted[0].subject, subject);
-        assert_eq!(granted[0].expires_at_ms, Some(T + 30 * MINUTE));
+        assert_eq!(granted[0].expires_at_ms, Some(T + 1 + 30 * MINUTE));
         if max_level == 4 {
             assert_eq!(granted[0].hazards, HazardClass::ALL);
         } else {
@@ -1952,13 +1953,9 @@ async fn same_service_detached_answer_keeps_only_the_time_left_on_the_card() {
         if delay == 29 {
             // A wall clock that stood still while the computer slept can't
             // show more than the elapsed minute that is left.
-            let expires = if wall_advances {
-                T + 30 * MINUTE
-            } else {
-                T + MINUTE
-            };
-            assert_eq!(rows(&store)[0].granted_at_ms, T);
-            assert_eq!(rows(&store)[0].expires_at_ms, Some(expires));
+            let settled_at = if wall_advances { T + 29 * MINUTE } else { T };
+            assert_eq!(rows(&store)[0].granted_at_ms, settled_at);
+            assert_eq!(rows(&store)[0].expires_at_ms, Some(settled_at + MINUTE));
             let (snapshot, _) = fixture.snapshot(1, &tab, "deny").await;
             assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
             assert_eq!(
@@ -2515,7 +2512,7 @@ async fn only_a_strictly_later_answer_in_the_same_walk_replaces_a_recovered_row(
         assert_eq!(row.max_level, expected, "{time} {second_walk} {duplicate}");
         assert_eq!(
             row.expires_at_ms,
-            (expected == 2).then_some(T + 1 + 30 * MINUTE)
+            (expected == 2).then_some(T + 2 + 30 * MINUTE)
         );
         assert_eq!(
             row.card_ref.as_deref(),
@@ -2616,7 +2613,7 @@ async fn a_held_edit_revalidates_the_replaced_row_ceiling_and_expiry_before_disp
         let current = rows(&store).pop().unwrap();
         assert_eq!(current.id, previous.id);
         assert_eq!(current.max_level, level.severity().tier);
-        assert_eq!(current.expires_at_ms, Some(T + 1 + 30 * MINUTE));
+        assert_eq!(current.expires_at_ms, Some(T + 2 + 30 * MINUTE));
         if pass_expiry {
             clock.advance_ms(30 * MINUTE);
             uptime.advance_ms(30 * MINUTE);
@@ -3215,7 +3212,7 @@ async fn a_timed_chrome_answer_ends_thirty_elapsed_minutes_after_it_was_accepted
             clock.advance_ms(settled_wall * MINUTE);
             drain(&fixture, vec![approved]).await;
             let [row] = rows(&store).try_into().unwrap();
-            assert_eq!(row.granted_at_ms, T + stamped * MINUTE, "{case}");
+            assert_eq!(row.granted_at_ms, T + settled_wall * MINUTE, "{case}");
             assert_eq!(row.expires_at_ms, Some(T + end_wall * MINUTE), "{case}");
             let Some(WebsiteEffect::Applied(effect)) = effect(&fixture, "el_timed") else {
                 panic!("{case}: no applied effect");

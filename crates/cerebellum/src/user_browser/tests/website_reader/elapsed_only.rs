@@ -77,6 +77,53 @@ async fn chrome_delayed_answer_uptime_capability_is_read_on_the_receiving_route(
 }
 
 #[tokio::test]
+async fn a_new_chrome_card_is_not_blocked_by_an_expired_timed_rows_receipt() {
+    let (store, wall, uptime) = elapsed_store();
+    let stamp = T + 120 * MINUTE;
+    wall.set_ms_for_test(stamp - MINUTE);
+    let first = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
+    let fixture = detach_offers(&store, &[first], None).await;
+    uptime.advance_ms(MINUTE);
+    let settlement = stamp - 60 * MINUTE;
+    wall.set_ms_for_test(settlement);
+    drain(
+        &fixture,
+        vec![accepted_at("el_timed", SITE, stamp, 2 * MINUTE)],
+    )
+    .await;
+    assert_eq!(rows(&store).len(), 1);
+    let receipt = fixture.planes.consent.raised("el_timed").unwrap();
+    assert!(receipt.applied);
+    uptime.advance_ms(30 * MINUTE);
+    assert!(rows(&store).is_empty());
+
+    // The new request observes the exact same row and receipt after its lease
+    // ended, even though its wall stamp and the receipt both look too recent.
+    wall.set_ms_for_test(settlement - MINUTE);
+    let fresh = saved_card("el_fresh", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
+    let fixture = detach_offers(&store, &[receipt, fresh], None).await;
+    wall.advance_ms(1);
+    uptime.advance_ms(1);
+    drain(
+        &fixture,
+        vec![accepted_at(
+            "el_fresh",
+            SITE,
+            store.now_ms(),
+            uptime.now_ms(),
+        )],
+    )
+    .await;
+    let current = rows(&store);
+    assert_eq!(
+        current.len(),
+        1,
+        "the fresh timed answer did not install a row"
+    );
+    assert_eq!(current[0].card_ref.as_deref(), Some("el_fresh"));
+}
+
+#[tokio::test]
 async fn a_chrome_lease_survives_large_wall_jumps_before_receipt_and_during_use() {
     let stamp = T + MINUTE;
     for (receipt_wall, use_wall) in [
@@ -97,11 +144,11 @@ async fn a_chrome_lease_survives_large_wall_jumps_before_receipt_and_during_use(
             clock.set_ms_for_test(receipt_wall);
             drain(&fixture, vec![approved]).await;
             let [row] = rows(&store).try_into().unwrap();
-            assert_eq!(row.granted_at_ms, stamp, "{case}");
-            let label = row.expires_at_ms.unwrap();
-            assert!(
-                label > stamp && label <= stamp + 30 * MINUTE,
-                "{case}: {label}"
+            assert_eq!(row.granted_at_ms, receipt_wall, "{case}");
+            assert_eq!(
+                row.expires_at_ms,
+                Some(receipt_wall + 29 * MINUTE),
+                "{case}"
             );
 
             let tab = fixture.claim(1).await;

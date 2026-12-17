@@ -329,6 +329,7 @@ impl Receipt {
 
 struct Observed {
     row: Option<AgentGrant>,
+    expired: bool,
     receipt: Option<Receipt>,
 }
 
@@ -484,11 +485,12 @@ fn admission<'a>(
     observation: Option<&Observation>,
 ) -> BrowserAnswerAdmission<'a> {
     use BrowserAnswerAdmission::{Insert, Replace, Unproven};
-    let before = observation.and_then(|observation| {
+    let unchanged = observation.and_then(|observation| {
         let prior = observation.identities.get(identity)?;
         (prior.row.as_ref() == row && prior.receipt.as_ref() == receipt)
-            .then_some(observation.before_request.wall_ms)
+            .then_some((observation.before_request.wall_ms, prior.expired))
     });
+    let before = unchanged.map(|(at, _)| at);
     if row.is_some_and(|row| row.card_ref.as_deref() == Some(&current.elicitation_id))
         || receipt.is_some_and(|receipt| receipt.id == current.elicitation_id)
     {
@@ -509,6 +511,13 @@ fn admission<'a>(
     let Some(answered_at) = answered_at else {
         return Unproven;
     };
+    // A request that observed this exact row already expired need not order
+    // itself by that row's answer stamp. Other receipts, including any that
+    // changed since the request, still need the same ordering proof.
+    let receipt = receipt.filter(|receipt| {
+        !(unchanged.is_some_and(|(_, expired)| expired)
+            && row.is_some_and(|row| row.card_ref.as_ref() == Some(&receipt.id)))
+    });
     let receipt_before = receipt.and_then(|receipt| {
         let at = receipt.answered_at.filter(|at| *at < answered_at)?;
         if before.is_some()
@@ -687,8 +696,18 @@ impl ConsentDesk {
         let receipts = Receipts::index(&registry);
         for identity in alternatives(subject, grant_ids, intent) {
             let row = exact_row(store, &identity)?;
+            let expired = row
+                .as_ref()
+                .is_some_and(|row| store.browser_answer_order_stamp(row).is_none());
             let receipt = receipts.latest(&identity).and_then(Receipt::of);
-            identities.insert(identity, Observed { row, receipt });
+            identities.insert(
+                identity,
+                Observed {
+                    row,
+                    expired,
+                    receipt,
+                },
+            );
         }
         let sequence = website.next;
         website.next = sequence.checked_add(1).ok_or("too many site requests")?;
@@ -819,12 +838,7 @@ impl ConsentDesk {
                 _ => return Ok(false),
             },
         };
-        let expiry = if selection.always {
-            None
-        } else {
-            start.checked_add(THIRTY_MINUTES_MS)
-        };
-        if !selection.always && expiry.is_none() {
+        if !selection.always && start.checked_add(THIRTY_MINUTES_MS).is_none() {
             return Ok(false);
         }
         let deadline = if selection.always {
@@ -841,9 +855,10 @@ impl ConsentDesk {
         };
         // The row shows the elapsed deadline as a wall time at settlement.
         // Only the elapsed deadline decides whether it is live.
-        let expiry = deadline
+        let expiry = deadline.as_ref().map(|deadline| deadline.wall_ms());
+        let granted_at_ms = deadline
             .as_ref()
-            .map_or(expiry, |deadline| Some(deadline.wall_ms()));
+            .map_or(start, |deadline| deadline.granted_at_ms);
         let previous = exact_row(store, &selection.identity)?;
         let mut registry = lock(&self.registry);
         if registry.get(&current.elicitation_id) != Some(&current) {
@@ -895,7 +910,7 @@ impl ConsentDesk {
                 .machine_uuid()
                 .ok_or("machine identity is unavailable")?
                 .into(),
-            granted_at_ms: start,
+            granted_at_ms,
             expires_at_ms: expiry,
             card_ref: Some(current.elicitation_id.clone()),
             max_level: selection.terms.severity.tier,

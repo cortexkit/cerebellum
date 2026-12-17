@@ -11,6 +11,7 @@ use crate::website_access::WebsiteAccessOffer::{self, Browse, Edit, Full};
 const FIRST: &str = "https://first.example.org";
 const SECOND: &str = "https://second.example.net";
 const STARTED: u64 = 101;
+const SETTLED: u64 = 102;
 const EXPIRES: u64 = STARTED + crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 
 struct Held;
@@ -204,7 +205,7 @@ fn applied(
         scopes,
         ceiling,
         hazards: hazards.iter().copied().collect(),
-        started_at_ms: STARTED,
+        started_at_ms: if expires.is_some() { SETTLED } else { STARTED },
         expires_no_later_than_ms: expires,
     }
 }
@@ -312,7 +313,7 @@ async fn the_saved_effect_names_only_the_installed_scope_and_terms() {
         card["lifecycle"]["website_effect"],
         json!({"outcome":"applied","target":"agent_profile",
             "scopes":[{"kind":"origin","value":FIRST}],
-            "ceiling":2,"hazards":[],"started_at_ms":STARTED,
+            "ceiling":2,"hazards":[],"started_at_ms":SETTLED,
             "expires_no_later_than_ms":EXPIRES})
     );
 }
@@ -487,7 +488,7 @@ async fn rollback_held_browse_uses_the_service_time_and_never_promotes_to_edit()
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].max_level, 2);
-    assert_eq!(rows[0].granted_at_ms, 101);
+    assert_eq!(rows[0].granted_at_ms, 100 + 29 * MINUTE);
     assert_eq!(rows[0].expires_at_ms, Some(1_800_101));
     authorization::with_standing_caller(Some(StandingCaller { holder: rows[0].holder.clone() }), async {
         let grants = fixture.planes.management.browser_grants();
@@ -629,9 +630,9 @@ async fn the_same_site_in_both_browsers_has_independent_answer_order() {
         .await;
     let rows = fixture.rows();
     assert_eq!(rows.len(), 2);
-    for (target, id, tier, at) in [
-        (BrowserTarget::UserBrowser, "chrome", 3, 105),
-        (BrowserTarget::AgentProfile, "agent", 2, 104),
+    for (target, id, tier) in [
+        (BrowserTarget::UserBrowser, "chrome", 3),
+        (BrowserTarget::AgentProfile, "agent", 2),
     ] {
         let row = rows
             .iter()
@@ -640,7 +641,7 @@ async fn the_same_site_in_both_browsers_has_independent_answer_order() {
         assert_eq!(row.subject, GrantSubject::Origin(FIRST.into()));
         assert_eq!(row.card_ref.as_deref(), Some(id));
         assert_eq!(row.max_level, tier);
-        assert_eq!(row.granted_at_ms, at);
+        assert_eq!(row.granted_at_ms, 110);
     }
 }
 
@@ -1052,7 +1053,7 @@ async fn a_timed_profile_answer_ends_thirty_elapsed_minutes_after_it_was_accepte
             fixture.clock.advance_ms(settled_wall * MINUTE);
             fixture.feed(vec![record]).await;
             let [row] = fixture.rows().try_into().unwrap();
-            assert_eq!(row.granted_at_ms, 100 + stamped * MINUTE, "{case}");
+            assert_eq!(row.granted_at_ms, 100 + settled_wall * MINUTE, "{case}");
             assert_eq!(row.expires_at_ms, Some(100 + end_wall * MINUTE), "{case}");
             let Some(WebsiteEffect::Applied(effect)) = fixture.effect("ahead") else {
                 panic!("{case}: no applied effect");

@@ -1539,7 +1539,7 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
     const SITE_ALWAYS: &str = "allow_origin_always";
     const PUBLIC_TEMP: &str = "allow_all_sites_30m";
     const PUBLIC_ALWAYS: &str = "allow_all_sites_always";
-    let expiry = Some(T + 30 * 60 * 1000);
+    let expiry = Some(T + 1 + 30 * 60 * 1000);
     let exact = || Some((GrantSubject::Origin(ORIGIN.into()), expiry));
     let public = Some((GrantSubject::AllSites, expiry));
     for (worker, offered, choice, expected) in [
@@ -1625,7 +1625,7 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
                     subject,
                     browser_target: Some(BrowserTarget::UserBrowser),
                     machine_uuid: "test-machine".into(),
-                    granted_at_ms: T,
+                    granted_at_ms: if timed_positive { T + 1 } else { T },
                     expires_at_ms,
                     card_ref: Some("el_card".into()),
                     max_level: 3,

@@ -124,11 +124,11 @@ fn large_wall_jumps_before_receipt_and_during_use_neither_shorten_nor_end_the_le
             .unwrap()
             .try_into()
             .unwrap();
-        // The label stays after the stamp and within 30 minutes of it.
-        let label = stored.expires_at_ms.unwrap();
-        assert!(
-            label > T && label <= T + THIRTY_MINUTES_MS,
-            "{case}: {label}"
+        assert_eq!(stored.granted_at_ms, before_receipt, "{case}");
+        assert_eq!(
+            stored.expires_at_ms,
+            Some(before_receipt + 28 * MINUTE),
+            "{case}"
         );
         let used = store.authorize(&holder(), demand()).expect(&case);
         wall.set_ms_for_test(during_use);

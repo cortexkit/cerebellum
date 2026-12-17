@@ -594,8 +594,9 @@ impl AgentGrants {
     ) -> Result<(), AgentGrantStoreError> {
         // Wall time never prunes this computer's temporary website rows. One
         // whose elapsed lease has ended grants nothing but stays in memory as
-        // ordering evidence until it is replaced or revoked, or the process
-        // ends. Every other row still ends at its wall expiry.
+        // the exact row for replacement and replay checks until it is replaced
+        // or revoked, or the process ends. Every other row still ends at its
+        // wall expiry.
         next.grants
             .retain(|row| self.temporary_here(row) || row.unexpired(now_ms));
         next.check()?;
@@ -629,8 +630,8 @@ impl AgentGrants {
     /// deadline also depends on the suspend-inclusive clock, which a file
     /// cannot carry. An older build reading the file checks only the wall
     /// clock, so a saved temporary row would let it grant that access again
-    /// within the thirty minutes. The rows stay in memory so later answers for
-    /// the same identity can tell which answer is newer. Rows of other
+    /// within the thirty minutes. The rows stay in memory so later answers can
+    /// check the exact row they are replacing. Rows of other
     /// computers are kept: they are inert here and belong to the computer
     /// that wrote them. If this computer's identity is unknown, no temporary
     /// website row can be shown to belong elsewhere. Write the file even when

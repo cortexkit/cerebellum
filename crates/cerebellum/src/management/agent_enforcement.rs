@@ -217,6 +217,7 @@ type ReceiptSlot = Mutex<Option<Receipt>>;
 
 struct ObservedSite {
     row: Option<AgentGrant>,
+    order_stamp: Option<u64>,
     receipt: Option<Receipt>,
     latest: Arc<ReceiptSlot>,
 }
@@ -326,10 +327,14 @@ impl ManagementPlane {
                         slot
                     });
                 let receipt = latest.lock().unwrap().clone();
+                let row = exact_row(store, holder, &site).map_err(|_| Ending::DeliveryFailed)?;
                 observed.insert(
                     site.clone(),
                     ObservedSite {
-                        row: exact_row(store, holder, &site).map_err(|_| Ending::DeliveryFailed)?,
+                        order_stamp: row
+                            .as_ref()
+                            .and_then(|row| store.browser_answer_order_stamp(row)),
+                        row,
                         receipt,
                         latest,
                     },
@@ -471,6 +476,9 @@ impl ManagementPlane {
         let Some(terms) = pending.terms(&current.subject, &current.grant_ids, choice) else {
             return BrowserGrantSettlement::UnrecognizedAnswer;
         };
+        // A legacy agent-browser Always offer is safe without a frozen site
+        // list: only the process that raised the offer has its registration.
+        // After a restart there is no registration, so the answer cannot grant.
         let (terms, start) = match (terms, answered_at) {
             (WebsiteAnswerTerms::Frozen(terms) | WebsiteAnswerTerms::Legacy(terms), Some(at)) => {
                 (terms, at)
@@ -482,12 +490,7 @@ impl ManagementPlane {
             }
             _ => return BrowserGrantSettlement::NotGranted,
         };
-        let expiry = if always {
-            None
-        } else {
-            start.checked_add(THIRTY_MINUTES_MS)
-        };
-        if !always && expiry.is_none() {
+        if !always && start.checked_add(THIRTY_MINUTES_MS).is_none() {
             return BrowserGrantSettlement::NotGranted;
         }
         let deadline = if always {
@@ -502,9 +505,10 @@ impl ManagementPlane {
         };
         // The rows show the elapsed deadline as a wall time at settlement.
         // Only the elapsed deadline decides whether they are live.
-        let expiry = deadline
+        let expiry = deadline.as_ref().map(|deadline| deadline.wall_ms());
+        let granted_at_ms = deadline
             .as_ref()
-            .map_or(expiry, |deadline| Some(deadline.wall_ms()));
+            .map_or(start, |deadline| deadline.granted_at_ms);
         let mut selected = Vec::new();
         for site in sites(pending, choice) {
             let Some(prior) = observed.sites.get(&site) else {
@@ -555,7 +559,7 @@ impl ManagementPlane {
                 subject: site.subject(),
                 browser_target: Some(BrowserTarget::AgentProfile),
                 machine_uuid: observed.machine.clone(),
-                granted_at_ms: start,
+                granted_at_ms,
                 expires_at_ms: expiry,
                 card_ref: Some(card_ref.into()),
                 max_level: terms.severity.tier,
@@ -590,8 +594,8 @@ impl ManagementPlane {
         {
             // A known but expired answer or a failed save grants nothing, but
             // neither can be ignored to let a competing card replay a write.
-            // A batch that expired during its save was written, so it orders
-            // later answers exactly as a granted one does.
+            // A batch that expired during its save was written, so pending
+            // offers must still account for the change.
             for (_, prior, _, _) in selected {
                 *prior.latest.lock().unwrap() = Some(Receipt {
                     card: card_ref.into(),
@@ -649,6 +653,13 @@ fn admission<'a>(
     let observed_unchanged = prior.row.as_ref() == row
         && prior.receipt.as_ref() == latest
         && before_request < answered_at;
+    let observed_expired = observed_unchanged && row.is_some() && prior.order_stamp.is_none();
+    // A request raised after this exact row expired does not inherit its wall
+    // stamp or its matching receipt's. Competing and already pending cards
+    // still have to prove their order against the receipt they found.
+    let latest = latest.filter(|receipt| {
+        !(observed_expired && row.is_some_and(|row| row.card_ref.as_ref() == Some(&receipt.card)))
+    });
     let feed_precedes = latest.is_some_and(|receipt| {
         receipt.answered_at.is_some_and(|at| {
             crate::cingulate_client::desk::agent_answer_precedes(
@@ -673,14 +684,16 @@ fn admission<'a>(
         };
     };
     let bound = if observed_unchanged {
-        before_request.max(row.granted_at_ms)
+        before_request.max(prior.order_stamp.unwrap_or(0))
     } else if let Some(receipt) =
         latest.filter(|receipt| feed_precedes && row.card_ref.as_ref() == Some(&receipt.card))
     {
-        receipt
-            .answered_at
-            .unwrap_or(u64::MAX)
-            .max(row.granted_at_ms)
+        let at = receipt.answered_at.unwrap_or(u64::MAX);
+        if row.expires_at_ms.is_some() {
+            at
+        } else {
+            at.max(row.granted_at_ms)
+        }
     } else {
         return Unproven;
     };

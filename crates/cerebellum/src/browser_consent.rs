@@ -634,7 +634,7 @@ mod tests {
     use super::*;
     use crate::agent_grants::{
         AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
-        BrowserTarget, GrantHolder, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
+        BrowserTarget, FilesystemAgentGrantStorage, GrantHolder, GrantSubject, LegacyGrantSource,
     };
     use crate::browser_standing_grants::ManualWallClock;
     use crate::cingulate_client::desk::FileRegistryStore;
@@ -644,9 +644,8 @@ mod tests {
     use cerebellum_core::health::HealthState;
     use subc_protocol::{BindIdentity, Flags, Priority, RouteTarget, PROTOCOL_VERSION};
 
-    #[derive(Default)]
     struct GrantStorage {
-        inner: InMemoryAgentGrantStorage,
+        inner: FilesystemAgentGrantStorage,
         writes: std::sync::atomic::AtomicUsize,
         /// Refuse every write while set.
         refuse: std::sync::atomic::AtomicBool,
@@ -709,7 +708,15 @@ mod tests {
             let service = ScriptedCingulate::new()
                 .accept_execution_reports()
                 .advertise_answer_uptime();
-            let grant_storage = Arc::new(GrantStorage::default());
+            let grant_storage = Arc::new(GrantStorage {
+                inner: FilesystemAgentGrantStorage::new(
+                    root.join(crate::agent_grants::AGENT_GRANT_STORE_FILE),
+                ),
+                writes: Default::default(),
+                refuse: Default::default(),
+                advance_on_save: Default::default(),
+                suspend_on_save: Default::default(),
+            });
             let clock = Arc::new(ManualWallClock::at(100));
             let uptime = crate::agent_grants::TestWebsiteClock::new();
             let mut planes = Planes::with_browser_config_journaling(
@@ -1332,9 +1339,9 @@ mod tests {
                         second
                     ]
                 );
-                assert!(live
-                    .iter()
-                    .all(|row| row.granted_at_ms == 100 && row.expires_at_ms == Some(1_800_100)));
+                let settled_at = 100 + 29 * 60_000;
+                assert!(live.iter().all(|row| row.granted_at_ms == settled_at
+                    && row.expires_at_ms == Some(settled_at + 30 * 60_000)));
                 assert_eq!(durable.map(|state| state.grants), Some(Vec::new()));
             }
         }
