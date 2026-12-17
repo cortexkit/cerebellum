@@ -1,0 +1,21 @@
+{
+  "format_version": 3,
+  "cuts": {
+    "cccccccccccccccccccccccccccccccc": {
+      "step": "aborted",
+      "refs": null,
+      "payloads": {},
+      "replies": {
+        "agent_data.import": {
+          "request": {"cutId":"cccccccccccccccccccccccccccccccc","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+          "reply": {"items":[{"sessionRef":"332c5269fdbd3ce4f1afd1f96ccc4cc5","endOffset":54,"digest":"ea35f8de222d7eba8a2a443009694dfbb4abc3bd54b0ba60a67e26ef16af8f38"}]}
+        },
+        "agent_data.abort": {
+          "request": {"cutId":"cccccccccccccccccccccccccccccccc","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+          "reply": {}
+        }
+      }
+    }
+  },
+  "activated": {}
+}

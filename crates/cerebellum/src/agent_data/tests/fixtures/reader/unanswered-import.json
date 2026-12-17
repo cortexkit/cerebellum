@@ -1,0 +1,18 @@
+{
+  "format_version": 3,
+  "cuts": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "step": "imported",
+      "refs": [{"ref_kind":"agent","ref":"agent-x"}],
+      "payloads": {"agent-x":{"v":1,"agent_id":"agent-x","sources":["desktop_app"]}},
+      "replies": {
+        "agent_data.import": {
+          "request": {"cutId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+          "reply": {"items":[{"sessionRef":"283f99f2e03607d7dfd9b0100dd64601","endOffset":54,"digest":"ea35f8de222d7eba8a2a443009694dfbb4abc3bd54b0ba60a67e26ef16af8f38"}]}
+        }
+      },
+      "stage": {"proof":"55866a70216f9aed5ed3a5272c9f5201fcf39e2f3d1114848dfcb282ffd0fc8f"}
+    }
+  },
+  "activated": {}
+}

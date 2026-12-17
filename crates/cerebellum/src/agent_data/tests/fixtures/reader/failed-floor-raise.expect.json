@@ -1,0 +1,5 @@
+{
+  "floor": "{\"version\":1,\"floors\":{\"agent-data-cuts\":3",
+  "requests": [{"method":"agent_data.describe","params":{},"error":"unavailable"}],
+  "queries": [{"fonso":"agent-x","session":"probe","answer":{"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]}}]
+}

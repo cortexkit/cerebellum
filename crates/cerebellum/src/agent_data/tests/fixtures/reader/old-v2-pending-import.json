@@ -1,0 +1,17 @@
+{
+  "format_version": 2,
+  "cuts": {
+    "ffffffffffffffffffffffffffffffff": {
+      "step": "imported",
+      "refs": [{"ref_kind":"agent","ref":"agent-x"}],
+      "payloads": {"agent-x":{"v":1,"agent_id":"agent-x","sources":[]}},
+      "replies": {
+        "agent_data.import": {
+          "request": {"cutId":"ffffffffffffffffffffffffffffffff","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+          "reply": {"items":[]}
+        }
+      }
+    }
+  },
+  "last": {"agent-x":[]}
+}

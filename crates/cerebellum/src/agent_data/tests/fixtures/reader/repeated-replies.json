@@ -1,0 +1,16 @@
+{
+  "format_version": 1,
+  "cuts": {
+    "dddddddddddddddddddddddddddddddd": {
+      "step": "aborted",
+      "refs": [{"ref_kind":"agent","ref":"agent-x"}],
+      "payloads": {"agent-x":{"v":1,"agent_id":"agent-x","sources":["desktop_app"]}},
+      "replies": {
+        "agent_data.abort": {
+          "request": {"cutId":"dddddddddddddddddddddddddddddddd","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+          "reply": {}
+        }
+      }
+    }
+  }
+}

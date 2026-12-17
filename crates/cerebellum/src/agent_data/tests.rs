@@ -9,6 +9,7 @@ use subc_protocol::{FrameType, Principal, RouteTarget};
 
 mod archive;
 mod carried_streams;
+mod fixture_replay;
 mod floor;
 mod schema;
 mod serve;
