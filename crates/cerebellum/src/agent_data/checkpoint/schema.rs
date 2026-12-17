@@ -78,6 +78,26 @@ pub(in crate::agent_data) fn decode(bytes: &[u8]) -> Result<Document, ErrorBody>
     Ok(document)
 }
 
+/// Prepare the writer's in-memory view of legacy parked cuts. Check ref
+/// coverage, payload ownership and the saved request before marking any cut
+/// as already applied. Nothing here changes the document's disk version.
+#[allow(dead_code)]
+pub(in crate::agent_data) fn convert_legacy_stages(
+    document: &mut Document,
+) -> Result<(), ErrorBody> {
+    if !document.is_version_3() {
+        check_document(document, document.format_version)?;
+        for cut in document
+            .cuts
+            .values_mut()
+            .filter(|cut| cut.step == Step::Imported)
+        {
+            cut.stage = Some(Stage::LegacyApplied(true));
+        }
+    }
+    Ok(())
+}
+
 /// Checks which members are present and which are `null`, which a typed
 /// decode cannot tell apart from absent values, and that no label set
 /// repeats a category, which a decoded set would silently merge.

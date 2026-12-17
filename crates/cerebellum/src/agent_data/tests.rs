@@ -43,9 +43,9 @@ pub(crate) fn without_agent_data(current: &Value) -> Value {
     previous
 }
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../target/scratch/agent-data-{}-{}",

@@ -12,6 +12,13 @@
 
 pub(super) mod schema;
 
+// The reader never calls these helpers. The writer will wire admission,
+// migration and replacement together with its stop and recovery handling.
+#[allow(dead_code)]
+pub(super) mod admission;
+#[allow(dead_code)]
+pub(super) mod replacement;
+
 use super::*;
 use crate::private_content::{sync_directory, write_atomically, Activated};
 use cerebellum_ability::package::parse_json_with_unique_members;
@@ -112,6 +119,14 @@ impl Document {
     /// The labels activated moves made effective here; none before version 3.
     pub(super) fn activated_view(&self) -> Activated {
         self.activated.clone().unwrap_or_default()
+    }
+
+    /// Begin a version 3 candidate after converting any parked legacy cuts.
+    /// The caller still has to admit and commit this candidate.
+    #[allow(dead_code)]
+    pub(super) fn upgrade_to_v3(&mut self) {
+        self.format_version = VERSION_3;
+        self.activated.get_or_insert_with(BTreeMap::new);
     }
 }
 
