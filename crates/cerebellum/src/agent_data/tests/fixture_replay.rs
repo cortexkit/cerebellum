@@ -31,6 +31,8 @@ enum ExpectedRequest {
         method: String,
         params: Value,
         error: String,
+        #[serde(default)]
+        message: Option<String>,
     },
 }
 
@@ -128,17 +130,25 @@ async fn replay(directory: &Path, stem: &str) {
 
     check_queries(&planes, &expect.queries, stem, "at startup").await;
     for (index, request) in expect.requests.into_iter().enumerate() {
-        let (method, params, frame_type, member, expected) = match request {
+        let (method, params, frame_type, member, expected, message) = match request {
             ExpectedRequest::Success {
                 method,
                 params,
                 result,
-            } => (method, params, FrameType::Response, "result", result),
+            } => (method, params, FrameType::Response, "result", result, None),
             ExpectedRequest::Refusal {
                 method,
                 params,
                 error,
-            } => (method, params, FrameType::Error, "code", Value::from(error)),
+                message,
+            } => (
+                method,
+                params,
+                FrameType::Error,
+                "code",
+                Value::from(error),
+                message,
+            ),
         };
         let (actual_type, body) = wire(
             &planes,
@@ -152,6 +162,13 @@ async fn replay(directory: &Path, stem: &str) {
             Some(&expected),
             "{stem}[{index}] {method}: {body}"
         );
+        if let Some(message) = message.as_deref() {
+            assert_eq!(
+                body["message"].as_str(),
+                Some(message),
+                "{stem}[{index}] {method}: {body}"
+            );
+        }
     }
     check_queries(&planes, &expect.queries, stem, "after requests").await;
     assert_eq!(file_bytes(&cuts), image, "{stem}: checkpoint changed");

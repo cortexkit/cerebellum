@@ -7,9 +7,9 @@
 //! its document, and never writes it to the label file.
 //!
 //! The agent-data participant replaces the copy while it holds its
-//! checkpoint lock: at startup and on every request, after reading the
-//! checkpoint. A checkpoint it cannot read replaces it with `None`, and
-//! every query then answers marked until a later read succeeds.
+//! checkpoint lock: at startup, on agent-data requests, and when a privacy
+//! query retries a failed read. A checkpoint it cannot read leaves `None`,
+//! and every query then answers marked until a later read succeeds.
 //!
 //! Answers and move snapshots combine the two permanent sets, so an
 //! activated `Unattributed` closes a query exactly as a stored one does.
@@ -24,6 +24,10 @@ impl PrivateContent {
     /// be read, so no query may clear a session.
     pub(crate) fn publish_activated(&self, view: Option<Activated>) {
         self.state.lock().unwrap().activated = view;
+    }
+
+    pub(crate) fn activated_view_unavailable(&self) -> bool {
+        self.state.lock().unwrap().activated.is_none()
     }
 }
 

@@ -72,6 +72,7 @@ pub(crate) struct Participant {
     /// Whether the checkpoint directory has been synced since this process
     /// started. Until it has, no request trusts what the directory holds.
     directory_synced: Arc<std::sync::atomic::AtomicBool>,
+    last_view_retry: Mutex<Option<tokio::time::Instant>>,
 }
 
 pub(crate) fn error(code: RefusalCode, message: impl Into<String>) -> ErrorBody {
@@ -129,6 +130,7 @@ impl Participant {
             door: Mutex::new(None),
             waiting: Mutex::new(waiting::Source::Isolated),
             directory_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_view_retry: Mutex::new(None),
         }
     }
 

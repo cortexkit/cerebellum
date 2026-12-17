@@ -626,6 +626,17 @@ fn rejected_records() -> Vec<(&'static str, Vec<u8>)> {
         .into_iter()
         .map(|(name, value)| (name, bytes(&value)))
         .collect();
+    cases.extend([
+        ("empty checkpoint", Vec::new()),
+        (
+            "truncated version 2 checkpoint",
+            br#"{"format_version":2,"cuts":{}"#.to_vec(),
+        ),
+        (
+            "truncated version 3 checkpoint",
+            br#"{"format_version":3,"cuts":{},"activated":{}"#.to_vec(),
+        ),
+    ]);
     // Duplicate members, which a decoded JSON value would collapse.
     let cut = String::from_utf8(bytes(&imported())).unwrap();
     cases.push((

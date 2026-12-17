@@ -133,6 +133,22 @@ fn refused_pairs() -> Vec<(Case, String)> {
             floor_refused("not a floor file"),
         ),
         (
+            (
+                "fractional floor number",
+                Some(V2),
+                Some(br#"{"version":1,"floors":{"agent-data-cuts":3.0}}"#.to_vec()),
+            ),
+            floor_refused("not a floor file"),
+        ),
+        (
+            (
+                "negative floor number",
+                Some(V2),
+                Some(br#"{"version":1,"floors":{"agent-data-cuts":-1}}"#.to_vec()),
+            ),
+            floor_refused("not a floor file"),
+        ),
+        (
             ("version 3 without a floor file", Some(V3), None),
             unnamed.clone(),
         ),
@@ -264,6 +280,76 @@ async fn an_untrusted_floor_answers_unavailable_to_every_op_and_changes_nothing(
         );
         assert_eq!(answer_for(&planes, AGENT), closed_answer(), "{}", case.0);
     }
+    assert!(door.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_checkpoint_or_floor_directory_is_not_treated_as_missing() {
+    let door = Arc::new(FakeDoor::default());
+    for leaf in ["cuts.json", FORMAT_FLOOR_FILE] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("cuts.json");
+        let directory = scratch.0.join(leaf);
+        std::fs::create_dir(&directory).unwrap();
+        if leaf == FORMAT_FLOOR_FILE {
+            std::fs::write(&path, V2).unwrap();
+        }
+        let planes = durable(&door, &path);
+        let (ty, e) = wire(
+            &planes,
+            facts("entorhinal"),
+            json!({"method":"agent_data.describe","params":{}}),
+        )
+        .await;
+        assert_eq!(ty, FrameType::Error, "{leaf}: {e}");
+        assert_eq!(e["code"], "unavailable", "{leaf}");
+        let message = e["message"].as_str().unwrap();
+        // Windows refuses opening the directory as a regular file; Unix
+        // opens it but refuses reading its contents as a file.
+        let kind = if cfg!(windows) {
+            "PermissionDenied"
+        } else {
+            "IsADirectory"
+        };
+        if leaf == FORMAT_FLOOR_FILE {
+            assert_eq!(
+                message,
+                unavailable(format!("checkpoint format floor unreadable: {kind}")).message
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), V2);
+        } else {
+            assert!(message.contains(kind), "{leaf}: {e}");
+        }
+        assert_eq!(answer_for(&planes, AGENT), closed_answer(), "{leaf}");
+        assert!(entries(&directory).is_empty());
+    }
+    assert!(door.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_oversize_checkpoint_is_refused_even_when_its_json_is_valid() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    // Pad valid JSON so that the size check, not the decoder, must refuse it.
+    let mut bytes = V2.to_vec();
+    bytes.resize(16 * 1024 * 1024 + 1, b' ');
+    std::fs::write(&path, &bytes).unwrap();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable(&door, &path);
+    let (ty, e) = wire(
+        &planes,
+        facts("entorhinal"),
+        json!({"method":"agent_data.describe","params":{}}),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{e}");
+    assert_eq!(e["code"], "unavailable");
+    assert_eq!(
+        e["message"],
+        unavailable("checkpoint file exceeds size limit").message
+    );
+    assert_eq!(answer_for(&planes, AGENT), closed_answer());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert!(door.calls.lock().unwrap().is_empty());
 }
 

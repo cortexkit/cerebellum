@@ -438,6 +438,69 @@ async fn an_activated_unattributed_label_closes_a_query_with_a_concrete_hit() {
     assert!(door.calls.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn privacy_query_recovers_the_view_after_a_failed_startup_read() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    std::fs::write(scratch.0.join(FORMAT_FLOOR_FILE), FLOOR_3).unwrap();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable(&door, &Arc::new(Settled::default()), &path);
+    let health = || {
+        json!(crate::control::health_report(
+            &planes.health,
+            &planes.routes,
+            Some(&planes),
+        ))["metrics"]["privateContentStore"]
+            .clone()
+    };
+    let stamp = head_stamp("recover-view", AGENT);
+    planes.routes.insert(2, 1, bind_tool_scope(&stamp));
+
+    assert_eq!(answer_for(&planes, AGENT), closed_answer());
+    assert_eq!(health(), "activated_view_unavailable");
+    materialize(&scratch, &record(3));
+
+    assert_eq!(
+        query_scopes(&planes, &stamp, None).await,
+        json!({"private_content":true,"sources":["desktop_app"]}),
+    );
+    assert_eq!(health(), "loaded");
+    assert_eq!(
+        answer_for(&planes, OTHER),
+        json!({"private_content":false,"sources":[]}),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_privacy_retry_does_not_reread_for_thirty_seconds() {
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("cuts.json");
+    std::fs::write(scratch.0.join(FORMAT_FLOOR_FILE), FLOOR_3).unwrap();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable(&door, &Arc::new(Settled::default()), &path);
+    let stamp = head_stamp("retry-view", AGENT);
+    planes.routes.insert(2, 1, bind_tool_scope(&stamp));
+
+    // The first privacy retry still finds the checkpoint missing.
+    assert_eq!(query_scopes(&planes, &stamp, None).await, closed_answer());
+    assert_eq!(
+        planes.private_content.health(),
+        "activated_view_unavailable"
+    );
+
+    // If a second query reads the repaired file early, its answer changes.
+    materialize(&scratch, &record(3));
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert_eq!(query_scopes(&planes, &stamp, None).await, closed_answer());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        query_scopes(&planes, &stamp, None).await,
+        json!({"private_content":true,"sources":["desktop_app"]}),
+    );
+}
+
 /// Startup reads the activated labels from the checkpoint, writes nothing
 /// there, and the label file never stores them.
 #[tokio::test]
