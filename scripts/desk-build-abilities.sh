@@ -125,12 +125,75 @@ print_desk_commands() {
   printf '\nFinally, delete the desk driver and helpers:\n  rm -rf -- %q\n' "$desk_dir"
 }
 
+# Exercise the real ordering with empty files, no compiler or signing identity.
+# The image checker has its own native tests; here it can fail at each boundary.
+check_signing_order() (
+  local root="$1/order" installed="$1/installed" stage expected rc
+  local destination="$1/order-home/ck-desk/abilities-12345678"
+  export HOME="$1/order-home" CHECK_LOG="$1/signing-order" REFUSE_CHECK
+  mkdir -p "$root/scripts/release" "$HOME" "$installed"
+  uname() { if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi; }
+  cargo() {
+    local dir=target/desk-abilities/aarch64-apple-darwin/debug
+    mkdir -p "$dir/examples"
+    case "$*" in
+      *--example*) : >"$dir/examples/macos_abilities_desk_check" ;;
+      *--bin*) : >"$dir/${!#}" ;;
+      *) return 2 ;;
+    esac
+  }
+  codesign() {
+    local binary="${!#}"
+    [ -f "$binary" ] || return 2
+    printf 'sign %s\n' "${binary##*/}" >>"$CHECK_LOG"
+  }
+  cat >"$root/scripts/release/check-helper-image.sh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+stage=signed
+if [ "$1" = --unsigned ]; then stage=unsigned; shift; fi
+[ "$#" -eq 2 ] && [ -f "$1" ] && [ "${1##*/}" = "ck-cerebellum-$2" ] || exit 2
+printf '%s %s\n' "$stage" "$2" >>"$CHECK_LOG"
+[ "$REFUSE_CHECK" != "$stage $2" ]
+SH
+  chmod +x "$root/scripts/release/check-helper-image.sh"
+  # Put the successful control last. None of the earlier cases may create
+  # the output directory, even if both signatures were already checked.
+  for stage in 'unsigned pim' 'unsigned fda' 'signed pim' 'signed fda' 'accept'; do
+    REFUSE_CHECK="$stage"
+    : >"$CHECK_LOG"
+    set +e
+    (set -e; build_sign_place "$root" "$installed" 12345678) >/dev/null
+    rc=$?
+    set -e
+    expected='unsigned pim'
+    if [ "$stage" != 'unsigned pim' ]; then expected+=$'\nunsigned fda'; fi
+    if [[ "$stage" != unsigned* ]]; then
+      expected+=$'\nsign macos_abilities_desk_check\nsign ck-cerebellum-pim\nsign ck-cerebellum-fda\nsigned pim'
+      if [ "$stage" != 'signed pim' ]; then expected+=$'\nsigned fda'; fi
+    fi
+    if [ "$(<"$CHECK_LOG")" != "$expected" ]; then
+      printf 'not ok - incorrect order at %s:\n' "$stage" >&2
+      cat "$CHECK_LOG" >&2
+      return 1
+    fi
+    if [ "$stage" = accept ]; then
+      [ "$rc" -eq 0 ] && [ -f "$destination/macos_abilities_desk_check" ] &&
+        [ -f "$destination/ck-cerebellum-pim" ] && [ -f "$destination/ck-cerebellum-fda" ] || return 1
+    else
+      [ "$rc" -eq 1 ] && [ ! -e "$destination" ] || return 1
+    fi
+    printf 'ok - desk signing order: %s\n' "$stage"
+  done
+)
+
 desk_build_self_test() (
   local scratch_root scratch test_repo installed reached head binary
   mkdir -p "$1/target/scratch"
   scratch_root="$(cd -P -- "$1/target/scratch" && pwd -P)"
   scratch="$(mktemp -d "$scratch_root/desk-build-abilities.XXXXXXXX")"
   trap 'fail_closed_exit rm -rf -- "$scratch"' EXIT
+  check_signing_order "$scratch"
   test_repo="$scratch/checkout"
   installed="$scratch/installed module"
   reached="$scratch/build-called"
