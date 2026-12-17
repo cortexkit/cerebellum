@@ -105,6 +105,7 @@ fn closed_reasons() -> BTreeSet<&'static str> {
         ReachEmpty,
         ReachMixed,
         CommandNotActing,
+        BindingDuplicate,
         SchemaKeyword,
         SchemaType,
         SchemaItemsMissing,
@@ -166,6 +167,7 @@ fn package_samples_match_their_records_and_cover_the_closed_reason_set() {
     let review_only = BTreeSet::from([
         PackageReason::ReachMixed.as_str(),
         PackageReason::CommandNotActing.as_str(),
+        PackageReason::BindingDuplicate.as_str(),
     ]);
     let closed = &closed_reasons() - &review_only;
     assert_eq!(

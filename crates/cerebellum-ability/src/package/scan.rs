@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt::Write};
+use std::{collections::HashSet, fmt::Write, ops::Range};
 
 use super::{invalid, push_member, PackageError, PackageReason, PackageReason::*};
 
@@ -6,6 +6,18 @@ use super::{invalid, push_member, PackageError, PackageReason, PackageReason::*}
 pub(crate) enum Mode {
     AbilityManifest,
     UniqueMembers,
+    UniqueTopLevel,
+    Inspect,
+}
+
+impl Mode {
+    fn checks_duplicates(self, depth: usize) -> bool {
+        match self {
+            Self::AbilityManifest | Self::UniqueMembers => true,
+            Self::UniqueTopLevel => depth == 1,
+            Self::Inspect => false,
+        }
+    }
 }
 
 /// Inspect decoded member names and, for ability manifests, original number spellings.
@@ -22,18 +34,12 @@ pub(crate) fn check(bytes: &[u8], mode: Mode) -> Result<(), PackageError> {
     })
 }
 
-pub(super) fn check_with_path(
+pub(crate) fn check_with_path(
     bytes: &[u8],
     mode: Mode,
 ) -> Result<(), (PackageReason, Vec<Segment>)> {
-    let mut scanner = Scanner {
-        bytes,
-        mode,
-        pos: 0,
-        path: Vec::new(),
-        frames: Vec::new(),
-    };
-    scanner.scan().map_err(|reason| {
+    let mut scanner = Scanner::new(bytes, mode);
+    scanner.scan(None).map_err(|reason| {
         // Syntax errors have always pointed at the document root.
         let path = if reason == ManifestNotJson {
             Vec::new()
@@ -44,6 +50,15 @@ pub(super) fn check_with_path(
     })
 }
 
+pub(crate) fn inspect(
+    bytes: &[u8],
+    mut member: impl FnMut(&[Segment], Range<usize>),
+) -> Result<(), PackageReason> {
+    Scanner::new(bytes, Mode::Inspect).scan(Some(&mut member))
+}
+
+type Visitor<'a> = dyn FnMut(&[Segment], Range<usize>) + 'a;
+
 struct Scanner<'a> {
     bytes: &'a [u8],
     mode: Mode,
@@ -52,7 +67,7 @@ struct Scanner<'a> {
     frames: Vec<Frame>,
 }
 
-pub(super) enum Segment {
+pub(crate) enum Segment {
     Key(String),
     Index(usize),
 }
@@ -72,22 +87,45 @@ enum Next {
     AfterValue,
 }
 
-impl Scanner<'_> {
-    fn scan(&mut self) -> Result<(), PackageReason> {
+impl<'a> Scanner<'a> {
+    fn new(bytes: &'a [u8], mode: Mode) -> Self {
+        Self {
+            bytes,
+            mode,
+            pos: 0,
+            path: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
+    fn scan(&mut self, mut visit: Option<&mut Visitor<'_>>) -> Result<(), PackageReason> {
         use Next::*;
 
         // Keep container state off the call stack. Retain the path as segments
         // so successful scans do not repeatedly copy enclosing member names.
         let mut next = Value;
+        let mut starts = Vec::new();
         loop {
             // Don't scan deeper than serde_json can parse in catalog manifests,
             // which can be much larger than an ability manifest.
-            if matches!(self.mode, Mode::UniqueMembers) && self.frames.len() >= 128 {
+            if !matches!(self.mode, Mode::AbilityManifest) && self.frames.len() >= 128 {
                 return Err(ManifestNotJson);
+            }
+            // Observe the token before skipping trailing separator whitespace.
+            if matches!(next, AfterValue) {
+                if let Some(visit) = visit.as_deref_mut() {
+                    let start = starts.pop().expect("visited value has a start");
+                    visit(&self.path, start..self.pos);
+                }
             }
             self.skip_while(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t'));
             next = match next {
-                Value => self.value()?,
+                Value => {
+                    if visit.is_some() {
+                        starts.push(self.pos);
+                    }
+                    self.value()?
+                }
                 FirstMember if self.consume(b'}') => {
                     self.frames.pop();
                     AfterValue
@@ -98,10 +136,11 @@ impl Scanner<'_> {
                 }
                 FirstMember | Member => {
                     let name = self.string()?;
+                    let check_duplicate = self.mode.checks_duplicates(self.frames.len());
                     let Some(Frame::Object(seen)) = self.frames.last_mut() else {
                         unreachable!()
                     };
-                    let fresh = seen.insert(name.clone());
+                    let fresh = !check_duplicate || seen.insert(name.clone());
                     self.path.push(Segment::Key(name));
                     self.skip_while(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t'));
                     self.require(b':')?;
@@ -202,7 +241,7 @@ impl Scanner<'_> {
             }
             self.digits()?;
         }
-        if matches!(self.mode, Mode::UniqueMembers) {
+        if !matches!(self.mode, Mode::AbilityManifest) {
             return Ok(());
         }
         if fraction || exponent || (negative && magnitude == b"0") {

@@ -10,10 +10,7 @@ use super::{load_bytes, load_dir, parse_builtin, refused, TestDir};
 use crate::{
     app_command::AppCommand,
     canonical::canonical_json_bytes,
-    package::{
-        review_manifest, valid_namespace, PackageReason, ReviewedManifest, BUILTIN_NAMES,
-        RESERVED_NAMES,
-    },
+    package::{review_manifest, valid_namespace, PackageReason, ReviewedManifest, BUILTIN_NAMES},
 };
 
 const PRIVATE_MARKER: &str = "corpus-private-marker";
@@ -21,6 +18,7 @@ const PRIVATE_MARKER: &str = "corpus-private-marker";
 mod drafts;
 mod inventory;
 mod joins;
+mod v2;
 
 fn corpus() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/app-commands-v1")
@@ -34,7 +32,7 @@ fn read_json(path: &Path) -> Value {
 #[test]
 fn registry_vector_matches_canonical_production_metadata() {
     let spec = AppCommand::MailCreateDraft.spec();
-    let mut reserved_names: Vec<_> = BUILTIN_NAMES.into_iter().chain(RESERVED_NAMES).collect();
+    let mut reserved_names = BUILTIN_NAMES;
     reserved_names.sort_unstable();
     let registry = json!({
         "version": 1,
@@ -165,7 +163,19 @@ fn manifest_vectors_match_review_and_keep_loaders_closed() {
         let path = corpus().join(case);
         let raw = fs::read(path.join("input.json")).unwrap();
         let catalog = read_json(&path.join("ck.json"));
-        let expected = read_json(&path.join("expected.json"));
+        let mut expected = read_json(&path.join("expected.json"));
+        // V2 permits two entries, so the duplicate now reaches the binding check.
+        if case == "invalid-manifest-duplicate-list" {
+            assert_eq!(
+                expected,
+                json!({
+                    "kind": "manifest", "field": "/reach/app_commands", "reason": "count_out_of_range"
+                })
+            );
+            expected = json!({
+                "kind": "manifest", "field": "/reach/app_commands/1/command", "reason": "binding_duplicate"
+            });
+        }
         check_manifest_pair(case, &raw, &catalog);
         check_catalog_example(case, &catalog);
         match review_manifest(&raw) {

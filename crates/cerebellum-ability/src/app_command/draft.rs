@@ -2,9 +2,9 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::package::{contains_control, scan, PackageReason};
+use crate::package::contains_control;
 
-use super::{DraftError, DraftReason, DraftReason::*};
+use super::{raw::unique_all_levels, DraftError, DraftReason, DraftReason::*};
 
 #[cfg(test)]
 mod tests;
@@ -13,16 +13,21 @@ const MAX_RAW_BYTES: usize = 512 * 1024;
 const MAX_RECIPIENTS: usize = 50;
 const MAX_SUBJECT_SCALARS: usize = 200;
 const MAX_BODY_BYTES: usize = 65_536;
-const MEMBERS: [&str; 3] = ["to", "subject", "body"];
+const REQUIRED_MEMBERS: [&str; 3] = ["to", "subject", "body"];
 
 /// Checked draft content, preserved as decoded from the request.
 pub struct MailDraft {
+    from: Option<String>,
     to: Vec<String>,
     subject: String,
     body: String,
 }
 
 impl MailDraft {
+    pub fn from(&self) -> Option<&str> {
+        self.from.as_deref()
+    }
+
     pub fn to(&self) -> &[String] {
         &self.to
     }
@@ -40,20 +45,19 @@ pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, DraftError> {
     if raw.len() > MAX_RAW_BYTES {
         return Err(refuse("", TooLarge));
     }
-    scan::check(raw, scan::Mode::UniqueMembers).map_err(|error| {
-        // The scanner's pointer can include member names from the request.
-        let reason = match error.reason {
-            PackageReason::DuplicateMember => DuplicateMember,
-            _ => NotJson,
-        };
-        refuse("", reason)
-    })?;
+    unique_all_levels(raw)?;
     let value: Value = serde_json::from_slice(raw).map_err(|_| refuse("", NotJson))?;
     let object = value.as_object().ok_or_else(|| refuse("", WrongType))?;
-    if object.keys().any(|key| !MEMBERS.contains(&key.as_str())) {
+    if object
+        .keys()
+        .any(|key| key != "from" && !REQUIRED_MEMBERS.contains(&key.as_str()))
+    {
         return Err(refuse("", MemberUnknown));
     }
-    if object.len() != MEMBERS.len() {
+    if REQUIRED_MEMBERS
+        .iter()
+        .any(|key| !object.contains_key(*key))
+    {
         return Err(refuse("", MemberMissing));
     }
     let to = object["to"]
@@ -74,6 +78,10 @@ pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, DraftError> {
     let body = object["body"]
         .as_str()
         .ok_or_else(|| refuse("/body", WrongType))?;
+    let from = object
+        .get("from")
+        .map(|value| value.as_str().ok_or_else(|| refuse("/from", WrongType)))
+        .transpose()?;
 
     if !(1..=MAX_RECIPIENTS).contains(&to.len()) {
         return Err(refuse("/to", CountOutOfRange));
@@ -91,14 +99,19 @@ pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, DraftError> {
     }
     check_text(subject, TextField::Subject)?;
     check_text(body, TextField::Body)?;
+    if from.is_some_and(|address| address_parts(address).is_none()) {
+        return Err(refuse("/from", FromInvalid));
+    }
     Ok(MailDraft {
+        from: from.map(str::to_owned),
         to: addresses,
         subject: subject.to_owned(),
         body: body.to_owned(),
     })
 }
 
-fn address_parts(address: &str) -> Option<(&str, &str)> {
+/// Split a bare address only if it matches the command decoder's grammar.
+pub fn address_parts(address: &str) -> Option<(&str, &str)> {
     if address.len() > 254 {
         return None;
     }
@@ -110,7 +123,22 @@ fn address_parts(address: &str) -> Option<(&str, &str)> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
         });
-    let valid_domain = domain.contains('.')
+    (valid_local && valid_domain(domain)).then_some((local, domain))
+}
+
+/// Whether two eligible addresses have the same local part and ASCII-folded domain.
+pub fn address_eq(first: &str, second: &str) -> bool {
+    match (address_parts(first), address_parts(second)) {
+        (Some((left, left_domain)), Some((right, right_domain))) => {
+            left == right && left_domain.eq_ignore_ascii_case(right_domain)
+        }
+        _ => false,
+    }
+}
+
+/// Check the domain grammar used for bare addresses and recipient domain scopes.
+pub fn valid_domain(domain: &str) -> bool {
+    domain.contains('.')
         && domain.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -118,8 +146,7 @@ fn address_parts(address: &str) -> Option<(&str, &str)> {
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-    (valid_local && valid_domain).then_some((local, domain))
+        })
 }
 
 enum TextField {

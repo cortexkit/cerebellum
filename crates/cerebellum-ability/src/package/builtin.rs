@@ -11,6 +11,11 @@ pub fn builtin_manifest(token: Token) -> &'static [u8] {
     }
 }
 
+/// The compiled-in manifest for the separate Apple Mail command ability.
+pub fn builtin_mail_drafts_manifest() -> &'static [u8] {
+    include_bytes!("builtin/mail_drafts.json")
+}
+
 /// The compiled-in guide for a personal-store reader, written for a model
 /// that calls the ability from a codemode program.
 pub fn builtin_guide(token: Token) -> &'static str {

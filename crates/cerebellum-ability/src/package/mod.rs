@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 
-pub use builtin::{builtin_guide, builtin_manifest};
+pub use builtin::{builtin_guide, builtin_mail_drafts_manifest, builtin_manifest};
 pub use guide::{
     check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,
     RESERVED_NAMESPACES,
@@ -27,20 +27,31 @@ pub use review::{review_manifest, CheckedCommand, ReviewedManifest};
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 10 * 1024 * 1024;
 
-const BUILTIN_NAMES: [&str; 5] = [
+const BUILTIN_NAMES: [&str; 6] = [
     "@cortexkit/ability-calendar",
     "@cortexkit/ability-reminders",
     "@cortexkit/ability-contacts",
     "@cortexkit/ability-messages",
     "@cortexkit/ability-mail",
+    "@cortexkit/ability-mail-drafts",
 ];
-const RESERVED_NAMES: [&str; 1] = ["@cortexkit/ability-mail-drafts"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Grammar {
     Builtin,
+    BuiltinMailDrafts,
     Installed,
     Review,
+}
+
+impl Grammar {
+    fn is_builtin(self) -> bool {
+        matches!(self, Self::Builtin | Self::BuiltinMailDrafts)
+    }
+
+    fn allows_commands(self) -> bool {
+        matches!(self, Self::Review | Self::BuiltinMailDrafts)
+    }
 }
 
 /// A manifest and the exact module bytes, if any, used for its digest.
@@ -49,6 +60,7 @@ pub struct Package {
     manifest: Value,
     namespace: Option<String>,
     operation_schemas: BTreeMap<String, OperationSchemas>,
+    commands: Vec<CheckedCommand>,
     module: Option<Vec<u8>>,
     package_digest: String,
     reach_digest: String,
@@ -85,6 +97,11 @@ impl Package {
     /// The checked input and output schemas for a named operation.
     pub fn operation_schemas(&self, name: &str) -> Option<&OperationSchemas> {
         self.operation_schemas.get(name)
+    }
+
+    /// Host commands bound to acting operations by a trusted built-in manifest.
+    pub fn commands(&self) -> &[CheckedCommand] {
+        &self.commands
     }
 
     /// The hashed module bytes, or `None` for a built-in.
@@ -189,6 +206,7 @@ reasons! {
     ReachEmpty => "reach_empty",
     ReachMixed => "reach_mixed",
     CommandNotActing => "command_not_acting",
+    BindingDuplicate => "binding_duplicate",
     SchemaKeyword => "schema_keyword",
     SchemaType => "schema_type",
     SchemaItemsMissing => "schema_items_missing",
@@ -262,6 +280,9 @@ fn parse(
 ) -> Result<Package, PackageError> {
     let grammar = if module.is_some() {
         Grammar::Installed
+    } else if bytes == builtin_mail_drafts_manifest() {
+        // The reserved name alone does not identify the compiled-in manifest.
+        Grammar::BuiltinMailDrafts
     } else {
         Grammar::Builtin
     };
@@ -289,10 +310,12 @@ fn parse(
     let reach_digest = reach_digest(&manifest);
     let namespace = checked.namespace.map(str::to_owned);
     let operation_schemas = checked.operation_schemas;
+    let commands = checked.commands;
     Ok(Package {
         manifest,
         namespace,
         operation_schemas,
+        commands,
         module,
         package_digest,
         reach_digest,
@@ -321,9 +344,7 @@ fn check_manifest(
     grammar: Grammar,
 ) -> Result<members::Checked<'_>, PackageError> {
     let checked = members::check(manifest, grammar)?;
-    if grammar != Grammar::Builtin
-        && (BUILTIN_NAMES.contains(&checked.name) || RESERVED_NAMES.contains(&checked.name))
-    {
+    if !grammar.is_builtin() && BUILTIN_NAMES.contains(&checked.name) {
         return Err(invalid("/name", PackageReason::BuiltinName));
     }
     Ok(checked)
