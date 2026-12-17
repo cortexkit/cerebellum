@@ -292,8 +292,8 @@ mod tests {
     }
 
     /// The child and its head share one absolute end: a head whose owner has
-    /// not synced gets only what the child's lookup left of it, whether that
-    /// end is the caller's deadline or the 45 s resync limit.
+    /// not synced gets only what the child's lookup left of it, even when
+    /// some of the head's probes fail.
     #[tokio::test(start_paused = true)]
     async fn a_child_and_its_head_share_one_end() {
         use std::time::Duration;
@@ -335,17 +335,18 @@ mod tests {
                     Some(frame) = rx.recv() => {
                         let body: Value = serde_json::from_slice(&frame.body).unwrap();
                         let at = start.elapsed();
-                        let reply = if body["ref"] == "child" && at >= child_syncs_at {
-                            live.clone()
-                        } else {
-                            unsynced.clone()
-                        };
-                        if body["ref"] == "head" {
+                        let reply = if body["ref"] == "head" {
                             head_questions.push(at);
-                        }
-                        assert!(scopes
-                            .control
-                            .deliver(frame.header.corr, ControlAnswer::Response(reply)));
+                            if head_questions.len() == 2 || at == last_head_question {
+                                ControlAnswer::Error(json!({"code":"unavailable","message":"try again"}))
+                            } else {
+                                ControlAnswer::Response(unsynced.clone())
+                            }
+                        } else {
+                            assert_eq!(body["ref"], "child");
+                            ControlAnswer::Response(if at >= child_syncs_at { live.clone() } else { unsynced.clone() })
+                        };
+                        assert!(scopes.control.deliver(frame.header.corr, reply));
                     }
                 }
             };
@@ -353,6 +354,8 @@ mod tests {
             assert_eq!(head_questions.first(), Some(&child_syncs_at));
             assert_eq!(head_questions.last(), Some(&last_head_question));
             assert_eq!(start.elapsed(), returned, "{deadline:?}");
+            assert!(rx.try_recv().is_err(), "a probe outlived the shared end");
+            assert_eq!(scopes.control.outstanding(), 0);
         }
     }
 }

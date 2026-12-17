@@ -294,17 +294,14 @@ pub enum ScopeVerdict {
 /// - `ended` at or after the recorded epoch;
 /// - `live` at a higher epoch: a new session reused the ref, so the old one
 ///   ended;
-/// - `not_live` from a configured owner that has synced: an owner's first sync
-///   after a daemon restart is its full set, so a ref missing from it is gone.
+/// - `not_live` once the owner has synced: the owner's first sync after a
+///   daemon restart is its full set, so a ref missing from it is gone, even
+///   if the owner is no longer configured.
 ///
 /// Everything else is unresolved: `live` at the recorded epoch, `not_live`
-/// from a configured owner that has not synced since a daemon restart, an
-/// answer with no epoch where one is needed, an error, or no answer. So is
-/// `not_live` from an owner reported as not configured, whether or not it
-/// synced: the daemon can report an owner that way right after it rescans its
-/// owner configuration, while that owner's sessions are still live. An
-/// unresolved answer is never evidence to act on, either: it keeps what the
-/// session holds without confirming that the session is live.
+/// before the owner has synced (configured or not), an answer with no epoch
+/// where one is needed, an error, or no answer. An unresolved answer keeps
+/// what the session holds without confirming that the session is live.
 pub fn classify(answer: Option<&DescribeAnswer>, recorded_epoch: u64) -> ScopeVerdict {
     let Some(answer) = answer else {
         return ScopeVerdict::Unresolved;
@@ -316,7 +313,7 @@ pub fn classify(answer: Option<&DescribeAnswer>, recorded_epoch: u64) -> ScopeVe
         ScopeStatus::Live => answer
             .scope_epoch
             .is_some_and(|epoch| epoch > recorded_epoch),
-        ScopeStatus::NotLive => answer.owner_synced && answer.owner_configured,
+        ScopeStatus::NotLive => answer.owner_synced,
     };
     if ended {
         ScopeVerdict::Ended
@@ -795,15 +792,16 @@ impl ScopeRevocation {
     /// closes, so neither the route table nor a previous Live answer suffices.
     ///
     /// Right after a daemon restart a configured owner's scopes all read as
-    /// `not_live` until that owner syncs again. That answer alone is asked
-    /// about again, after a pause that doubles from 100 ms up to 1 s, until
+    /// `not_live` until that owner syncs again. Only that answer starts the
+    /// retry wait. Once started, unanswered and `unavailable` probes also
+    /// keep the wait going. The pause doubles from 100 ms up to 1 s, until
     /// `deadline` or [`BROKER_RESYNC_WAIT_LIMIT`] after this call began,
     /// whichever comes first. When the next pause would leave less than
     /// [`BROKER_RESYNC_FINAL_PROBE`] before that end, one last question is
     /// asked that long before it instead; if even that cannot fit, the call
     /// waits out the end and refuses. No question starts at or after the end,
-    /// and each waits only for what remains of it. Any other answer, an error
-    /// or no answer settles the call at once.
+    /// and each waits only for what remains of it. Other replies settle the
+    /// call at once; only a fresh exact live answer can authorize a read.
     pub(crate) async fn describe_broker_scope(
         &self,
         key: &ScopeKey,
@@ -817,6 +815,7 @@ impl ScopeRevocation {
             scope_ref: key.scope_ref.clone(),
         };
         let mut pause = BROKER_RESYNC_FIRST_PAUSE;
+        let mut awaiting_sync = false;
         loop {
             // A bind of a newer epoch, or a recorded end, may land while this
             // call waits for the owner to sync.
@@ -829,15 +828,29 @@ impl ScopeRevocation {
             }
             let reply = self.control.request_connected(&request, budget).await;
             let answer = DescribeAnswer::from_control(reply.clone());
-            let awaiting_sync = answer.as_ref().is_some_and(|answer| {
-                answer.status == ScopeStatus::NotLive
-                    && !answer.owner_synced
-                    && answer.owner_configured
-            });
-            if !awaiting_sync {
-                self.fence_broker_answer(key, answer.as_ref());
-                return live_stamp(reply, key, crate::wall_clock_ms());
+            match (&reply, &answer) {
+                (
+                    _,
+                    Some(DescribeAnswer {
+                        status: ScopeStatus::NotLive,
+                        owner_synced: false,
+                        owner_configured: true,
+                        ..
+                    }),
+                ) => awaiting_sync = true,
+                (None, _) if awaiting_sync => {}
+                (Some(ControlAnswer::Error(body)), _)
+                    if awaiting_sync
+                        && serde_json::from_value::<subc_protocol::ErrorBody>(body.clone())
+                            .is_ok_and(|error| error.code == "unavailable") => {}
+                _ => {
+                    self.fence_broker_answer(key, answer.as_ref());
+                    return live_stamp(reply, key, crate::wall_clock_ms());
+                }
             }
+            // An epoch may have advanced during the probe; don't start
+            // another pause for a session that can no longer be read.
+            self.with_current_capture_epochs([key], || ())?;
             let now = tokio::time::Instant::now();
             let final_probe = end.checked_sub(BROKER_RESYNC_FINAL_PROBE);
             let resume = if now + pause <= final_probe.unwrap_or(now) {
@@ -1305,10 +1318,8 @@ mod tests {
             (Some(answer(Live, Some(3), true, true)), HOLD),
             (Some(answer(Live, Some(2), true, true)), HOLD),
             (Some(answer(NotLive, None, true, true)), END),
-            // An owner reported as not configured, as after a daemon rescan
-            // of owner configuration, whether or not it has synced.
+            (Some(answer(NotLive, None, true, false)), END),
             (Some(answer(NotLive, None, false, false)), HOLD),
-            (Some(answer(NotLive, None, true, false)), HOLD),
             // A configured owner that has not synced since a daemon restart.
             (Some(answer(NotLive, None, false, true)), HOLD),
             (None, HOLD),
@@ -1422,6 +1433,10 @@ mod tests {
         described("not_live", None, false, true, None)
     }
 
+    fn unavailable() -> ControlAnswer {
+        ControlAnswer::Error(serde_json::json!({"code":"unavailable","message":"try again"}))
+    }
+
     /// The daemon's authorized stamp naming exactly `key`.
     fn authorized(key: &ScopeKey) -> ScopeStamp {
         ScopeStamp::new(
@@ -1481,8 +1496,11 @@ mod tests {
     fn a_live_stamp_is_confirmed_whatever_the_owner_configured_flag_says() {
         let now = 1_000;
         let key = capture_key("prefrontal", "head", 7);
+        for configured in [true, false] {
+            let reply = described("live", Some(7), true, configured, Some(&authorized(&key)));
+            assert!(live_stamp(Some(reply), &key, now).is_some());
+        }
         let live = |stamp: &ScopeStamp| Some(described("live", Some(7), true, false, Some(stamp)));
-        assert!(live_stamp(live(&authorized(&key)), &key, now).is_some());
         // Identity, expiry and authorization are still checked.
         let mut expired = authorized(&key);
         expired.expires_at_ms = Some(now);
@@ -1499,12 +1517,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_unconfigured_owners_absence_refuses_without_retiring_a_bound_epoch() {
-        for (owner_synced, epoch) in [(false, 0), (true, 0), (false, 7), (true, 7)] {
+    async fn an_unsynced_unconfigured_owners_absence_refuses_without_retiring_a_bound_epoch() {
+        for epoch in [0, 7] {
             let (scopes, _writer, mut sent) = connected();
             let key = capture_key("prefrontal", "head", epoch);
             scopes.note_capture_epoch(&authorized(&key));
-            let absent = described("not_live", None, owner_synced, false, None);
+            let absent = described("not_live", None, false, false, None);
             let (result, asked, _) =
                 broker_describe(&scopes, &mut sent, &key, None, |_| Some(absent.clone())).await;
             assert!(result.is_none(), "{absent:?}");
@@ -1523,28 +1541,49 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_synced_owners_absence_retires_only_the_exact_bound_epoch() {
-        let (scopes, _writer, mut sent) = connected();
-        let bound = capture_key("prefrontal", "head", 0);
-        scopes.note_capture_epoch(&authorized(&bound));
-        let absent = described("not_live", None, true, true, None);
-        let unseen = capture_key("prefrontal", "head", 1);
-        let (result, asked, _) =
-            broker_describe(&scopes, &mut sent, &unseen, None, |_| Some(absent.clone())).await;
-        assert!(result.is_none());
-        assert_eq!(asked.len(), 1);
-        assert!(scopes
-            .with_current_capture_epochs([&unseen], || ())
-            .is_some());
-        assert!(scopes
-            .with_current_capture_epochs([&bound], || ())
-            .is_some());
-        let (result, asked, _) =
-            broker_describe(&scopes, &mut sent, &bound, None, |_| Some(absent.clone())).await;
-        assert!(result.is_none());
-        assert_eq!(asked.len(), 1);
-        assert!(scopes
-            .with_current_capture_epochs([&bound], || ())
-            .is_none());
+        for configured in [true, false] {
+            for epoch in [0, 7] {
+                let (scopes, _writer, mut sent) = connected();
+                let bound = capture_key("prefrontal", "head", epoch);
+                scopes.note_capture_epoch(&authorized(&bound));
+                let absent = described("not_live", None, true, configured, None);
+                let unseen = capture_key("prefrontal", "head", epoch + 1);
+                let (result, asked, _) =
+                    broker_describe(&scopes, &mut sent, &unseen, None, |_| Some(absent.clone()))
+                        .await;
+                assert!(result.is_none());
+                assert_eq!(asked, millis(&[0]));
+                assert!(scopes
+                    .with_current_capture_epochs([&unseen], || ())
+                    .is_some());
+                assert!(scopes
+                    .with_current_capture_epochs([&bound], || ())
+                    .is_some());
+                let (result, asked, _) =
+                    broker_describe(&scopes, &mut sent, &bound, None, |_| Some(absent.clone()))
+                        .await;
+                assert!(result.is_none());
+                assert_eq!(asked, millis(&[0]));
+                assert!(
+                    scopes
+                        .with_current_capture_epochs([&bound], || ())
+                        .is_none(),
+                    "synced absence did not fence epoch {epoch} with configured={configured}"
+                );
+                let (result, asked, _) = broker_describe(&scopes, &mut sent, &bound, None, |_| {
+                    Some(described(
+                        "live",
+                        Some(epoch),
+                        true,
+                        configured,
+                        Some(&authorized(&bound)),
+                    ))
+                })
+                .await;
+                assert!(result.is_none());
+                assert!(asked.is_empty(), "the retired epoch was described again");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1565,6 +1604,42 @@ mod tests {
         assert_eq!(asked, millis(&[0, 100, 300, 700]));
         assert_eq!(returned, Duration::from_millis(700));
         assert!(scopes.with_current_capture_epochs([&key], || ()).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_control_error_during_resync_does_not_prevent_a_later_live_read() {
+        let (scopes, _writer, mut sent) = connected();
+        let key = capture_key("prefrontal", "head", 3);
+        let stamp = authorized(&key);
+        let (result, asked, returned) = broker_describe(&scopes, &mut sent, &key, None, |n| {
+            Some(match n {
+                0 => unsynced(),
+                1 => unavailable(),
+                _ => described("live", Some(3), true, false, Some(&stamp)),
+            })
+        })
+        .await;
+        assert_eq!(asked, millis(&[0, 100, 300]));
+        assert_eq!(returned, Duration::from_millis(300));
+        assert_eq!(result, Some(stamp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_intermediate_probe_does_not_prevent_a_later_live_read() {
+        let (scopes, _writer, mut sent) = connected();
+        let key = capture_key("prefrontal", "head", 3);
+        let stamp = authorized(&key);
+        let (result, asked, returned) =
+            broker_describe(&scopes, &mut sent, &key, None, |n| match n {
+                0 => Some(unsynced()),
+                1 => None,
+                _ => Some(described("live", Some(3), true, true, Some(&stamp))),
+            })
+            .await;
+        // The second probe spends its 5 s describe timeout before the 200 ms pause.
+        assert_eq!(asked, millis(&[0, 100, 5_300]));
+        assert_eq!(returned, Duration::from_millis(5_300));
+        assert_eq!(result, Some(stamp));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1652,25 +1727,75 @@ mod tests {
     async fn only_an_unsynced_configured_owner_is_asked_about_again() {
         let key = capture_key("prefrontal", "head", 3);
         let newer = authorized(&capture_key("prefrontal", "head", 4));
-        let replies = [
-            Some(ControlAnswer::Error(
-                serde_json::json!({"code":"unavailable","message":"try again"}),
-            )),
-            Some(ControlAnswer::Response(
-                serde_json::json!({"op":"scope.describe"}),
-            )),
-            None,
-            Some(described("not_live", None, true, true, None)),
-            Some(described("not_live", None, false, false, None)),
-            Some(described("ended", Some(3), true, true, None)),
-            Some(described("live", Some(4), true, true, Some(&newer))),
-        ];
-        for reply in replies {
+        for reply in [Some(unavailable()), None] {
             let (scopes, _writer, mut sent) = connected();
-            let (result, asked, _) =
+            let (result, asked, returned) =
                 broker_describe(&scopes, &mut sent, &key, None, |_| reply.clone()).await;
             assert!(result.is_none(), "{reply:?}");
-            assert_eq!(asked.len(), 1, "{reply:?}");
+            assert_eq!(asked, millis(&[0]), "{reply:?}");
+            assert_eq!(
+                returned,
+                if reply.is_some() {
+                    Duration::ZERO
+                } else {
+                    SCOPE_DESCRIBE_TIMEOUT
+                }
+            );
+        }
+        for reply in [
+            ControlAnswer::Error(serde_json::json!({"code":"unknown_control_op","message":"no"})),
+            ControlAnswer::Error(serde_json::json!({"code":"unexpected_error","message":"no"})),
+            ControlAnswer::Error(serde_json::json!({"code":"unavailable","message":42})),
+            ControlAnswer::Error(Value::Null),
+            ControlAnswer::Response(serde_json::json!({"op":"scope.describe"})),
+            described("live", Some(3), true, false, None),
+            described("not_live", None, true, true, None),
+            described("not_live", None, true, false, None),
+            described("not_live", None, false, false, None),
+            described("ended", Some(3), true, true, None),
+            described("live", Some(4), true, true, Some(&newer)),
+        ] {
+            for restarting in [false, true] {
+                let (scopes, _writer, mut sent) = connected();
+                let (result, asked, returned) =
+                    broker_describe(&scopes, &mut sent, &key, None, |n| {
+                        Some(if restarting && n == 0 {
+                            unsynced()
+                        } else {
+                            reply.clone()
+                        })
+                    })
+                    .await;
+                assert!(result.is_none(), "{reply:?}");
+                assert_eq!(
+                    asked,
+                    millis(if restarting { &[0, 100] } else { &[0] }),
+                    "{reply:?}"
+                );
+                assert_eq!(Some(&returned), asked.last(), "{reply:?}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_epoch_advance_during_a_failed_probe_stops_the_resync_wait() {
+        for reply in [unavailable(), unsynced()] {
+            let (scopes, _writer, mut sent) = connected();
+            let key = capture_key("prefrontal", "head", 3);
+            scopes.note_capture_epoch(&authorized(&key));
+            let newer = authorized(&capture_key("prefrontal", "head", 4));
+            let (result, asked, returned) = broker_describe(&scopes, &mut sent, &key, None, |n| {
+                Some(if n == 0 {
+                    unsynced()
+                } else {
+                    scopes.note_capture_epoch(&newer);
+                    reply.clone()
+                })
+            })
+            .await;
+            assert!(result.is_none(), "{reply:?}");
+            assert_eq!(asked, millis(&[0, 100]), "{reply:?}");
+            assert_eq!(returned, Duration::from_millis(100), "{reply:?}");
         }
     }
 
@@ -1680,25 +1805,26 @@ mod tests {
         let key = capture_key("prefrontal", "head", 3);
         scopes.note_capture_epoch(&authorized(&key));
         let newer = authorized(&capture_key("prefrontal", "head", 4));
-        let (result, asked, returned) = broker_describe(&scopes, &mut sent, &key, None, |_| {
-            // The owner's next session binds while this call waits out its
-            // first pause.
+        let advance = async {
+            // The next session binds during the 100 ms pause, not before
+            // the broker has processed the first answer.
+            tokio::time::sleep(Duration::from_millis(50)).await;
             scopes.note_capture_epoch(&newer);
-            Some(unsynced())
-        })
-        .await;
+        };
+        let ((result, asked, returned), ()) = tokio::join!(
+            broker_describe(&scopes, &mut sent, &key, None, |_| Some(unsynced())),
+            advance
+        );
         assert!(result.is_none());
         assert_eq!(asked, millis(&[0]));
         assert_eq!(returned, Duration::from_millis(100));
     }
 
-    /// The lifecycle watcher of a closed route reads the same classification
-    /// as a broker read: `not_live` from an owner reported as not configured
-    /// keeps the session's screenshots, its epoch and the watch itself, and so
-    /// does an exact `live` answer once the owner is configured again. Only
-    /// the exact `ended` answer cleans up.
+    /// The lifecycle watcher of a closed route keeps its session on unsynced
+    /// absence or an exact live answer. Synced absence retires the session
+    /// even if the owner is no longer configured.
     #[tokio::test]
-    async fn a_watcher_keeps_an_unconfigured_owners_session_until_it_ends() {
+    async fn a_watcher_retires_an_unconfigured_owners_session_only_on_synced_absence() {
         use crate::test_support::HANG_GUARD;
         for epoch in [0, 5] {
             let mut planes =
@@ -1752,8 +1878,8 @@ mod tests {
                 .expect("the watcher is still running");
             for reply in [
                 described("not_live", None, false, false, None),
-                described("not_live", None, true, false, None),
                 described("live", Some(epoch), true, true, Some(&stamp)),
+                described("live", Some(epoch), true, false, Some(&stamp)),
             ] {
                 let body: Value = serde_json::from_slice(&question.body).unwrap();
                 assert_eq!(body["op"], "scope.describe");
@@ -1772,11 +1898,11 @@ mod tests {
             }
             assert!(planes.scopes.control.deliver(
                 question.header.corr,
-                described("ended", Some(epoch), true, true, None)
+                described("not_live", None, true, false, None)
             ));
             tokio::time::timeout(HANG_GUARD, watcher)
                 .await
-                .expect("the watcher finishes after the exact end")
+                .expect("the watcher finishes after definitive synced absence")
                 .unwrap();
             assert_eq!(planes.image_handles.held(), 0);
             assert!(planes
