@@ -276,6 +276,10 @@ pub(super) async fn handle_keyed_tool_request(
         std::cell::Cell::new(false),
         handle_keyed_tool_request_inner(frame, writer, planes),
     );
+    // Keep the keyed handler out of the picture scope's stack frame. Otherwise
+    // the wrapper holds both the captured handler and its active await state.
+    #[cfg(test)]
+    let request = Box::pin(request);
     #[cfg(test)]
     let request = async {
         // A read fixture may scope its own slot to inspect the receipt from
