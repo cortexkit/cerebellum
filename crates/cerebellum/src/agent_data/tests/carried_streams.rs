@@ -171,6 +171,13 @@ fn door_calls(door: &FakeDoor) -> Vec<(String, Value)> {
     std::mem::take(&mut *door.calls.lock().unwrap())
 }
 
+fn indexed_digest(session: &Value, end: u64) -> (String, Value) {
+    (
+        "session.digest".into(),
+        json!({"sessionRef":session,"end":end}),
+    )
+}
+
 fn plain_read(session: &Value, from: u64, limit: u64) -> (String, Value) {
     (
         "session.read".into(),
@@ -264,7 +271,7 @@ async fn published_carried_vectors_decode_and_are_answered() {
     entorhinal.set(Ok(pending(late["params"]["cutId"].as_str().unwrap())));
     let descriptor = &late["params"]["carried"]["streams"][0];
     let refusal = refused(&receiver, "agent_data.import", late["params"].clone()).await;
-    // The door has no such stream: a read from 0 finds it shorter than `end`.
+    // The door has no such stream and cannot verify its digest at `end`.
     assert_eq!(invalid_reason(&refusal, descriptor), "offset_out_of_range");
     let trimmed = sample("import a trimmed stream during the next move");
     assert_eq!(
@@ -302,8 +309,13 @@ async fn published_carried_vectors_decode_and_are_answered() {
             .code,
         RefusalCode::FloorUnsupported
     );
-    // Only the late import's missing stream was read.
-    assert_eq!(door_calls(&door).len(), 1);
+    assert_eq!(
+        door_calls(&door),
+        [indexed_digest(
+            &descriptor["sessionRef"],
+            descriptor["end"].as_u64().unwrap()
+        )]
+    );
 }
 
 /// A carried move imports the stream an earlier cut wrote, named exactly and
@@ -333,7 +345,10 @@ async fn a_carried_move_reads_the_named_stream_and_replays_after_restart() {
     );
     assert_eq!(
         door_calls(&door),
-        [plain_read(&descriptor["sessionRef"], 0, end)]
+        [
+            indexed_digest(&descriptor["sessionRef"], end),
+            plain_read(&descriptor["sessionRef"], 0, end)
+        ]
     );
     assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
 
@@ -386,9 +401,17 @@ async fn a_carried_stream_is_read_in_pages_and_bytes_past_its_end_are_ignored() 
     );
     let request = carried(MOVE_CUT, "move", json!([descriptor]));
     let pages = [
+        indexed_digest(&descriptor["sessionRef"], end as u64),
         plain_read(&descriptor["sessionRef"], 0, 32 * 1024),
         plain_read(&descriptor["sessionRef"], 32 * 1024, 17),
     ];
+    // The full-digest check does not need the midstate or future metadata.
+    let indexed =
+        json!({"result":{"end":end,"floor":0,"digest":descriptor["digest"],"future":true}});
+    door.raw_replies
+        .lock()
+        .unwrap()
+        .insert("session.digest", indexed.to_string().into_bytes());
     // Flagged here with no record of a cut: diverged compares the stream.
     assert_eq!(
         call(&receiver, "agent_data.diverged", request.clone()).await,
@@ -415,20 +438,15 @@ async fn a_short_carried_page_resumes_at_the_returned_end_and_checks_the_whole_d
     let local = BTreeSet::from([Source::DesktopApp]);
     assert!(receiver.private_content.import_agent(AGENT, &local).await);
     let request = carried(MOVE_CUT, "move", json!([descriptor]));
-    let expired = crate::call_context::CALL_DEADLINE
-        .scope(
-            tokio::time::Instant::now(),
-            refused(&receiver, "agent_data.import", request.clone()),
-        )
-        .await;
-    assert_eq!(expired.code, RefusalCode::CutNotReady);
-    assert!(door_calls(&door).is_empty());
-    assert_eq!(status(&receiver, MOVE_CUT).await, "none");
     door.plain_pages.lock().unwrap().insert(
         0,
         Ok(json!({"fromOffset":0,"endOffset":7,"streamEnd":end,"bytes":door::hex(&bytes[..7])})),
     );
-    let reads = [plain_read(session, 0, end), plain_read(session, 7, end - 7)];
+    let reads = [
+        indexed_digest(session, end),
+        plain_read(session, 0, end),
+        plain_read(session, 7, end - 7),
+    ];
     assert_eq!(
         call(&receiver, "agent_data.diverged", request.clone()).await,
         json!({"refs":[{"state":"advanced"}]})
@@ -436,16 +454,21 @@ async fn a_short_carried_page_resumes_at_the_returned_end_and_checks_the_whole_d
     assert_eq!(door_calls(&door), reads);
 
     // The first page is still correct. A change to a later page must reject
-    // the whole import, not commit the first page or its checkpoint.
-    let name = session.as_str().unwrap();
-    door.streams.lock().unwrap().get_mut(name).unwrap()[7] ^= 1;
+    // the whole import even when the digest index still agrees.
+    *door.digest_reply.lock().unwrap() = Some(Ok(digest_reply(&bytes)));
+    let mut later = bytes[7..].to_vec();
+    later[0] ^= 1;
+    door.plain_pages.lock().unwrap().insert(
+        7,
+        Ok(json!({"fromOffset":7,"endOffset":end,"streamEnd":end,"bytes":door::hex(&later)})),
+    );
     let refusal = refused(&receiver, "agent_data.import", request.clone()).await;
     assert_eq!(invalid_reason(&refusal, &descriptor), "digest_mismatch");
     assert_eq!(door_calls(&door), reads);
     assert_eq!(flags(&receiver), local);
     assert_eq!(status(&receiver, MOVE_CUT).await, "none");
 
-    door.streams.lock().unwrap().insert(name.to_owned(), bytes);
+    door.plain_pages.lock().unwrap().remove(&7);
     let imported = call(&receiver, "agent_data.import", request).await;
     assert_eq!(imported["items"][0]["digest"], descriptor["digest"]);
     assert_eq!(door_calls(&door), reads);
@@ -453,6 +476,213 @@ async fn a_short_carried_page_resumes_at_the_returned_end_and_checks_the_whole_d
         flags(&receiver),
         BTreeSet::from([Source::DesktopApp, Source::PersonBrowser])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_short_carried_pages_share_the_digest_and_inbound_deadline() {
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let end = descriptor["end"].as_u64().unwrap();
+    let session = &descriptor["sessionRef"];
+    let first = door.streams.lock().unwrap()[session.as_str().unwrap()][0];
+    door.plain_pages.lock().unwrap().insert(
+        0,
+        Ok(json!({"fromOffset":0,"endOffset":1,"streamEnd":end,"bytes":door::hex(&[first])})),
+    );
+    // Every call takes less than its own 15s cap. Including the digest, the
+    // second page takes the total beyond both tested shared deadlines.
+    *door.read_delay.lock().unwrap() = Duration::from_secs(11);
+    let receiver = wired(&door, &Entorhinal::settled(), None);
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+    for inbound_secs in [60, 24] {
+        let start = tokio::time::Instant::now();
+        let refusal = crate::call_context::CALL_DEADLINE
+            .scope(
+                start + Duration::from_secs(inbound_secs),
+                refused(&receiver, "agent_data.import", request.clone()),
+            )
+            .await;
+        assert_eq!(refusal.code, RefusalCode::Unavailable);
+        assert_eq!(start.elapsed(), Duration::from_secs(30.min(inbound_secs)));
+        assert_eq!(
+            door_calls(&door),
+            [
+                indexed_digest(session, end),
+                plain_read(session, 0, end),
+                plain_read(session, 1, end - 1)
+            ]
+        );
+        assert!(flags(&receiver).is_empty());
+        assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+    }
+    let expired = crate::call_context::CALL_DEADLINE
+        .scope(
+            tokio::time::Instant::now(),
+            refused(&receiver, "agent_data.import", request),
+        )
+        .await;
+    assert_eq!(expired.code, RefusalCode::Unavailable);
+    assert!(door_calls(&door).is_empty());
+}
+
+#[tokio::test]
+async fn carried_index_mismatch_or_unindexed_end_stops_before_reading_any_bytes() {
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let end = descriptor["end"].as_u64().unwrap();
+    let session = &descriptor["sessionRef"];
+    let receiver = wired(&door, &Entorhinal::settled(), None);
+    let local = BTreeSet::from([Source::DesktopApp]);
+    assert!(receiver.private_content.import_agent(AGENT, &local).await);
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+    let wrong_index = digest_reply(&vec![0; end as usize]);
+    assert_ne!(wrong_index["digest"], descriptor["digest"]);
+    for (reply, reason) in [
+        (Ok(wrong_index), "digest_mismatch"),
+        (Err(refusal("digest_unindexed")), "digest_unindexed"),
+        (Err(refusal("below_floor")), "below_floor"),
+        (Err(refusal("offset_out_of_range")), "offset_out_of_range"),
+        (Err(refusal("digest_mismatch")), "digest_mismatch"),
+        (Err(refusal("verify_failed")), "digest_mismatch"),
+    ] {
+        *door.digest_reply.lock().unwrap() = Some(reply);
+        for method in ["agent_data.diverged", "agent_data.import"] {
+            let refusal = refused(&receiver, method, request.clone()).await;
+            assert_eq!(invalid_reason(&refusal, &descriptor), reason, "{method}");
+            assert_eq!(door_calls(&door), [indexed_digest(session, end)]);
+        }
+        assert_eq!(flags(&receiver), local);
+        assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+    }
+}
+
+#[tokio::test]
+async fn a_zero_end_carried_stream_checks_the_index_and_decodes_no_bytes() {
+    let door = Arc::new(FakeDoor::default());
+    let session = "feedfacefeedfacefeedfacefeedface";
+    door.streams.lock().unwrap().insert(session.into(), vec![]);
+    let receiver = wired(&door, &Entorhinal::settled(), None);
+    let local = BTreeSet::from([Source::DesktopApp]);
+    assert!(receiver.private_content.import_agent(AGENT, &local).await);
+    let descriptor = json!({"sessionRef":session,"floor":0,"end":0,
+        "digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"});
+    let mut wrong = descriptor.clone();
+    wrong["digest"] = json!("0".repeat(64));
+    let mut missing = descriptor.clone();
+    missing["sessionRef"] = json!("0badc0de0badc0de0badc0de0badc0de");
+    for method in ["agent_data.diverged", "agent_data.import"] {
+        let empty = refused(
+            &receiver,
+            method,
+            carried(MOVE_CUT, "move", json!([descriptor])),
+        )
+        .await;
+        assert_eq!(empty.code, RefusalCode::IncompatibleVersion);
+        assert_eq!(
+            door_calls(&door),
+            [indexed_digest(&descriptor["sessionRef"], 0)]
+        );
+        for (descriptor, reason) in [
+            (&wrong, "digest_mismatch"),
+            (&missing, "offset_out_of_range"),
+        ] {
+            let refusal = refused(
+                &receiver,
+                method,
+                carried(MOVE_CUT, "move", json!([descriptor])),
+            )
+            .await;
+            assert_eq!(invalid_reason(&refusal, descriptor), reason);
+            assert_eq!(
+                door_calls(&door),
+                [indexed_digest(&descriptor["sessionRef"], 0)]
+            );
+        }
+    }
+    assert_eq!(flags(&receiver), local);
+    assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+}
+
+#[tokio::test]
+async fn malformed_carried_digest_replies_retry_without_reading_bytes() {
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let end = descriptor["end"].as_u64().unwrap();
+    let session = &descriptor["sessionRef"];
+    let receiver = wired(&door, &Entorhinal::settled(), None);
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+    let digest = &descriptor["digest"];
+    let duplicate = format!(r#"{{"result":{{"end":1,"end":{end},"floor":0,"digest":{digest}}}}}"#);
+    let mut cases = vec!["not JSON".into(), "{}".into(), duplicate];
+    for (field, bad) in [
+        ("end", json!(end + 1)),
+        ("end", json!(null)),
+        ("floor", json!(1)),
+        ("digest", json!("0".repeat(63))),
+        ("digest", json!("Z".repeat(64))),
+        ("digest", json!("A".repeat(64))),
+    ] {
+        let mut result = json!({"end":end,"floor":0,"digest":digest});
+        result[field] = bad;
+        cases.push(json!({"result":result}).to_string());
+    }
+    for raw in cases {
+        door.raw_replies
+            .lock()
+            .unwrap()
+            .insert("session.digest", raw.as_bytes().to_vec());
+        let refusal = refused(&receiver, "agent_data.import", request.clone()).await;
+        assert_eq!(refusal.code, RefusalCode::Unavailable, "{raw}");
+        assert_eq!(door_calls(&door), [indexed_digest(session, end)]);
+    }
+    door.raw_replies.lock().unwrap().clear();
+    *door.digest_reply.lock().unwrap() = Some(Err(refusal("unavailable")));
+    assert_eq!(
+        refused(&receiver, "agent_data.import", request).await.code,
+        RefusalCode::Unavailable
+    );
+    assert_eq!(door_calls(&door), [indexed_digest(session, end)]);
+    assert!(flags(&receiver).is_empty());
+    assert_eq!(status(&receiver, MOVE_CUT).await, "none");
+}
+
+#[tokio::test]
+async fn malformed_carried_read_replies_retry_instead_of_reporting_a_cut_refusal() {
+    let door = Arc::new(FakeDoor::default());
+    let descriptor = written(&door, AGENT, &[Source::PersonBrowser]).await;
+    let end = descriptor["end"].as_u64().unwrap();
+    let session = &descriptor["sessionRef"];
+    let bytes = door::hex(&door.streams.lock().unwrap()[session.as_str().unwrap()]);
+    let receiver = wired(&door, &Entorhinal::settled(), None);
+    let local = BTreeSet::from([Source::DesktopApp]);
+    assert!(receiver.private_content.import_agent(AGENT, &local).await);
+    let request = carried(MOVE_CUT, "move", json!([descriptor]));
+    let page =
+        format!(r#"{{"fromOffset":0,"endOffset":{end},"streamEnd":{end},"bytes":"{bytes}"}}"#);
+    for raw in [
+        "not JSON".into(),
+        "{}".into(),
+        format!(r#"{{"result":null,"result":{page}}}"#),
+        format!(
+            r#"{{"result":{{"fromOffset":1,{}}}}}"#,
+            &page[1..page.len() - 1]
+        ),
+    ] {
+        door.raw_replies
+            .lock()
+            .unwrap()
+            .insert("session.read", raw.as_bytes().to_vec());
+        for method in ["agent_data.diverged", "agent_data.import"] {
+            let refusal = refused(&receiver, method, request.clone()).await;
+            assert_eq!(refusal.code, RefusalCode::Unavailable, "{method}: {raw}");
+            assert_eq!(
+                door_calls(&door),
+                [indexed_digest(session, end), plain_read(session, 0, end)]
+            );
+        }
+    }
+    assert_eq!(flags(&receiver), local);
+    assert_eq!(status(&receiver, MOVE_CUT).await, "none");
 }
 
 /// `streams: []` means the agent had no flags: nothing is read, flags here
@@ -609,7 +839,7 @@ async fn a_late_import_and_its_activate_need_the_waiting_cut() {
 
     let imported = call(&receiver, "agent_data.import", request.clone()).await;
     assert_eq!(flags(&receiver), BTreeSet::from([Source::PersonBrowser]));
-    assert_eq!(door_calls(&door).len(), 1);
+    assert_eq!(door_calls(&door).len(), 2);
     let asked = entorhinal.asked();
     assert_eq!(asked.len(), answers().len() + 1);
     assert!(asked
@@ -692,7 +922,7 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
         .insert("feedfacefeedfacefeedfacefeedface".into(), not_json.to_vec());
     let unreadable = json!({"sessionRef":"feedfacefeedfacefeedfacefeedface","floor":0,
         "end":not_json.len(),"digest":door::hex(&Sha256::digest(not_json))});
-    // (descriptor, injected first page, expected reason or code, reads)
+    // (descriptor, injected first page, expected reason or code, door calls)
     type Case = (Value, Option<Result<Value, ErrorBody>>, &'static str, usize);
     let cases: Vec<Case> = vec![
         (
@@ -702,7 +932,6 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
             1,
         ),
         (with("end", json!(end + 1)), None, "offset_out_of_range", 1),
-        (with("end", json!(0)), None, "offset_out_of_range", 0),
         (
             with("end", json!(256 * 1024 + 1)),
             None,
@@ -715,42 +944,42 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
             "digest_mismatch",
             1,
         ),
-        (foreign.clone(), None, "wrong_agent", 1),
+        (foreign, None, "wrong_agent", 2),
         (
             good.clone(),
             Some(page(json!({"endOffset":0,"bytes":""}))),
             "unavailable",
-            1,
-        ),
-        (
-            good.clone(),
-            Some(Err(refusal("digest_unindexed"))),
-            "digest_unindexed",
-            1,
+            2,
         ),
         (
             good.clone(),
             Some(Err(refusal("below_floor"))),
             "below_floor",
-            1,
+            2,
         ),
         (
             good.clone(),
             Some(Err(refusal("offset_out_of_range"))),
             "offset_out_of_range",
-            1,
+            2,
+        ),
+        (
+            good.clone(),
+            Some(Err(refusal("verify_failed"))),
+            "digest_mismatch",
+            2,
         ),
         (
             good.clone(),
             Some(page(json!({"fromOffset":1}))),
             "unavailable",
-            1,
+            2,
         ),
         (
             good.clone(),
             Some(page(json!({"endOffset":end - 1}))),
             "unavailable",
-            1,
+            2,
         ),
         (
             good.clone(),
@@ -758,51 +987,58 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
                 json!({"endOffset":end + 1, "streamEnd":end + 1, "bytes":"00".repeat(end as usize + 1)}),
             )),
             "unavailable",
-            1,
+            2,
         ),
         (
             good.clone(),
             Some(page(json!({"streamEnd":null}))),
             "unavailable",
-            1,
+            2,
         ),
         (
             good.clone(),
             Some(page(json!({"streamEnd":end - 1}))),
+            "unavailable",
+            2,
+        ),
+        (
+            good.clone(),
+            Some(page(
+                json!({"streamEnd":end - 1,"endOffset":end - 1,"bytes":"00".repeat(end as usize - 1)}),
+            )),
             "offset_out_of_range",
-            1,
+            2,
         ),
         (
             good.clone(),
             Some(page(json!({"bytes":"00"}))),
             "unavailable",
-            1,
+            2,
         ),
         (
             good.clone(),
             Some(page(json!({"bytes":"zz".repeat(end as usize)}))),
-            "digest_mismatch",
-            1,
+            "unavailable",
+            2,
         ),
         (
             good.clone(),
             Some(page(json!({"bytes":"00".repeat(end as usize)}))),
             "digest_mismatch",
-            1,
+            2,
         ),
-        // Pages longer than requested are refused by their length before
-        // decoding: decoding this invalid hex would report digest_mismatch.
+        // Pages longer than requested are refused by their length before decoding.
         (
             good.clone(),
             Some(page(json!({"bytes":"zz".repeat(end as usize + 1)}))),
             "unavailable",
-            1,
+            2,
         ),
         (
             good.clone(),
             Some(page(json!({"bytes":"zz".repeat(4 * 1024 * 1024)}))),
             "unavailable",
-            1,
+            2,
         ),
         (
             good.clone(),
@@ -810,17 +1046,17 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
                 json!({"bytes":format!("{}00", door::hex(&door.streams.lock().unwrap()[session.as_str().unwrap()]))}),
             )),
             "unavailable",
-            1,
+            2,
         ),
-        (unreadable, None, "incompatible_version", 1),
+        (unreadable, None, "incompatible_version", 2),
         (
             good.clone(),
             Some(Err(refusal("unavailable"))),
-            "cut_not_ready",
-            1,
+            "unavailable",
+            2,
         ),
     ];
-    for (descriptor, first_page, expected, reads) in cases {
+    for (descriptor, first_page, expected, call_count) in cases {
         let request = carried(MOVE_CUT, "move", json!([descriptor]));
         for method in ["agent_data.import", "agent_data.diverged"] {
             if let Some(first_page) = &first_page {
@@ -832,17 +1068,19 @@ async fn a_carried_stream_that_does_not_match_is_refused_without_effects() {
             let refusal = refused(&receiver, method, request.clone()).await;
             match expected {
                 "unavailable" => assert_eq!(refusal.code, RefusalCode::Unavailable, "{method}"),
-                "cut_not_ready" => assert_eq!(refusal.code, RefusalCode::CutNotReady, "{method}"),
                 "incompatible_version" => {
                     assert_eq!(refusal.code, RefusalCode::IncompatibleVersion, "{method}")
                 }
                 _ => assert_eq!(invalid_reason(&refusal, &descriptor), expected, "{method}"),
             }
             let calls = door_calls(&door);
-            assert_eq!(calls.len(), reads, "{method} {descriptor}");
-            assert!(calls
-                .iter()
-                .all(|(_, params)| params.get("cutId").is_none()));
+            let session = &descriptor["sessionRef"];
+            let end = descriptor["end"].as_u64().unwrap();
+            assert_eq!(
+                calls,
+                [indexed_digest(session, end), plain_read(session, 0, end)][..call_count],
+                "{method} {descriptor}"
+            );
             door.plain_pages.lock().unwrap().clear();
         }
         assert_eq!(flags(&receiver), BTreeSet::from([Source::DesktopApp]));

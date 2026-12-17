@@ -2,7 +2,8 @@
 
 use super::{error, unavailable, ErrorBody, RefusalCode};
 use crate::login_capture::vault::BoxFuture;
-use serde_json::{json, Value};
+use serde::{de, Deserialize};
+use serde_json::{json, Map, Value};
 use std::{path::PathBuf, time::Duration};
 use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
@@ -67,7 +68,8 @@ impl DaemonDoor {
         write_frame(&mut stream, &frame)
             .await
             .map_err(unavailable)?;
-        let opened = receive(&mut stream, 0, 1).await?;
+        let opened: Value =
+            serde_json::from_slice(&receive(&mut stream, 0, 1).await?.body).map_err(unavailable)?;
         let channel = opened["route_channel"]
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
@@ -91,18 +93,63 @@ impl DaemonDoor {
             .await
             .map_err(unavailable)?;
         let reply = receive(&mut stream, channel, 2).await?;
-        reply
-            .get("result")
-            .cloned()
-            .ok_or_else(|| unavailable("door reply has no result"))
+        decode_result(method, &params, &reply.body)
     }
+}
+
+pub(super) fn decode_result(method: &str, params: &Value, body: &[u8]) -> Result<Value, ErrorBody> {
+    if matches!(
+        (method, params.get("cutId")),
+        ("session.digest", _) | ("session.read", None)
+    ) {
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(deserialize_with = "unique_object")]
+            result: Value,
+        }
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(unavailable("invalid door reply envelope"));
+        }
+        return serde_json::from_slice::<Envelope>(body)
+            .map(|reply| reply.result)
+            .map_err(unavailable);
+    }
+    let reply: Value = serde_json::from_slice(body).map_err(unavailable)?;
+    reply
+        .get("result")
+        .cloned()
+        .ok_or_else(|| unavailable("door reply has no result"))
+}
+
+/// A duplicated member can conceal a conflicting offset or digest if the
+/// result is decoded directly into a JSON value, which keeps only one value.
+fn unique_object<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    struct Object;
+    impl<'de> de::Visitor<'de> for Object {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a session result object")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut fields: A) -> Result<Value, A::Error> {
+            let mut value = Map::new();
+            while let Some((key, field)) = fields.next_entry::<String, Value>()? {
+                if value.insert(key, field).is_some() {
+                    return Err(de::Error::custom("duplicate member in session result"));
+                }
+            }
+            Ok(Value::Object(value))
+        }
+    }
+    deserializer.deserialize_map(Object)
 }
 
 async fn receive(
     stream: &mut tokio::net::TcpStream,
     channel: u16,
     corr: u64,
-) -> Result<Value, ErrorBody> {
+) -> Result<Frame, ErrorBody> {
     loop {
         let frame = read_frame(stream)
             .await
@@ -116,7 +163,7 @@ async fn receive(
                 .unwrap_or_else(|_| error(RefusalCode::Unavailable, "malformed door refusal")));
         }
         if frame.header.ty == FrameType::Response {
-            return serde_json::from_slice(&frame.body).map_err(unavailable);
+            return Ok(frame);
         }
     }
 }
@@ -139,12 +186,13 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+pub(super) fn is_lower_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub(super) fn unhex(text: &str) -> Result<Vec<u8>, ErrorBody> {
-    if !text.len().is_multiple_of(2)
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !text.len().is_multiple_of(2) || !is_lower_hex(text) {
         return Err(error(
             RefusalCode::DigestMismatch,
             "invalid hex in marks stream",
