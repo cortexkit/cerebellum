@@ -113,7 +113,7 @@ impl Launcher for Unverified {
     }
 }
 
-fn failure(error: Failure) -> Refusal {
+pub(super) fn failure(error: Failure) -> Refusal {
     match error {
         Failure::Unverified => Refusal::Unavailable("helper_unverified"),
         Failure::RevisionMismatch => Refusal::Unavailable("helper_revision_mismatch"),

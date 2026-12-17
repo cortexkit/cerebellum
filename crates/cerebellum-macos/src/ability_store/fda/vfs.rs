@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use rusqlite::ffi::{self, sqlite3_file, sqlite3_io_methods, sqlite3_vfs};
 
-use super::sqlite::MAX_WAL_BYTES;
+use super::checked_open::{self, CheckedFile};
+use super::sqlite::{MAX_SQLITE_PAGE_BYTES, MAX_WAL_BYTES};
 use super::vnode::{self, Identity, Snapshot};
 #[cfg(any(test, feature = "test-support"))]
 use super::SqliteOpenTest;
@@ -18,15 +19,13 @@ use super::SqliteOpenTest;
 type WalAccessHook = Box<dyn FnOnce() -> std::io::Result<()>>;
 
 pub(super) struct Files {
-    pub main: Identity,
+    pub main: CheckedFile,
     pub wal: Option<WalFiles>,
 }
 
 pub(super) struct WalFiles {
-    pub wal: Identity,
-    pub shm: Identity,
-    pub wal_path: Vec<u8>,
-    pub shm_path: Vec<u8>,
+    pub wal: CheckedFile,
+    pub shm: CheckedFile,
 }
 
 pub(super) struct Context {
@@ -35,6 +34,7 @@ pub(super) struct Context {
     failure: Cell<Option<c_int>>,
     saw_wal: Cell<bool>,
     saw_shm: Cell<bool>,
+    wal_bytes_left: Cell<i64>,
     pub deadline: Instant,
     #[cfg(any(test, feature = "test-support"))]
     test: SqliteOpenTest,
@@ -56,6 +56,21 @@ impl Context {
 
     pub(super) fn saw_wal_pair(&self) -> bool {
         self.files.wal.is_none() || (self.saw_wal.get() && self.saw_shm.get())
+    }
+
+    pub(super) fn check_wal_size(&self) -> Result<(), c_int> {
+        if let Some(wal) = &self.files.wal {
+            let size = wal
+                .wal
+                .file
+                .metadata()
+                .map_err(|_| self.fail(ffi::SQLITE_IOERR_FSTAT))?
+                .len();
+            if size > MAX_WAL_BYTES as u64 {
+                return Err(self.fail(ffi::SQLITE_IOERR_FSTAT));
+            }
+        }
+        Ok(())
     }
 
     fn observed(
@@ -100,6 +115,9 @@ impl Registration {
         deadline: Instant,
         #[cfg(any(test, feature = "test-support"))] mut test: SqliteOpenTest,
     ) -> Result<Self, c_int> {
+        if !checked_open::ready() {
+            return Err(ffi::SQLITE_CANTOPEN);
+        }
         // SAFETY: this name is a NUL-terminated constant. SQLite owns unix.
         let unix = unsafe { ffi::sqlite3_vfs_find(c"unix".as_ptr()) };
         if unix.is_null() {
@@ -111,6 +129,7 @@ impl Registration {
             failure: Cell::new(None),
             saw_wal: Cell::new(false),
             saw_shm: Cell::new(false),
+            wal_bytes_left: Cell::new(MAX_WAL_BYTES + MAX_SQLITE_PAGE_BYTES),
             deadline,
             #[cfg(any(test, feature = "test-support"))]
             before_wal_access: RefCell::new(test.before_wal_access.take()),
@@ -214,12 +233,20 @@ unsafe extern "C" fn open(
                 | ffi::SQLITE_OPEN_EXCLUSIVE
                 | ffi::SQLITE_OPEN_DELETEONCLOSE))
             | ffi::SQLITE_OPEN_READONLY;
-        let (expected, wal) = if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 {
-            (Some(state.files.main), false)
-        } else if flags & ffi::SQLITE_OPEN_WAL != 0 {
-            (state.files.wal.as_ref().map(|wal| wal.wal), true)
+        let wal = if flags & ffi::SQLITE_OPEN_WAL != 0 {
+            let Some(wal) = &state.files.wal else {
+                return state.fail(ffi::SQLITE_CANTOPEN);
+            };
+            Some(wal)
         } else {
-            (None, false)
+            None
+        };
+        let checked = if let Some(wal) = wal {
+            &wal.wal
+        } else if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 {
+            &state.files.main
+        } else {
+            return state.fail(ffi::SQLITE_CANTOPEN);
         };
         let Some(delegate) = (*state.unix).xOpen else {
             return state.fail(ffi::SQLITE_CANTOPEN);
@@ -234,10 +261,12 @@ unsafe extern "C" fn open(
             return state.fail(ffi::SQLITE_IOERR);
         };
         let mut actual_flags = 0;
-        let result = delegate(state.unix, name, inner, flags, &mut actual_flags);
+        let result = checked_open::with_checked_file(checked, || {
+            delegate(state.unix, name, inner, flags, &mut actual_flags)
+        });
         let seen = vnode::snapshot()
             .ok()
-            .and_then(|after| state.observed(&before, &after, expected).ok());
+            .and_then(|after| state.observed(&before, &after, Some(checked.identity)).ok());
         // A successful open without a new matching descriptor is not usable:
         // unix can reuse descriptors, but we have not seen how one was opened.
         let status = match (result, seen) {
@@ -268,7 +297,7 @@ unsafe extern "C" fn open(
             close_inner(inner);
             return state.fail(ffi::SQLITE_CANTOPEN);
         }
-        if wal {
+        if wal.is_some() {
             state.saw_wal.set(true);
         }
         file.cast::<WrappedFile>().write(WrappedFile {
@@ -276,7 +305,7 @@ unsafe extern "C" fn open(
             inner,
             context: state,
             shm: None,
-            wal,
+            wal: wal.is_some(),
         });
         if !out_flags.is_null() {
             *out_flags = actual_flags;
@@ -296,10 +325,10 @@ unsafe extern "C" fn access(
         let state = context(vfs);
         let path = CStr::from_ptr(name).to_bytes();
         let sidecar = state.files.wal.as_ref().filter(|wal| {
-            flags == ffi::SQLITE_ACCESS_EXISTS && (path == wal.wal_path || path == wal.shm_path)
+            flags == ffi::SQLITE_ACCESS_EXISTS && (path == wal.wal.path || path == wal.shm.path)
         });
         #[cfg(any(test, feature = "test-support"))]
-        if sidecar.is_some_and(|wal| path == wal.wal_path) {
+        if sidecar.is_some_and(|wal| path == wal.wal.path) {
             if let Some(hook) = state.before_wal_access.take() {
                 if hook().is_err() {
                     return state.fail(ffi::SQLITE_IOERR_ACCESS);
@@ -341,10 +370,23 @@ macro_rules! vfs_delegate {
 vfs_delegate!(full_pathname, xFullPathname, ffi::SQLITE_CANTOPEN;
     name: *const c_char, capacity: c_int, out: *mut c_char);
 vfs_delegate!(randomness, xRandomness, 0; count: c_int, out: *mut c_char);
-vfs_delegate!(sleep, xSleep, 0; micros: c_int);
 vfs_delegate!(current_time, xCurrentTime, ffi::SQLITE_ERROR; out: *mut f64);
 vfs_delegate!(last_error, xGetLastError, 0; count: c_int, out: *mut c_char);
 vfs_delegate!(current_time_int64, xCurrentTimeInt64, ffi::SQLITE_ERROR; out: *mut i64);
+
+unsafe extern "C" fn sleep(vfs: *mut sqlite3_vfs, micros: c_int) -> c_int {
+    // SAFETY: this VFS and its context remain live throughout the callback.
+    let state = unsafe { context(vfs) };
+    let remaining = state.deadline.saturating_duration_since(Instant::now());
+    let delay = u128::from(micros.max(0) as u32).min(remaining.as_micros()) as u64;
+    if delay != 0 {
+        std::thread::sleep(std::time::Duration::from_micros(delay));
+    }
+    if Instant::now() >= state.deadline {
+        state.fail(ffi::SQLITE_INTERRUPT);
+    }
+    delay as c_int
+}
 
 unsafe fn close_inner(inner: *mut sqlite3_file) -> c_int {
     // SAFETY: inner is our SQLite allocation. SQLite can leave methods null
@@ -394,12 +436,18 @@ file_delegate!(reserved, xCheckReservedLock, ffi::SQLITE_IOERR_CHECKRESERVEDLOCK
     output: *mut c_int);
 file_delegate!(sector_size, xSectorSize, 4096, !0;);
 file_delegate!(device_characteristics, xDeviceCharacteristics, 0, !SQLITE_IOCAP_IMMUTABLE;);
-file_delegate!(shm_lock, xShmLock, ffi::SQLITE_IOERR_SHMLOCK, !0;
+file_delegate!(shm_lock_inner, xShmLock, ffi::SQLITE_IOERR_SHMLOCK, !0;
     offset: c_int, count: c_int, flags: c_int);
 
 // Constants absent from the non-bundled 3.14 bindings (`sqlite3.h`).
 const SQLITE_IOCAP_IMMUTABLE: c_int = 0x00002000;
 pub(super) const SQLITE_READONLY_CANTINIT: c_int = ffi::SQLITE_READONLY | (5 << 8);
+const SHM_REGION_BYTES: c_int = 32 * 1024;
+// SQLite's WAL format has a 32-byte header and each frame has a 24-byte
+// header plus a page of at least 512 bytes. Index region zero loses 34
+// of its 4096 frame slots to the SHM header.
+const MAX_INDEX_SLOTS: u64 = ((MAX_WAL_BYTES as u64 - 32) / (512 + 24)) + 34;
+const MAX_SHM_REGIONS: c_int = MAX_INDEX_SLOTS.div_ceil(4096) as c_int;
 
 unsafe extern "C" fn read(
     file: *mut sqlite3_file,
@@ -427,6 +475,12 @@ unsafe extern "C" fn read(
             {
                 return state.fail(ffi::SQLITE_IOERR_READ);
             }
+            let remaining = state.wal_bytes_left.get() - i64::from(amount);
+            if remaining < 0 {
+                return state.fail(ffi::SQLITE_IOERR_READ);
+            }
+            // Count attempts, including short reads and retries on the same bytes.
+            state.wal_bytes_left.set(remaining);
         }
         read_inner(file, output, amount, offset)
     }
@@ -487,6 +541,12 @@ unsafe extern "C" fn shm_map(
         *out = ptr::null_mut();
         let wrapped = &mut *file.cast::<WrappedFile>();
         let state = &*wrapped.context;
+        if Instant::now() >= state.deadline {
+            return state.fail(ffi::SQLITE_INTERRUPT);
+        }
+        if !(0..MAX_SHM_REGIONS).contains(&page) || size != SHM_REGION_BYTES {
+            return state.fail(ffi::SQLITE_IOERR_SHMMAP);
+        }
         let Some(wal) = &state.files.wal else {
             return state.fail(ffi::SQLITE_IOERR_SHMMAP);
         };
@@ -497,18 +557,25 @@ unsafe extern "C" fn shm_map(
             return state.fail(ffi::SQLITE_IOERR_SHMMAP);
         };
         // Never allow unix to extend the SHM file, even if SQLite asks to.
-        let status = delegate(wrapped.inner, page, size, 0, out);
+        let status = checked_open::with_checked_file(&wal.shm, || {
+            delegate(wrapped.inner, page, size, 0, out)
+        });
         let checked = vnode::snapshot().ok().and_then(|after| {
-            let seen = state.observed(&before, &after, Some(wal.shm)).ok()?;
+            let seen = state
+                .observed(&before, &after, Some(wal.shm.identity))
+                .ok()?;
             Some(seen.or_else(|| {
                 wrapped.shm.filter(|fd| {
-                    after
-                        .get(fd)
-                        .is_some_and(|open| open.is_read_only() && open.identity() == wal.shm)
+                    after.get(fd).is_some_and(|open| {
+                        open.is_read_only() && open.identity() == wal.shm.identity
+                    })
                 })
             }))
         });
         match (status, checked) {
+            (ffi::SQLITE_OK | ffi::SQLITE_READONLY, _) if page != 0 && (*out).is_null() => {
+                state.fail(ffi::SQLITE_IOERR_SHMMAP)
+            }
             (_, None)
             | (ffi::SQLITE_OK | ffi::SQLITE_READONLY | SQLITE_READONLY_CANTINIT, Some(None)) => {
                 *out = ptr::null_mut();
@@ -535,6 +602,23 @@ unsafe extern "C" fn shm_map(
                 status
             }
         }
+    }
+}
+
+unsafe extern "C" fn shm_lock(
+    file: *mut sqlite3_file,
+    offset: c_int,
+    count: c_int,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: SQLite passes a live wrapper for both lock and unlock calls.
+    unsafe {
+        let state = &*(*file.cast::<WrappedFile>()).context;
+        // Unlock still has to work while an interrupted reader closes.
+        if flags & ffi::SQLITE_SHM_LOCK != 0 && Instant::now() >= state.deadline {
+            return state.fail(ffi::SQLITE_INTERRUPT);
+        }
+        shm_lock_inner(file, offset, count, flags)
     }
 }
 
@@ -594,39 +678,46 @@ const WAL_METHODS: sqlite3_io_methods = sqlite3_io_methods {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::{fs::File, path::Path, time::Duration};
 
-    #[test]
-    fn wal_read_ending_past_the_limit_does_not_reach_the_inner_vfs() {
-        // The delegate fills the buffer so the test can tell if even part of
-        // an out-of-bounds read was forwarded to it.
-        unsafe extern "C" fn fill(
-            _: *mut sqlite3_file,
-            output: *mut c_void,
-            amount: c_int,
-            _: i64,
-        ) -> c_int {
-            // SAFETY: both calls in this test pass a buffer of `amount` bytes.
-            unsafe { output.cast::<u8>().write_bytes(1, amount as usize) };
-            ffi::SQLITE_OK
-        }
+    fn unused_file() -> CheckedFile {
+        let path = Path::new("/dev/null");
+        CheckedFile::new(File::open(path).unwrap(), path).unwrap()
+    }
 
-        let context = Context {
+    fn test_context(wal: Option<WalFiles>, deadline: Instant) -> Context {
+        Context {
             unix: ptr::null_mut(),
             files: Files {
-                main: Identity {
-                    device: 0,
-                    inode: 0,
-                },
-                wal: None,
+                main: unused_file(),
+                wal,
             },
             failure: Cell::new(None),
             saw_wal: Cell::new(false),
             saw_shm: Cell::new(false),
-            deadline: Instant::now() + Duration::from_secs(10),
+            wal_bytes_left: Cell::new(MAX_WAL_BYTES + MAX_SQLITE_PAGE_BYTES),
+            deadline,
             test: SqliteOpenTest::default(),
             before_wal_access: RefCell::new(None),
-        };
+        }
+    }
+
+    // The delegate fills the buffer so tests can detect any forwarded read.
+    unsafe extern "C" fn fill(
+        _: *mut sqlite3_file,
+        output: *mut c_void,
+        amount: c_int,
+        _: i64,
+    ) -> c_int {
+        // SAFETY: the tests supply a buffer of `amount` bytes.
+        unsafe { output.cast::<u8>().write_bytes(1, amount as usize) };
+        ffi::SQLITE_OK
+    }
+
+    #[test]
+    fn wal_read_ending_past_the_limit_does_not_reach_the_inner_vfs() {
+        let _guard = super::super::tests::FIXTURE_LOCK.lock().unwrap();
+        let context = test_context(None, Instant::now() + Duration::from_secs(10));
         let methods = sqlite3_io_methods {
             xRead: Some(fill),
             ..READ_METHODS
@@ -657,5 +748,106 @@ mod tests {
         }
         assert_eq!(context.failure(), Some(ffi::SQLITE_IOERR_READ));
         assert_eq!(bytes, [0, 0]);
+    }
+
+    #[test]
+    fn repeated_wal_reads_share_one_io_budget() {
+        let _guard = super::super::tests::FIXTURE_LOCK.lock().unwrap();
+        let context = test_context(None, Instant::now() + Duration::from_secs(10));
+        let methods = sqlite3_io_methods {
+            xRead: Some(fill),
+            ..READ_METHODS
+        };
+        let mut inner = sqlite3_file { pMethods: &methods };
+        let mut wrapped = WrappedFile {
+            methods: &READ_METHODS,
+            inner: &mut inner,
+            context: &context,
+            shm: None,
+            wal: true,
+        };
+        let file = (&mut wrapped as *mut WrappedFile).cast();
+        let mut page = vec![0_u8; 65_536];
+        // SAFETY: the wrapper and buffer remain live for all synchronous reads.
+        unsafe {
+            for _ in 0..1025 {
+                assert_eq!(
+                    read(file, page.as_mut_ptr().cast(), 65_536, 0),
+                    ffi::SQLITE_OK
+                );
+            }
+            page[0] = 0;
+            assert_eq!(
+                read(file, page.as_mut_ptr().cast(), 1, 0),
+                ffi::SQLITE_IOERR_READ
+            );
+        }
+        assert_eq!(page[0], 0, "an over-budget read reached xRead");
+    }
+
+    fn shm_request(page: c_int, size: c_int, deadline: Instant) -> (c_int, Option<c_int>) {
+        unsafe extern "C" fn map(
+            _: *mut sqlite3_file,
+            _: c_int,
+            _: c_int,
+            _: c_int,
+            _: *mut *mut c_void,
+        ) -> c_int {
+            ffi::SQLITE_BUSY
+        }
+
+        let _guard = super::super::tests::FIXTURE_LOCK.lock().unwrap();
+        let context = test_context(
+            Some(WalFiles {
+                wal: unused_file(),
+                shm: unused_file(),
+            }),
+            deadline,
+        );
+        let methods = sqlite3_io_methods {
+            xShmMap: Some(map),
+            ..WAL_METHODS
+        };
+        let mut inner = sqlite3_file { pMethods: &methods };
+        let mut wrapped = WrappedFile {
+            methods: &WAL_METHODS,
+            inner: &mut inner,
+            context: &context,
+            shm: None,
+            wal: false,
+        };
+        let mut out = ptr::dangling_mut();
+        // SAFETY: both the synthetic file wrapper and the output slot are live.
+        let status = unsafe {
+            shm_map(
+                (&mut wrapped as *mut WrappedFile).cast(),
+                page,
+                size,
+                1,
+                &mut out,
+            )
+        };
+        assert!(out.is_null());
+        (status, context.failure())
+    }
+
+    #[test]
+    fn shm_rejects_region_count_and_size_outside_the_wal_index_bound() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert_eq!(shm_request(30, 32_768, deadline), (ffi::SQLITE_BUSY, None));
+        for (page, size) in [(31, 32_768), (0, 65_536), (-1, 32_768)] {
+            assert_eq!(
+                shm_request(page, size, deadline),
+                (ffi::SQLITE_IOERR_SHMMAP, Some(ffi::SQLITE_IOERR_SHMMAP))
+            );
+        }
+    }
+
+    #[test]
+    fn shm_map_refuses_an_expired_deadline_before_the_delegate() {
+        assert_eq!(
+            shm_request(0, 32_768, Instant::now()),
+            (ffi::SQLITE_INTERRUPT, Some(ffi::SQLITE_INTERRUPT))
+        );
     }
 }

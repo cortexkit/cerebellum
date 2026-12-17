@@ -15,9 +15,9 @@ use rusqlite::ffi;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Error, OpenFlags, Params, Result, Row};
 
+use super::checked_open::CheckedFile;
 use super::directory::{open_regular, StoreDirectory};
 use super::vfs::{self, Files, Registration, WalFiles};
-use super::vnode::Identity;
 #[cfg(any(test, feature = "test-support"))]
 use super::vnode::SqliteVnodeOpen;
 
@@ -29,6 +29,10 @@ static READER: Mutex<()> = Mutex::new(());
 const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
 const SQLITE_DBCONFIG_TRUSTED_SCHEMA: c_int = 1017;
 pub(super) const MAX_WAL_BYTES: i64 = 64 * 1024 * 1024;
+pub(super) const MAX_SQLITE_PAGE_BYTES: i64 = 65_536;
+// Match the largest projected ability field (a Mail body). SQLite also
+// applies its length limit to intermediate records, not just individual values.
+const MAX_SQLITE_VALUE_BYTES: c_int = 256 * 1024;
 
 /// A preflight I/O error, with the phase that produced it. A caller reporting
 /// store presence can distinguish a missing sidecar from a missing main file.
@@ -55,9 +59,9 @@ impl SqlitePreflight {
         let parent = parent.as_ref().unwrap_or(root);
         let file = open_regular(parent, name).map_err(Main)?;
         let path = parent.path().join(name);
-        let main = Identity::read(&file).map_err(Main)?;
         let mut versions = [0; 2];
         file.read_exact_at(&mut versions, 18).map_err(Main)?;
+        let main = CheckedFile::new(file, &path).map_err(Main)?;
         let wal = if versions.contains(&2) {
             let wal_name = sidecar(name, "-wal");
             let shm_name = sidecar(name, "-shm");
@@ -70,24 +74,14 @@ impl SqlitePreflight {
             }
             let shm = open_regular(parent, &shm_name).map_err(Sidecar)?;
             Some(WalFiles {
-                wal: Identity::read(&wal).map_err(Sidecar)?,
-                shm: Identity::read(&shm).map_err(Sidecar)?,
-                wal_path: parent
-                    .path()
-                    .join(wal_name)
-                    .into_os_string()
-                    .into_encoded_bytes(),
-                shm_path: parent
-                    .path()
-                    .join(shm_name)
-                    .into_os_string()
-                    .into_encoded_bytes(),
+                wal: CheckedFile::new(wal, &parent.path().join(wal_name)).map_err(Sidecar)?,
+                shm: CheckedFile::new(shm, &parent.path().join(shm_name)).map_err(Sidecar)?,
             })
         } else {
             None
         };
-        // Close the preflight descriptors before opening SQLite. Closing an
-        // extra descriptor after SQLite acquires a POSIX lock could release it.
+        // The checked descriptors remain pinned until the SQLite connection
+        // closes. Closing them earlier could release its POSIX locks.
         Ok(Self {
             path,
             files: Files { main, wal },
@@ -129,6 +123,7 @@ impl SqlitePreflight {
             test,
         )
         .map_err(error)?;
+        registration.context().check_wal_size().map_err(error)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::from_bits_retain(SQLITE_OPEN_NOFOLLOW);
@@ -145,6 +140,9 @@ impl SqlitePreflight {
         // or write to the supplied int. The boxed context outlives the handle.
         unsafe {
             let handle = connection.handle();
+            ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES);
+            ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_SQL_LENGTH, 64 * 1024);
+            ffi::sqlite3_limit(handle, ffi::SQLITE_LIMIT_ATTACHED, 0);
             let mut trusted_schema = 1;
             let result = ffi::sqlite3_db_config(
                 handle,
@@ -210,8 +208,13 @@ impl SqliteReader {
         mut row: impl FnMut(&Row<'_>) -> Result<()>,
     ) -> Result<()> {
         self.finish(before_deadline(self.registration.context().deadline))?;
+        // Prepare can open its own read transaction for schema access, and
+        // stepping can open another one for the data query.
+        let context = self.registration.context();
+        self.finish(context.check_wal_size().map_err(error))?;
         let mut statement = self.finish(self.connection.prepare(sql))?;
         let mut rows = self.finish(statement.query(params))?;
+        self.finish(context.check_wal_size().map_err(error))?;
         while let Some(value) = self.finish(rows.next())? {
             row(value)?;
         }

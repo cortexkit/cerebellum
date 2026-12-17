@@ -6,8 +6,8 @@
 mod fda;
 #[cfg(feature = "ability-fda")]
 pub use fda::{
-    SqliteError, SqliteErrorCode, SqlitePreflight, SqlitePreflightError, SqliteReader,
-    SqliteResult, SqliteRow, SqliteValue, StoreDirectory,
+    initialize_fda_sqlite, SqliteError, SqliteErrorCode, SqlitePreflight, SqlitePreflightError,
+    SqliteReader, SqliteResult, SqliteRow, SqliteValue, StoreDirectory,
 };
 #[cfg(all(feature = "ability-fda", any(test, feature = "test-support")))]
 pub use fda::{SqliteOpenResult, SqliteOpenTest, SqliteVnodeOpen};

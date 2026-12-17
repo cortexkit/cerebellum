@@ -13,9 +13,11 @@ use std::{
 };
 
 use cerebellum_ability::{
+    caps::{self, ENTRY_BYTES, FREE_TEXT_BYTES},
     emlx,
     filter::TaggedItem,
     helper_server::{ErrorCode, PermissionStatus, Setup, Store, TokenStatus},
+    ids::MAX_ID_BYTES,
     items::{
         Address, BodyState, Conversation, Item, MailMessage, MailSummary, Mailbox, Message,
         TextState,
@@ -296,6 +298,7 @@ struct Chat {
     account: Option<String>,
     participants: Vec<String>,
     last_message_ms: Option<i64>,
+    truncated: Vec<String>,
 }
 
 impl Chat {
@@ -321,7 +324,7 @@ impl Chat {
             title: self.title,
             participants: self.participants,
             last_message_ms: self.last_message_ms,
-            truncated: Vec::new(),
+            truncated: self.truncated,
         })
     }
 }
@@ -329,24 +332,30 @@ impl Chat {
 fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
     let mut chats: Vec<Chat> = Vec::new();
     let mut visit = |row: &cerebellum_macos::ability_store::SqliteRow<'_>| -> SqliteResult<()> {
-        let id: String = row.get(0)?;
-        let participant: Option<String> = row.get(4)?;
-        if let Some(chat) = chats.last_mut().filter(|chat| chat.id == id) {
-            chat.participants.extend(participant);
-        } else {
+        let id = bounded_id(row, 0)?;
+        if chats.last().is_none_or(|chat| chat.id != id) {
+            let mut truncated = Vec::new();
             chats.push(Chat {
                 id,
-                title: row
-                    .get::<_, Option<String>>(1)?
+                title: marked_text(row, 1, FREE_TEXT_BYTES, "title", &mut truncated)?
                     .filter(|name| !name.is_empty()),
-                identifier: row.get(2)?,
-                account: row.get(3)?,
-                participants: participant.into_iter().collect(),
+                identifier: bounded_text(row, 2, FREE_TEXT_BYTES)?.0,
+                account: bounded_text(row, 3, FREE_TEXT_BYTES)?.0,
+                participants: Vec::new(),
                 last_message_ms: row
                     .get::<_, Option<i64>>(5)?
                     .and_then(manifest::chat_date_ms),
+                truncated,
             });
         }
+        let chat = chats.last_mut().expect("pushed above");
+        chat.participants.extend(marked_text(
+            row,
+            4,
+            FREE_TEXT_BYTES,
+            "participants",
+            &mut chat.truncated,
+        )?);
         Ok(())
     };
     match id {
@@ -364,7 +373,7 @@ fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
 fn mailboxes(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     let mut visit = |row: &cerebellum_macos::ability_store::SqliteRow<'_>| {
-        ids.push(row.get(0)?);
+        ids.push(bounded_id(row, 0)?);
         Ok(())
     };
     match id {
@@ -529,9 +538,57 @@ fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope)
     serde_json::to_value(page).map_err(|_| FAILED)
 }
 
+fn borrowed_text<'a>(row: &'a SqliteRow<'_>, index: usize) -> SqliteResult<Option<&'a str>> {
+    let value = row.get_ref(index)?;
+    value.as_str_or_null().map_err(|error| {
+        SqliteError::FromSqlConversionFailure(index, value.data_type(), Box::new(error))
+    })
+}
+
+fn bounded_text(
+    row: &SqliteRow<'_>,
+    index: usize,
+    cap: usize,
+) -> SqliteResult<(Option<String>, bool)> {
+    let Some(text) = borrowed_text(row, index)? else {
+        return Ok((None, false));
+    };
+    let prefix = caps::string_prefix(text, cap);
+    Ok((Some(prefix.to_owned()), prefix.len() != text.len()))
+}
+
+fn bounded_id(row: &SqliteRow<'_>, index: usize) -> SqliteResult<String> {
+    // IDs must match scope and cursor keys byte for byte, never a prefix.
+    borrowed_text(row, index)?
+        .filter(|text| text.len() <= MAX_ID_BYTES)
+        .map(str::to_owned)
+        .ok_or(SqliteError::InvalidQuery)
+}
+
+fn mark_cut(truncated: &mut Vec<String>, field: &str, cut: bool) {
+    if cut && !truncated.iter().any(|name| name == field) {
+        truncated.push(field.to_owned());
+    }
+}
+
+fn marked_text(
+    row: &SqliteRow<'_>,
+    index: usize,
+    cap: usize,
+    field: &str,
+    truncated: &mut Vec<String>,
+) -> SqliteResult<Option<String>> {
+    let (text, cut) = bounded_text(row, index, cap)?;
+    mark_cut(truncated, field, cut);
+    Ok(text)
+}
+
 fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
-    let (text, text_state, truncated) = if let Some(text) = row.get(4)? {
-        (Some(text), TextState::Ok, Vec::new())
+    let (text, cut) = bounded_text(row, 4, FREE_TEXT_BYTES)?;
+    let (text, text_state, mut truncated) = if text.is_some() {
+        let mut truncated = Vec::new();
+        mark_cut(&mut truncated, "text", cut);
+        (text, TextState::Ok, truncated)
     } else {
         match row.get_ref(5)?.as_blob_or_null() {
             Ok(Some(body)) => {
@@ -546,14 +603,17 @@ fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
             Err(_) => (None, TextState::Undecodable, Vec::new()),
         }
     };
+    let from_me = row.get(2)?;
+    let (sender, cut) = bounded_text(row, 3, ENTRY_BYTES)?;
+    mark_cut(&mut truncated, "sender", cut && from_me != Some(true));
     Ok(Message {
-        id: row.get(0)?,
-        conversation: row.get(6)?,
+        id: bounded_id(row, 0)?,
+        conversation: bounded_id(row, 6)?,
         sent_ms: row
             .get::<_, Option<i64>>(1)?
             .and_then(manifest::chat_date_ms),
-        from_me: row.get(2)?,
-        sender: row.get(3)?,
+        from_me,
+        sender,
         text,
         text_state,
         truncated,
@@ -571,19 +631,22 @@ fn mail_summary(reader: &SqliteReader, row: &SqliteRow<'_>) -> SqliteResult<(i64
 
 /// The summary columns shared by the get and page queries, without recipients.
 fn mail_summary_fields(row: &SqliteRow<'_>, rowid: i64) -> SqliteResult<MailSummary> {
+    let mut truncated = Vec::new();
+    let (from, cut) = address(row, 3, 4)?;
+    mark_cut(&mut truncated, "from", cut);
     Ok(MailSummary {
         id: rowid.to_string(),
-        mailbox: row.get(1)?,
+        mailbox: bounded_id(row, 1)?,
         date_ms: row
             .get::<_, Option<i64>>(2)?
             .and_then(manifest::mail_date_ms),
-        from: address(row, 3, 4)?,
+        from,
         to: Vec::new(),
         cc: Vec::new(),
-        subject: row.get(5)?,
+        subject: marked_text(row, 5, FREE_TEXT_BYTES, "subject", &mut truncated)?,
         read: row.get(6)?,
         flagged: row.get(7)?,
-        truncated: Vec::new(),
+        truncated,
     })
 }
 
@@ -595,24 +658,26 @@ fn add_recipient(
     addr: usize,
     name: usize,
 ) -> SqliteResult<()> {
-    if let Some(address) = address(row, addr, name)? {
-        match row.get::<_, Option<i64>>(kind)? {
-            Some(0) => summary.to.push(address),
-            Some(1) => summary.cc.push(address),
-            _ => (),
-        }
+    let (address, cut) = address(row, addr, name)?;
+    if let Some(address) = address {
+        let (recipients, field) = match row.get::<_, Option<i64>>(kind)? {
+            Some(0) => (&mut summary.to, "to"),
+            Some(1) => (&mut summary.cc, "cc"),
+            _ => return Ok(()),
+        };
+        recipients.push(address);
+        mark_cut(&mut summary.truncated, field, cut);
     }
     Ok(())
 }
 
-fn address(row: &SqliteRow<'_>, addr: usize, name: usize) -> SqliteResult<Option<Address>> {
-    let Some(address) = row.get(addr)? else {
-        return Ok(None);
+fn address(row: &SqliteRow<'_>, addr: usize, name: usize) -> SqliteResult<(Option<Address>, bool)> {
+    let (address, addr_cut) = bounded_text(row, addr, ENTRY_BYTES)?;
+    let Some(address) = address else {
+        return Ok((None, false));
     };
-    Ok(Some(Address {
-        name: row.get(name)?,
-        address,
-    }))
+    let (name, name_cut) = bounded_text(row, name, ENTRY_BYTES)?;
+    Ok((Some(Address { name, address }), addr_cut || name_cut))
 }
 
 fn mail_get(
@@ -644,7 +709,8 @@ fn mail_get(
     if !scope.contains(&summary.mailbox) {
         return Err(NOT_FOUND);
     }
-    let (body, body_state, truncated) = mail_body(root, &summary.mailbox, rowid);
+    let (body, body_state, mut truncated) = mail_body(root, &summary.mailbox, rowid);
+    truncated.extend(summary.truncated);
     let mut item = Item::MailMessage(MailMessage {
         id: summary.id,
         mailbox: summary.mailbox,
@@ -756,6 +822,45 @@ mod tests {
     const CHAT_DB: &str = "Library/Messages/chat.db";
     const MAIL_DB: &str = "Library/Mail/V10/MailData/Envelope Index";
 
+    #[test]
+    fn message_and_mail_projection_copy_only_bounded_text_prefixes() {
+        let fixture = Fixture::new();
+        drop(fixture.database(CHAT_DB, Token::Messages));
+        let root = StoreDirectory::fixture_home(&fixture.home).unwrap();
+        let reader = SqlitePreflight::read(&root, Path::new(CHAT_DB))
+            .unwrap()
+            .open_read_only(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let text = "\n".repeat(FREE_TEXT_BYTES);
+        let address = "é".repeat(ENTRY_BYTES);
+        reader
+            .query(
+                "SELECT 'id', NULL, 0, ?1, ?2, NULL, 'chat'",
+                (&address, &text),
+                |row| {
+                    let message = chat_message(row)?;
+                    assert_eq!(message.text, Some("\n".repeat(FREE_TEXT_BYTES / 2)));
+                    assert_eq!(message.sender, Some("é".repeat(ENTRY_BYTES / 2)));
+                    assert_eq!(message.truncated, ["text", "sender"]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        reader
+            .query(
+                "SELECT 1, 'mailbox', NULL, ?1, NULL, ?2, 0, 0",
+                (&address, &text),
+                |row| {
+                    let mail = mail_summary_fields(row, 1)?;
+                    assert_eq!(mail.subject, Some("\n".repeat(FREE_TEXT_BYTES / 2)));
+                    assert_eq!(mail.from.unwrap().address, "é".repeat(ENTRY_BYTES / 2));
+                    assert_eq!(mail.truncated, ["from", "subject"]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
     struct Fixture {
         home: PathBuf,
         _lock: MutexGuard<'static, ()>,
@@ -764,6 +869,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let lock = FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            cerebellum_macos::ability_store::initialize_fda_sqlite();
             let home = PathBuf::from(format!(
                 "/tmp/cerebellum-ability-fda-{}",
                 std::process::id()
@@ -2182,9 +2288,9 @@ mod tests {
             preflight.open_read_only_for_test(
                 deadline,
                 SqliteOpenTest {
-                // Let SQLite read the header, then advance only the WAL read
-                // callback's clock at the first frame. The outer SQL deadline
-                // could otherwise hide a missing check by refusing the result later.
+                    // Let SQLite read the header, then advance only the WAL read
+                    // callback's clock at the first frame. The outer SQL deadline
+                    // could otherwise hide a missing check by refusing the result later.
                     wal_read_now: Some(Box::new(move |offset| {
                         if offset == 0 {
                             Instant::now()
@@ -2248,10 +2354,9 @@ mod tests {
             ),
             FAILED,
         );
-        // The rejected descriptor is recorded too: it was read-only but did
-        // not match the preflight identity, so the wrapper must refuse it.
+        // The changed name must now be refused before SQLite opens a descriptor.
         assert_ne!(replacement_id, original_id);
-        assert_opens(opens, &[replacement_id], &[replacement_id]);
+        assert!(opens.borrow().is_empty());
         assert_eq!(store_bytes(dir), replacement);
         assert_eq!(store_bytes(&detached), original);
     }

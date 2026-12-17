@@ -13,7 +13,7 @@ use rusqlite::{ffi, Connection};
 use super::*;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 const NAME: &str = "fixture ?#%.db";
 
 // Descriptor snapshots are process-wide; fixture setup in other tests must not
@@ -25,6 +25,7 @@ impl Fixture {
         let guard = FIXTURE_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        initialize_fda_sqlite();
         let path = PathBuf::from("/tmp").join(format!(
             "cerebellum-fda-{}-{}",
             std::process::id(),
@@ -417,14 +418,17 @@ fn replaced_intermediate_directory_is_refused_at_sqlites_open() {
     );
     assert_eq!(
         extended(result.err().expect("replaced inode must fail")),
-        ffi::SQLITE_IOERR
+        ffi::SQLITE_CANTOPEN
     );
     let replacement = fs::metadata(subdir.join(NAME)).unwrap();
-    assert!(test
-        .opens
-        .borrow()
-        .iter()
-        .any(|open| open.inode == replacement.ino() && open.is_read_only()));
+    assert!(
+        !test
+            .opens
+            .borrow()
+            .iter()
+            .any(|open| open.inode == replacement.ino()),
+        "SQLite opened the replacement inode"
+    );
     assert_eq!(fs::read(subdir.join(NAME)).unwrap(), before);
     assert_eq!(fs::read_dir(subdir).unwrap().count(), 1);
 }
@@ -478,4 +482,47 @@ fn open_and_query_use_the_same_absolute_deadline() {
         })
         .unwrap_err();
     assert_eq!(extended(err), ffi::SQLITE_INTERRUPT);
+}
+
+#[test]
+fn wal_over_the_cap_refuses_a_new_read_transaction_before_rows() {
+    let fixture = Fixture::new();
+    let _writer = Writer::wal(&fixture.file(""));
+    let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+    assert_eq!(rows(&reader), ["committed"]);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.file("-wal"))
+        .unwrap()
+        .set_len(super::sqlite::MAX_WAL_BYTES as u64 + 1)
+        .unwrap();
+
+    let err = reader
+        .query("SELECT value FROM fixture", [], |_| {
+            panic!("a new read transaction yielded a row with an oversized WAL");
+        })
+        .unwrap_err();
+    assert_eq!(extended(err), ffi::SQLITE_IOERR_FSTAT);
+}
+
+#[test]
+fn sqlite_value_limit_refuses_oversized_text_before_visiting_rows() {
+    let fixture = Fixture::new();
+    fixture.rollback();
+    let writer = Connection::open(fixture.file("")).unwrap();
+    writer
+        .execute(
+            "INSERT INTO fixture VALUES (?1)",
+            ["x".repeat(256 * 1024 + 1)],
+        )
+        .unwrap();
+    drop(writer);
+
+    let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+    let err = reader
+        .query("SELECT value FROM fixture WHERE rowid = 2", [], |_| {
+            panic!("SQLite returned an oversized value");
+        })
+        .unwrap_err();
+    assert_eq!(extended(err), ffi::SQLITE_TOOBIG);
 }
