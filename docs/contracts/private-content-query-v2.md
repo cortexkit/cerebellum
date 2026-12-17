@@ -90,9 +90,10 @@ for a nested field. The reasons are `missing_field`, `unknown_field`,
 A failed write or unreadable store makes every source count as private until
 the service recovers. If the service starts with a marker from an unclean
 shutdown, it treats every source as private for at least 24 hours from that
-start. A clean restart during that interval preserves its end time. The marker
-does not recover a lost write: after the interval, only flags that reached
-disk or were recorded again still apply.
+start. Repeated clean restarts during this interval can extend it. Each
+successor uses the later of the inherited end time and 24 hours after the
+previous process started. The marker does not recover a lost write: after
+the interval, only flags that reached disk or were recorded again still apply.
 
 ## Reading and saving older files
 

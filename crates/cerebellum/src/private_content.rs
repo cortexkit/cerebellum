@@ -283,10 +283,9 @@ struct Marker {
     started_ms: u64,
     fail_closed_until_ms: u64,
     /// Written only by a clean shutdown that persisted every mark it made
-    /// while an inherited window was still open. The successor then honours
-    /// just the recorded window instead of starting a new one, so restarts
-    /// inside a window do not extend it for good. Builds that predate the
-    /// field ignore it and read the same recorded window.
+    /// while an inherited window was still open. The successor uses the
+    /// recorded bounds, including 24 hours from this process's start, rather
+    /// than adding 24 hours from discovery. Older readers use the same bounds.
     #[serde(default, skip_serializing_if = "is_false")]
     clean_shutdown: bool,
 }
@@ -515,9 +514,9 @@ impl PrivateContent {
     /// the in-use marker only when every mark this process made reached the
     /// file and no earlier unclean shutdown's window is still open. With every
     /// mark persisted but a window open, it records the clean shutdown and
-    /// that window, so the next start keeps answering marked until the window
-    /// ends and no longer. Otherwise the running marker stays and the next
-    /// start treats it as a crash.
+    /// that window. The start time in the marker can extend the next reader's
+    /// window (see `Marker::recorded_until`). Otherwise the running marker
+    /// stays and the next start treats it as a crash.
     pub(crate) fn shut_down_cleanly(&self) {
         self.shut_down_cleanly_at(crate::wall_clock_ms());
     }
@@ -1197,10 +1196,8 @@ mod marker_tests {
         assert!(!marked(&successor, found + DAY));
     }
 
-    /// A clean shutdown inside an inherited window records that window, and
-    /// the next start honours exactly it rather than opening a new day. A
-    /// crash after that start still extends the window from when its marker
-    /// is found.
+    /// The process that first discovers a crash records its own start plus
+    /// one day. A later crash extends the window from its discovery.
     #[test]
     fn a_clean_shutdown_keeps_only_its_window_and_a_later_crash_extends_it() {
         let scratch = scratch();
@@ -1230,6 +1227,29 @@ mod marker_tests {
         assert!(marked(&fourth, window + 1));
         assert!(marked(&fourth, found + DAY - 1));
         assert!(!marked(&fourth, found + DAY));
+    }
+
+    #[test]
+    fn a_second_clean_handoff_can_extend_the_window_from_the_previous_start() {
+        let scratch = scratch();
+        let path = scratch.0.join(FILE_NAME);
+        drop(PrivateContent::open_at(path.clone(), 1_000));
+        let found = 2_000;
+        let first = PrivateContent::open_at(path.clone(), found);
+        first.shut_down_cleanly_at(found + 10);
+        drop(first);
+
+        let hour = 3_600_000;
+        let second_start = found + 2 * hour;
+        let second = PrivateContent::open_at(path.clone(), second_start);
+        assert!(marked(&second, second_start));
+        second.shut_down_cleanly_at(second_start + 10);
+        drop(second);
+
+        let next = PrivateContent::open_at(path, found + 3 * hour);
+        assert!(marked(&next, found + DAY));
+        assert!(marked(&next, second_start + DAY - 1));
+        assert!(!marked(&next, second_start + DAY));
     }
 
     /// A build from before the clean-shutdown field reads its marker with
