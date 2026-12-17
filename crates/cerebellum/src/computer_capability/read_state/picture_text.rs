@@ -17,8 +17,14 @@ use cerebellum_computer::app_state::picture_text::{
 };
 #[cfg(test)]
 use cerebellum_computer::app_state::picture_text::{read_picture_text_with, PictureTextPasses};
+use cerebellum_computer::app_state::source::{
+    AppStateSource, RawAppState, RereadTiming, ShellReread,
+};
+use cerebellum_computer::platform::ProcessGrant;
 use tokio::sync::Semaphore;
 
+use super::{quarantine::CallWork, ParsedReadState};
+use crate::tool_result::RESULT_BIND;
 use crate::tool_result::{set_picture_text, PICTURE_TEXT};
 use crate::{CancelHandle, TerminalArbiter};
 
@@ -28,28 +34,33 @@ static PICTURE_TEXT_PERMIT: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
 #[cfg(test)]
+#[derive(Default)]
 pub(crate) struct PictureTextWorkerTest {
-    pub(crate) permit: Arc<Semaphore>,
-    pub(crate) passes: Option<Arc<dyn PictureTextPasses>>,
-    pub(crate) recorder: Arc<PictureTextTestRecorder>,
+    pub(crate) job: PictureTextJobTest,
     pub(crate) now: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
     pub(crate) sleep: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
     pub(crate) capture: RefCell<Option<WindowImageCapture>>,
+    pub(crate) prepare_background: bool,
 }
 
-#[cfg(test)]
-impl Default for PictureTextWorkerTest {
+#[derive(Clone)]
+pub(crate) struct PictureTextJobTest {
+    pub(crate) permit: Arc<Semaphore>,
+    pub(crate) passes: Option<Arc<dyn PictureTextPasses>>,
+    pub(crate) recorder: Arc<PictureTextTestRecorder>,
+}
+
+impl Default for PictureTextJobTest {
     fn default() -> Self {
         Self {
             permit: Arc::new(Semaphore::new(1)),
             passes: None,
             recorder: Arc::default(),
-            now: None,
-            sleep: None,
-            capture: RefCell::default(),
         }
     }
 }
+
+pub(super) struct SyntheticCapture(pub WindowImageCapture, pub Arc<PictureTextTestRecorder>);
 
 #[cfg(test)]
 type ObserveFacts = dyn Fn(&PictureTextFacts) + Send + Sync;
@@ -58,7 +69,98 @@ type ObserveFacts = dyn Fn(&PictureTextFacts) + Send + Sync;
 #[derive(Default)]
 pub(crate) struct PictureTextTestRecorder {
     pub(crate) submitted: AtomicUsize,
+    pub(crate) captures: AtomicUsize,
     pub(crate) observe: Option<Box<ObserveFacts>>,
+}
+
+pub(super) fn route_allows_picture_text(
+    parsed: &ParsedReadState,
+    linux_read: bool,
+    image_permission_live: bool,
+) -> bool {
+    !linux_read
+        && image_permission_live
+        && parsed.include_image
+        && parsed.zoom.is_none()
+        && parsed.role_filter.is_empty()
+        && parsed.text_filter.is_none()
+        && PICTURE_TEXT.try_with(|_| ()).is_ok()
+        && RESULT_BIND
+            .try_with(|bind| {
+                bind.as_ref().is_some_and(|(tool, facts)| {
+                    tool == crate::flat_tools::COMPUTER_USE
+                        && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                            facts.consumer_capabilities(),
+                        )
+                })
+            })
+            .unwrap_or(false)
+}
+
+pub(super) fn reread_numbered_shell(
+    raw: &mut RawAppState,
+    source: &dyn AppStateSource,
+    grant: &ProcessGrant,
+    timing: RereadTiming<'_>,
+    work: &CallWork,
+    cancel: &CancelHandle,
+    sleep: impl FnOnce(Duration),
+) -> Option<u32> {
+    let now = timing.now;
+    let call_end = timing.call_end;
+    let mut number = None;
+    let reports = raw.reread_shell_windows_reporting(source, grant, timing, |delay, root| {
+        if work.stopped() {
+            return false;
+        }
+        let wait_end = now() + delay;
+        if wait_end >= call_end {
+            return false;
+        }
+        if let Some(root) = root {
+            let bound = wait_end.min(call_end).min(work.dispatch_deadline());
+            number = observe_during_wait(wait_end, bound, now, sleep, || {
+                if work.stopped() || cancel.is_cancelled() {
+                    return None;
+                }
+                source.element_window_number_until(grant, &root.handle, bound)
+            });
+        } else {
+            sleep(delay);
+        }
+        !work.stopped()
+    });
+    match reports.as_slice() {
+        [ShellReread {
+            complete: true,
+            same_element: true,
+            still_shell: true,
+            before_cutoff: true,
+            ..
+        }] => number,
+        _ => None,
+    }
+}
+
+fn observe_during_wait(
+    wait_end: Instant,
+    bound: Instant,
+    now: &dyn Fn() -> Instant,
+    sleep: impl FnOnce(Duration),
+    observe: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    let mut observed_at = now();
+    let mut number = None;
+    if observed_at < bound {
+        number = observe();
+        observed_at = now();
+    }
+    // The number query spends the existing retry wait; it does not start a new one.
+    let left = wait_end.saturating_duration_since(observed_at);
+    if !left.is_zero() {
+        sleep(left);
+    }
+    number.filter(|&number| number != 0 && observed_at < bound)
 }
 
 #[derive(Clone)]
@@ -99,7 +201,7 @@ pub(super) async fn supplement_released_picture(
     dispatch_deadline: Instant,
     terminal: Option<&Arc<TerminalArbiter>>,
     cancel: &CancelHandle,
-    #[cfg(test)] fixture: Option<PictureTextWorkerTest>,
+    fixture: Option<PictureTextJobTest>,
 ) {
     let Some(publication_end) = dispatch_deadline.checked_sub(PUBLICATION_MARGIN) else {
         return;
@@ -264,7 +366,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Passes {
+    pub(super) struct Passes {
         held: Mutex<Option<HeldText>>,
         text_calls: AtomicUsize,
         outline_calls: AtomicUsize,
@@ -275,6 +377,7 @@ mod tests {
         fn text(&self, bgra: &[u8], width: u32, height: u32) -> Pass<TextPass> {
             assert!(PICTURE_TEXT.try_with(|_| ()).is_err());
             assert_eq!((width, height, bgra.len()), (8, 8, 256));
+            assert!(bgra.iter().all(|&byte| byte == 255));
             self.text_calls.fetch_add(1, Ordering::Relaxed);
             assert!(!self.panic_in_text, "fixture pass panic");
             let held = self.held.lock().unwrap().take();
@@ -341,11 +444,10 @@ mod tests {
                 end,
                 terminal,
                 &self.cancel,
-                Some(PictureTextWorkerTest {
+                Some(PictureTextJobTest {
                     permit: self.permit.clone(),
                     passes: Some(self.passes.clone()),
                     recorder: self.recorder.clone(),
-                    ..Default::default()
                 }),
             )
             .await;

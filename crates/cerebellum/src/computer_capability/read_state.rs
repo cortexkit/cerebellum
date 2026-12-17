@@ -153,7 +153,15 @@ enum ReadBackend<B> {
 struct LegacyReadBackend<B> {
     backend: B,
     #[cfg(test)]
-    synthetic_capture: Option<WindowImageCapture>,
+    synthetic_capture: Option<picture_text::SyntheticCapture>,
+}
+
+struct TreeRead {
+    raw: Result<RawAppState, StateReadFailure>,
+    manual_accessibility: Option<&'static str>,
+    seen: Option<SeenMarks>,
+    #[cfg(test)]
+    retained_window_number: Option<u32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -335,20 +343,38 @@ where
             None
         };
 
+        // Screen Recording serves only the optional image, never the tree.
+        // Do not construct a capture backend when the startup reading was not
+        // live: a later grant still requires restarting cerebellum.
+        let image_permission_live = self
+            .permissions
+            .startup_report()
+            .state(cerebellum_computer::platform::PermissionService::ScreenRecording)
+            == PermissionLiveness::Live;
         #[cfg(test)]
-        let (test_now, test_sleep, synthetic_capture) = crate::tool_result::PICTURE_TEXT_TEST
-            .try_with(|fixture| {
-                (
-                    fixture.now.clone(),
-                    fixture.sleep.clone(),
-                    fixture.capture.take(),
-                )
-            })
-            .unwrap_or_default();
+        let (test_now, test_sleep, synthetic_capture, picture_job, prepare_test_background) =
+            crate::tool_result::PICTURE_TEXT_TEST
+                .try_with(|fixture| {
+                    (
+                        fixture.now.clone(),
+                        fixture.sleep.clone(),
+                        fixture.capture.take().map(|capture| {
+                            picture_text::SyntheticCapture(capture, fixture.job.recorder.clone())
+                        }),
+                        Some(fixture.job.clone()),
+                        fixture.prepare_background,
+                    )
+                })
+                .unwrap_or_default();
         let source = self.app_state_source.clone();
         let read_grant = grant.clone();
         let expand_menus =
             sessions.zoom_expands_menus(&conversation_key, &grant, parsed.zoom.as_deref());
+        #[cfg(test)]
+        let picture_route = !expand_menus
+            && picture_text::route_allows_picture_text(&parsed, linux_read, image_permission_live);
+        #[cfg(test)]
+        let read_cancel = cancel.clone();
         let read_zoom_element = zoom_element.clone();
         let read_work = work.clone();
         let read = spawn_read_state_worker(move || {
@@ -391,24 +417,37 @@ where
             };
             #[cfg(not(test))]
             let sleep = std::thread::sleep;
+            #[cfg(test)]
+            let mut retained_window_number = None;
             let reread_shell = |raw: &mut RawAppState| {
-                raw.reread_shell_windows(
-                    source.as_ref(),
-                    &read_grant,
-                    RereadTiming {
-                        phase: std::time::Duration::from_millis(crate::budgets::AX_TREE_PHASE_MS),
-                        now: &now,
-                        call_end: read_work.deadline(),
-                    },
-                    |delay| {
-                        if read_work.stopped() || now() + delay >= read_work.deadline() {
-                            return false;
-                        }
-                        sleep(delay);
-                        !read_work.stopped()
-                    },
-                );
+                let timing = RereadTiming {
+                    phase: std::time::Duration::from_millis(crate::budgets::AX_TREE_PHASE_MS),
+                    now: &now,
+                    call_end: read_work.deadline(),
+                };
+                #[cfg(test)]
+                if picture_route {
+                    retained_window_number = picture_text::reread_numbered_shell(
+                        raw,
+                        source.as_ref(),
+                        &read_grant,
+                        timing,
+                        &read_work,
+                        &read_cancel,
+                        sleep,
+                    );
+                    return;
+                }
+                raw.reread_shell_windows(source.as_ref(), &read_grant, timing, |delay| {
+                    if read_work.stopped() || now() + delay >= read_work.deadline() {
+                        return false;
+                    }
+                    sleep(delay);
+                    !read_work.stopped()
+                });
             };
+            #[cfg(test)]
+            let mut reread_shell = reread_shell;
             let raw = if let Some((_, element)) = read_zoom_element {
                 match source.element_facts(&element) {
                     Ok(facts) if facts.pid.is_none_or(|pid| pid == read_grant.pid) => source
@@ -444,21 +483,33 @@ where
                 })
                 .map_err(StateReadFailure::Application)
             };
-            Some((
+            Some(TreeRead {
                 raw,
-                cerebellum_computer::audit::AccessibilityReadScope::current(),
-                Some(seen),
-            ))
+                manual_accessibility: cerebellum_computer::audit::AccessibilityReadScope::current(),
+                seen: Some(seen),
+                #[cfg(test)]
+                retained_window_number,
+            })
         })
         .await
-        .unwrap_or(Some((
-            Err(StateReadFailure::Application(AppStateReadError::Unreadable)),
-            None,
-            None,
-        )));
-        let Some((raw, manual_accessibility, seen)) = read else {
+        .unwrap_or(Some(TreeRead {
+            raw: Err(StateReadFailure::Application(AppStateReadError::Unreadable)),
+            manual_accessibility: None,
+            seen: None,
+            #[cfg(test)]
+            retained_window_number: None,
+        }));
+        let Some(read) = read else {
             return quarantine::stopped_before_dispatch_reply();
         };
+        #[cfg(test)]
+        let retained_window_number = read.retained_window_number;
+        let TreeRead {
+            raw,
+            manual_accessibility,
+            seen,
+            ..
+        } = read;
         let mut raw = match raw {
             Ok(raw) => raw,
             #[cfg(target_os = "linux")]
@@ -721,14 +772,6 @@ where
             element_count: count_elements(&raw.roots),
             unreadable_subtrees: raw.unreadable_subtrees,
         };
-        // Screen Recording serves only the optional image, never the tree.
-        // Do not construct a capture backend when the startup reading was not
-        // live: a later grant still requires restarting cerebellum.
-        let image_permission_live = self
-            .permissions
-            .startup_report()
-            .state(cerebellum_computer::platform::PermissionService::ScreenRecording)
-            == PermissionLiveness::Live;
         // Foreground mode uses its ordinary one-way front. Only background
         // mode temporarily brings an app forward for its picture and restores.
         let mut image_hooks = None;
@@ -802,6 +845,25 @@ where
         } else {
             None
         };
+        #[cfg(test)]
+        let background_picture = if let Some(mut picture) = background_picture {
+            // Exercise the actual front, capture and restore sequence with a
+            // synthetic driver when Windows picture preparation is unavailable.
+            if prepare_test_background && bring_to_front && !cfg!(windows) {
+                let call = fronting::FrontCall {
+                    grant: &grant,
+                    consent: &consent,
+                    cancel: &cancel,
+                    management,
+                    conversation_key: &conversation_key,
+                    input_follows: false,
+                };
+                picture.prepare(Box::pin(self.prepare_image_front(call, &admission)).await);
+            }
+            Some(picture)
+        } else {
+            None
+        };
         if !B::BACKGROUND_WINDOW_PICTURE
             && bring_to_front
             && image_permission_live
@@ -855,6 +917,12 @@ where
         });
         #[cfg(target_os = "linux")]
         let backend = linux_backend.or(backend);
+        #[cfg(test)]
+        let mut picture_to_supplement = None;
+        #[cfg(test)]
+        let capture_cancel = cancel.clone();
+        #[cfg(not(test))]
+        let capture_cancel = cancel;
         match self
             .journal_state_read(
                 identity,
@@ -865,7 +933,7 @@ where
                 ImageReadPlan {
                     requested: parsed.include_image,
                     bring_to_front,
-                    cancel: Some(cancel),
+                    cancel: Some(capture_cancel),
                     now_ms,
                     gate: None,
                     hooks: image_hooks.clone(),
@@ -875,9 +943,9 @@ where
             )
             .await
         {
-            Ok((Some(image), _, fronting, background_fronting, _)) => {
+            Ok((Some(image), _, fronting, background_fronting, _capture_owned_by_grant)) => {
                 image_fronting = background_fronting.or(image_fronting);
-                if let Some(fronting) = fronting {
+                if let Some(fronting) = &fronting {
                     reply["image_fronting"] = json!(fronting);
                 }
                 let registered = RegisteredImage {
@@ -893,15 +961,15 @@ where
                 // window. A window id that is not a window-server number is
                 // not remembered, and such an image refuses every coordinate
                 // action rather than acting on an unconfirmed window.
-                let image_id = match image.window_id.parse::<u32>() {
-                    Ok(window_number) if window_number != 0 => sessions
-                        .register_framed_window_image(
-                            &conversation_key,
-                            registered,
-                            window_number,
-                            image.window_frame,
-                        ),
-                    _ => sessions.register_image(&conversation_key, registered),
+                let window_number = image.window_id.parse::<u32>().ok().filter(|&id| id != 0);
+                let image_id = match window_number {
+                    Some(window_number) => sessions.register_framed_window_image(
+                        &conversation_key,
+                        registered,
+                        window_number,
+                        image.window_frame,
+                    ),
+                    None => sessions.register_image(&conversation_key, registered),
                 };
                 reply["image"] = json!({
                     "image_id": image_id,
@@ -910,6 +978,13 @@ where
                     "width_px": image.width_px,
                     "height_px": image.height_px,
                 });
+                #[cfg(test)]
+                if fronting.is_none()
+                    && _capture_owned_by_grant
+                    && window_number.is_some_and(|number| Some(number) == retained_window_number)
+                {
+                    picture_to_supplement = Some((image, image_id));
+                }
             }
             Ok((None, Some((reason, detail)), fronting, background_fronting, _)) => {
                 image_fronting = background_fronting.or(image_fronting);
@@ -961,6 +1036,22 @@ where
             sessions.remember_seen(&conversation_key, &grant, seen);
         }
         admission.decorate(&mut reply);
+        // Recognize only pictures known to have been taken without a focus
+        // switch. A reply saying focus was restored does not prove cleanup finished.
+        #[cfg(test)]
+        if image_hooks.is_none() && fronting.is_none() {
+            if let Some((image, image_id)) = picture_to_supplement {
+                Box::pin(picture_text::supplement_released_picture(
+                    &image,
+                    image_id,
+                    work.dispatch_deadline(),
+                    work.terminal.as_ref(),
+                    &cancel,
+                    picture_job,
+                ))
+                .await;
+            }
+        }
         reply
     }
 
@@ -1075,7 +1166,12 @@ where
                 // custody committed the real capture dispatch.
                 #[cfg(test)]
                 if image_plan.requested {
-                    if let Some(capture) = legacy.synthetic_capture {
+                    if let Some(picture_text::SyntheticCapture(capture, recorder)) =
+                        legacy.synthetic_capture
+                    {
+                        recorder
+                            .captures
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return check_owner(Ok(capture));
                     }
                 }
