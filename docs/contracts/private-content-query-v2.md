@@ -94,6 +94,18 @@ start. A clean restart during that interval preserves its end time. The marker
 does not recover a lost write: after the interval, only flags that reached
 disk or were recorded again still apply.
 
+## Reading and saving older files
+
+Opening a file does not convert it. On each save, the compatibility build
+uses the higher of the updated document's version and the minimum version
+recorded in `format-floor.json`. Imported or attributed flags require at
+least version 3. This build writes version 4 only if the existing document or
+the recorded minimum requires it. It refuses to write above version 4.
+
+The service records the minimum before replacing the file. An interrupted
+write can therefore leave version 3 data, or no file, with a minimum of 4.
+The next save uses version 4 in either case.
+
 The [wire samples](../../crates/cerebellum/tests/vectors/private-content-query-v2/)
 include a marked head, an unmarked automation, an unknown owner with the same
 reference and number as the head, and an unexpected request field.
