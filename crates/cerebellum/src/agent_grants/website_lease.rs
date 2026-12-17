@@ -92,6 +92,7 @@ impl WebsiteTime {
         Some(WebsiteDeadline {
             granted_at_ms: settled.wall_ms,
             answer_stamp_ms,
+            accepted_at_ms: None,
             wall_ms: settled.wall_ms.checked_add(left_ms)?,
             uptime_ns,
             epoch: Arc::clone(settled.epoch.as_ref()?),
@@ -105,6 +106,7 @@ impl WebsiteTime {
         Some(WebsiteDeadline {
             granted_at_ms: self.wall_ms,
             answer_stamp_ms: self.wall_ms,
+            accepted_at_ms: None,
             wall_ms,
             uptime_ns: self.uptime_ns.checked_add(
                 wall_ms
@@ -134,6 +136,9 @@ impl WebsiteTime {
 pub(crate) struct WebsiteDeadline {
     pub(crate) granted_at_ms: u64,
     pub(super) answer_stamp_ms: u64,
+    /// Only a wall stamp supplied with the answer can prove to a delayed
+    /// revoke that the person granted permission again after requesting it.
+    pub(super) accepted_at_ms: Option<u64>,
     pub(super) wall_ms: u64,
     uptime_ns: u64,
     epoch: Arc<()>,

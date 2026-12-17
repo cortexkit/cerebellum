@@ -3558,8 +3558,12 @@ mod tests {
 
     #[tokio::test]
     async fn browser_grant_question_renders_and_mints_the_exact_disclosed_scope() {
+        const SETTLED_AT_MS: u64 = 100;
         let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
             crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                .with_clock(Arc::new(
+                    crate::browser_standing_grants::ManualWallClock::at(SETTLED_AT_MS),
+                ))
                 .with_test_website_clock(),
         ));
         let (reply, question) = plane
@@ -3621,8 +3625,7 @@ mod tests {
         // five minutes an application-control question gets.
         assert_eq!(question.deadline, Duration::from_secs(30 * 60));
 
-        let answered_at_ms =
-            answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
+        answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
         let rows = plane
             .agent_grants()
             .live_rows(None, plane.agent_grants().now_ms())
@@ -3646,7 +3649,7 @@ mod tests {
                 ]
             );
             assert_eq!(row.max_level, MUTATE_DURABLE);
-            assert_eq!(row.granted_at_ms, answered_at_ms);
+            assert_eq!(row.granted_at_ms, SETTLED_AT_MS);
             assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + 1_800_000));
             for origin in [
                 "https://example.com",

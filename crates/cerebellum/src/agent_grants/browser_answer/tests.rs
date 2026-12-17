@@ -7,6 +7,7 @@ use crate::authorization::{
     HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE,
 };
 use crate::browser_standing_grants::ManualWallClock;
+use crate::permissions::RevokeOutcome;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -336,6 +337,110 @@ fn a_fresh_answer_replaces_only_the_same_identity_without_extending_expiry() {
     let remaining = open(&storage).live_rows(None, expiry).unwrap();
     assert_eq!(remaining.len(), 2);
     assert!(remaining.iter().all(|row| row.id != id));
+}
+
+#[test]
+fn timestamped_revoke_removes_a_replacement_accepted_before_the_request() {
+    check_replacement_revoke(T + 1, T + 4, RevokeOutcome::Revoked);
+}
+
+#[test]
+fn timestamped_revoke_keeps_a_replacement_accepted_after_the_request() {
+    // The wall clock went back before settlement, but the person accepted
+    // after requesting the revoke. The settlement label is not the cutoff.
+    check_replacement_revoke(T + 3, T + 1, RevokeOutcome::KeptRegranted);
+}
+
+fn check_replacement_revoke(accepted_at_ms: u64, settled_at_ms: u64, expected: RevokeOutcome) {
+    const REQUESTED_AT_MS: u64 = T + 2;
+    let wall = Arc::new(ManualWallClock::at(T));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    let store = open(&Arc::new(CountedStorage::default()))
+        .with_clock(wall.clone())
+        .with_lease_clock(uptime.clone());
+    let id = store.upsert(row(SITE, "el-old"), T).unwrap();
+    let old = &store.live_rows(None, T).unwrap()[0];
+    let request = store.observe_website_time();
+
+    wall.set_ms_for_test(accepted_at_ms);
+    uptime.advance_ms(accepted_at_ms - T);
+    let accepted = store.observe_website_time();
+    uptime.advance_ms(4 - (accepted_at_ms - T));
+    wall.set_ms_for_test(settled_at_ms);
+    let settled = store.observe_website_time();
+    let deadline = request
+        .deadline(
+            &settled,
+            settled.arrival_ns(),
+            accepted.wall_ms,
+            accepted.accepted_ms(),
+        )
+        .unwrap();
+    let mut replacement = row(SITE, "el-replacement");
+    replacement.expires_at_ms = Some(deadline.wall_ms());
+    assert_eq!(
+        store.apply_browser_answer(
+            vec![(replacement, prior(old, T))],
+            Some(accepted.wall_ms),
+            settled_at_ms,
+            Some(&deadline),
+        ),
+        Ok(BrowserAnswerWrite::Applied(vec![id.clone()])),
+    );
+    let installed = store.live_rows(None, settled_at_ms).unwrap();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].granted_at_ms, settled_at_ms);
+    assert_eq!(
+        store.revoke_with_stopping(&id, settled_at_ms, Some(REQUESTED_AT_MS)),
+        Ok((expected, false, None)),
+    );
+    let live = store.live_rows(None, settled_at_ms).unwrap();
+    if expected == RevokeOutcome::Revoked {
+        assert!(live.is_empty());
+    } else {
+        assert_eq!(live, installed);
+    }
+}
+
+#[test]
+fn timestamped_revoke_removes_a_timed_grant_without_an_acceptance_wall_stamp() {
+    let wall = Arc::new(ManualWallClock::at(T));
+    let store = open(&Arc::new(CountedStorage::default())).with_clock(wall.clone());
+    let raised = store.observe_website_time();
+    wall.advance_ms(1);
+    let settled = store.observe_website_time();
+    let deadline = raised
+        .deadline(
+            &settled,
+            settled.arrival_ns(),
+            raised.wall_ms,
+            settled.accepted_ms(),
+        )
+        .unwrap();
+    let mut legacy = row(SITE, "el-legacy");
+    legacy.granted_at_ms = deadline.granted_at_ms;
+    legacy.expires_at_ms = Some(deadline.wall_ms());
+    let BrowserAnswerWrite::Applied(ids) = store
+        .insert_legacy_browser_answers(
+            vec![legacy],
+            raised.wall_ms,
+            settled.wall_ms,
+            Some(&deadline),
+        )
+        .unwrap()
+    else {
+        panic!("expected a timed legacy first insert");
+    };
+    // After a wall-clock setback, both the settlement label and the card's
+    // raise time are later than the cutoff. Neither proves a new acceptance.
+    wall.set_ms_for_test(T - 1);
+    let requested = store.now_ms();
+    assert_eq!(store.live_rows(None, requested).unwrap().len(), 1);
+    assert_eq!(
+        store.revoke_with_stopping(&ids[0], requested, Some(requested)),
+        Ok((RevokeOutcome::Revoked, false, None)),
+    );
+    assert!(store.live_rows(None, requested).unwrap().is_empty());
 }
 
 #[test]

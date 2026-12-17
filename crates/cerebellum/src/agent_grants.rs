@@ -526,14 +526,14 @@ impl AgentGrants {
         now_ms: u64,
         matches: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
-        self.revoke_matching_inner(now_ms, true, matches)
+        self.revoke_matching_inner(now_ms, true, |row, _| matches(row))
     }
 
     fn revoke_matching_inner(
         &self,
         now_ms: u64,
         save_if_absent: bool,
-        mut matches: impl FnMut(&AgentGrant) -> bool,
+        mut matches: impl FnMut(&AgentGrant, Option<u64>) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
         let mut current = lock(&self.state);
         current.websites.refresh(self);
@@ -545,12 +545,19 @@ impl AgentGrants {
         for row in std::mem::take(&mut next.grants) {
             // A temporary website row can be withdrawn while its elapsed
             // lease lasts, whatever the wall clock says.
-            let live = if self.temporary_here(&row) {
-                current.websites.issuance(&row).is_some()
+            let (live, revoke_stamp) = if self.temporary_here(&row) {
+                let issuance = current.websites.issuance(&row);
+                (
+                    issuance.is_some(),
+                    issuance.and_then(|lease| lease.accepted_at_ms),
+                )
             } else {
-                row.is_live(now_ms, self.machine_uuid.as_deref())
+                (
+                    row.is_live(now_ms, self.machine_uuid.as_deref()),
+                    Some(row.granted_at_ms),
+                )
             };
-            if live && matches(&row) {
+            if live && matches(&row, revoke_stamp) {
                 if let GrantSubject::App(app) = &row.subject {
                     if row.setting_issued() {
                         lock(&self.app_approval_exceptions).withdraw(

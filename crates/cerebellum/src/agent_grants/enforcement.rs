@@ -329,11 +329,15 @@ impl AgentGrants {
         let active = lock(&self.active);
         let mut outcome = RevokeOutcome::NotFound;
         let mut whole_computer_agent = None;
-        self.revoke_matching_inner(now_ms, requested_at_ms.is_none(), |row| {
+        self.revoke_matching_inner(now_ms, requested_at_ms.is_none(), |row, revoke_stamp| {
             if row.id != id {
                 return false;
             }
-            outcome = RevokeOutcome::for_live_row(row.granted_at_ms, requested_at_ms);
+            // A timed website row's start label is when it settled. Keep it
+            // only if the answer proves the person accepted after this revoke.
+            outcome = revoke_stamp.map_or(RevokeOutcome::Revoked, |stamp| {
+                RevokeOutcome::for_live_row(stamp, requested_at_ms)
+            });
             if outcome == RevokeOutcome::Revoked && row.subject == GrantSubject::WholeComputer {
                 whole_computer_agent = Some(row.holder.agent_id().to_owned());
             }
