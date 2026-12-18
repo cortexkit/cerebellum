@@ -166,6 +166,7 @@ pub(crate) async fn handle(
         // An unreadable inventory is not an empty inventory, and a failed
         // durable revoke must never be acknowledged as having removed access.
         Err(error) => {
+            let detail = store.store_error_detail(&error);
             crate::send_route_error(
                 writer,
                 ver,
@@ -173,7 +174,7 @@ pub(crate) async fn handle(
                 epoch,
                 corr,
                 "permissions_unavailable",
-                &format!("the agent grant store is unavailable: {error}"),
+                &format!("the agent grant store is unavailable: {detail}"),
             )
             .await
         }

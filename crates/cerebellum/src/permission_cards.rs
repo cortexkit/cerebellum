@@ -1,6 +1,6 @@
 //! A worker may receive temporary rows, but a permanent choice is never offered.
 
-use crate::agent_grants::GrantHolder;
+use crate::agent_grants::{AgentGrants, GrantHolder};
 use crate::authorization::{HazardClass, Severity};
 use crate::management::{offered_browser_grant_choices, BrowserGrantChoice};
 use std::collections::BTreeSet;
@@ -19,7 +19,20 @@ impl GrantCardRefusal {
         }
     }
 
-    pub(crate) fn remedy(&self) -> &'static str {
+    pub(crate) fn pending_recovery_remedy(
+        &self,
+        store: Option<&AgentGrants>,
+    ) -> Option<&'static str> {
+        match self {
+            Self::NoGrantHolder => None,
+            Self::GrantStoreUnavailable => store.and_then(AgentGrants::pending_recovery_remedy),
+        }
+    }
+
+    pub(crate) fn remedy(&self, store: Option<&AgentGrants>) -> &'static str {
+        if let Some(remedy) = self.pending_recovery_remedy(store) {
+            return remedy;
+        }
         match self {
             Self::NoGrantHolder => {
                 "call from an admitted agent head or worker that can hold the permission"
@@ -30,11 +43,15 @@ impl GrantCardRefusal {
         }
     }
 
-    pub(crate) fn apply_to_reply(&self, reply: &mut serde_json::Value) {
+    pub(crate) fn apply_to_reply(
+        &self,
+        reply: &mut serde_json::Value,
+        store: Option<&AgentGrants>,
+    ) {
         reply["outcome"] = serde_json::json!("consent_unavailable");
         reply.as_object_mut().unwrap().remove("ask_id");
         reply["detail"]["reason"] = serde_json::json!(self.reason());
-        reply["remedy"] = serde_json::json!(self.remedy());
+        reply["remedy"] = serde_json::json!(self.remedy(store));
     }
 }
 

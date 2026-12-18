@@ -443,6 +443,38 @@ async fn user_site_card_requires_a_holder_and_a_recordable_unified_store() {
 }
 
 #[tokio::test]
+async fn user_site_consent_refusal_reports_pending_recovery() {
+    use crate::agent_grants::{
+        FilesystemAgentGrantStorage, LegacyGrantStores, AGENT_GRANT_STORE_FILE,
+        PENDING_GRANT_RECOVERY_REMEDY,
+    };
+
+    let scratch = cortexkit_test_support::ScratchDir::new("user-site-recovery");
+    let path = scratch.path().join(AGENT_GRANT_STORE_FILE);
+    std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
+    let store = AgentGrants::open(
+        Arc::new(
+            FilesystemAgentGrantStorage::new(&path)
+                .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+        ),
+        &LegacyGrantStores::beside(&path),
+        Some("test-machine".into()),
+    );
+    let fixture = Fixture::with_agent_grants(None, Some(Arc::new(store)));
+    bind_probe_head(&fixture).await;
+    let (reply, cards) = fixture
+        .call(
+            PROBE_CHANNEL,
+            ask(1, json!([]), "https://example.com"),
+            "deny",
+        )
+        .await;
+    assert_eq!(reply["reason"], "grant_store_unavailable", "{reply}");
+    assert_eq!(reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY, "{reply}");
+    assert!(cards.is_empty());
+}
+
+#[tokio::test]
 async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_elapsed_clock() {
     // A non-default port keeps Always origin-scoped too: this tests a lifetime
     // replacement of the same subject, which must keep its revocable row id.

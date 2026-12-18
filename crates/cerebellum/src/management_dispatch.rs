@@ -1140,7 +1140,10 @@ pub(super) async fn handle_management_request_observed(
             permission_scope::minting_holder(facts),
             approvals.browser_all_sites,
         ) {
-            error.apply_to_reply(&mut reply);
+            error.apply_to_reply(
+                &mut reply,
+                planes.management.unified_agent_grants().map(Arc::as_ref),
+            );
             return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
         }
         let raised = async {

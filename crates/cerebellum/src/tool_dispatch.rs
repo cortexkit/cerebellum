@@ -2106,7 +2106,10 @@ pub(super) async fn serve_browser_with_consent(
         permission_scope::minting_holder(facts),
         approvals.browser_all_sites,
     ) {
-        error.apply_to_reply(&mut reply);
+        error.apply_to_reply(
+            &mut reply,
+            planes.management.unified_agent_grants().map(Arc::as_ref),
+        );
         return planes.browser.finish_reply(capability.name(), reply);
     }
     use cingulate_client::desk::{Ending, InCall, LetGo};

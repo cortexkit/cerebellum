@@ -35,7 +35,7 @@ pub(crate) fn listing(store: &AgentGrants, agent: &str) -> Value {
             json!({"grants":rows.iter().filter(|row| row.browser_target == Some(BrowserTarget::AgentProfile)).map(describe).collect::<Vec<_>>(),"store":{"state":"loaded"}})
         }
         Err(error) => {
-            json!({"grants":[],"store":{"state":"unreadable","reason":reason(&error),"detail":error.to_string()}})
+            json!({"grants":[],"store":{"state":"unreadable","reason":reason(&error),"detail":store.store_error_detail(&error)}})
         }
     }
 }
@@ -47,7 +47,10 @@ pub(crate) fn revoke_rows(
     holder: impl Fn(&GrantHolder) -> bool,
 ) -> Value {
     if let Some(error) = store.store_error() {
-        return json!({"outcome":"store_unavailable","revoked":0,"reason":reason(&error),"remedy":"repair or remove the standing browser grant store file, then restart the module"});
+        let remedy = store.pending_recovery_remedy().unwrap_or(
+            "repair or remove the standing browser grant store file, then restart the module",
+        );
+        return json!({"outcome":"store_unavailable","revoked":0,"reason":reason(&error),"remedy":remedy});
     }
     let result = store.revoke_matching(store.now_ms(), |row| {
         holder(&row.holder)
@@ -64,7 +67,10 @@ pub(crate) fn revoke_rows(
             json!({"outcome":if ids.is_empty() {"nothing_to_revoke"} else {"revoked"},"revoked":ids.len()})
         }
         Err(error) => {
-            json!({"outcome":"revoke_failed","revoked":0,"reason":reason(&error),"remedy":"the access is still in force; check the data directory is writable and retry"})
+            let remedy = store.pending_recovery_remedy().unwrap_or(
+                "the access is still in force; check the data directory is writable and retry",
+            );
+            json!({"outcome":"revoke_failed","revoked":0,"reason":reason(&error),"remedy":remedy})
         }
     }
 }

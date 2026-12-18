@@ -2343,8 +2343,18 @@ impl Context<'_> {
             &choices,
             offer_all_sites,
         );
-        crate::permission_cards::require_grant_choice(&body, holder.as_ref())
-            .map_err(|error| refusal(error.reason()))?;
+        crate::permission_cards::require_grant_choice(&body, holder.as_ref()).map_err(|error| {
+            let mut reply = refusal(error.reason());
+            let store = self
+                .planes
+                .management
+                .unified_agent_grants()
+                .map(Arc::as_ref);
+            if let Some(remedy) = error.pending_recovery_remedy(store) {
+                reply["remedy"] = json!(remedy);
+            }
+            reply
+        })?;
         register(self.planes);
         let card = consent_request(
             CardKind::UserBrowserSite,

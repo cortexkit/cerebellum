@@ -2341,7 +2341,7 @@ impl ComputerGrants {
         crate::permission_cards::require_grant_choice(&body, caller.holder.as_ref()).map_err(
             |error| ConsentRefusal::Unavailable {
                 reason: error.reason(),
-                remedy: error.remedy(),
+                remedy: error.remedy(Some(&self.agent_grants)),
             },
         )?;
         let kind = match need {

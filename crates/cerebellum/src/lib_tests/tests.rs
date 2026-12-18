@@ -1052,6 +1052,52 @@ async fn asked_ahead_device_check_call(planes: &Planes) -> Value {
 }
 
 #[tokio::test]
+async fn management_consent_refusal_uses_grant_store_remedy_only_while_fenced() {
+    use agent_grants::{AgentGrants, FilesystemAgentGrantStorage, LegacyGrantStores};
+
+    let scratch = cortexkit_test_support::ScratchDir::new("fenced-website-consent");
+    let path = scratch.path().join(agent_grants::AGENT_GRANT_STORE_FILE);
+    let marker = path.with_extension("json.pending");
+    let mut planes = open_grant_planes();
+    for (fenced, expected) in [
+        (
+            false,
+            "restore the grant store and machine identity before asking for permission",
+        ),
+        (true, agent_grants::PENDING_GRANT_RECOVERY_REMEDY),
+    ] {
+        let store = if fenced {
+            std::fs::write(&marker, b"unreadable pending write").unwrap();
+            AgentGrants::open(
+                Arc::new(
+                    FilesystemAgentGrantStorage::new(&path)
+                        .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+                ),
+                &LegacyGrantStores::beside(&path),
+                Some("machine-test".into()),
+            )
+        } else {
+            AgentGrants::in_memory(None)
+        };
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+        planes.management = Arc::new(
+            ManagementPlane::new(Arc::new(NothingRunning)).with_agent_grants(Arc::new(store)),
+        );
+
+        let reply = asked_ahead_device_check_call(&planes).await;
+        assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+        assert_eq!(
+            reply["detail"]["reason"], "grant_store_unavailable",
+            "{reply}"
+        );
+        assert!(reply.get("ask_id").is_none(), "{reply}");
+        assert_eq!(reply["remedy"], expected, "{reply}");
+    }
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(marker).unwrap(), b"unreadable pending write");
+}
+
+#[tokio::test]
 async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profile_access() {
     use cingulate_client::features::CingulateFeatures;
     use cingulate_client::wire::{CONSENT_ACK, CONSENT_ANSWERS, CONSENT_DETACH, CONSENT_REQUEST};

@@ -121,6 +121,13 @@ impl AgentGrants {
         .then_some(super::PENDING_GRANT_RECOVERY_REMEDY)
     }
 
+    pub(crate) fn store_error_detail(&self, error: &AgentGrantStoreError) -> String {
+        match self.pending_recovery_remedy() {
+            Some(remedy) => format!("{error}. {remedy}"),
+            None => error.to_string(),
+        }
+    }
+
     pub(crate) fn note_durable_store_health(&self) {
         self.publish_durable_health(&lock(&self.state));
     }

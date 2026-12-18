@@ -127,10 +127,7 @@ impl ComputerGrants {
         let rows = match store.live_rows(None, store.now_ms()) {
             Ok(rows) => rows,
             Err(error) => {
-                let detail = match store.pending_recovery_remedy() {
-                    Some(remedy) => format!("{error}. {remedy}"),
-                    None => error.to_string(),
-                };
+                let detail = store.store_error_detail(&error);
                 return serde_json::json!({"grants":[],"other_machine_grants":[],"unbound_grants":[],"store":{"state":"unreadable","reason":"grant_store_unreadable","detail":detail}});
             }
         };
@@ -192,7 +189,10 @@ impl ComputerGrants {
         match store.revoke_matching(now, matches) {
             Ok(ids) => serde_json::json!({"outcome":"revoked","records":ids.len()}),
             Err(_) => {
-                serde_json::json!({"outcome":"revoke_failed","reason":"grant_store_write_failed","remedy":"the grant is still in force; check the data directory is writable and retry"})
+                let remedy = store.pending_recovery_remedy().unwrap_or(
+                    "the grant is still in force; check the data directory is writable and retry",
+                );
+                serde_json::json!({"outcome":"revoke_failed","reason":"grant_store_write_failed","remedy":remedy})
             }
         }
     }

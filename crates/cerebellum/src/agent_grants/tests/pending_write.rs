@@ -298,6 +298,17 @@ fn corrupt_pending_marker_blocks_loading_even_valid_live_grants() {
         ));
         assert!(!store.can_record());
         assert_marker_remedy(store.pending_recovery_remedy().unwrap());
+        use crate::management::retained_browser_ops::{listing, revoke_rows};
+        let inventory = listing(&store, "head");
+        assert_marker_remedy(inventory["store"]["detail"].as_str().unwrap());
+        let refusal = revoke_rows(
+            &store,
+            BrowserTarget::UserBrowser,
+            &crate::browser_standing_grants::RevokeTarget::Everything,
+            |_| true,
+        );
+        assert_eq!(refusal["outcome"], "store_unavailable");
+        assert_eq!(refusal["remedy"], PENDING_GRANT_RECOVERY_REMEDY);
         assert!(store.upsert(row(), NOW + 1).is_err());
         assert_eq!(fs::read(&path).unwrap(), live_bytes);
         assert_eq!(fs::read(&marker).unwrap(), bytes);
