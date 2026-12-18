@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 use subc_protocol::Principal;
 
-use super::card::{fixtures::FixtureCard, phone_visible, CardKind, GrantCardRequest};
+use super::card::{fixtures::FixtureCard, phone_visible, CardKind, CardRequest, GrantCardRequest};
 use super::desk::{
     pending_reply, Apply, ConsentDesk, DeskSession, DrainReport, Ending, FileRegistryStore, InCall,
     LetGo, NoCard, RaisedCard, RegistryStore, CINGULATE_RAISED_FORMAT,
@@ -639,7 +639,7 @@ fn live_call(scope_ref: &str) -> (LiveCall, Arc<TestHold>) {
 /// `allow_once` and `deny`), as a request of `kind`.
 fn vector_card(kind: CardKind) -> FixtureCard {
     let body = json!({"params": vector("cerebellum-ref-request.json")["params"]});
-    FixtureCard::from_body(
+    FixtureCard::from_wire_vector(
         kind,
         &body,
         Duration::from_secs(60),
@@ -666,6 +666,30 @@ impl DeskSession<'_> {
     }
 }
 
+#[test]
+fn ordinary_builders_refuse_a_grant_familys_payload() {
+    let (_, _, website, deadline) = todays_cards()
+        .into_iter()
+        .find(|(kind, ..)| *kind == CardKind::WebsiteAccessInCall)
+        .unwrap();
+    assert!(
+        CardRequest::login_import(&website, deadline, None, None).is_err(),
+        "an ordinary login builder accepted a unified-grant website offer"
+    );
+}
+
+#[test]
+fn grant_builders_refuse_an_ordinary_familys_payload() {
+    let (_, _, login, deadline) = todays_cards()
+        .into_iter()
+        .find(|(kind, ..)| *kind == CardKind::LoginImport)
+        .unwrap();
+    assert!(
+        GrantCardRequest::website_access_in_call(&login, deadline, None, None).is_err(),
+        "a unified-grant website builder accepted an ordinary login offer"
+    );
+}
+
 // Wrong-family sends are compile-fail tests on GrantCardRequest. Check that
 // each legacy builder supplies the correct type and local kind as well.
 #[test]
@@ -675,14 +699,7 @@ fn legacy_builders_fix_their_card_kind_and_family() {
         assert_eq!(card.kind, kind);
         assert_eq!(
             matches!(card, FixtureCard::Grant(_)),
-            matches!(
-                kind,
-                CardKind::WebsiteAccessInCall
-                    | CardKind::WebsiteAccessInAdvance
-                    | CardKind::AppControl
-                    | CardKind::Takeover
-                    | CardKind::UserBrowserSite
-            ),
+            kind.requires_agent_grant_store(),
             "{kind:?}"
         );
     }

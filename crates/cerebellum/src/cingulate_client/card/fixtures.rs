@@ -12,6 +12,28 @@ pub(crate) enum FixtureCard {
 }
 
 impl FixtureCard {
+    /// Reuse a generic Cingulate vector under a chosen local kind for desk
+    /// lifecycle tests. Builder validation is tested separately through
+    /// `from_body`; this helper never exists in production builds.
+    pub(crate) fn from_wire_vector(
+        kind: CardKind,
+        body: &Value,
+        deadline: Duration,
+        reference: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Self, NotACard> {
+        assert!(
+            !matches!(kind, CardKind::SecretUse | CardKind::AbilityTurnOn),
+            "generic wire vectors have no dedicated filing or ability shape"
+        );
+        let details = super::map_wire_vector(kind, body, deadline, reference, key)?;
+        if kind.requires_agent_grant_store() {
+            Ok(Self::Grant(GrantCardRequest(details)))
+        } else {
+            Ok(Self::Ordinary(CardRequest(details)))
+        }
+    }
+
     pub(crate) fn from_body(
         kind: CardKind,
         body: &Value,
