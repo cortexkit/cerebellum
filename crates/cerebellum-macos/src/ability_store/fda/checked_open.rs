@@ -128,9 +128,7 @@ unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_i
 }
 
 fn duplicates() -> std::sync::MutexGuard<'static, BTreeSet<c_int>> {
-    DUPLICATES
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    DUPLICATES.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 unsafe extern "C" fn close(fd: c_int) -> c_int {
