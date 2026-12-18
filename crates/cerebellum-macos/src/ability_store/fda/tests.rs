@@ -80,6 +80,12 @@ struct Writer {
     output: BufReader<ChildStdout>,
 }
 
+#[derive(Default)]
+struct WriterProbeOverlap {
+    started_in_probe: Cell<bool>,
+    finished_in_probe: Cell<bool>,
+}
+
 impl Writer {
     fn wal(path: &Path) -> Self {
         let mut writer = Self::open(path);
@@ -115,16 +121,23 @@ impl Writer {
     /// Runs `sql` in a new writer process and waits for it to exit. The SQL
     /// goes through standard input, where `-bail` makes the first failing
     /// statement end the process with its error on standard error.
-    fn run_once(path: &Path, sql: &str) -> std::io::Result<std::process::Output> {
+    fn run_once(
+        path: &Path,
+        sql: &str,
+        in_writer_probe: &Cell<bool>,
+        overlap: &WriterProbeOverlap,
+    ) -> std::io::Result<std::process::Output> {
         let mut child = Self::command(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        overlap.started_in_probe.set(in_writer_probe.get());
         let mut input = child.stdin.take().expect("stdin is piped");
         let written = input.write_all(sql.as_bytes());
         drop(input);
         let output = child.wait_with_output()?;
+        overlap.finished_in_probe.set(in_writer_probe.get());
         written.map(|()| output)
     }
 
@@ -376,9 +389,11 @@ fn shared_writer_probe_does_not_block_a_native_writer() {
     let _keep_wal_open = Writer::wal(&path);
     let write = Rc::new(RefCell::new(None));
     let result = Rc::clone(&write);
+    let overlap = Rc::new(WriterProbeOverlap::default());
+    let observed = Rc::clone(&overlap);
     let test = SqliteOpenTest {
         mismatch_first_shm_headers: Cell::new(true),
-        at_shm_writer_probe: RefCell::new(Some(Box::new(move || {
+        at_shm_writer_probe: RefCell::new(Some(Box::new(move |in_writer_probe| {
             // Waiting for the writer process here keeps its whole write
             // inside the reader's lock request. A failure is recorded rather
             // than panicking inside SQLite.
@@ -388,6 +403,8 @@ fn shared_writer_probe_does_not_block_a_native_writer() {
                  BEGIN IMMEDIATE;\n\
                  INSERT INTO fixture VALUES ('overlapped');\n\
                  COMMIT;\n",
+                in_writer_probe,
+                &observed,
             ));
         }))),
         ..Default::default()
@@ -410,6 +427,14 @@ fn shared_writer_probe_does_not_block_a_native_writer() {
         output.status.success(),
         "fixture writer failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        (
+            overlap.started_in_probe.get(),
+            overlap.finished_in_probe.get()
+        ),
+        (true, true),
+        "fixture writer start and wait completion must both be inside the probe refresh"
     );
     assert_eq!(rows(&reader.unwrap()), ["committed", "overlapped"]);
 }

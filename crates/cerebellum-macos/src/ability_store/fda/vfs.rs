@@ -860,7 +860,7 @@ fn read_shm(state: &Context, offset: u64, bytes: &mut [u8]) -> Result<(), c_int>
     #[cfg(test)]
     if state.in_writer_probe.get() {
         if let Some(hook) = state.test.at_shm_writer_probe.take() {
-            hook();
+            hook(&state.in_writer_probe);
         }
     }
     Ok(())

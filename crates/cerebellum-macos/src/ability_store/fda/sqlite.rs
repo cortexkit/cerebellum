@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::cell::Cell;
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::RefCell;
 use std::ffi::{c_int, c_void, OsString};
@@ -371,6 +373,9 @@ impl SqliteOpenResult {
     }
 }
 
+#[cfg(test)]
+type WriterProbeHook = Box<dyn FnOnce(&Cell<bool>)>;
+
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct SqliteOpenTest {
@@ -392,11 +397,11 @@ pub struct SqliteOpenTest {
     #[cfg(test)]
     pub mismatch_first_shm_headers: std::cell::Cell<bool>,
     /// Runs once inside SQLite's shared writer-lock request, after the first
-    /// SHM read of the refresh the reader makes there. A reader that took the
-    /// real shared lock on the writer byte would hold it during that refresh,
-    /// so a write made from here shows whether a writer is shut out.
+    /// SHM read of the refresh. The hook receives the live refresh flag so
+    /// it can verify that the writer runs entirely within the interval that
+    /// a real shared lock on the writer byte would cover.
     #[cfg(test)]
-    pub at_shm_writer_probe: RefCell<Option<Box<dyn FnOnce()>>>,
+    pub at_shm_writer_probe: RefCell<Option<WriterProbeHook>>,
 }
 
 /// Where SQLite is when it makes a wal-index barrier on a reader's path.
