@@ -11,7 +11,7 @@ const clickPlan = (f, epoch, button, releaseX, clickCount) => ({ ...f.input(epoc
   ...command, params: { ...command.params, x: command === release ? releaseX : command.params.x, button, clickCount },
 })) });
 
-async function mouse({ beforePress, onRelease, button = 0, sameTick = false, child = false, observe = true, releaseX = 10, clickCount = 1 } = {}) {
+async function mouse({ beforePress, pressPoint, onRelease, button = 0, sameTick = false, child = false, observe = true, releaseX = 10, clickCount = 1 } = {}) {
   const f = await setup();
   let time = 10;
   f.chrome.now = () => time;
@@ -28,11 +28,11 @@ async function mouse({ beforePress, onRelease, button = 0, sameTick = false, chi
     const result = await send(target, method, params);
     if (method !== press.method) return result;
     if (!sameTick) time += 1;
-    const seen = type => f.chrome.input(2, { type, ...point, clientX: params.x, button });
+    const seen = (type, fields) => f.chrome.input(2, { type, ...point, clientX: params.x, button, ...fields });
     if (params.type === "mousePressed") {
       beforePress?.(f);
-      seen("pointerdown");
-      seen("mousedown");
+      seen("pointerdown", pressPoint);
+      seen("mousedown", pressPoint);
     } else {
       seen("pointerup");
       seen("mouseup");
@@ -47,10 +47,17 @@ async function mouse({ beforePress, onRelease, button = 0, sameTick = false, chi
   return { f, epoch, run: () => f.run(clickPlan(f, epoch, ["left", "middle", "right"][button], releaseX, clickCount)) };
 }
 
-test("a person's different point during a marked press changes the epoch", async () => {
-  const { f, epoch, run } = await mouse({ beforePress: f => f.chrome.input(2, { type: "pointerdown", ...point, clientX: 17 }) });
-  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
-  assert.equal(await f.epochs.sample(2), epoch + 1);
+test("a marked press matches one pixel away but a person's press two pixels away counts", async () => {
+  for (const axis of ["clientX", "clientY"]) {
+    const agent = await mouse({ pressPoint: { [axis]: point[axis] + 1 } });
+    assert.equal((await agent.run()).interaction_epoch, agent.epoch, axis);
+
+    // Deliver only the person's pointerdown and mousedown while the mark is
+    // open. A second press could change the epoch even if the wrong one matched.
+    const { f, epoch, run } = await mouse({ pressPoint: { [axis]: point[axis] + 2 } });
+    await assert.rejects(run(), { reason: "interaction_epoch_changed" }, axis);
+    assert.equal(await f.epochs.sample(2), epoch + 2, axis);
+  }
 });
 
 test("an unmatched press at the marked start tick changes the epoch", async () => {
@@ -156,6 +163,28 @@ test("a wheel mark consumes one wheel at the point, and cursor movement declares
   assert.deepEqual(f.chrome.calls.filter(call => call[0] === "sentinel" && call[2].operation === "mark").map(call => call[2].expectations), [[], [{ kind: "wheel", x: 10, y: 20 }]]);
 });
 
+test("a wheel mark matches one pixel away but a person's wheel two pixels away counts", async () => {
+  for (const axis of ["clientX", "clientY"]) for (const distance of [1, 2]) {
+    const f = await setup();
+    const epoch = (await f.fresh()).interaction_epoch;
+    const send = f.chrome.debugger.sendCommand;
+    f.chrome.debugger.sendCommand = async (target, method, params) => {
+      const reply = await send(target, method, params);
+      if (method === press.method && params.type === "mouseWheel") {
+        f.chrome.input(2, { type: "wheel", ...point, [axis]: point[axis] - distance });
+      }
+      return reply;
+    };
+    const commands = [{ method: press.method, params: { x: 10, y: 20, type: "mouseWheel", deltaX: 0, deltaY: 20 } }];
+    const run = f.run({ ...f.cdp(commands), interaction_epoch: epoch });
+    if (distance === 1) assert.equal((await run).interaction_epoch, epoch, axis);
+    else {
+      await assert.rejects(run, { reason: "interaction_epoch_changed" }, axis);
+      assert.equal(await f.epochs.sample(2), epoch + 1, axis);
+    }
+  }
+});
+
 test("only the declared mouse button is matched", async () => {
   for (const button of [1, 2]) {
     const { epoch, run } = await mouse({ button });
@@ -169,7 +198,7 @@ test("only the declared mouse button is matched", async () => {
 const key = (type, code, params = {}) => ({ method: "Input.dispatchKeyEvent", params: { type, code, ...params } });
 const insert = { method: "Input.insertText", params: { text: "agent text" } };
 
-async function typing(commands, observed, { field = { localName: "textarea" }, beforeKeyup } = {}) {
+async function typing(commands, observed, { field = { localName: "textarea" }, beforeKeyup, keydownCode } = {}) {
   const f = await setup();
   new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
   const epoch = (await f.fresh()).interaction_epoch;
@@ -179,7 +208,7 @@ async function typing(commands, observed, { field = { localName: "textarea" }, b
     const result = await send(target, method, params);
     if (method.startsWith("Input.")) {
       const event = (type, fields) => f.chrome.input(2, { type, target: field, ...fields });
-      if (params.type === "keyDown" || params.type === "rawKeyDown") event("keydown", { code: params.code });
+      if (params.type === "keyDown" || params.type === "rawKeyDown") event("keydown", { code: keydownCode ?? params.code });
       if (params.type === "keyUp") event("keyup", { code: params.code, target: beforeKeyup ?? field });
       observed?.(params.type, event);
       if (beforeKeyup && params.type === "keyDown") f.chrome.sentinels.get("2:0").focus(beforeKeyup);
@@ -191,19 +220,21 @@ async function typing(commands, observed, { field = { localName: "textarea" }, b
 
 const textEvents = event => { event("beforeinput"); event("input"); };
 
-test("the declared key and its text events match, but a different physical key counts", async () => {
+test("the declared key and its text events match", async () => {
   const commands = [key("keyDown", "KeyA", { text: "a" }), key("keyUp", "KeyA")];
-  for (const person of [false, true]) {
-    const { f, epoch, run } = await typing(commands, (type, event) => {
-      if (type !== "keyDown") return;
-      if (person) event("keydown", { code: "KeyB" });
-      textEvents(event);
-    });
-    if (person) {
-      await assert.rejects(run(), { reason: "interaction_epoch_changed" });
-      assert.equal(await f.epochs.sample(2), epoch + 1);
-    } else assert.equal((await run()).interaction_epoch, epoch);
-  }
+  const { epoch, run } = await typing(commands, (type, event) => {
+    if (type === "keyDown") textEvents(event);
+  });
+  assert.equal((await run()).interaction_epoch, epoch);
+});
+
+test("a person's different physical key during a marked keydown counts", async () => {
+  const commands = [key("keyDown", "KeyA"), key("keyUp", "KeyA")];
+  // The only observed keydown is the person's KeyB. A later KeyA must not
+  // be able to account for the increment the test expects from KeyB.
+  const { f, epoch, run } = await typing(commands, undefined, { keydownCode: "KeyB" });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
 });
 
 test("insertText and standalone char bind only the element focused at mark receipt", async () => {
