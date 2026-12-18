@@ -75,16 +75,11 @@ async fn checked_update(
     reply["result"].clone()
 }
 
-fn assert_asks(reply: &Value, expected: Option<bool>) {
-    let facts = reply["facts"]
-        .as_array()
-        .unwrap_or_else(|| panic!("v2 facts: {reply}"));
-    assert_eq!(facts.len(), 1, "{reply}");
-    assert_eq!(facts[0]["package"], super::ROOT, "{reply}");
-    assert_eq!(facts[0]["version"], NEW_VERSION, "{reply}");
+fn assert_asks(reply: &Value, expected: bool) {
+    assert!(reply.get("facts").is_none(), "{reply}");
     assert_eq!(
-        facts[0].get("asks").and_then(Value::as_bool),
-        expected,
+        reply["package_asks"],
+        json!([{"package": super::ROOT, "version": NEW_VERSION, "asks": expected}]),
         "{reply}"
     );
 }
@@ -98,11 +93,21 @@ fn change_guide_and_code(fixture: &mut Fixture) {
 #[tokio::test]
 async fn identical_security_surface_gives_asks_false_without_changing_the_review_digest() {
     let safe = checked_update(change_guide_and_code, Replacement::Exact, false).await;
-    assert_asks(&safe, Some(false));
+    assert_asks(&safe, false);
     let missing = checked_update(change_guide_and_code, Replacement::Missing, false).await;
-    assert_asks(&missing, None);
+    assert_asks(&missing, true);
     assert_eq!(safe["card_facts"], missing["card_facts"]);
     assert_eq!(safe["card_section"], missing["card_section"]);
+    let without_asks = |reply: &Value| {
+        let mut reply = reply.clone();
+        reply
+            .as_object_mut()
+            .unwrap()
+            .remove("package_asks")
+            .unwrap();
+        serde_json::to_vec(&reply).unwrap()
+    };
+    assert_eq!(without_asks(&safe), without_asks(&missing));
 }
 
 #[tokio::test]
@@ -118,7 +123,7 @@ async fn changed_reach_does_not_give_asks_false() {
         false,
     )
     .await;
-    assert_asks(&reply, None);
+    assert_asks(&reply, true);
 }
 
 #[tokio::test]
@@ -132,7 +137,7 @@ async fn changed_acts_does_not_give_asks_false() {
         false,
     )
     .await;
-    assert_asks(&reply, None);
+    assert_asks(&reply, true);
 }
 
 #[tokio::test]
@@ -143,7 +148,7 @@ async fn changed_codemode_namespace_does_not_give_asks_false() {
         false,
     )
     .await;
-    assert_asks(&reply, None);
+    assert_asks(&reply, true);
 }
 
 #[tokio::test]
@@ -157,7 +162,7 @@ async fn changed_platforms_does_not_give_asks_false() {
         false,
     )
     .await;
-    assert_asks(&reply, None);
+    assert_asks(&reply, true);
 }
 
 #[tokio::test]
@@ -168,23 +173,23 @@ async fn changed_app_command_does_not_give_asks_false() {
         false,
     )
     .await;
-    assert_asks(&reply, None);
+    assert_asks(&reply, true);
 }
 
 #[tokio::test]
 async fn missing_replaces_does_not_give_asks_false() {
     let reply = checked_update(|_| {}, Replacement::Missing, false).await;
-    assert_asks(&reply, None);
+    assert_asks(&reply, true);
 }
 
 #[tokio::test]
 async fn replaces_pin_that_does_not_match_the_installed_copy_does_not_give_asks_false() {
     let reply = checked_update(|_| {}, Replacement::Mismatched, false).await;
-    assert_asks(&reply, None);
+    assert_asks(&reply, true);
 }
 
 #[tokio::test]
 async fn installed_copy_that_fails_verification_does_not_give_asks_false() {
     let reply = checked_update(|_| {}, Replacement::Exact, true).await;
-    assert_asks(&reply, None);
+    assert_asks(&reply, true);
 }

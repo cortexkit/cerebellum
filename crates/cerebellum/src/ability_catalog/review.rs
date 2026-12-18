@@ -9,7 +9,7 @@ use super::wording::card_block;
 #[derive(Default)]
 pub(super) struct Review {
     facts: Vec<Value>,
-    reply_facts: Vec<Value>,
+    package_asks: Vec<Value>,
     roots: Vec<String>,
     dependencies: Vec<String>,
 }
@@ -26,11 +26,22 @@ impl Review {
         let ability = AbilityVersion::from_package(package);
         let manifest = package.manifest();
         let version = manifest["version"].as_str().expect("validated version");
-        let mut fact = json!({"package": ability.ability, "version": version});
-        if asks_false {
-            fact["asks"] = json!(false);
+        // Keep one automatic-update decision per package identity. For repeated
+        // entries, `asks` can change from false to true, never true to false.
+        if let Some(existing) = self.package_asks.iter_mut().find(|entry| {
+            entry["package"].as_str() == Some(ability.ability.as_str())
+                && entry["version"].as_str() == Some(version)
+        }) {
+            if !asks_false {
+                existing["asks"] = json!(true);
+            }
+        } else {
+            self.package_asks.push(json!({
+                "package": ability.ability,
+                "version": version,
+                "asks": !asks_false,
+            }));
         }
-        self.reply_facts.push(fact);
         self.facts.push(json!({
             "name": ability.ability,
             "version": version,
@@ -69,7 +80,7 @@ impl Review {
             "ok": true,
             "card_section": self.roots.join("\n\n"),
             "card_facts": {"abilities": abilities, "digest": digest},
-            "facts": self.reply_facts,
+            "package_asks": self.package_asks,
         }))
     }
 }

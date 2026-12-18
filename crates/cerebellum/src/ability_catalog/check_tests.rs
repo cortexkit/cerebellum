@@ -648,8 +648,8 @@ async fn check_reads_only_pinned_blobs_for_its_review() {
         *reply,
         json!({"ok": true, "card_section": section, "card_facts": {
             "abilities": 1, "digest": digest,
-        }, "facts": [{
-            "package": "@acme/ability-sample", "version": "1.0.0",
+        }, "package_asks": [{
+            "package": "@acme/ability-sample", "version": "1.0.0", "asks": true,
         }]})
     );
     assert_eq!(
