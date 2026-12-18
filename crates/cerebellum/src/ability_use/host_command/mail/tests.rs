@@ -60,6 +60,7 @@ type Events = Vec<(Step, Option<usize>)>;
 #[derive(Clone, Default)]
 pub(crate) struct Fake {
     events: Arc<Mutex<Events>>,
+    delete_time_remaining: Arc<Mutex<Option<Duration>>>,
     contexts: Arc<Mutex<Vec<Arc<crate::TerminalArbiter>>>>,
     ids: Arc<AtomicUsize>,
     single_address: bool,
@@ -118,9 +119,40 @@ impl Fake {
         self.events().into_iter().map(|(step, _)| step).collect()
     }
 
+    pub(crate) fn delete_time_remaining(&self) -> Option<Duration> {
+        *self.delete_time_remaining.lock().unwrap()
+    }
+
     pub(crate) fn terminal(&self) -> Arc<crate::TerminalArbiter> {
         Arc::clone(&self.contexts.lock().unwrap()[0])
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_cutoff_reserves_delete_time_and_start_margin() {
+    let CommandArgs::MailCreateDraft(draft) = cerebellum_ability::app_command::decode(
+        cerebellum_ability::app_command::AppCommand::MailCreateDraft,
+        br#"{"to":["test@example.com"],"subject":"Draft","body":"Body"}"#,
+    )
+    .unwrap() else {
+        panic!("expected a draft");
+    };
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(2);
+    let mut work = Work::new(
+        Driver {
+            fake: Fake::default(),
+            passes: 0,
+            accounts: 0,
+        },
+        draft,
+        deadline,
+    );
+    let reserve = Driver::DELETE_TIMEOUT + Duration::from_millis(400);
+    assert_eq!(work.cutoff_for_cleanup(), deadline - reserve);
+
+    work.budget.remaining = reserve - Duration::from_millis(1);
+    assert_eq!(work.cutoff_for_cleanup(), now);
 }
 
 pub(crate) fn check_single_mark() -> TestAdapter {
@@ -379,6 +411,8 @@ impl Adapter for Driver {
     }
 
     fn delete(&mut self, time: &mut Window, target: &mut Message) -> Result<(), MailError> {
+        *self.fake.delete_time_remaining.lock().unwrap() =
+            Some(time.deadline.saturating_duration_since(Instant::now()));
         failure(self.event(Delete, time, Some(target.id))?)
     }
 }

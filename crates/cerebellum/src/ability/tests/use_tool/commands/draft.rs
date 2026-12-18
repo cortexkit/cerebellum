@@ -549,8 +549,14 @@ async fn a_grant_read_stalling_past_the_cutoff_cannot_mark_or_delay_cleanup() {
     let (returned, late) = tokio::sync::oneshot::channel();
     let returned = Mutex::new(Some(returned));
     fake.checks.read_grant = Some(Arc::new(move || {
-        let _ = stalled.lock().unwrap().recv_timeout(HANG_GUARD);
-        returned.lock().unwrap().take().unwrap().send(()).unwrap();
+        let result = stalled.lock().unwrap().recv_timeout(HANG_GUARD);
+        returned
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(result)
+            .unwrap();
     }));
     let f = setup(&fake);
     let request = raw(
@@ -580,12 +586,18 @@ async fn a_grant_read_stalling_past_the_cutoff_cannot_mark_or_delay_cleanup() {
     assert_eq!(receive(&mut outgoing).await.1["outcome"], "expired");
     assert_eq!(snapshot(&f, "draft").state, CallState::Refused);
     assert_eq!(fake.events().last(), Some(&(Delete, Some(0))));
+    let remaining = fake.delete_time_remaining().expect("delete started");
+    assert!(
+        remaining >= Duration::from_millis(600),
+        "only {remaining:?} remained when Delete started"
+    );
     assert!(!fake.steps().contains(&Save));
     release.send(()).unwrap();
     tokio::time::timeout(HANG_GUARD, late)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .expect("the grant read must stay stalled until released");
     assert_evidence(&fake, false, false);
     assert_audit(&f, "expired", false).await;
 }

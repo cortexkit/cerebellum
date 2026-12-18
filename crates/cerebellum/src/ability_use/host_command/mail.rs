@@ -23,6 +23,8 @@ pub(crate) use authority::TestChecks;
 pub(super) use send::Services as SendServices;
 
 const ADAPTER_BUDGET: Duration = Duration::from_secs(20);
+// Leave time for the cutoff timer to wake and the blocking delete task to start.
+const DELETE_START_MARGIN: Duration = Duration::from_millis(400);
 
 pub(crate) struct Refusal {
     pub(super) code: &'static str,
@@ -531,10 +533,11 @@ pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
 
 impl<A: Adapter> Work<A> {
     fn cutoff_for_cleanup(&self) -> Instant {
-        if self.budget.remaining <= A::DELETE_TIMEOUT {
+        let reserve = A::DELETE_TIMEOUT + DELETE_START_MARGIN;
+        if self.budget.remaining <= reserve {
             Instant::now()
         } else {
-            self.budget.cutoff(A::DELETE_TIMEOUT)
+            self.budget.cutoff(reserve)
         }
     }
 }

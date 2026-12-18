@@ -21,7 +21,7 @@ use crate::{
 
 use super::{
     authority::AuthorizedCommit, Adapter, Context, MailDraft, MailError, Outcome, Refusal, Sender,
-    Work,
+    Work, DELETE_START_MARGIN,
 };
 
 pub(in super::super) struct Services {
@@ -180,6 +180,7 @@ fn reserve<A: Adapter>(recipients: usize) -> Duration {
         + A::ACCOUNTS_TIMEOUT
         + A::SEND_TIMEOUT
         + A::DELETE_TIMEOUT
+        + DELETE_START_MARGIN
 }
 
 pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter: A) -> Outcome {
