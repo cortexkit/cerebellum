@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Exercise the fixture's active-tab readiness without Chrome or wall-clock delays."""
 
+import json
+from io import BytesIO
 import runpy
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
-
 fixture = runpy.run_path(str(Path(__file__).with_name("extension-session.py")))
+origin_probe = runpy.run_path(str(Path(__file__).with_name("input_origin_probe.py")))
 DownloadInputTrace = fixture["DownloadInputTrace"]
 poll_popup_paint = fixture["poll_popup_paint"]
 URL = "http://127.0.0.1:8080/"
@@ -138,6 +140,95 @@ class ReadinessTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "test Chrome never drew the active fixture page"):
                     poll_popup_paint(browser.call, root, URL.rstrip("/"))
             self.assertFalse((root / "popup-hop-painted").exists())
+
+
+class InputOriginTests(unittest.TestCase):
+    def test_sends_seconds_and_an_unstamped_control_even_when_no_event_is_observed(self):
+        reports = {}
+        calls = []
+
+        def evaluate(expression):
+            calls.append(("evaluate", expression))
+            if expression == "inputOriginProbe.collect()":
+                return {"rows": [], "anchorRow": None, "anchorWindowOpen": False}
+            return True
+
+        def emit(label, result):
+            if label == "Input origin observation":
+                reports[result["case"]] = result
+
+        with patch.object(origin_probe["time"], "time", return_value=1_700_000_030):
+            origin_probe["measure"](lambda method, params: calls.append((method, params)), evaluate, emit,
+                                    burst=lambda commands: calls.append(("burst", commands)),
+                                    send_os_input=lambda: {"status": "skipped", "reason": "mock focus"})
+
+        wheel = [params for method, params in calls if method == "Input.dispatchMouseEvent" and params["type"] == "mouseWheel"]
+        self.assertEqual(len(wheel), 2)
+        self.assertAlmostEqual(wheel[0]["timestamp"], 1_700_000_000, delta=0.1)
+        self.assertNotIn("timestamp", wheel[1])
+        self.assertEqual(reports["unstamped-wheel-control"]["referenceStampMs"], wheel[0]["timestamp"] * 1000)
+        self.assertEqual(reports["unstamped-wheel-control"]["missingKinds"], ["wheel"])
+        self.assertEqual(reports["os-key-control"]["osInput"], {"status": "skipped", "reason": "mock focus"})
+
+        bursts = [commands for method, commands in calls if method == "burst"]
+        self.assertEqual([len(commands) for commands in bursts], [2, 2])
+        self.assertNotIn("timestamp", bursts[0][1][1])
+        stamps = [command[1]["timestamp"] for command in bursts[1]]
+        self.assertAlmostEqual(stamps[1] - stamps[0], 0.05, places=5)
+        sent = [command["timestampSeconds"] for report in reports.values() for command in report["commands"]
+                if command["timestampSeconds"] is not None]
+        self.assertEqual(len(sent), len(set(sent)))
+
+        index = next(i for i, (method, _) in enumerate(calls) if method == "Input.insertText")
+        self.assertEqual(calls[index - 1][0], "Input.dispatchKeyEvent")
+        self.assertEqual(calls[index - 1][1]["type"], "rawKeyDown")
+        self.assertAlmostEqual(calls[index - 1][1]["timestamp"], 1_700_000_000, delta=0.1)
+        self.assertNotIn("timestamp", calls[index][1])
+        _, prepare = calls[index - 2]
+        config = json.loads(prepare.removeprefix("inputOriginProbe.prepare(").removesuffix(")"))
+        self.assertEqual(config["anchorKind"], "keydown")
+        self.assertEqual(reports["insert-text-without-key"]["anchorKind"], "beforeinput")
+        self.assertIsNone(reports["insert-text-without-key"]["referenceStampMs"])
+
+    def test_pipe_writes_a_burst_once_and_orders_replies_by_command(self):
+        output = BytesIO()
+        responses = BytesIO(b'{"id":2,"result":{"second":true}}\x00{"id":1,"result":{"first":true}}\x00'
+                            b'{"id":3,"result":{"single":true}}\x00')
+        command = Mock(wraps=output)
+        cdp = fixture["cdp_pipe"](command, responses)
+        burst = [("Input.dispatchMouseEvent", {"type": "mouseWheel", "deltaY": delta}) for delta in (17, 29)]
+        self.assertEqual(cdp.burst(burst, session_id="probe"), [{"first": True}, {"second": True}])
+        command.write.assert_called_once()
+        requests = [json.loads(frame) for frame in output.getvalue().split(b"\x00") if frame]
+        self.assertEqual([request["id"] for request in requests], [1, 2])
+        self.assertEqual([request["params"]["deltaY"] for request in requests], [17, 29])
+        self.assertTrue(all(request["sessionId"] == "probe" for request in requests))
+        self.assertEqual(cdp("Page.bringToFront", {}, session_id="probe"), {"single": True})
+
+    def test_coalescing_report_keeps_both_timestamp_candidates(self):
+        rows = []
+        reports = {}
+
+        def evaluate(expression):
+            if expression == "inputOriginProbe.collect()":
+                capture = {"rows": list(rows), "anchorRow": None, "anchorWindowOpen": False}
+                rows.clear()
+                return capture
+            return True
+
+        def burst(commands):
+            stamped = [params["timestamp"] for _, params in commands if "timestamp" in params]
+            rows.append({"kind": "wheel", "trusted": True, "eventEpochMs": stamped[-1] * 1000,
+                         "wheel": {"deltaMode": 0, "deltaY": sum(params["deltaY"] for _, params in commands)}})
+
+        def emit(label, result):
+            if label == "Input origin observation":
+                reports[result["case"]] = result
+
+        origin_probe["measure"](lambda *_: None, evaluate, emit, burst=burst)
+        report = reports["burst-two-distinct-stamped-wheels"]
+        self.assertTrue(report["coalescing"]["oneWheelWithCombinedPixelDelta"])
+        self.assertEqual([candidate["withinOneMs"] for candidate in report["rows"][0]["stampCandidates"]], [False, True])
 
 
 if __name__ == "__main__":
