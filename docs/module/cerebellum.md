@@ -29,7 +29,7 @@ Other modules it works with:
 
 ### Let a Fonso browse in its own browser
 
-1. Set the browser program in Settings, under **Fonso browser** (see `/browser/executable_path` below). On Windows it finds Chrome in the standard install locations by itself.
+1. In Settings, choose **Automatic** under **Fonso browser** and restart Browser and Computer Use if you changed the setting. Install Google Chrome Stable if it isn't already installed.
 2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the CortexKit apps.
 3. Choose how long the approval lasts, or decline.
 
@@ -108,15 +108,15 @@ Platform availability:
 | | Fonso's own browser | Your Chrome | Desktop apps |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Windows | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound | Built; enabled when its security review key is bound |
+| Windows | Available in builds that record a completed review for the agent browser | Available in builds that record a completed review for personal Chrome tabs | Available in builds that record a completed review for Windows desktop apps |
 | Linux (X11) | Yes | Built; enabled when its security review key is bound | Partly; see below |
 | Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Partly; see below |
 
 Where the platforms differ:
 
-- **Fonso's own browser.** On macOS and Linux you name the browser program and its expected identity in Settings. On macOS the identity is the program's code-signing identifier; on Linux it is the SHA-256 digest of the browser program file, so a Chrome update changes it. On Windows, Chrome is found in the standard install locations and must be signed by Google LLC.
-- **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Fonso's own browser is enabled there. It isn't available on Linux.
-- **Copying a sign-in from another browser on this computer** into the Fonso's own browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
+- **Fonso's own browser.** On supported builds, Automatic finds and verifies Google Chrome Stable when the Fonso needs it.
+- **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Windows Fonso browser is enabled. It isn't available on Linux.
+- **Copying a sign-in from another browser on this computer** into the Fonso's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
 - **Calendar, Reminders, Contacts, Messages and Mail readers** work in official release builds once a release ships with the readers' completed security review, which the release build records; until then a release has neither the readers nor their two helpers. A build from source has them only when it carries that review record, and Settings can't turn them on. The two helpers, `ck-cerebellum-pim` and `ck-cerebellum-fda`, must sit beside `ck-cerebellum`. Calendar and Reminders need macOS 14 or later. For Messages and Mail, manually add the installed `ck-cerebellum-fda` to **Full Disk Access** in System Settings > Privacy & Security, only when your release includes it. Grant it only to that helper, not to `ck-cerebellum` or `ck-cerebellum-pim`.
 - **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
@@ -237,6 +237,10 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 Withdrawing an approval stops every action that hasn't started posting input; an action already posting can finish.
 An action starts posting when the dispatch worker begins its input sequence, after any wait for the fronting or input lock. That sequence may prepare the app before sending its first event.
 
+### `/browser/mode`
+
+**Agent browser.** Choose **Automatic** to find and verify Google Chrome Stable when an agent needs a browser, or **Off** to disable the agent's own browser. Changes apply after the module restarts. The default is Off: existing installations without an explicit mode become Off at the first restart after upgrade. New installations are set to Automatic by setup. Off doesn't affect tabs you hand over from your own Chrome.
+
 ### `/browser/website_approval`
 
 **Website approval.** With `each_site` (the default), the website card leads with approvals for the requested site. With `all_sites`, permission for all public sites comes first when eligible. Sign-in and payment forms, local addresses, and lasting changes still need site-specific approval. Applies to the next call.
@@ -251,15 +255,15 @@ An action starts posting when the dispatch worker begins its input sequence, aft
 
 ### `/browser/executable_path`
 
-**Browser program.** The full path to the browser program the Fonso's own browser uses. Default empty. On macOS and Linux, leaving it empty turns the Fonso's own browser off, and a path also needs `/browser/expected_identity`. On Windows, leave it empty to search the standard Chrome install locations. Applies after a module restart. Setting a path turns the Fonso's own browser on, so it widens what Fonsos can do.
+Hidden compatibility key. It is still validated in existing settings files but does not choose or enable the Fonso browser.
 
 ### `/browser/expected_identity`
 
-**Expected browser identity.** The identity the browser program must have before the Fonso starts it. On macOS it is the program's code-signing identifier; on Linux it is the SHA-256 digest of the browser program file, which changes when Chrome updates. Default empty; leave it empty when no browser program is set. Applies after a module restart. Changing it changes which program is trusted to run as the Fonso's own browser, so treat a change as widening what Fonsos can do.
+Hidden compatibility key. It is still validated in existing settings files but does not determine which browser is trusted.
 
 ### `/browser/expected_identity/windows_publisher`
 
-**Browser publisher.** On Windows, the publisher that must sign the browser program before the Fonso starts it. Default and only accepted value: `Google LLC`. Applies after a module restart. It can't widen what Fonsos can do.
+Hidden compatibility key in Windows builds that record a completed security review for the Fonso browser. It is retained for settings validation only.
 
 ### `/browser/launch_handshake_deadline_ms`
 
@@ -294,21 +298,13 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 
 ### `ck doctor`
 
-`ck doctor` checks the browser settings and reports:
+On Windows builds that record a completed security review for the agent browser, `ck doctor` checks for leftover agent browser sessions regardless of mode. It checks installation permissions only when the user settings file says Automatic, even if an edit is still waiting for a restart. It doesn't start Chrome, report a missing installation, or edit settings. Possible findings:
 
-- On every platform: "The configured browser program is missing; reinstall Chrome or clear the browser program setting."
-- On Linux:
-  - "browser.expected_identity: required when browser.executable_path is set"
-  - "The Fonso browser is off: the Chrome it runs changed since it was pinned, usually by an update." After you confirm, `ck doctor` can trust the installed version of Chrome.
-  - "The Fonso browser's pin changed; the fix is unavailable because the image or a parent folder is not root-owned or can be changed by your account."
-  - "The Fonso browser is pinned, not yet in use; the new pin applies after approval or a module restart, whichever this install needs."
-  - "The Fonso browser's applied identity is unknown; restart Cerebellum so it can identify the browser program."
-- On Windows:
-  - "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
-  - "Couldn't check whether programs running as you can change your Chrome install."
-  - "The Chrome set for your Fonsos is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
-  - "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use."
-  - "Couldn't tell whether a Chrome window started for your Fonsos is still in use."
+- "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
+- "Couldn't check whether programs running as you can change your Chrome install."
+- "The Chrome set for your Fonsos is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
+- "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use."
+- "Couldn't tell whether a Chrome window started for your Fonsos is still in use."
 
 `ck doctor` also checks that its program is installed and that it runs healthy.
 
@@ -325,8 +321,9 @@ When Cerebellum refuses to stage a catalog ability, the module's health report s
 - **The screen is locked.** On macOS and Linux, desktop actions are refused while the screen is locked. Unlock it and try again, or have the Fonso use the site's web version in its own browser, which works while the screen is locked.
 - **No usable desktop session on Linux.** Desktop actions need an active desktop session that can be checked; use one.
 - **Typing, shortcuts or mouse takeover refused on Wayland.** Wayland doesn't allow them; the Fonso can still read, press and write into fields.
-- **Windows isn't signed in.** On Windows, the Fonso's own browser can't start unless CortexKit runs in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.
-- **Chrome not found, or the Fonso's own browser is off.** On macOS and Linux, set `/browser/executable_path` and `/browser/expected_identity`, then restart the module. If the program at that path is gone, reinstall Chrome or correct the path. On Linux, if Chrome updated, run `ck doctor` to trust the new version.
+- **Windows isn't signed in.** On Windows, the Fonso's browser can't start unless CortexKit runs in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.
+- **The Fonso's browser is off.** Choose **Automatic** under **Fonso browser** and restart Browser and Computer Use. Until the restart, browser status and Fonso actions use the earlier mode.
+- **Chrome not found or not verified.** Only Google Chrome Stable is supported. If only Beta or Unstable is installed, browser status is `not_installed` only when every Stable source was checked and confirmed absent. An unreadable Stable source gives `unverified` even if Beta or Unstable is present. `unsupported` means the build doesn't support the Fonso browser, not that Chrome is missing. Checking browser status does not start Chrome.
 - **The extension isn't connected.** Load the CortexKit Chrome extension, run `ck-cerebellum-native-host --register`, and make sure Chrome is running.
 - **The extension is out of date, or newer than the module.** Install the extension copy that came with your installed version, then click its reload button in `chrome://extensions`. If the extension is newer, you can update CortexKit instead.
 - **A shortcut was refused for an app in the background.** Apps in the background don't reliably receive shortcut keys. The Fonso can use the equivalent button or menu item, or ask for a mouse-and-keyboard takeover.

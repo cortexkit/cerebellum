@@ -1,5 +1,5 @@
-//! Cerebellum's user-only managed settings. Reviews use immutable snapshots;
-//! only the delivery path can touch runtime state or probe the browser binary.
+//! Cerebellum's user-only managed settings. Review and startup projection
+//! validate snapshots without inspecting a browser installation.
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -12,17 +12,18 @@ use subc_client_rs::config::{
     ValidationContext,
 };
 
+use crate::browser_choice::{BrowserChoice, BrowserProduct, BrowserSettings, BrowserTiming};
 use crate::browser_config::{
-    self, BrowserConfigReason, MAX_ACTION_DEADLINE_MS, MAX_LAUNCH_DEADLINE_MS,
+    self, BrowserConfigReason, BrowserMode, MAX_ACTION_DEADLINE_MS, MAX_LAUNCH_DEADLINE_MS,
     MAX_TERMINATION_DEADLINE_MS,
 };
-use crate::BrowserSurface;
 
 mod session;
 pub(crate) use session::{ApplyReport, Session};
 
 const PATH: &str = "/browser/executable_path";
 const IDENTITY: &str = "/browser/expected_identity";
+const BROWSER_MODE: &str = "/browser/mode";
 const APP_USE: &str = "/computer_use/app_use";
 const BROWSER_WEBSITE_APPROVAL: &str = "/browser/website_approval";
 const USER_BROWSER_WEBSITE_APPROVAL: &str = "/user_browser/website_approval";
@@ -71,6 +72,10 @@ fn schema_declaration() -> Value {
     // and settings more technical than their group carry it.
     fn level(mut value: Value, level: &str) -> Value {
         value["x-ck-level"] = json!(level);
+        value
+    }
+    fn hidden(mut value: Value) -> Value {
+        value["x-ck-hidden"] = json!(true);
         value
     }
     fn safety_presets<T: serde::Serialize>(presets: [(T, &str); 4]) -> Value {
@@ -152,14 +157,14 @@ fn schema_declaration() -> Value {
         field(
             "string",
             "Browser program",
-            "The browser program the Fonso browser runs. Leave it empty to turn the Fonso browser off.",
+            "Legacy browser program path, retained for settings validation only.",
             json!(""),
             ModuleRestart,
         ),
         field(
             "string",
             "Expected browser identity",
-            "The signature the browser program must carry. Leave it empty when no program is set.",
+            "Legacy browser program identity, retained for settings validation only.",
             json!(""),
             ModuleRestart,
         ),
@@ -170,16 +175,36 @@ fn schema_declaration() -> Value {
         let mut identity = field(
             "string",
             "Browser publisher",
-            "The publisher that must sign the browser program before it starts as the Fonso browser.",
+            "Legacy browser publisher, retained for settings validation only.",
             json!(publisher),
             ModuleRestart,
         );
         identity["enum"] = json!([publisher]);
         (
-            field("string", "Browser program", "Full path to the browser program the Fonso browser runs. Omit it to search the standard install locations.", json!(""), ModuleRestart),
-            group("Expected browser identity", json!({"windows_publisher": identity})),
+            field(
+                "string",
+                "Browser program",
+                "Legacy browser program path, retained for settings validation only.",
+                json!(""),
+                ModuleRestart,
+            ),
+            group(
+                "Expected browser identity",
+                json!({"windows_publisher": hidden(identity)}),
+            ),
         )
     };
+    let mut browser_mode = field(
+        "string",
+        "Fonso browser",
+        "Find and verify the stable version of Google Chrome when a Fonso needs a browser.",
+        json!("off"),
+        ModuleRestart,
+    );
+    browser_mode["oneOf"] = json!([
+        {"const": "automatic", "title": "Automatic"},
+        {"const": "off", "title": "Off"}
+    ]);
     let each_site = ("each_site", "Each new website asks you");
     let each_chrome_site = ("each_site", "Each new website in your Chrome asks you");
     let tap = (false, "Approve with a tap");
@@ -195,6 +220,7 @@ fn schema_declaration() -> Value {
             })), "expert"),
             "computer_use": level(group("Desktop control", computer_use), "simple"),
             "browser": level(group("Fonso browser", json!({
+                "mode": browser_mode,
                 "website_approval": bounded_approval(
                     "Website approval",
                     "Choose whether one approval covers public websites or each website asks separately.",
@@ -202,8 +228,8 @@ fn schema_declaration() -> Value {
                     json!("each_site"),
                     safety_presets([("all_sites", "One approval covers every website"), each_site, each_site, each_site]),
                 ),
-                "executable_path": level(executable_path, "advanced"),
-                "expected_identity": level(expected_identity, "advanced"),
+                "executable_path": hidden(level(executable_path, "advanced")),
+                "expected_identity": hidden(level(expected_identity, "advanced")),
                 "launch_handshake_deadline_ms": level(integer("Browser start time limit", "Milliseconds the browser may take to start, including the system's first check of its signature.", 10_000, 1, MAX_LAUNCH_DEADLINE_MS), "expert"),
                 "termination_grace_period_ms": level(integer("Browser close time limit", "How long the browser gets to close by itself, in milliseconds.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
                 "browser_idle_timeout_ms": level(integer("Close an unused browser after", "Milliseconds without browser actions before the Fonso browser closes.", 600_000, 1, MAX_STALE_OR_IDLE_MS), "advanced"),
@@ -473,10 +499,8 @@ fn without_approval_leaves(effective: &Value) -> Value {
 pub(crate) struct StartupSettings {
     pub(crate) health: HealthConfig,
     pub(crate) agent_cursor: bool,
-    pub(crate) browser: BrowserSurface,
+    pub(crate) browser: BrowserSettings,
     pub(crate) live: LiveSettings,
-    #[cfg(target_os = "linux")]
-    pub(crate) stamped: bool,
 }
 
 fn validate_view(view: &ConfigView) -> Result<(), &'static str> {
@@ -512,61 +536,37 @@ impl StartupSettings {
                 }
             }
         }
-        let browser = browser_config::parse_browser_config_value(&value)
+        let parsed = browser_config::parse_browser_config_value(&value)
             .map_err(|error| error.to_string())?;
-        let browser = browser_surface(view, browser);
+        let mode = parsed
+            .as_ref()
+            .map_or(BrowserMode::Off, |parsed| parsed.mode);
+        let choice = match (mode, view.sources.get(BROWSER_MODE)) {
+            (BrowserMode::Automatic, Some(Layer::User)) => BrowserChoice::Automatic {
+                product: BrowserProduct::ChromeStable,
+            },
+            (BrowserMode::Off, None | Some(Layer::Default | Layer::User)) => {
+                BrowserChoice::Disabled
+            }
+            _ => {
+                return Err(format!(
+                    "settings delivery has an invalid source for {BROWSER_MODE}"
+                ))
+            }
+        };
+        let timing = parsed.map_or_else(BrowserTiming::default, |parsed| {
+            BrowserTiming::from_config(&parsed.config)
+        });
         Ok(Self {
             health: core.health,
             agent_cursor: core.computer_use.agent_cursor,
-            browser,
-            #[cfg(target_os = "linux")]
-            stamped: matches!(view.status, ConfigStatus::Active | ConfigStatus::Pending),
+            browser: BrowserSettings { choice, timing },
             live: LiveSettings {
                 app_use: core.computer_use.app_use,
                 approved: matches!(view.status, ConfigStatus::Active | ConfigStatus::Pending),
                 approvals: ApprovalSettings::from_effective(&view.effective)?,
             },
         })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn validate_browser(&mut self) -> crate::doctor::AppliedBrowser {
-        let mut applied = crate::doctor::AppliedBrowser::new(self.stamped);
-        if let BrowserSurface::Available(browser) = &self.browser {
-            applied.executable_path = browser.executable_path.clone();
-            applied.expected_identity = browser.expected_identity.clone();
-            match browser_config::probe_browser_config_at_load(browser) {
-                Ok(path) => applied.final_image_path = path,
-                Err(error) => {
-                    if let BrowserConfigReason::FinalImageMismatch { path, .. } = &error.reason {
-                        applied.final_image_path = Some(path.clone());
-                    }
-                    self.browser = BrowserSurface::Refused(error);
-                }
-            }
-        }
-        applied
-    }
-}
-
-fn browser_surface(
-    view: &ConfigView,
-    browser: Option<browser_config::BrowserConfig>,
-) -> BrowserSurface {
-    let available = |browser: &browser_config::BrowserConfig| {
-        if browser_config::WINDOWS_DISCOVERS_CHROME {
-            view.sources.iter().any(|(path, layer)| {
-                *layer != Layer::Default
-                    && path != BROWSER_WEBSITE_APPROVAL
-                    && (path == "/browser" || path.starts_with("/browser/"))
-            })
-        } else {
-            browser.executable_path.is_some()
-        }
-    };
-    match browser {
-        Some(browser) if available(&browser) => BrowserSurface::Available(browser),
-        _ => BrowserSurface::NotConfigured,
     }
 }
 

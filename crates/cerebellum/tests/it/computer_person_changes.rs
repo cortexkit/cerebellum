@@ -318,15 +318,22 @@ impl Rig {
     }
 }
 
-/// The refusal names the reason, says nothing was done and how to go on.
+/// The refusal names the reason and what was observed, without saying the
+/// person caused it, and says how to go on.
 fn assert_person_refusal(reply: &Value, reason: &str) {
     assert_eq!(reply["outcome"], "state_changed_by_person", "{reply}");
     assert_eq!(reply["reason"], reason, "{reply}");
     let remedy = reply["remedy"].as_str().expect("the refusal has a remedy");
+    let observed = match reason {
+        "focus_changed" => "Focus changed",
+        "window_changed" => "The window changed",
+        "input_seen" => "Key, click or scroll input arrived since your last read",
+        other => panic!("no expected wording for {other}"),
+    };
     assert!(
-        remedy.starts_with("The person used ")
-            && remedy
-                .ends_with(" since your last read. Call read_state, then act on what it shows."),
+        remedy.starts_with(observed)
+            && remedy.ends_with(". Read the app again.")
+            && !remedy.contains("person"),
         "{remedy}"
     );
 }

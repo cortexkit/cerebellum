@@ -152,7 +152,7 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
         ConfigStatus::Active,
     );
     let startup = StartupSettings::from_view(&view).unwrap();
-    assert!(matches!(startup.browser, BrowserSurface::NotConfigured));
+    assert_eq!(startup.browser.choice, BrowserChoice::Disabled);
     assert_eq!(
         startup.live.approvals,
         ApprovalSettings {
@@ -195,7 +195,7 @@ fn schema_and_defaults_are_accepted() {
     let startup = StartupSettings::from_view(&defaults(ConfigStatus::Unstamped)).unwrap();
     assert_eq!(startup.health, HealthConfig::DEFAULT);
     assert!(startup.agent_cursor);
-    assert!(matches!(startup.browser, BrowserSurface::NotConfigured));
+    assert_eq!(startup.browser.choice, BrowserChoice::Disabled);
     assert_eq!(startup.live, LiveSettings::default());
 }
 
@@ -237,7 +237,7 @@ fn existing_macos_jsonc_reviews_without_conversion() {
     assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
     assert_eq!(
         reply.fields.len(),
-        15 + usize::from(cfg!(takeover_timed_approval_reviewed))
+        16 + usize::from(cfg!(takeover_timed_approval_reviewed))
     );
     let expected = browser_config::parse_browser_config(legacy)
         .unwrap()
@@ -258,7 +258,11 @@ fn existing_macos_jsonc_reviews_without_conversion() {
         ConfigStatus::Unstamped,
     );
     let startup = StartupSettings::from_view(&view).unwrap();
-    assert_eq!(startup.browser, BrowserSurface::Available(expected));
+    assert_eq!(startup.browser.choice, BrowserChoice::Disabled);
+    assert_eq!(
+        startup.browser.timing,
+        BrowserTiming::from_config(&expected)
+    );
     assert_eq!(startup.health, config::parse_config(legacy).unwrap().health);
 }
 
@@ -270,9 +274,213 @@ fn absolute_path() -> &'static str {
     }
 }
 
+const STARTUP_STATUSES: [ConfigStatus; 3] = [
+    ConfigStatus::Unstamped,
+    ConfigStatus::Active,
+    ConfigStatus::Pending,
+];
+
+fn user_browser_view(value: Value, status: ConfigStatus) -> ConfigView {
+    let tuple = SCHEMA
+        .1
+        .review_tuple(
+            &[LayerValue::new(Layer::User, value)],
+            &ValidationContext::new("cerebellum", None),
+        )
+        .unwrap();
+    ConfigView::new(0, tuple.effective, tuple.sources, vec![], status)
+}
+
+#[test]
+fn agent_browser_selector_is_visible_and_restart_only() {
+    let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
+    let browser = &declaration.schema["properties"]["browser"];
+    assert_eq!(browser["x-ck-level"], "simple");
+    assert_eq!(
+        browser["properties"]["mode"],
+        json!({
+            "type": "string",
+            "title": "Fonso browser",
+            "description": "Find and verify the stable version of Google Chrome when a Fonso needs a browser.",
+            "default": "off",
+            "oneOf": [{"const":"automatic", "title":"Automatic"}, {"const":"off", "title":"Off"}],
+            "x-ck-apply": ApplyKind::ModuleRestart,
+            "x-ck-layers": ["user"],
+        })
+    );
+}
+
+#[test]
+fn browser_mode_alone_decides_startup_choice_for_each_status() {
+    let automatic = BrowserChoice::Automatic {
+        product: BrowserProduct::ChromeStable,
+    };
+    let mut legacy = json!({"executable_path":absolute_path(), "expected_identity":if cfg!(all(windows, windows_agent_browser_reviewed)) {
+        json!({"windows_publisher":"Google LLC"})
+    } else {
+        json!("legacy identity")
+    }});
+    let legacy_omitted = legacy.clone();
+    legacy["mode"] = json!("off");
+    let legacy_off = legacy.clone();
+    legacy["mode"] = json!("automatic");
+    let path_only = json!({"executable_path":absolute_path()});
+    let mut cases = vec![
+        (json!({}), BrowserChoice::Disabled),
+        (json!({"browser":{"mode":"off"}}), BrowserChoice::Disabled),
+        (
+            json!({"browser":{"launch_handshake_deadline_ms":700}}),
+            BrowserChoice::Disabled,
+        ),
+        (json!({"browser":legacy_omitted}), BrowserChoice::Disabled),
+        (json!({"browser":legacy_off}), BrowserChoice::Disabled),
+        (json!({"browser":{"mode":"automatic"}}), automatic.clone()),
+        (json!({"browser":legacy}), automatic.clone()),
+    ];
+    if cfg!(all(windows, windows_agent_browser_reviewed)) {
+        cases.push((
+            json!({"browser":path_only.clone()}),
+            BrowserChoice::Disabled,
+        ));
+    }
+    for (value, expected) in cases {
+        for status in STARTUP_STATUSES {
+            let reply = review_text(&value.to_string(), Some(defaults(status.clone())));
+            assert!(reply.refusals.is_empty(), "{value}: {:?}", reply.refusals);
+            if let Some(mode) = value.pointer(BROWSER_MODE) {
+                let change = reply
+                    .fields
+                    .iter()
+                    .find(|field| field.path == BROWSER_MODE)
+                    .unwrap();
+                assert_eq!(change.apply, ApplyKind::ModuleRestart);
+                assert_eq!(change.new_source, Layer::User);
+                assert_eq!(change.new, RecordedValue::new(mode.clone()));
+            }
+            let view = user_browser_view(value.clone(), status.clone());
+            assert!(config_apply(&view).is_ok(), "{value} {status:?}");
+            let startup = StartupSettings::from_view(&view).unwrap();
+            assert_eq!(startup.browser.choice, expected, "{value} {status:?}");
+            assert_eq!(
+                view.effective.pointer(BROWSER_MODE).unwrap(),
+                if expected == automatic {
+                    "automatic"
+                } else {
+                    "off"
+                }
+            );
+            let config = startup.browser.timing.into_pathless_config();
+            assert_eq!(
+                config.launch_handshake_deadline_ms,
+                value["browser"]["launch_handshake_deadline_ms"]
+                    .as_u64()
+                    .unwrap_or(10_000)
+            );
+            assert_eq!(config.expected_identity, None);
+            assert_eq!(config.executable_path, None);
+        }
+    }
+    if !cfg!(all(windows, windows_agent_browser_reviewed)) {
+        for status in STARTUP_STATUSES {
+            let value = json!({"browser":path_only});
+            assert_eq!(
+                review_text(&value.to_string(), None).refusals[0].reasons,
+                ["expected_identity_required"]
+            );
+            let view = user_browser_view(value, status);
+            assert!(config_apply(&view).is_err());
+            assert!(StartupSettings::from_view(&view).is_err());
+        }
+    }
+}
+
+#[test]
+fn invalid_mode_or_legacy_empty_value_is_refused_at_review_apply_and_startup() {
+    for (path, key, invalid, reason) in [
+        (BROWSER_MODE, "mode", json!("auto"), "not_one_of"),
+        (BROWSER_MODE, "mode", json!("Automatic"), "not_one_of"),
+        (BROWSER_MODE, "mode", json!(true), "wrong_type"),
+        (PATH, "executable_path", json!(""), "path_not_absolute"),
+        (IDENTITY, "expected_identity", json!(""), "wrong_type"),
+    ] {
+        for status in STARTUP_STATUSES {
+            let base = user_browser_view(json!({"browser":{"mode":"automatic"}}), status);
+            let reply = review_text(
+                &json!({"browser":{key:invalid}}).to_string(),
+                Some(base.clone()),
+            );
+            assert!(reply.fields.is_empty());
+            assert_eq!(reply.refusals[0].code, "value_invalid");
+            assert_eq!(reply.refusals[0].paths, [path]);
+            assert_eq!(reply.refusals[0].reasons, [reason]);
+            let mut view = base.clone();
+            view.effective["browser"][key] = invalid.clone();
+            view.sources.insert(path.into(), Layer::User);
+            assert!(config_apply(&view).is_err());
+            assert!(StartupSettings::from_view(&view).is_err());
+            assert_eq!(
+                StartupSettings::from_view(&base).unwrap().browser.choice,
+                BrowserChoice::Automatic {
+                    product: BrowserProduct::ChromeStable
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn browser_mode_source_is_checked_at_apply_and_startup_even_when_mode_is_omitted() {
+    for status in STARTUP_STATUSES {
+        for mode in [Some("automatic"), Some("off"), None] {
+            for source in [
+                None,
+                Some(Layer::Default),
+                Some(Layer::User),
+                Some(Layer::Workspace),
+            ] {
+                let mut view = defaults(status.clone());
+                if let Some(mode) = mode {
+                    view.effective["browser"]["mode"] = json!(mode);
+                } else {
+                    view.effective["browser"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("mode");
+                }
+                view.sources.remove(BROWSER_MODE);
+                if let Some(source) = source {
+                    view.sources.insert(BROWSER_MODE.into(), source);
+                }
+                let accepted = if mode == Some("automatic") {
+                    source == Some(Layer::User)
+                } else {
+                    source != Some(Layer::Workspace)
+                };
+                assert_eq!(
+                    config_apply(&view).is_ok(),
+                    accepted,
+                    "{status:?} {mode:?} {source:?}"
+                );
+                let startup = StartupSettings::from_view(&view);
+                assert_eq!(startup.is_ok(), accepted, "{status:?} {mode:?} {source:?}");
+                if let Ok(startup) = startup {
+                    let expected = if mode == Some("automatic") {
+                        BrowserChoice::Automatic {
+                            product: BrowserProduct::ChromeStable,
+                        }
+                    } else {
+                        BrowserChoice::Disabled
+                    };
+                    assert_eq!(startup.browser.choice, expected);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn review_reports_every_changed_field_and_source() {
-    let identity = if browser_config::WINDOWS_DISCOVERS_CHROME {
+    let identity = if cfg!(all(windows, windows_agent_browser_reviewed)) {
         json!({"windows_publisher":"Google LLC"})
     } else {
         json!("fixture")
@@ -317,7 +525,7 @@ fn review_reports_every_changed_field_and_source() {
     let new_install = review_text("{}", None);
     assert_eq!(
         new_install.fields.len(),
-        15 + usize::from(cfg!(takeover_timed_approval_reviewed))
+        16 + usize::from(cfg!(takeover_timed_approval_reviewed))
     );
     assert!(new_install
         .fields
@@ -385,7 +593,7 @@ fn review_refuses_invalid_values_with_legacy_reasons() {
         &json!({"browser":{"executable_path":absolute_path()}}).to_string(),
         None,
     );
-    if browser_config::WINDOWS_DISCOVERS_CHROME {
+    if cfg!(all(windows, windows_agent_browser_reviewed)) {
         assert!(reply.refusals.is_empty());
     } else {
         assert_eq!(reply.refusals[0].paths, [PATH, IDENTITY]);
@@ -455,7 +663,7 @@ fn invalid_browser_pairing_refuses_the_whole_unstamped_view() {
 
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 #[test]
-fn windows_bound_browser_settings_require_table_and_nondefault_source_for_discovery() {
+fn windows_bound_legacy_settings_validate_the_publisher_but_do_not_enable_discovery() {
     let review = |browser: Value| review_text(&json!({"browser": browser}).to_string(), None);
     for invalid in [
         json!("Google LLC"),
@@ -471,10 +679,10 @@ fn windows_bound_browser_settings_require_table_and_nondefault_source_for_discov
     let publisher = json!({"expected_identity": {"windows_publisher":"Google LLC"}});
     assert!(review(publisher.clone()).refusals.is_empty());
     let base = defaults(ConfigStatus::Active);
-    assert!(matches!(
-        StartupSettings::from_view(&base).unwrap().browser,
-        BrowserSurface::NotConfigured
-    ));
+    assert_eq!(
+        StartupSettings::from_view(&base).unwrap().browser.choice,
+        BrowserChoice::Disabled
+    );
     let mut legacy = defaults(ConfigStatus::Active);
     legacy.effective["browser"]["expected_identity"] = json!("Google LLC");
     assert!(StartupSettings::from_view(&legacy).is_err());
@@ -493,12 +701,10 @@ fn windows_bound_browser_settings_require_table_and_nondefault_source_for_discov
             vec![],
             ConfigStatus::Active,
         );
-        let BrowserSurface::Available(config) = StartupSettings::from_view(&view).unwrap().browser
-        else {
-            panic!("operator browser setting must enable discovery");
-        };
-        assert_eq!(config.executable_path, None);
-        assert_eq!(config.expected_identity.as_deref(), Some("Google LLC"));
+        assert_eq!(
+            StartupSettings::from_view(&view).unwrap().browser.choice,
+            BrowserChoice::Disabled
+        );
     }
 }
 
@@ -575,6 +781,7 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
         #[cfg(takeover_timed_approval_reviewed)]
         (TAKEOVER_APPROVAL.to_owned(), "simple".to_owned()),
         ("/browser/website_approval".to_owned(), "simple".to_owned()),
+        (BROWSER_MODE.to_owned(), "simple".to_owned()),
         (
             "/user_browser/website_approval".to_owned(),
             "simple".to_owned(),
@@ -644,9 +851,18 @@ fn agent_cursor_is_macos_only() {
                     "{path} must apply on every system"
                 );
             }
-            for hint in ["x-ck-requires", "x-ck-shown-when", "x-ck-hidden"] {
+            for hint in ["x-ck-requires", "x-ck-shown-when"] {
                 assert!(!object.contains_key(hint), "{path} carries no {hint}");
             }
+            let hidden = matches!(
+                path,
+                PATH | IDENTITY | "/browser/expected_identity/windows_publisher"
+            );
+            assert_eq!(
+                object.get("x-ck-hidden"),
+                hidden.then_some(&Value::Bool(true)),
+                "{path}"
+            );
             if let Some(properties) = object.get("properties").and_then(Value::as_object) {
                 for (key, child) in properties {
                     visit(child, &format!("{path}/{key}"));

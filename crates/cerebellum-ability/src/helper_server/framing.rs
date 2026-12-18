@@ -73,13 +73,23 @@ fn read_exact(
 }
 
 pub(super) fn discard_input(transport: &mut impl Transport, clock: &impl Clock) -> io::Result<()> {
-    let deadline = clock.now() + IDLE_BACKSTOP;
+    // On macOS, a socket read that races the peer's write shutdown can time
+    // out even though the next read sees EOF. Recheck only during refusal
+    // cleanup, without renewing the deadline or decoding the discarded bytes.
+    const EOF_RECHECK: Duration = Duration::from_secs(1);
+    let mut now = clock.now();
+    let deadline = now + IDLE_BACKSTOP;
     let mut bytes = [0; 4096];
-    while clock.now() < deadline {
-        match transport.read(&mut bytes, deadline) {
+    while now < deadline {
+        let until = deadline.min(now + EOF_RECHECK);
+        let read = transport.read(&mut bytes, until);
+        now = clock.now();
+        match read {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            // An immediate WouldBlock on a disconnected socket must not spin.
+            Err(error) if is_timeout(&error) && now >= until => continue,
             Err(error) if is_timeout(&error) => break,
             Err(error) => return Err(error),
         }

@@ -152,8 +152,8 @@ pub(super) enum Held {
     Cancelled,
     /// The call's work deadline passed, or its dispatch gate closed.
     Stopped,
-    /// The person used the application while the badge travelled; the reply
-    /// says how.
+    /// The application changed while the badge travelled; the reply says
+    /// what was observed.
     Refused(Value),
 }
 
@@ -223,17 +223,33 @@ impl MutationGate for BadgeGate {
     }
 }
 
-/// The refusal for an action on an application the person used since this
+/// The refusal for an action on an application that changed since this
 /// conversation was last shown it. Nothing was done, so after a read the
 /// action may be tried again.
+///
+/// The remedy names only what the check observed. A focus or window change
+/// can come from the application itself, so it is never described as the
+/// person's doing. A blank `app_name` is left out of the sentence.
 pub(crate) fn state_changed_by_person_reply(app_name: &str, change: PersonChange) -> Value {
+    let app_name = app_name.trim();
+    let named = !app_name.is_empty();
+    let observed = match (change, named) {
+        (PersonChange::FocusChanged, true) => format!("Focus changed in {app_name}."),
+        (PersonChange::FocusChanged, false) => "Focus changed.".to_owned(),
+        (PersonChange::WindowChanged, true) => format!("The window changed in {app_name}."),
+        (PersonChange::WindowChanged, false) => "The window changed.".to_owned(),
+        (PersonChange::InputSeen, true) => format!(
+            "Key, click or scroll input arrived since your last read, and {app_name} is in front."
+        ),
+        (PersonChange::InputSeen, false) => {
+            "Key, click or scroll input arrived since your last read, and the app is in front."
+                .to_owned()
+        }
+    };
     json!({
         "outcome": "state_changed_by_person",
         "reason": change.as_str(),
-        "remedy": format!(
-            "The person used {app_name} since your last read. Call read_state, then act on what \
-             it shows."
-        ),
+        "remedy": format!("{observed} Read the app again."),
     })
 }
 

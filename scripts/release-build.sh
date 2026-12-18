@@ -322,6 +322,15 @@ export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approv
 # back to SUBC.
 export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@d2f93228"
 
+# The macOS built-in readers (Calendar, Reminders, Contacts, Mail, Messages):
+# the two signed helpers, their launch and caller checks, and the read-only
+# Mail and Messages store reader, which must never block the apps' own writes.
+# Minted by SUBC after its reviews, re-reviews and native breaks
+# (audits/macos-ability-readers-review-key-eee514ae.md). The key may ship only
+# from a build whose train CI is green, and the release ships the two helpers
+# only while it is set (see --readers-bound below).
+export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="macos-ability-readers-review/v1@eee514ae"
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but

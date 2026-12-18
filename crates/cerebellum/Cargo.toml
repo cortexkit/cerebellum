@@ -173,6 +173,10 @@ name = "live_launch"
 test = true
 
 [[example]]
+name = "clear_launch_recovery"
+test = true
+
+[[example]]
 name = "live_interrupt"
 test = true
 

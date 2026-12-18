@@ -26,7 +26,7 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
     }
     archive.extend_from_slice(&[0; 1_024]);
     let pin = json!({
-        "name": NAME, "version": "1.0.0", "kind": "ability", "root": true, "incarnation": "first",
+        "name": NAME, "version": "1.1.0", "kind": "ability", "root": true, "incarnation": "first",
         "manifest_sha256": check_tests::digest(&manifest), "archive_sha256": check_tests::digest(&archive),
     });
     let bytes = Published {
@@ -57,7 +57,7 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
     assert_eq!(
         checked["result"]["card_section"],
         concat!(
-            "Install check (@cortexkit/ability-install-check · version 1.0.0)\n",
+            "Install check (@cortexkit/ability-install-check · version 1.1.0)\n",
             "It can read.\nSites: https://example.com.\n",
             "Each Fonso can use it only after you turn it on in that Fonso's settings.",
         )
@@ -77,6 +77,10 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
     assert_eq!(&route.methods()[4..], [INSTALL, ACK]);
     let applied = install.applied_snapshot();
     assert_eq!(applied.generation_id.as_deref(), Some("next"));
+    let installed = &applied.packages[NAME];
+    assert_eq!(installed.namespace.as_deref(), Some("install_check"));
+    assert_eq!(installed.operations.as_ref().unwrap(), &["page.title"]);
+    assert!(!installed.acts);
     assert_eq!(
         applied.packages[NAME].copy.pin.archive_sha256,
         pin["archive_sha256"]

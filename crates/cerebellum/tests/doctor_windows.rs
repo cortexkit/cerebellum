@@ -13,7 +13,6 @@ use cerebellum_core::journal::FilesystemJournalStorage;
 use cerebellum_windows::identity::HeldExecutable;
 use cerebellum_windows::profile_fs::{path_order, HeldRoot, OpenError};
 use cerebellum_windows::spawn::capture_command;
-use cerebellum_windows::writability::InstallFixtureAcl;
 use cortexkit_doctor::{CheckOutput, FixClass, Severity};
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,17 +33,9 @@ const UNKNOWN: ExpectedFinding = (
     "browser.install_writability_unknown",
     "Couldn't check whether programs running as you can change your Chrome install.",
 );
-const BYPASSED: ExpectedFinding = (
-    "browser.machine_install_bypassed",
-    "The Chrome set for your Fonsos is not the one installed for everyone on this computer. It doesn't get that install's protection against changes.",
-);
 const PENDING: ExpectedFinding = (
     "browser.teardown_pending",
     "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use.",
-);
-const MISSING: ExpectedFinding = (
-    "browser.executable_missing",
-    "The configured browser program is missing; reinstall Chrome or clear the browser program setting.",
 );
 
 struct Home(PathBuf);
@@ -92,11 +83,7 @@ fn doctor(home: &Path, args: &[&str]) -> Output {
 }
 
 /// How this process's token reads the Program Files Chrome that the Windows
-/// browser workflow installs. The doctor child inherits this token, and doctor
-/// measures install writability with it, elevated groups included. GitHub's
-/// runners run elevated and Administrators have full control of Program
-/// Files, so there this install reads as writable: it is not a protected
-/// install, and choosing another Chrome is not reported as bypassing it.
+/// browser workflow installs. The doctor child inherits this token.
 fn machine_install() -> InstallWritability {
     let [program_files, ..] = cerebellum_windows::program_files_and_local_app_data_directories();
     let chrome = program_files
@@ -105,17 +92,6 @@ fn machine_install() -> InstallWritability {
     let held = HeldExecutable::open(&chrome)
         .unwrap_or_else(|error| panic!("the workflow installs Chrome at {chrome:?}: {error:?}"));
     inspect_install(&held)
-}
-
-/// The findings expected for a configured per-user image, given how the
-/// machine-wide install reads.
-fn with_bypass(machine: InstallWritability, findings: &[ExpectedFinding]) -> Vec<ExpectedFinding> {
-    let mut expected = findings.to_vec();
-    if machine == InstallWritability::NotWritable {
-        expected.push(BYPASSED);
-    }
-    expected.sort_unstable();
-    expected
 }
 
 fn check(home: &Path, expected: &[ExpectedFinding]) {
@@ -202,43 +178,19 @@ fn windows_doctor_producer() {
     .unwrap();
     let mut journal = DurableLaunchJournal::open(launch_journal_config(), storage).unwrap();
     journal.record_intent(&intent).unwrap();
-    check(&home, &with_bypass(machine_install(), &[WRITABLE]));
+    check(&home, &[]);
     // Exit with the real durable reservation still held. No recovery is run here.
 }
 
-/// Runs where the Windows browser workflow has installed Chrome for all users
-/// under Program Files. The fixture selected below is a different file, so it
-/// bypasses that install whenever the install is protected from this token.
+/// The Windows browser workflow installs Chrome under Program Files. Only
+/// Automatic should inspect that install; teardown must be checked regardless.
 #[test]
 fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
     let home = Home::new();
     let machine = machine_install();
     let config = home.0.join("config/cortexkit/cerebellum.jsonc");
-    let application = home.0.join("local-appdata/Google/Chrome/Application");
-    let exe = application.join("chrome.exe");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::create_dir_all(&application).unwrap();
-    fs::write(
-        &config,
-        serde_json::to_vec(&serde_json::json!({"browser": {
-            "expected_identity": {"windows_publisher": "Google LLC"},
-            "executable_path": exe,
-        }}))
-        .unwrap(),
-    )
-    .unwrap();
-
-    // Only discovery's native PE header is needed. The fixture is never executed.
-    let mut image = [0_u8; 70];
-    image[..2].copy_from_slice(b"MZ");
-    image[60] = 64;
-    image[64..68].copy_from_slice(b"PE\0\0");
-    image[68..].copy_from_slice(
-        &cerebellum_windows::identity::native_pe_machine()
-            .unwrap()
-            .to_le_bytes(),
-    );
-    fs::write(&exe, image).unwrap();
+    fs::write(&config, br#"{"browser":{"mode":"off"}}"#).unwrap();
 
     let binary = cortexkit_test_support::ckdev_binary(std::env::current_exe().unwrap());
     let mut command = Command::new(&binary);
@@ -258,35 +210,23 @@ fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
     assert!(before
         .keys()
         .any(|path| path.ends_with("custody-events.jsonl")));
-    check(&home.0, &with_bypass(machine, &[WRITABLE, PENDING]));
-    assert_eq!(snapshot(&data), before);
+    for text in [
+        r#"{"browser":{"mode":"off"}}"#,
+        r#"{"browser":{}}"#,
+        r#"{"browser":{"executable_path":""}}"#,
+        r#"{"browser": [}"#,
+        r#"{"browser":[]}"#,
+        r#"{"browser":{"mode":"auto"}}"#,
+    ] {
+        fs::write(&config, text).unwrap();
+        check(&home.0, &[PENDING]);
+        assert_eq!(fs::read(&config).unwrap(), text.as_bytes());
+        assert_eq!(snapshot(&data), before);
+    }
 
-    // Inspect the same file by its explicit path after tightening the ACLs.
-    // With no version directory, the result is unknown rather than not writable.
-    let directory_acl = InstallFixtureAcl::open(&application).unwrap();
-    let file_acl = InstallFixtureAcl::open(&exe).unwrap();
-    directory_acl.read_execute().unwrap();
-    file_acl.read_execute().unwrap();
-    fs::write(
-        &config,
-        serde_json::to_vec(&serde_json::json!({"browser": {"executable_path": exe}})).unwrap(),
-    )
-    .unwrap();
-    check(&home.0, &with_bypass(machine, &[UNKNOWN, PENDING]));
-    assert_eq!(snapshot(&data), before);
-    drop((file_acl, directory_acl));
-
-    fs::remove_file(&exe).unwrap();
-    check(&home.0, &[MISSING, PENDING]);
-    // A browser block without a path makes doctor run discovery, which
-    // selects the Program Files Chrome itself through the known folder,
-    // although the ProgramFiles variable set above names an empty folder.
-    // Selecting it is never a bypass; only its writability shows.
-    fs::write(
-        &config,
-        br#"{"browser":{"expected_identity":{"windows_publisher":"Google LLC"}}}"#,
-    )
-    .unwrap();
+    // Automatic uses the Program Files known folder even with an empty legacy path.
+    let automatic = br#"{"browser":{"mode":"automatic","executable_path":""}}"#;
+    fs::write(&config, automatic).unwrap();
     let mut expected = match machine {
         InstallWritability::Writable => vec![WRITABLE],
         InstallWritability::Unknown => vec![UNKNOWN],
@@ -295,8 +235,13 @@ fn windows_doctor_rechecks_install_and_reports_pending_without_writing() {
     expected.push(PENDING);
     expected.sort_unstable();
     check(&home.0, &expected);
-    // Without a config file doctor checks no install at all.
+    assert_eq!(fs::read(&config).unwrap(), automatic);
+    assert_eq!(snapshot(&data), before);
+
     fs::remove_file(&config).unwrap();
+    check(&home.0, &[PENDING]);
+    // A directory in place of the user file also must not mask teardown.
+    fs::create_dir(&config).unwrap();
     check(&home.0, &[PENDING]);
     assert_eq!(snapshot(&data), before);
 

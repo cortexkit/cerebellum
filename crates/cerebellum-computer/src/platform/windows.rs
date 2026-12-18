@@ -31,6 +31,20 @@ use std::collections::BTreeMap;
 pub const WINDOWS_ACTUATION_UNREVIEWED: &str = "windows_actuation_unreviewed";
 const UIA_ROLE_PREFIX: &str = "uia_control_type:";
 
+#[cfg(any(windows, test))]
+fn session_lock_state_from_flag(flag: i32) -> Option<bool> {
+    // Windows 10 and 11 use these flags as documented. Only Windows 7 and
+    // Server 2008 R2 inverted their meanings.
+    const WTS_SESSIONSTATE_LOCK: i32 = 0;
+    const WTS_SESSIONSTATE_UNLOCK: i32 = 1;
+    match flag {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        // Includes WTS_SESSIONSTATE_UNKNOWN (-1).
+        _ => None,
+    }
+}
+
 impl WindowsElevation {
     /// Read this process's primary token without prompting for elevation.
     #[cfg(target_os = "windows")]
@@ -1270,11 +1284,20 @@ impl PlatformDriver for WindowsPlatformDriver {
         }
     }
 
-    /// No locked-workstation reader exists for Windows yet, so the state is
-    /// reported as unknown and replies say so rather than implying the
-    /// session was seen to be unlocked.
     fn session_locked(&self) -> Option<bool> {
-        None
+        #[cfg(windows)]
+        {
+            let cerebellum_windows::SessionProvenance::Console { session_id } =
+                cerebellum_windows::current_session_provenance()
+            else {
+                return None;
+            };
+            cerebellum_windows::session_lock_flag(session_id).and_then(session_lock_state_from_flag)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     fn observe_input(
@@ -1368,6 +1391,14 @@ mod tests {
     use crate::platform::containment::{
         finalize_input_containment, ContainmentRung, DeliveryPrimitive,
     };
+
+    #[test]
+    fn windows_session_lock_flags_distinguish_locked_unlocked_and_unknown() {
+        assert_eq!(session_lock_state_from_flag(0), Some(true));
+        assert_eq!(session_lock_state_from_flag(1), Some(false));
+        assert_eq!(session_lock_state_from_flag(-1), None);
+        assert_eq!(session_lock_state_from_flag(2), None);
+    }
 
     fn permissions() -> PermissionLivenessReport {
         PermissionLivenessReport::from_results(

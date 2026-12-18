@@ -89,10 +89,9 @@ pub enum LaunchProfile {
     /// A profile the profile registry minted and holds custody of. Recovery
     /// releases that custody after terminating an orphaned browser.
     Registry(cerebellum_core::identity::ProfileDisposition),
-    /// A throwaway profile `browser.capture_login` created in its own capture
-    /// directory. It was never registered and never held registry custody, so
-    /// recovery terminates an orphaned browser and releases nothing; the
-    /// capture directory's own residue sweep deletes the files.
+    /// A throwaway profile `browser.capture_login` made in its capture directory.
+    /// Never registered, it holds no registry custody: recovery stops an orphaned
+    /// browser and releases nothing, and the capture cleanup removes its files.
     Capture,
 }
 
@@ -120,7 +119,11 @@ impl<'de> Deserialize<'de> for LaunchProfile {
     }
 }
 
+pub(crate) mod capture_ownership;
+mod commit;
 mod identity;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use commit::commit_barred_observing_intent;
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub use identity::WindowsVerifiedExecutable;
 pub use identity::{
@@ -679,6 +682,10 @@ pub enum PlatformLaunchError {
     ResponsibilityDisclaimUnavailable,
     ImageIdentity,
     ProcessControl,
+    /// A barred process was started but could not be shown to have been
+    /// killed and reaped, for example because a cleanup wait ran out of time.
+    /// It may still exist, so the launch must not read as one where nothing ran.
+    TerminationUnproven,
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     WindowsImageMismatch,
     #[cfg(all(windows, windows_agent_browser_reviewed))]
@@ -727,7 +734,7 @@ impl PlatformLaunchError {
                     "inspect the signal storm after {limit} stops (last signal {last_signal}), then retry the launch"
                 ),
             ),
-            Self::Spawn | Self::ImageIdentity | Self::ProcessControl => (
+            Self::Spawn | Self::ImageIdentity | Self::ProcessControl | Self::TerminationUnproven => (
                 "platform_launch_failed",
                 "inspect the platform launch failure and retry after correcting it".to_string(),
             ),
@@ -816,6 +823,7 @@ where
         | PlatformLaunchError::GenerationUnreadable => {
             AttestedLaunchError::PlatformRefused { error }
         }
+        PlatformLaunchError::TerminationUnproven => AttestedLaunchError::TerminationOrReapFailed,
         #[cfg(all(windows, windows_agent_browser_reviewed))]
         PlatformLaunchError::WindowsDrainUnproven => AttestedLaunchError::TerminationOrReapFailed,
         _ => AttestedLaunchError::ReleaseFailed,
@@ -834,122 +842,7 @@ pub(crate) fn commit_barred<J: LaunchJournalPort, L: BarredProcessLauncher>(
     launcher: &mut L,
     request: &AttestedLaunchRequest,
 ) -> Result<(L::Process, LaunchAttestationRecord), AttestedLaunchError> {
-    let intent = request.durable_intent();
-    let mut handle =
-        journal
-            .record_intent(&intent)
-            .map_err(|_| AttestedLaunchError::JournalRecordFailed {
-                stage: LaunchRecordStage::Intent,
-            })?;
-
-    let child = launcher
-        .spawn_barred(request)
-        .map_err(|error| match error {
-            PlatformLaunchError::PtraceUnavailable
-            | PlatformLaunchError::ExecChainUnresolved { .. }
-            | PlatformLaunchError::GenerationUnreadable => {
-                AttestedLaunchError::PlatformRefused { error }
-            }
-            #[cfg(all(windows, windows_agent_browser_reviewed))]
-            PlatformLaunchError::WindowsImageMismatch => {
-                AttestedLaunchError::ImageAttestationFailed {
-                    expected_identity: request.verified_executable_identity.display_identity(),
-                }
-            }
-            #[cfg(all(windows, windows_agent_browser_reviewed))]
-            PlatformLaunchError::WindowsDrainUnproven => {
-                AttestedLaunchError::TerminationOrReapFailed
-            }
-            _ => AttestedLaunchError::SpawnFailed,
-        })?;
-    let generation = LaunchGenerationRecord {
-        intent,
-        process_generation: child.generation(),
-    };
-    if journal.record_generation(&mut handle, &generation).is_err() {
-        return match child.terminate_and_reap() {
-            Ok(()) => Err(AttestedLaunchError::JournalRecordFailed {
-                stage: LaunchRecordStage::Generation,
-            }),
-            Err(_) => Err(AttestedLaunchError::TerminationOrReapFailed),
-        };
-    }
-
-    let observed_chain = match child.executed_image_identity() {
-        Ok(chain) => chain,
-        Err(
-            error @ (PlatformLaunchError::PtraceUnavailable
-            | PlatformLaunchError::ExecChainUnresolved { .. }
-            | PlatformLaunchError::GenerationUnreadable),
-        ) => {
-            let _ = child.terminate_and_reap();
-            return Err(AttestedLaunchError::PlatformRefused { error });
-        }
-        Err(_) => {
-            let expected_identity = request.verified_executable_identity.display_identity();
-            return match child.terminate_and_reap() {
-                Ok(()) => Err(AttestedLaunchError::ImageAttestationFailed { expected_identity }),
-                Err(_) => Err(AttestedLaunchError::TerminationOrReapFailed),
-            };
-        }
-    };
-
-    let Some(observed) = observed_chain.matched_claim().cloned() else {
-        let expected_identity = request.verified_executable_identity.display_identity();
-        return match child.terminate_and_reap() {
-            Ok(()) => Err(AttestedLaunchError::ImageAttestationFailed { expected_identity }),
-            Err(_) => Err(AttestedLaunchError::TerminationOrReapFailed),
-        };
-    };
-
-    if !request.verified_executable_identity.admits(&observed) {
-        let mismatch = LaunchIdentityMismatchRecord {
-            generation,
-            claim_kind: request
-                .verified_executable_identity
-                .claim_kind()
-                .to_string(),
-            expected_identity: request.verified_executable_identity.display_identity(),
-            observed_identity: observed.display_identity(),
-        };
-        let record_result = journal.record_identity_mismatch(&mut handle, &mismatch);
-        let terminate_result = child.terminate_and_reap();
-        if terminate_result.is_err() {
-            return Err(AttestedLaunchError::TerminationOrReapFailed);
-        }
-        if record_result.is_err() {
-            return Err(AttestedLaunchError::JournalRecordFailed {
-                stage: LaunchRecordStage::IdentityMismatch,
-            });
-        }
-        return Err(AttestedLaunchError::ExecutableIdentityMismatch {
-            claim_kind: mismatch.claim_kind,
-            expected_identity: mismatch.expected_identity,
-            observed_identity: mismatch.observed_identity,
-        });
-    }
-
-    let attestation = LaunchAttestationRecord {
-        generation,
-        observed_executable_identity: observed,
-        executable_identity_chain: observed_chain,
-        executable_identity_checkpoints: request
-            .pre_spawn_identity_verification
-            .completed_by_after_exec(),
-    };
-    if journal
-        .commit_attestation(&mut handle, &attestation)
-        .is_err()
-    {
-        return match child.terminate_and_reap() {
-            Ok(()) => Err(AttestedLaunchError::JournalRecordFailed {
-                stage: LaunchRecordStage::Attestation,
-            }),
-            Err(_) => Err(AttestedLaunchError::TerminationOrReapFailed),
-        };
-    }
-
-    Ok((child, attestation))
+    commit::commit_barred_observing_intent(journal, launcher, request, |_| {})
 }
 
 /// Codec for launch records carried as opaque bytes by the shared journal.
@@ -1112,6 +1005,13 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
         sequence: u64,
     ) -> Result<cerebellum_core::journal::ObligationAuditRecord, CoreJournalError> {
         self.core.read_obligation_audit(sequence)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn settle_unreleased_attempt(&mut self, intent: LaunchIntentHandle) -> bool {
+        let sequence = intent.sequence();
+        // A recorded image mismatch has already terminalized the attempt.
+        self.core.classify(sequence).is_none() || self.terminalize_recovered(sequence).is_some()
     }
 
     fn active_launch_attempts(
@@ -1577,22 +1477,10 @@ impl<S: JournalStorage> LaunchJournalPort for DurableLaunchJournal<S> {
 #[cfg(target_os = "linux")]
 pub const LINUX_EXEC_CHAIN_HOP_LIMIT: usize = 8;
 
+/// Observation interval for the standalone Linux live launch probe.
 #[cfg(target_os = "linux")]
-/// A queued wrapper exec should arrive quickly; this window sizes observation,
-/// without pretending that a running image can prove it will never exec later.
-/// Measured wrapper-to-browser deltas are 0.51–0.56 ms warm and 0.73–1.78 ms
-/// cold after evicting 303.9 of 305.5 MiB with `POSIX_FADV_DONTNEED`.
-/// `execve` reports `PTRACE_EVENT_EXEC` after headers and mappings, before the
-/// whole image is paged in, so 100 ms provides about 56× cold headroom.
 pub const LINUX_EXEC_CHAIN_PROBE_WINDOW: std::time::Duration =
     std::time::Duration::from_millis(100);
-
-#[cfg(target_os = "linux")]
-// A mismatching image may still be a wrapper awaiting CPU or doing startup
-// work. Give the entire walk five seconds (50 observation windows), rather
-// than declaring a quiet interpreter final after 100 ms. This caps the cost
-// of a wrong pin even when no further exec will ever arrive.
-const LINUX_EXEC_CHAIN_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(target_os = "linux")]
 pub struct LinuxProcessLauncher {
@@ -1630,132 +1518,7 @@ impl LinuxProcessLauncher {
             _ => PlatformLaunchError::Spawn,
         })
     }
-
-    pub(crate) fn probe_configured_executable(
-        &mut self,
-        executable: &Path,
-        arguments: &[OsString],
-        environment: &[(OsString, OsString)],
-        expected: &str,
-    ) -> Result<LinuxDryRunObservation, LinuxProbeError> {
-        // Finality cannot be proven while the tracee is stopped at an exec
-        // event. The probe therefore watches briefly for one more event after
-        // the configured digest matches; a passing probe lets that image run
-        // for the observation window before terminating it.
-        let mut child = self.spawn_raw(executable, arguments, environment)?;
-        let generation = child.generation();
-        let deadline = std::time::Instant::now() + LINUX_EXEC_CHAIN_PROBE_DEADLINE;
-        let result = (|| {
-            let mut observed = cerebellum_linux::executed_image_identity(generation.pid)
-                .map_err(map_linux_image_identity_error)?;
-            let mut identity_chain = vec![linux_identity_record(&observed)];
-            for _ in 0..=LINUX_EXEC_CHAIN_HOP_LIMIT {
-                if observed.image_sha256 == expected {
-                    let next_exec = child
-                        .continue_to_next_exec_stop_with_deadline(
-                            LINUX_EXEC_CHAIN_HOP_LIMIT + 1,
-                            std::time::Instant::now() + LINUX_EXEC_CHAIN_PROBE_WINDOW,
-                        )
-                        .map_err(|error| linux_probe_control_error(error, &identity_chain))?;
-                    if let Some(next_exec) = next_exec.as_ref() {
-                        identity_chain.push(linux_identity_record(next_exec));
-                    }
-                    return Ok(LinuxDryRunObservation {
-                        generation: BrowserProcessGeneration::from(generation),
-                        observed,
-                        next_exec,
-                        identity_chain,
-                    });
-                }
-                let Some(next) = child
-                    .continue_to_next_exec_stop_with_deadline(LINUX_EXEC_CHAIN_HOP_LIMIT, deadline)
-                    .map_err(|error| linux_probe_control_error(error, &identity_chain))?
-                else {
-                    // The deadline is a refusal boundary, not proof that this
-                    // process can never exec again. Only diagnose a final-image
-                    // mismatch if the image is still the one we last observed.
-                    linux_probe_image_at_deadline(
-                        &observed,
-                        cerebellum_linux::executed_image_identity(generation.pid),
-                    )?;
-                    return Ok(LinuxDryRunObservation {
-                        generation: BrowserProcessGeneration::from(generation),
-                        observed,
-                        next_exec: None,
-                        identity_chain,
-                    });
-                };
-                identity_chain.push(linux_identity_record(&next));
-                observed = next;
-            }
-            Err(PlatformLaunchError::ExecChainUnresolved {
-                chain: ExecutableIdentityChain::StoppedAtHopLimit {
-                    hops: identity_chain,
-                },
-            }
-            .into())
-        })();
-        let termination = child
-            .terminate_and_reap()
-            .map_err(|error| LinuxProbeError::from(map_linux_process_control_error(error)));
-        match termination {
-            Ok(()) => result,
-            // The exec waiter already reaped an exited tracee; killing it now
-            // can report ESRCH, which must not hide the useful exit diagnosis.
-            Err(_) if matches!(result, Err(LinuxProbeError::ExitedBeforeFinalImage)) => result,
-            Err(error) => Err(error),
-        }
-    }
 }
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LinuxProbeError {
-    Launch(PlatformLaunchError),
-    ExitedBeforeFinalImage,
-    DeadlineDuringExec,
-}
-
-#[cfg(target_os = "linux")]
-fn linux_probe_image_at_deadline(
-    observed: &cerebellum_linux::ExecutedImageIdentity,
-    current: Result<cerebellum_linux::ExecutedImageIdentity, cerebellum_linux::ImageIdentityError>,
-) -> Result<(), LinuxProbeError> {
-    if current.as_ref().is_ok_and(|image| image == observed) {
-        Ok(())
-    } else {
-        Err(LinuxProbeError::DeadlineDuringExec)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<PlatformLaunchError> for LinuxProbeError {
-    fn from(error: PlatformLaunchError) -> Self {
-        Self::Launch(error)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_probe_control_error(
-    error: cerebellum_linux::ProcessControlError,
-    chain: &[ExecutableIdentityRecord],
-) -> LinuxProbeError {
-    if error == cerebellum_linux::ProcessControlError::ProcessExited {
-        LinuxProbeError::ExitedBeforeFinalImage
-    } else {
-        map_linux_process_control_error_with_chain(error, chain).into()
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LinuxDryRunObservation {
-    pub generation: BrowserProcessGeneration,
-    pub observed: cerebellum_linux::ExecutedImageIdentity,
-    pub next_exec: Option<cerebellum_linux::ExecutedImageIdentity>,
-    pub identity_chain: Vec<ExecutableIdentityRecord>,
-}
-
 #[cfg(target_os = "linux")]
 pub struct LinuxBarredProcess(RefCell<cerebellum_linux::BarredChild>, String);
 
@@ -1946,119 +1709,9 @@ impl BarredProcessLauncher for LinuxProcessLauncher {
 }
 
 #[cfg(target_os = "macos")]
-pub struct MacOsProcessLauncher {
-    cdp_command_read_fd: std::os::fd::RawFd,
-    cdp_response_write_fd: std::os::fd::RawFd,
-}
-
+pub(crate) mod macos_process;
 #[cfg(target_os = "macos")]
-impl MacOsProcessLauncher {
-    pub fn new(
-        cdp_command_read_fd: std::os::fd::RawFd,
-        cdp_response_write_fd: std::os::fd::RawFd,
-    ) -> Self {
-        Self {
-            cdp_command_read_fd,
-            cdp_response_write_fd,
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub struct MacOsBarredProcess(cerebellum_macos::BarredChild, PathBuf);
-
-#[cfg(target_os = "macos")]
-impl BarredLaunchProcess for MacOsBarredProcess {
-    type Released = cerebellum_macos::ReleasedChild;
-
-    fn generation(&self) -> BrowserProcessGeneration {
-        BrowserProcessGeneration::from(self.0.generation())
-    }
-
-    fn executed_image_identity(&self) -> Result<ExecutableIdentityChain, PlatformLaunchError> {
-        let generation = self.0.generation();
-        let observed = cerebellum_macos::executed_image_identity(generation.pid)
-            .map_err(|_| PlatformLaunchError::ImageIdentity)?;
-        if cerebellum_macos::process_start_time_micros(generation.pid)
-            != Some(generation.start_time_micros)
-        {
-            return Err(PlatformLaunchError::ImageIdentity);
-        }
-        Ok(ExecutableIdentityChain::NoWalkPerformed {
-            attestation: ExecutableIdentityRecord {
-                claim: ExecutableIdentityClaim::CodeSigned {
-                    signing_identifier: observed.signing_identifier,
-                    unique_code_hash: observed.unique_code_hash,
-                },
-                path: Some(self.1.clone()),
-            },
-        })
-    }
-
-    fn terminate_and_reap(self) -> Result<(), PlatformLaunchError> {
-        self.0
-            .terminate_and_reap()
-            .map_err(|_| PlatformLaunchError::ProcessControl)
-    }
-
-    fn release(self) -> Result<Self::Released, PlatformLaunchError> {
-        self.0
-            .release()
-            .map_err(|_| PlatformLaunchError::ProcessControl)
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl HandshakeProcess for cerebellum_macos::ReleasedChild {
-    fn observe_exit(&mut self) -> Option<ChildExitStatus> {
-        let generation = self.generation();
-        if cerebellum_macos::process_start_time_micros(generation.pid)
-            == Some(generation.start_time_micros)
-        {
-            None
-        } else {
-            Some(ChildExitStatus::Unknown)
-        }
-    }
-
-    fn wait_and_reap(self) -> Result<(), PlatformLaunchError> {
-        self.wait().map_err(|_| PlatformLaunchError::ProcessControl)
-    }
-
-    fn terminate_and_reap(self) -> Result<(), PlatformLaunchError> {
-        self.terminate_and_reap()
-            .map_err(|_| PlatformLaunchError::ProcessControl)
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl BarredProcessLauncher for MacOsProcessLauncher {
-    type Process = MacOsBarredProcess;
-
-    fn spawn_barred(
-        &mut self,
-        request: &AttestedLaunchRequest,
-    ) -> Result<Self::Process, PlatformLaunchError> {
-        #[cfg(test)]
-        let spawn = crate::test_browser::spawn_for_test;
-        #[cfg(not(test))]
-        let spawn = cerebellum_macos::spawn_barred;
-        spawn(
-            &request.executable,
-            &request.arguments,
-            &request.environment,
-            self.cdp_command_read_fd,
-            self.cdp_response_write_fd,
-        )
-        .map(|child| MacOsBarredProcess(child, request.executable.clone()))
-        .map_err(|error| match error {
-            cerebellum_macos::SpawnError::ResponsibilityDisclaimUnavailable => {
-                PlatformLaunchError::ResponsibilityDisclaimUnavailable
-            }
-            _ => PlatformLaunchError::Spawn,
-        })
-    }
-}
+pub use macos_process::{MacOsBarredProcess, MacOsProcessLauncher};
 
 #[cfg(test)]
 mod tests {
@@ -2343,6 +1996,7 @@ mod tests {
     struct FakeBarredProcess {
         events: Events,
         observed: Result<ExecutableIdentityClaim, PlatformLaunchError>,
+        release: Result<(), PlatformLaunchError>,
         generation: BrowserProcessGeneration,
     }
 
@@ -2444,6 +2098,7 @@ mod tests {
 
         fn release(self) -> Result<Self::Released, PlatformLaunchError> {
             self.events.push("released");
+            self.release.clone()?;
             Ok(FakeReleasedProcess)
         }
     }
@@ -2452,6 +2107,7 @@ mod tests {
         events: Events,
         observed: Result<ExecutableIdentityClaim, PlatformLaunchError>,
         spawn: Result<(), PlatformLaunchError>,
+        release: Result<(), PlatformLaunchError>,
     }
 
     impl BarredProcessLauncher for FakeLauncher {
@@ -2466,6 +2122,7 @@ mod tests {
             Ok(FakeBarredProcess {
                 events: self.events.clone(),
                 observed: self.observed.clone(),
+                release: self.release.clone(),
                 generation: BrowserProcessGeneration {
                     pid: 42,
                     start_time_micros: 77,
@@ -2931,6 +2588,7 @@ mod tests {
                 events: events.clone(),
                 observed,
                 spawn: Ok(()),
+                release: Ok(()),
             },
             events,
         )
@@ -2972,6 +2630,45 @@ mod tests {
                 "released",
                 "barred_dropped",
             ]
+        );
+    }
+
+    /// A barred process that was started but whose termination could not be
+    /// proven, when spawning or when releasing it, is a termination failure:
+    /// it must not read as a spawn or release that left nothing running.
+    #[test]
+    fn unproven_termination_at_spawn_or_release_is_a_termination_failure() {
+        let (mut journal, mut launcher, _) = harness(FailJournalAt::Never, Ok(identity()));
+        launcher.spawn = Err(PlatformLaunchError::TerminationUnproven);
+        assert_eq!(
+            launch_attested_with(&mut journal, &mut launcher, &request()).map(|_| ()),
+            Err(AttestedLaunchError::TerminationOrReapFailed)
+        );
+
+        let (mut journal, mut launcher, _) = harness(FailJournalAt::Never, Ok(identity()));
+        launcher.release = Err(PlatformLaunchError::TerminationUnproven);
+        assert_eq!(
+            launch_attested_with(&mut journal, &mut launcher, &request()).map(|_| ()),
+            Err(AttestedLaunchError::TerminationOrReapFailed)
+        );
+    }
+
+    /// Spawn and release failures reported as plain failures keep their own
+    /// outcomes.
+    #[test]
+    fn plain_spawn_and_release_failures_keep_their_outcomes() {
+        let (mut journal, mut launcher, _) = harness(FailJournalAt::Never, Ok(identity()));
+        launcher.spawn = Err(PlatformLaunchError::Spawn);
+        assert_eq!(
+            launch_attested_with(&mut journal, &mut launcher, &request()).map(|_| ()),
+            Err(AttestedLaunchError::SpawnFailed)
+        );
+
+        let (mut journal, mut launcher, _) = harness(FailJournalAt::Never, Ok(identity()));
+        launcher.release = Err(PlatformLaunchError::ProcessControl);
+        assert_eq!(
+            launch_attested_with(&mut journal, &mut launcher, &request()).map(|_| ()),
+            Err(AttestedLaunchError::ReleaseFailed)
         );
     }
 
@@ -4754,36 +4451,6 @@ mod tests {
             PlatformLaunchError::ProcessControl
         );
     }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_probe_deadline_refuses_an_image_changed_during_exec() {
-        let observed = cerebellum_linux::ExecutedImageIdentity {
-            resolved_path: "/bin/sh".into(),
-            image_sha256: "interpreter".into(),
-            build_id: None,
-        };
-        assert_eq!(
-            linux_probe_image_at_deadline(&observed, Ok(observed.clone())),
-            Ok(())
-        );
-        let changed = cerebellum_linux::ExecutedImageIdentity {
-            image_sha256: "terminal".into(),
-            ..observed.clone()
-        };
-        assert_eq!(
-            linux_probe_image_at_deadline(&observed, Ok(changed)),
-            Err(LinuxProbeError::DeadlineDuringExec)
-        );
-        assert_eq!(
-            linux_probe_image_at_deadline(
-                &observed,
-                Err(cerebellum_linux::ImageIdentityError::ProcessMissing),
-            ),
-            Err(LinuxProbeError::DeadlineDuringExec)
-        );
-    }
-
     #[cfg(target_os = "linux")]
     fn sha256_file_for_test(path: &Path) -> String {
         use sha2::{Digest, Sha256};
@@ -5236,6 +4903,7 @@ mod launch_outcome_schema_tests {
             PlatformLaunchError::ResponsibilityDisclaimUnavailable,
             PlatformLaunchError::ImageIdentity,
             PlatformLaunchError::ProcessControl,
+            PlatformLaunchError::TerminationUnproven,
             #[cfg(all(windows, windows_agent_browser_reviewed))]
             PlatformLaunchError::WindowsImageMismatch,
             #[cfg(all(windows, windows_agent_browser_reviewed))]
@@ -5259,6 +4927,7 @@ mod launch_outcome_schema_tests {
                 | PlatformLaunchError::ResponsibilityDisclaimUnavailable
                 | PlatformLaunchError::ImageIdentity
                 | PlatformLaunchError::ProcessControl
+                | PlatformLaunchError::TerminationUnproven
                 | PlatformLaunchError::PtraceUnavailable
                 | PlatformLaunchError::ExecChainUnresolved { .. }
                 | PlatformLaunchError::GenerationUnreadable
