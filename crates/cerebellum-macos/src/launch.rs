@@ -1972,11 +1972,17 @@ mod tests {
         socket.write_all(requirement.as_bytes()).unwrap();
     }
 
-    fn read_report(socket: &mut std::os::unix::net::UnixStream) -> String {
-        use std::io::Read;
+    fn arm_report_timeout(socket: &std::os::unix::net::UnixStream) {
+        // A helper can finish and close its end before the launcher asks to
+        // read. macOS rejects SO_RCVTIMEO after that close, hiding the report,
+        // so arm the deadline while the helper is still suspended.
         socket
             .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+            .expect("arm report timeout before helper release");
+    }
+
+    fn read_report(socket: &mut std::os::unix::net::UnixStream) -> String {
+        use std::io::Read;
         let mut report = String::new();
         socket.read_to_string(&mut report).expect("read report");
         report
@@ -2003,6 +2009,7 @@ mod tests {
 
         // This process spawned the helper and is the peer on its socket.
         let (child, mut socket) = spawn_barred_socket(&executable, &helper_args).unwrap();
+        arm_report_timeout(&socket);
         let child = child.release().unwrap();
         send_requirement(&mut socket, &requirement);
         socket.write_all(&[1]).unwrap();
@@ -2018,7 +2025,8 @@ mod tests {
         // A different live child does the last I/O on this process's end.
         // It has its own pid; the fixture does not recycle the parent's pid.
         let (child, mut socket) = spawn_barred_socket(&executable, &helper_args).unwrap();
-        let child = child.release().unwrap();
+        arm_report_timeout(&socket);
+        let mut child = child.release().unwrap();
         send_requirement(&mut socket, &requirement);
         let (_unused_read, unused_write) = create_pipe().unwrap();
         let writer = spawn_barred(
@@ -2031,7 +2039,19 @@ mod tests {
         .unwrap()
         .release()
         .unwrap();
-        assert_eq!(read_report(&mut socket), "not-the-parent");
+        let report = read_report(&mut socket);
+        // EOF can arrive just before the child becomes reapable. Preserve both
+        // halves of its outcome so a bad report is not mistaken for a crash.
+        let mut status = None;
+        for _ in 0..500 {
+            status = child.try_wait_status();
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(status, Some(0), "helper report: {report:?}");
+        assert_eq!(report, "not-the-parent");
         writer.terminate_and_reap().unwrap();
         child.wait().unwrap();
 
@@ -2041,6 +2061,7 @@ mod tests {
             &fixture_args("launch::tests::exec_parent_fixture"),
         )
         .unwrap();
+        arm_report_timeout(&channel);
         let parent = parent.release().unwrap();
         assert_eq!(read_report(&mut channel), "parent-executed");
         parent.wait().unwrap();
@@ -2093,6 +2114,7 @@ mod tests {
             &fixture_args("launch::tests::parent_peer_check_fixture"),
         )
         .unwrap();
+        arm_report_timeout(&link);
         let helper = helper.release().unwrap();
         // The new image keeps the helper link and fd 3, the test's channel.
         assert_eq!(unsafe { fcntl(link.as_raw_fd(), F_SETFD, 0) }, 0);
