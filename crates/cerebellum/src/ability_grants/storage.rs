@@ -60,7 +60,11 @@ impl Filesystem {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Rows::new()),
             Err(error) => return Err(StoreError::Read(error)),
         };
-        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+        Self::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Rows, StoreError> {
+        let mut decoder = serde_json::Deserializer::from_slice(bytes);
         let document: Document = row::object(&mut decoder).map_err(StoreError::Malformed)?;
         decoder.end().map_err(StoreError::Malformed)?;
         if document.format != FORMAT {
@@ -73,6 +77,11 @@ impl Filesystem {
             }
         }
         Ok(rows)
+    }
+
+    #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+    pub(super) fn validate_snapshot(bytes: &[u8]) -> Result<(), StoreError> {
+        Self::decode(bytes).map(drop)
     }
 
     pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {

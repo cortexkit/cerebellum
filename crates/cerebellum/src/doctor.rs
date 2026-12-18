@@ -31,21 +31,38 @@ const CONFIG_LIMIT: u64 = 1024 * 1024;
 
 /// Handle `doctor` before the runtime, registration, or stores are opened.
 pub fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    module::run(
-        args,
-        |_| with_doctor(|doctor| doctor.check()),
-        |finding| {
-            let Some(doctor) = Doctor::from_env() else {
-                return Err(PreflightError::Failed);
-            };
-            doctor.preflight(finding)
-        },
-        |finding| match Doctor::from_env() {
-            Some(doctor) => doctor.fix(finding),
-            None => fix_failed(),
-        },
-        MANIFEST,
-    )
+    // The conformance runner supplies both switches only to a debug test build.
+    // Release builds contain no environment-controlled confirmation override.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("CORTEXKIT_DOCTOR_CONFORMANCE").is_some_and(|value| value == "1")
+        && std::env::var_os("CORTEXKIT_DOCTOR_TEST_PRESENCE")
+            .is_some_and(|value| value == "no_presence")
+    {
+        let hooks = module::Hooks {
+            presence: std::sync::Arc::new(|_, _| module::Outcome::NoPresence),
+            ..module::Hooks::default()
+        };
+        return run_entry(args, Some(hooks));
+    }
+    run_entry(args, None)
+}
+
+fn run_entry(args: &[impl AsRef<OsStr>], hooks: Option<module::Hooks<'_>>) -> ExitCode {
+    let check = |mode| with_doctor(|doctor| doctor.check_mode(mode));
+    let preflight = |finding: &Finding| {
+        let Some(doctor) = Doctor::from_env() else {
+            return Err(PreflightError::Failed);
+        };
+        doctor.preflight(finding)
+    };
+    let fix = |finding| match Doctor::from_env() {
+        Some(doctor) => doctor.fix(finding),
+        None => fix_failed(),
+    };
+    match hooks {
+        Some(hooks) => module::run_with(args, check, preflight, fix, MANIFEST, hooks),
+        None => module::run(args, check, preflight, fix, MANIFEST),
+    }
 }
 
 fn with_doctor(
@@ -83,34 +100,49 @@ impl Doctor {
         }
     }
 
-    #[cfg(unix)]
+    fn module_root(&self) -> PathBuf {
+        cerebellum_core::format_floor::module_directory(&self.data_home)
+    }
+
+    #[cfg(all(target_os = "linux", test))]
     fn check(&self) -> io::Result<Vec<Finding>> {
-        let text = match read_text(&self.config_path, CONFIG_LIMIT) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        self.check_mode(cortexkit_doctor::Mode::Quick)
+    }
+
+    #[cfg(unix)]
+    fn check_mode(&self, mode: cortexkit_doctor::Mode) -> io::Result<Vec<Finding>> {
+        let mut findings = Vec::new();
+        match read_text(&self.config_path, CONFIG_LIMIT) {
+            Ok(text) => {
+                let settings = BrowserSettings::parse(&text)?;
+                if let Some(path) = settings.executable_path.as_deref() {
+                    if !path.is_file() {
+                        findings.push(missing_executable());
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        findings.extend(
+                            linux::identity_finding(
+                                &settings,
+                                self.applied().as_ref(),
+                                linux::ImageTrust::System,
+                            )
+                            .into_iter()
+                            .map(|identity| identity.finding),
+                        );
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
-        };
-        let settings = BrowserSettings::parse(&text)?;
-        let Some(path) = settings.executable_path.as_deref() else {
-            return Ok(vec![]);
-        };
-        if !path.is_file() {
-            return Ok(vec![missing_executable()]);
         }
-        #[cfg(target_os = "linux")]
-        return Ok(linux::identity_finding(
-            &settings,
-            self.applied().as_ref(),
-            linux::ImageTrust::System,
-        )
-        .into_iter()
-        .map(|identity| identity.finding)
-        .collect());
-        #[cfg(not(target_os = "linux"))]
-        Ok(vec![])
+        findings.extend(checks::findings(self, mode)?);
+        Ok(findings)
     }
 
     fn preflight(&self, finding: &Finding) -> Result<(), PreflightError> {
+        if let Some(result) = checks::preflight(self, finding) {
+            return result;
+        }
         #[cfg(target_os = "linux")]
         return self.check_edit_lock(finding);
         #[cfg(not(target_os = "linux"))]
@@ -121,6 +153,10 @@ impl Doctor {
     }
 
     fn fix(&self, finding: Finding) -> FixOutcome {
+        if let Some(result) = checks::fix(self, finding.clone()) {
+            return result;
+        }
+        #[cfg(target_os = "linux")]
         #[cfg(target_os = "linux")]
         return self.apply(finding, linux::ImageTrust::System);
         #[cfg(not(target_os = "linux"))]

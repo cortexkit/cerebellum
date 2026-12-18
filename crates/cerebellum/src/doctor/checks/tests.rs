@@ -138,8 +138,16 @@ fn evidence<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
 fn wording_is_bounded_for_the_wire_and_mainstream_display() {
     assert_eq!(WORDING.len(), 7);
     for wording in WORDING {
-        assert!((1..=200).contains(&wording.summary.chars().count()), "{}", wording.id);
-        assert!(!wording.summary.chars().any(char::is_control), "{}", wording.id);
+        assert!(
+            (1..=200).contains(&wording.summary.chars().count()),
+            "{}",
+            wording.id
+        );
+        assert!(
+            !wording.summary.chars().any(char::is_control),
+            "{}",
+            wording.id
+        );
         if let Some(step) = wording.step {
             assert!((1..=200).contains(&step.chars().count()), "{}", wording.id);
             assert!(!step.chars().any(char::is_control), "{}", wording.id);
@@ -165,7 +173,10 @@ fn a_newer_format_floor_is_present_and_absent() {
         let found = fixture.only(FORMAT_NEWER, Mode::Quick);
         assert_eq!(found.severity(), Severity::Error);
         assert_eq!(found.fix().class(), FixClass::None);
-        assert_eq!(evidence(&found, "format"), &EvidenceValue::Code(supported.name.into()));
+        assert_eq!(
+            evidence(&found, "format"),
+            &EvidenceValue::Code(supported.name.into())
+        );
         assert_eq!(
             evidence(&found, "version"),
             &EvidenceValue::Version((supported.version + 1).to_string())
@@ -206,7 +217,10 @@ fn an_unidentified_profile_root_is_present_and_absent() {
     assert_eq!(found.severity(), Severity::Warning);
     assert_eq!(found.fix().class(), FixClass::Risky);
     assert!(found.fix().needs_stop());
-    assert_eq!(found.fix().plan().unwrap().steps(), [wording(PROFILE_UNIDENTIFIED).step.unwrap()]);
+    assert_eq!(
+        found.fix().plan().unwrap().steps(),
+        [wording(PROFILE_UNIDENTIFIED).step.unwrap()]
+    );
 }
 
 #[test]
@@ -214,11 +228,31 @@ fn every_small_authority_store_reports_decode_failure_and_valid_bytes_do_not() {
     let fixture = Fixture::new();
     let registry = fixture.mint_registry();
     let stores = [
-        ("agent_grants", "journal/agent-grants.json", br#"{"version":1,"grants":[]}"#.as_slice()),
-        ("computer_grants", "journal/computer_grants.json", br#"{"version":2,"records":[]}"#.as_slice()),
-        ("ability_grants", "journal/ability-grants.json", br#"{"format":1,"rows":[]}"#.as_slice()),
-        ("profile_registry", "browser/.ck-browser-profile-registry-v1.json", registry.as_slice()),
-        ("private_content", "private-content/private-content-marks.json", br#"{"version":2,"heads":{},"runs":{}}"#.as_slice()),
+        (
+            "agent_grants",
+            "journal/agent-grants.json",
+            br#"{"version":1,"grants":[]}"#.as_slice(),
+        ),
+        (
+            "computer_grants",
+            "journal/computer_grants.json",
+            br#"{"version":2,"records":[]}"#.as_slice(),
+        ),
+        (
+            "ability_grants",
+            "journal/ability-grants.json",
+            br#"{"format":1,"rows":[]}"#.as_slice(),
+        ),
+        (
+            "profile_registry",
+            "browser/.ck-browser-profile-registry-v1.json",
+            registry.as_slice(),
+        ),
+        (
+            "private_content",
+            "private-content/private-content-marks.json",
+            br#"{"version":2,"heads":{},"runs":{}}"#.as_slice(),
+        ),
     ];
     for (code, relative, valid) in stores {
         fixture.write(relative, valid);
@@ -250,7 +284,7 @@ fn large_journals_are_full_only_and_use_the_same_finding() {
         ("launch_journal", "journal/browser-launch.json"),
         ("call_records", "journal/call_records.jsonl"),
     ] {
-        fixture.write(relative, b"not a journal");
+        fixture.write(relative, b"not a journal\n");
         fixture.absent(STORE_UNREADABLE, Mode::Quick);
         let found = fixture.only(STORE_UNREADABLE, Mode::Full);
         assert_eq!(evidence(&found, "store"), &EvidenceValue::Code(code.into()));
@@ -259,6 +293,7 @@ fn large_journals_are_full_only_and_use_the_same_finding() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn missing_readers_are_reported_independently_and_executables_are_not() {
     use std::os::unix::fs::PermissionsExt;
@@ -347,7 +382,10 @@ fn quick_and_full_checks_leave_bytes_mtimes_and_the_entry_set_unchanged() {
         br#"{"version":1,"floors":{"agent-grants":1}}"#,
     );
     fixture.write("journal/agent-grants.json", br#"{"version":1,"grants":[]}"#);
-    fixture.write("journal/computer_grants.json", br#"{"version":2,"records":[]}"#);
+    fixture.write(
+        "journal/computer_grants.json",
+        br#"{"version":2,"records":[]}"#,
+    );
     fixture.write("journal/ability-grants.json", br#"{"format":1,"rows":[]}"#);
     fixture.write(
         "private-content/private-content-marks.json",
@@ -359,4 +397,84 @@ fn quick_and_full_checks_leave_bytes_mtimes_and_the_entry_set_unchanged() {
     let _ = fixture.findings(Mode::Quick);
     let _ = fixture.findings(Mode::Full);
     assert_eq!(snapshot(&fixture.root), before);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn permission_fix_reuses_the_startup_modes_and_refuses_a_stale_plan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.write("journal/agent-grants.json", br#"{"version":1,"grants":[]}"#);
+    fs::set_permissions(fixture.module(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        fixture.path("journal/agent-grants.json"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let confirmed = fixture.only(PERMISSIONS_OPEN, Mode::Quick);
+    assert_eq!(
+        fix(&fixture.doctor, confirmed.clone()),
+        Some(FixOutcome::fixed(Vec::new()).unwrap())
+    );
+    assert_eq!(
+        fs::metadata(fixture.module()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(fixture.path("journal/agent-grants.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    fixture.absent(PERMISSIONS_OPEN, Mode::Quick);
+    assert_eq!(
+        fix(&fixture.doctor, confirmed),
+        Some(FixOutcome::refused(FixRefusal::PlanChanged))
+    );
+}
+
+#[test]
+fn profile_fix_refuses_module_running_and_a_changed_plan() {
+    let fixture = Fixture::new();
+    fixture.mint_registry();
+    fixture.recreate_profile_root();
+    let confirmed = fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
+    let lock_path = crate::module_liveness::lock_path(&fixture.doctor.data_home);
+    fs::write(&lock_path, []).unwrap();
+    let locked = fs::File::open(&lock_path).unwrap();
+    locked.try_lock().unwrap();
+    assert_eq!(
+        preflight(&fixture.doctor, &confirmed),
+        Some(Err(PreflightError::ModuleRunning))
+    );
+    drop(locked);
+    assert_eq!(preflight(&fixture.doctor, &confirmed), Some(Ok(())));
+
+    assert_eq!(
+        fix(&fixture.doctor, confirmed.clone()),
+        Some(FixOutcome::fixed(Vec::new()).unwrap())
+    );
+    fixture.absent(PROFILE_UNIDENTIFIED, Mode::Quick);
+    assert_eq!(
+        fix(&fixture.doctor, confirmed),
+        Some(FixOutcome::refused(FixRefusal::PlanChanged))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_data_tree_is_never_read_outside_the_runner_home() {
+    let fixture = Fixture::new();
+    let outside = fixture.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let floor = outside.join("format-floor.json");
+    fs::write(&floor, br#"{"version":1,"floors":{"agent-grants":999}}"#).unwrap();
+    fs::create_dir_all(fixture.module()).unwrap();
+    std::os::unix::fs::symlink(&outside, fixture.path("journal")).unwrap();
+    let before = fs::read(&floor).unwrap();
+    fixture.absent(FORMAT_NEWER, Mode::Quick);
+    assert_eq!(fs::read(&floor).unwrap(), before);
 }

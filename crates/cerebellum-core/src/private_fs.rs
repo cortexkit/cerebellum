@@ -105,15 +105,29 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().create(path)
 }
 
+/// Whether any entry the startup sweep protects is group- or other-readable.
+#[cfg(unix)]
+pub fn data_tree_permissions_open(root: &Path) -> bool {
+    inspect_data_tree(root, false).0
+}
+
 #[cfg(unix)]
 pub fn tighten_data_tree(root: &Path) -> usize {
+    inspect_data_tree(root, true).1
+}
+
+/// Share one traversal between diagnosis and repair so the quick check names
+/// exactly what startup would tighten. Inspection never calls `set_permissions`.
+#[cfg(unix)]
+fn inspect_data_tree(root: &Path, repair: bool) -> (bool, usize) {
     use std::os::unix::fs::PermissionsExt;
+    let mut open = false;
     let mut failures = 0;
     match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.file_type().is_symlink() => return 0,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return 0,
-        Err(_) => return 1,
-        Ok(metadata) if !metadata.is_dir() => return 0,
+        Ok(metadata) if metadata.file_type().is_symlink() => return (false, 0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (false, 0),
+        Err(_) => return (false, 1),
+        Ok(metadata) if !metadata.is_dir() => return (false, 0),
         Ok(_) => {}
     }
     let mut directories = vec![root.to_path_buf()];
@@ -142,7 +156,9 @@ pub fn tighten_data_tree(root: &Path) -> usize {
         match fs::symlink_metadata(&directory) {
             Ok(meta) if meta.file_type().is_symlink() => continue,
             Ok(meta) if meta.is_dir() => {
-                if meta.permissions().mode() & 0o777 != 0o700
+                open |= meta.permissions().mode() & 0o044 != 0;
+                if repair
+                    && meta.permissions().mode() & 0o777 != 0o700
                     && fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).is_err()
                 {
                     failures += 1;
@@ -166,14 +182,16 @@ pub fn tighten_data_tree(root: &Path) -> usize {
                         let path = entry.path();
                         match fs::symlink_metadata(&path) {
                             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {}
-                            Ok(meta) if meta.permissions().mode() & 0o777 != 0o600 => {
-                                if fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                                    .is_err()
+                            Ok(meta) => {
+                                open |= meta.permissions().mode() & 0o044 != 0;
+                                if repair
+                                    && meta.permissions().mode() & 0o777 != 0o600
+                                    && fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                                        .is_err()
                                 {
                                     failures += 1;
                                 }
                             }
-                            Ok(_) => {}
                             Err(_) => failures += 1,
                         }
                     }
@@ -183,7 +201,7 @@ pub fn tighten_data_tree(root: &Path) -> usize {
             }
         }
     }
-    failures
+    (open, failures)
 }
 
 #[cfg(not(any(unix, windows)))]

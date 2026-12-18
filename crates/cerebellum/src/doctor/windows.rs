@@ -24,7 +24,7 @@ use std::{
 mod manifest;
 
 impl Doctor {
-    pub(super) fn check(&self) -> io::Result<Vec<Finding>> {
+    pub(super) fn check_mode(&self, mode: cortexkit_doctor::Mode) -> io::Result<Vec<Finding>> {
         let mut findings = Vec::new();
         if let Some(config) = read_optional(&self.config_path, CONFIG_LIMIT)? {
             if let Some(settings) = BrowserSettings::parse(&config)? {
@@ -36,6 +36,7 @@ impl Doctor {
         }
         // Journal inspection must not depend on a config file or a discoverable image.
         findings.extend(teardown_findings(&self.data_home)?);
+        findings.extend(super::checks::findings(self, mode)?);
         Ok(findings)
     }
 }
