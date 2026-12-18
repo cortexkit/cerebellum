@@ -120,7 +120,7 @@ fn probe(args: &Args, log: &mut impl Write) -> io::Result<bool> {
             .filter(|address| address_parts(address).is_some())
             .count(),
     )?;
-    let sender = match Sender::resolve(&accounts, Some(&args.from), None) {
+    let sender = match Sender::resolve(&accounts, Some(&args.from)) {
         Ok(sender) => sender,
         Err(error) => return refused(log, "sender", error),
     };
