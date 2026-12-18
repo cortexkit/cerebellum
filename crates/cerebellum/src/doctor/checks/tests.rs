@@ -351,6 +351,8 @@ fn open_permissions_are_present_and_absent_without_widening_access() {
 struct SnapshotEntry {
     bytes: Option<Vec<u8>>,
     modified: SystemTime,
+    #[cfg(unix)]
+    mode: u32,
 }
 
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, SnapshotEntry> {
@@ -361,6 +363,11 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, SnapshotEntry> {
             SnapshotEntry {
                 bytes: metadata.is_file().then(|| fs::read(path).unwrap()),
                 modified: metadata.modified().unwrap(),
+                #[cfg(unix)]
+                mode: {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.permissions().mode()
+                },
             },
         );
         if metadata.is_dir() {
@@ -375,7 +382,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, SnapshotEntry> {
 }
 
 #[test]
-fn quick_and_full_checks_leave_bytes_mtimes_and_the_entry_set_unchanged() {
+fn quick_and_full_checks_leave_bytes_mtimes_modes_and_the_entry_set_unchanged() {
     let fixture = Fixture::new();
     fixture.write(
         "journal/format-floor.json",
@@ -393,6 +400,34 @@ fn quick_and_full_checks_leave_bytes_mtimes_and_the_entry_set_unchanged() {
     );
     fixture.write("journal/agent-grants.json.pending", []);
     fixture.mint_registry();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for relative in [
+            "",
+            "journal",
+            "browser",
+            "browser/profiles",
+            "private-content",
+        ] {
+            fs::set_permissions(
+                fixture.module().join(relative),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        for relative in [
+            "journal/format-floor.json",
+            "journal/agent-grants.json",
+            "journal/computer_grants.json",
+            "journal/ability-grants.json",
+            "journal/agent-grants.json.pending",
+            "browser/.ck-browser-profile-registry-v1.json",
+            "private-content/private-content-marks.json",
+        ] {
+            fs::set_permissions(fixture.path(relative), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
     let before = snapshot(&fixture.root);
     let _ = fixture.findings(Mode::Quick);
     let _ = fixture.findings(Mode::Full);
@@ -462,6 +497,38 @@ fn profile_fix_refuses_module_running_and_a_changed_plan() {
         fix(&fixture.doctor, confirmed),
         Some(FixOutcome::refused(FixRefusal::PlanChanged))
     );
+}
+
+#[test]
+fn profile_fix_refuses_module_running_without_changing_registry_or_provenance() {
+    let fixture = Fixture::new();
+    fixture.mint_registry();
+    fixture.recreate_profile_root();
+    let confirmed = fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
+    let registry = fixture.path("browser/.ck-browser-profile-registry-v1.json");
+    let provenance = fixture.path("browser/.ck-browser-profile-root-rebinds.jsonl");
+    let registry_before = fs::read(&registry).unwrap();
+    let provenance_before = fs::read(&provenance).ok();
+    let locked = cerebellum_core::private_fs::open_lock(&crate::module_liveness::lock_path(
+        &fixture.doctor.data_home,
+    ))
+    .unwrap();
+    locked.try_lock().unwrap();
+
+    assert_eq!(
+        fix(&fixture.doctor, confirmed.clone()),
+        Some(FixOutcome::refused(FixRefusal::ModuleRunning))
+    );
+    assert_eq!(fs::read(&registry).unwrap(), registry_before);
+    assert_eq!(fs::read(&provenance).ok(), provenance_before);
+    fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
+
+    drop(locked);
+    assert_eq!(
+        fix(&fixture.doctor, confirmed),
+        Some(FixOutcome::fixed(Vec::new()).unwrap())
+    );
+    fixture.absent(PROFILE_UNIDENTIFIED, Mode::Quick);
 }
 
 #[cfg(unix)]
