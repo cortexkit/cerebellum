@@ -621,8 +621,13 @@ ArrowDown on a bound, enabled horizontal LTR native range without a datalist,
 with a default or unit step, integer bounds, and an integer value above its
 minimum. The isolated focus sample proves the decrement and checks again after
 the mark acknowledgement. Every other plain value edit from a navigation key
-stops the plan, even if Chrome produced it. A no-op navigation key leaves no
-outstanding expectation for a plain value `input`.
+stops the plan, even if Chrome produced it. These checks do not guarantee that
+the agent's ArrowDown changes the value. Page script still runs after the final
+check, so it can turn the key into a no-op, for example by moving the value to
+the minimum or disabling the range. The declared slot for a plain
+value `input` then stays open until the next observed event clears the
+`keydown` anchor. This is the same limit as the page capture listener residual
+described below, after the back-forward cache paragraph.
 Space can emit a `click` on a focused button, checkbox or radio, and `input` on a
 focused checkbox or radio. Only a `keyup` matching the command's stamp can
 anchor these activation events; focus is bound at that key-up, not carried over

@@ -216,7 +216,7 @@ async function typing(commands, observed, { field = { localName: "textarea" }, b
     if (field.localName === "input") Object.setPrototypeOf(field, HTMLInputElement.prototype);
     Object.assign(field, {
       ownerDocument: { hasFocus: () => true }, getRootNode: () => ({ activeElement: field }),
-      matches: () => false, getAttribute: name => field[name] ?? null,
+      matches: selector => selector === ":disabled" && field.disabled === true, getAttribute: name => field[name] ?? null,
     });
     commands = commands.map(command => ({
       ...command, frame_id: "root", loader_id: "loader", session_id: "root",
@@ -358,6 +358,47 @@ test("a range already at its lower bound or without a reliable step leaves plain
     assert.equal(await f.epochs.sample(2), epoch + 1);
   }
 });
+
+// Each case breaks exactly one condition of the ArrowDown decrement proof in an
+// otherwise default range. The plan must then declare no range value slot, so
+// the plain input that follows is counted as a person's and stops the plan.
+const unprovenRanges = [
+  ["a right-to-left range", range(50, { writingMode: "horizontal-tb", direction: "rtl", appearance: "auto" })],
+  ["a range in a vertical writing mode", range(50, { writingMode: "vertical-lr", direction: "ltr", appearance: "auto" })],
+  ["a range whose appearance is not auto", range(50, { writingMode: "horizontal-tb", direction: "ltr", appearance: "none" })],
+  ["a range with a datalist", { ...range(50), list: {} }],
+  ["a disabled range", { ...range(50), disabled: true }],
+  ["a read-only range", { ...range(50), readOnly: true }],
+  ["a range whose step is not one", { ...range(50), step: "2" }],
+  ["a range with a fractional minimum", { ...range(50), min: "0.5" }],
+  ["a range with a fractional maximum", { ...range(50), max: "99.5" }],
+  ["a range whose minimum is not a plain decimal integer", { ...range(50), min: "0x10" }],
+  ["a range whose maximum is not a plain decimal integer", { ...range(50), max: "1e2" }],
+  ["a range with a fractional value", range(50.5)],
+  ["a range whose minimum is beyond 32 bits", { ...range(50), min: "-2147483648" }],
+  ["a range whose maximum is beyond 32 bits", { ...range(50), max: "2147483648" }],
+  ["a range whose value is beyond 32 bits", { ...range(2147483648), max: "2147483648" }],
+  ["a range whose value is at its minimum", { ...range(10), min: "10" }],
+  ["a range whose value is above its maximum", range(101)],
+];
+
+for (const [name, field] of unprovenRanges) {
+  test(`${name} declares no value slot, so plain input stops the plan`, async () => {
+    const { f, epoch, run } = await typing(valueKey("ArrowDown", 40), (type, event) => {
+      if (type === "keyDown") event("input");
+    }, { field: { ...field }, bound: true });
+    const send = f.chrome.tabs.sendMessage;
+    const marks = [];
+    f.chrome.tabs.sendMessage = async (...args) => {
+      if (args[1].operation === "mark") marks.push(args[1].expectations);
+      return send(...args);
+    };
+    await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+    assert.equal(await f.epochs.sample(2), epoch + 1);
+    assert.ok(marks.length > 0, "the plan marked its input");
+    assert.ok(marks.every(expectations => !expectations.some(event => event.target === "range")), "no range slot");
+  });
+}
 
 test("a range that reaches its lower bound during acknowledgement loses its value slot before dispatch", async () => {
   const field = range(50);
