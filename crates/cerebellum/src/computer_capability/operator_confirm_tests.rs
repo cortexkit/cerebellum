@@ -133,8 +133,10 @@ async fn invalid_summaries_do_not_send_any_frames() {
 }
 
 /// Each shape the daemon's own summary rule refuses is refused here before a
-/// frame is sent, with the same `SummaryInvalid` cause.
-#[tokio::test]
+/// frame is sent, with the same `SummaryInvalid` cause. Time is paused, so a
+/// summary that slips through fails at once on the confirmation timeout
+/// instead of waiting it out.
+#[tokio::test(start_paused = true)]
 async fn every_summary_the_daemon_refuses_is_refused_before_sending() {
     let (writer, mut outgoing) = mpsc::channel(4);
     let call = Call {
