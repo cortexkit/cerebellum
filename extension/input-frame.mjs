@@ -27,28 +27,53 @@ async function readFrameFocus(frames, { frame, target }, command, backendNodeId,
 export const FOCUS_EMULATION = "Emulation.setFocusEmulationEnabled";
 export const FRAME_INPUT_METHODS = new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent"]);
 export const isMarkedInput = method => FRAME_INPUT_METHODS.has(method) || method === "Input.insertText";
+export const isCharInput = ({ method, params }) => method === "Input.dispatchKeyEvent" && params.type === "char";
+export const isNeutralEditorKey = params => params.type === "rawKeyDown" && params.key === "Unidentified"
+  && Array.isArray(params.commands) && params.commands.length === 1
+  && ["insertTab", "insertLineBreak"].includes(params.commands[0]);
 
-const textEvents = () => ["beforeinput", "input"].map(kind => ({ kind, target: "focus" }));
+const textEvents = (anchor, inputTypes) => [
+  { kind: "beforeinput", target: "focus", anchor, inputTypes },
+  { kind: "input", target: "focus", anchor, inputTypes, requiresBeforeInput: true },
+];
 const valueKeys = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
-const spaceEvents = () => ["click", "input"].map(kind => ({ kind, target: "space" }));
+const keyboardClick = (anchor, target) => ({ kind: "click", target, anchor, detail: 0 });
+const spaceEvents = anchor => [keyboardClick(anchor, "space"), { kind: "input", target: "toggle", anchor, inputTypes: [null] }];
+const placement = ["insertText"];
+const lineBreak = ["insertParagraph", "insertLineBreak"];
+const deletion = direction => ["Content", "Word", "SoftLine", "HardLine"].map(unit => `delete${unit}${direction}`);
 
 export function expectedInput({ method, params }, point) {
-  if (method === "Input.insertText" || method === "Input.dispatchKeyEvent" && params.type === "char") {
-    return { focus: "receipt", expectations: textEvents() };
-  }
+  if (method === "Input.insertText") return { expectations: [] };
   if (method === "Input.dispatchKeyEvent") {
     const { type, code } = params;
+    if (isNeutralEditorKey(params)) {
+      // Chrome's InsertTab dispatches input directly, without beforeinput.
+      const edit = params.commands[0] === "insertTab"
+        ? [{ kind: "input", target: "focus", anchor: "keydown", inputTypes: ["insertText"], data: "\t" }]
+        : textEvents("keydown", ["insertLineBreak"]);
+      return { expectations: [{ kind: "keydown", key: "Unidentified" }, ...edit] };
+    }
+    if (type === "keyUp" && params.key === "Unidentified" && !code) return { expectations: [{ kind: "keyup", key: "Unidentified" }] };
+    const physical = typeof code === "string" && code ? { code } : {};
+    if (type === "char") return { expectations: [{ kind: "keypress", ...physical },
+      ...textEvents("keypress", params.text === "\r" || params.text === "\n" ? lineBreak : placement)] };
     if (typeof code !== "string" || !code) return { expectations: [] };
     if (type === "keyUp") return code === "Space"
-      ? { focus: "receipt", expectations: [{ kind: "keyup", code, target: "focus" }, ...spaceEvents()] }
+      ? { expectations: [{ kind: "keyup", code }, ...spaceEvents("keyup")] }
       : { expectations: [{ kind: "keyup", code }] };
     if (type !== "keyDown" && type !== "rawKeyDown") return { expectations: [] };
     const expectations = [{ kind: "keydown", code }];
-    if (type === "keyDown" && params.text || ["Backspace", "Delete", "Enter"].includes(code)) expectations.push(...textEvents());
-    if (code === "Enter") expectations.push({ kind: "click", target: "enter" });
-    if (code === "Space") expectations.push(...spaceEvents().filter(event => !expectations.some(expected => expected.kind === event.kind)));
-    if (valueKeys.has(code) && !expectations.some(event => event.kind === "input")) expectations.push({ kind: "input", target: "value" });
-    return { focus: "keydown", expectations };
+    const text = type === "keyDown" && !!params.text;
+    if (text) expectations.push({ kind: "keypress", code });
+    const anchor = text ? "keypress" : "keydown";
+    if (code === "Backspace" || code === "Delete") expectations.push(...textEvents("keydown", deletion(code === "Backspace" ? "Backward" : "Forward")));
+    else if (code === "Enter") expectations.push(...textEvents(anchor, lineBreak));
+    else if (text) expectations.push(...textEvents(anchor, placement));
+    if (code === "Enter") expectations.push(keyboardClick(anchor, "enter"));
+    if (code === "Space") expectations.push(...spaceEvents(anchor).filter(event => !expectations.some(expected => expected.kind === event.kind)));
+    if (valueKeys.has(code) && !expectations.some(event => event.kind === "input")) expectations.push({ kind: "input", target: "value", anchor: "keydown", inputTypes: [null] });
+    return { expectations };
   }
   if (!point) return { expectations: [] };
   const { type, clickCount } = params;
@@ -61,9 +86,10 @@ export function expectedInput({ method, params }, point) {
   if (type === "mouseReleased") {
     kinds = ["pointerup", "mouseup"];
     if (button === 0 && (clickCount === 1 || clickCount === 2)) kinds.push("click");
-    if (button === 0 && clickCount === 2) kinds.push("dblclick");
   }
-  return { expectations: kinds.map(kind => ({ kind, button, ...position })) };
+  const expectations = kinds.map(kind => ({ kind, button, ...position }));
+  if (type === "mouseReleased" && button === 0 && clickCount === 2) expectations.push({ kind: "dblclick", button, ...position, anchor: "click", target: "anchor" });
+  return { expectations };
 }
 
 // Chrome applies browser zoom to the command as it enters the widget and

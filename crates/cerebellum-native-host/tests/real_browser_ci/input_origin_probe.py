@@ -11,6 +11,7 @@ import time
 
 
 STAMP_AGE_SECONDS = 30
+STAMP_TOLERANCE_MS = 2
 OBSERVED_KINDS = ("pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick",
                   "wheel", "keydown", "keypress", "keyup", "beforeinput", "input")
 DERIVED_KINDS = {"keypress", "beforeinput", "input", "click"}
@@ -52,13 +53,20 @@ def distribution(errors):
             "maxAbsoluteErrorMs": absolute[-1], "withinOneMsCount": sum(value <= 1 for value in absolute)}
 
 
-def measure(page, evaluate, emit, *, burst, send_os_input=None):
+def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=False):
     observed = set()
     stamps_used = set()
     stamp_errors = {kind: [] for kind in OBSERVED_KINDS}
+    converted_errors = {kind: [] for kind in OBSERVED_KINDS}
     derived = []
+    failures = []
 
-    def sample(name, commands, *, kinds, focus=None, anchor=None, control_for=None, coalescing=False, os_control=False):
+    def require(condition, case, message):
+        if assert_results and not condition:
+            failures.append(f"{case}: {message}")
+
+    def sample(name, commands, *, kinds, stamped_kinds=(), same_task=(), focus=None, anchor=None,
+               control_for=None, coalescing=False, os_control=False, editor_command=None):
         base_stamp = time.time() - STAMP_AGE_SECONDS
         stamp_count = sum(stamped for _, _, stamped in commands)
         # A burst's stamps are 50 ms apart so they remain distinguishable
@@ -85,6 +93,8 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None):
         evaluate(f"inputOriginProbe.prepare({json.dumps(config)})")
         os_result = None
         if os_control:
+            if send_os_input is None:
+                raise RuntimeError("The OS input case needs a native input callback")
             os_result = send_os_input()
         elif coalescing:
             burst(dispatch)
@@ -106,14 +116,44 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None):
         if control_for is not None:
             result["trustedControlRows"] = len(trusted)
             result["trustedControlsCurrentAndNotNearStamp"] = (
-                all(row["closeToNow"] and not row["withinOneMsOfStamp"] for row in trusted) if trusted else None)
+                all(row["closeToNow"] and abs(row["markConvertedErrorMs"]) > STAMP_TOLERANCE_MS for row in trusted) if trusted else None)
+            if os_result is None or os_result["status"] == "sent":
+                require(result["trustedControlsCurrentAndNotNearStamp"] is True, name, "no current trusted control outside the stamp window")
+        if os_result is None or os_result["status"] == "sent":
+            require(not result["missingTrustedKinds"], name, f"missing trusted kinds: {result['missingTrustedKinds']}")
         for i, row in enumerate(trusted):
-            if len(dispatch) == len(stamps) == 1 or (name == "insert-text-after-stamped-raw-key-down" and row["kind"] == "keydown"):
+            if row["kind"] in stamped_kinds:
                 stamp_errors[row["kind"]].append(row["eventEpochMinusStampMs"])
+                error = row["markConvertedErrorMs"]
+                converted_errors[row["kind"]].append(error)
+                require(error is not None and row["timestampMs"] > 0 and abs(error) <= STAMP_TOLERANCE_MS,
+                        name, f"{row['kind']} stamp error at mark conversion: {error} ms")
             if anchor and row["kind"] in DERIVED_KINDS and not row["startsAnchorWindow"]:
                 derived.append({"case": name, "kind": row["kind"], "trustedRowIndex": i,
                                 "beforeMessageChannelClear": row["beforeMessageChannelClear"],
                                 "beforeAnchorListenerReturn": row["beforeAnchorListenerReturn"]})
+        if same_task and assert_results:
+            anchor_index = capture["anchorRow"]
+            following = capture["rows"][anchor_index + 1:anchor_index + 1 + len(same_task)] if anchor_index is not None else []
+            require([row["kind"] for row in following] == list(same_task), name, f"expected adjacent derived events {same_task}")
+            for row in following:
+                require(row["trusted"] and row["beforeMessageChannelClear"] is True and row["beforeAnchorListenerReturn"] is False,
+                        name, f"{row['kind']} did not follow the anchor before the MessageChannel clear")
+                if row["kind"] == "click":
+                    require(row["detail"] == 0, name, "keyboard click has nonzero detail")
+                if row["kind"] in DERIVED_KINDS or row["kind"] == "dblclick":
+                    require(row["closeToNow"], name, f"{row['kind']} did not carry current time")
+        if editor_command is not None:
+            strokes = [row for row in trusted if row["kind"].startswith("key")]
+            require(all(row["key"] == "Unidentified" and not row["code"] for row in strokes), name,
+                    "the editing command exposed a non-neutral key")
+            edits = [row for row in trusted if row["kind"] in ("beforeinput", "input")]
+            if same_task:
+                input_type, data = ("insertText", "\t") if editor_command == "insertTab" else ("insertLineBreak", None)
+                require([row["kind"] for row in trusted] == ["keydown", *same_task], name,
+                        "unexpected extra or missing events in a neutral editor command")
+                require(all(row["inputType"] == input_type and row["inputData"] == data for row in edits), name,
+                        f"expected {input_type} with data {data!r}")
         if coalescing:
             wheels = [row for row in trusted if row["kind"] == "wheel"]
             deltas = [params["deltaY"] for _, params in dispatch]
@@ -125,6 +165,18 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None):
             result["coalescing"] = {"commandDeltaY": deltas, "trustedWheelCount": len(wheels),
                                     "oneWheelWithCombinedPixelDelta": len(wheels) == 1 and
                                     wheels[0]["wheel"]["deltaMode"] == 0 and wheels[0]["wheel"]["deltaY"] == sum(deltas)}
+            if assert_results:
+                require([(row["wheel"]["deltaMode"], row["wheel"]["deltaY"]) for row in wheels] == [(0, delta) for delta in deltas],
+                        name, "the two wheels did not arrive separately with their own pixel deltas")
+                for row, (_, params) in zip(wheels, dispatch):
+                    stamp = params.get("timestamp")
+                    if stamp is None:
+                        require(row["closeToNow"] and abs(row["markConvertedErrorMs"]) > STAMP_TOLERANCE_MS,
+                                name, "the unstamped wheel inherited the stamped wheel timestamp")
+                    else:
+                        error = row["timestampMs"] - (stamp * 1000 - capture["markOriginMs"])
+                        require(row["timestampMs"] > 0 and abs(error) <= STAMP_TOLERANCE_MS,
+                                name, f"wheel timestamp did not follow its own command: {error} ms")
         emit("Input origin observation", result)
         return next((params["timestamp"] for _, params in dispatch if "timestamp" in params), None)
 
@@ -136,12 +188,14 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None):
                                            "windowsVirtualKeyCode": virtual_key, **fields}, True)
 
     for count in (1, 2):
-        sample(f"mouse-press-{count}", [mouse("mousePressed", button="left", clickCount=count)],
-               kinds=("pointerdown", "mousedown"))
+        down = ("pointerdown", "mousedown")
+        up = ("pointerup", "mouseup", "click")
+        sample(f"mouse-press-{count}", [mouse("mousePressed", button="left", clickCount=count)], kinds=down, stamped_kinds=down)
         sample(f"mouse-release-{count}", [mouse("mouseReleased", button="left", clickCount=count)],
-               kinds=("pointerup", "mouseup", "click", "dblclick") if count == 2 else ("pointerup", "mouseup", "click"))
+               kinds=(*up, "dblclick") if count == 2 else up, stamped_kinds=up,
+               anchor="click", same_task=("dblclick",) if count == 2 else ())
     wheel = mouse("mouseWheel", deltaX=0, deltaY=20)
-    wheel_stamp = sample("stamped-wheel", [wheel], kinds=("wheel",))
+    wheel_stamp = sample("stamped-wheel", [wheel], kinds=("wheel",), stamped_kinds=("wheel",))
     sample("unstamped-wheel-control", [(wheel[0], wheel[1], False)], kinds=("wheel",), control_for=wheel_stamp)
     first_wheel = mouse("mouseWheel", deltaX=0, deltaY=17)
     next_wheel = mouse("mouseWheel", deltaX=0, deltaY=29)
@@ -149,20 +203,21 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None):
            kinds=("wheel",), coalescing=True)
     sample("burst-two-distinct-stamped-wheels", [first_wheel, next_wheel], kinds=("wheel",), coalescing=True)
 
-    key_stamp = sample("key-down-with-text", [key("keyDown", "KeyA", "a", 65, text="a", unmodifiedText="a")],
-                       focus="edit", anchor="keydown", kinds=("keydown", "keypress", "beforeinput", "input"))
-    sample("key-up-after-text", [key("keyUp", "KeyA", "a", 65)], anchor="keyup", kinds=("keyup",))
     if send_os_input:
-        sample("os-key-control", [], focus="edit", kinds=("keydown", "keyup"), control_for=key_stamp, os_control=True)
+        sample("os-key-control", [], focus="edit", kinds=("keydown", "keyup"), control_for=wheel_stamp, os_control=True)
+    key_text = ("beforeinput", "input")
+    sample("key-down-with-text", [key("keyDown", "KeyA", "a", 65, text="a", unmodifiedText="a")],
+           focus="edit", anchor="keypress", kinds=("keydown", "keypress", *key_text), stamped_kinds=("keydown", "keypress"), same_task=key_text)
+    sample("key-up-after-text", [key("keyUp", "KeyA", "a", 65)], anchor="keyup", kinds=("keyup",), stamped_kinds=("keyup",))
 
     insert = ("Input.insertText", {"text": "b"}, False)
     # Do not insert a Runtime.evaluate round trip between these two input
     # commands. The MessageChannel callback can still clear the keydown flag
     # before the renderer receives insertText.
     sample("insert-text-after-stamped-raw-key-down", [key("rawKeyDown", "KeyB", "b", 66), insert],
-           focus="edit", anchor="keydown", kinds=("keydown", "beforeinput", "input"))
-    sample("raw-key-up", [key("keyUp", "KeyB", "b", 66)], anchor="keyup", kinds=("keyup",))
-    sample("insert-text-without-key", [insert], focus="edit", anchor="beforeinput", kinds=("beforeinput", "input"))
+           focus="edit", anchor="keydown", kinds=("keydown", *key_text), stamped_kinds=("keydown",))
+    sample("raw-key-up", [key("keyUp", "KeyB", "b", 66)], anchor="keyup", kinds=("keyup",), stamped_kinds=("keyup",))
+    sample("insert-text-without-key", [insert], focus="edit", anchor="beforeinput", kinds=key_text, same_task=("input",))
 
     for focus, label, code, key_value, virtual_key, text in (
         ("activate", "enter-button", "Enter", "Enter", 13, "\r"),
@@ -170,20 +225,53 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None):
         ("toggle", "space-checkbox", "Space", " ", 32, " "),
         ("implicit", "enter-implicit-submit", "Enter", "Enter", 13, "\r"),
     ):
+        enter = code == "Enter"
         sample(f"{label}-down", [key("keyDown", code, key_value, virtual_key, text=text, unmodifiedText=text)],
-               focus=focus, anchor="keydown", kinds=("keydown", "click") if code == "Enter" else ("keydown",))
+               focus=focus, anchor="keypress" if enter else "keydown", kinds=("keydown", "keypress", "click") if enter else ("keydown",),
+               stamped_kinds=("keydown", "keypress"), same_task=("click",) if enter else ())
         wanted = ("keyup", "click", "input") if focus == "toggle" else ("keyup", "click") if code == "Space" else ("keyup",)
-        sample(f"{label}-up", [key("keyUp", code, key_value, virtual_key)], anchor="keyup", kinds=wanted)
+        sample(f"{label}-up", [key("keyUp", code, key_value, virtual_key)], anchor="keyup", kinds=wanted,
+               stamped_kinds=("keyup",), same_task=wanted[1:])
+
+    if assert_results:
+        evaluate("document.getElementById('edit').value = ''")
+        unicode = "😀中👨‍👩‍👧‍👦🇺🇦👍🏽e\u0301"
+        for index, scalar in enumerate(unicode):
+            sample(f"unicode-char-{index}", [("Input.dispatchKeyEvent", {"type": "char", "text": scalar}, True)],
+                   focus="edit", anchor="keypress", kinds=("keypress", *key_text), stamped_kinds=("keypress",), same_task=key_text)
+        actual = evaluate("document.getElementById('edit').value")
+        require(actual == unicode, "unicode-char", f"expected {unicode!r}, got {actual!r}")
+        for field in ("multiline", "editable", "single"):
+            for command in ("insertTab", "insertLineBreak") if field != "single" else ("insertLineBreak",):
+                derived_events = (("input",) if command == "insertTab" else key_text) if field != "single" else ()
+                sample(f"{field}-{command}", [("Input.dispatchKeyEvent", {
+                    "type": "rawKeyDown", "key": "Unidentified", "commands": [command]}, True)],
+                    focus=field, anchor="keydown", kinds=("keydown", *derived_events), stamped_kinds=("keydown",),
+                    same_task=derived_events, editor_command=command)
+                sample(f"{field}-{command}-release", [("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Unidentified"}, True)],
+                       kinds=("keyup",), stamped_kinds=("keyup",), editor_command=command)
+            if field == "single":
+                require(evaluate("document.getElementById('single').value") == "unchanged", field, "newline changed the value")
+                require(evaluate("inputOriginProbe.singleSubmissions()") == 0, field, "newline submitted the form")
+            else:
+                sample(f"{field}-tail", [("Input.dispatchKeyEvent", {"type": "char", "text": "x"}, True)],
+                       anchor="keypress", kinds=("keypress", *key_text), stamped_kinds=("keypress",), same_task=key_text)
+                property_name = "value" if field == "multiline" else "innerText"
+                actual = evaluate(f"document.getElementById({json.dumps(field)}).{property_name}")
+                require(actual == "\t\nx", field, f"expected a literal tab and line break before x, got {actual!r}")
 
     emit("Input origin coverage", {"observedKinds": sorted(observed),
                                    "missingKinds": [kind for kind in OBSERVED_KINDS if kind not in observed]})
     emit("Input origin stamp error distribution (ms)", {kind: distribution(values) for kind, values in stamp_errors.items()})
+    emit("Input origin mark-converted error distribution (ms)", {kind: distribution(values) for kind, values in converted_errors.items()})
     comparable = [row for row in derived if row["beforeMessageChannelClear"] is not None]
     differences = [row for row in comparable if row["beforeMessageChannelClear"] != row["beforeAnchorListenerReturn"]]
     emit("Input origin derived event boundaries", {"comparedCount": len(comparable),
                                                    "withoutObservedAnchorCount": len(derived) - len(comparable),
                                                    "allComparableEventsAgree": not differences if comparable else None,
-                                                   "differences": differences})
+                                                    "differences": differences})
+    if failures:
+        raise AssertionError("Input origin predicates failed:\n" + "\n".join(failures))
 
 
 def run(call, exited, wait_for, send_os_input):
@@ -225,6 +313,15 @@ def run(call, exited, wait_for, send_os_input):
                                     "backdateSeconds": STAMP_AGE_SECONDS, "captureTailMs": 100,
                                     "beforeMessageChannelClear": "MessageChannel callback has not run; not a task ID",
                                     "beforeAnchorListenerReturn": "capture listener has not returned; not native dispatch identity"})
-        measure(page, evaluate, emit, burst=lambda commands: call.burst(commands, session_id=session), send_os_input=send_os_input)
+        def native_control():
+            page("Emulation.setFocusEmulationEnabled", {"enabled": False})
+            page("Page.bringToFront", {})
+            try:
+                return send_os_input()
+            finally:
+                page("Emulation.setFocusEmulationEnabled", {"enabled": True})
+
+        measure(page, evaluate, emit, burst=lambda commands: call.burst(commands, session_id=session),
+                send_os_input=native_control, assert_results=True)
     finally:
         call("Target.closeTarget", {"targetId": target})

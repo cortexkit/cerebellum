@@ -8,7 +8,7 @@ const values = {
   phase: new Set(["attach_start", "attach_done", "detach_start", "detach_done"]),
   reason: new Set(["baseline_missing", "plan_epoch_missing", "epoch_mismatch", "interaction_continuity_lost", "interaction_epoch_changed", "observer_unavailable", "host_permission_missing", "frame_removed", "tab_not_in_agent_group", "tab_not_claimed", "dispatch_deadline", "cancelled", "no_receiver", "port_closed", "access_denied", "no_frames", "other_error", "connected", "disconnected", "withdrawn", "released"]),
 };
-const numbers = new Set(["tabId", "frameId", "baselineEpoch", "planEpoch", "planContinuity", "baselineContinuity", "epoch", "continuity", "sequence", "previousSequence", "historyLength", "frameCount", "commandCount", "baselineCount", "attempt", "elapsedMicros"]);
+const numbers = new Set(["tabId", "frameId", "baselineEpoch", "planEpoch", "planContinuity", "baselineContinuity", "epoch", "continuity", "sequence", "previousSequence", "historyLength", "frameCount", "commandCount", "baselineCount", "attempt", "elapsedMicros", "frameAgeMs", "backdateMs"]);
 const booleans = new Set(["baselinePresent", "hasInput", "hasRead", "covered", "readObserved", "enabled", "sameDocument", "invalidated", "allowed", "acknowledged"]);
 export function diagnosticErrorMessage(error) {
   const message = typeof error === "string" ? error : typeof error?.message === "string" ? error.message : "Unrecognized observer error";

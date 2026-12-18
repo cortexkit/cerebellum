@@ -36,6 +36,7 @@
 // Revision 26 binds that check and a focus readback to guarded keyboard input.
 // Revision 27 can also confirm same-document focus traversal after Tab or Shift+Tab.
 // Revision 30 requires an acknowledged, per-command input mark for attribution.
+// Revision 31 requires a matching Chrome event stamp or a derived event of its anchor.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 30;
+export const EXTENSION_REVISION = 31;

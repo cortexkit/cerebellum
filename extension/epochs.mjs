@@ -29,7 +29,7 @@ const problemForMessage = reason => ({
 
 // The trusted event types sentinel.js counts. Keep this list identical to its
 // `types` (a test compares them): a cause code names only one of these.
-export const OBSERVED_INPUT_EVENTS = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "keydown", "keyup", "beforeinput", "input", "wheel", "touchstart", "touchend"];
+export const OBSERVED_INPUT_EVENTS = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "keydown", "keypress", "keyup", "beforeinput", "input", "wheel", "touchstart", "touchend"];
 const frameKind = frameId => frameId === 0 ? "main" : "subframe";
 // Why the interaction epoch last moved, as a short closed code returned with
 // the document state: `input.<event>.<main|subframe>` or `navigation.main`.
@@ -44,12 +44,13 @@ export class InteractionEpochs {
     this.tabs = tabs;
     this.records = new Map();
     this.installing = new Map();
+    this.recentInputStamps = new Map();
     this.nextMark = 0;
     this.markPrefix = crypto.randomUUID();
   }
 
   record(tabId) {
-    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), cause: undefined });
+    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), lastInputStamps: new Map(), available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), cause: undefined });
     return this.records.get(tabId);
   }
 
@@ -88,7 +89,36 @@ export class InteractionEpochs {
     action?.marks.clear();
   }
 
-  async markInput(tabId, action, frameId, declaration) {
+  inputStamp(tabId, frameId) {
+    const record = this.records.get(tabId);
+    const age = record?.documents.get(frameId)?.age;
+    const sentAt = Date.now();
+    const last = record?.lastInputStamps.get(frameId) ?? -Infinity;
+    // Sampled age cannot grow ahead of the renderer's actual age. Moving the
+    // next stamp forward by 5 ms keeps its 2 ms match window disjoint.
+    let stamp = Math.max(last + 5, Math.ceil(sentAt - Math.min(30000, age - 200)));
+    // Two frame origins can round to the same wall time. Reserve each stamp
+    // across frames while it could still fall into a command's mark window.
+    const now = performance.now();
+    for (const [value, issued] of this.recentInputStamps) {
+      if (now - issued < 31000) break;
+      this.recentInputStamps.delete(value);
+    }
+    while (this.recentInputStamps.has(stamp)) stamp += 1;
+    return { stamp, age, sentAt, delay: Math.max(0, stamp + 1000 - sentAt) };
+  }
+
+  cleanupTimestamp(tabId, frameId) {
+    const last = this.records.get(tabId)?.lastInputStamps.get(frameId) ?? Infinity;
+    // An unmarked release must not accidentally spend the latest mark if
+    // the renderer has not yet handled close.
+    let stamp = Math.min(Date.now() - 60000, last - 5);
+    while (this.recentInputStamps.has(stamp)) stamp -= 1;
+    this.recentInputStamps.set(stamp, performance.now());
+    return stamp / 1000;
+  }
+
+  async markInput(tabId, action, frameId, declaration, stamped = false, deadline = Infinity) {
     const record = this.records.get(tabId);
     const previous = record?.documents.get(frameId);
     const continuity = record?.continuity;
@@ -103,6 +133,13 @@ export class InteractionEpochs {
     if (!action || !previous || !current()) {
       probeReadDiagnostic("input_mark_ack", { elapsedMicros: 0, acknowledged: false });
       throw unavailable(record?.observerProblem);
+    }
+    const sample = stamped ? this.inputStamp(tabId, frameId) : undefined;
+    if (sample && sample.delay !== 0) throw unavailable();
+    const timestamp = sample ? sample.stamp / 1000 : undefined;
+    if (sample) {
+      this.recentInputStamps.set(sample.stamp, performance.now());
+      record.lastInputStamps.set(frameId, sample.stamp);
     }
     const mark = `${this.markPrefix}:${++this.nextMark}`;
     const chromeDocument = record.confirmedDocuments.get(frameId);
@@ -120,9 +157,14 @@ export class InteractionEpochs {
     let acknowledged = false;
     let problem;
     try {
-      const reply = await bounded(send("mark", declaration), "dispatch", 250);
+      const limit = Math.min(250, Math.floor(deadline - start));
+      if (limit <= 0) {
+        problem = "sample_timeout";
+        throw unavailable(problem);
+      }
+      const reply = await bounded(send("mark", { ...declaration, ...(sample && { timestamp }) }), "dispatch", limit);
       elapsed = performance.now() - start;
-      if (elapsed > 250) {
+      if (elapsed > limit) {
         problem = "sample_timeout";
         throw unavailable(problem);
       }
@@ -130,14 +172,18 @@ export class InteractionEpochs {
       if (reply?.documentId !== previous.documentId) problem = "observer_replaced";
       else if (reply.mark !== mark) problem = "sample_failed";
       else if (reply.sequence < previous.sequence || reply.observedAt < previous.observedAt) problem = "history_gap";
+      else if (sample && (reply.stampAccepted !== true || !Number.isFinite(reply.age) || reply.age < sample.age)) problem = "sample_failed";
       if (problem) throw unavailable(problem);
       try { this.accept(tabId, frameId, reply); }
       catch { problem = "history_gap"; throw unavailable(problem); }
       acknowledged = true;
       return {
         close,
+        timestamp,
         dispatched: () => {
           if (!current()) throw unavailable(record.observerProblem);
+          if (performance.now() >= deadline) throw unavailable("sample_timeout");
+          if (sample && Date.now() - sample.stamp < 1000) throw unavailable();
           // Samples can recover delayed notifications after close. Retain the
           // mark identity, not its expectations, until this action is done.
           action.marks.set(mark, { frameId, documentId: previous.documentId, continuity, sequence: reply.sequence });
@@ -148,7 +194,8 @@ export class InteractionEpochs {
       if (current()) markUnavailable(record, problem ?? problemForMessage(diagnosticReason(error)));
       throw unavailable(record.observerProblem);
     } finally {
-      probeReadDiagnostic("input_mark_ack", { elapsedMicros: Math.round((elapsed ?? performance.now() - start) * 1000), acknowledged });
+      probeReadDiagnostic("input_mark_ack", { elapsedMicros: Math.round((elapsed ?? performance.now() - start) * 1000), acknowledged,
+        ...(sample && { frameAgeMs: Math.round(sample.age), backdateMs: sample.sentAt - sample.stamp }) });
     }
   }
 
@@ -194,7 +241,10 @@ export class InteractionEpochs {
     if (!sameDocument) record.continuity += 1;
     record.epoch += increments;
     if (increments) record.cause = cause;
-    record.documents.set(frameId, { documentId: observation.documentId, sequence, observedAt: Math.max(sameDocument ? previous.observedAt : 0, observation.observedAt) });
+    const age = Number.isFinite(observation.age) && observation.age >= 0 ? observation.age : undefined;
+    record.documents.set(frameId, { documentId: observation.documentId, sequence,
+      age: sameDocument && previous.age !== undefined ? Math.max(previous.age, age ?? 0) : age,
+      observedAt: Math.max(sameDocument ? previous.observedAt : 0, observation.observedAt) });
   }
 
   async sample(tabId, stage = "sample", recover = false) {

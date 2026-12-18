@@ -144,7 +144,7 @@ test("guarded key readback happens after the matching release and leaves no clea
   const { f, act, end, seen, blurOnInput } = await guardedKeyboard(t);
   blurOnInput();
   await assert.rejects(act(end), error => error.reason === "type_focus_not_ready" && error.detail.input_dispatched === true);
-  const events = input(f).map(call => call[3]);
+  const events = input(f).map(([, , , { timestamp: _timestamp, ...params }]) => params);
   assert.deepEqual(events, ["keyDown", "keyUp"].map(type => ({ type, key: "End", code: "End", windowsVirtualKeyCode: 35 })));
   assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn");
   assert.ok(seen.slice(seen.lastIndexOf("Input.dispatchKeyEvent") + 1).includes("Runtime.callFunctionOn"));
@@ -220,7 +220,7 @@ for (const shift of [false, true]) {
   test(`guarded ${name} confirms a new local focus after the pair`, async t => {
     const { f, act, seen, samples } = await tabReadback(t, ({ document, next }) => { document.activeElement = next; });
     await act(tabPair(shift));
-    assert.deepEqual(input(f).map(call => call[3]), tabPair(shift).map(({ params: { focusBackendNodeId, ...params } }) => params));
+    assert.deepEqual(input(f).map(([, , , { timestamp: _timestamp, ...params }]) => params), tabPair(shift).map(({ params: { focusBackendNodeId, ...params } }) => params));
     assert.deepEqual(samples, ["before input", "after release"]);
     assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn");
   });
@@ -532,5 +532,7 @@ test("a passive row press sends the fractional point immediately after the final
   assert.deepEqual(seen.filter(({ method }) => method === "DOMDebugger.getEventListeners").map(({ params }) => params.objectId), ["node-7", "node-8"]);
   assert.equal(seen[pressIndex - 1].method, "Runtime.callFunctionOn");
   assert.deepEqual(seen[pressIndex - 1].params.arguments, [{ value: 10.25 }, { value: 20.125 }, { objectId: "node-8" }, { objectId: "node-9" }]);
-  assert.deepEqual(seen[pressIndex].params, { ...press.params, x: 10.25, y: 20.125 });
+  const { timestamp, ...params } = seen[pressIndex].params;
+  assert.ok(Number.isFinite(timestamp));
+  assert.deepEqual(params, { ...press.params, x: 10.25, y: 20.125 });
 });

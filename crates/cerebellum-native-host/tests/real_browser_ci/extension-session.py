@@ -359,7 +359,7 @@ def report_input_marks(call):
         marks = evaluate(call, worker, "globalThis.__ckFixtureInputMarks")
     finally:
         call("Target.detachFromTarget", {"sessionId": worker})
-    print(f"Input mark acknowledgements (microseconds; false means refused): {json.dumps(marks)}", flush=True)
+    print(f"Input marks [acknowledgement microseconds, acknowledged, frame age ms, backdate ms]: {json.dumps(marks)}", flush=True)
     return marks
 
 
@@ -973,7 +973,7 @@ console.info = (message, ...args) => {
   if (typeof message === 'string' && message.startsWith(prefix)) {
     const row = JSON.parse(message.slice(prefix.length));
     if (row.event === 'input_mark_ack') {
-      globalThis.__ckFixtureInputMarks.push([row.elapsedMicros, row.acknowledged]);
+      globalThis.__ckFixtureInputMarks.push([row.elapsedMicros, row.acknowledged, row.frameAgeMs ?? null, row.backdateMs ?? null]);
     }
   }
   return info(message, ...args);

@@ -44,8 +44,17 @@ def navigation_site(root):
                     self.send_response(204)
                     self.end_headers()
                     return
-                if self.path in {f"/key-default-{case}" for case in ("erase", "activate", "implicit", "space", "arrow")}:
+                if self.path in {f"/key-default-{case}" for case in ("erase", "activate", "implicit", "space", "arrow", "unicode")}:
                     (root / self.path[1:]).touch()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/young-pressed?age="):
+                    age = self.path.removeprefix("/young-pressed?age=")
+                    if not age.isascii() or not age.isdecimal():
+                        self.send_error(400)
+                        return
+                    (root / "young-pressed").write_text(age, encoding="ascii")
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -72,6 +81,7 @@ def navigation_site(root):
 <form><input id="implicit"><button id="submit">Submit</button></form>
 <input id="space" type="checkbox">
 <input id="arrow" type="range" min="0" max="100" value="50">
+<input id="unicode">
 <script>
 document.querySelector('form').onsubmit = event => event.preventDefault();
 for (const [id, kind, name] of [
@@ -82,6 +92,17 @@ for (const [id, kind, name] of [
     if (event.isTrusted) fetch('/key-default-' + name, {keepalive: true});
   });
 }
+document.getElementById('unicode').addEventListener('input', event => {
+  if (event.isTrusted && event.target.value === '😀中👨‍👩‍👧‍👦🇺🇦👍🏽e\u0301') fetch('/key-default-unicode', {keepalive: true});
+});
+</script>"""
+                elif self.path == "/young-press":
+                    body = """<!doctype html><title>Young frame input fixture</title>
+<button style="position:fixed;left:8px;top:8px;width:144px;height:60px">Press</button>
+<script>
+document.querySelector('button').addEventListener('pointerdown', event => {
+  if (event.isTrusted) fetch('/young-pressed?age=' + Math.floor(performance.now()), {keepalive: true});
+});
 </script>"""
                 elif self.path == "/person-before-popup":
                     body = f'''<!doctype html><title>Person's existing tab</title>

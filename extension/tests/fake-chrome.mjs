@@ -13,7 +13,7 @@ export function deferred() {
   return { promise, resolve, reject };
 }
 
-export function fakeChrome() {
+export function fakeChrome({ documentAgeMs } = {}) {
   const calls = [];
   const tabData = new Map([[1, { id: 1, windowId: 3, groupId: -1, active: true }], [2, { id: 2, windowId: 3, groupId: -1, active: false }]]);
   const groups = new Map();
@@ -32,7 +32,11 @@ export function fakeChrome() {
   const chrome = {
     calls, tabData, groups, observations, ports, sentinels,
     now: () => performance.timeOrigin + performance.now(),
-    input(tabId, event, frameId = 0) { sentinels.get(`${tabId}:${frameId}`)?.event({ isTrusted: true, ...event }); },
+    input(tabId, event, frameId = 0) { return sentinels.get(`${tabId}:${frameId}`)?.event({ isTrusted: true, ...event }); },
+    inputFromCommand(tabId, params, event, frameId = 0) {
+      const observer = sentinels.get(`${tabId}:${frameId}`);
+      return observer?.event({ isTrusted: true, timeStamp: observer.eventTimestamp(params.timestamp), ...event });
+    },
     runtime: {
       id: "test-extension", onMessage: new Event(), onStartup: new Event(), onInstalled: new Event(),
       connectNative(name) {
@@ -124,7 +128,7 @@ export function fakeChrome() {
       const key = `${options.target.tabId}:${frameId}`;
       const existing = sentinels.get(key)?.send("sample");
       if (existing?.enabled) { observations.set(key, existing); return []; }
-      const observer = sentinel({ now: () => chrome.now(), documentId: `doc-${++nextDocument}`, onInteraction: message => {
+      const observer = sentinel({ now: () => chrome.now(), documentAgeMs, documentId: `doc-${++nextDocument}`, onInteraction: message => {
         observations.set(key, message);
         chrome.runtime.onMessage.emit(message, { id: chrome.runtime.id, tab: { id: options.target.tabId }, frameId });
       } });

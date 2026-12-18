@@ -62,7 +62,7 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
 }
 
 #[tokio::test]
-async fn guarded_navigation_dispatches_only_at_revision_thirty() {
+async fn guarded_navigation_dispatches_only_at_revision_thirty_one() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     for found in [
@@ -75,9 +75,10 @@ async fn guarded_navigation_dispatches_only_at_revision_thirty() {
         Some(27),
         Some(28),
         Some(29),
-        Some(31),
-        None,
         Some(30),
+        Some(32),
+        None,
+        Some(31),
     ] {
         fixture.state.lock().unwrap().extension_revision = Some(found);
         let reply = invoke(
@@ -93,8 +94,8 @@ async fn guarded_navigation_dispatches_only_at_revision_thirty() {
             None,
         )
         .await;
-        if found == Some(30) {
-            assert!(reply.is_ok(), "revision 30 must reach Dispatch: {reply:?}");
+        if found == Some(31) {
+            assert!(reply.is_ok(), "revision 31 must reach Dispatch: {reply:?}");
             assert_eq!(sent(&fixture, "cdp").len(), 1);
             continue;
         }
@@ -103,7 +104,7 @@ async fn guarded_navigation_dispatches_only_at_revision_thirty() {
             "the guarded plan reached Dispatch at revision {found:?}"
         );
         let reply = reply.unwrap_err();
-        let expected = if found == Some(31) {
+        let expected = if found == Some(32) {
             "extension_newer"
         } else {
             "extension_outdated"
@@ -114,7 +115,7 @@ async fn guarded_navigation_dispatches_only_at_revision_thirty() {
             json!(found),
             "{reply}"
         );
-        assert_eq!(reply["detail"]["required_revision"], 30, "{reply}");
+        assert_eq!(reply["detail"]["required_revision"], 31, "{reply}");
         assert_eq!(reply["input_dispatched"], false, "{reply}");
         assert!(
             reply["remedy"].as_str().unwrap().contains("reload"),

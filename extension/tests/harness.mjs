@@ -8,8 +8,8 @@ export const route = { channel: 2, epoch: 1 };
 export const read = { method: "Accessibility.getFullAXTree", params: {} };
 export const press = { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 20, button: "left", clickCount: 1 } };
 export const release = { method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 10, y: 20, button: "left", clickCount: 1 } };
-export async function setup() {
-  const chrome = fakeChrome();
+export async function setup(options) {
+  const chrome = fakeChrome(options);
   let agent;
   const tabs = new AgentTabs(chrome, id => agent?.withdraw(id), id => epochs.install(id));
   await tabs.ready;

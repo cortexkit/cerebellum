@@ -45,11 +45,11 @@ async fn keyboard_input_rechecks_native_focus_after_a_passing_probe() {
                 && plan["interaction_epoch"] == snapshot["interaction_epoch"]
                 && plan["commands"].as_array().is_some_and(|commands| {
                     commands.iter().any(|command| {
-                        command["method"]
-                            == if action == "type" {
-                                "Input.insertText"
+                        command["method"] == "Input.dispatchKeyEvent"
+                            && if action == "type" {
+                                command["params"]["type"] == "char"
                             } else {
-                                "Input.dispatchKeyEvent"
+                                command["params"]["type"] == "keyDown"
                             }
                             && command["frame_id"] == "main"
                             && command["params"]["focusBackendNodeId"] == 4
@@ -134,7 +134,7 @@ async fn typing_consumes_remote_objects_in_the_same_plan_that_resolves_them() {
                 assert!(source < index);
                 assert_eq!(commands[source]["method"], "DOM.resolveNode");
                 assert_eq!(object["path"], json!(["object", "objectId"]));
-            } else if command["method"] == "Input.insertText" {
+            } else if super::type_replacement::is_char(command) {
                 assert_eq!(command["params"]["focusBackendNodeId"], 4);
                 focus = true;
             }

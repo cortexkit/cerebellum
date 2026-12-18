@@ -6,7 +6,7 @@ import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, isMarkedInput, requirePaintedFrame } from "./input-frame.mjs";
+import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, isCharInput, isMarkedInput, isNeutralEditorKey, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
@@ -31,7 +31,7 @@ function releaseOwed({ method, params }) {
   }
   if (method === "Input.dispatchKeyEvent" && (params?.type === "keyDown" || params?.type === "rawKeyDown")) {
     // A key-up types nothing, so it carries the key's identity only.
-    const { text: _text, unmodifiedText: _unmodifiedText, autoRepeat: _autoRepeat, ...identity } = params;
+    const { text: _text, unmodifiedText: _unmodifiedText, autoRepeat: _autoRepeat, commands: _commands, ...identity } = params;
     return { key: heldKey(params), release: { method, params: { ...identity, type: "keyUp" } } };
   }
   return null;
@@ -96,12 +96,25 @@ export function validatePlan(plan) {
       const { method, params } = command;
       const keyEvent = method === "Input.dispatchKeyEvent";
       const keyUp = keyEvent && params.type === "keyUp";
+      const char = isCharInput(command);
       const keyboard = method === "Input.insertText" || keyEvent && !keyUp;
       if ("focusBackendNodeId" in params || (plan.navigation_guard && keyboard)) {
         if (!plan.navigation_guard || !keyboard || !command.frame_id || !command.loader_id || !command.session_id
             || !Number.isSafeInteger(params.focusBackendNodeId) || params.focusBackendNodeId <= 0) throw new Refusal("invalid_command");
       }
-      if (plan.navigation_guard && keyEvent && !(keyUp
+      if (plan.navigation_guard && char) {
+        const code = typeof params.text === "string" && params.text.codePointAt(0);
+        if (!code || code < 32 || code >= 0xD800 && code <= 0xDFFF || [...params.text].length !== 1
+            || !closed(params, ["type", "text", "focusBackendNodeId"])) throw new Refusal("invalid_command");
+      }
+      if (keyEvent && "commands" in params) {
+        const release = plan.commands[index + 1];
+        if (!plan.navigation_guard || !isNeutralEditorKey(params)
+            || !closed(params, ["type", "key", "commands", "focusBackendNodeId"])
+            || !matchingKeyRelease(command, release) || release.params.key !== "Unidentified"
+            || !closed(release.params, ["type", "key"])) throw new Refusal("invalid_command");
+      }
+      if (plan.navigation_guard && keyEvent && !char && !(keyUp
         ? matchingKeyRelease(plan.commands[index - 1], command)
         : matchingKeyRelease(command, plan.commands[index + 1]))) throw new Refusal("invalid_command");
     }
@@ -448,10 +461,11 @@ export class Agent {
         for (const [key, { target, method, params, scope }] of [...state.held]) {
           if (popups) await this.guardCleanupRelease(popups);
           let mark;
+          const frameId = scope?.frame.web_navigation_frame_id ?? 0;
           try {
             if (this.tabs.tabs.has(state.tabId)) {
               const declaration = await this.inputDeclaration(state, target, scope, { method, params });
-              mark = await this.epochs.markInput(state.tabId, state.inputAction, scope ? scope.frame.web_navigation_frame_id : 0, declaration);
+              mark = await this.epochs.markInput(state.tabId, state.inputAction, frameId, declaration, true);
               mark.dispatched();
             }
           } catch {
@@ -462,7 +476,8 @@ export class Agent {
           }
           popups?.noteInput();
           try {
-            await bounded(this.chrome.debugger.sendCommand(target, method, params), "reply");
+            const timestamp = mark?.timestamp ?? this.epochs.cleanupTimestamp(state.tabId, frameId);
+            await bounded(this.chrome.debugger.sendCommand(target, method, { ...params, timestamp }), "reply");
             state.held.delete(key);
           } catch { unconfirmed = true; }
           finally { mark?.close(); popups?.noteInput(); }
@@ -489,6 +504,22 @@ export class Agent {
       } catch { /* Without exact geometry, the command has no pointer expectations. */ }
     }
     return expectedInput(command, point);
+  }
+
+  async waitForInputStamp(state, frameId) {
+    for (;;) {
+      const { delay } = this.epochs.inputStamp(state.tabId, frameId);
+      if (delay === 0) return;
+      const remaining = () => Math.floor(state.replyDeadline - performance.now());
+      if (!Number.isFinite(delay) || delay + 250 >= remaining()) throw observerUnavailable("sample_timeout");
+      await this.wait(state, delay);
+      try {
+        await bounded(this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity), "reply", Math.max(0, remaining()));
+      } catch (error) {
+        if (error.reason === "reply_deadline") throw observerUnavailable("sample_timeout");
+        throw error;
+      }
+    }
   }
 
   async guardCleanupRelease(popups) {
@@ -856,6 +887,8 @@ export class Agent {
         if (focusBackendNodeId !== undefined) command = { ...command, params: keyboardParams };
         if (pressed?.focusBackendNodeId !== undefined) command = { ...command, params: pressed.params };
         const markedInput = isMarkedInput(command.method);
+        const stampedInput = FRAME_INPUT_METHODS.has(command.method);
+        if (stampedInput) await this.waitForInputStamp(state, frameId);
         let groupChecks = 0;
         let retryingHint = false;
         for (;;) {
@@ -873,7 +906,7 @@ export class Agent {
           if (current && markedInput) {
             const declaration = await this.inputDeclaration(state, target, scope, command);
             if (!popups) await this.guard(state);
-            inputMark = await this.epochs.markInput(state.tabId, state.inputAction, scope ? scope.frame.web_navigation_frame_id : 0, declaration);
+            inputMark = await this.epochs.markInput(state.tabId, state.inputAction, frameId, declaration, stampedInput, state.replyDeadline);
           }
           if (current && clickTarget) {
             const { mappings } = await state.frames.read();
@@ -962,7 +995,8 @@ export class Agent {
           if (click) state.clickObservation = click;
           if (kind === "input") state.navigationGuard?.popups.noteInput();
           try {
-            result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");
+            const params = stampedInput ? { ...command.params, timestamp: inputMark.timestamp } : command.params;
+            result = await bounded(this.chrome.debugger.sendCommand(target, command.method, params), "reply");
           } finally {
             inputMark?.close();
             inputMark = undefined;
@@ -974,7 +1008,7 @@ export class Agent {
           }
         }
         if (discharged) state.held?.delete(discharged);
-        const readbackNode = command.method === "Input.insertText" ? focusBackendNodeId : pressed?.focusBackendNodeId;
+        const readbackNode = command.method === "Input.insertText" || isCharInput(command) ? focusBackendNodeId : pressed?.focusBackendNodeId;
         if (readbackNode !== undefined) {
           let confirmed = false;
           try {

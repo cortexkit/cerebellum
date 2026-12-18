@@ -3,7 +3,7 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("../sentinel.js", import.meta.url), "utf8");
 
-export function sentinel({ now, documentId = "document-one", onInteraction = () => {}, randomUUIDAvailable = true } = {}) {
+export function sentinel({ now, documentId = "document-one", onInteraction = () => {}, randomUUIDAvailable = true, documentAgeMs = 60000 } = {}) {
   const handlers = new Map();
   const runtimes = [];
   let clock = 0;
@@ -11,6 +11,10 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
   let nextTimer = 0;
   const messages = [];
   let randomValuesCalls = 0;
+  const tasks = [];
+  const clockOrigin = Date.now() - documentAgeMs;
+  let sampledAge = documentAgeMs;
+  const monotonic = () => (sampledAge = Date.now() - clockOrigin + clock);
   const runtime = () => {
     const listeners = new Set();
     const value = { id: "extension-id", sendMessage(message) {
@@ -24,7 +28,14 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
   };
   const context = {
     crypto: { ...(randomUUIDAvailable ? { randomUUID: () => documentId } : {}), getRandomValues: bytes => { randomValuesCalls++; bytes.fill(0x5a); return bytes; } },
-    performance: { timeOrigin: 0, now: now ?? (() => clock) },
+    Date: { now: () => clockOrigin + sampledAge },
+    // Keep the test's logical observation tick when the renderer's wall clock
+    // advances between a performance.now() read and its time-origin read.
+    performance: { get timeOrigin() { return (now?.() ?? clock) - sampledAge; }, now: monotonic },
+    MessageChannel: class {
+      port1 = { close() {} };
+      port2 = { postMessage: value => tasks.push(() => this.port1.onmessage?.({ data: value })), close() {} };
+    },
     document: { activeElement: null },
     setTimeout(fn, ms) { timers.set(++nextTimer, { fn, at: clock + ms }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
@@ -47,7 +58,14 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
     get runtime() { return context.chrome.runtime; },
     get marker() { return context.__ckAgentSentinel; },
     set marker(value) { context.__ckAgentSentinel = value; },
-    event(event) { for (const fn of [...(handlers.get(event.type) ?? [])]) fn(event); },
+    event(event) {
+      if (!("timeStamp" in event)) event.timeStamp = monotonic();
+      for (const fn of [...(handlers.get(event.type) ?? [])]) fn(event);
+      return event;
+    },
+    eventTimestamp(timestamp) { return Math.round(timestamp * 1000) - clockOrigin; },
+    get age() { return monotonic(); },
+    nextTask() { for (const fn of tasks.splice(0)) fn(); },
     focus(element) { context.document.activeElement = element; },
     advance(ms) {
       clock += ms;

@@ -14,9 +14,18 @@
   let sequence = 0;
   let enabled = true;
   let activeMark;
+  let lastStamp;
+  const taskEnd = new MessageChannel();
+  let nextAnchor = 0;
+  taskEnd.port1.onmessage = ({ data }) => {
+    if (activeMark?.anchor?.id === data) delete activeMark.anchor;
+  };
   const interactions = [];
-  const now = () => performance.timeOrigin + performance.now();
-  const observation = () => ({ documentId, sequence, enabled, observedAt: now(), interactions: interactions.slice() });
+  const observationTime = (age = performance.now()) => performance.timeOrigin + age;
+  const observation = () => {
+    const age = performance.now();
+    return { documentId, sequence, enabled, age, observedAt: observationTime(age), interactions: interactions.slice() };
+  };
   const dropMark = () => {
     if (activeMark) clearTimeout(activeMark.timer);
     activeMark = undefined;
@@ -24,6 +33,8 @@
   const teardown = () => {
     enabled = false;
     dropMark();
+    taskEnd.port1.close();
+    taskEnd.port2.close();
     for (const type of types) removeEventListener(type, observe, true);
     // Invalidated bindings can throw even while removing a listener.
     try { runtime?.onMessage.removeListener(receive); } catch {}
@@ -64,27 +75,52 @@
       if (submit(candidate) && candidate.form === form) return candidate.matches(":disabled") ? undefined : candidate;
     }
   };
-  const bindFocus = mark => {
-    mark.focused = focusedElement();
+  const bindTargets = (mark, focused, target) => {
+    const elements = new Map();
     for (const expected of mark.expectations) {
-      if (expected.target === "enter") expected.element = enterTarget(mark.focused);
-      if (expected.target === "space") expected.element = button(mark.focused) || toggle(mark.focused) ? mark.focused : undefined;
-      if (expected.target === "value") expected.element = isValueControl(mark.focused) ? mark.focused : undefined;
-      if (expected.target === "focus") expected.element = mark.focused;
+      if (expected.target === "enter") elements.set(expected, enterTarget(focused));
+      if (expected.target === "space" && (button(focused) || toggle(focused))) elements.set(expected, focused);
+      if (expected.target === "toggle" && toggle(focused)) elements.set(expected, focused);
+      if (expected.target === "value" && isValueControl(focused)) elements.set(expected, focused);
+      if (expected.target === "focus") elements.set(expected, focused);
+      if (expected.target === "anchor") elements.set(expected, target);
     }
+    return elements;
   };
+  const derivedMatch = (anchor, expected, event) => anchor?.event.type === expected.anchor
+    && anchor.sequence === sequence - 1 && !anchor.event.defaultPrevented
+    && (event.type !== "input" || !expected.requiresBeforeInput || (anchor.beforeInput && !anchor.beforeInput.defaultPrevented))
+    && (!expected.inputTypes || expected.inputTypes.includes(event.inputType ?? null))
+    && (expected.data === undefined || event.data === expected.data)
+    && (expected.detail === undefined || event.detail === expected.detail);
   const match = event => {
     if (activeMark && performance.now() >= activeMark.expires) dropMark();
     const mark = activeMark;
     if (!mark) return;
+    const target = event.composedPath?.()[0] ?? event.target;
     const index = mark.expectations.findIndex(expected => expected.kind === event.type
       && (expected.code === undefined || expected.code === event.code)
+      && (expected.key === undefined || expected.key === event.key)
       && (expected.button === undefined || expected.button === event.button)
       && (expected.x === undefined || Math.abs(expected.x - Math.round(event.clientX)) <= 1 && Math.abs(expected.y - Math.round(event.clientY)) <= 1)
-      && (expected.target === undefined || expected.element && expected.element === (event.composedPath?.()[0] ?? event.target)));
-    if (index < 0) return;
-    mark.expectations.splice(index, 1);
-    if (event.type === "keydown" && mark.focus === "keydown") bindFocus(mark);
+      && (expected.target === undefined || target && mark.anchor?.elements.get(expected) === target)
+      && (expected.anchor ? derivedMatch(mark.anchor, expected, event)
+        : mark.stamp !== undefined && event.timeStamp > 0 && Math.abs(event.timeStamp - mark.stamp) <= 2));
+    if (index < 0) {
+      delete mark.anchor;
+      return;
+    }
+    const [expected] = mark.expectations.splice(index, 1);
+    if (expected.anchor) {
+      mark.anchor.sequence = sequence;
+      if (event.type === "beforeinput") mark.anchor.beforeInput = event;
+    } else {
+      delete mark.anchor;
+      if (mark.expectations.some(expected => expected.anchor === event.type)) {
+        mark.anchor = { id: ++nextAnchor, event, sequence, elements: bindTargets(mark, focusedElement(), target) };
+        taskEnd.port2.postMessage(mark.anchor.id);
+      }
+    }
     return mark.id;
   };
   const observe = (event) => {
@@ -93,11 +129,11 @@
     const agent = match(event);
     // Matching fields and element references die with the mark. History keeps
     // only the fact that a declared event was consumed, not the event's data.
-    interactions.push({ sequence, at: now(), kind: event.type, ...(agent !== undefined ? { agent } : {}) });
+    interactions.push({ sequence, at: observationTime(), kind: event.type, ...(agent !== undefined ? { agent } : {}) });
     if (interactions.length > 256) interactions.shift();
     notify();
   };
-  const types = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "keydown", "keyup", "beforeinput", "input", "wheel", "touchstart", "touchend"];
+  const types = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "keydown", "keypress", "keyup", "beforeinput", "input", "wheel", "touchstart", "touchend"];
   for (const type of types) addEventListener(type, observe, { capture: true, passive: true });
   const receive = (message, sender, reply) => {
     if (!isAlive() || sender.id !== runtime.id || !message || message.kind !== "agent-sentinel") return;
@@ -110,11 +146,17 @@
       }
       if (!Array.isArray(message.expectations)) return;
       dropMark();
-      const mark = { id: message.mark, expectations: message.expectations, focus: message.focus, expires: performance.now() + 1000 };
-      if (mark.focus === "receipt") bindFocus(mark);
+      const age = performance.now();
+      const wallStamp = Math.round(message.timestamp * 1000);
+      const wall = Date.now();
+      const stamp = wallStamp - (wall - age);
+      const valid = Number.isFinite(stamp) && stamp > 2 && wall - wallStamp >= 1000
+        && (lastStamp === undefined || wallStamp - lastStamp >= 5);
+      if (valid) lastStamp = wallStamp;
+      const mark = { id: message.mark, stamp: valid ? stamp : undefined, expectations: message.expectations, expires: age + 1000 };
       activeMark = mark;
       mark.timer = setTimeout(() => { if (activeMark === mark) dropMark(); }, 1000);
-      reply({ ...observation(), mark: mark.id });
+      reply({ ...observation(), age, mark: mark.id, stampAccepted: valid });
       return;
     }
     if (message.operation === "disable") teardown();

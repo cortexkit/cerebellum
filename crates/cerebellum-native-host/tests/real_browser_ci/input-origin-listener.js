@@ -7,8 +7,15 @@
       <button id="activate">Activate</button>
       <input id="toggle" type="checkbox" aria-label="Toggle">
       <form><input id="implicit" aria-label="Implicit submit"><button type="submit">Submit</button></form>
+      <textarea id="multiline" aria-label="Multiline"></textarea>
+      <div id="editable" contenteditable="true" style="white-space:pre-wrap"></div>
+      <form id="single-form"><input id="single" value="unchanged" aria-label="Single line"><button type="submit">Submit</button></form>
     </div>`;
-  document.addEventListener("submit", event => event.preventDefault(), true);
+  let singleSubmissions = 0;
+  document.addEventListener("submit", event => {
+    if (event.target.id === "single-form") singleSubmissions++;
+    event.preventDefault();
+  }, true);
 
   const kinds = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick", "wheel",
     "keydown", "keypress", "keyup", "beforeinput", "input"];
@@ -47,6 +54,7 @@
         eventEpochMs: eventEpoch,
         dateMinusPerformanceNowMs: clockOrigin,
         eventEpochMinusStampMs: stampError,
+        markConvertedErrorMs: stamp === null ? null : event.timeStamp - (stamp - sample.markOriginMs),
         dateMinusPerformanceNowMinusStampMs: stamp === null ? null : clockOrigin - stamp,
         wallDerivedEventMinusStampMs: stamp === null ? null : clockOrigin + event.timeStamp - stamp,
         eventAgeMs: now - eventEpoch,
@@ -55,6 +63,9 @@
         startsAnchorWindow,
         beforeMessageChannelClear,
         beforeAnchorListenerReturn,
+        ...(event.type === "click" ? { detail: event.detail } : {}),
+        ...(event.type === "beforeinput" || event.type === "input" ? { inputType: event.inputType ?? null, inputData: event.data ?? null } : {}),
+        ...(event.type.startsWith("key") ? { key: event.key, code: event.code } : {}),
         ...(event.type === "wheel" ? { wheel: { deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode } } : {}),
       };
     } finally {
@@ -63,21 +74,23 @@
   }, { capture: true, passive: true });
 
   globalThis.inputOriginProbe = {
+    singleSubmissions: () => singleSubmissions,
     prepare({ focus, anchorKind, referenceStampMs }) {
       if (focus !== null) {
         const element = document.getElementById(focus);
         element.focus({ preventScroll: true });
         if (document.activeElement !== element) throw new Error(`Could not focus fixture control: ${focus}`);
       }
-      active = { id: ++serial, referenceStampMs, anchorKind, rows: [], anchorRow: null, anchorWindowOpen: false, anchorListenerOpen: false };
+      const markOriginMs = Date.now() - performance.now();
+      active = { id: ++serial, referenceStampMs, markOriginMs, anchorKind, rows: [], anchorRow: null, anchorWindowOpen: false, anchorListenerOpen: false };
       return true;
     },
     // Keep recording through a separate task so that a late event can be
     // observed even after the MessageChannel callback has cleared the flag.
     collect: () => new Promise(resolve => setTimeout(() => {
-      const { rows, anchorRow, anchorWindowOpen } = active;
+      const { rows, anchorRow, anchorWindowOpen, markOriginMs } = active;
       active = undefined;
-      resolve({ rows, anchorRow, anchorWindowOpen });
+      resolve({ rows, anchorRow, anchorWindowOpen, markOriginMs });
     }, 100)),
   };
 })();

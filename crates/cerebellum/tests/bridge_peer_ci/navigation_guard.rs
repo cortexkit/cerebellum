@@ -177,6 +177,7 @@ pub(super) async fn blocks_unapproved_document_requests(
         }
     }
     keyboard_defaults(bridge, base, coord).await;
+    young_frame_press(bridge, base, coord).await;
 }
 
 async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path) {
@@ -266,7 +267,100 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
         );
         wait_marker(&coord.join(format!("key-default-{id}"))).await;
     }
+    let unicode = fresh["results"][3]["result"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| {
+            node["attributes"].as_array().is_some_and(|attributes| {
+                attributes
+                    .chunks_exact(2)
+                    .any(|pair| pair[0] == "id" && pair[1] == "unicode")
+            })
+        })
+        .unwrap()["backendNodeId"]
+        .as_u64()
+        .unwrap();
+    let mut commands = vec![
+        focus_emulation,
+        scope("DOM.enable", json!({})),
+        scope("DOM.focus", json!({"backendNodeId":unicode})),
+    ];
+    commands.extend("😀中👨‍👩‍👧‍👦🇺🇦👍🏽e\u{301}".chars().map(|scalar| {
+        scope(
+            "Input.dispatchKeyEvent",
+            json!({"type":"char","text":scalar.to_string(),"focusBackendNodeId":unicode}),
+        )
+    }));
+    let reply = act(commands).await;
+    assert_eq!(
+        reply.terminal,
+        Terminal::Completed,
+        "Unicode chars: {reply:?}"
+    );
+    assert_eq!(
+        reply.result.unwrap()["interaction_epoch"],
+        fresh["interaction_epoch"]
+    );
+    wait_marker(&coord.join("key-default-unicode")).await;
     println!("keyboard_defaults passed for Backspace, Enter activation and implicit submit, Space toggle, and ArrowDown");
+}
+
+async fn young_frame_press(bridge: &UserBrowserBridge, base: &str, coord: &Path) {
+    let tab = open(bridge).await;
+    let guard = json!({"origins":[base],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true});
+    let reply = invoke(
+        bridge,
+        json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/young-press")}}]}),
+    )
+    .await;
+    assert_eq!(reply.terminal, Terminal::Completed, "{reply:?}");
+    let shown = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
+    assert_eq!(shown.terminal, Terminal::Completed, "{shown:?}");
+    let (fresh, _) = read_control(bridge, &tab, "BUTTON").await;
+    let action = |commands| {
+        invoke(
+            bridge,
+            json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],"commands":commands}),
+        )
+    };
+    let paint = action(vec![
+        json!({"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}}),
+    ])
+    .await;
+    assert_eq!(paint.terminal, Terminal::Completed, "{paint:?}");
+    let click = action(
+        ["mousePressed", "mouseReleased"]
+            .into_iter()
+            .map(|kind| {
+                json!({"method":"Input.dispatchMouseEvent",
+        "params":{"type":kind,"x":40,"y":35,"button":"left","clickCount":1}})
+            })
+            .collect(),
+    )
+    .await;
+    assert_eq!(
+        click.terminal,
+        Terminal::Completed,
+        "young frame press: {click:?}"
+    );
+    assert_eq!(
+        click.result.unwrap()["interaction_epoch"],
+        fresh["interaction_epoch"]
+    );
+    let marker = coord.join("young-pressed");
+    wait_marker(&marker).await;
+    let age = std::fs::read_to_string(marker)
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(
+        (1200..=3000).contains(&age),
+        "young fixture was {age} ms old at press"
+    );
+    println!("young_frame_press passed with a {age} ms old document");
 }
 
 async fn wait_marker(marker: &Path) {

@@ -175,7 +175,7 @@ for (const cross of [false, true]) {
         case "Runtime.callFunctionOn": return { result: { value: params.objectId === "iframe" ? { width: 100, height: 100 } : true } };
         case "Input.dispatchMouseEvent": {
           const kinds = params.type === "mousePressed" ? ["pointerdown", "mousedown"] : ["pointerup", "mouseup", "click"];
-          for (const type of kinds) f.chrome.input(2, { type, button: 0, clientX: scaled && !cross ? 5 : 10, clientY: scaled && !cross ? 10 : 20 }, 17);
+          for (const type of kinds) f.chrome.inputFromCommand(2, params, { type, button: 0, clientX: scaled && !cross ? 5 : 10, clientY: scaled && !cross ? 10 : 20 }, 17);
           return result;
         }
         default: return result;

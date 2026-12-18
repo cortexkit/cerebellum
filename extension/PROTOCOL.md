@@ -114,7 +114,8 @@ isolated world so it reads the browser's selection, not page-supplied properties
 Native option selection requires revision 8; other operations still accept revision 4. A missing or
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
-asking the person to reload the extension in `chrome://extensions`. Raise both
+asking the person to reload the extension in `chrome://extensions`. Guarded plans
+require revision 31 at Attach, before Dispatch. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes; a test compares them. The manifest
 `version` is not this revision: Chrome keeps running whichever unpacked copy it
@@ -304,7 +305,7 @@ node can confirm focus. The caller cannot supply a world, object ID or function.
 Guarded plans require `extension_revision:30` on `attached`. Older or missing
 revisions are refused as `extension_outdated` and newer revisions as
 `extension_newer`, in both cases before `Dispatch` with `input_dispatched:false`.
-A guarded `Input.insertText` or key-down includes the intended node as
+A guarded `char`, `Input.insertText`, or key-down includes the intended node as
 `params.focusBackendNodeId` in its verified frame scope. A key-down
 must be followed by its matching key-up in that scope. The extension strips the
 focus parameter before calling Chrome. After the other asynchronous input
@@ -530,11 +531,10 @@ command, before returning content, and before every reply chunk. Withdrawal
 cancels active work and invalidates its handle.
 
 An isolated-world sentinel is injected only into group members. It reads no page
-text, URLs or field values, and persists between debugger attachments. Chrome
-marks both CDP input and physical input trusted. In revision 30 the extension
-attributes a trusted event only when it consumes one of the declarations for a
-single CDP input command. Attachment, timestamps and the arrival order of
-notifications at the worker do not attribute any event.
+text, URLs or field values, and persists between debugger attachments. Both CDP
+and physical events can be trusted. In revision 31 an event is attributed only
+from an explicit CDP stamp or as a directly derived event of an attributed stamp.
+Attachment, field matching alone and notification order do not establish origin.
 
 Before each mouse, key or insertion command, the worker sends the target frame's
 sentinel a unique `mark` and awaits acknowledgement. If it cannot get a valid
@@ -545,16 +545,31 @@ As soon as the command returns, the worker sends `close` for that particular
 mark. A new mark replaces an older one, and a sentinel expires unused expectations
 after one second even if the close is lost.
 
-| CDP input | Declared observed events |
+For each mouse or key command, the worker overwrites the CDP `timestamp` with
+a backdated stamp, in Unix seconds. The candidate backdate is the smaller of
+30 seconds and the last accepted sample's document age minus 200 ms. The worker
+may move the candidate forward to keep stamps for the same frame at least 5 ms
+apart, but never sends with a backdate under one second. A frame younger than
+1.2 seconds waits and is sampled again within the action deadline; if there is
+not enough time it refuses as `observer_unavailable` before sending that command.
+The acknowledgement must confirm the document and an age no smaller than the
+sampled age. The sentinel converts the stamp at receipt using
+`Date.now() - performance.now()` and requires a nonzero `timeStamp` within 2 ms.
+Chrome clamps events before the document's time origin to zero, which is not
+evidence. The chosen backdate and sampled frame age may appear in probe diagnostics
+only, not in product replies.
+
+| CDP input | Observed kinds with a stamp |
 | --- | --- |
 | Mouse movement | None |
 | Mouse press/release | `pointerdown` and `mousedown`, or `pointerup` and `mouseup`, at the declared point and button |
-| Left mouse release, click count one or two | Also `click`, and `dblclick` for two |
+| Left mouse release, click count one or two | Also `click` |
 | Wheel | `wheel` at the declared point |
 | Key-down or key-up | `keydown` or `keyup` with the declared physical `code` |
-| `insertText`, standalone `char`, or text on `keyDown` | `beforeinput` and `input` on the bound focused element |
+| `char`, or the text half of `keyDown` | `keypress` |
 
-Each expectation matches at most once. Pointer coordinates are compared in
+Each kind in a command's mark consumes its expectation at most once; a newer
+mark does not reuse the stamp. Pointer coordinates are compared in
 frame-local CSS pixels with one pixel of rounding tolerance. Browser zoom and
 the device pixel ratio are not additional multipliers: CDP input and DOM client
 coordinates are both in CSS pixels. A child in the same rendering session needs
@@ -565,33 +580,59 @@ stop the plan. Touch, cursor movement, and focus/blur aren't attributed; trusted
 `touchstart` and `touchend` count as input, but cursor movement, focus/blur, tab
 activation and window focus are not observed as input.
 
-Text input is bound to the element focused at the matched `keydown`, or at mark
-receipt for `insertText` and standalone `char`. Reviewed Chrome keyboard defaults
-also bind to the element focused at the matched `keydown`: Backspace and Delete
-can emit `beforeinput` and `input`; Enter can emit those events and activate the
-focused button or link, or the form's exact default submit button. The arrows,
+Typing sends one Unicode scalar per `char`, preserving the scalar sequence even
+when a grapheme takes several events. A tab or line break instead uses a stamped
+`rawKeyDown` with the neutral `Unidentified` key, no text or code, and exactly
+one editor command (`insertTab` or `insertLineBreak`), followed by its stamped
+`keyUp`. CRLF and lone CR each become one line break. These keys do not expose
+Tab traversal or Enter activation. Other U+0000–U+001F controls are refused before
+input. `Input.insertText` carries no stamp and its events count as the person's.
+
+`dblclick` derives from a matched stamped `click` on the same target. Editing
+events, native control edits and keyboard `click` must follow a matched stamped
+keyboard event, with no intervening observed event between the anchor and its
+derived events. They must arrive before the MessageChannel task clears the
+anchor, match the declared kind once, and match the element focused when the
+anchor was observed (or the exact default submit button for implicit Enter).
+A keyboard click must have `detail == 0`, and an edit must have the declared
+`inputType`. The anchor must not be `defaultPrevented`, nor may the matched
+`beforeinput` for a text `input` have been prevented. The sentinel reads these
+flags on the original events when the derived event arrives.
+
+Chrome's `insertTab` command emits `input` without `beforeinput`. Its single
+`input` must immediately follow the unprevented stamped neutral `keydown`
+in the same task and on the bound focused target, with `inputType` `insertText`
+and `data` exactly U+0009. The sentinel compares the tab in memory and never
+stores event data. `insertLineBreak` still requires a matched, unprevented
+`beforeinput` of type `insertLineBreak` before its `input`.
+
+A `keypress` anchors text editing. Backspace and Delete can emit editing events
+after `keydown`; Enter can edit or activate the focused button or link, or the
+form's exact default submit button. The arrows,
 Home, End, PageUp and PageDown can emit `input` on a focused `select` or an `input`
 of type `range`, `number`, `date`, `datetime-local`, `month`, `week` or `time`. Other
 elements' `input` counts as the person's, including an arrow checking another radio.
-Space can emit a `click` and `input` on its focused button, checkbox or radio;
-its separate key-up mark binds to focus at receipt, without carrying an element
-over from key-down. Tab, Escape and other non-text keys declare no defaults.
+Space can emit a `click` on a focused button, checkbox or radio, and `input` on a
+focused checkbox or radio. Its key-up defaults must follow a stamped `keyup`;
+it never carries an element over from key-down. Tab, Escape and other non-text
+keys declare no defaults.
 
-The sentinel matches and consumes at event time. The expected fields and any
-bound element stay in extension memory for the mark's lifetime. History and
+The sentinel matches and consumes at event time. Expected fields stay in
+extension memory for the mark's lifetime, and the bound elements and event
+objects stay only until the anchor is cleared. History and
 notifications contain only sequence, observation time, kind and, for a consumed
 expectation, its opaque mark ID. The worker credits only a mark it dispatched
 in the current action for that frame, sentinel identity and continuity. Missing
 history refuses input rather than hiding it. Cause codes stay
 `input.<event>.<main|subframe>`.
 
-Three limits remain. A person's identical button and point or physical key can
-still consume a pending expectation before the command closes it, as can a click
-on the newly focused activation element during a Space key-up mark. An earlier
-page capture listener can stop a trusted event from reaching the sentinel's
-window listener; isolated worlds share DOM event delivery. Detection is not an
-atomic stop: CDP can race the person's input, and an owed release can finish a
-click even after the plan has stopped.
+The stamp residual is a trusted physical event timestamped at the exact
+backdate (within two milliseconds) but delivered only when the command is
+marked. The acknowledgement shows the renderer was responsive at mark time.
+An earlier page capture listener can still stop a trusted event from reaching
+the sentinel's window listener: isolated worlds share DOM event delivery.
+Detection is not an atomic stop. CDP can race input, and an owed release can
+finish a click even after the plan has stopped.
 
 Non-agent main-frame navigation still invalidates freshness; agent Page
 navigation is excluded. A child frame's

@@ -40,6 +40,7 @@ test("the isolated listener reports stamp errors and whether the clearing task r
   assert.equal(rows[0].eventEpochMs, origin + 1000.25);
   assert.equal(rows[0].dateMinusPerformanceNowMs, origin + 2);
   assert.equal(rows[0].eventEpochMinusStampMs, 0.25);
+  assert.equal(rows[0].markConvertedErrorMs, 2.25);
   assert.equal(rows[0].dateMinusPerformanceNowMinusStampMs, -998);
   assert.equal(rows[0].wallDerivedEventMinusStampMs, 2.25);
   assert.equal(rows[0].withinOneMsOfStamp, true);
