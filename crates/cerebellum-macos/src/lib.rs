@@ -68,6 +68,8 @@ pub use applications::{
 };
 #[cfg(target_os = "macos")]
 mod code_signing;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod console;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod event_tap;
 #[cfg(target_os = "macos")]
@@ -102,10 +104,29 @@ mod content_named_fixture;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod cursor_geometry;
+// How a barred target is released or terminated before it runs, within one
+// deadline. The decisions make no system calls, so their tests run on every
+// host; off macOS only those tests use them.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod barred_cleanup;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod cursor_overlay;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod cursor_schedule;
+// Orders reaping the launcher's own children against a generation-checked
+// signal. The ordering makes no system calls, so its tests run on every host.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod child_status;
+// Scripted process calls let every host test cleanup when a child exits
+// after the launcher's deadline.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod late_reap;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod released_cleanup;
 // The badge's timings, shared with the module through one source file: this
 // crate cannot depend on `cerebellum-computer`, which declares the same file
 // as its own module. The module works out each picture's motion with it and
@@ -156,6 +177,8 @@ pub use macos::{
 pub use preview_schedule::{OverlayFrame, OverlayPreview, OverlayPreviewMotion, PreviewFallback};
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use window_image::{normal_frontmost_window_for_probe, normal_window_order_for_probe};
+#[cfg(target_os = "macos")]
+mod directory_identity;
 #[cfg(target_os = "macos")]
 mod peer_attestation;
 #[cfg(target_os = "macos")]
@@ -256,10 +279,15 @@ pub use ax_state::{
 };
 #[cfg(target_os = "macos")]
 pub use code_signing::{
-    audit_token_satisfies_requirement, bundle_code_satisfies_requirement,
-    bundle_code_signing_identity, code_satisfies_requirement, code_signing_identity,
-    current_process_leaf_sha1, CodeSigningError, CodeSigningIdentity, RequirementCheck,
+    audit_token_satisfies_requirement, bundle_code_requirement_all_architectures,
+    bundle_code_satisfies_requirement, bundle_code_signing_identity, code_satisfies_requirement,
+    code_satisfies_requirement_blocking, code_signing_identity, current_process_leaf_sha1,
+    BundleCodeReading, CodeSigningError, CodeSigningIdentity, RequirementCheck,
 };
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub use console::{console_user_id, effective_user_id};
+#[cfg(target_os = "macos")]
+pub use directory_identity::{directory_identity, DirectoryIdentity, DirectoryIdentityError};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use event_tap::{uptime_now_ns, SessionEventTap};
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
@@ -279,8 +307,8 @@ pub use input::{
 #[cfg(target_os = "macos")]
 pub use launch::{
     executed_image_identity, process_descriptors, spawn_barred, spawn_barred_cursor,
-    spawn_barred_socket, spawn_barred_stdin, terminate_exact_generation, BarredChild,
-    ExecutedImageIdentity, ImageIdentityError, ProcessControlError, ProcessGeneration,
+    spawn_barred_socket, spawn_barred_stdin, spawn_barred_until, terminate_exact_generation,
+    BarredChild, ExecutedImageIdentity, ImageIdentityError, ProcessControlError, ProcessGeneration,
     ReleasedChild, SpawnError, TerminationOutcome,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
@@ -300,6 +328,8 @@ pub use macos::{
 pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
 #[cfg(target_os = "macos")]
 pub use network_sandbox::{apply_helper_sandbox, HelperSandbox};
+#[cfg(target_os = "macos")]
+pub use passwd::home as user_home_for_uid;
 #[cfg(target_os = "macos")]
 pub use peer_attestation::{
     local_socket_peer_audit_token, local_socket_peer_pid, parent_peer_satisfies_requirement,

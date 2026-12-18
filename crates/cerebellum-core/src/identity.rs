@@ -366,13 +366,127 @@ pub struct AcceptedBindFacts {
     ///
     /// A **flow** is an unattended workflow that the Basal module runs on an
     /// agent's behalf, with no person available to answer a consent question.
-    /// Its **owner** is the agent it acts for, named by `agent_id` in the scope stamp.
-    /// A **scope stamp** is session identity the daemon attaches to a route's bind;
-    /// the session owner writes it, not the caller. It is **authorized** when its
-    /// stamp owner is the agent's orchestrator and the daemon reports that owner
-    /// as a configured scope authority (`owner_authorized`). The **carrier** is
-    /// the module that opened the route; for a flow it must be `reserved:basal`.
+    /// The scope stamp's `agent_id` identifies the agent, if any, and is distinct
+    /// from the module that owns the scope. The daemon stamps `owner_authorized`
+    /// when that module has authority to publish the flow identity. The
+    /// **carrier** is the module that opened the route; it must be `reserved:basal`.
     pub flow_id: Option<String>,
+    /// The Connected Devices peer behind this route, classified once at bind by
+    /// [`PairedBind::classify`]. Only the kind is kept, never the device's
+    /// fingerprint. `None` on every route Callosum did not open for a paired
+    /// device, including any route whose harness merely resembles one.
+    pub paired_device: Option<PairedDevice>,
+}
+
+/// The module the daemon names as the opener of every Connected Devices route.
+pub const PAIRED_DEVICE_CARRIER: &str = "callosum";
+
+/// A paired device that Callosum relays onto this module's management surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairedDevice {
+    /// A phone whose production build the daemon attested with `peer_build`.
+    ProductionPhone,
+    /// A phone without that attestation, such as a development build.
+    UnprovenPhone,
+    /// A paired Alfonso app on another computer. The daemon attests builds
+    /// only for phones, so an app never carries `peer_build`.
+    App,
+}
+
+/// What a route bind says about a paired device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairedBind {
+    /// Not opened by Callosum, so no paired device; the harness is ignored.
+    NotPaired,
+    /// Opened by Callosum for this kind of paired device.
+    Device(PairedDevice),
+    /// Opened by Callosum with an identity that names no admitted device, or
+    /// alongside facts a paired-device route never carries. Refuse the bind.
+    Refused,
+}
+
+impl PairedBind {
+    /// Classify a management-surface bind from the daemon-stamped principal,
+    /// the bind identity's harness and the daemon's peer stamps.
+    ///
+    /// The harness is caller-supplied, so it counts only on a route the daemon
+    /// says Callosum opened; from any other principal it classifies nothing.
+    /// From Callosum it must be `fed-phone:` or `fed-app:` followed by exactly
+    /// 32 lowercase hex digits. A phone is a production phone only with the
+    /// daemon's exact `production` stamp, and any other stamp value counts as
+    /// absent, as the protocol specifies. An app carrying any build stamp, a
+    /// route carrying an operator app or a session scope, or a harness of any
+    /// other shape is refused rather than read as some weaker device.
+    ///
+    /// `peer` is the result of [`Self::peer_stamps`]; `None` means the stamps
+    /// could not be read strictly, which refuses a Callosum bind rather than
+    /// reading it as a device without stamps.
+    pub fn classify(
+        principal: &Option<Principal>,
+        identity: &BindIdentity,
+        peer: Option<&subc_protocol::peer::RouteBindPeer>,
+        scope: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Self {
+        if !matches!(principal, Some(Principal::Reserved { module_id }) if module_id == PAIRED_DEVICE_CARRIER)
+        {
+            return Self::NotPaired;
+        }
+        let Some(peer) = peer else {
+            return Self::Refused;
+        };
+        if scope.is_some() || peer.operator_app.is_some() {
+            return Self::Refused;
+        }
+        fn fingerprint(id: &str) -> bool {
+            id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        let harness = identity.harness.as_str();
+        let peer_build = peer.peer_build.as_deref();
+        if harness.strip_prefix("fed-phone:").is_some_and(fingerprint) {
+            Self::Device(
+                if peer_build == Some(subc_protocol::BUILD_CLASS_PRODUCTION) {
+                    PairedDevice::ProductionPhone
+                } else {
+                    PairedDevice::UnprovenPhone
+                },
+            )
+        } else if harness.strip_prefix("fed-app:").is_some_and(fingerprint) && peer_build.is_none()
+        {
+            Self::Device(PairedDevice::App)
+        } else {
+            Self::Refused
+        }
+    }
+
+    /// Read the daemon's peer stamps from a `route.bind` body strictly.
+    ///
+    /// A paired desktop app has its own harness and no phone build stamp.
+    /// A malformed stamp must never satisfy that absence check.
+    /// `None` when the body is not a JSON object, when a stamp has the wrong
+    /// type or appears twice, or when a stamp is present as `null`: the daemon
+    /// omits a stamp it does not send and never sends `null`. A key that is
+    /// simply missing still reads as absent.
+    pub fn peer_stamps(body: &[u8]) -> Option<subc_protocol::peer::RouteBindPeer> {
+        const STAMPS: [&str; 4] = ["observed_peer", "operator_app", "caller", "peer_build"];
+        let fields: serde_json::Map<String, Value> = serde_json::from_slice(body).ok()?;
+        if STAMPS
+            .iter()
+            .any(|key| fields.get(*key).is_some_and(Value::is_null))
+        {
+            return None;
+        }
+        // The typed decode refuses a wrong type or a repeated stamp; the map
+        // above keeps only one of two repeated keys and cannot see them.
+        serde_json::from_slice(body).ok()
+    }
+
+    /// The classified device, if the bind names one.
+    pub fn device(self) -> Option<PairedDevice> {
+        match self {
+            Self::Device(device) => Some(device),
+            Self::NotPaired | Self::Refused => None,
+        }
+    }
 }
 
 impl AcceptedBindFacts {
@@ -411,6 +525,7 @@ impl AcceptedBindFacts {
             call_mode: subc_protocol::call_mode::CallMode::Classic,
             codemode_head: None,
             flow_id: None,
+            paired_device: None,
         }
     }
 
@@ -424,8 +539,8 @@ impl AcceptedBindFacts {
             self.flow_id = stamp.attributes.flow_id.clone();
             self.identity.conversation_key = flow_conversation_key(stamp)
                 .expect("an admitted flow carrier has a stamped flow id");
-            // On a flow route, bind admission facts identify the carrier (Basal),
-            // so discard them. Only the scope stamp's `agent_id` names the owner.
+            // Bind admission facts identify the carrier, not the agent the flow
+            // may act for. Discard them and use only the scope's agent identity.
             self.identity.agent_project_id.clear();
             self.identity.profile_disposition = ProfileDisposition::None;
             self.agent_project_id_attested = false;
@@ -654,6 +769,7 @@ impl AcceptedBindFacts {
             // operator's view outside any session carries none.
             scope: None,
             flow_id: None,
+            paired_device: None,
         }
     }
 
@@ -733,35 +849,53 @@ pub fn runner_conversation_key(stamp: &subc_protocol::scope::ScopeStamp) -> Stri
     format!("prefrontal-head:{}:{}", stamp.scope_ref, stamp.scope_epoch)
 }
 
-/// A flow's browser session belongs to its own stamped scope and epoch, not an
-/// opener-supplied label. Length-prefix the opaque flow ID to keep it distinct
-/// from the scope ref even when either string contains a colon.
+/// A flow's browser session belongs to the exact stamped owner, scope ref,
+/// epoch and flow ID, not an opener-supplied label. Byte lengths keep separators
+/// inside the opaque strings from changing the boundaries between them.
 pub fn flow_conversation_key(stamp: &subc_protocol::scope::ScopeStamp) -> Option<String> {
+    let Principal::Reserved { module_id: owner } = &stamp.owner else {
+        return None;
+    };
     let flow_id = stamp.attributes.flow_id.as_ref()?;
+    let scope_ref = &stamp.scope_ref;
     Some(format!(
-        "prefrontal-flow:{}:{}:{flow_id}:{}",
+        "flow:{}:{}:{owner}:{}:{scope_ref}:{}:{flow_id}",
         stamp.scope_epoch,
+        owner.len(),
+        scope_ref.len(),
         flow_id.len(),
-        stamp.scope_ref
     ))
 }
 
-/// Check that `flow_id` is present, `owner_authorized` is true, the stamp owner
-/// is the agent's orchestrator, and the route principal is `reserved:basal`.
-/// This admits flow carriers without first-party membership. Codemode runs
-/// require a separate resolution of the provider's own admitted head route.
+/// Admit the exact Basal opener only for a valid flow ID vouched for by the
+/// daemon. The reserved owner's name does not confer authority on its own.
+/// A codemode run is a separate identity and cannot also be a flow.
 /// For flow vocabulary, see [`AcceptedBindFacts::flow_id`].
 pub fn flow_carrier_admitted(
     stamp: &subc_protocol::scope::ScopeStamp,
     principal: &Option<Principal>,
 ) -> bool {
+    stamp.owner_authorized
+        && matches!(stamp.owner, Principal::Reserved { .. })
+        && matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "basal")
+        && stamp.attributes.run_id.is_none()
+        && stamp
+            .attributes
+            .flow_id
+            .as_deref()
+            .is_some_and(|id| subc_protocol::scope::validate_flow_id(id).is_ok())
+}
+
+/// A flow can start a tool call when it has no parent or the daemon stamped
+/// a linked parent. The link says nothing about which agent the flow can act for.
+pub fn flow_parent_not_admitted(stamp: &subc_protocol::scope::ScopeStamp) -> bool {
+    use subc_protocol::scope::ParentState;
+
     stamp.attributes.flow_id.is_some()
-        && stamp.owner_authorized
-        && crate::principal::is_prefrontal(&stamp.owner)
-        && principal.as_ref()
-            == Some(&Principal::Reserved {
-                module_id: "basal".into(),
-            })
+        && !matches!(
+            (&stamp.parent, stamp.parent_state),
+            (None, None) | (Some(_), Some(ParentState::Linked))
+        )
 }
 
 /// Map daemon scope kinds explicitly to the older session-kind vocabulary.
@@ -1900,22 +2034,76 @@ mod tests {
     }
 
     #[test]
-    fn only_prefrontal_admits_flow_owners() {
+    fn flow_carrier_requires_a_daemon_authorized_reserved_owner_and_only_flow_identity() {
         let basal = Some(Principal::Reserved {
             module_id: "basal".into(),
         });
-        for (owner, expected) in prefrontal_admission_cases() {
+        let cases = prefrontal_admission_cases()
+            .into_iter()
+            .map(|(owner, _)| owner)
+            .chain(basal.clone());
+        for owner in cases {
             let mut stamp = prefrontal_admission_stamp(owner.clone());
             stamp.attributes.flow_id = Some("flow".into());
-            assert_eq!(flow_carrier_admitted(&stamp, &basal), expected, "{owner:?}");
-            for (caller, _) in prefrontal_admission_cases() {
-                assert!(!flow_carrier_admitted(&stamp, &Some(caller)));
+            assert_eq!(
+                flow_carrier_admitted(&stamp, &basal),
+                matches!(owner, Principal::Reserved { .. }),
+                "{owner:?}"
+            );
+            for caller in prefrontal_admission_cases()
+                .into_iter()
+                .map(|(caller, _)| Some(caller))
+                .chain([
+                    None,
+                    Some(Principal::Reserved {
+                        module_id: "basal-relay".into(),
+                    }),
+                ])
+            {
+                assert!(!flow_carrier_admitted(&stamp, &caller), "{caller:?}");
             }
             stamp.owner_authorized = false;
-            assert!(!flow_carrier_admitted(&stamp, &basal));
+            assert!(!flow_carrier_admitted(&stamp, &basal), "{owner:?}");
             stamp.owner_authorized = true;
-            stamp.attributes.flow_id = None;
-            assert!(!flow_carrier_admitted(&stamp, &basal));
+            stamp.attributes.run_id = Some("run-1".into());
+            assert!(!flow_carrier_admitted(&stamp, &basal), "{owner:?}");
+            stamp.attributes.run_id = None;
+            for invalid in [None, Some(""), Some("flow id")] {
+                stamp.attributes.flow_id = invalid.map(String::from);
+                assert!(
+                    !flow_carrier_admitted(&stamp, &basal),
+                    "{owner:?}: {invalid:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flow_conversation_key_separates_exact_owners_refs_epochs_and_opaque_ids() {
+        let stamp = |owner: &str, scope_ref, epoch, flow: &str| {
+            subc_protocol::scope::ScopeStamp::new(
+                Principal::Reserved {
+                    module_id: owner.into(),
+                },
+                scope_ref,
+                epoch,
+                subc_protocol::scope::ScopeKind::Head,
+            )
+            .with_attributes(
+                subc_protocol::scope::ScopeAttributes::new().with_flow_id(Some(flow.into())),
+            )
+        };
+        let original = stamp("basal", "réf:/a:b", 1, "c:d/7");
+        let key = flow_conversation_key(&original).unwrap();
+        for other in [
+            stamp("prefrontal", "réf:/a:b", 1, "c:d/7"),
+            stamp("basal", "réf:/other", 1, "c:d/7"),
+            stamp("basal", "réf:/a:b", 2, "c:d/7"),
+            stamp("basal", "réf:/a:b", 1, "c:d/8"),
+            // These have the same ref and flow ID text if joined only with a colon.
+            stamp("basal", "réf:/a", 1, "b:c:d/7"),
+        ] {
+            assert_ne!(key, flow_conversation_key(&other).unwrap(), "{other:?}");
         }
     }
 
@@ -2090,5 +2278,117 @@ mod tests {
         let mut stamp = runner_head_stamp();
         stamp.attributes.run_id = Some("run".into());
         assert_runner_scope_refused("broca", stamp);
+    }
+
+    #[test]
+    fn paired_devices_are_classified_only_from_callosum_with_exact_harnesses() {
+        use subc_protocol::peer::{OperatorApp, RouteBindPeer};
+        const PHONE: &str = "fed-phone:0123456789abcdef0123456789abcdef";
+        const APP: &str = "fed-app:0123456789abcdef0123456789abcdef";
+        let callosum = Some(Principal::Reserved {
+            module_id: PAIRED_DEVICE_CARRIER.into(),
+        });
+        let production = RouteBindPeer::new().with_peer_build(Some("production".into()));
+        let development = RouteBindPeer::new().with_peer_build(Some("development".into()));
+        let bare = RouteBindPeer::new();
+        let classify = |principal: &Option<Principal>, harness: &str, peer: &RouteBindPeer| {
+            PairedBind::classify(
+                principal,
+                &BindIdentity::new(harness, "s"),
+                Some(peer),
+                None,
+            )
+        };
+        let device = PairedBind::Device;
+        for (harness, peer, expected) in [
+            (PHONE, &production, device(PairedDevice::ProductionPhone)),
+            (PHONE, &bare, device(PairedDevice::UnprovenPhone)),
+            (PHONE, &development, device(PairedDevice::UnprovenPhone)),
+            (APP, &bare, device(PairedDevice::App)),
+            (APP, &production, PairedBind::Refused),
+            (APP, &development, PairedBind::Refused),
+            (
+                "fed-phone:0123456789ABCDEF0123456789ABCDEF",
+                &production,
+                PairedBind::Refused,
+            ),
+            (
+                "fed-phone:0123456789abcdef0123456789abcde",
+                &production,
+                PairedBind::Refused,
+            ),
+            ("fed-app:", &bare, PairedBind::Refused),
+            ("test", &bare, PairedBind::Refused),
+        ] {
+            assert_eq!(
+                classify(&callosum, harness, peer),
+                expected,
+                "{harness} {peer:?}"
+            );
+        }
+        for principal in [
+            Some(Principal::Direct),
+            Some(Principal::Unverified),
+            None,
+            Some(Principal::Reserved {
+                module_id: PHONE.into(),
+            }),
+            Some(Principal::Reserved {
+                module_id: "callosum-x".into(),
+            }),
+        ] {
+            for harness in [PHONE, APP, "test"] {
+                assert_eq!(
+                    classify(&principal, harness, &production),
+                    PairedBind::NotPaired
+                );
+            }
+        }
+        let operator = RouteBindPeer::new().with_operator_app(Some(OperatorApp::new("x", 1)));
+        assert_eq!(classify(&callosum, APP, &operator), PairedBind::Refused);
+        let scope = subc_protocol::scope::ScopeStamp::new(
+            callosum.clone().unwrap(),
+            "s",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        );
+        let identity = BindIdentity::new(APP, "s");
+        assert_eq!(
+            PairedBind::classify(&callosum, &identity, Some(&bare), Some(&scope)),
+            PairedBind::Refused
+        );
+        // Unreadable stamps refuse a Callosum bind and change nothing for others.
+        assert_eq!(
+            PairedBind::classify(&callosum, &identity, None, None),
+            PairedBind::Refused
+        );
+        assert_eq!(
+            PairedBind::classify(&Some(Principal::Direct), &identity, None, None),
+            PairedBind::NotPaired
+        );
+    }
+
+    #[test]
+    fn peer_stamps_read_missing_keys_as_absent_and_refuse_null_bad_types_and_repeats() {
+        let read = |body: &str| PairedBind::peer_stamps(body.as_bytes());
+        let empty = read(r#"{"op":"route.bind"}"#).unwrap();
+        assert!(empty.peer_build.is_none() && empty.operator_app.is_none());
+        let stamped = read(r#"{"op":"route.bind","peer_build":"production"}"#).unwrap();
+        assert_eq!(stamped.peer_build.as_deref(), Some("production"));
+        for body in [
+            r#"{"peer_build":null}"#,
+            r#"{"operator_app":null}"#,
+            r#"{"observed_peer":null}"#,
+            r#"{"caller":null}"#,
+            r#"{"peer_build":5}"#,
+            r#"{"peer_build":["production"]}"#,
+            r#"{"operator_app":"alfonso-desktop"}"#,
+            r#"{"peer_build":"production","peer_build":"production"}"#,
+            r#"{"peer_build":"development","peer_build":"production"}"#,
+            "[]",
+            "not json",
+        ] {
+            assert!(read(body).is_none(), "{body}");
+        }
     }
 }

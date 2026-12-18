@@ -464,6 +464,7 @@ dependencies = [
 name = "cerebellum-core"
 version = "0.1.0"
 dependencies = [
+ "cerebellum-windows",
  "cortexkit-lease",
  "cortexkit-store-types",
  "serde",
@@ -630,9 +631,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar"
-version = "0.3.1"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d71fac6f5fd5b5dc551c5a9e67ea5cfe46e1eaf3da619b87ecdfc67a341ed75"
+checksum = "330e2fb3944cfbd87aa90cf07200521ec89136b4aaead916e330d403e2cd3e01"
 dependencies = [
  "cortexkit-avatar-drawn-heads",
  "cortexkit-avatar-genome",
@@ -648,9 +649,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-drawn-heads"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06496f39a87e3bdb707042e9ca7a87e0c03d96b42dbdcd142b40a3a287cc4b1a"
+checksum = "57122518fba76f2f8fddfc1062b89c7e22aa6ff655c23fc7183493a37b45570f"
 dependencies = [
  "cortexkit-avatar-svg",
  "cortexkit-avatar-tables",
@@ -669,9 +670,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-knitted-toys"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db2b160d696401fbf2c85c4ad1c1e50c72ed15b8183c154d769549195ad11ac9"
+checksum = "11af4c6060dd0cf8e723d58c397d8e6a8ff5a98a2cc9e8c6adb8a455bf8df5ac"
 dependencies = [
  "cortexkit-avatar-svg",
  "cortexkit-avatar-tables",
@@ -688,9 +689,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-pixel-critters"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b6757024a2e466d0942e2bdffec79a479936ad531a77cee43176101a3d09be5"
+checksum = "995228d3ff23898be5edd59bb1af182f5af2a3b67f9c0f4f07a3f5ccf221786a"
 dependencies = [
  "cortexkit-avatar-svg",
  "cortexkit-avatar-tables",
@@ -708,9 +709,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-small-robots"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52c93395ec4c7ce2b86cc42b56d0f392142c81a3bedd00e45b71869ad651015a"
+checksum = "d50d209a333a34ad81717bc209ef23f1e17762336c51455fb4afbde1d7a04a1b"
 dependencies = [
  "cortexkit-avatar-svg",
  "cortexkit-avatar-tables",
@@ -718,9 +719,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-sprouts"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54b4de28d5285bf9f6bfd5b06a564b3085b5c0e9699deadb748f10f4d495c136"
+checksum = "f0cab0801f9d388aaadc2d239d10c407335ad191e15ca33d0ea1284c8debdfc9"
 dependencies = [
  "cortexkit-avatar-svg",
  "cortexkit-avatar-tables",
@@ -728,9 +729,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-svg"
-version = "0.3.1"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841f1ffc2f798254d10a1bffcbd1d21900ac6a59fcec9b9982ceed4c84154ed6"
+checksum = "7af727fab54993fb3db46278a8cbb44d19b4fe91eba3157599df5ff4dc1cf3cd"
 dependencies = [
  "cortexkit-avatar-phenotype",
  "cortexkit-avatar-tables",
@@ -747,9 +748,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar-wild-plus"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81859e7e6ed0175cffdc022b0265b4203e501b8635fa94a93502338e94dcfd75"
+checksum = "12ec4cdc84d43b55cc047b50801230f9c3847d14bea5b3153fa4c50512655425"
 dependencies = [
  "cortexkit-avatar-svg",
 ]
@@ -811,9 +812,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caf650d456dc0d130d9775cca37cada059e76fec4e637bad1eb8775d38ccbf46"
+checksum = "e01de9851913275c2b4a90120b4cc781f073096f6f076fa29f5ac48ba9c1ea4c"
 dependencies = [
  "cortexkit-log",
  "cortexkit-store-types",
@@ -830,9 +831,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d35d32cd6742598135cf8ccca8909edb52fed26dad572fd8ee6e862f276288d"
+checksum = "8ae74e9275f67868e6869057fa2b9e97a71e98e3dec1f209fdeafedaa067ebcf"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -960,9 +961,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-agent-data"
-version = "0.4.2"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd60ee89912ff45858c3d9584bf7e3f4943dbcceab5d4842fd2a6b11a890785a"
+checksum = "7a856462102fc3267c9289c2e1acdff3889c008bfd4d4cc1faa55435300b702d"
 dependencies = [
  "serde",
  "serde_json",
@@ -979,9 +980,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-display"
-version = "0.1.17"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49bc7ed881bea53f1ee0c2cd78ab902423a6ad8b1e8d7862c5051326f9b0083b"
+checksum = "4b70e42d794fe88a5b277cbc954c34dc04c53de49ef9964edb82253f8768bb0e"
 dependencies = [
  "serde",
  "serde_jcs",
@@ -992,9 +993,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.34"
+version = "0.15.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c0033bcedb1595dde6ba58bc157d4a852d1234d62bee459a2b3d796e3587a98"
+checksum = "478aeef3bcfb67ccc36faab0dbed3055d69d70b87aad4a199966ac12e90a5e48"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -1007,9 +1008,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider-conformance"
-version = "0.15.38"
+version = "0.15.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f42b9d86b453f2bc8ad5914b5a2df69d9447024f0eabd0753e40ed0f3d3d3a8"
+checksum = "d16e7500708358f7f9e101984041fa9ed691bee13e5b4d23e4e4c6a8bb3afde6"
 dependencies = [
  "async-trait",
  "cortexkit-role-harness",

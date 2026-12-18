@@ -21,10 +21,13 @@ use crate::{ProcessGeneration, ProcessGenerationReading};
 
 #[path = "desktop_entry.rs"]
 pub mod desktop_entry;
+mod id_maps;
 mod mount_source;
 mod packages;
 #[cfg(test)]
 mod tests;
+
+use id_maps::{check_id_maps, with_initial_id_maps};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -108,22 +111,14 @@ pub struct IdentityReader {
 }
 
 impl IdentityReader {
+    /// Create independent digest and package caches. An attempt can use its
+    /// own reader when it cannot wait for an outstanding shared read.
     pub fn new() -> Result<Self, Refusal> {
-        let uid_map = fs::read("/proc/self/uid_map").map_err(|_| AppIdentityUnproven)?;
-        let gid_map = fs::read("/proc/self/gid_map").map_err(|_| AppIdentityUnproven)?;
-        Self::with_id_maps(&uid_map, &gid_map)
+        with_initial_id_maps(Self::with_id_maps)
     }
 
     fn with_id_maps(uid_map: &[u8], gid_map: &[u8]) -> Result<Self, Refusal> {
-        for map in [uid_map, gid_map] {
-            if !map.strip_suffix(b"\n").is_some_and(|line| {
-                line.split(|byte| matches!(byte, b' ' | b'\t'))
-                    .filter(|field| !field.is_empty())
-                    .eq([b"0".as_slice(), b"0", b"4294967295"])
-            }) {
-                return Err(AppIdentityUnproven);
-            }
-        }
+        check_id_maps(uid_map, gid_map)?;
         Ok(Self {
             digests: Mutex::default(),
             packages: Mutex::default(),

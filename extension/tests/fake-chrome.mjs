@@ -25,13 +25,16 @@ export function fakeChrome() {
   const sessionRules = new Map();
   const targetKey = target => JSON.stringify([target.tabId, target.sessionId]);
   let nextDocument = 0;
+  // The fake debugger runs in the caller's stack. Give commands and detachment
+  // separate ticks so input during a command isn't on the attach/detach edge.
+  let elapsed = 0;
   let nextTab = 10;
   // Chrome gives every new group a fresh id; the first one here is 7.
   let nextGroup = 7;
   const ports = [];
   const chrome = {
     calls, tabData, groups, observations, ports, sentinels,
-    now: () => performance.timeOrigin + performance.now(),
+    now: () => elapsed,
     input(tabId, event, frameId = 0) { sentinels.get(`${tabId}:${frameId}`)?.event({ isTrusted: true, ...event }); },
     runtime: {
       id: "test-extension", onMessage: new Event(), onStartup: new Event(), onInstalled: new Event(),
@@ -99,7 +102,8 @@ export function fakeChrome() {
         if (options.documentId && options.documentId !== (tabData.get(tabId)?.documentId ?? `document-${tabId}`)) throw new Error("Could not establish connection. Receiving end does not exist.");
         const key = `${tabId}:${options.frameId ?? 0}`;
         if (!observations.has(key)) throw new Error("Could not establish connection. Receiving end does not exist.");
-        const observation = sentinels.get(key).send(message.operation);
+        const observation = sentinels.get(key).send(message.operation, message);
+        if (message.operation === "mark") return observation;
        if (!observation) throw new Error("Could not establish connection. Receiving end does not exist.");
         observations.set(key, observation);
         return observation;
@@ -141,8 +145,9 @@ export function fakeChrome() {
         this.onEvent.emit(source, "Target.attachedToTarget", { sessionId, targetInfo, waitingForDebugger });
       },
       async attach(target, version) { calls.push(["attach", target, version]); },
-      async detach(target) { calls.push(["detach", target]); },
+      async detach(target) { elapsed += 1; calls.push(["detach", target]); },
       async sendCommand(target, method, params) {
+        elapsed += 1;
         calls.push(["cdp", target, method, params]);
         if (method === "Target.setAutoAttach") autoAttach.set(targetKey(target), params);
         if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", loaderId: "loader", url: tabData.get(target.tabId)?.url ?? "about:blank" } } };

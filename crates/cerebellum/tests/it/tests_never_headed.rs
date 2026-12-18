@@ -14,12 +14,69 @@ const WINDOWS_PROCESS_SECURITY_TEST: &str =
 const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/computer_capability/linux_launch_tests.rs";
 const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/computer_capability/linux_picture_tests.rs";
 const MACOS_PEER_TEST: &str = "cerebellum-macos/src/peer_attestation.rs";
+const MACOS_BARRED_SHELL_TEST: &str =
+    "cerebellum/src/browser_launch_service/automatic/tests/boundaries.rs";
+const BARRED_SHELL_COPY: &str = r#"
+    fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
+    use sha2::{Digest, Sha256};
+    use std::{os::unix::fs::OpenOptionsExt, process::Stdio};
+    let bundle = path.join("Fixture.app/Contents");
+    fs::create_dir_all(bundle.join("MacOS")).unwrap();
+    fs::write(bundle.join("Info.plist"), "disposable command-line fixture").unwrap();
+    let selected = bundle.join("MacOS/Google Chrome");
+    let staging = path.join("replacement");
+    for (source, fixture_copy) in [("/bin/zsh", &selected), ("/bin/bash", &staging)] {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(fixture_copy).unwrap();
+        std::io::copy(&mut fs::File::open(source).unwrap(), &mut file).unwrap();
+        drop(file);
+        let mut signer = std::process::
+"#;
+const BARRED_SHELL_SIGN: &str = r#"
+    Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--identifier", "ckdev.barred-shell",])
+        .arg(fixture_copy)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn().unwrap()
+"#;
 const HARDENED_PEER_SIGN: &str = r#"
     Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-", "--options", "runtime", "--entitlements",])
         .arg(&plist)
         .arg(&signed)
         .output()
+"#;
+// The macOS ability launcher is production code that the standalone signing
+// test binary also compiles with `#[path]`, which makes it test code here. It
+// spawns, once, the absolute helper path its caller passes; only a test build
+// adds the launcher fixture's child-test arguments.
+const ABILITY_LAUNCHER: &str = "cerebellum/src/ability_helper/macos.rs";
+const ABILITY_LAUNCHER_SPAWN: &str = "spawn_barred_socket(path, arguments)";
+const ABILITY_LAUNCHER_ARGUMENTS: &str = r#"
+    #[cfg(test)]
+    let arguments = self.fixture.arguments.as_slice();
+    #[cfg(not(test))]
+    let arguments = &[];
+"#;
+// The only test binary that compiles that launcher. Its signed images are
+// copies of its own running executable, and it starts helpers at exactly one
+// place, right after checking that the helper path names its own build.
+const ABILITY_SIGNING_TEST: &str = "cerebellum/tests/ability_helper_signing.rs";
+const ABILITY_SIGNING_COPIES: &str = r#"
+    let original = std::env::current_exe().unwrap();
+    let staging = image.0.join("fixture-image");
+    let launcher = image.0.join("ckdev-ability-service");
+    let helper = image.0.join(HARDENED_HELPER);
+    copy_bounded(&original, &staging);
+    strip_test_image(&staging);
+    copy_bounded(&staging, &launcher);
+    fs::rename(staging, &helper).unwrap();
+"#;
+const ABILITY_SIGNING_START: &str = r#"
+    own_image(&std::env::current_exe().unwrap(), path)
+        .unwrap_or_else(|error| panic!("refusing to start {}: {error}", path.display()));
+    launcher.start(UnitKind::Fda, path)
 "#;
 const READERS_INVENTORY_TEST: &str = "cerebellum/tests/it/readers_review_inventory.rs";
 const READERS_METADATA_QUERY: &str = r#"
@@ -381,6 +438,51 @@ fn macos_peer_fixture_spawn(words: &[Token], command: usize) -> bool {
             .eq([command]))
 }
 
+fn macos_barred_shell_sign(words: &[Token], command: usize) -> bool {
+    // Approve only the signing command immediately after an exclusive copy
+    // of one of the two test shells inside the private temporary directory.
+    token_positions(words, BARRED_SHELL_SIGN).eq([command])
+        && token_positions(words, BARRED_SHELL_COPY)
+            .map(|index| index + tokens(BARRED_SHELL_COPY).len())
+            .eq([command])
+        && token_positions(words, "prepare_macos_install").count() == 2
+        && token_positions(words, "prepare_macos_install(&path)").count() == 1
+        && token_positions(words, "let path =").count() == 1
+        && token_positions(
+            words,
+            r#"
+            let root = Path::new("/tmp").join(format!(
+                "ckdev-barred-fixture-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, SeqCst),
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let path = root.canonicalize().unwrap();
+            "#,
+        )
+        .count()
+            == 1
+}
+
+fn ability_launcher_spawn(words: &[Token], spawn: usize) -> bool {
+    token_positions(words, ABILITY_LAUNCHER_SPAWN).eq([spawn])
+        && token_positions(words, ABILITY_LAUNCHER_ARGUMENTS).count() == 1
+        && token_positions(words, "let arguments").count() == 2
+        && token_positions(words, "if !path.is_absolute()").count() == 1
+}
+
+/// Whether the signing test binary still launches only images of its own
+/// build: both signed images are copied from its running executable, and its
+/// single launcher start follows the own-image check on that executable.
+fn ability_signing_provenance(source: &str) -> bool {
+    let words = tokens(source);
+    let count = |snippet| token_positions(&words, snippet).count();
+    count(ABILITY_SIGNING_COPIES) == 1
+        && count(ABILITY_SIGNING_START) == 1
+        && count(".start(") == 1
+        && count("::start(") == 0
+}
+
 fn linux_bridge_fixture_spawn(words: &[Token], command: usize) -> bool {
     let has = |snippet| token_positions(words, snippet).next().is_some();
     match words.get(command + 4).map(|word| word.text.as_str()) {
@@ -507,7 +609,9 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             };
             let self_fixture = path == "cerebellum-macos/src/launch.rs"
                 && name.is_some_and(|name| fixture_binding(path, &tokens[..index], name));
-            if !fixed_fixture && !self_fixture {
+            let ability_launcher =
+                path == ABILITY_LAUNCHER && bare_barrier && ability_launcher_spawn(&tokens, index);
+            if !fixed_fixture && !self_fixture && !ability_launcher {
                 found.push(format!(
                     "{}: raw browser barrier bypasses test_browser",
                     token.line
@@ -566,6 +670,8 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && token_positions(&tokens, X11_DECODER_SPAWN).eq([index]);
         let macos_peer_fixture =
             path == MACOS_PEER_TEST && macos_peer_fixture_spawn(&tokens, index);
+        let macos_barred_shell =
+            path == MACOS_BARRED_SHELL_TEST && macos_barred_shell_sign(&tokens, index);
         // The inventory reads Cargo's resolved graph. Allow metadata only,
         // not Cargo commands that could build or start a browser fixture.
         let reader_metadata = path == READERS_INVENTORY_TEST
@@ -582,6 +688,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && !desktop_fixture
             && !x11_decoder
             && !macos_peer_fixture
+            && !macos_barred_shell
             && !reader_metadata
             && !reader_dep_info
         {
@@ -592,6 +699,33 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         }
     }
     found
+}
+
+#[test]
+fn macos_barred_shell_signing_is_tied_to_its_new_private_fixture() {
+    let source = include_str!("../../src/browser_launch_service/automatic/tests/boundaries.rs");
+    assert!(violations(MACOS_BARRED_SHELL_TEST, source).is_empty());
+    for (own, other) in [
+        (
+            ".arg(fixture_copy)",
+            ".arg(\"/Applications/Google Chrome.app\")",
+        ),
+        (
+            "prepare_macos_install(&path)",
+            "prepare_macos_install(configured_executable())",
+        ),
+        (
+            "(\"/bin/zsh\", &selected)",
+            "(configured_executable(), &selected)",
+        ),
+    ] {
+        assert!(source.contains(own), "fixture changed: {own}");
+        assert!(
+            !violations(MACOS_BARRED_SHELL_TEST, &source.replace(own, other)).is_empty(),
+            "unexpected operand was allowed: {other}"
+        );
+    }
+    assert!(!violations(MACOS_PEER_TEST, source).is_empty());
 }
 
 #[test]
@@ -617,6 +751,93 @@ fn macos_peer_fixture_approval_is_tied_to_its_own_copied_image() {
     assert_eq!(violations("cerebellum/tests/other.rs", source).len(), 2);
     let other_image = source.replace("std::env::current_exe().unwrap()", "browser_path()");
     assert_eq!(violations(MACOS_PEER_TEST, &other_image).len(), 2);
+}
+
+#[test]
+fn ability_launcher_approval_is_tied_to_its_one_spawn_and_the_signing_binary() {
+    let launcher = include_str!("../../src/ability_helper/macos.rs");
+    assert!(violations(ABILITY_LAUNCHER, launcher).is_empty());
+    assert_eq!(
+        violations("cerebellum/src/ability_helper/other.rs", launcher).len(),
+        1
+    );
+    for (from, to) in [
+        (
+            ABILITY_LAUNCHER_SPAWN,
+            "spawn_barred_socket(browser, arguments)",
+        ),
+        (
+            ABILITY_LAUNCHER_SPAWN,
+            "spawn_barred_socket(path, browser_arguments)",
+        ),
+        ("self.fixture.arguments.as_slice()", "browser_arguments()"),
+        ("let arguments = &[];", "let arguments = &[\"--headed\"];"),
+        ("if !path.is_absolute()", "if path.as_os_str().is_empty()"),
+    ] {
+        let changed = launcher.replacen(from, to, 1);
+        assert_ne!(changed, launcher, "{from} is not in the launcher");
+        assert_eq!(violations(ABILITY_LAUNCHER, &changed).len(), 1, "{to}");
+    }
+    let another = format!("{launcher}\nfn again() {{ let _ = {ABILITY_LAUNCHER_SPAWN}; }}");
+    assert_eq!(violations(ABILITY_LAUNCHER, &another).len(), 2);
+
+    let signing = include_str!("../ability_helper_signing.rs");
+    assert!(ability_signing_provenance(signing));
+    for (from, to) in [
+        (
+            "let original = std::env::current_exe().unwrap();",
+            "let original = browser_path();",
+        ),
+        (
+            "own_image(&std::env::current_exe().unwrap(), path)",
+            "own_image(&browser_path(), path)",
+        ),
+        (
+            "own_image(&std::env::current_exe().unwrap(), path)",
+            "Ok::<(), String>(())",
+        ),
+        (
+            "launcher.start(UnitKind::Fda, path)",
+            "launcher.start(UnitKind::Fda, &browser)",
+        ),
+    ] {
+        let changed = signing.replacen(from, to, 1);
+        assert_ne!(changed, signing, "{from} is not in the signing test");
+        assert!(!ability_signing_provenance(&changed), "{to}");
+    }
+    for another_start in [
+        "launcher.start(UnitKind::Fda, &path).await;",
+        "Launcher::start(&launcher, UnitKind::Fda, &path).await;",
+    ] {
+        let planted = format!("{signing}\nasync fn again() {{ {another_start} }}");
+        assert!(!ability_signing_provenance(&planted), "{another_start}");
+    }
+}
+
+#[test]
+fn only_the_signing_binary_compiles_the_ability_launcher_into_a_test() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let launcher = crates.join(ABILITY_LAUNCHER).canonicalize().unwrap();
+    let mut files = Vec::new();
+    for package in ["cerebellum", "cerebellum-macos"] {
+        for directory in ["tests", "examples"] {
+            rust_files(&crates.join(package).join(directory), &mut files);
+        }
+    }
+    let includers: Vec<String> = files
+        .iter()
+        .filter(|file| test_module_files(&[(*file).clone(), launcher.clone()]).contains(&launcher))
+        .map(|file| {
+            file.strip_prefix(crates)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        })
+        .collect();
+    assert_eq!(includers, [ABILITY_SIGNING_TEST]);
+    let signing = std::fs::read_to_string(crates.join(ABILITY_SIGNING_TEST)).unwrap();
+    assert!(ability_signing_provenance(&signing));
 }
 
 #[test]

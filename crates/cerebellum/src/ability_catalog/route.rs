@@ -4,6 +4,8 @@
 
 use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
 
+use cerebellum_ability::package::parse_json_with_unique_members;
+use cortexkit_role_agent_data::waiting_for::METHOD;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_protocol::{BindIdentity, ErrorBody, Flags, Frame, FrameType, Priority, RouteTarget};
@@ -130,15 +132,7 @@ impl CatalogReadRoute for DaemonRoute {
                 .map_err(|_| CallError::Transport)?;
             let reply = receive(&mut self.stream, self.channel, self.epoch, corr).await?;
             match reply.header.ty {
-                FrameType::Response => {
-                    #[derive(Deserialize)]
-                    struct ResultEnvelope {
-                        result: Value,
-                    }
-                    let body: ResultEnvelope =
-                        serde_json::from_slice(&reply.body).map_err(|_| CallError::Transport)?;
-                    Ok(body.result)
-                }
+                FrameType::Response => decode_response(method, &reply.body),
                 FrameType::Error => {
                     let error: ErrorBody =
                         serde_json::from_slice(&reply.body).map_err(|_| CallError::Transport)?;
@@ -148,6 +142,27 @@ impl CatalogReadRoute for DaemonRoute {
             }
         })
     }
+}
+
+pub(crate) fn decode_response(method: &str, body: &[u8]) -> Result<Value, CallError> {
+    #[derive(Deserialize)]
+    struct ResultEnvelope {
+        result: Value,
+    }
+
+    if method == METHOD {
+        // Check before parsing into Value, which would let the last `waiting`
+        // field hide an earlier, contradictory value. Require a named result:
+        // a derived struct would also accept a positional array.
+        let mut unique = parse_json_with_unique_members(body).map_err(|_| CallError::Transport)?;
+        return unique
+            .as_object_mut()
+            .and_then(|object| object.remove("result"))
+            .ok_or(CallError::Transport);
+    }
+    let envelope: ResultEnvelope =
+        serde_json::from_slice(body).map_err(|_| CallError::Transport)?;
+    Ok(envelope.result)
 }
 
 async fn receive(
@@ -164,5 +179,60 @@ async fn receive(
         if (frame.header.channel, frame.header.epoch, frame.header.corr) == (channel, epoch, corr) {
             return Ok(frame);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn waiting_route_rejects_conflicting_duplicate_waiting_members() {
+        let body = br#"{"result":{"agent_id":"agent-x","waiting":true,"waiting":false}}"#;
+        assert_eq!(waiting_call(body).await, Err(CallError::Transport));
+    }
+
+    #[tokio::test]
+    async fn waiting_route_requires_an_object_around_the_settled_answer() {
+        let valid = br#"{"result":{"agent_id":"agent-x","waiting":false}}"#;
+        assert_eq!(
+            waiting_call(valid).await,
+            Ok(json!({"agent_id":"agent-x","waiting":false}))
+        );
+        let positional = br#"[{"agent_id":"agent-x","waiting":false}]"#;
+        assert_eq!(waiting_call(positional).await, Err(CallError::Transport));
+    }
+
+    async fn waiting_call(body: &[u8]) -> Result<Value, CallError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut route = DaemonRoute {
+            stream: TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap(),
+            channel: 2,
+            epoch: 1,
+            next_correlation: 1,
+        };
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_frame(&mut stream).await.unwrap().unwrap();
+            let reply = Frame::build(
+                FrameType::Response,
+                Flags::new(false, Priority::Background, false),
+                request.header.channel,
+                request.header.epoch,
+                request.header.corr,
+                body.to_vec(),
+            )
+            .unwrap();
+            write_frame(&mut stream, &reply).await.unwrap();
+        };
+        let (reply, ()) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+            tokio::join!(route.call(METHOD, json!({"agent_id":"agent-x"})), serve)
+        })
+        .await
+        .expect("the loopback waiting check finished");
+        reply
     }
 }

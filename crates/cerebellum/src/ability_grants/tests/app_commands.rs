@@ -128,7 +128,7 @@ fn legacy_grant_bytes_and_floor_stay_unchanged_until_a_command_grant() {
     let command = command_row();
     save(&store, command.clone());
     let reader_formats = crate::durable_formats::readable_formats();
-    assert!(reader_formats.contains(&ABILITY_GRANT_STORE_FORMAT));
+    assert!(reader_formats.contains(&ABILITY_GRANTS_FORMAT));
     assert_eq!(read_floors(&floor).unwrap()["ability-grants"], 1);
     assert_eq!(
         home.store(Some(MACHINE))

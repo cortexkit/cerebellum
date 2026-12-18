@@ -24,6 +24,10 @@ use crate::{
 pub mod desk;
 mod eds;
 mod helper;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn helper_failure_code(error: crate::ability_helper::Failure) -> &'static str {
+    helper::failure(error).wire().0
+}
 mod journal;
 mod outlook;
 mod serving;

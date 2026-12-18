@@ -58,6 +58,12 @@ use cingulate_answer::cingulate::ScriptedCarrier;
 #[path = "support/browser_stable_refs.rs"]
 mod stable_refs;
 
+#[path = "browser_session_wire/grant_answers.rs"]
+mod grant_answers;
+use grant_answers::{minted_level, open_grant_and_allow, open_grant_and_allow_on_clock};
+
+#[path = "support/basal_flow_scope.rs"]
+mod basal_flow_scope;
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 #[path = "support/browser_queue.rs"]
 mod browser_queue;
@@ -136,14 +142,21 @@ fn route_identity() -> RouteIdentity {
 
 async fn grant_browser(planes: &Planes, origin: &str, hazards: Vec<HazardClass>) {
     let level = if hazards.is_empty() { 2 } else { 4 };
-    permission_support::seed(
+    // Seed a standing permission with exactly the scope under test. A stored
+    // expiry alone cannot issue a temporary permission.
+    let id = permission_support::seed(
         planes.management.agent_grants(),
         "test-project",
         cerebellum::agent_grants::GrantSubject::Origin(origin.into()),
         level,
         hazards,
-        Some(1_800_000),
+        None,
         "fixture-browser-card",
+    );
+    assert!(
+        permission_support::rows(planes.management.agent_grants(), "test-project")
+            .iter()
+            .any(|row| row.id == id)
     );
 }
 
@@ -155,6 +168,10 @@ const MANAGEMENT_EPOCH: u32 = 1;
 /// production management dispatcher and mints into the grants the browser
 /// reads.
 async fn bind_management_route(planes: &Planes) {
+    bind_management_route_for(planes, "test-project").await;
+}
+
+async fn bind_management_route_for(planes: &Planes, agent: &str) {
     let request = ModuleControlRequest::RouteBind {
         role_versions: None,
         call_mode: None,
@@ -167,12 +184,12 @@ async fn bind_management_route(planes: &Planes) {
         principal: cerebellum::session_caller_principal_for_test(),
         consumer_capabilities: Some(vec!["elicitation".to_string()]),
         admission_facts: Some(json!({
-            "agentProjectId": "test-project",
+            "agentProjectId": agent,
             "sessionKind": "primary",
             "effectiveCapabilityScope": ["*"],
             "browserControlOperations": ["browser.open_grant"]
         })),
-        scope: Some(cingulate_answer::cingulate::stamp("test-project")),
+        scope: Some(cingulate_answer::cingulate::stamp(agent)),
     };
     let frame = Frame::build_with_version(
         PROTOCOL_VERSION,
@@ -195,50 +212,6 @@ async fn bind_management_route(planes: &Planes) {
     .expect("the management route binds");
     let reply = replies.recv().await.expect("route.bind receives a reply");
     assert_eq!(reply.header.ty, FrameType::Response);
-}
-
-/// Send `browser.open_grant` with exactly `params`, allow the question, and
-/// wait until the grant is minted. Returns the `open_grant` reply, whose
-/// `severity_ceiling` is the ceiling the minted grant carries.
-async fn open_grant_and_allow(planes: &Planes, corr: u64, params: Value) -> Value {
-    let opening = Frame::build_with_version(
-        PROTOCOL_VERSION,
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        MANAGEMENT_CHANNEL,
-        MANAGEMENT_EPOCH,
-        corr,
-        serde_json::to_vec(&json!({
-            "method": cerebellum::management::OPEN_GRANT,
-            "params": params,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let reply = cingulate_answer::answer_cards(
-        planes,
-        opening,
-        json!({"decision": "allow_30m"}),
-        "browser.open_grant",
-    )
-    .await
-    .expect("the grant request and its question complete");
-    assert_eq!(reply["outcome"], "consent_pending", "{reply}");
-    tokio::time::timeout(HANG_GUARD, async {
-        while !planes
-            .management
-            .agent_grants()
-            .live_rows(None, planes.management.agent_grants().now_ms())
-            .unwrap()
-            .iter()
-            .any(|row| row.card_ref.as_deref() == reply["ask_id"].as_str())
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the affirmative answer mints a grant");
-    reply
 }
 
 /// The first ref a snapshot reply's page text names: a ref is the first word
@@ -1573,7 +1546,7 @@ async fn wire_click_without_a_covering_grant_dispatches_no_input() {
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config().navigation_settle_deadline_ms,
         )
         .with_grants_installed(GrantStore::new([ActionGrant::new(
@@ -1622,22 +1595,29 @@ async fn wire_click_without_a_covering_grant_dispatches_no_input() {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_grant_admits_it() {
+    use cerebellum::agent_grants::AgentGrants;
+    use cerebellum::browser_standing_grants::ManualWallClock;
+
     let launcher = Arc::new(RecordingLauncher {
         cross_site_link_target: true,
         ..RecordingLauncher::default()
     });
-    let mut planes = permission_support::planes(
+    let clock = Arc::new(ManualWallClock::at(100));
+    let grants = AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone());
+    let mut planes = permission_support::planes_with_grants(
         Arc::new(HealthState::new()),
         Some(config()),
         cerebellum::JournalPersistence::Isolated,
+        grants,
     );
     planes.launch_service = Some(launcher.clone());
     bind_management_route(&planes).await;
     // No hazards and no tier: the ordinary browsing grant, ceiling tier 2.
-    open_grant_and_allow(
+    open_grant_and_allow_on_clock(
         &planes,
         60,
         json!({"origins": ["https://page.example:8443"], "hazards": []}),
+        &clock,
     )
     .await;
     launch_at(&planes, &launcher.page, "https://page.example:8443").await;
@@ -1695,7 +1675,13 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
     );
 
     // Both the source and the declared landing origin must be authorized.
-    open_grant_and_allow(&planes, 63, refused["detail"]["grant_request"].clone()).await;
+    open_grant_and_allow_on_clock(
+        &planes,
+        63,
+        refused["detail"]["grant_request"].clone(),
+        &clock,
+    )
+    .await;
     let landing = invoke_existing(&planes, 64, "browser.click", click.clone()).await;
     let landing: Value = serde_json::from_slice(&landing.body).unwrap();
     assert_eq!(landing["outcome"], "consent_unavailable", "{landing}");
@@ -1712,7 +1698,13 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
         landing.get("state_report").is_none() && landing.get("state_text").is_none(),
         "{landing}"
     );
-    open_grant_and_allow(&planes, 65, landing["detail"]["grant_request"].clone()).await;
+    open_grant_and_allow_on_clock(
+        &planes,
+        65,
+        landing["detail"]["grant_request"].clone(),
+        &clock,
+    )
+    .await;
     let clicked = invoke_existing(&planes, 66, "browser.click", click).await;
     let clicked: Value = serde_json::from_slice(&clicked.body).unwrap();
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
@@ -1763,7 +1755,13 @@ async fn wire_no_grant_names_the_origin_and_severity_and_the_named_grant_admits_
     let opened =
         open_grant_and_allow(&planes, 71, refused["detail"]["grant_request"].clone()).await;
     assert_eq!(
-        opened["severity_ceiling"]["tier"], refused["detail"]["grant_request"]["severity_tier"],
+        minted_level(
+            &planes,
+            opened["ask_id"]
+                .as_str()
+                .expect("the pending reply names its request"),
+        ),
+        refused["detail"]["grant_request"]["severity_tier"],
         "the refusal named a tier the grant is not minted at: {opened}"
     );
     let snapshot = invoke_existing(&planes, 72, "browser.snapshot", json!({})).await;
@@ -1874,7 +1872,7 @@ fn planes_with_installed_grants(
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config().navigation_settle_deadline_ms,
         )
         .with_grants_installed(GrantStore::new(grants)),
@@ -2055,7 +2053,7 @@ async fn wire_click_names_an_undisclosed_target_hazard_before_input() {
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config().navigation_settle_deadline_ms,
         )
         .with_grants_installed(GrantStore::new([ActionGrant::new(
@@ -2289,7 +2287,7 @@ async fn operation_authority_refusal_precedes_parameter_validation_and_effects()
     assert_eq!(
         planes.sessions.status(
             "test-session",
-            planes.lease_clock.as_ref(),
+            planes.lease_clock().as_ref(),
             std::time::SystemTime::UNIX_EPOCH,
         )["outcome"],
         "no_session"
@@ -2718,15 +2716,11 @@ async fn absent_browser_config_uses_the_route_level_unknown_method_envelope() {
     // REASON, because an operator whose browser is simply unconfigured can act on
     // that and cannot act on "unknown method".
     assert_eq!(error.code, "browser_not_configured");
-    assert!(
-        error.message.contains("browser.executable_path"),
-        "the refusal must name what to configure: {}",
-        error.message
-    );
+    assert_eq!(error.message, "'browser.launch' is not served here: Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use.");
     assert_eq!(
         planes.sessions.status(
             "test-session",
-            planes.lease_clock.as_ref(),
+            planes.lease_clock().as_ref(),
             std::time::SystemTime::UNIX_EPOCH,
         )["outcome"],
         "no_session"
@@ -3227,7 +3221,7 @@ async fn present_that_cannot_front_is_refused_not_presented() {
             .sessions
             .human_in_control(
                 &route_identity().conversation_key,
-                planes.lease_clock.as_ref()
+                planes.lease_clock().as_ref()
             )
             .is_none(),
         "a failed front must not hand control away"
@@ -4602,7 +4596,7 @@ async fn click_link(scenario: ClickScenario, granted_origins: &[&str]) -> (Plane
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config.navigation_settle_deadline_ms,
         )
         .with_grants_installed(GrantStore::new([ActionGrant::new(
@@ -4770,7 +4764,13 @@ async fn an_origin_scope_refusal_names_the_grant_that_admits_the_read_and_follow
     let opened =
         open_grant_and_allow(&planes, 114, refused["detail"]["grant_request"].clone()).await;
     assert_eq!(
-        opened["severity_ceiling"]["tier"], refused["detail"]["grant_request"]["severity_tier"],
+        minted_level(
+            &planes,
+            opened["ask_id"]
+                .as_str()
+                .expect("the pending reply names its request"),
+        ),
+        refused["detail"]["grant_request"]["severity_tier"],
         "{opened}"
     );
     let read_again = invoke_existing(&planes, 115, "browser.snapshot", read).await;
@@ -5260,7 +5260,7 @@ async fn actuation_planes() -> (Planes, CommittedPage, Arc<Mutex<Vec<String>>>) 
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            Arc::clone(&planes.lease_clock),
+            Arc::clone(planes.lease_clock()),
             config.navigation_settle_deadline_ms,
         )
         .with_result_schema_enforcement(
@@ -7594,7 +7594,9 @@ async fn a_definitive_scope_end_closes_the_browser_and_question_but_keeps_agent_
         describe_answer("ended", Some(4), true, true),
         describe_answer("live", Some(5), true, true),
         describe_answer("not_live", None, true, true),
-        describe_answer("not_live", None, false, false),
+        // A scope missing after the owner has synced its sessions is gone,
+        // even if the daemon no longer lists the owner as configured.
+        describe_answer("not_live", None, true, false),
     ] {
         let (planes, _launcher) = blocking_grant_fixture().await;
         let ask_id = scoped_browser(&planes).await;
@@ -7727,21 +7729,25 @@ async fn an_agent_grant_remains_usable_after_its_head_scope_epoch_is_replaced() 
         Some(scope_stamp(1, true)),
     )
     .await;
-    permission_support::seed(
-        planes.management.agent_grants(),
-        "test-project",
-        cerebellum::agent_grants::GrantSubject::Origin("https://example.com".into()),
-        3,
-        vec![],
-        Some(1_800_000),
-        "epoch-one-card",
-    );
+    bind_management_route(&planes).await;
+    open_grant_and_allow(
+        &planes,
+        838,
+        json!({"origins":["https://example.com"],"severity_tier":3,"hazards":[]}),
+    )
+    .await;
     assert_eq!(permission_support::count(&planes), 1);
+    let issued = permission_support::rows(planes.management.agent_grants(), "test-project");
+    assert!(issued[0].expires_at_ms.is_some());
 
     let bound = bind_reply(&planes, 15, scope_stamp(2, true)).await;
     assert_eq!(bound.header.ty, FrameType::Response, "{}", body(&bound));
     // The row belongs to the agent, not the replaced head-scope epoch.
     assert_eq!(permission_support::count(&planes), 1);
+    assert_eq!(
+        permission_support::rows(planes.management.agent_grants(), "test-project"),
+        issued
+    );
     assert!(!planes
         .scopes
         .is_watching(&cerebellum::scope_watch::ScopeKey::from_stamp(
@@ -7955,6 +7961,12 @@ async fn a_non_definitive_answer_leaves_the_browser_the_grants_and_the_question(
     );
     for (ty, answer) in [
         restart_like,
+        // Until the owner syncs its sessions, a missing scope is inconclusive,
+        // even if the daemon no longer lists the owner as configured.
+        (
+            FrameType::Response,
+            describe_answer("not_live", None, false, false),
+        ),
         (
             FrameType::Response,
             describe_answer("live", Some(4), true, true),
@@ -8677,7 +8689,7 @@ mod resource_busy_wire {
         planes.browser = Arc::new(
             BrowserPlane::with_session_gate(
                 planes.sessions.clone(),
-                Arc::clone(&planes.lease_clock),
+                Arc::clone(planes.lease_clock()),
                 100,
             )
             .with_result_schema_enforcement(
@@ -8987,9 +8999,13 @@ async fn scope_admission_ephemeral_gets_no_controls() {
 }
 
 async fn seed_scope_standing_grant(planes: &Planes) {
+    seed_standing_grant_for(planes, "pj-scope-agent");
+}
+
+fn seed_standing_grant_for(planes: &Planes, agent: &str) {
     permission_support::seed(
         planes.management.agent_grants(),
-        "pj-scope-agent",
+        agent,
         cerebellum::agent_grants::GrantSubject::Origin("https://page.example:8443".into()),
         cerebellum::authorization::COMPOSE,
         vec![],
@@ -9259,6 +9275,18 @@ fn flow_stamp() -> subc_protocol::scope::ScopeStamp {
     stamp
 }
 
+fn installed_flow_stamp(owner: &str, global: bool) -> subc_protocol::scope::ScopeStamp {
+    let record = basal_flow_scope::installed_record(global);
+    subc_protocol::scope::ScopeStamp::new(
+        reserved(owner),
+        record.scope_ref,
+        record.scope_epoch,
+        record.kind,
+    )
+    .with_attributes(record.attributes)
+    .with_owner_authorized(true)
+}
+
 async fn bind_flow_wire(
     planes: &Planes,
     stamp: Option<subc_protocol::scope::ScopeStamp>,
@@ -9298,7 +9326,7 @@ async fn bind_flow_wire_reply(
 ) -> Frame {
     let bind = ModuleControlRequest::RouteBind {
         role_versions: None,
-        call_mode: None,
+        call_mode: Some(subc_protocol::call_mode::derive_call_mode(stamp.as_ref())),
         route_channel: 9,
         epoch: 3,
         target,
@@ -9360,51 +9388,66 @@ fn flow_planes() -> (Planes, Arc<RecordingLauncher>) {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn flow_owner_standing_grant_navigates_without_elicitation() {
-    let (planes, launcher) = flow_planes();
-    seed_scope_standing_grant(&planes).await;
-    bind_flow_wire(&planes, Some(flow_stamp()), reserved("basal")).await;
-    let launch = flow_wire_call(&planes, 2, json!({"action":"launch"})).await;
-    assert_eq!(launch["outcome"], "launched", "{launch}");
-    let accepted = launcher.accepted_launches.lock().unwrap()[0].clone();
-    assert_eq!(
-        accepted.identity.logical_profile_key(),
-        Some(("pj-scope-agent".into(), "default".into()))
-    );
-    assert_eq!(accepted.flow_id.as_deref(), Some("flow-7"));
-    let reply = flow_wire_call(&planes, 3, json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}})).await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    assert_eq!(*launcher.launches.lock().unwrap(), 1);
+    for owner in ["prefrontal", "basal"] {
+        let (planes, launcher) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        bind_flow_wire(
+            &planes,
+            Some(installed_flow_stamp(owner, false)),
+            reserved("basal"),
+        )
+        .await;
+        let launch = flow_wire_call(&planes, 2, json!({"action":"launch"})).await;
+        assert_eq!(launch["outcome"], "launched", "{owner}: {launch}");
+        let accepted = launcher.accepted_launches.lock().unwrap()[0].clone();
+        assert_eq!(
+            accepted.identity.logical_profile_key(),
+            Some((basal_flow_scope::AGENT.into(), "default".into()))
+        );
+        assert_eq!(accepted.flow_id.as_deref(), Some(basal_flow_scope::FLOW_ID));
+        let reply = flow_wire_call(&planes, 3, json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}})).await;
+        assert_eq!(reply["outcome"], "ok", "{owner}: {reply}");
+        assert_eq!(*launcher.launches.lock().unwrap(), 1);
+    }
 }
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn flow_missing_browser_grant_refuses_before_launch_or_navigation() {
-    let (planes, launcher) = flow_planes();
-    grant_browser(&planes, "https://page.example:8443", vec![]).await;
-    bind_flow_wire(&planes, Some(flow_stamp()), reserved("basal")).await;
-    let reply = flow_wire_call(&planes, 2, json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}})).await;
-    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
-    assert_eq!(reply["detail"]["reason"], "unattended_flow");
-    assert_eq!(*launcher.launches.lock().unwrap(), 0);
-    assert!(launcher.accepted_launches.lock().unwrap().is_empty());
+    for owner in ["prefrontal", "basal"] {
+        let (planes, launcher) = flow_planes();
+        grant_browser(&planes, "https://page.example:8443", vec![]).await;
+        bind_flow_wire(
+            &planes,
+            Some(installed_flow_stamp(owner, false)),
+            reserved("basal"),
+        )
+        .await;
+        let reply = flow_wire_call(&planes, 2, json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}})).await;
+        assert_eq!(reply["outcome"], "consent_unavailable", "{owner}: {reply}");
+        assert_eq!(reply["detail"]["reason"], "unattended_flow");
+        assert_eq!(*launcher.launches.lock().unwrap(), 0);
+        assert!(launcher.accepted_launches.lock().unwrap().is_empty());
+        assert!(launcher.effects.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn nondelegating_basal_flow_cannot_use_its_agents_standing_grant() {
     let (planes, launcher) = flow_planes();
-    seed_scope_standing_grant(&planes).await;
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
     let store = planes.management.agent_grants();
     let before = store.live_rows(None, store.now_ms()).unwrap();
     assert_eq!(before.len(), 1, "the matching owner grant must exist");
-    let mut stamp = flow_stamp();
+    let mut stamp = installed_flow_stamp("basal", false);
     stamp.attributes.delegates = false;
     bind_flow_wire(&planes, Some(stamp), reserved("basal")).await;
 
     // Flow admission admits the carrier, not the owner's authority. Identity
     // normalization must strip that authority before any grant lookup can run.
     let facts = planes.routes.accepted_bind_for_test(9, 3).unwrap();
-    assert_eq!(facts.flow_id.as_deref(), Some("flow-7"));
+    assert_eq!(facts.flow_id.as_deref(), Some(basal_flow_scope::FLOW_ID));
     assert!(!facts.acts_as_agent);
     assert!(!facts.agent_project_id_attested);
     assert!(!facts.session_kind_attested);
@@ -9426,21 +9469,31 @@ async fn nondelegating_basal_flow_cannot_use_its_agents_standing_grant() {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn flow_global_and_nondelegating_have_no_profile_or_standing_authority() {
-    for no_agent in [true, false] {
+    let cases = ["prefrontal", "basal"].into_iter().flat_map(|owner| {
+        [
+            (owner, true, false),
+            (owner, true, true),
+            (owner, false, false),
+        ]
+    });
+    for (owner, global, delegates) in cases {
         let (planes, launcher) = flow_planes();
-        seed_scope_standing_grant(&planes).await;
-        let mut stamp = flow_stamp();
-        if no_agent {
-            stamp.attributes.agent_id = None;
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let mut stamp = installed_flow_stamp(owner, global);
+        stamp.attributes.delegates = delegates;
+        if global {
+            // The carrier's bind facts advertise its own project and browser
+            // control operations. Neither can stand in for a missing agent ID.
+            bind_route(&planes, 9, reserved("basal"), Some(stamp)).await;
         } else {
-            stamp.attributes.delegates = false;
+            bind_flow_wire(&planes, Some(stamp), reserved("basal")).await;
         }
-        bind_flow_wire(&planes, Some(stamp.clone()), reserved("basal")).await;
         let facts = planes.routes.accepted_bind_for_test(9, 3).unwrap();
         assert!(!facts.acts_as_agent);
         assert!(!facts.agent_project_id_attested);
         assert!(!facts.session_kind_attested);
         assert_eq!(facts.identity.logical_profile_key(), None);
+        assert!(facts.control_operations.is_empty());
         for (corr, action) in [
             (2, json!({"action":"launch"})),
             (
@@ -9454,20 +9507,16 @@ async fn flow_global_and_nondelegating_have_no_profile_or_standing_authority() {
             );
         }
         assert_eq!(*launcher.launches.lock().unwrap(), 0);
+        assert!(launcher.effects.lock().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
-async fn flow_carrier_requires_exact_basal_authorized_core_stamp() {
-    for (principal, owner, authorized) in [
-        ("prefrontal", "prefrontal", true),
-        ("striatum", "prefrontal", true),
-    ] {
+async fn flow_carrier_refuses_other_openers_even_with_daemon_authorization() {
+    for principal in ["prefrontal", "striatum"] {
         let (planes, launcher) = flow_planes();
-        let mut stamp = flow_stamp();
-        stamp.owner = reserved(owner);
-        stamp.owner_authorized = authorized;
+        let stamp = installed_flow_stamp("prefrontal", false);
         bind_flow_wire(&planes, Some(stamp), reserved(principal)).await;
         for (corr, action) in [
             (2, json!({"action":"launch"})),
@@ -9558,18 +9607,30 @@ async fn flow_recovery_and_profile_rebind_consent_sites_never_open_cards() {
 
 #[tokio::test]
 async fn flow_basal_bind_requires_admitted_carrier() {
-    let mut no_flow_id = flow_stamp();
+    let mut no_flow_id = installed_flow_stamp("basal", false);
     no_flow_id.attributes.flow_id = None;
-    let mut unauthorized = flow_stamp();
-    unauthorized.owner_authorized = false;
-    let mut wrong_owner = flow_stamp();
-    wrong_owner.owner = reserved("broca");
-    for stamp in [
+    let mut empty_flow_id = installed_flow_stamp("basal", false);
+    empty_flow_id.attributes.flow_id = Some(String::new());
+    let mut mixed_identity = installed_flow_stamp("basal", false);
+    mixed_identity.attributes.run_id = Some("run-1".into());
+    let invalid_owners = [Principal::Direct, Principal::Unverified].map(|owner| {
+        let mut stamp = installed_flow_stamp("basal", false);
+        stamp.owner = owner;
+        Some(stamp)
+    });
+    let unauthorized_owners = ["prefrontal", "basal", "broca"]
+        .map(|owner| Some(installed_flow_stamp(owner, false).with_owner_authorized(false)));
+    let stamps = [
         None,
         Some(no_flow_id),
-        Some(unauthorized),
-        Some(wrong_owner),
-    ] {
+        Some(empty_flow_id),
+        Some(mixed_identity),
+    ];
+    for stamp in stamps
+        .into_iter()
+        .chain(invalid_owners)
+        .chain(unauthorized_owners)
+    {
         let (planes, launcher) = flow_planes();
         let reply = bind_flow_wire_reply(
             &planes,
@@ -10023,8 +10084,9 @@ async fn type_fixture(page: TypePage) -> (Planes, CommittedPage, Arc<Mutex<Vec<S
         commands: commands.clone(),
         typing: Some(page),
     }));
+    let clock = planes.lease_clock().clone();
     planes.browser = Arc::new(
-        BrowserPlane::with_session_gate(planes.sessions.clone(), planes.lease_clock.clone(), 3_000)
+        BrowserPlane::with_session_gate(planes.sessions.clone(), clock, 3_000)
             .with_result_schema_enforcement(
                 cerebellum::computer_capability::ResultSchemaEnforcement::Withhold,
             )
@@ -10548,7 +10610,7 @@ async fn navigate_unanswered(method: &'static str, code: &str, sent: bool) {
     planes.browser = Arc::new(
         BrowserPlane::with_session_gate(
             planes.sessions.clone(),
-            planes.lease_clock.clone(),
+            planes.lease_clock().clone(),
             cfg.navigation_settle_deadline_ms,
         )
         .with_result_schema_enforcement(

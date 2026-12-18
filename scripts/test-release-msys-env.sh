@@ -1,8 +1,25 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+# Hosted Windows runners have failed this script with a bare exit status and no
+# message, so name the failing line, status and command on the way out.
+trap 'printf "test-release-msys-env: line %s: exit %s: %s\n" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 
 [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]] || { echo 'run with Windows Git Bash' >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
+# Exercise the real child environment check before substituting the linker
+# fixture below. Windows shells can export new names even after env -i.
+(
+  source "$here/release/clean-env.sh"
+  readers=$(release_build --readers-bound)
+  [[ $readers == yes || $readers == no ]] || { echo 'Missing release reader status' >&2; exit 1; }
+)
+status=0
+output=$(env -i PATH="$PATH" HOME="$HOME" MSYSTEM=UCRT64 \
+  bash --noprofile --norc "$here/release-build.sh" --readers-bound 2>&1) || status=$?
+if [[ $status != 1 || $output != *'unexpected release environment variable: MSYSTEM'* ]]; then
+  echo 'Direct entry must still reject an inherited MSYSTEM' >&2
+  exit 1
+fi
 scratch=$(mktemp -d)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
@@ -19,7 +36,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $# == 1 && $1 == --preflight ]]
 [[ -n ${SystemRoot:-${SYSTEMROOT:-}} && -n ${USERPROFILE:-} ]]
-for name in BASH_ENV CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUSTFLAGS CL _CL_ LINK _LINK_; do
+for name in MSYSTEM BASH_ENV CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUSTFLAGS CL _CL_ LINK _LINK_; do
   if [[ -v $name ]]; then
     printf 'unexpected release environment variable: %s\n' "$name" >&2
     exit 1

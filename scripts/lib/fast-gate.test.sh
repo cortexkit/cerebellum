@@ -177,6 +177,17 @@ standalone_source_plans() {
     conformance flow_live it manifest_flag registration_live scope_revocation_live vault_deposit_live || return 1
   expect_source_suites crates/cerebellum/src/new_module.rs conformance it || return 1
   expect_source_suites crates/cerebellum-macos/src/event_tap.rs hardware_observer_health || return 1
+  expect_source_suites crates/cerebellum/src/ability_helper.rs ability_helper_signing conformance it || return 1
+  expect_source_suites crates/cerebellum/src/ability_helper/macos.rs ability_helper_signing conformance it || return 1
+  expect_source_suites crates/cerebellum/src/ability_helper/macos_tests/shared_fixture.rs \
+    ability_helper_signing conformance it || return 1
+  expect_source_suites crates/cerebellum/tests/ability_helper_signing.rs ability_helper_signing it || return 1
+  expect_source_suites crates/cerebellum-macos/src/code_signing.rs ability_helper_signing || return 1
+  expect_source_suites crates/cerebellum-macos/src/launch.rs ability_helper_signing it || return 1
+  expect_source_suites crates/cerebellum-macos/src/network_sandbox.rs ability_helper_signing || return 1
+  expect_source_suites crates/cerebellum-ability/src/helper_server.rs ability_helper_signing || return 1
+  expect_source_suites crates/cerebellum-ability/src/helper_server/unix.rs ability_helper_signing || return 1
+  expect_source_suites crates/cerebellum-ability/src/ical.rs || return 1
   expect_source_suites crates/cerebellum-core/src/private_fs.rs || return 1
   expect_source_suites scripts/fast-gate.sh || return 1
   expect_source_suites crates/cerebellum/tests/browser_session_wire.rs browser_session_wire it

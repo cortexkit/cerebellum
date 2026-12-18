@@ -23,7 +23,8 @@ use crate::browser::navigation::{classify_flattened_document, snapshot_from_capt
 use crate::browser::state_text::{self, Filters, RenderInput, Zoom};
 use crate::browser_standing_grants::{always_subject, RevokeTarget, StandingBrowserGrants};
 use crate::cingulate_client::card::{consent_request, CardKind};
-use crate::cingulate_client::desk::{Apply, ApplyFailed, Ending, InCall, RaisedCard};
+use crate::cingulate_client::desk::{Apply, ApplyFailed, Detach, Ending, InCall, RaisedCard};
+#[cfg(test)]
 use crate::cingulate_client::subject;
 use crate::cingulate_client::wire::Record;
 use crate::classification::{
@@ -1151,7 +1152,7 @@ fn site_hazard_words(hazard: &str) -> &'static str {
 
 /// Both site answers cover reversible changes even when a read raised the
 /// card. Lasting changes need a higher ceiling; hazards are granted separately.
-fn site_grant_tier(tier: u8) -> u8 {
+pub(crate) fn site_grant_tier(tier: u8) -> u8 {
     tier.max(authorization::MUTATE_REVERSIBLE)
 }
 
@@ -1173,8 +1174,8 @@ fn consent_unavailable(ending: &Ending) -> Value {
     reply
 }
 
-/// The subjects of the site cards that calls in this process are raising or
-/// holding, each with how many calls are doing so.
+/// The site cards that calls in this process are holding, with a count for
+/// calls that joined the same request.
 ///
 /// A holder applies its own answer. After detachment, the session drain stores
 /// durable answers using the authority retained with the card.
@@ -1182,11 +1183,11 @@ fn consent_unavailable(ending: &Ending) -> Value {
 pub(crate) struct SiteCardHolders(Mutex<BTreeMap<String, usize>>);
 
 impl SiteCardHolders {
-    fn holds(&self, subject: &str) -> bool {
+    fn holds(&self, id: &str) -> bool {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(subject)
+            .contains_key(id)
     }
 }
 
@@ -1194,21 +1195,30 @@ impl SiteCardHolders {
 /// until it is dropped, however the call ends.
 struct SiteCardHold<'a> {
     holders: &'a SiteCardHolders,
-    subject: String,
+    id: String,
 }
 
 impl<'a> SiteCardHold<'a> {
-    fn enter(holders: &'a SiteCardHolders, subject: &str) -> Self {
+    fn enter(holders: &'a SiteCardHolders, id: &str) -> Self {
         *holders
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(subject.to_string())
+            .entry(id.to_string())
             .or_default() += 1;
         Self {
             holders,
-            subject: subject.to_string(),
+            id: id.to_string(),
         }
+    }
+
+    fn is_last(&self) -> bool {
+        self.holders
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.id)
+            == Some(&1)
     }
 }
 
@@ -1219,10 +1229,10 @@ impl Drop for SiteCardHold<'_> {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = held.get_mut(&self.subject) {
+        if let Some(count) = held.get_mut(&self.id) {
             *count -= 1;
             if *count == 0 {
-                held.remove(&self.subject);
+                held.remove(&self.id);
             }
         }
     }
@@ -1234,55 +1244,45 @@ impl Drop for SiteCardHold<'_> {
 struct SiteCardEffects {
     holders: Arc<SiteCardHolders>,
     management: std::sync::Weak<crate::management::ManagementPlane>,
+    desk: std::sync::Weak<crate::cingulate_client::desk::ConsentDesk>,
 }
 
 impl ConsentEffects for SiteCardEffects {
     fn has_pending(&self, card: &RaisedCard) -> bool {
-        card.lifecycle.deferred_use || self.holders.holds(&card.subject)
+        card.lifecycle.deferred_use || self.holders.holds(&card.elicitation_id)
     }
 
     fn apply(
         &self,
         card: &RaisedCard,
-        _record: &Record,
+        record: &Record,
         ending: &Ending,
     ) -> Result<AppliedSettlement, ApplyFailed> {
-        if self.holders.holds(&card.subject) {
+        if self.holders.holds(&card.elicitation_id) {
             return Err(ApplyFailed(
                 "the held site call has not stored its answer yet".into(),
             ));
         }
-        if let (Some(intent), Ending::Granted { choice_id }) =
-            (&card.lifecycle.user_browser_grant, ending)
-        {
-            let choice = match choice_id.as_str() {
-                "allow_30m" => Some(crate::management::BrowserGrantChoice::SiteThirtyMinutes),
-                "allow_origin_always" => Some(crate::management::BrowserGrantChoice::OriginAlways),
-                "allow_all_sites_30m" => {
-                    Some(crate::management::BrowserGrantChoice::AllSitesThirtyMinutes)
-                }
-                "allow_all_sites_always" => {
-                    Some(crate::management::BrowserGrantChoice::AllSitesAlways)
-                }
-                _ => None,
-            };
-            if let Some(choice) = choice {
-                let management = self
-                    .management
-                    .upgrade()
-                    .ok_or_else(|| ApplyFailed("grant store is unavailable".into()))?;
-                agent_enforcement::store_answer(
-                    management.agent_grants(),
-                    intent,
-                    &card.elicitation_id,
-                    choice,
-                    card.grant_ids.iter().any(|id| id == choice_id),
-                )
-                .map_err(|_| ApplyFailed("site grant could not be recorded".into()))?;
-            }
-        }
+        let applied = if matches!(ending, Ending::Granted { .. }) {
+            let management = self
+                .management
+                .upgrade()
+                .ok_or_else(|| ApplyFailed("grant store is unavailable".into()))?;
+            let desk = self
+                .desk
+                .upgrade()
+                .ok_or_else(|| ApplyFailed("consent registry is unavailable".into()))?;
+            desk.settle_website(card, record, management.agent_grants(), true)
+                .map_err(ApplyFailed)?
+        } else {
+            false
+        };
         Ok(AppliedSettlement {
-            effect: Apply::Applied,
+            effect: if applied {
+                Apply::Applied
+            } else {
+                Apply::NoRecord
+            },
             completion: None,
         })
     }
@@ -1295,6 +1295,7 @@ pub(crate) fn register(planes: &Planes) {
         Arc::new(SiteCardEffects {
             holders: Arc::clone(&planes.user_browser_cards),
             management: Arc::downgrade(&planes.management),
+            desk: Arc::downgrade(&planes.consent),
         }),
     );
 }
@@ -2124,6 +2125,7 @@ fn matches_schema(value: &Value, schema: &Value) -> bool {
 
 struct InvocationGrant {
     authorizing_row: Option<crate::agent_grants::GrantUse>,
+    classification: Option<Arc<crate::agent_grants::ClassificationUse>>,
     origin: String,
     severity: Severity,
     hazards: BTreeSet<HazardClass>,
@@ -2251,15 +2253,17 @@ impl Context<'_> {
             .await
     }
 
-    async fn authorize_with_peer(
+    async fn authorize_site(
         &self,
         origin: &str,
         severity: Severity,
         hazards: BTreeSet<HazardClass>,
         peer: PeerScope,
+        usage: agent_enforcement::SiteUse<'_>,
     ) -> Result<InvocationGrant, Value> {
         let mut grant = InvocationGrant {
             authorizing_row: None,
+            classification: None,
             origin: origin.into(),
             severity,
             hazards: site_demand_hazards(severity, hazards),
@@ -2293,8 +2297,7 @@ impl Context<'_> {
                 });
             }
             if let Some(used) = used {
-                crate::grant_enforcement::track(&used);
-                grant.authorizing_row = Some(used);
+                usage.track(&mut grant, used);
                 return Ok(grant);
             }
             if matches!(peer, PeerScope::Unknown | PeerScope::NonPublic)
@@ -2349,7 +2352,6 @@ impl Context<'_> {
             CONSENT_DEADLINE,
             crate::call_context::current_call_key().as_deref(),
             None,
-            None,
         )
         .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?
         .with_device_check(approvals.device_check);
@@ -2369,15 +2371,15 @@ impl Context<'_> {
         session
             .check_device_presence(approvals.device_check)
             .map_err(|ending| consent_unavailable(&ending))?;
-        let mut subject = format!(
-            "{}:demand={}",
-            subject::user_browser_site(origin),
-            json!([severity.tier, grant.hazards])
-        );
-        if choices.first().is_some_and(|choice| choice.all_sites()) {
-            subject.push_str(":all_sites=true");
-        }
-        let subject = subject::with_device_check(subject, approvals.device_check);
+        let grant_ids = session.delivered_grant_ids(&card);
+        let subject = crate::permission_cards::website_subject::chrome_demand(
+            origin,
+            severity,
+            &grant.hazards,
+            &grant_ids,
+            approvals.device_check,
+        )
+        .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?;
         if self
             .planes
             .consent
@@ -2387,64 +2389,102 @@ impl Context<'_> {
                 json!({"browser":"user", "outcome":"refused", "reason":"answer_lost", "remedy":"The answer was lost; ask again.", "input_dispatched":false}),
             );
         }
-        // Count this call as holding the card before raising it, so a drain
-        // run by another call of this session never mistakes the card for an
-        // abandoned one and withdraws it while this call raises or waits on
-        // it.
-        let _holding = SiteCardHold::enter(&self.planes.user_browser_cards, &subject);
-        // A codemode run never waits on the card: it joins a matching card that
-        // is already open, or raises a new one detached, and replies pending at
-        // once. When the route reads held replies, the call's durable
-        // obligation must exist before any other call's drain can read and
-        // acknowledge the answer, so card creation and that preparation are
-        // serialized with the session's drains.
+        // Register the exact offer and its hold before this session can drain
+        // an answer. A program that does not wait leaves its offer to the drain.
         let codemode = crate::codemode::active();
         let serialization = self.planes.consent.settlement_lock(live.session());
-        let settlement = if crate::codemode::accepts_held() {
-            Some(serialization.lock().await)
-        } else {
-            None
+        let settlement = serialization.lock().await;
+        let intent = crate::cingulate_client::desk::UserBrowserGrant {
+            holder: holder.ok_or_else(|| refusal("agent_not_attested"))?,
+            origin: grant.origin.clone(),
+            severity: Severity::new(
+                site_grant_tier(grant.severity.tier),
+                grant.severity.credential,
+                grant.severity.financial,
+            ),
+            hazards: grant.hazards.clone(),
+            first_insert_choices: Vec::new(),
         };
-        let ask_id = match self.planes.consent.open_card_for(live.session(), &subject) {
-            Some(card) => card.elicitation_id,
-            None if codemode => session
-                .raise_detached(card, &subject)
-                .await
-                .map_err(|ending| consent_unavailable(&ending))?,
-            None => session
-                .raise(card, &subject)
-                .await
-                .map_err(|ending| consent_unavailable(&ending))?,
-        };
-        self.planes
+        let expected = match self
+            .planes
             .consent
-            .retain_user_browser_grant(
-                &ask_id,
-                crate::cingulate_client::desk::UserBrowserGrant {
-                    holder: holder.ok_or_else(|| refusal("agent_not_attested"))?,
-                    origin: grant.origin.clone(),
-                    severity: Severity::new(
-                        site_grant_tier(grant.severity.tier),
-                        grant.severity.credential,
-                        grant.severity.financial,
-                    ),
-                    hazards: grant.hazards.clone(),
-                },
-            )
-            .map_err(|_| refusal("grant_storage_unavailable"))?;
+            .open_website_offer(live.session(), &subject)
+        {
+            Some(existing)
+                if existing.kind == card.kind
+                    && existing.grant_ids == grant_ids
+                    && existing.decline_id == card.decline_id
+                    && existing
+                        .lifecycle
+                        .user_browser_grant
+                        .as_ref()
+                        .is_some_and(|retained| retained.same_offer(&intent)) =>
+            {
+                if codemode {
+                    existing
+                } else {
+                    self.planes
+                        .consent
+                        .reclaim_website_hold(&existing)
+                        .map_err(|_| refusal("grant_storage_unavailable"))?
+                }
+            }
+            Some(_) => return Err(refusal("unrecognized_answer")),
+            None => {
+                let store = self.planes.management.agent_grants();
+                let raising = self
+                    .planes
+                    .consent
+                    .begin_website_raise(live.session(), &subject, &grant_ids, &intent, store)
+                    .map_err(|_| refusal("grant_storage_unavailable"))?;
+                let ask_id = session
+                    .raise(card, &subject)
+                    .await
+                    .map_err(|ending| consent_unavailable(&ending))?;
+                let raised = self
+                    .planes
+                    .consent
+                    .raised(&ask_id)
+                    .ok_or_else(|| refusal("grant_not_recorded"))?;
+                let expected = raising
+                    .register(&raised, store)
+                    .map_err(|_| refusal("grant_storage_unavailable"))?;
+                if codemode {
+                    match session
+                        .detach_or_withdraw(&ask_id)
+                        .await
+                        .map_err(|ending| consent_unavailable(&ending))?
+                    {
+                        Detach::Detached(reply) => {
+                            let _ = self.planes.consent.record_website_detach(&expected, &reply);
+                        }
+                        // The live drain can still apply the answer, but a
+                        // settled reply doesn't prove that the card detached.
+                        Detach::AlreadySettled(_) => {}
+                        Detach::NotDetached => {
+                            return Err(consent_unavailable(&Ending::DeliveryFailed))
+                        }
+                    }
+                }
+                expected
+            }
+        };
+        let ask_id = &expected.elicitation_id;
         if codemode {
             // The retained grant above is what the session drain mints when
             // the person approves, so the run's retry finds it and asks again
             // for nothing.
-            crate::codemode::prepare_consent(&ask_id, CardKind::UserBrowserSite)
+            crate::codemode::prepare_consent(ask_id, CardKind::UserBrowserSite)
                 .await
                 .map_err(|ending| consent_unavailable(&ending))?;
             crate::codemode::origin(origin);
-            let mut pending = crate::cingulate_client::desk::pending_reply(&ask_id);
+            let mut pending = crate::management::website_offer::website_pending_reply(ask_id);
             pending["browser"] = json!("user");
             pending["input_dispatched"] = json!(false);
             return Err(pending);
         }
+        let holding = SiteCardHold::enter(&self.planes.user_browser_cards, ask_id);
+        let mut upgrade = usage.hold(self, &grant, &expected);
         drop(settlement);
         let mut drain = self.planes.drain_signal.subscribe();
         let cancel = &self.cancel;
@@ -2459,9 +2499,14 @@ impl Context<'_> {
         // A bounded call cannot hold an unanswered card forever. Detachment
         // transfers responsibility for waking the agent to the consent service.
         let work_park = EXECUTION.try_with(|execution| execution.park()).ok();
-        let ended = session.hold(&ask_id, CONSENT_DEADLINE, cancelled).await;
+        let (ended, record) = session
+            .hold_recording(ask_id, CONSENT_DEADLINE, cancelled)
+            .await;
         drop(work_park);
         drop(parked);
+        if !matches!(&ended, InCall::Settled(Ending::Granted { .. })) {
+            drop(upgrade.take());
+        }
         let ending = match ended {
             InCall::Settled(ending) => ending,
             InCall::Cancelled if *self.planes.drain_signal.borrow() => {
@@ -2474,24 +2519,40 @@ impl Context<'_> {
             }
             InCall::RouteClosed => return Err(refusal("route_closed")),
             InCall::Pending { ask_id } => {
-                let mut pending = crate::cingulate_client::desk::pending_reply(&ask_id);
+                let _settlement = serialization.lock().await;
+                if !session.is_held()
+                    || self.cancel.is_cancelled()
+                    || *self.planes.drain_signal.borrow()
+                {
+                    self.planes.consent.void_grant_intent(&ask_id);
+                } else if let Some(reply) = record.as_ref().filter(|_| holding.is_last()) {
+                    // A joined caller still waiting on this card can cancel it.
+                    // Save detach proof only when the last holder gives it up.
+                    let _ = self.planes.consent.record_website_detach(&expected, reply);
+                }
+                drop(holding);
+                let mut pending = crate::management::website_offer::website_pending_reply(&ask_id);
                 pending["browser"] = json!("user");
                 pending["input_dispatched"] = json!(false);
                 return Err(pending);
             }
         };
+        let _settlement = serialization.lock().await;
+        if !session.is_held() || self.cancel.is_cancelled() {
+            self.planes.consent.void_grant_intent(ask_id);
+            return Err(refusal("consent_unavailable"));
+        }
         let decided = match &ending {
             Ending::Granted { choice_id }
                 if choices.iter().any(|choice| choice.option_id() == choice_id) =>
             {
                 if let Some(terminal) = crate::TerminalArbiter::current() {
-                    terminal.track_consent(Arc::clone(&self.planes.consent), &ask_id);
+                    terminal.track_consent(Arc::clone(&self.planes.consent), ask_id);
                 }
-                let choice = choices
-                    .iter()
-                    .find(|choice| choice.option_id() == choice_id)
-                    .unwrap();
-                let grant = self.record_agent_answer(grant, &ask_id, *choice)?;
+                let record = record
+                    .as_ref()
+                    .ok_or_else(|| refusal("unrecognized_answer"))?;
+                let grant = self.record_agent_answer(grant, &expected, record, peer, usage)?;
                 if self.action == "click_point" {
                     return Err(
                         json!({"browser":"user","outcome":"not_started","detail":{"consent":"approved","ask_id":ask_id},"input_dispatched":false,"remedy":"Approved; call again to run it."}),
@@ -2516,12 +2577,10 @@ impl Context<'_> {
             // above remains detached rather than being withdrawn here.
             ending => return Err(consent_unavailable(ending)),
         };
-        // The answer has been acted on (a standing grant is stored first), so
-        // it is marked applied: later calls of this session then need not
-        // read it from Cingulate's answers feed. The result is ignored on
-        // purpose: if the registry cannot be saved, a later drain reads the
-        // card again, finds nothing to apply, and only acknowledges it.
-        let _ = self.planes.consent.mark_applied(&ask_id);
+        if let Some(record) = &record {
+            self.planes.consent.note_website_answer(&expected, record);
+        }
+        let _ = self.planes.consent.mark_applied(ask_id);
         decided
     }
 

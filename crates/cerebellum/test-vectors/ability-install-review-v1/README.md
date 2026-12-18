@@ -1,6 +1,8 @@
 # Ability install review v1
 
-Source commit: `c5ec23caa3cc6cd734638c71e257d0077104dc23` in `cortexkit/cerebellum`.
+The `ability-install-review-v1` tag preserves the samples for Install check 1.0.0.
+These samples use Install check 1.1.0, which adds the `install_check` namespace.
+
 The test packs the unchanged `ck.json` and inventoried member bytes from
 `abilities/install-check/` into a deterministic ustar archive, then serves the
 manifest and archive through an in-memory catalog route. The replies come from
@@ -9,9 +11,9 @@ Cerebellum's real `catalog_consumer.check` handler after binding as
 
 | File | What it shows |
 | --- | --- |
-| `check.request.json` | An install review request for the single root package `@cortexkit/ability-install-check` 1.0.0. |
+| `check.request.json` | An install review request for the single root package `@cortexkit/ability-install-check` 1.1.0. |
 | `check.reply.json` | A successful one-ability review for `https://example.com`, with its card text and review digest. |
-| `check-widened.request.json` | The same request against a test rebuild as 1.0.1, with `https://example.org` added to `ability.json` and the manifest inventory updated. |
+| `check-widened.request.json` | A synthetic 1.1.1 build with `https://example.org` added to `ability.json` and the manifest inventory updated. |
 | `check-widened.reply.json` | A successful review showing both sites and a different digest. Agents and Projects reports `review_changed` when the review no longer matches the one the person saw. `catalog_consumer.check` supplies the two reviews, not that outcome. |
 | `README.md` | Capture provenance and instructions. |
 | `SHA256SUMS` | SHA-256 of every other file in this directory, including final newlines. |

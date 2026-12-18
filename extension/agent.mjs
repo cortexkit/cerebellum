@@ -887,7 +887,7 @@ export class Agent {
         }
         state.navigationGuard?.check(state.navigationDispatched);
         if (clickTarget) command = { ...command, params: mouseParams };
-        if (checkPaint) state.actionWindow = this.epochs.beginAction(state.tabId);
+        if (checkPaint) state.actionWindow = this.epochs.beginAction(state.tabId, frameId);
         if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;
         if (kind === "navigate") {
           state.navigationDispatched = true;

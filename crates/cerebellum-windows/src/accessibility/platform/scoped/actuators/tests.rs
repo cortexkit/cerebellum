@@ -56,10 +56,16 @@ impl Controls {
                     module,
                     ptr::null(),
                 );
-                assert!(!window.is_null());
+                assert!(
+                    !window.is_null(),
+                    "CreateWindowExW(fixture parent): {}",
+                    std::io::Error::last_os_error()
+                );
                 assert_ne!(
                     SetWindowLongPtrW(window, GWLP_WNDPROC, window_proc as *const () as isize),
-                    0
+                    0,
+                    "SetWindowLongPtrW(GWLP_WNDPROC): {}",
+                    std::io::Error::last_os_error()
                 );
                 let child = |class: &str, title: &str, style: i32, id: usize, y: i32| {
                     let hwnd = CreateWindowExW(
@@ -76,7 +82,11 @@ impl Controls {
                         module,
                         ptr::null(),
                     );
-                    assert!(!hwnd.is_null());
+                    assert!(
+                        !hwnd.is_null(),
+                        "CreateWindowExW({class}, control {id}): {}",
+                        std::io::Error::last_os_error()
+                    );
                     hwnd as usize as u32
                 };
                 let buttons = [
@@ -101,7 +111,9 @@ impl Controls {
                 DestroyWindow(window);
             }
         });
-        let (window, buttons, checkbox, edit) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (window, buttons, checkbox, edit) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive fixture window handles");
         Self {
             window,
             buttons,
@@ -121,44 +133,111 @@ impl Drop for Controls {
     }
 }
 
+struct FixtureFailure {
+    step: &'static str,
+    call: Option<&'static str>,
+    cause: Failure,
+    detail: Option<diagnostic::Detail>,
+}
+
+impl From<Failure> for FixtureFailure {
+    fn from(cause: Failure) -> Self {
+        Self {
+            step: "scoped UIA setup or worker supervision",
+            call: None,
+            cause,
+            detail: diagnostic::take(),
+        }
+    }
+}
+
+impl FixtureFailure {
+    fn in_step(self, step: &'static str) -> Self {
+        Self { step, ..self }
+    }
+}
+
+impl std::fmt::Display for FixtureFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.step)?;
+        if let Some(call) = self.call {
+            write!(f, " ({call})")?;
+        }
+        write!(f, ": {:?}", self.cause)?;
+        if let Some(detail) = &self.detail {
+            write!(f, " [{detail}]")?;
+        }
+        Ok(())
+    }
+}
+
+fn uia_call<T>(call: &'static str, result: Result<T, Failure>) -> Result<T, FixtureFailure> {
+    result.map_err(|cause| FixtureFailure {
+        call: Some(call),
+        ..cause.into()
+    })
+}
+
+fn detail_suffix() -> String {
+    diagnostic::take()
+        .map(|detail| format!(" [{detail}]"))
+        .unwrap_or_default()
+}
+
 fn exercise_owned_controls() {
+    diagnostic::clear();
     let controls = Controls::new();
     let pid = std::process::id();
-    let ProcessStartTime::Started(generation) = process_start_time(pid) else {
-        panic!("test process has no creation time");
+    let start = process_start_time(pid);
+    let ProcessStartTime::Started(generation) = start else {
+        panic!("read fixture process creation time: {start:?}");
     };
     let end = Instant::now() + Duration::from_secs(5);
     let [first, second] = controls.buttons;
     let (window, checkbox, edit) = (controls.window, controls.checkbox, controls.edit);
-    with_scoped_uia(pid, generation, end, move |uia| -> Result<(), Failure> {
+    let result = with_scoped_uia(pid, generation, end, move |uia| {
         // Foreground belongs to the desktop, not to an addressed UIA call.
         // Check the refound child and its effects, not the runner's foreground.
-        let check_target = |found: &UiaElementRef, child| -> Result<(), Failure> {
-            assert_eq!(crate::root_window_number(child), Some(window));
-            assert_eq!(uia.pid(found)?, pid);
-            assert!(uia.same(found, &uia.at_window(child)?)?);
+        let element = |window| uia_call("look up element by HWND", uia.at_window(window));
+        let check_target = |found: &UiaElementRef, child| -> Result<(), FixtureFailure> {
+            assert_eq!(
+                crate::root_window_number(child),
+                Some(window),
+                "read refound control's root HWND"
+            );
+            assert_eq!(uia_call("read refound element PID", uia.pid(found))?, pid);
+            assert!(uia_call(
+                "compare refound element with child",
+                uia.same(found, &element(child)?)
+            )?);
             Ok(())
         };
-        let id = |window| {
-            uia.runtime_id(&uia.at_window(window)?)
-                .map(|id| id.unwrap())
+        let id = |window, step| {
+            let target = element(window).map_err(|error| error.in_step(step))?;
+            uia_call("read runtime ID", uia.runtime_id(&target))
+                .map_err(|error| error.in_step(step))
+                .map(|id| id.unwrap_or_else(|| panic!("{step}: no runtime ID{}", detail_suffix())))
         };
-        let left = id(first)?;
-        let right = id(second)?;
+        let left = id(first, "identify first button")?;
+        let right = id(second, "identify second button")?;
         assert_ne!(left, right);
         // This control exposes Invoke; requesting Toggle must not fall back to it.
-        assert!(uia
+        let rejected = uia
             .toggle_at(window, &right, |_| Ok::<_, Failure>(()))
-            .is_err());
+            .is_err();
+        diagnostic::clear();
+        assert!(rejected, "Toggle accepted an Invoke-only button");
         assert_eq!(PRESSED.load(Ordering::Acquire), 0);
-        uia.invoke_at(window, &right, |found| check_target(found, second))?;
+        uia.invoke_at(window, &right, |found| check_target(found, second))
+            .map_err(|error| error.in_step("invoke second button"))?;
         while PRESSED.load(Ordering::Acquire) == 0 && Instant::now() < end {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(PRESSED.load(Ordering::Acquire), 2);
-        uia.toggle_at(window, &id(checkbox)?, |found| {
+        uia.toggle_at(window, &id(checkbox, "identify checkbox")?, |found| {
             check_target(found, checkbox)
-        })?;
+        })
+        .map_err(|error| error.in_step("toggle checkbox"))?;
         let mut checked = 0;
         // SAFETY: BM_GETCHECK takes no input pointers; checked is writable and
         // the test retains the checkbox HWND until this callback returns.
@@ -174,20 +253,65 @@ fn exercise_owned_controls() {
                     &mut checked,
                 )
             },
-            0
+            0,
+            "SendMessageTimeoutW(BM_GETCHECK): {}",
+            std::io::Error::last_os_error()
         );
         assert_eq!(checked, 1);
-        uia.set_value_at(window, &id(edit)?, "after λ", |found, read_only| {
-            assert!(!read_only);
-            check_target(found, edit)
-        })?;
+        uia.set_value_at(
+            window,
+            &id(edit, "identify edit control")?,
+            "after λ",
+            |found, read_only| {
+                assert!(!read_only);
+                check_target(found, edit)
+            },
+        )
+        .map_err(|error| error.in_step("set edit value"))?;
+        let edit_element = element(edit).map_err(|error| error.in_step("read back edit value"))?;
         assert_eq!(
-            uia.current_value(&uia.at_window(edit)?)?.as_deref(),
-            Some("after λ")
+            uia_call("read current value", uia.current_value(&edit_element))
+                .map_err(|error| error.in_step("read back edit value"))?
+                .as_deref(),
+            Some("after λ"),
+            "read back edit value{}",
+            detail_suffix()
         );
-        Ok(())
-    })
-    .unwrap();
+        Ok::<(), FixtureFailure>(())
+    });
+    if let Err(error) = result {
+        panic!("{error}");
+    }
+}
+
+#[test]
+fn scoped_uia_fixture_failure_consumes_diagnostic() {
+    diagnostic::clear();
+    let expired: Result<(), FixtureFailure> = with_scoped_uia(0, 0, Instant::now(), |_| {
+        panic!("an expired request must not enter the callback")
+    });
+    let failure = expired.unwrap_err();
+    assert_eq!(failure.cause, Failure::RetryableDeadlineExceeded);
+    assert_eq!(
+        failure.to_string(),
+        "scoped UIA setup or worker supervision: RetryableDeadlineExceeded [deadline expired before worker admission]"
+    );
+    assert!(FixtureFailure::from(Failure::PlatformReadFailed)
+        .detail
+        .is_none());
+
+    let mapped =
+        hresult(E_ACCESSDENIED).map_err(|code| failure_for_hresult(code, TargetState::Same));
+    let failure = uia_call("read current value", mapped)
+        .unwrap_err()
+        .in_step("read back edit value");
+    assert_eq!(
+        failure.to_string(),
+        "read back edit value (read current value): PermissionRequired [UIA COM call: HRESULT 0x80070005]"
+    );
+    assert!(FixtureFailure::from(Failure::PlatformReadFailed)
+        .detail
+        .is_none());
 }
 
 #[test]

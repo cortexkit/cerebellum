@@ -331,7 +331,11 @@ fn fixture_record(id: &str, outcome: ScriptedAnswer) -> Value {
             if let Some(answer) = body.get("secret_use_answer") {
                 json!({"elicitation_id":id,"state":"answered","secret_use_answer":answer})
             } else {
-                json!({"elicitation_id":id,"state":"answered","answered_choice_id":body["decision"]})
+                let mut record = json!({"elicitation_id":id,"state":"answered","answered_choice_id":body["decision"]});
+                if let Some(answered_at_ms) = body.get("answered_at_ms") {
+                    record["answered_at_ms"] = answered_at_ms.clone();
+                }
+                record
             }
         }
         ScriptedAnswer::NoAnswer => json!({"elicitation_id":id,"state":"expired"}),

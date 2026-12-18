@@ -149,7 +149,13 @@ impl ScopedUia {
         remaining: &mut usize,
     ) -> Result<Option<UiaElementRef>, Failure> {
         *remaining = remaining.checked_sub(1).ok_or(Failure::TreeExceedsBound)?;
-        if self.runtime_id(&element)?.as_deref() == Some(wanted) {
+        let id = self.runtime_id(&element)?;
+        #[cfg(test)]
+        if id.is_none() {
+            // A missing ID on a traversed node is not a failed search.
+            diagnostic::clear();
+        }
+        if id.as_deref() == Some(wanted) {
             return Ok(Some(element));
         }
         let mut next = self.child(&element)?;
@@ -189,6 +195,8 @@ impl ScopedUia {
 
     fn mutation_result(&self, code: HRESULT) -> Result<(), Failure> {
         if code == UIA_E_ELEMENTNOTAVAILABLE as HRESULT {
+            #[cfg(test)]
+            diagnostic::hresult("UIA pattern action", code);
             return Err(Failure::TargetGone);
         }
         hresult(code).map_err(|code| self.map(code))

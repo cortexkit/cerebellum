@@ -1,0 +1,11 @@
+{
+  "format_version": 2,
+  "cuts": {
+    "11111111111111111111111111111111": {
+      "step": "aborted",
+      "refs": null,
+      "payloads": {},
+      "replies": {}
+    }
+  }
+}

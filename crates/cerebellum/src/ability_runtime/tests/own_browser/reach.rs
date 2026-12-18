@@ -266,7 +266,7 @@ async fn install_check_package_reads_title_in_its_own_browser() {
     let result: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(
         result,
-        json!({"ability": ABILITY, "version":"1.0.0", "action":"page.title", "result":{"title":TITLE}})
+        json!({"ability": ABILITY, "version":"1.1.0", "action":"page.title", "result":{"title":TITLE}})
     );
     assert_eq!(host_calls, 1);
     assert!(!acted);

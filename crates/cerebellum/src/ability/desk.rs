@@ -1,28 +1,20 @@
 //! Owner-run checks of `ck-cerebellum-pim` and `ck-cerebellum-fda` placed next to
 //! the example executable. Neither the daemon nor its journal or grant files are used.
 
-use std::{
-    ffi::OsString,
-    fs::File,
-    io::{BufRead, BufReader, Write},
-    os::fd::AsFd,
-    sync::{Arc, Mutex},
-};
+use std::{ffi::OsString, io::Write, sync::Arc};
 
 use cerebellum_ability::{Platform, Token};
 use cerebellum_core::identity::{ProfileDisposition, RouteIdentity, RouteSurface, SessionKind};
-use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions, Termios};
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 
 use super::{AbilityPlane, ScopeChoice, StoreCall};
 use crate::{
     ability_grants::{
         card_picks::{PickError, PickRequest},
         turn_on::AbilityVersion,
-        AbilityGrants, GrantRow, InvocationGuard, Picks, Reach, Stamp,
+        AbilityGrants, GrantRow, InvocationGuard, Picks, Reach,
     },
     ability_helper::{Completion, Failure, Manager, PermissionStatus, Reply, Request, TokenStatus},
     ability_source::{UnitKind, SOURCE_LIMIT},
@@ -35,6 +27,8 @@ const PROBE_ID: &str = "macos-abilities-desk-check";
 const USAGE: &str = "usage: macos_abilities_desk_check status | cleanup-check | \
                      (setup | choices | read) <calendar|reminders|contacts|messages|mail>";
 const HALF_WINDOW_MS: i64 = 46 * 24 * 60 * 60 * 1_000;
+const MAX_GETS: usize = 5;
+const MAIL_COUNT_OP: &str = "desk.mailbox_counts";
 type Verdict<T = ()> = Result<T, &'static str>;
 
 #[derive(Clone, Copy)]
@@ -88,6 +82,15 @@ struct Driver {
     facts: AcceptedBindFacts,
 }
 
+#[derive(Default)]
+struct ReadCounts {
+    listed: usize,
+    more: bool,
+    matched: usize,
+    bodies: usize,
+    texts: usize,
+}
+
 impl Driver {
     fn new(ability: AbilityPlane) -> Self {
         Self {
@@ -117,18 +120,12 @@ impl Driver {
                 call_mode: subc_protocol::call_mode::CallMode::Classic,
                 codemode_head: None,
                 flow_id: None,
+                paired_device: None,
             },
         }
     }
 
-    async fn execute(
-        &self,
-        arm: Arm,
-        input: &mut impl MarkerInput,
-        out: &mut impl Write,
-        err: &mut impl Write,
-        now_ms: i64,
-    ) -> Verdict {
+    async fn execute(&self, arm: Arm, out: &mut impl Write, now_ms: i64) -> Verdict {
         match arm {
             Arm::Status => self.status(false, out).await,
             Arm::CleanupCheck => self.status(true, out).await,
@@ -140,10 +137,13 @@ impl Driver {
                 line(out, format_args!("choices: {count}"))
             }
             Arm::Choices(token) => {
-                let count = self.choices(token, PickRequest::PhoneChoices).await?.len();
+                let count = self
+                    .choices(token, PickRequest::ChoicesWithoutSetup)
+                    .await?
+                    .len();
                 line(out, format_args!("choices: {count}"))
             }
-            Arm::Read(token) => self.read(token, now_ms, input, out, err).await,
+            Arm::Read(token) => self.read(token, now_ms, out).await,
         }
     }
 
@@ -229,8 +229,12 @@ impl Driver {
             granted_at_ms: 0,
             machine_uuid: None,
         };
+        let previous = self
+            .grants
+            .snapshot(PROBE_ID, PROBE_ID)
+            .map_err(|error| error.code())?;
         self.grants
-            .compare_and_write(row.clone(), Stamp::default())
+            .compare_and_write(row.clone(), previous.stamp)
             .map_err(|error| error.code())?
             .ok_or("grant changed")?;
         let stamp = self
@@ -257,25 +261,66 @@ impl Driver {
             .ok_or("stopped")
     }
 
-    async fn read(
+    async fn read(&self, token: Token, now_ms: i64, out: &mut impl Write) -> Verdict {
+        let choices = self
+            .choices(token, PickRequest::ChoicesWithoutSetup)
+            .await?;
+        line(out, format_args!("containers: {}", choices.len()))?;
+        let mut all_passed = true;
+        for (index, choice) in choices.into_iter().enumerate() {
+            let mut counts = ReadCounts::default();
+            let mut index_count = 0;
+            let mut index_count_ok = false;
+            let passed = match self.bind(token, &choice.id) {
+                Ok(guard) => {
+                    let result = self
+                        .read_container(token, now_ms, &choice.id, &guard, &mut counts)
+                        .await;
+                    if token == Token::Mail {
+                        if let Ok(count) = self.mail_index_count(&guard).await {
+                            index_count = count;
+                            index_count_ok = true;
+                        }
+                    }
+                    result.is_ok() && (token != Token::Mail || index_count_ok)
+                }
+                Err(_) => false,
+            };
+            let index = index + 1;
+            let ReadCounts {
+                listed,
+                more,
+                matched,
+                bodies,
+                texts,
+            } = counts;
+            let more = u8::from(more);
+            let verdict = if passed { "pass" } else { "fail" };
+            match token {
+                Token::Mail => {
+                    let index_count_ok = u8::from(index_count_ok);
+                    line(out, format_args!("container {index}: listed={listed} more={more} matched={matched} bodies={bodies} index={index_count} index_ok={index_count_ok} {verdict}"))?;
+                }
+                Token::Messages => line(out, format_args!("container {index}: listed={listed} more={more} text={texts} {verdict}"))?,
+                _ => line(out, format_args!("container {index}: listed={listed} more={more} matched={matched} {verdict}"))?,
+            }
+            all_passed &= passed;
+        }
+        if all_passed {
+            Ok(())
+        } else {
+            Err("container check failed")
+        }
+    }
+
+    async fn read_container(
         &self,
         token: Token,
         now_ms: i64,
-        input: &mut impl MarkerInput,
-        out: &mut impl Write,
-        err: &mut impl Write,
+        id: &str,
+        guard: &InvocationGuard,
+        counts: &mut ReadCounts,
     ) -> Verdict {
-        let container = input
-            .marker("Enter the container label (hidden):", err)
-            .await?;
-        let choices = self.choices(token, PickRequest::PhoneChoices).await?;
-        let mut matches = choices.iter().filter(|choice| choice.label == *container);
-        let choice = matches.next().ok_or("no matching container")?;
-        if matches.next().is_some() {
-            return Err("multiple matching containers");
-        }
-        drop(container);
-        let guard = self.bind(token, &choice.id)?;
         let (list, args, get) = match token {
             Token::Calendar => (
                 "events.list",
@@ -284,48 +329,91 @@ impl Driver {
             ),
             Token::Reminders => ("reminders.list", json!({}), Some("reminders.get")),
             Token::Contacts => ("contacts.list", json!({}), Some("contacts.get")),
-            Token::Messages => ("messages.list", json!({"conversation": choice.id}), None),
+            Token::Messages => ("messages.list", json!({"conversation": id}), None),
             Token::Mail => (
                 "messages.list",
-                json!({"mailbox": choice.id}),
+                json!({"mailbox": id}),
                 Some("messages.get"),
             ),
         };
-        let page = self.call(token, list, args, &guard).await?;
+        let page = self.call(token, list, args, guard).await?;
         let items = page["items"].as_array().ok_or("invalid list reply")?;
-        let first = items.first().ok_or("no items")?;
-        line(out, format_args!("items: {}", items.len()))?;
-        match token {
-            Token::Messages => {
-                let marker = input
-                    .marker("Enter the message marker (hidden):", err)
-                    .await?;
-                marker_result(
-                    items.iter().any(|item| contains(&item["text"], &marker)),
-                    out,
-                )
-            }
-            Token::Mail => {
-                let marker = input.marker("Enter the body marker (hidden):", err).await?;
-                for listed in items {
-                    let item = self
-                        .get_matching(token, "messages.get", listed, &guard)
-                        .await?;
-                    if item["body_state"] == "ok" && contains(&item["body"], &marker) {
-                        return marker_result(true, out);
+        counts.listed = items.len();
+        counts.more = page.get("next_cursor").is_some();
+        if let Some(get) = get {
+            let mut passed = true;
+            for listed in items.iter().take(MAX_GETS) {
+                match self.get(token, get, listed, guard).await {
+                    Ok(item) => {
+                        counts.bodies +=
+                            usize::from(token == Token::Mail && item["body_state"] == "ok");
+                        if matches_listed(token, listed, &item) {
+                            counts.matched += 1;
+                        } else {
+                            passed = false;
+                        }
                     }
+                    Err(_) => passed = false,
                 }
-                marker_result(false, out)
             }
-            _ => {
-                self.get_matching(token, get.expect("PIM get operation"), first, &guard)
-                    .await?;
-                line(out, format_args!("get matches"))
+            if !passed {
+                return Err("get failed or differs from list");
+            }
+        } else {
+            counts.texts = items
+                .iter()
+                .filter(|item| {
+                    item["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+                .count();
+            if counts.texts == 0 {
+                return Err("no message text");
             }
         }
+        Ok(())
     }
 
-    async fn get_matching(
+    async fn mail_index_count(&self, guard: &InvocationGuard) -> Verdict<u64> {
+        // The signed desk helper handles the count itself; the driver never
+        // opens the Envelope Index. The regular list/get calls stay unchanged.
+        guard.check().map_err(|error| error.code())?;
+        let [id] = guard
+            .reach()
+            .store_ids(Token::Mail.as_str())
+            .map_err(|error| error.code())?
+        else {
+            return Err("invalid mail index scope");
+        };
+        let helpers = self.ability.helpers.as_ref().ok_or("helper_unverified")?;
+        let manager = helpers.for_unit(UnitKind::Fda);
+        let response = manager
+            .request(
+                Request::Call {
+                    token: Token::Mail,
+                    op: MAIL_COUNT_OP.into(),
+                    args: json!({}),
+                    scope: json!({"mailbox":[id]}),
+                },
+                Instant::now() + SOURCE_LIMIT,
+                &gate(),
+            )
+            .await
+            .map_err(|_| "mail index count failed")?;
+        let Completion::Reply(Reply::Result { value }) = response else {
+            return Err("mail index count failed");
+        };
+        guard.check().map_err(|error| error.code())?;
+        let count = value
+            .as_object()
+            .filter(|obj| obj.len() == 1)
+            .and_then(|obj| obj.get("count"))
+            .and_then(Value::as_u64);
+        count.ok_or("invalid mail index count")
+    }
+
+    async fn get(
         &self,
         token: Token,
         op: &str,
@@ -335,11 +423,7 @@ impl Driver {
         let mut reply = self
             .call(token, op, json!({"id": listed["id"]}), guard)
             .await?;
-        let item = reply.get_mut("item").ok_or("invalid get reply")?.take();
-        if !matches_listed(token, listed, &item) {
-            return Err("get differs from list");
-        }
-        Ok(item)
+        Ok(reply.get_mut("item").ok_or("invalid get reply")?.take())
     }
 }
 
@@ -363,18 +447,6 @@ fn matches_listed(token: Token, listed: &Value, fetched: &Value) -> bool {
             }
         })
     })
-}
-
-fn contains(text: &Value, marker: &str) -> bool {
-    text.as_str().is_some_and(|text| text.contains(marker))
-}
-
-fn marker_result(found: bool, out: &mut impl Write) -> Verdict {
-    if found {
-        line(out, format_args!("marker found"))
-    } else {
-        Err("marker not found")
-    }
 }
 
 fn gate() -> Arc<TerminalArbiter> {
@@ -426,105 +498,7 @@ fn line(out: &mut impl Write, args: std::fmt::Arguments<'_>) -> Verdict {
     writeln!(out, "{args}").map_err(|_| "output failed")
 }
 
-trait MarkerInput {
-    async fn marker(
-        &mut self,
-        prompt: &'static str,
-        err: &mut impl Write,
-    ) -> Verdict<Zeroizing<String>>;
-}
-
-fn read_marker(reader: &mut impl BufRead) -> Verdict<Zeroizing<String>> {
-    let mut line = Zeroizing::new(String::new());
-    reader
-        .read_line(&mut line)
-        .map_err(|_| "marker input failed")?;
-    if !line.ends_with('\n') {
-        return Err("missing marker");
-    }
-    line.pop();
-    if line.ends_with('\r') {
-        line.pop();
-    }
-    if line.trim().is_empty() {
-        return Err("blank marker");
-    }
-    Ok(line)
-}
-
-struct TerminalInput {
-    terminal: File,
-    reader: Arc<Mutex<BufReader<File>>>,
-}
-
-impl TerminalInput {
-    fn new(terminal: File) -> Verdict<Self> {
-        let reader = terminal.try_clone().map_err(|_| "marker input failed")?;
-        Ok(Self {
-            terminal,
-            reader: Arc::new(Mutex::new(BufReader::new(reader))),
-        })
-    }
-}
-
-impl MarkerInput for TerminalInput {
-    async fn marker(
-        &mut self,
-        prompt: &'static str,
-        err: &mut impl Write,
-    ) -> Verdict<Zeroizing<String>> {
-        let mut echo = EchoGuard::hide(&self.terminal)?;
-        line(err, format_args!("{prompt}"))?;
-        err.flush().map_err(|_| "output failed")?;
-        let reader = Arc::clone(&self.reader);
-        let result = tokio::task::spawn_blocking(move || {
-            read_marker(&mut *reader.lock().map_err(|_| "marker input failed")?)
-        })
-        .await;
-        echo.restore()?;
-        result.map_err(|_| "marker input failed")?
-    }
-}
-
-struct EchoGuard<'a> {
-    terminal: &'a File,
-    original: Option<Termios>,
-}
-
-impl<'a> EchoGuard<'a> {
-    fn hide(terminal: &'a File) -> Verdict<Self> {
-        let original = match tcgetattr(terminal.as_fd()) {
-            Ok(settings) => Some(settings),
-            Err(rustix::io::Errno::NOTTY) => None,
-            Err(_) => return Err("cannot read terminal settings"),
-        };
-        if let Some(settings) = &original {
-            let mut hidden = settings.clone();
-            hidden
-                .local_modes
-                .remove(LocalModes::ECHO | LocalModes::ECHONL);
-            tcsetattr(terminal.as_fd(), OptionalActions::Now, &hidden)
-                .map_err(|_| "cannot hide terminal input")?;
-        }
-        Ok(Self { terminal, original })
-    }
-
-    fn restore(&mut self) -> Verdict {
-        if let Some(settings) = &self.original {
-            tcsetattr(self.terminal.as_fd(), OptionalActions::Now, settings)
-                .map_err(|_| "cannot restore terminal echo")?;
-            self.original = None;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for EchoGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.restore();
-    }
-}
-
+#[cfg(target_os = "macos")]
 fn report(result: Verdict, err: &mut impl Write) -> bool {
     if let Err(reason) = result {
         let _ = line(err, format_args!("{reason}"));
@@ -560,11 +534,6 @@ pub fn run() -> std::process::ExitCode {
         return ExitCode::from(2);
     }
     let result = (|| {
-        let mut input = TerminalInput::new(
-            rustix::io::dup(io::stdin())
-                .map_err(|_| "marker input failed")?
-                .into(),
-        )?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "clock unavailable")?
@@ -577,7 +546,7 @@ pub fn run() -> std::process::ExitCode {
         let driver = Driver::new(AbilityPlane::default());
         let mut out = io::stdout().lock();
         let result = runtime.block_on(async {
-            let run = driver.execute(arm, &mut input, &mut out, &mut err, now_ms);
+            let run = driver.execute(arm, &mut out, now_ms);
             let result = if matches!(arm, Arm::Read(_)) {
                 run_read_until_cancelled(run).await
             } else {
@@ -590,13 +559,18 @@ pub fn run() -> std::process::ExitCode {
             }
             result
         });
-        // The echo guard lives in the driver future, not in the blocking stdin
-        // read. After cancellation the guard has already been dropped; don't
-        // delay process exit waiting for the person to enter another line.
         runtime.shutdown_background();
         result
     })();
-    if report(result, &mut err) {
+    let passed = if matches!(arm, Arm::Read(_)) {
+        if result.is_err_and(|reason| reason != "container check failed") {
+            let _ = line(&mut err, format_args!("read: fail"));
+        }
+        result.is_ok()
+    } else {
+        report(result, &mut err)
+    };
+    if passed {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -626,11 +600,7 @@ async fn run_read_until_cancelled(run: impl std::future::Future<Output = Verdict
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::VecDeque,
-        io::{self, Cursor, Read},
-        path::Path,
-    };
+    use std::{collections::VecDeque, io, path::Path, sync::Mutex};
 
     use cerebellum_ability::items::{
         BodyState, Contact, Event, MailMessage, MailSummary, Message, Reminder, TextState,
@@ -646,7 +616,7 @@ mod tests {
 
     const NOW_MS: i64 = 1_800_000_000_000;
     const CONTAINER: &str = "fixture-private-container";
-    const MARKER: &str = "fixture-private-marker";
+    const PRIVATE_TEXT: &str = "fixture-private-text";
     const BOUND: &str = "picked-id";
     const COMMIT: &str = "desk-fixture-commit";
 
@@ -829,31 +799,10 @@ mod tests {
         )
     }
 
-    struct ScriptedInput<'a>(Cursor<&'a [u8]>);
-
-    impl MarkerInput for ScriptedInput<'_> {
-        async fn marker(
-            &mut self,
-            prompt: &'static str,
-            err: &mut impl Write,
-        ) -> Verdict<Zeroizing<String>> {
-            line(err, format_args!("{prompt}"))?;
-            read_marker(&mut self.0)
-        }
-    }
-
-    async fn arm(driver: &Driver, argv: &[&str], input: &str) -> (Verdict, String) {
+    async fn arm(driver: &Driver, argv: &[&str]) -> (Verdict, String) {
         let arm = Arm::parse(&argv.iter().map(OsString::from).collect::<Vec<_>>()).unwrap();
         let mut out = vec![];
-        let result = driver
-            .execute(
-                arm,
-                &mut ScriptedInput(Cursor::new(input.as_bytes())),
-                &mut out,
-                &mut vec![],
-                NOW_MS,
-            )
-            .await;
+        let result = driver.execute(arm, &mut out, NOW_MS).await;
         (result, String::from_utf8(out).unwrap())
     }
 
@@ -865,9 +814,7 @@ mod tests {
         for name in ["choices", "read"] {
             let (driver, fake) = token_driver(token, vec![status_reply([(token, Undecided)])]);
             assert_eq!(
-                arm(&driver, &[name, "calendar"], &format!("{CONTAINER}\n"))
-                    .await
-                    .0,
+                arm(&driver, &[name, "calendar"]).await.0,
                 Err("setup_needed")
             );
             assert_trace(&fake, &[request_status(pim, &[token])]);
@@ -881,7 +828,7 @@ mod tests {
         ];
         let (driver, fake) = token_driver(token, replies);
         assert_eq!(
-            arm(&driver, &["setup", "calendar"], "").await,
+            arm(&driver, &["setup", "calendar"]).await,
             (Ok(()), "choices: 1\n".into())
         );
         assert_trace(
@@ -900,7 +847,7 @@ mod tests {
                 vec![granted(token), choice_reply(token, &[CONTAINER])],
             );
             assert_eq!(
-                arm(&driver, &[name, "calendar"], "").await,
+                arm(&driver, &[name, "calendar"]).await,
                 (Ok(()), "choices: 1\n".into())
             );
             assert_trace(
@@ -941,7 +888,7 @@ mod tests {
     async fn status_and_cleanup_check_use_only_raw_status() {
         use PermissionStatus::*;
         let (driver, fake) = status_driver(Denied, FormatUnrecognized);
-        let (result, out) = arm(&driver, &["status"], "").await;
+        let (result, out) = arm(&driver, &["status"]).await;
         assert_eq!(result, Ok(()));
         assert_eq!(out, "calendar: denied\nreminders: denied\ncontacts: denied\nmessages: format_unrecognized\nmail: format_unrecognized\n");
         assert_status_only(&fake);
@@ -962,7 +909,7 @@ mod tests {
             .chain(cases.map(|fda| (Undecided, fda)))
         {
             let (driver, fake) = status_driver(pim, fda);
-            let (result, _) = arm(&driver, &["cleanup-check"], "").await;
+            let (result, _) = arm(&driver, &["cleanup-check"]).await;
             assert_eq!(
                 result,
                 if pim == Undecided && fda == PermissionMissing {
@@ -994,7 +941,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pim_reads_send_the_exact_scoped_first_page_and_first_get() {
+    async fn pim_reads_send_the_exact_scoped_first_page_and_at_most_five_gets() {
         let cases = [
             (
                 Token::Calendar,
@@ -1034,25 +981,32 @@ mod tests {
             ),
         ];
         for (token, key, list, get, args, item) in cases {
-            let mut other = item.clone();
-            other["id"] = json!("second");
-            let mut replies = read_replies(token, vec![item.clone(), other]);
-            replies.extend([granted(token), response(json!({"item":item}))]);
+            let items: Vec<_> = (0..6)
+                .map(|i| {
+                    let mut item = item.clone();
+                    item["id"] = json!(format!("fixture-item-{i}"));
+                    item
+                })
+                .collect();
+            let mut replies = read_replies(token, items.clone());
+            for item in &items[..5] {
+                replies.extend([granted(token), response(json!({"item":item}))]);
+            }
             let (driver, fake) = token_driver(token, replies);
             assert_eq!(
-                arm(
-                    &driver,
-                    &["read", short_name(token)],
-                    &format!("{CONTAINER}\n")
+                arm(&driver, &["read", short_name(token)]).await,
+                (
+                    Ok(()),
+                    "containers: 1\ncontainer 1: listed=6 more=0 matched=5 pass\n".into()
                 )
-                .await,
-                (Ok(()), "items: 2\nget matches\n".into())
             );
             let mut expected = read_trace(token, key, list, args);
-            expected.extend([
-                request_status(unit(token), &[token]),
-                request_call(token, get, json!({"id":"first"}), key),
-            ]);
+            for item in &items[..5] {
+                expected.extend([
+                    request_status(unit(token), &[token]),
+                    request_call(token, get, json!({"id":item["id"]}), key),
+                ]);
+            }
             assert_trace(&fake, &expected);
 
             assert_eq!(
@@ -1079,7 +1033,7 @@ mod tests {
             id: "message-id".into(),
             conversation: BOUND.into(),
             text_state: TextState::Ok,
-            text: Some(format!("leading {MARKER} trailing")),
+            text: Some(format!("leading {PRIVATE_TEXT} trailing")),
             ..Message::default()
         })
     }
@@ -1087,20 +1041,22 @@ mod tests {
     #[tokio::test]
     async fn messages_checks_listed_text_without_a_get() {
         let token = Token::Messages;
-        for (marker, expect) in [
-            (MARKER, Ok(())),
-            ("not-in-the-list", Err("marker not found")),
+        for (items, expect, output) in [
+            (
+                vec![message()],
+                Ok(()),
+                "container 1: listed=1 more=0 text=1 pass",
+            ),
+            (
+                vec![],
+                Err("container check failed"),
+                "container 1: listed=0 more=0 text=0 fail",
+            ),
         ] {
-            let (driver, fake) = token_driver(token, read_replies(token, vec![message()]));
+            let (driver, fake) = token_driver(token, read_replies(token, items));
             assert_eq!(
-                arm(
-                    &driver,
-                    &["read", "messages"],
-                    &format!("{CONTAINER}\n{marker}\n")
-                )
-                .await
-                .0,
-                expect
+                arm(&driver, &["read", "messages"]).await,
+                (expect, format!("containers: 1\n{output}\n"))
             );
             assert_trace(
                 &fake,
@@ -1144,15 +1100,18 @@ mod tests {
         let token = Token::Mail;
         let mut fetched = mail(
             "second",
-            Some(format!("{MARKER}{}", "x".repeat(256 * 1024))),
+            Some(format!("{PRIVATE_TEXT}{}", "x".repeat(256 * 1024))),
         );
-        for (marker, mismatch, expect) in [
-            (MARKER, false, Ok(())),
-            ("not-in-the-body", false, Err("marker not found")),
-            (MARKER, true, Err("get differs from list")),
+        for (mismatch, expect, output) in [
+            (false, Ok(()), "matched=2 bodies=1 index=3 index_ok=1 pass"),
+            (
+                true,
+                Err("container check failed"),
+                "matched=1 bodies=1 index=3 index_ok=1 fail",
+            ),
         ] {
             if mismatch {
-                fetched["subject"] = json!("changed despite matching id and marker");
+                fetched["subject"] = json!("changed despite matching id");
             }
             let mut replies = read_replies(token, vec![summary("first"), summary("second")]);
             replies.extend([
@@ -1160,17 +1119,15 @@ mod tests {
                 response(json!({"item":mail("first", None)})),
                 granted(token),
                 response(json!({"item":fetched})),
+                response(json!({"count":3})),
             ]);
             let (driver, fake) = token_driver(token, replies);
             assert_eq!(
-                arm(
-                    &driver,
-                    &["read", "mail"],
-                    &format!("{CONTAINER}\n{marker}\n")
+                arm(&driver, &["read", "mail"]).await,
+                (
+                    expect,
+                    format!("containers: 1\ncontainer 1: listed=2 more=0 {output}\n")
                 )
-                .await
-                .0,
-                expect
             );
             let mut expected = read_trace(
                 token,
@@ -1184,221 +1141,55 @@ mod tests {
                     request_call(token, "messages.get", json!({"id":id}), "mailbox"),
                 ]);
             }
+            expected.push(request_call(token, MAIL_COUNT_OP, json!({}), "mailbox"));
             assert_trace(&fake, &expected);
         }
     }
 
     #[tokio::test]
-    async fn read_requires_exactly_one_container_and_a_nonempty_first_page() {
+    async fn read_continues_after_a_failed_container_with_a_fresh_single_container_scope() {
         let token = Token::Messages;
-        for (labels, expect) in [
-            (vec!["other"], "no matching container"),
-            (vec![CONTAINER, CONTAINER], "multiple matching containers"),
-        ] {
-            let (driver, fake) =
-                token_driver(token, vec![granted(token), choice_reply(token, &labels)]);
-            assert_eq!(
-                arm(&driver, &["read", "messages"], &format!("{CONTAINER}\n"))
-                    .await
-                    .0,
-                Err(expect)
-            );
-            assert_trace(
-                &fake,
-                &[
-                    request_status(unit(token), &[token]),
-                    request_choices(token, "conversation"),
-                ],
-            );
-            assert!(driver.grants.rows_for_agent(PROBE_ID).unwrap().is_empty());
-        }
-        let (driver, fake) = token_driver(token, read_replies(token, vec![]));
+        let next = "picked-id-1";
+        let mut no_text = message();
+        no_text["text"] = Value::Null;
+        no_text["text_state"] = json!("absent");
+        let mut with_text = message();
+        with_text["conversation"] = json!(next);
+        let replies = vec![
+            granted(token),
+            choice_reply(token, &[CONTAINER, CONTAINER]),
+            granted(token),
+            response(json!({"items":[no_text]})),
+            granted(token),
+            response(json!({"items":[with_text]})),
+        ];
+        let (driver, fake) = token_driver(token, replies);
         assert_eq!(
-            arm(&driver, &["read", "messages"], &format!("{CONTAINER}\n"))
-                .await
-                .0,
-            Err("no items")
+            arm(&driver, &["read", "messages"]).await,
+            (Err("container check failed"), "containers: 2\ncontainer 1: listed=1 more=0 text=0 fail\ncontainer 2: listed=1 more=0 text=1 pass\n".into())
         );
-        assert_trace(
-            &fake,
-            &read_trace(
-                token,
-                "conversation",
-                "messages.list",
-                json!({"conversation":BOUND, "limit":100}),
+        let mut expected = read_trace(
+            token,
+            "conversation",
+            "messages.list",
+            json!({"conversation":BOUND, "limit":100}),
+        );
+        expected.extend([
+            request_status(unit(token), &[token]),
+            (
+                unit(token),
+                json!({"method":"call", "token":token, "op":"messages.list",
+                "args":{"conversation":next, "limit":100}, "scope":{"conversation":[next]}}),
             ),
+        ]);
+        assert_trace(&fake, &expected);
+        let rows = driver.grants.rows_for_agent(PROBE_ID).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].picks.stores,
+            [(token.as_str().into(), vec![next.into()])].into()
         );
-    }
-
-    #[tokio::test]
-    async fn both_marker_steps_reject_blank_whitespace_and_eof() {
-        for (input, reason) in [
-            ("\n", "blank marker"),
-            (" \t\r\n", "blank marker"),
-            ("", "missing marker"),
-            ("partial", "missing marker"),
-        ] {
-            for (token, key, item) in [
-                (Token::Messages, "conversation", message()),
-                (Token::Mail, "mailbox", summary("first")),
-            ] {
-                let (driver, fake) = token_driver(token, vec![]);
-                let argv = ["read", short_name(token)];
-                assert_eq!(arm(&driver, &argv, input).await.0, Err(reason));
-                assert_trace(&fake, &[]);
-
-                let (driver, fake) = token_driver(token, read_replies(token, vec![item]));
-                assert_eq!(
-                    arm(&driver, &argv, &format!("{CONTAINER}\n{input}"))
-                        .await
-                        .0,
-                    Err(reason)
-                );
-                assert_trace(
-                    &fake,
-                    &read_trace(token, key, "messages.list", json!({key:BOUND, "limit":100})),
-                );
-            }
-        }
-    }
-
-    fn pty() -> (File, File, Termios) {
-        use rustix::{
-            fs::{self, Mode, OFlags},
-            pty::{self, OpenptFlags},
-        };
-
-        let master = pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-        pty::grantpt(&master).unwrap();
-        pty::unlockpt(&master).unwrap();
-        let name = pty::ptsname(&master, Vec::new()).unwrap();
-        let slave = fs::open(
-            name.as_c_str(),
-            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .unwrap();
-        let mut settings = tcgetattr(&slave).unwrap();
-        settings
-            .local_modes
-            .insert(LocalModes::ECHO | LocalModes::ICANON);
-        tcsetattr(&slave, OptionalActions::Now, &settings).unwrap();
-        fs::fcntl_setfl(
-            &master,
-            fs::fcntl_getfl(&master).unwrap() | OFlags::NONBLOCK,
-        )
-        .unwrap();
-        (master.into(), slave.into(), settings)
-    }
-
-    struct Transcript<'a> {
-        terminal: &'a File,
-        master: File,
-        inputs: VecDeque<Vec<u8>>,
-        stderr: Vec<u8>,
-    }
-
-    impl Write for Transcript<'_> {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            Write::write(&mut self.stderr, data)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            let settings = tcgetattr(self.terminal).unwrap();
-            assert!(!settings
-                .local_modes
-                .intersects(LocalModes::ECHO | LocalModes::ECHONL));
-            self.master.write_all(&self.inputs.pop_front().unwrap())
-        }
-    }
-
-    #[tokio::test]
-    async fn successful_and_failed_reads_do_not_echo_markers_and_restore_terminal() {
-        let token = Token::Messages;
-        for success in [true, false] {
-            let (master, slave, settings) = pty();
-            let (driver, fake) = token_driver(token, read_replies(token, vec![message()]));
-            let argv = ["read", "messages"].map(OsString::from);
-            let mut input = TerminalInput::new(slave.try_clone().unwrap()).unwrap();
-            let mut marker_line = MARKER.as_bytes().to_vec();
-            if !success {
-                marker_line.push(0xff);
-            }
-            marker_line.push(b'\n');
-            let mut stderr = Transcript {
-                terminal: &slave,
-                master,
-                inputs: [format!("{CONTAINER}\n").into_bytes(), marker_line].into(),
-                stderr: vec![],
-            };
-            let mut stdout = vec![];
-            let result = driver
-                .execute(
-                    Arm::parse(&argv).unwrap(),
-                    &mut input,
-                    &mut stdout,
-                    &mut stderr,
-                    NOW_MS,
-                )
-                .await;
-            assert_eq!(
-                result,
-                if success {
-                    Ok(())
-                } else {
-                    Err("marker input failed")
-                }
-            );
-            assert_eq!(report(result, &mut stderr), success);
-            assert_trace(
-                &fake,
-                &read_trace(
-                    token,
-                    "conversation",
-                    "messages.list",
-                    json!({"conversation":BOUND, "limit":100}),
-                ),
-            );
-            assert!(stderr.inputs.is_empty());
-            assert_eq!(tcgetattr(&slave).unwrap().local_modes, settings.local_modes);
-            let streams = [
-                String::from_utf8(stdout).unwrap(),
-                String::from_utf8(stderr.stderr).unwrap(),
-                format!("{argv:?}"),
-            ];
-            for secret in [CONTAINER, MARKER] {
-                assert!(!streams.iter().any(|stream| stream.contains(secret)));
-                assert!(matches!(
-                    Arm::parse(&[argv[0].clone(), argv[1].clone(), secret.into()]),
-                    Err(USAGE)
-                ));
-            }
-            assert_eq!(
-                stderr.master.read(&mut [0; 128]).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_pending_marker_read_restores_terminal_echo() {
-        let (mut master, slave, settings) = pty();
-        let mut input = TerminalInput::new(slave.try_clone().unwrap()).unwrap();
-        {
-            let mut err = vec![];
-            let pending = input.marker("Enter marker:", &mut err);
-            tokio::pin!(pending);
-            tokio::select! {
-                biased;
-                _ = &mut pending => panic!("the terminal has not supplied a line"),
-                _ = std::future::ready(()) => {}
-            }
-            assert!(!tcgetattr(&slave)
-                .unwrap()
-                .local_modes
-                .contains(LocalModes::ECHO));
-        }
-        assert_eq!(tcgetattr(&slave).unwrap().local_modes, settings.local_modes);
-        // Release the blocking reader before the test runtime shuts down.
-        master.write_all(b"\n").unwrap();
+        let argv = ["read", "messages", CONTAINER].map(OsString::from);
+        assert!(matches!(Arm::parse(&argv), Err(USAGE)));
     }
 }

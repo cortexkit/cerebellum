@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{row, GrantRow, Rows, StoreError};
 
-pub const ABILITY_GRANT_STORE_FORMAT: DurableFormat = DurableFormat::new("ability-grants", 1);
+pub(crate) const ABILITY_GRANTS_FORMAT: DurableFormat = DurableFormat::new("ability-grants", 1);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,10 +64,14 @@ impl Filesystem {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Rows::new()),
             Err(error) => return Err(StoreError::Read(error)),
         };
-        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+        Self::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Rows, StoreError> {
+        let mut decoder = serde_json::Deserializer::from_slice(bytes);
         let document: Document = row::object(&mut decoder).map_err(StoreError::Malformed)?;
         decoder.end().map_err(StoreError::Malformed)?;
-        if document.format != ABILITY_GRANT_STORE_FORMAT.version {
+        if document.format != ABILITY_GRANTS_FORMAT.version {
             return Err(StoreError::UnsupportedFormat(document.format));
         }
         let mut rows = Rows::new();
@@ -79,9 +83,14 @@ impl Filesystem {
         Ok(rows)
     }
 
+    #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+    pub(super) fn validate_snapshot(bytes: &[u8]) -> Result<(), StoreError> {
+        Self::decode(bytes).map(drop)
+    }
+
     pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(&DocumentRef {
-            format: ABILITY_GRANT_STORE_FORMAT.version,
+            format: ABILITY_GRANTS_FORMAT.version,
             rows: rows.values().collect(),
         })
         .map_err(|error| StoreError::Write(io::Error::other(error)))?;
@@ -89,7 +98,7 @@ impl Filesystem {
         // rows with app_commands. Keep legacy-only writes readable by it.
         if rows.values().any(|row| !row.reach.app_commands.is_empty()) {
             self.floor
-                .raise(ABILITY_GRANT_STORE_FORMAT)
+                .raise(ABILITY_GRANTS_FORMAT)
                 .map_err(|error| StoreError::Write(io::Error::other(error)))?;
         }
         self.replace(&bytes).map_err(StoreError::Write)

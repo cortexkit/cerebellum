@@ -487,6 +487,67 @@ async fn a_result_that_arrives_at_expiry_is_not_sent_or_used_as_the_next_reply()
 }
 
 #[tokio::test]
+async fn refused_helper_rechecks_eof_after_a_missed_close_notification() {
+    // The host sends one request, gets the refusal and closes its write half.
+    // A read already in progress can time out before the next read sees EOF.
+    struct MissedClose {
+        timeline: Timeline,
+        timeout: io::ErrorKind,
+        reads: usize,
+    }
+    impl Transport for MissedClose {
+        fn read(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+            self.reads += 1;
+            match self.reads {
+                1 => self.timeline.read(buf, deadline),
+                2 => {
+                    let mut script = self.timeline.0.borrow_mut();
+                    script.elapsed = deadline - script.origin;
+                    Err(self.timeout.into())
+                }
+                3 => self.timeline.read(buf, deadline),
+                _ => panic!("a refused helper read again after EOF"),
+            }
+        }
+
+        fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.timeline.write_all(bytes)
+        }
+    }
+
+    for timeout in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+        let timeline = Timeline::new(
+            vec![
+                (Duration::ZERO, frame(&SETUP).await),
+                (Duration::ZERO, vec![]),
+            ],
+            vec![],
+        );
+        Server::new(
+            MissedClose {
+                timeline: timeline.clone(),
+                timeout,
+                reads: 0,
+            },
+            timeline.clone(),
+            "test-build".into(),
+            || -> TestStore { panic!("a rejected request reached the store") },
+            || Some(7),
+            |_, _| false,
+        )
+        .serve();
+        assert!(timeline.0.borrow().reads.is_empty(), "EOF was never read");
+        assert_eq!(timeline.elapsed(), Duration::from_secs(1));
+        let replies = timeline.replies().await;
+        assert_eq!(replies.len(), 2);
+        assert_eq!(
+            replies[1].1,
+            json!({"type":"error","code":"helper_unverified"})
+        );
+    }
+}
+
+#[tokio::test]
 async fn verification_failure_sends_one_error_and_discards_even_malformed_input() {
     let tail = Duration::from_secs(3);
     for (self_verified, eof) in [(false, true), (true, false)] {

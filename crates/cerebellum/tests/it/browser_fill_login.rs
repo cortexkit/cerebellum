@@ -2804,14 +2804,24 @@ async fn browser_use_fill_login_refuses_the_persons_browser() {
         .await
         .unwrap();
         let reply = rx.recv().await.unwrap();
-        assert_eq!(reply.header.ty, FrameType::Error);
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        let expected = if cfg!(windows_agent_browser_reviewed) {
-            "user_browser_not_supported"
+        let bridge_reviewed = cerebellum_bridge_protocol::classify_bridge_gate(
+            option_env!("CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION"),
+            option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"),
+        )
+        .is_some();
+        if !cfg!(windows_agent_browser_reviewed) {
+            assert_eq!(reply.header.ty, FrameType::Error, "{body}");
+            assert_eq!(body["code"], "tool_disabled", "{body}");
+        } else if !bridge_reviewed {
+            assert_eq!(reply.header.ty, FrameType::Error, "{body}");
+            assert_eq!(body["code"], "user_browser_not_supported", "{body}");
         } else {
-            "tool_disabled"
-        };
-        assert_eq!(body["code"], expected, "{body}");
+            assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+            assert_eq!(body["outcome"], "invalid_request", "{body}");
+            assert_eq!(body["detail"]["field"], "browser", "{body}");
+            assert_eq!(reason_code(&body), "own_browser_only", "{body}");
+        }
     }
     #[cfg(not(windows))]
     {

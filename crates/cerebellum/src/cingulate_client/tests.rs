@@ -328,7 +328,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
 const USER_BROWSER_SITE_DEADLINE: Duration = crate::user_browser::CONSENT_DEADLINE;
 
 fn request_for(kind: CardKind, body: &Value, deadline: Duration) -> CardRequest {
-    consent_request(kind, body, deadline, Some(GOLDEN_CALL_KEY), None, None)
+    consent_request(kind, body, deadline, Some(GOLDEN_CALL_KEY), None)
         .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"))
 }
 
@@ -369,7 +369,7 @@ fn as_the_reverse_lane_sent_it(body: &Value, deadline: Duration) -> Value {
 
 /// The keys Cingulate accepts in a `consent.request` and in an option. It
 /// refuses any other, so a card carrying one would be shown to nobody.
-const REQUEST_KEYS: [&str; 23] = [
+const REQUEST_KEYS: [&str; 22] = [
     "kind",
     "title",
     "prompt",
@@ -388,7 +388,6 @@ const REQUEST_KEYS: [&str; 23] = [
     "facts",
     "preview",
     "binding",
-    "at_console",
     "session_ref",
     "parent_session_ref",
     "requester_ref",
@@ -427,7 +426,7 @@ fn every_generic_card_kind_shows_the_phone_what_it_showed_before() {
         assert_eq!(params["requester_ref"], GOLDEN_CALL_KEY, "{name}");
         assert!(
             params.get("at_console").is_none(),
-            "{name}: at_console is not set yet"
+            "{name}: at_console must not be sent"
         );
 
         let mut before = as_the_reverse_lane_sent_it(&body, deadline);
@@ -579,26 +578,17 @@ fn every_legacy_card_kind_matches_its_golden() {
     assert_eq!(std::fs::read_to_string(&sums_path).unwrap(), sums);
 }
 
-/// Takeover cards keep `at_console` off for now (no console answering
-/// surface, no machine id source), but the mapping carries it when given.
 #[test]
-fn at_console_is_carried_only_when_given() {
-    let (_, _, body, deadline) = todays_cards()
+fn generic_body_rejects_at_console_even_when_null() {
+    let (_, _, mut body, deadline) = todays_cards()
         .into_iter()
         .find(|(kind, ..)| *kind == CardKind::Takeover)
         .unwrap();
-    let with = consent_request(
-        CardKind::Takeover,
-        &body,
-        deadline,
-        None,
-        None,
-        Some("mac-1"),
-    )
-    .unwrap();
-    assert_eq!(with.params["at_console"], "mac-1");
-    let without = consent_request(CardKind::Takeover, &body, deadline, None, None, None).unwrap();
-    assert!(without.params.get("at_console").is_none());
+    assert!(consent_request(CardKind::Takeover, &body, deadline, None, None).is_ok());
+    for value in [Value::Null, Value::from("mac-1")] {
+        body["params"]["at_console"] = value;
+        assert!(consent_request(CardKind::Takeover, &body, deadline, None, None).is_err());
+    }
 }
 
 /// A call key that Cingulate would refuse as `requester_ref` is left off:
@@ -606,15 +596,8 @@ fn at_console_is_carried_only_when_given() {
 #[test]
 fn an_unfit_call_key_is_left_off_the_card() {
     let (kind, _, body, deadline) = todays_cards().remove(0);
-    let request = consent_request(
-        kind,
-        &body,
-        deadline,
-        Some("bad\nkey"),
-        Some("dedup-1"),
-        None,
-    )
-    .unwrap();
+    let request =
+        consent_request(kind, &body, deadline, Some("bad\nkey"), Some("dedup-1")).unwrap();
     assert!(request.params.get("requester_ref").is_none());
     assert_eq!(request.params["dedup_key"], "dedup-1");
 }
@@ -661,7 +644,6 @@ fn vector_card(kind: CardKind) -> CardRequest {
         &body,
         Duration::from_secs(60),
         Some("tool-call-42"),
-        None,
         None,
     )
     .unwrap()

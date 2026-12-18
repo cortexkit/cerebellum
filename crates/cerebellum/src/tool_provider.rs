@@ -785,7 +785,7 @@ mod tests {
                 let bytes = serde_json::to_vec(&json!({"name":definition.name,"description":definition.description,"input_schema":definition.input_schema})).unwrap();
                 let frozen = match definition.name.as_str() {
                     "browser_use" => {
-                        "60051896ce111416fe0d041cc765413ad83c4f24a322cc5b2f3fca274c5740bf"
+                        "f8d58149b4715807c5d93d7657382d95486fa932c70c8385af4e4d81f5fe2340"
                     }
                     "computer_use" if !pointer_fronting => {
                         "76491f4fde457660f1697f85a3eddc3df244b6008c3ed0751afb2dad8da28b11"

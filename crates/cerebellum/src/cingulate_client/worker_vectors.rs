@@ -51,7 +51,6 @@ async fn worker_request_and_read_use_the_served_vectors() {
         Duration::from_secs(60),
         None,
         None,
-        None,
     )
     .unwrap();
     let id = session.raise(card, "app").await.unwrap();
@@ -90,7 +89,6 @@ async fn worker_head_refusal_vectors_have_typed_endings() {
             CardKind::AppControl,
             &vector("worker-consent-request.json"),
             Duration::from_secs(60),
-            None,
             None,
             None,
         )

@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) mod ability_access;
+pub(crate) mod browser_detect;
 pub(crate) mod email;
 pub(crate) mod operator_confirmation;
 
@@ -12,6 +13,7 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || permissions::is_operation(name)
         || ability_access::is_operation(name)
         || email::is_operation(name)
+        || name == management::DETECT_BROWSER
         || matches!(
             name,
             management::OPEN_TARGET
@@ -299,7 +301,7 @@ pub(super) async fn handle_management_request_observed(
     if email::is_operation(method) {
         return Box::pin(email::handle(&frame, writer, facts, planes, method, object)).await;
     }
-    if ability_access::is_phone(facts.principal.as_ref()) {
+    if ability_access::is_paired_device(facts) {
         return send_route_error(
             writer,
             ver,
@@ -309,6 +311,12 @@ pub(super) async fn handle_management_request_observed(
             "principal_denied",
             "a federated phone route may call only ability access operations",
         )
+        .await;
+    }
+    if method == management::DETECT_BROWSER {
+        return Box::pin(browser_detect::handle(
+            &frame, writer, facts, planes, object,
+        ))
         .await;
     }
     if permissions::is_operation(method) {
@@ -1169,7 +1177,7 @@ pub(super) async fn handle_management_request_observed(
         }
         .await;
         match raised {
-            Ok((ask_id, _)) => reply["ask_id"] = json!(ask_id),
+            Ok((ask_id, _)) => question.note_pending(&ask_id, &mut reply),
             Err(ending) => {
                 browser_consent::settle_failed(&planes.management, settlement, &question, &ending);
                 browser_consent::unavailable(
@@ -1899,38 +1907,13 @@ async fn handle_image_resolve(
         frame.header.epoch,
         frame.header.corr,
     );
-    let params = request.get("params").and_then(Value::as_object);
-    let parsed = (|| {
-        let params = params.ok_or(("params", "wrong_type"))?;
-        // Largest frame first, so a query naming an unusual key is refused for
-        // that key rather than for whichever key happened to come first.
-        if let Some(field) = params
-            .keys()
-            .filter(|field| !matches!(field.as_str(), "handle" | "scope_ref" | "parent_scope_ref"))
-            .max()
-        {
-            return Err((field.as_str(), "unknown_field"));
-        }
-        let text = |field: &'static str| match params.get(field) {
-            Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.as_str())),
-            Some(Value::String(_)) => Err((field, "empty_value")),
-            Some(_) => Err((field, "wrong_type")),
-            None => Ok(None),
-        };
-        let handle = text("handle")?.ok_or(("handle", "missing_field"))?;
-        let scope = text("scope_ref")?.ok_or(("scope_ref", "missing_field"))?;
-        let parent = text("parent_scope_ref")?;
-        Ok((handle, scope, parent))
-    })();
-    let (handle, scope, parent) = match parsed {
+    let (scopes, handle) = match broker_scopes::Requested::image(request) {
         Ok(parsed) => parsed,
         Err((field, reason)) => {
-            return send_invalid_request_response(writer, ver, channel, epoch, corr, field, reason)
+            return send_invalid_request_response(writer, ver, channel, epoch, corr, &field, reason)
                 .await
         }
     };
-    let scopes = private_content::scope_union(planes, scope, parent);
-    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let resolved = planes
         .image_handles
         .resolve_live(

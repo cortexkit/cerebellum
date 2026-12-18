@@ -113,6 +113,11 @@ release_build() {
     elif program_files_x86=$(command cygpath -w -F 0x2a 2>/dev/null) && [[ -n $program_files_x86 ]]; then
       release_env+=("ProgramFiles(x86)=$program_files_x86")
     fi
+    # Git Bash can recreate MSYSTEM even after env -i. Drop that shell marker
+    # only in this clean child. The release script still rejects it on direct entry.
+    command env -i "${release_env[@]}" bash --noprofile --norc -c \
+      "unset MSYSTEM || exit 1; source \"\$0\" \"\$@\"" "$script" "$@"
+    return
   fi
   command env -i "${release_env[@]}" bash --noprofile --norc "$script" "$@"
 }

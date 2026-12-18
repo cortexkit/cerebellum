@@ -1,6 +1,8 @@
 //! Flow admission and consent over real daemon routes to the supervised binary.
 #![cfg(unix)]
 
+#[path = "support/basal_flow_scope.rs"]
+mod basal_flow_scope;
 #[path = "support/flow_revoke_bus.rs"]
 mod flow_revoke_bus;
 #[path = "it/support/hang_guard.rs"]
@@ -10,6 +12,7 @@ mod managed_settings;
 mod support;
 use hang_guard::HANG_GUARD;
 
+use cerebellum_core::config::DEFAULT_QUEUE_AGE_STALE_MS;
 use cortexkit_test_support::fenced_subc_env_dir;
 use serde_json::{json, Value};
 use std::{
@@ -20,7 +23,9 @@ use std::{
 };
 use subc_control::{CatalogState, ClientControlRequest, ClientControlResponse, ConsumerIdentity};
 use subc_protocol::scope::{ScopeAttributes, ScopeCarrier, ScopeKind, ScopeRecord, ScopeSelector};
-use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlResponseToModule};
+use subc_protocol::session::{
+    HealthStatus, ModuleControlRequestFromModule, ModuleControlResponseToModule,
+};
 use subc_protocol::{
     BindIdentity, Frame, FrameType, ModuleHelloBody, Principal, RouteTarget, PROTOCOL_VERSION,
 };
@@ -34,6 +39,9 @@ use tokio::{
 const OWNER: &str = "prefrontal";
 const AGENT: &str = "flow-live-agent";
 const STARTUP: Duration = HANG_GUARD;
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const APPLIED_QUEUE_AGE_THRESHOLD_SECS: u64 = 37;
+const SETTINGS_PENDING: &str = "settings_view_missing; check `ck config status`.";
 
 async fn connect(connection: &subc_transport::ConnectionInfo) -> TcpStream {
     let endpoint = connection.endpoints.first().unwrap();
@@ -75,6 +83,90 @@ async fn client_request(stream: &mut TcpStream, corr: u64, request: ClientContro
         );
         if reply.header.channel == 0 && reply.header.corr == corr {
             return reply;
+        }
+    }
+}
+
+fn control_response(frame: Frame) -> Result<ClientControlResponse, String> {
+    if frame.header.ty != FrameType::Response {
+        return Err(format!(
+            "expected a control response, got {:?}: {}",
+            frame.header.ty,
+            String::from_utf8_lossy(&frame.body)
+        ));
+    }
+    serde_json::from_slice(&frame.body)
+        .map_err(|error| format!("invalid control response: {error}"))
+}
+
+async fn wait_for_route_readiness(
+    mut request: impl AsyncFnMut(ClientControlRequest) -> Frame,
+) -> Result<Vec<String>, String> {
+    let tools = loop {
+        let frame = request(ClientControlRequest::CatalogList {
+            module_id: Some("cerebellum".into()),
+        })
+        .await;
+        let response = control_response(frame)?;
+        let ClientControlResponse::CatalogList { modules, .. } = response else {
+            return Err(format!("expected a catalog list, got {response:?}"));
+        };
+        if let Some(entry) = modules.iter().find(|entry| {
+            entry.module_id == "cerebellum"
+                && entry.state == Some(CatalogState::Running)
+                && entry.ready
+        }) {
+            break entry
+                .roles
+                .iter()
+                .flat_map(|role| match role {
+                    subc_protocol::manifest::ProviderRole::ToolProvider { tools, .. } => tools
+                        .iter()
+                        .map(|tool| tool.name.clone())
+                        .collect::<Vec<_>>(),
+                    _ => vec![],
+                })
+                .filter(|name| name.starts_with("computer."))
+                .collect();
+        }
+        sleep(STARTUP_POLL_INTERVAL).await;
+    };
+
+    // A registered module can still be applying managed settings. Its health
+    // reports the fixture's queue-age threshold only after applying it.
+    loop {
+        let frame = request(ClientControlRequest::SupervisorHealthProbe {
+            module_id: "cerebellum".into(),
+        })
+        .await;
+        let response = control_response(frame)?;
+        let ClientControlResponse::SupervisorHealthProbe {
+            module_id,
+            status,
+            detail,
+            metrics,
+            ..
+        } = response
+        else {
+            return Err(format!(
+                "expected a health probe response, got {response:?}"
+            ));
+        };
+        let threshold = metrics.and_then(|m| m["queueAgeThresholdSecs"].as_u64());
+        match (module_id.as_str(), status, detail.as_deref(), threshold) {
+            ("cerebellum", HealthStatus::Ok, None, Some(APPLIED_QUEUE_AGE_THRESHOLD_SECS)) => {
+                return Ok(tools);
+            }
+            ("cerebellum", HealthStatus::Degraded, Some(SETTINGS_PENDING), Some(secs))
+                if secs == DEFAULT_QUEUE_AGE_STALE_MS / 1_000 =>
+            {
+                sleep(STARTUP_POLL_INTERVAL).await;
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected health from {module_id}: {status:?}, detail={detail:?}, queueAgeThresholdSecs={threshold:?}"
+                ));
+            }
         }
     }
 }
@@ -197,17 +289,7 @@ impl Owner {
         Self { writer, answers }
     }
 
-    async fn sync(&mut self, carrier: &str) {
-        let record = ScopeRecord::new("flow-live", 1, ScopeKind::Head)
-            .with_carriers(vec![
-                ScopeCarrier::new(reserved(carrier)).with_targets(Some(vec!["cerebellum".into()]))
-            ])
-            .with_attributes(
-                ScopeAttributes::new()
-                    .with_agent_id(Some(AGENT.into()))
-                    .with_delegates(true)
-                    .with_flow_id(Some("flow-live-1".into())),
-            );
+    async fn sync(&mut self, record: ScopeRecord) {
         let frame = Frame::build(
             FrameType::Request,
             cerebellum::control_flags(),
@@ -261,8 +343,9 @@ struct Fixture {
     daemon: tokio::task::JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>,
     connection: subc_transport::ConnectionInfo,
     nonce: String,
+    scope: ScopeSelector,
     _owner: Owner,
-    _carrier: Owner,
+    _carrier: Option<Owner>,
     _bus: Option<(Owner, flow_revoke_bus::EmptyRevokes)>,
 }
 
@@ -274,23 +357,43 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn start(directory: PathBuf, carrier: &str, standing: bool) -> Self {
+        let record = ScopeRecord::new("flow-live", 1, ScopeKind::Head)
+            .with_carriers(vec![
+                ScopeCarrier::new(reserved(carrier)).with_targets(Some(vec!["cerebellum".into()]))
+            ])
+            .with_attributes(
+                ScopeAttributes::new()
+                    .with_agent_id(Some(AGENT.into()))
+                    .with_delegates(true)
+                    .with_flow_id(Some("flow-live-1".into())),
+            );
+        Self::start_with_scope(directory, OWNER, carrier, standing, record, false).await
+    }
+
+    async fn start_with_scope(
+        directory: PathBuf,
+        scope_owner: &str,
+        carrier: &str,
+        standing: bool,
+        record: ScopeRecord,
+        narrow_flow_authority: bool,
+    ) -> Self {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let module_env = support::fenced_module_env(&directory);
         let data = fenced_subc_env_dir(&directory, "XDG_DATA_HOME");
         let config = fenced_subc_env_dir(&directory, "XDG_CONFIG_HOME");
         let run = data.join("cortexkit/run");
-        let browser_marker = directory.join("browser-launched");
-        // An invalid executable is intentional: even the standing-grant control
-        // must never start the operator's Chrome or open a real browser profile.
+        // The standing grant reaches the launch check. Off keeps this fixture
+        // independent of whether the machine running it has Chrome installed.
         fs::create_dir_all(config.join("cortexkit")).unwrap();
         fs::write(
             config.join("cortexkit/cerebellum.jsonc"),
             serde_json::to_vec(&json!({"browser": {
-                "executable_path": browser_marker, "expected_identity":"test.browser",
+                "mode":"off",
                 "launch_handshake_deadline_ms":1000, "termination_grace_period_ms":200,
                 "browser_idle_timeout_ms":60000, "browser_exit_observation_deadline_ms":1000,
                 "navigation_settle_deadline_ms":1000
-            }}))
+            }, "health": {"queue_age_stale_ms": APPLIED_QUEUE_AGE_THRESHOLD_SECS * 1_000}}))
             .unwrap(),
         )
         .unwrap();
@@ -302,8 +405,9 @@ impl Fixture {
         } else {
             None
         };
-        for id in [OWNER, carrier]
+        for id in [scope_owner]
             .into_iter()
+            .chain((carrier != scope_owner).then_some(carrier))
             .chain(bus.iter().map(|_| "ckbus"))
         {
             let mut helper_env = module_env.clone();
@@ -336,7 +440,16 @@ impl Fixture {
             .with_terminal_journal_path(run.join("terminals.jsonl"))
             .with_live_children_record(run.join("live-children.json"))
             .with_machine_id_path(data.join("cortexkit/machine-id"))
-            .with_scope_authority_owners(vec![OWNER.into()])
+            .with_scope_authority_owners(if narrow_flow_authority {
+                vec![]
+            } else {
+                vec![scope_owner.into()]
+            })
+            .with_flow_scope_authority_owners(if narrow_flow_authority {
+                vec![scope_owner.into()]
+            } else {
+                vec![]
+            })
             .with_config_store_root(data.join("cortexkit/config-store"))
             .unwrap();
         // Seed consent before the supervised module can read its grant store.
@@ -376,7 +489,7 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let owner_nonce = read_nonce(&directory, OWNER).await;
+        let owner_nonce = read_nonce(&directory, scope_owner).await;
         let nonce = read_nonce(&directory, carrier).await;
         let bus = if let Some(bus) = bus {
             let nonce = read_nonce(&directory, "ckbus").await;
@@ -385,53 +498,29 @@ impl Fixture {
         } else {
             None
         };
-        let mut owner = Owner::register(&connection, &owner_nonce, OWNER, None).await;
-        let registered_carrier = Owner::register(&connection, &nonce, carrier, None).await;
-        owner.sync(carrier).await;
-        let computer_tools = timeout(STARTUP, async {
-            loop {
+        let mut owner = Owner::register(&connection, &owner_nonce, scope_owner, None).await;
+        let registered_carrier = if scope_owner == carrier {
+            None
+        } else {
+            Some(Owner::register(&connection, &nonce, carrier, None).await)
+        };
+        let scope = ScopeSelector::new(
+            reserved(scope_owner),
+            record.scope_ref.clone(),
+            Some(record.scope_epoch),
+        );
+        owner.sync(record).await;
+        let computer_tools = timeout(
+            STARTUP,
+            wait_for_route_readiness(async |request| {
                 let mut probe = connect(&connection).await;
-                let frame = client_request(
-                    &mut probe,
-                    3,
-                    ClientControlRequest::CatalogList {
-                        module_id: Some("cerebellum".into()),
-                    },
-                )
-                .await;
-                if let ClientControlResponse::CatalogList { modules, .. } =
-                    serde_json::from_slice(&frame.body).unwrap()
-                {
-                    // The catalog can list the installation before the module can accept binds.
-                    if let Some(entry) = modules.iter().find(|entry| {
-                        entry.module_id == "cerebellum"
-                            && entry.state == Some(CatalogState::Running)
-                            && entry.ready
-                    }) {
-                        let tools = entry
-                            .roles
-                            .iter()
-                            .flat_map(|role| match role {
-                                subc_protocol::manifest::ProviderRole::ToolProvider {
-                                    tools,
-                                    ..
-                                } => tools
-                                    .iter()
-                                    .map(|tool| tool.name.clone())
-                                    .collect::<Vec<_>>(),
-                                _ => vec![],
-                            })
-                            .filter(|name| name.starts_with("computer."))
-                            .collect::<Vec<_>>();
-                        eprintln!("daemon catalog computer tools: {tools:?}");
-                        break tools;
-                    }
-                }
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
+                client_request(&mut probe, 3, request).await
+            }),
+        )
         .await
+        .expect("supervised cerebellum registered and applied settings within the startup bound")
         .expect("supervised cerebellum is ready for route binds");
+        eprintln!("daemon catalog computer tools: {computer_tools:?}");
         if let Some((_, bus)) = &bus {
             bus.wait_for_drain(STARTUP).await;
         }
@@ -441,6 +530,7 @@ impl Fixture {
             daemon,
             connection,
             nonce,
+            scope,
             _owner: owner,
             _carrier: registered_carrier,
             _bus: bus,
@@ -465,7 +555,7 @@ impl Fixture {
                 }),
                 consumer_capabilities: Some(vec!["elicitation".into()]),
                 admission_facts: None,
-                scope: scoped.then(|| ScopeSelector::new(reserved(OWNER), "flow-live", Some(1))),
+                scope: scoped.then(|| self.scope.clone()),
             },
         )
         .await;
@@ -479,6 +569,17 @@ impl Fixture {
     fn journal(&self) -> PathBuf {
         fenced_subc_env_dir(&self.directory, "XDG_DATA_HOME")
             .join("cortexkit/cerebellum/journal/call_records.jsonl")
+    }
+
+    fn launch_journal(&self) -> Option<Vec<u8>> {
+        let path = self
+            .journal()
+            .with_file_name(cerebellum::browser_launch::LAUNCH_JOURNAL_FILE_NAME);
+        match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("cannot check fixture launch journal {path:?}: {error}"),
+        }
     }
 }
 
@@ -570,6 +671,28 @@ async fn basal_flow_admission_binds() {
 }
 
 #[tokio::test]
+async fn basal_owned_flow_binds_under_narrow_flow_authority() {
+    let Some(home) = managed_settings::fenced_home(
+        "basal_owned_flow_binds_under_narrow_flow_authority",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let fixture = Fixture::start_with_scope(
+        home,
+        "basal",
+        "basal",
+        false,
+        basal_flow_scope::installed_record(false),
+        true,
+    )
+    .await;
+    let _ = route(&fixture, "basal").await;
+}
+
+#[tokio::test]
 async fn browser_flow_missing_grant_never_asks_or_launches() {
     let Some(home) = managed_settings::fenced_home(
         "browser_flow_missing_grant_never_asks_or_launches",
@@ -581,6 +704,7 @@ async fn browser_flow_missing_grant_never_asks_or_launches() {
     };
     let fixture = Fixture::start(home, "basal", false).await;
     let (mut client, channel, epoch) = route(&fixture, "basal").await;
+    let before = fixture.launch_journal();
     let body = call(&mut client, channel, epoch, "browser_use", navigation()).await;
     assert_eq!(body["outcome"], "consent_unavailable", "{body}");
     assert_eq!(body["detail"]["reason"], "unattended_flow", "{body}");
@@ -588,7 +712,11 @@ async fn browser_flow_missing_grant_never_asks_or_launches() {
         fs::read_to_string(fixture.journal()).expect("call journal confined to fixture data home");
     let record: Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
     assert_eq!(record["state"], "refused", "{record}");
-    assert!(!fixture.directory.join("browser-launched").exists());
+    assert_eq!(
+        fixture.launch_journal(),
+        before,
+        "unexpected launch attempt"
+    );
 }
 
 #[tokio::test]
@@ -649,7 +777,9 @@ async fn assert_missing_computer_grant() {
     };
     let fixture = Fixture::start(home, "basal", false).await;
     if fixture.computer_tools.is_empty() {
-        eprintln!("computer never-ask not exercised: the binary has no admitted computer capabilities; set CEREBELLUM_FLOW_E2E_BINARY to a release-attested build");
+        eprintln!(
+            "computer never-ask not exercised: the binary has no admitted computer capabilities; set CEREBELLUM_FLOW_E2E_BINARY to a release-attested build"
+        );
         return;
     }
     assert!(
@@ -692,26 +822,23 @@ async fn standing_owner_grant_gets_past_consent_without_asking() {
     };
     let fixture = Fixture::start(home, "basal", true).await;
     let (mut client, channel, epoch) = route(&fixture, "basal").await;
+    let before = fixture.launch_journal();
     let body = call(&mut client, channel, epoch, "browser_use", navigation()).await;
     assert_ne!(body["outcome"], "consent_unavailable", "{body}");
-    // Cold navigation launches the browser before dispatching the navigate.
-    // The fixture configures an intentionally invalid browser executable, so a
-    // call past consent reaches launch and is refused there. `call` already
-    // proves no consent card was raised: the reply arrives as a Response with
-    // no follow-up elicitation frame.
+    // The same navigation without a grant stops at unattended_flow. Here it
+    // must reach the Off check, without asking anyone or starting Chrome.
     assert_eq!(
-        body["outcome"], "executable_missing",
-        "standing grant must get the flow's call past consent to browser launch: {body}"
+        body,
+        json!({
+            "outcome": "executable_missing",
+            "reason": "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use."
+        }),
+        "standing grant must get the flow's call past consent to the launch check"
     );
-    let expected_path = fixture
-        .directory
-        .join("browser-launched")
-        .to_string_lossy()
-        .into_owned();
     assert_eq!(
-        body["expected_path"].as_str(),
-        Some(expected_path.as_str()),
-        "launch refusal must name the fixture's configured executable path: {body}"
+        fixture.launch_journal(),
+        before,
+        "unexpected launch attempt"
     );
     assert!(
         body.get("ask_id").is_none() && body.pointer("/detail/grant_request").is_none(),
@@ -756,3 +883,129 @@ async fn plain_basal_route_is_principal_denied_at_bind() {
 #[test]
 #[ignore = "production manifest always declares flow-scopes/v1; no existing test-only switch"]
 fn daemon_gate_without_flow_declaration() {}
+
+mod startup_readiness {
+    use super::*;
+
+    const DEFAULT_THRESHOLD_SECS: u64 = DEFAULT_QUEUE_AGE_STALE_MS / 1_000;
+
+    fn reply(ty: FrameType, body: Vec<u8>) -> Frame {
+        Frame::build(ty, cerebellum::control_flags(), 0, 0, 3, body).unwrap()
+    }
+
+    fn ready_catalog() -> Frame {
+        let mut entry =
+            subc_control::CatalogEntry::new("cerebellum", vec![], vec![]).with_ready(true);
+        entry.state = Some(CatalogState::Running);
+        let body = ClientControlResponse::CatalogList {
+            generation: 1,
+            modules: vec![entry],
+            subc_ops: vec![],
+        };
+        reply(FrameType::Response, serde_json::to_vec(&body).unwrap())
+    }
+
+    fn health(status: HealthStatus, detail: Option<&str>, threshold: u64) -> Frame {
+        let body = ClientControlResponse::SupervisorHealthProbe {
+            module_id: "cerebellum".into(),
+            status,
+            detail: detail.map(str::to_owned),
+            metrics: Some(json!({"queueAgeThresholdSecs": threshold})),
+            summary: None,
+        };
+        reply(FrameType::Response, serde_json::to_vec(&body).unwrap())
+    }
+
+    fn refusal(code: &str, message: &str) -> Frame {
+        reply(
+            FrameType::Error,
+            serde_json::to_vec(&json!({"code": code, "message": message})).unwrap(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_ready_does_not_finish_startup_before_managed_settings_apply() {
+        let mut probes = 0;
+        wait_for_route_readiness(async |request| match request {
+            ClientControlRequest::CatalogList { module_id } => {
+                assert_eq!(module_id.as_deref(), Some("cerebellum"));
+                ready_catalog()
+            }
+            ClientControlRequest::SupervisorHealthProbe { module_id } => {
+                assert_eq!(module_id, "cerebellum");
+                probes += 1;
+                match probes {
+                    1 => health(
+                        HealthStatus::Degraded,
+                        Some("settings_view_missing; check `ck config status`."),
+                        DEFAULT_THRESHOLD_SECS,
+                    ),
+                    2 => health(HealthStatus::Ok, None, APPLIED_QUEUE_AGE_THRESHOLD_SECS),
+                    _ => panic!("a probe after applied settings must not be needed"),
+                }
+            }
+            other => panic!("startup readiness made an unexpected request: {other:?}"),
+        })
+        .await
+        .unwrap();
+        assert_eq!(probes, 2, "catalog readiness alone must not release binds");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_failures_do_not_get_retried_or_release_binds() {
+        for (expected, frame) in [
+            ("not_ready", refusal("not_ready", "module is initializing")),
+            (
+                "waiting for managed settings",
+                refusal(
+                    "not_ready",
+                    "Cerebellum is waiting for managed settings; check `ck config status` before retrying.",
+                ),
+            ),
+            (
+                "principal_denied",
+                refusal("principal_denied", "wrong principal"),
+            ),
+            (
+                "settings_declaration_refused: value_invalid",
+                health(
+                    HealthStatus::Degraded,
+                    Some("settings_declaration_refused: value_invalid; check `ck config status`."),
+                    DEFAULT_THRESHOLD_SECS,
+                ),
+            ),
+            (
+                "settings_view_missing: config_gated",
+                health(
+                    HealthStatus::Degraded,
+                    Some("settings_view_missing: config_gated; check `ck config status`."),
+                    DEFAULT_THRESHOLD_SECS,
+                ),
+            ),
+            (
+                "invalid control response",
+                reply(FrameType::Response, b"not JSON".to_vec()),
+            ),
+            ("expected a health probe response", ready_catalog()),
+            (
+                "unexpected health",
+                health(HealthStatus::Ok, None, DEFAULT_THRESHOLD_SECS),
+            ),
+        ] {
+            let mut probe_reply = Some(frame);
+            let error = wait_for_route_readiness(async |request| match request {
+                ClientControlRequest::CatalogList { .. } => ready_catalog(),
+                ClientControlRequest::SupervisorHealthProbe { .. } => probe_reply
+                    .take()
+                    .expect("a failed probe must not be retried"),
+                other => panic!("startup readiness made an unexpected request: {other:?}"),
+            })
+            .await
+            .expect_err("startup must not complete after a failed health probe");
+            assert!(
+                error.contains(expected),
+                "expected {expected:?}, got {error:?}"
+            );
+        }
+    }
+}
