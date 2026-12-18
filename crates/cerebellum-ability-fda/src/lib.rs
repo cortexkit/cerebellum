@@ -3,6 +3,8 @@
 
 //! Source discovery and read policy for the macOS Full Disk Access helper.
 
+#[cfg(feature = "desk-probe")]
+mod desk;
 pub mod manifest;
 
 use std::{
@@ -266,17 +268,8 @@ impl Store for FdaStore {
         deadline: Instant,
     ) -> Result<Value> {
         #[cfg(feature = "desk-probe")]
-        if token == Token::Mail && op == "desk.mailbox_counts" {
-            if !args.as_object().is_some_and(|args| args.is_empty()) {
-                return Err(FAILED);
-            }
-            let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
-            if scope.ids().len() != 1 {
-                return Err(FAILED);
-            }
-            return self.read(token, deadline, |_, reader| {
-                mail_index_count(reader, &scope)
-            });
+        if let Some(reply) = desk::call(self, token, op, args, scope, deadline) {
+            return reply;
         }
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
         let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
@@ -442,26 +435,6 @@ fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(feature = "desk-probe")]
-fn mail_index_count(reader: &SqliteReader, scope: &BoundScope) -> Result<Value> {
-    check_bound(reader, scope)?;
-    let mailbox = scope.ids().first().ok_or(FAILED)?;
-    let mut count = None;
-    // Count all matching message rows in the local index, including deleted rows.
-    reader
-        .query(
-            "SELECT count(*) FROM main.messages m JOIN main.mailboxes b ON b.ROWID = m.mailbox
-         WHERE b.url = ?1 COLLATE BINARY",
-            [mailbox],
-            |row| {
-                count = Some(row.get::<_, u64>(0)?);
-                Ok(())
-            },
-        )
-        .map_err(sql_error)?;
-    Ok(serde_json::json!({"count": count.ok_or(FAILED)?}))
 }
 
 fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope) -> Result<Value> {
@@ -737,7 +710,7 @@ fn mail_body(
     rowid: i64,
 ) -> (Option<String>, BodyState, Vec<String>) {
     match load_mail_body(root, mailbox, rowid) {
-        Ok(Some(message)) => (
+        Ok(message) => (
             message.body,
             message.body_state,
             message
@@ -746,8 +719,43 @@ fn mail_body(
                 .filter(|name| name == "body")
                 .collect(),
         ),
-        Ok(None) => (None, BodyState::NotDownloaded, Vec::new()),
-        Err(()) => (None, BodyState::Undecodable, Vec::new()),
+        Err(miss) => (None, miss.state(), Vec::new()),
+    }
+}
+
+/// The step at which a body read stopped without a parsed message. Replies
+/// carry only the body state each step maps to; desk builds also report the
+/// step itself, so a not-downloaded or undecodable body can be traced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyMiss {
+    /// The mailbox URL does not name a safe account and mailbox path.
+    BadLocation,
+    MailboxDirMissing,
+    MailboxDirFailed,
+    EntriesFailed,
+    /// The mailbox directory holds no UUID-named store directory.
+    NoStoreDir,
+    TooManyStores,
+    /// At least one store exists, but none holds the row's full `.emlx`.
+    FullAbsent,
+    OpenFailed,
+    MultipleFull,
+    ReadFailed,
+    TooLarge,
+    FrameFailed,
+    MimeMalformed,
+    MimeTooDeep,
+    MimeTooManyParts,
+}
+
+impl BodyMiss {
+    fn state(self) -> BodyState {
+        match self {
+            Self::MailboxDirMissing | Self::NoStoreDir | Self::FullAbsent => {
+                BodyState::NotDownloaded
+            }
+            _ => BodyState::Undecodable,
+        }
     }
 }
 
@@ -755,41 +763,64 @@ fn load_mail_body(
     root: &StoreDirectory,
     mailbox: &str,
     rowid: i64,
-) -> std::result::Result<Option<cerebellum_ability::mime::Message>, ()> {
-    let location = manifest::EmlxLocation::from_row(mailbox, rowid).ok_or(())?;
+) -> std::result::Result<cerebellum_ability::mime::Message, BodyMiss> {
+    let location = manifest::EmlxLocation::from_row(mailbox, rowid).ok_or(BodyMiss::BadLocation)?;
     let mailbox = match root.open_directory(&location.mailbox_dir) {
         Ok(dir) => dir,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(BodyMiss::MailboxDirMissing)
+        }
+        Err(_) => return Err(BodyMiss::MailboxDirFailed),
     };
     // Enumerate only the exact mailbox, once. Probe only the row's full file
     // in each UUID store; partial files cannot supply a downloaded body.
     const MAX_STORES: usize = 128;
-    let entries = mailbox.entries().map_err(|_| ())?;
+    let entries = mailbox.entries().map_err(|_| BodyMiss::EntriesFailed)?;
     let paths = entries.iter().filter_map(|name| {
         location
             .files_in_store(name.to_str()?)
             .map(|(full, _)| full)
     });
     let mut body = None;
-    for (count, full) in paths.enumerate() {
-        if count == MAX_STORES {
-            return Err(());
+    let mut stores = 0;
+    for full in paths {
+        if stores == MAX_STORES {
+            return Err(BodyMiss::TooManyStores);
         }
-        let relative = full.strip_prefix(&location.mailbox_dir).map_err(|_| ())?;
+        stores += 1;
+        let relative = full
+            .strip_prefix(&location.mailbox_dir)
+            .map_err(|_| BodyMiss::BadLocation)?;
         match mailbox.open_file(relative) {
             Ok(file) if body.is_none() => body = Some(file),
-            Ok(_) => return Err(()),
+            Ok(_) => return Err(BodyMiss::MultipleFull),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(_) => return Err(()),
+            Err(_) => return Err(BodyMiss::OpenFailed),
         }
     }
-    let Some(body) = body else { return Ok(None) };
+    let Some(body) = body else {
+        return Err(if stores == 0 {
+            BodyMiss::NoStoreDir
+        } else {
+            BodyMiss::FullAbsent
+        });
+    };
     let mut bytes = Vec::new();
     body.take(emlx::MAX_EMLX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| ())?;
-    emlx::parse(&bytes).map(Some).map_err(|_| ())
+        .map_err(|_| BodyMiss::ReadFailed)?;
+    emlx::parse(&bytes).map_err(|error| {
+        use cerebellum_ability::mime::ParseError as Mime;
+        match error {
+            emlx::ParseError::InputTooLarge | emlx::ParseError::Mime(Mime::InputTooLarge) => {
+                BodyMiss::TooLarge
+            }
+            emlx::ParseError::InvalidFrame => BodyMiss::FrameFailed,
+            emlx::ParseError::Mime(Mime::Malformed) => BodyMiss::MimeMalformed,
+            emlx::ParseError::Mime(Mime::NestingTooDeep) => BodyMiss::MimeTooDeep,
+            emlx::ParseError::Mime(Mime::TooManyParts) => BodyMiss::MimeTooManyParts,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1056,6 +1087,50 @@ mod tests {
         );
         helper.close();
     }
+
+    /// An installed helper never answers the desk diagnostics: without the
+    /// desk-probe feature each is refused like any other unknown operation.
+    #[test]
+    fn desk_diagnostics_are_answered_only_by_desk_builds() {
+        let fx = Fixture::new();
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(
+                "INSERT INTO mailboxes VALUES (1, 'imap://fixture/Inbox');
+                 INSERT INTO messages VALUES (1, 1, 0, NULL, NULL, 0, 0, 0);",
+            )
+            .unwrap();
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(BASE_CHAT)
+            .unwrap();
+        let mut helper = fx.start();
+        let mailbox = json!({"mailbox":["imap://fixture/Inbox"]});
+        for (token, op, args, scope) in [
+            (Token::Mail, "desk.mailbox_counts", json!({}), &mailbox),
+            (
+                Token::Mail,
+                "desk.mail_body_steps",
+                json!({"id":"1"}),
+                &mailbox,
+            ),
+            (
+                Token::Messages,
+                "desk.conversation_text_counts",
+                json!({}),
+                &json!({"conversation":["fixture"]}),
+            ),
+        ] {
+            let reply = helper.call(token, op, args, scope.clone());
+            if cfg!(feature = "desk-probe") {
+                assert_eq!(reply["type"], "result", "{op}: {reply}");
+            } else {
+                assert_eq!(reply, failure(), "{op}");
+            }
+        }
+        helper.close();
+    }
+
+    #[cfg(feature = "desk-probe")]
+    mod desk_diagnostics;
 
     #[test]
     fn hello_precedes_any_home_open_and_the_first_token_discovers_its_store() {

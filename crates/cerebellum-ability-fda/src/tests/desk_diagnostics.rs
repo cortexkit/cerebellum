@@ -1,0 +1,592 @@
+//! The desk-only diagnostics against synthetic stores: each step at which the
+//! mail body reader stops, and each reason a conversation's messages have no
+//! text. Every reply must hold only fixed names and integers.
+
+use super::*;
+
+const STORE: &str = "55555555-A000-4000-B000-000000000001";
+const STORE_2: &str = "55555555-A000-4000-B000-000000000002";
+const INBOX: &str = "imap://account-A/Inbox";
+
+/// An NSAttributedString typedstream whose text is `hello`.
+const HELLO: &[u8] = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+\x05hello\x86\x84\x02iI\x01\x05\x92\x84\x84\x84\x0cNSDictionary\x00\x94\x84\x01i\x00\x86\x86";
+
+/// The same archive with five spaces as its text.
+fn blank_archive() -> Vec<u8> {
+    let at = HELLO.windows(6).position(|w| w == b"\x05hello").unwrap();
+    let mut blank = HELLO.to_vec();
+    blank[at + 1..at + 6].copy_from_slice(b"     ");
+    blank
+}
+
+const STEP_KEYS: [&str; 10] = [
+    "state",
+    "step",
+    "account_dir",
+    "stores",
+    "other_entries",
+    "alternate",
+    "frame",
+    "versions",
+    "highest_version",
+    "mailbox_dir_elsewhere",
+];
+
+fn steps(helper: &mut Session, mailbox: &str, id: &str) -> Value {
+    let reply = helper.call(
+        Token::Mail,
+        "desk.mail_body_steps",
+        json!({"id":id}),
+        json!({"mailbox":[mailbox]}),
+    );
+    assert_eq!(reply["type"], "result", "{id}: {reply}");
+    let value = reply["value"].clone();
+    let fields = value.as_object().unwrap();
+    assert_eq!(fields.len(), STEP_KEYS.len(), "{value}");
+    for key in STEP_KEYS {
+        let field = &fields[key];
+        assert!(
+            field.is_u64()
+                || field
+                    .as_str()
+                    .is_some_and(|name| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
+            "{key}: {field}"
+        );
+    }
+    let printed = value.to_string();
+    for private in ["account-", "Inbox", "fixture", STORE] {
+        assert!(!printed.contains(private), "{printed}");
+    }
+    value
+}
+
+fn emlx_raw(file: &Path, content: &[u8]) {
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, content).unwrap();
+}
+
+/// A message nested in `depth` multipart containers.
+fn nested(depth: usize) -> String {
+    let mut message = "Content-Type: text/plain\r\n\r\ninner".to_owned();
+    for level in 0..depth {
+        message = format!(
+            "Content-Type: multipart/mixed; boundary=b{level}\r\n\r\n--b{level}\r\n{message}\r\n--b{level}--\r\n"
+        );
+    }
+    message
+}
+
+#[test]
+fn mail_body_steps_name_where_each_body_read_stopped() {
+    let fx = Fixture::new();
+    fx.database(MAIL_DB, Token::Mail)
+        .execute_batch(
+            "INSERT INTO mailboxes VALUES (1, 'imap://account-A/Inbox'),
+                (2, 'imap://account-A/Missing'), (3, 'imap://account-Z/Inbox'),
+                (4, 'imap://account-A/Linked'), (5, 'imap://account-A/Empty'),
+                (6, 'imap://account-A/Many'), (7, 'imap://account-A/%2E%2E');
+             INSERT INTO messages SELECT value, 1, 0, NULL, NULL, 0, 0, 0 FROM json_each(
+                '[1,2,3,4,5,6,7,8,9,10,11,13,14,15,3005,12001]');
+             INSERT INTO messages VALUES (16, 1, 0, NULL, NULL, 0, 0, 1),
+                (17, 2, 0, NULL, NULL, 0, 0, 0), (18, 3, 0, NULL, NULL, 0, 0, 0),
+                (19, 4, 0, NULL, NULL, 0, 0, 0), (20, 5, 0, NULL, NULL, 0, 0, 0),
+                (21, 6, 0, NULL, NULL, 0, 0, 0), (22, 7, 0, NULL, NULL, 0, 0, 0);",
+        )
+        .unwrap();
+    let mail = fx.home.join("Library/Mail");
+    let root = mail.join("V10");
+    fs::create_dir_all(mail.join("V9/account-A/Missing.mbox")).unwrap();
+    fs::create_dir_all(mail.join("V200-beta")).unwrap();
+    let inbox = root.join("account-A/Inbox.mbox");
+    let data = inbox.join(STORE).join("Data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(inbox.join("Info.plist"), "<plist/>").unwrap();
+    let plain = |text: &str| format!("Content-Type: text/plain\r\n\r\n{text}");
+    write_emlx(&data.join("Messages/1.emlx"), &plain("fixture body"));
+    write_emlx(
+        &data.join("Messages/2.emlx"),
+        "Content-Type: text/html\r\n\r\n<p>fixture body</p>",
+    );
+    write_emlx(
+        &data.join("Messages/3.emlx"),
+        "Content-Type: text/plain; charset=x-fixture-unknown\r\n\r\nfixture body",
+    );
+    write_emlx(
+        &data.join("Messages/5.partial.emlx"),
+        &plain("fixture body"),
+    );
+    write_emlx(
+        &data.join("1/2/Messages/12001.emlx"),
+        &plain("fixture body"),
+    );
+    write_emlx(&data.join("Messages/3005.emlx"), &plain("fixture body"));
+    write_emlx(&data.join("Messages/16.emlx"), &plain("fixture body"));
+    symlink(data.join("Messages/1.emlx"), data.join("Messages/6.emlx")).unwrap();
+    for store in [STORE, STORE_2] {
+        write_emlx(
+            &inbox.join(store).join("Data/Messages/7.emlx"),
+            &plain("fixture body"),
+        );
+    }
+    emlx_raw(&data.join("Messages/8.emlx"), b"33554433\nfixture body");
+    emlx_raw(&data.join("Messages/9.emlx"), b"fixture\nbody");
+    emlx_raw(&data.join("Messages/10.emlx"), b"12   \nfixture body");
+    emlx_raw(&data.join("Messages/11.emlx"), b"999\nfixture body");
+    write_emlx(
+        &data.join("Messages/13.emlx"),
+        "Content-Type: multipart/mixed\r\n\r\nfixture body",
+    );
+    write_emlx(
+        &data.join("Messages/14.emlx"),
+        &nested(cerebellum_ability::mime::MAX_MIME_DEPTH + 2),
+    );
+    let parts = "--b\r\n\r\nx\r\n".repeat(cerebellum_ability::mime::MAX_MIME_PARTS + 1);
+    write_emlx(
+        &data.join("Messages/15.emlx"),
+        &format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n{parts}--b--\r\n"),
+    );
+    symlink(&inbox, root.join("account-A/Linked.mbox")).unwrap();
+    let empty = root.join("account-A/Empty.mbox");
+    write_emlx(&empty.join("Messages/20.emlx"), &plain("fixture body"));
+    fs::write(empty.join("Info.plist"), "<plist/>").unwrap();
+    let many = root.join("account-A/Many.mbox");
+    for store in 0..=128 {
+        fs::create_dir_all(many.join(format!("55555555-A000-4000-B000-{store:012}"))).unwrap();
+    }
+
+    let mut helper = fx.start();
+    let not_checked = "not_checked";
+    // (mailbox, id, state, step, alternate, frame)
+    let cases = [
+        (INBOX, "1", "ok", "ok", not_checked, not_checked),
+        (
+            INBOX,
+            "2",
+            "no_plain_text",
+            "no_text_plain",
+            not_checked,
+            not_checked,
+        ),
+        (
+            INBOX,
+            "3",
+            "undecodable",
+            "plain_undecodable",
+            not_checked,
+            not_checked,
+        ),
+        (
+            INBOX,
+            "4",
+            "not_downloaded",
+            "full_absent",
+            "none",
+            not_checked,
+        ),
+        (
+            INBOX,
+            "5",
+            "not_downloaded",
+            "partial_only",
+            "none",
+            not_checked,
+        ),
+        (
+            INBOX,
+            "12001",
+            "not_downloaded",
+            "full_absent",
+            "unreversed",
+            not_checked,
+        ),
+        (
+            INBOX,
+            "3005",
+            "not_downloaded",
+            "full_absent",
+            "flat",
+            not_checked,
+        ),
+        (
+            INBOX,
+            "6",
+            "undecodable",
+            "open_failed",
+            not_checked,
+            not_checked,
+        ),
+        (
+            INBOX,
+            "7",
+            "undecodable",
+            "multiple_full",
+            not_checked,
+            not_checked,
+        ),
+        (
+            INBOX,
+            "8",
+            "undecodable",
+            "too_large",
+            not_checked,
+            not_checked,
+        ),
+        (
+            INBOX,
+            "9",
+            "undecodable",
+            "frame_failed",
+            not_checked,
+            "no_digits",
+        ),
+        (
+            INBOX,
+            "10",
+            "undecodable",
+            "frame_failed",
+            not_checked,
+            "digits_padded",
+        ),
+        (
+            INBOX,
+            "11",
+            "undecodable",
+            "frame_failed",
+            not_checked,
+            "length_exceeds_file",
+        ),
+        (
+            INBOX,
+            "13",
+            "undecodable",
+            "mime_malformed",
+            not_checked,
+            not_checked,
+        ),
+        (
+            INBOX,
+            "14",
+            "undecodable",
+            "mime_too_deep",
+            not_checked,
+            not_checked,
+        ),
+        (
+            INBOX,
+            "15",
+            "undecodable",
+            "mime_too_many_parts",
+            not_checked,
+            not_checked,
+        ),
+    ];
+    for (mailbox, id, state, step, alternate, frame) in cases {
+        let value = steps(&mut helper, mailbox, id);
+        let expected = json!({"state":state, "step":step, "account_dir":1, "stores":2,
+            "other_entries":1, "alternate":alternate, "frame":frame, "versions":2,
+            "highest_version":10, "mailbox_dir_elsewhere":0});
+        assert_eq!(value, expected, "{id}");
+        // The diagnostic names the state messages.get reports for the same row.
+        let got = helper.call(
+            Token::Mail,
+            "messages.get",
+            json!({"id":id}),
+            json!({"mailbox":[mailbox]}),
+        );
+        assert_eq!(got["value"]["item"]["body_state"], state, "{id}");
+    }
+
+    // (mailbox, id, state, step, account_dir, stores, other_entries, alternate, elsewhere)
+    let elsewhere = [
+        (
+            "imap://account-A/Missing",
+            "17",
+            "not_downloaded",
+            "mailbox_dir_missing",
+            1,
+            0,
+            0,
+            "none",
+            1,
+        ),
+        (
+            "imap://account-Z/Inbox",
+            "18",
+            "not_downloaded",
+            "mailbox_dir_missing",
+            0,
+            0,
+            0,
+            "none",
+            0,
+        ),
+        (
+            "imap://account-A/Linked",
+            "19",
+            "undecodable",
+            "mailbox_dir_failed",
+            1,
+            0,
+            0,
+            not_checked,
+            0,
+        ),
+        (
+            "imap://account-A/Empty",
+            "20",
+            "not_downloaded",
+            "no_store_dir",
+            1,
+            0,
+            2,
+            "no_store",
+            0,
+        ),
+        (
+            "imap://account-A/Many",
+            "21",
+            "undecodable",
+            "too_many_stores",
+            1,
+            129,
+            0,
+            not_checked,
+            0,
+        ),
+        (
+            "imap://account-A/%2E%2E",
+            "22",
+            "undecodable",
+            "bad_location",
+            0,
+            0,
+            0,
+            not_checked,
+            0,
+        ),
+    ];
+    for (mailbox, id, state, step, account, stores, others, alternate, elsewhere) in elsewhere {
+        let value = steps(&mut helper, mailbox, id);
+        let expected = json!({"state":state, "step":step, "account_dir":account,
+            "stores":stores, "other_entries":others, "alternate":alternate,
+            "frame":not_checked, "versions":2, "highest_version":10,
+            "mailbox_dir_elsewhere":elsewhere});
+        assert_eq!(value, expected, "{id}");
+        let got = helper.call(
+            Token::Mail,
+            "messages.get",
+            json!({"id":id}),
+            json!({"mailbox":[mailbox]}),
+        );
+        assert_eq!(got["value"]["item"]["body_state"], state, "{id}");
+    }
+
+    let not_found = json!({"type":"error","code":"ability_item_not_found"});
+    let inbox_scope = json!({"mailbox":[INBOX]});
+    for id in ["16", "17", "99", "01"] {
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "desk.mail_body_steps",
+                json!({"id":id}),
+                inbox_scope.clone()
+            ),
+            not_found,
+            "{id}"
+        );
+    }
+    for (token, args, scope) in [
+        (Token::Mail, json!({}), inbox_scope.clone()),
+        (
+            Token::Mail,
+            json!({"id":"1", "extra":true}),
+            inbox_scope.clone(),
+        ),
+        (Token::Mail, json!({"id":1}), inbox_scope.clone()),
+        (
+            Token::Mail,
+            json!({"id":"1"}),
+            json!({"mailbox":[INBOX, "imap://account-A/Empty"]}),
+        ),
+        (
+            Token::Messages,
+            json!({"id":"1"}),
+            json!({"conversation":["fixture"]}),
+        ),
+    ] {
+        assert_eq!(
+            helper.call(token, "desk.mail_body_steps", args, scope),
+            failure()
+        );
+    }
+    helper.close();
+}
+
+#[test]
+fn frame_shapes_name_the_length_line_without_its_digits() {
+    for (head, size, shape) in [
+        (b"12\n".as_slice(), 15, "digits_lf"),
+        (b"12\r\n", 16, "digits_crlf"),
+        (b"12  \n", 17, "digits_padded"),
+        (b" 12\n", 16, "leading_space"),
+        (b"x\n", 10, "no_digits"),
+        (b"1234567890", 10, "no_line_end"),
+        (b"12x\n", 16, "other"),
+        (b"0\n", 2, "zero_length"),
+        (b"12\n", 14, "length_exceeds_file"),
+        (b"99999999999999999999\n", 30, "length_overflow"),
+    ] {
+        assert_eq!(crate::desk::frame_shape(head, size), shape);
+    }
+}
+
+#[test]
+fn conversation_text_counts_name_why_each_message_has_no_text() {
+    let fx = Fixture::new();
+    let chat = fx.database(CHAT_DB, Token::Messages);
+    chat.execute_batch(
+        "ALTER TABLE message ADD COLUMN associated_message_type INTEGER;
+         ALTER TABLE message ADD COLUMN date_retracted INTEGER;
+         ALTER TABLE message ADD COLUMN item_type INTEGER;
+         ALTER TABLE message ADD COLUMN cache_has_attachments INTEGER;
+         CREATE TABLE chat_recoverable_message_join (chat_id, message_id, delete_date);
+         INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS'),
+             (2, 'fixture-empty', NULL, 'fallback', 'SMS'),
+             (3, 'fixture-unreadable', NULL, 'fallback', 'SMS');
+         INSERT INTO chat_recoverable_message_join VALUES (1, 50, 0), (2, 51, 0), (2, 52, 0);",
+    )
+    .unwrap();
+    let blank = blank_archive();
+    // (ROWID, text, attributedBody, [associated, retracted, item, attachments])
+    type Row<'a> = (i64, Option<&'a str>, Option<&'a [u8]>, [i64; 4]);
+    let rows: [Row<'_>; 12] = [
+        (1, Some("fixture text"), None, [0; 4]),
+        (2, None, Some(HELLO), [0; 4]),
+        (3, Some(""), Some(HELLO), [0; 4]),
+        (4, None, Some(b"\x00".as_slice()), [0; 4]),
+        (6, None, None, [2000, 0, 0, 0]),
+        (7, None, None, [0, 5, 0, 0]),
+        (8, None, None, [0, 0, 1, 0]),
+        (9, None, None, [0, 0, 0, 1]),
+        (10, None, Some(blank.as_slice()), [0; 4]),
+        (11, Some(" "), None, [0; 4]),
+        (12, None, None, [0; 4]),
+        (13, Some(" "), Some(blank.as_slice()), [0; 4]),
+    ];
+    for (id, text, body, [associated, retracted, item, attachments]) in rows {
+        chat.execute(
+            "INSERT INTO message VALUES (?1, 'guid-' || ?1, ?1 * 1000000000, 0, NULL, ?2, ?3,
+                ?4, ?5, ?6, ?7)",
+            rusqlite::params![id, text, body, associated, retracted, item, attachments],
+        )
+        .unwrap();
+    }
+    // A text column holding a blob, which the reader cannot read as text,
+    // in a conversation of its own because it also fails the reader's page.
+    chat.execute_batch(
+        "INSERT INTO message VALUES (5, 'guid-5', 5000000000, 0, NULL, X'FF', NULL, 0, 0, 0, 0);
+         INSERT INTO chat_message_join SELECT 1, ROWID FROM message WHERE ROWID <> 5;
+         INSERT INTO chat_message_join VALUES (1, 999), (3, 5);",
+    )
+    .unwrap();
+    drop(chat);
+
+    let mut helper = fx.start();
+    let counts = |helper: &mut Session, chat: &str| {
+        let reply = helper.call(
+            Token::Messages,
+            "desk.conversation_text_counts",
+            json!({}),
+            json!({"conversation":[chat]}),
+        );
+        assert_eq!(reply["type"], "result", "{reply}");
+        assert!(!reply.to_string().contains("fixture"), "{reply}");
+        reply["value"].clone()
+    };
+    let one_each = json!({"joined":13, "orphans":1, "recoverable":1, "absent_columns":0,
+        "text":1, "body_text":1, "blank_shadows_body":1, "body_undecodable":1,
+        "text_unreadable":0, "associated":1, "retracted":1, "event":1, "attachment_only":1,
+        "body_empty":1, "text_blank":2, "both_empty":1});
+    assert_eq!(counts(&mut helper, "fixture"), one_each);
+    let mut none = one_each.clone();
+    for (_, count) in none.as_object_mut().unwrap() {
+        *count = json!(0);
+    }
+    let mut unreadable = none.clone();
+    none["recoverable"] = json!(2);
+    assert_eq!(counts(&mut helper, "fixture-empty"), none);
+    unreadable["joined"] = json!(1);
+    unreadable["text_unreadable"] = json!(1);
+    assert_eq!(counts(&mut helper, "fixture-unreadable"), unreadable);
+
+    // The reader's own page agrees: two messages carry non-blank text.
+    let page = helper.call(
+        Token::Messages,
+        "messages.list",
+        json!({"conversation":"fixture"}),
+        json!({"conversation":["fixture"]}),
+    );
+    let texts = page["value"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["text"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+        .count();
+    assert_eq!(texts, 2);
+
+    for (args, scope) in [
+        (json!({"extra":true}), json!({"conversation":["fixture"]})),
+        (
+            json!({}),
+            json!({"conversation":["fixture", "fixture-empty"]}),
+        ),
+    ] {
+        assert_eq!(
+            helper.call(
+                Token::Messages,
+                "desk.conversation_text_counts",
+                args,
+                scope
+            ),
+            failure()
+        );
+    }
+    assert_eq!(
+        helper.call(
+            Token::Messages,
+            "desk.conversation_text_counts",
+            json!({}),
+            json!({"conversation":["missing"]})
+        ),
+        stale()
+    );
+    helper.close();
+}
+
+#[test]
+fn conversation_text_counts_without_newer_columns_report_them_absent() {
+    let fx = Fixture::new();
+    fx.database(CHAT_DB, Token::Messages)
+        .execute_batch(
+            "INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS');
+             INSERT INTO message VALUES (1, 'guid-1', 1, 0, NULL, NULL, NULL);
+             INSERT INTO chat_message_join VALUES (1, 1);",
+        )
+        .unwrap();
+    let mut helper = fx.start();
+    let reply = helper.call(
+        Token::Messages,
+        "desk.conversation_text_counts",
+        json!({}),
+        json!({"conversation":["fixture"]}),
+    );
+    assert_eq!(reply["value"]["absent_columns"], 4, "{reply}");
+    assert_eq!(reply["value"]["recoverable"], Value::Null);
+    assert_eq!(reply["value"]["both_empty"], 1);
+    assert_eq!(reply["value"]["joined"], 1);
+    helper.close();
+}

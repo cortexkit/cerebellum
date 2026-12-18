@@ -1,0 +1,607 @@
+//! Operations for the owner-run abilities desk check only. The crate compiles
+//! this module only with the `desk-probe` feature, so an installed helper never
+//! answers them. Every reply holds fixed enum names and integers only: never a
+//! name, address, subject, path, mailbox, id or message text, so the desk
+//! output stays safe to paste.
+
+use std::{
+    ffi::OsString,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use cerebellum_ability::{
+    items::{BodyState, TextState},
+    typedstream::decode_attributed_body,
+    validate_scope, BoundScope, Token,
+};
+use cerebellum_macos::ability_store::{SqliteReader, SqliteResult, SqliteRow, StoreDirectory};
+use serde_json::{json, Map, Value};
+
+use super::{
+    check_bound, highest_version, load_mail_body, manifest, sql_error, BodyMiss, FdaStore, Result,
+    FAILED, NOT_FOUND,
+};
+
+/// Counts a mailbox's message rows in the Envelope Index, deleted rows included.
+pub(crate) const MAILBOX_COUNTS: &str = "desk.mailbox_counts";
+/// Names the step at which reading one message's body stopped.
+pub(crate) const MAIL_BODY_STEPS: &str = "desk.mail_body_steps";
+/// Tallies why a conversation's newest messages carry no text.
+pub(crate) const CONVERSATION_TEXT: &str = "desk.conversation_text_counts";
+
+/// How many of a conversation's newest messages are classified: the desk
+/// check reads one `messages.list` page, whose default limit is 100.
+const EXAMINED_MESSAGES: i64 = 100;
+/// Other `V<n>` folders probed for the same mailbox directory, at most.
+const MAX_OTHER_VERSIONS: usize = 32;
+/// The emlx length line is at most 20 digits plus a line end.
+const FRAME_HEAD_BYTES: u64 = 24;
+
+#[derive(Clone, Copy)]
+enum Op {
+    MailboxCounts,
+    MailBody,
+    ConversationText,
+}
+
+/// The reply for a desk operation, or `None` when `op` is not one of them.
+pub(super) fn call(
+    store: &mut FdaStore,
+    token: Token,
+    op: &str,
+    args: &Value,
+    scope: &Value,
+    deadline: Instant,
+) -> Option<Result<Value>> {
+    let op = match (token, op) {
+        (Token::Mail, MAILBOX_COUNTS) => Op::MailboxCounts,
+        (Token::Mail, MAIL_BODY_STEPS) => Op::MailBody,
+        (Token::Messages, CONVERSATION_TEXT) => Op::ConversationText,
+        _ => return None,
+    };
+    Some(run(store, token, op, args, scope, deadline))
+}
+
+fn run(
+    store: &mut FdaStore,
+    token: Token,
+    op: Op,
+    args: &Value,
+    scope: &Value,
+    deadline: Instant,
+) -> Result<Value> {
+    let args = args.as_object().ok_or(FAILED)?;
+    let rowid = match op {
+        Op::MailBody => {
+            let id = args.get("id").and_then(Value::as_str).ok_or(FAILED)?;
+            if args.len() != 1 {
+                return Err(FAILED);
+            }
+            // The same decimal id rule as messages.get.
+            let rowid: i64 = id.parse().map_err(|_| NOT_FOUND)?;
+            if rowid.to_string() != id {
+                return Err(NOT_FOUND);
+            }
+            rowid
+        }
+        Op::MailboxCounts | Op::ConversationText if args.is_empty() => 0,
+        _ => return Err(FAILED),
+    };
+    let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
+    if scope.ids().len() != 1 {
+        return Err(FAILED);
+    }
+    match op {
+        Op::MailboxCounts => store.read(token, deadline, |_, reader| mailbox_count(reader, &scope)),
+        Op::ConversationText => store.read(token, deadline, |_, reader| {
+            conversation_text(reader, &scope)
+        }),
+        Op::MailBody => {
+            let (mut reply, location) = store.read(token, deadline, |root, reader| {
+                mail_body_steps(root, reader, &scope, rowid)
+            })?;
+            let home = store.home.as_ref().ok_or(FAILED)?;
+            versions(home, location.as_ref(), &mut reply);
+            Ok(Value::Object(reply))
+        }
+    }
+}
+
+fn mailbox_count(reader: &SqliteReader, scope: &BoundScope) -> Result<Value> {
+    check_bound(reader, scope)?;
+    let mailbox = scope.ids().first().ok_or(FAILED)?;
+    let mut count = None;
+    reader
+        .query(
+            "SELECT count(*) FROM main.messages m JOIN main.mailboxes b ON b.ROWID = m.mailbox
+         WHERE b.url = ?1 COLLATE BINARY",
+            [mailbox],
+            |row| {
+                count = Some(row.get::<_, u64>(0)?);
+                Ok(())
+            },
+        )
+        .map_err(sql_error)?;
+    Ok(json!({"count": count.ok_or(FAILED)?}))
+}
+
+/// The reader's own body read, followed by probes that only report whether
+/// a directory or file exists. The mailbox route is returned for the
+/// data-version probes, never put in the reply.
+fn mail_body_steps(
+    root: &StoreDirectory,
+    reader: &SqliteReader,
+    scope: &BoundScope,
+    rowid: i64,
+) -> Result<(Map<String, Value>, Option<manifest::EmlxLocation>)> {
+    check_bound(reader, scope)?;
+    let mailbox = scope.ids().first().ok_or(FAILED)?;
+    let mut rows = 0;
+    reader
+        .query(manifest::MAIL_BY_ID_IN_MAILBOX, (mailbox, rowid), |_| {
+            rows += 1;
+            Ok(())
+        })
+        .map_err(sql_error)?;
+    if rows != 1 {
+        return Err(NOT_FOUND);
+    }
+    let read = load_mail_body(root, mailbox, rowid);
+    let state = match &read {
+        Ok(message) => message.body_state,
+        Err(miss) => miss.state(),
+    };
+    let location = manifest::EmlxLocation::from_row(mailbox, rowid);
+    let layout = location
+        .as_ref()
+        .map(|location| Layout::probe(root, location, rowid))
+        .unwrap_or_default();
+    let step = match read {
+        Ok(message) => match message.body_state {
+            BodyState::Ok => "ok",
+            BodyState::NoPlainText => "no_text_plain",
+            BodyState::Undecodable => "plain_undecodable",
+            BodyState::NotDownloaded => "not_downloaded",
+        },
+        Err(BodyMiss::FullAbsent) if layout.partial => "partial_only",
+        Err(miss) => miss_name(miss),
+    };
+    let frame = if step == "frame_failed" {
+        layout.frame
+    } else {
+        "not_checked"
+    };
+    let alternate = if state == BodyState::NotDownloaded {
+        layout.alternate
+    } else {
+        "not_checked"
+    };
+    let mut reply = Map::new();
+    reply.insert("state".into(), json!(state));
+    reply.insert("step".into(), json!(step));
+    reply.insert("account_dir".into(), json!(u8::from(layout.account_dir)));
+    reply.insert("stores".into(), json!(layout.stores));
+    reply.insert("other_entries".into(), json!(layout.other_entries));
+    reply.insert("alternate".into(), json!(alternate));
+    reply.insert("frame".into(), json!(frame));
+    Ok((reply, location))
+}
+
+fn miss_name(miss: BodyMiss) -> &'static str {
+    match miss {
+        BodyMiss::BadLocation => "bad_location",
+        BodyMiss::MailboxDirMissing => "mailbox_dir_missing",
+        BodyMiss::MailboxDirFailed => "mailbox_dir_failed",
+        BodyMiss::EntriesFailed => "entries_failed",
+        BodyMiss::NoStoreDir => "no_store_dir",
+        BodyMiss::TooManyStores => "too_many_stores",
+        BodyMiss::FullAbsent => "full_absent",
+        BodyMiss::OpenFailed => "open_failed",
+        BodyMiss::MultipleFull => "multiple_full",
+        BodyMiss::ReadFailed => "read_failed",
+        BodyMiss::TooLarge => "too_large",
+        BodyMiss::FrameFailed => "frame_failed",
+        BodyMiss::MimeMalformed => "mime_malformed",
+        BodyMiss::MimeTooDeep => "mime_too_deep",
+        BodyMiss::MimeTooManyParts => "mime_too_many_parts",
+    }
+}
+
+/// What the mailbox directory holds for one row, as counts and fixed names.
+struct Layout {
+    account_dir: bool,
+    stores: usize,
+    other_entries: usize,
+    /// A `.partial.emlx` for the row exists in some store.
+    partial: bool,
+    /// Where else the row's file exists when the reader's route has none.
+    alternate: &'static str,
+    /// The shape of the first full file's length line.
+    frame: &'static str,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            account_dir: false,
+            stores: 0,
+            other_entries: 0,
+            partial: false,
+            alternate: "none",
+            frame: "not_checked",
+        }
+    }
+}
+
+impl Layout {
+    fn probe(root: &StoreDirectory, location: &manifest::EmlxLocation, rowid: i64) -> Self {
+        let mut layout = Self {
+            account_dir: location
+                .mailbox_dir
+                .components()
+                .next()
+                .is_some_and(|account| root.open_directory(Path::new(&account)).is_ok()),
+            ..Self::default()
+        };
+        let Ok(mailbox) = root.open_directory(&location.mailbox_dir) else {
+            return layout;
+        };
+        let entries = mailbox.entries().unwrap_or_default();
+        let mut stores = Vec::new();
+        for name in &entries {
+            match name.to_str().and_then(|name| location.files_in_store(name)) {
+                Some(files) => stores.push(files),
+                None => layout.other_entries += 1,
+            }
+        }
+        layout.stores = stores.len();
+        let exists = |path: &Path| {
+            path.strip_prefix(&location.mailbox_dir)
+                .is_ok_and(|relative| mailbox.open_file(relative).is_ok())
+        };
+        layout.partial = stores.iter().any(|(_, partial)| exists(partial));
+        if let Some((full, _)) = stores.iter().find(|(full, _)| exists(full)) {
+            layout.frame = full
+                .strip_prefix(&location.mailbox_dir)
+                .ok()
+                .and_then(|relative| mailbox.open_file(relative).ok())
+                .map_or("unreadable", |file| {
+                    let size = file.metadata().map_or(0, |meta| meta.len());
+                    let mut head = Vec::new();
+                    match file.take(FRAME_HEAD_BYTES).read_to_end(&mut head) {
+                        Ok(_) => frame_shape(&head, size),
+                        Err(_) => "unreadable",
+                    }
+                });
+        }
+        layout.alternate = alternate_route(&mailbox, &entries, location, rowid);
+        layout
+    }
+}
+
+/// Where the row's file sits when it is not at the reader's route: with the
+/// partition digits in their natural order, directly under `Data/Messages`,
+/// or in a `Messages` directory of the mailbox itself (no store directory).
+fn alternate_route(
+    mailbox: &StoreDirectory,
+    entries: &[OsString],
+    location: &manifest::EmlxLocation,
+    rowid: i64,
+) -> &'static str {
+    let names = [format!("{rowid}.emlx"), format!("{rowid}.partial.emlx")];
+    let found = |dir: PathBuf| {
+        names
+            .iter()
+            .any(|name| mailbox.open_file(&dir.join(name)).is_ok())
+    };
+    let partition = rowid / 1_000;
+    let digits = partition.to_string();
+    let reversed: String = digits.chars().rev().collect();
+    for name in entries {
+        let Some(store) = name.to_str() else { continue };
+        if location.files_in_store(store).is_none() {
+            continue;
+        }
+        let data = PathBuf::from(store).join("Data");
+        if partition > 0 && digits != reversed {
+            let mut natural = data.clone();
+            natural.extend(digits.chars().map(String::from));
+            if found(natural.join("Messages")) {
+                return "unreversed";
+            }
+        }
+        if partition > 0 && found(data.join("Messages")) {
+            return "flat";
+        }
+    }
+    if found(PathBuf::from("Messages")) {
+        return "no_store";
+    }
+    "none"
+}
+
+/// The emlx length line's shape, from the file's first bytes and its size.
+pub(super) fn frame_shape(head: &[u8], size: u64) -> &'static str {
+    let Some(end) = head.iter().position(|&b| b == b'\n') else {
+        return "no_line_end";
+    };
+    let line = &head[..end];
+    let digits = line.iter().take_while(|b| b.is_ascii_digit()).count();
+    let rest = &line[digits..];
+    if digits == 0 {
+        return if line.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
+            "leading_space"
+        } else {
+            "no_digits"
+        };
+    }
+    if !rest.is_empty() && rest != b"\r" {
+        return if rest.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+            "digits_padded"
+        } else {
+            "other"
+        };
+    }
+    let declared = line[..digits].iter().try_fold(0u64, |n, d| {
+        n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
+    });
+    let available = size.saturating_sub(end as u64 + 1);
+    match declared {
+        None => "length_overflow",
+        Some(0) => "zero_length",
+        Some(declared) if declared > available => "length_exceeds_file",
+        Some(_) if rest.is_empty() => "digits_lf",
+        Some(_) => "digits_crlf",
+    }
+}
+
+/// Adds the data-version folder counts. `versions` counts `V<digits>`
+/// folders, `highest_version` is the number of the one the reader uses, and
+/// `mailbox_dir_elsewhere` counts other version folders that hold the row's
+/// mailbox directory.
+fn versions(
+    home: &StoreDirectory,
+    location: Option<&manifest::EmlxLocation>,
+    reply: &mut Map<String, Value>,
+) {
+    let mut folders = 0;
+    let mut highest = 0u64;
+    let mut elsewhere = 0;
+    if let Ok(mail) = home.open_directory(Path::new("Library/Mail")) {
+        let names = mail.entries().unwrap_or_default();
+        let chosen = highest_version(&names);
+        folders = names.iter().filter(|name| is_version(name)).count();
+        highest = chosen
+            .and_then(|name| name.to_str()?.strip_prefix('V')?.parse().ok())
+            .unwrap_or(0);
+        if let Some(location) = location {
+            elsewhere = names
+                .iter()
+                .filter(|name| is_version(name) && Some(name.as_os_str()) != chosen)
+                .take(MAX_OTHER_VERSIONS)
+                .filter(|name| {
+                    mail.open_directory(&Path::new(name).join(&location.mailbox_dir))
+                        .is_ok()
+                })
+                .count();
+        }
+    }
+    reply.insert("versions".into(), json!(folders));
+    reply.insert("highest_version".into(), json!(highest));
+    reply.insert("mailbox_dir_elsewhere".into(), json!(elsewhere));
+}
+
+fn is_version(name: &OsString) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix('V'))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// One reason per examined message, in the order a reason is chosen: the
+/// text the reader returns first, then why the reader returned none.
+#[derive(Clone, Copy)]
+enum Why {
+    /// The `text` column has non-blank text.
+    Text,
+    /// `text` is NULL and `attributedBody` decodes to non-blank text.
+    BodyText,
+    /// `text` is blank but not NULL, so the reader returns it and never
+    /// decodes the `attributedBody`, which holds non-blank text.
+    BlankShadowsBody,
+    /// `text` is NULL and the `attributedBody` cannot be decoded.
+    BodyUndecodable,
+    /// The `text` column is not readable as text.
+    TextUnreadable,
+    /// A reaction, edit or other message tied to another message
+    /// (`associated_message_type` is not 0).
+    Associated,
+    /// Unsent by its sender (`date_retracted` is set).
+    Retracted,
+    /// A conversation event such as a rename (`item_type` is not 0).
+    Event,
+    /// Carries attachments and no text.
+    AttachmentOnly,
+    /// `text` is NULL and the `attributedBody` decodes to blank text.
+    BodyEmpty,
+    /// `text` is blank, with no `attributedBody` text behind it.
+    TextBlank,
+    /// Both columns are NULL.
+    BothEmpty,
+}
+
+const WHY_NAMES: [&str; 12] = [
+    "text",
+    "body_text",
+    "blank_shadows_body",
+    "body_undecodable",
+    "text_unreadable",
+    "associated",
+    "retracted",
+    "event",
+    "attachment_only",
+    "body_empty",
+    "text_blank",
+    "both_empty",
+];
+
+/// Columns of a newer chat.db that explain a message without text. Each
+/// is optional: when one is missing, its reason is never chosen.
+const EXPLAINING_COLUMNS: [&str; 4] = [
+    "associated_message_type",
+    "date_retracted",
+    "item_type",
+    "cache_has_attachments",
+];
+
+fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value> {
+    check_bound(reader, scope)?;
+    let chat = scope.ids().first().ok_or(FAILED)?;
+    let columns = table_columns(reader, "message")?;
+    let mut absent_columns = 0;
+    let explaining = EXPLAINING_COLUMNS.map(|name| {
+        if columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(name))
+        {
+            format!("m.{name}")
+        } else {
+            absent_columns += 1;
+            "NULL".to_owned()
+        }
+    });
+    let [associated, retracted, item, attachments] = &explaining;
+    // The page order of MESSAGES_PAGE_IN_CHAT, so the same newest messages
+    // the desk check listed are the ones classified.
+    let sql = format!(
+        "SELECT m.text, m.attributedBody, {associated}, {retracted}, {item}, {attachments},
+            CASE WHEN m.date IS NULL OR m.date = 0 THEN NULL
+                ELSE m.date / 1000000 - (m.date % 1000000 < 0) END AS sort_ms
+        FROM main.chat c
+        JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+        JOIN main.message m ON m.ROWID = cm.message_id
+        WHERE c.guid = ?1 COLLATE BINARY
+        ORDER BY sort_ms IS NULL, sort_ms DESC, m.guid COLLATE BINARY
+        LIMIT {EXAMINED_MESSAGES}"
+    );
+    let mut counts = [0u64; WHY_NAMES.len()];
+    reader
+        .query(&sql, [chat], |row| {
+            counts[why(row)? as usize] += 1;
+            Ok(())
+        })
+        .map_err(sql_error)?;
+
+    let mut joined = 0u64;
+    let mut orphans = 0u64;
+    reader
+        .query(
+            "SELECT count(*), count(*) - count(m.ROWID) FROM main.chat c
+            JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+            LEFT JOIN main.message m ON m.ROWID = cm.message_id
+            WHERE c.guid = ?1 COLLATE BINARY",
+            [chat],
+            |row| {
+                joined = row.get(0)?;
+                orphans = row.get(1)?;
+                Ok(())
+            },
+        )
+        .map_err(sql_error)?;
+    // Newer chat.db versions move deleted messages to this table until they
+    // are purged; older ones lack it, which is reported as null.
+    let recoverable = if table_columns(reader, "chat_recoverable_message_join")?
+        .iter()
+        .any(|column| column.eq_ignore_ascii_case("chat_id"))
+    {
+        let mut count = 0u64;
+        reader
+            .query(
+                "SELECT count(*) FROM main.chat c
+                JOIN main.chat_recoverable_message_join r ON r.chat_id = c.ROWID
+                WHERE c.guid = ?1 COLLATE BINARY",
+                [chat],
+                |row| {
+                    count = row.get(0)?;
+                    Ok(())
+                },
+            )
+            .map_err(sql_error)?;
+        Some(count)
+    } else {
+        None
+    };
+
+    let mut reply = Map::new();
+    reply.insert("joined".into(), json!(joined));
+    reply.insert("orphans".into(), json!(orphans));
+    reply.insert("recoverable".into(), json!(recoverable));
+    reply.insert("absent_columns".into(), json!(absent_columns));
+    for (name, count) in WHY_NAMES.iter().zip(counts) {
+        reply.insert((*name).into(), json!(count));
+    }
+    Ok(Value::Object(reply))
+}
+
+fn why(row: &SqliteRow<'_>) -> SqliteResult<Why> {
+    let blank = |text: &str| text.trim().is_empty();
+    // The decoded body's text, None when it has none, Err when undecodable.
+    let body_text = |body: &[u8]| {
+        let decoded = decode_attributed_body(body);
+        match decoded.text_state {
+            TextState::Ok => Ok(decoded.text.filter(|text| !blank(text))),
+            _ => Err(()),
+        }
+    };
+    let flag = |index: usize| {
+        row.get::<_, Option<i64>>(index)
+            .ok()
+            .flatten()
+            .is_some_and(|value| value != 0)
+    };
+    let explain = |fallback| {
+        if flag(2) {
+            Why::Associated
+        } else if flag(3) {
+            Why::Retracted
+        } else if flag(4) {
+            Why::Event
+        } else if flag(5) {
+            Why::AttachmentOnly
+        } else {
+            fallback
+        }
+    };
+    let text = row.get_ref(0)?.as_str_or_null();
+    let body = row.get_ref(1)?.as_blob_or_null();
+    Ok(match (text, body) {
+        (Err(_), _) => Why::TextUnreadable,
+        (Ok(Some(text)), _) if !blank(text) => Why::Text,
+        (Ok(Some(_)), Ok(Some(body))) if matches!(body_text(body), Ok(Some(_))) => {
+            Why::BlankShadowsBody
+        }
+        (Ok(Some(_)), _) => explain(Why::TextBlank),
+        (Ok(None), Ok(Some(body))) => match body_text(body) {
+            Ok(Some(_)) => Why::BodyText,
+            Ok(None) => explain(Why::BodyEmpty),
+            Err(()) => Why::BodyUndecodable,
+        },
+        // The reader also reports a non-blob body as undecodable.
+        (Ok(None), Err(_)) => Why::BodyUndecodable,
+        (Ok(None), Ok(None)) => explain(Why::BothEmpty),
+    })
+}
+
+/// A table's column names, empty when the table does not exist.
+fn table_columns(reader: &SqliteReader, table: &'static str) -> Result<Vec<String>> {
+    let mut columns = Vec::new();
+    // PRAGMA arguments cannot be bound; `table` is one of this module's literals.
+    reader
+        .query(&format!("PRAGMA main.table_info({table})"), [], |row| {
+            columns.push(row.get::<_, String>(1)?);
+            Ok(())
+        })
+        .map_err(sql_error)?;
+    Ok(columns)
+}
