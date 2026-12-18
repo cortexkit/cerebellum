@@ -189,6 +189,11 @@ name = "v13_desk_arms"
 test = true
 
 [[example]]
+name = "mail_desk_check"
+path = "examples/mail_desk_check.rs"
+required-features = ["desk-probe"]
+
+[[example]]
 name = "stuck_app_desk_probe"
 test = true
 
