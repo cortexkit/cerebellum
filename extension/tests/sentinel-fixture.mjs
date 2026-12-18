@@ -7,6 +7,8 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
   const handlers = new Map();
   const runtimes = [];
   let clock = 0;
+  const timers = new Map();
+  let nextTimer = 0;
   const messages = [];
   let randomValuesCalls = 0;
   const runtime = () => {
@@ -23,6 +25,9 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
   const context = {
     crypto: { ...(randomUUIDAvailable ? { randomUUID: () => documentId } : {}), getRandomValues: bytes => { randomValuesCalls++; bytes.fill(0x5a); return bytes; } },
     performance: { timeOrigin: 0, now: now ?? (() => clock) },
+    document: { activeElement: null },
+    setTimeout(fn, ms) { timers.set(++nextTimer, { fn, at: clock + ms }); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
     addEventListener(type, fn) {
       if (!handlers.has(type)) handlers.set(type, new Set());
       handlers.get(type).add(fn);
@@ -43,11 +48,15 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
     get marker() { return context.__ckAgentSentinel; },
     set marker(value) { context.__ckAgentSentinel = value; },
     event(event) { for (const fn of [...(handlers.get(event.type) ?? [])]) fn(event); },
-    advance(ms) { clock += ms; },
-    send(operation) {
+    focus(element) { context.document.activeElement = element; },
+    advance(ms) {
+      clock += ms;
+      for (const [id, timer] of timers) if (timer.at <= clock) { timers.delete(id); timer.fn(); }
+    },
+    send(operation, fields = {}) {
       let result;
       for (const fn of context.chrome.runtime.onMessage.listeners) {
-        fn({ kind: "agent-sentinel", operation }, { id: "extension-id" }, value => { result = structuredClone(value); });
+        fn(structuredClone({ kind: "agent-sentinel", operation, ...fields }), { id: "extension-id" }, value => { result = structuredClone(value); });
       }
       return result;
     },

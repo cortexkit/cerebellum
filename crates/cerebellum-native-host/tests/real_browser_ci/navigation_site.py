@@ -44,6 +44,11 @@ def navigation_site(root):
                     self.send_response(204)
                     self.end_headers()
                     return
+                if self.path in {f"/key-default-{case}" for case in ("erase", "activate", "implicit", "space", "arrow")}:
+                    (root / self.path[1:]).touch()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 if self.path in ("/main-redirect", "/frame-redirect", "/new-tab-redirect", "/popup-hop-redirect"):
                     case = self.path[1:].removesuffix("-redirect")
                     (root / f"served-{case}-redirect").touch()
@@ -60,6 +65,24 @@ def navigation_site(root):
                 elif self.path == "/frame-host":
                     body = """<!doctype html><title>Cross-site fixture frame</title>
 <script>addEventListener('message', event => { if (event.data === 'go') location.href = '/frame-redirect'; });</script>"""
+                elif self.path == "/key-defaults":
+                    body = """<!doctype html><title>Keyboard default input fixture</title>
+<input id="erase" value="ab" onfocus="this.setSelectionRange(2, 2)">
+<button id="activate">Activate</button>
+<form><input id="implicit"><button id="submit">Submit</button></form>
+<input id="space" type="checkbox">
+<input id="arrow" type="range" min="0" max="100" value="50">
+<script>
+document.querySelector('form').onsubmit = event => event.preventDefault();
+for (const [id, kind, name] of [
+  ['erase', 'input', 'erase'], ['activate', 'click', 'activate'],
+  ['submit', 'click', 'implicit'], ['space', 'input', 'space'], ['arrow', 'input', 'arrow'],
+]) {
+  document.getElementById(id).addEventListener(kind, event => {
+    if (event.isTrusted) fetch('/key-default-' + name, {keepalive: true});
+  });
+}
+</script>"""
                 elif self.path == "/person-before-popup":
                     body = f'''<!doctype html><title>Person's existing tab</title>
 <script>

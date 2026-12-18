@@ -176,6 +176,97 @@ pub(super) async fn blocks_unapproved_document_requests(
             wait_marker(&coord.join("person-during-popup")).await;
         }
     }
+    keyboard_defaults(bridge, base, coord).await;
+}
+
+async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path) {
+    let tab = open(bridge).await;
+    let guard = json!({"origins":[base],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true});
+    let loaded = invoke(
+        bridge,
+        json!({
+            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+            "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/key-defaults")}}]
+        }),
+    )
+    .await;
+    assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+    let shown = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
+    assert_eq!(shown.terminal, Terminal::Completed, "{shown:?}");
+    let (fresh, _) = read_control(bridge, &tab, "INPUT").await;
+    let tree = invoke(
+        bridge,
+        json!({"version":2,"action":"cdp","tab":tab,"commands":[
+            {"method":"Page.getFrameTree","params":{}}
+        ]}),
+    )
+    .await
+    .result
+    .unwrap();
+    let frame = &tree["results"][0]["result"]["frameTree"]["frame"];
+    let scope = |method, params| {
+        json!({"method":method,"params":params,
+        "frame_id":frame["id"],"loader_id":frame["loaderId"],"session_id":"root"})
+    };
+    let act = |commands| {
+        invoke(
+            bridge,
+            json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],"commands":commands}),
+        )
+    };
+    let focus_emulation =
+        json!({"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}});
+    let paint = act(vec![focus_emulation.clone()]).await;
+    assert_eq!(paint.terminal, Terminal::Completed, "{paint:?}");
+    for (id, key, code, virtual_key, text) in [
+        ("erase", "Backspace", "Backspace", 8, None),
+        ("activate", "Enter", "Enter", 13, Some("\r")),
+        ("implicit", "Enter", "Enter", 13, Some("\r")),
+        ("space", " ", "Space", 32, Some(" ")),
+        ("arrow", "ArrowDown", "ArrowDown", 40, None),
+    ] {
+        let backend = fresh["results"][3]["result"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| {
+                node["attributes"].as_array().is_some_and(|attributes| {
+                    attributes
+                        .chunks_exact(2)
+                        .any(|pair| pair[0] == "id" && pair[1] == id)
+                })
+            })
+            .unwrap()["backendNodeId"]
+            .as_u64()
+            .unwrap();
+        let identity = json!({"key":key,"code":code,"windowsVirtualKeyCode":virtual_key});
+        let mut down = identity.clone();
+        down["type"] = json!("keyDown");
+        down["focusBackendNodeId"] = json!(backend);
+        if let Some(text) = text {
+            down["text"] = json!(text);
+        }
+        let mut up = identity;
+        up["type"] = json!("keyUp");
+        let reply = act(vec![
+            focus_emulation.clone(),
+            scope("DOM.enable", json!({})),
+            scope("DOM.focus", json!({"backendNodeId":backend})),
+            scope("Input.dispatchKeyEvent", down),
+            scope("Input.dispatchKeyEvent", up),
+        ])
+        .await;
+        assert_eq!(reply.terminal, Terminal::Completed, "{id}: {reply:?}");
+        assert_eq!(reply.input_dispatched, Some(true), "{id}: {reply:?}");
+        assert_eq!(
+            reply.result.unwrap()["interaction_epoch"],
+            fresh["interaction_epoch"],
+            "{id}"
+        );
+        wait_marker(&coord.join(format!("key-default-{id}"))).await;
+    }
+    println!("keyboard_defaults passed for Backspace, Enter activation and implicit submit, Space toggle, and ArrowDown");
 }
 
 async fn wait_marker(marker: &Path) {

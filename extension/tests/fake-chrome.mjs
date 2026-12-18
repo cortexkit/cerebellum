@@ -96,12 +96,14 @@ export function fakeChrome() {
       async ungroup(tabId) { calls.push(["ungroup", tabId]); tabData.get(tabId).groupId = -1; },
       async sendMessage(tabId, message, options = { frameId: 0 }) {
         calls.push(["sentinel", tabId, message, options]);
-        if (options.documentId && options.documentId !== (tabData.get(tabId)?.documentId ?? `document-${tabId}`)) throw new Error("Could not establish connection. Receiving end does not exist.");
-        const key = `${tabId}:${options.frameId ?? 0}`;
+        const frameId = options.documentId === undefined ? options.frameId ?? 0
+          : (await chrome.webNavigation.getAllFrames({ tabId }))?.find(frame => frame.documentId === options.documentId)?.frameId;
+        const key = `${tabId}:${frameId}`;
         if (!observations.has(key)) throw new Error("Could not establish connection. Receiving end does not exist.");
-        const observation = sentinels.get(key).send(message.operation);
-       if (!observation) throw new Error("Could not establish connection. Receiving end does not exist.");
-        observations.set(key, observation);
+        const { operation, ...fields } = message;
+        const observation = sentinels.get(key).send(operation, fields);
+        if (!observation) throw new Error("Could not establish connection. Receiving end does not exist.");
+        if (operation === "sample") observations.set(key, observation);
         return observation;
       },
       async update(id, options) {
@@ -146,6 +148,7 @@ export function fakeChrome() {
         calls.push(["cdp", target, method, params]);
         if (method === "Target.setAutoAttach") autoAttach.set(targetKey(target), params);
         if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", loaderId: "loader", url: tabData.get(target.tabId)?.url ?? "about:blank" } } };
+        if (method === "Page.getLayoutMetrics") return { method, cssVisualViewport: { offsetX: 0, offsetY: 0, scale: 1 } };
         if (method === "Page.createIsolatedWorld") return { executionContextId: 55 };
         if (method === "Runtime.evaluate") return { result: { value: true } };
         return { method };

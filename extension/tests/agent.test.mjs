@@ -4,14 +4,12 @@ import { deferred } from "./fake-chrome.mjs";
 
 const route = { channel: 2, epoch: 1 };
 const read = { method: "Page.getLayoutMetrics", params: {} };
-const press = { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 20, button: "left" } };
-const release = { method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 10, y: 20, button: "left" } };
-import { setup } from "./harness.mjs";
+import { press, release, setup } from "./harness.mjs";
 import { BrowserEvents } from "../events.mjs";
 
 const inputs = chrome => chrome.calls.filter(call => call[0] === "cdp" && call[2].startsWith("Input."));
 
-test("CDP press and release inside the action window leave the interaction epoch unchanged", async () => {
+test("the declared CDP press and release leave the interaction epoch unchanged", async () => {
   const f = await setup();
   new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
   const epoch = (await f.fresh()).interaction_epoch;
@@ -51,14 +49,14 @@ test("clicks before attach and at detach count even when their observations arri
   f.chrome.input(2, { type: "click" });
   now = 30;
   await f.agent.finish(state);
-  // No grace period: a click at the closed window's endpoint belongs to the
-  // person. Sampling now also sees the unsampled pre-attach and attached clicks.
+  // An attachment alone never discounts input. Sampling sees every click,
+  // including the two recorded while the debugger was attached.
   f.chrome.input(2, { type: "click" });
-  assert.equal(await f.epochs.sample(2), epoch + 2);
+  assert.equal(await f.epochs.sample(2), epoch + 4);
   now = 31;
   f.chrome.input(2, { type: "keydown" });
   f.chrome.input(2, { type: "wheel" });
-  assert.equal(await f.epochs.sample(2), epoch + 4);
+  assert.equal(await f.epochs.sample(2), epoch + 6);
 });
 
 test("membership refusal before a press dispatches no input or cleanup release", async () => {
@@ -224,11 +222,17 @@ test("epoch refusal after a press sends only its matching cleanup release", asyn
   assert.deepEqual(inputs(f.chrome).map(call => call[3]), [press.params, release.params]);
 });
 
-test("trusted input within the attachment does not interrupt a typing plan", async () => {
+test("declared text input on the focused element does not interrupt a typing plan", async () => {
   const f = await setup();
   const epoch = (await f.fresh()).interaction_epoch;
   const send = f.chrome.debugger.sendCommand;
-  f.chrome.debugger.sendCommand = async (...args) => { const result = await send(...args); f.chrome.input(2, { type: "input" }); return result; };
+  const target = {};
+  f.chrome.sentinels.get("2:0").focus(target);
+  f.chrome.debugger.sendCommand = async (...args) => {
+    const result = await send(...args);
+    if (args[1] === "Input.insertText") f.chrome.input(2, { type: "input", target });
+    return result;
+  };
   const type = { method: "Input.insertText", params: { text: "x" } };
   const result = await f.run({ ...f.cdp([type, type]), interaction_epoch: epoch });
   assert.equal(result.interaction_epoch, epoch);
@@ -384,7 +388,7 @@ test("close leaves every tab alive and returns handed tabs", async () => {
 });
 
 
-test("trusted input during an attached snapshot does not invalidate its baseline", async () => {
+test("trusted input during an attached snapshot invalidates the read and cannot rebase input", async () => {
   const f = await setup();
   const original = await f.fresh();
   const send = f.chrome.debugger.sendCommand;
@@ -393,8 +397,10 @@ test("trusted input during an attached snapshot does not invalidate its baseline
     f.chrome.input(2, { type: "click" });
     return result;
   };
-  assert.equal((await f.fresh()).interaction_epoch, original.interaction_epoch);
+  await assert.rejects(f.fresh(), { reason: "interaction_epoch_changed" });
   assert.equal(f.agent.baselines.get(2).epoch, original.interaction_epoch);
+  await assert.rejects(f.run(f.input(original.interaction_epoch)), { reason: "interaction_epoch_changed" });
+  assert.equal(inputs(f.chrome).length, 0);
 });
 
 test("agent document changes lose continuity without pretending to be human input", async () => {

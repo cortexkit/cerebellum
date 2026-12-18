@@ -1,0 +1,350 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { deferred } from "./fake-chrome.mjs";
+import { press, release, setup } from "./harness.mjs";
+import { sentinel } from "./sentinel-fixture.mjs";
+import { BrowserEvents } from "../events.mjs";
+
+const calls = f => f.chrome.calls.filter(call => call[0] === "cdp" && call[2].startsWith("Input."));
+const point = { clientX: 10, clientY: 20, button: 0 };
+const clickPlan = (f, epoch, button, releaseX, clickCount) => ({ ...f.input(epoch), commands: [press, release].map(command => ({
+  ...command, params: { ...command.params, x: command === release ? releaseX : command.params.x, button, clickCount },
+})) });
+
+async function mouse({ beforePress, onRelease, button = 0, sameTick = false, child = false, observe = true, releaseX = 10, clickCount = 1 } = {}) {
+  const f = await setup();
+  let time = 10;
+  f.chrome.now = () => time;
+  if (child) {
+    const root = f.chrome.webNavigation.getAllFrames;
+    f.chrome.webNavigation.getAllFrames = async params => [...await root(params), { frameId: 7, parentFrameId: 0, url: "https://child.example/", documentId: "child-doc" }];
+    await f.epochs.install(2, 7);
+  }
+  if (observe) new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+  const epoch = (await f.fresh()).interaction_epoch;
+  time += 1;
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    const result = await send(target, method, params);
+    if (method !== press.method) return result;
+    if (!sameTick) time += 1;
+    const seen = type => f.chrome.input(2, { type, ...point, clientX: params.x, button });
+    if (params.type === "mousePressed") {
+      beforePress?.(f);
+      seen("pointerdown");
+      seen("mousedown");
+    } else {
+      seen("pointerup");
+      seen("mouseup");
+      if (onRelease) onRelease(f);
+      else if (button === 0) {
+        seen("click");
+        if (params.clickCount === 2) seen("dblclick");
+      }
+    }
+    return result;
+  };
+  return { f, epoch, run: () => f.run(clickPlan(f, epoch, ["left", "middle", "right"][button], releaseX, clickCount)) };
+}
+
+test("a person's different point during a marked press changes the epoch", async () => {
+  const { f, epoch, run } = await mouse({ beforePress: f => f.chrome.input(2, { type: "pointerdown", ...point, clientX: 17 }) });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+});
+
+test("an unmatched press at the marked start tick changes the epoch", async () => {
+  const { f, epoch, run } = await mouse({ sameTick: true, beforePress: f => f.chrome.input(2, { type: "pointerdown", ...point, clientY: 40 }) });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.ok(f.chrome.calls.some(call => call[0] === "sentinel" && call[2].operation === "mark"));
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+});
+
+test("the agent's press at the rounded clock edge does not change the epoch", async t => {
+  // Hold notifications until sampling. Press, release and the end of the
+  // guarded click land on the same sentinel tick.
+  const { f, epoch } = await mouse({ sameTick: true, observe: false });
+  t.after(() => f.agent.popupNavigationRules.active?.close());
+  const plan = clickPlan(f, epoch, "left", 10, 1);
+  plan.navigation_guard = { origins: ["https://example.com"], domains: [], settle: { ms: 0, quiet_ms: 1 }, fail_closed_on_cancel: true, guard_popups: true };
+  assert.equal((await f.run(plan)).interaction_epoch, epoch);
+});
+
+test("a second identical event cannot consume the same expectation", async () => {
+  const { f, epoch, run } = await mouse({ beforePress: f => f.chrome.input(2, { type: "pointerdown", ...point }) });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+});
+
+test("the same point and button in another frame changes the epoch", async () => {
+  const { f, epoch, run } = await mouse({ child: true, beforePress: f => f.chrome.input(2, { type: "pointerdown", ...point }, 7) });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+  assert.equal(f.epochs.record(2).cause, "input.pointerdown.subframe");
+});
+
+test("an event with a different mark id is not attributed to the agent", async () => {
+  const { f, epoch, run } = await mouse({ observe: false });
+  const send = f.chrome.tabs.sendMessage;
+  f.chrome.tabs.sendMessage = async (...args) => {
+    const reply = await send(...args);
+    if (args[1].operation === "sample") {
+      const event = reply.interactions.find(event => event.kind === "pointerdown");
+      if (event) event.agent = "different-mark-id";
+    }
+    return reply;
+  };
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(f.epochs.record(2).epoch, epoch + 1);
+});
+
+test("a mark that does not acknowledge refuses before sending any CDP input", async () => {
+  const { f, epoch, run } = await mouse();
+  const send = f.chrome.tabs.sendMessage;
+  const pending = deferred();
+  f.chrome.tabs.sendMessage = (...args) => args[1].operation === "mark" ? pending.promise : send(...args);
+  await assert.rejects(run(), error => error.reason === "observer_unavailable"
+    && error.detail.observer_problem === "sample_timeout" && error.detail.input_dispatched === false);
+  assert.deepEqual(calls(f), []);
+  assert.equal(f.epochs.record(2).epoch, epoch);
+});
+
+test("an owed cleanup release with no acknowledgement is sent and its events count", async () => {
+  const { f, epoch, run } = await mouse({ beforePress: f => f.epochs.bump(2) });
+  const send = f.chrome.tabs.sendMessage;
+  let marks = 0;
+  f.chrome.tabs.sendMessage = (...args) => args[1].operation === "mark" && ++marks === 2 ? new Promise(() => {}) : send(...args);
+  await assert.rejects(run(), error => error.reason === "interaction_epoch_changed" && error.detail.input_dispatched === true);
+  assert.deepEqual(calls(f).map(call => call[3].type), ["mousePressed", "mouseReleased"]);
+  assert.equal(marks, 2);
+  assert.equal(await f.epochs.sample(2, "sample", true), epoch + 4);
+});
+
+test("a release that never clicks cannot absorb a person's click after close", async () => {
+  const releaseX = 30;
+  const { f, epoch, run } = await mouse({ releaseX, onRelease: () => {} });
+  const send = f.chrome.tabs.sendMessage;
+  let closes = 0;
+  f.chrome.tabs.sendMessage = async (...args) => {
+    const reply = await send(...args);
+    if (args[1].operation === "close" && ++closes === 2) f.chrome.input(2, { type: "click", ...point, clientX: releaseX });
+    return reply;
+  };
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+});
+
+test("double-click release declares dblclick as well as click", async () => {
+  const { epoch, run } = await mouse({ clickCount: 2 });
+  assert.equal((await run()).interaction_epoch, epoch);
+});
+
+test("a wheel mark consumes one wheel at the point, and cursor movement declares none", async () => {
+  const f = await setup();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    const reply = await send(target, method, params);
+    if (method === press.method) {
+      if (params.type === "mouseWheel") f.chrome.input(2, { type: "wheel", ...point });
+      else f.chrome.input(2, { type: "mousemove", ...point });
+    }
+    return reply;
+  };
+  const commands = ["mouseMoved", "mouseWheel"].map(type => ({ method: press.method, params: { x: 10, y: 20, type } }));
+  assert.equal((await f.run({ ...f.cdp(commands), interaction_epoch: epoch })).interaction_epoch, epoch);
+  assert.deepEqual(f.chrome.calls.filter(call => call[0] === "sentinel" && call[2].operation === "mark").map(call => call[2].expectations), [[], [{ kind: "wheel", x: 10, y: 20 }]]);
+});
+
+test("only the declared mouse button is matched", async () => {
+  for (const button of [1, 2]) {
+    const { epoch, run } = await mouse({ button });
+    assert.equal((await run()).interaction_epoch, epoch);
+  }
+  const { f, epoch, run } = await mouse({ beforePress: f => f.chrome.input(2, { type: "pointerdown", ...point, button: 2 }) });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+});
+
+const key = (type, code, params = {}) => ({ method: "Input.dispatchKeyEvent", params: { type, code, ...params } });
+const insert = { method: "Input.insertText", params: { text: "agent text" } };
+
+async function typing(commands, observed, { field = { localName: "textarea" }, beforeKeyup } = {}) {
+  const f = await setup();
+  new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+  const epoch = (await f.fresh()).interaction_epoch;
+  f.chrome.sentinels.get("2:0").focus(field);
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    const result = await send(target, method, params);
+    if (method.startsWith("Input.")) {
+      const event = (type, fields) => f.chrome.input(2, { type, target: field, ...fields });
+      if (params.type === "keyDown" || params.type === "rawKeyDown") event("keydown", { code: params.code });
+      if (params.type === "keyUp") event("keyup", { code: params.code, target: beforeKeyup ?? field });
+      observed?.(params.type, event);
+      if (beforeKeyup && params.type === "keyDown") f.chrome.sentinels.get("2:0").focus(beforeKeyup);
+    }
+    return result;
+  };
+  return { f, epoch, run: () => f.run({ ...f.cdp(commands), interaction_epoch: epoch }) };
+}
+
+const textEvents = event => { event("beforeinput"); event("input"); };
+
+test("the declared key and its text events match, but a different physical key counts", async () => {
+  const commands = [key("keyDown", "KeyA", { text: "a" }), key("keyUp", "KeyA")];
+  for (const person of [false, true]) {
+    const { f, epoch, run } = await typing(commands, (type, event) => {
+      if (type !== "keyDown") return;
+      if (person) event("keydown", { code: "KeyB" });
+      textEvents(event);
+    });
+    if (person) {
+      await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+      assert.equal(await f.epochs.sample(2), epoch + 1);
+    } else assert.equal((await run()).interaction_epoch, epoch);
+  }
+});
+
+test("insertText and standalone char bind only the element focused at mark receipt", async () => {
+  for (const command of [insert, key("char", "KeyA", { text: "a" })]) {
+    for (const person of [false, true]) {
+      const { f, epoch, run } = await typing([command], (_, event) => {
+        if (person) event("input", { target: { localName: "input" } });
+        textEvents(event);
+      });
+      if (person) {
+        await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+        assert.equal(await f.epochs.sample(2), epoch + 1);
+      } else assert.equal((await run()).interaction_epoch, epoch);
+    }
+  }
+});
+
+test("editing defaults on the element focused at keydown match only the reviewed keys", async () => {
+  for (const [code, kinds] of [
+    ["Backspace", ["beforeinput", "input"]], ["Delete", ["beforeinput", "input"]],
+    ["Enter", ["beforeinput", "input"]], ...["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].map(code => [code, ["input"]]),
+  ]) {
+    const field = kinds.includes("beforeinput") ? { localName: "textarea" } : { localName: "input", type: "range" };
+    const { epoch, run } = await typing([key("keyDown", code), key("keyUp", code)], (type, event) => {
+      if (type === "keyDown") for (const kind of kinds) event(kind);
+    }, { field });
+    assert.equal((await run()).interaction_epoch, epoch, code);
+  }
+  for (const code of ["Backspace", "ArrowDown", "KeyA", "Escape", "Tab"]) {
+    const field = code === "ArrowDown" ? { localName: "input", type: "radio" } : { localName: "textarea" };
+    const { f, epoch, run } = await typing([key("keyDown", code), key("keyUp", code)], (type, event) => {
+      if (type === "keyDown") event("input", code === "Backspace" || code === "ArrowDown" ? { target: { ...field } } : {});
+    }, { field });
+    await assert.rejects(run(), { reason: "interaction_epoch_changed" }, code);
+    assert.equal(await f.epochs.sample(2), epoch + 1);
+  }
+});
+
+test("an arrow key can match input only on a reviewed focused native control", async () => {
+  const native = [{ localName: "select" }, ...["range", "number", "date", "datetime-local", "month", "week", "time"].map(type => ({ localName: "input", type }))];
+  const other = [{ localName: "textarea" }, { localName: "div", isContentEditable: true }, { localName: "input", type: "text" }];
+  for (const field of [...native, ...other]) {
+    const { f, epoch, run } = await typing([key("keyDown", "ArrowDown"), key("keyUp", "ArrowDown")], (type, event) => {
+      if (type === "keyDown") event("input");
+    }, { field });
+    if (native.includes(field)) assert.equal((await run()).interaction_epoch, epoch);
+    else {
+      await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+      assert.equal(await f.epochs.sample(2), epoch + 1);
+    }
+  }
+});
+
+test("Enter matches a focused button or exactly the default submit button, never a click in a formless field", async () => {
+  const form = { getRootNode: () => ({ querySelectorAll: () => [first, second] }) };
+  const first = { localName: "button", type: "submit", form, matches: () => false };
+  const second = { localName: "button", type: "submit", form, matches: () => false };
+  const field = { localName: "input", type: "text", form };
+  const noForm = { localName: "input", type: "text" };
+  for (const [focused, clicked, matches] of [[first, first, true], [field, first, true], [field, second, false], [noForm, noForm, false], [noForm, first, false]]) {
+    const { epoch, run } = await typing([key("keyDown", "Enter"), key("keyUp", "Enter")], (type, event) => {
+      if (type === "keyDown") event("click", { target: clicked });
+    }, { field: focused });
+    if (matches) assert.equal((await run()).interaction_epoch, epoch);
+    else await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  }
+});
+
+test("Space matches activation on its focused button, not other elements", async () => {
+  const button = { localName: "button", type: "button" };
+  const nextButton = { localName: "button", type: "button" };
+  const checkbox = { localName: "input", type: "checkbox" };
+  const other = { localName: "div" };
+  for (const [phase, field, target, beforeKeyup, matches] of [
+    ["keyDown", checkbox, checkbox, undefined, true], ["keyUp", checkbox, checkbox, undefined, true],
+    ["keyUp", button, button, undefined, true], ["keyUp", button, button, nextButton, false],
+    ["keyUp", other, other, undefined, false], ["keyDown", button, other, undefined, false],
+  ]) {
+    const { epoch, run } = await typing([key("keyDown", "Space"), key("keyUp", "Space")], (type, event) => {
+      if (type !== phase) return;
+      event("click", { target });
+      if (target === checkbox) event("input", { target });
+    }, { field, beforeKeyup });
+    if (matches) assert.equal((await run()).interaction_epoch, epoch);
+    else await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  }
+});
+
+test("the person's Tab between Space keydown and keyup changes the epoch", async () => {
+  const field = { localName: "button", type: "button" };
+  const next = { localName: "button", type: "button" };
+  const { f, epoch, run } = await typing([key("keyDown", "Space"), key("keyUp", "Space")], (type, event) => {
+    if (type === "keyDown") event("keydown", { code: "Tab" });
+  }, { field, beforeKeyup: next });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+  assert.deepEqual(calls(f).map(call => call[3].type), ["keyDown", "keyUp"]);
+});
+
+const mark = (s, id, expectations) => s.send("mark", { mark: id, documentId: "document-one", expectations });
+
+test("a lost close expires after one second and a new mark replaces the old one", () => {
+  const s = sentinel();
+  const event = type => s.event({ type, isTrusted: true, ...point });
+  const expected = kind => [{ kind, x: 10, y: 20, button: 0 }];
+  mark(s, "old-mark", expected("pointerdown"));
+  mark(s, "new-mark", [...expected("mousedown"), ...expected("mouseup")]);
+  s.advance(999);
+  event("pointerdown");
+  event("mousedown");
+  s.advance(1);
+  event("mouseup");
+  assert.deepEqual(s.send("sample").interactions.map(event => event.agent), [undefined, "new-mark", undefined]);
+});
+
+test("the matching close drops every unconsumed expectation", () => {
+  const s = sentinel();
+  const expected = kind => ({ kind, x: 10, y: 20, button: 0 });
+  const close = id => s.send("close", { mark: id, documentId: "document-one" });
+  const event = type => s.event({ type, isTrusted: true, ...point });
+  mark(s, "current", [expected("pointerup"), expected("mouseup")]);
+  close("previous");
+  event("pointerup");
+  close("current");
+  event("mouseup");
+  assert.deepEqual(s.send("sample").interactions.map(event => event.agent), ["current", undefined]);
+});
+
+test("history and notifications contain no expected code, point, button, or element reference", () => {
+  const scan = observations => {
+    for (const { interactions } of observations) for (const event of interactions) {
+      assert.deepEqual(Object.keys(event).sort(), (event.agent ? ["agent", "at", "kind", "sequence"] : ["at", "kind", "sequence"]));
+    }
+  };
+  assert.throws(() => scan([{ interactions: [{ sequence: 1, at: 0, kind: "keydown", agent: "one", code: "KeyA" }] }]), assert.AssertionError);
+  const s = sentinel();
+  mark(s, "one", [{ kind: "keydown", code: "KeyA" }, { kind: "pointerdown", x: 10, y: 20, button: 0 }]);
+  s.event({ type: "keydown", isTrusted: true, code: "KeyA", target: { value: "private" } });
+  s.event({ type: "pointerdown", isTrusted: true, ...point });
+  s.event({ type: "pointerdown", isTrusted: true, ...point });
+  const sampled = s.send("sample");
+  scan([...s.messages, sampled]);
+  assert.deepEqual(sampled.interactions.map(event => event.agent), ["one", "one", undefined]);
+});

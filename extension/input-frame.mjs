@@ -26,6 +26,56 @@ async function readFrameFocus(frames, { frame, target }, command, backendNodeId,
 
 export const FOCUS_EMULATION = "Emulation.setFocusEmulationEnabled";
 export const FRAME_INPUT_METHODS = new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent"]);
+export const isMarkedInput = method => FRAME_INPUT_METHODS.has(method) || method === "Input.insertText";
+
+const textEvents = () => ["beforeinput", "input"].map(kind => ({ kind, target: "focus" }));
+const valueKeys = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
+const spaceEvents = () => ["click", "input"].map(kind => ({ kind, target: "space" }));
+
+export function expectedInput({ method, params }, point) {
+  if (method === "Input.insertText" || method === "Input.dispatchKeyEvent" && params.type === "char") {
+    return { focus: "receipt", expectations: textEvents() };
+  }
+  if (method === "Input.dispatchKeyEvent") {
+    const { type, code } = params;
+    if (typeof code !== "string" || !code) return { expectations: [] };
+    if (type === "keyUp") return code === "Space"
+      ? { focus: "receipt", expectations: [{ kind: "keyup", code, target: "focus" }, ...spaceEvents()] }
+      : { expectations: [{ kind: "keyup", code }] };
+    if (type !== "keyDown" && type !== "rawKeyDown") return { expectations: [] };
+    const expectations = [{ kind: "keydown", code }];
+    if (type === "keyDown" && params.text || ["Backspace", "Delete", "Enter"].includes(code)) expectations.push(...textEvents());
+    if (code === "Enter") expectations.push({ kind: "click", target: "enter" });
+    if (code === "Space") expectations.push(...spaceEvents().filter(event => !expectations.some(expected => expected.kind === event.kind)));
+    if (valueKeys.has(code) && !expectations.some(event => event.kind === "input")) expectations.push({ kind: "input", target: "value" });
+    return { focus: "keydown", expectations };
+  }
+  if (!point) return { expectations: [] };
+  const { type, clickCount } = params;
+  const position = { x: Math.round(point.x), y: Math.round(point.y) };
+  if (type === "mouseWheel") return { expectations: [{ kind: "wheel", ...position }] };
+  const button = ["left", "middle", "right"].indexOf(params.button);
+  if (button < 0) return { expectations: [] };
+  let kinds = [];
+  if (type === "mousePressed") kinds = ["pointerdown", "mousedown"];
+  if (type === "mouseReleased") {
+    kinds = ["pointerup", "mouseup"];
+    if (button === 0 && (clickCount === 1 || clickCount === 2)) kinds.push("click");
+    if (button === 0 && clickCount === 2) kinds.push("dblclick");
+  }
+  return { expectations: kinds.map(kind => ({ kind, button, ...position })) };
+}
+
+// Chrome applies browser zoom to the command as it enters the widget and
+// removes layout zoom when exposing DOM client coordinates. Both sides here
+// are CSS pixels, not device pixels: multiplying by DPR would scale twice.
+// Pinch zoom and a shifted visual viewport do not share that coordinate origin.
+export function cssInputPoint(metrics, params) {
+  const viewport = metrics.cssVisualViewport;
+  return viewport?.scale === 1 && viewport.offsetX === 0 && viewport.offsetY === 0
+    && [params.x, params.y].every(Number.isFinite) ? { x: params.x, y: params.y } : null;
+}
+
 const HAS_PAINT = 'performance.getEntriesByName("first-paint", "paint").length > 0';
 // Chrome publishes this entry from presentation feedback, after RAF callbacks
 // and rendering work. Check the buffered entry too, so already drawn pages

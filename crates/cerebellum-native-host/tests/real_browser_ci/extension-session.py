@@ -320,6 +320,17 @@ def report_open_tab_error(call):
         print(f"Could not read the open_tab diagnostic: {error}", flush=True)
 
 
+def report_input_marks(call):
+    target = fixture_target(call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
+    worker = attach_target(call, target)
+    try:
+        marks = evaluate(call, worker, "globalThis.__ckFixtureInputMarks")
+    finally:
+        call("Target.detachFromTarget", {"sessionId": worker})
+    print(f"Input mark acknowledgements (microseconds; false means refused): {json.dumps(marks)}", flush=True)
+    return marks
+
+
 def document_peer_control(call, url):
     worker = attach_target(call, fixture_target(call, "service_worker",
                                                 f"chrome-extension://{EXTENSION_ID}/service-worker.mjs"))
@@ -895,7 +906,12 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
                 assert trace.guard_overlap_blocked, "the cross-tab attachment was not tested during the popup guard"
                 trace.dump()
             document_peer_control(call, peer_url)
+            assert report_input_marks(call), "no input mark acknowledgements were recorded"
         except Exception:
+            try:
+                report_input_marks(call)
+            except Exception as error:
+                print(f"Could not read the input mark diagnostics: {error}", flush=True)
             if trace:
                 trace.dump()
             if WINDOWS:
@@ -916,7 +932,23 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     source = worker.read_text(encoding="utf-8")
     start = "if (globalThis.chrome?.runtime?.id) start(globalThis.chrome);"
     assert source.count(start) == 1, "extension worker entry point changed"
-    fixture_start = "const fixture = start(globalThis.chrome);\nglobalThis.__ckFixturePeers = fixture.peers;"
+    fixture_start = """
+globalThis.__ckProbeReadDiagnostics = true;
+globalThis.__ckFixtureInputMarks = [];
+const info = console.info.bind(console);
+console.info = (message, ...args) => {
+  const prefix = 'Agent probe read: ';
+  if (typeof message === 'string' && message.startsWith(prefix)) {
+    const row = JSON.parse(message.slice(prefix.length));
+    if (row.event === 'input_mark_ack') {
+      globalThis.__ckFixtureInputMarks.push([row.elapsedMicros, row.acknowledged]);
+    }
+  }
+  return info(message, ...args);
+};
+const fixture = start(globalThis.chrome);
+globalThis.__ckFixturePeers = fixture.peers;
+"""
     if WINDOWS:
         # The wire reply hides unexpected Chrome errors. Keep the first one in
         # the disposable worker and stderr so CI can show it without changing replies.

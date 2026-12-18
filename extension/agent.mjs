@@ -6,7 +6,7 @@ import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, requirePaintedFrame } from "./input-frame.mjs";
+import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, isMarkedInput, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
@@ -290,9 +290,6 @@ export class Agent {
   async waitForClickDownload(state) {
     const click = state.clickObservation;
     if (!click?.navigationUrl || click.committed || click.download) return;
-    // The mouse release has finished. Count the person's input while waiting
-    // for the download response instead of treating it as part of the click.
-    this.epochs.endAction(state.actionWindow);
     let timer;
     try {
       await new Promise(resolve => {
@@ -354,7 +351,7 @@ export class Agent {
         const pending = this.attach(state).then(async () => {
           probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_done" });
           state.attached = true;
-          state.actionWindow = this.epochs.beginAction(state.tabId);
+          state.inputAction = this.epochs.beginAction(state.tabId);
           if (state.cancelled || this.connectionEpoch !== state.epoch) {
             await this.detach(state);
             if (!state.attached) this.active.delete(state);
@@ -417,15 +414,13 @@ export class Agent {
           else await state.navigationGuard?.finish();
         }
       } finally {
-        // Keep the window open until Chrome actually detaches, even if the
-        // caller's deadline expires before the detach promise settles.
         probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_start" });
         try {
           const pending = this.chrome.debugger.detach({ tabId: state.tabId }).then(() => {
             probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_done" });
             state.attached = false;
             state.frames?.close();
-            this.epochs.endAction(state.actionWindow);
+            this.epochs.endAction(state.inputAction);
             if (state.cancelled) this.active.delete(state);
             return state.navigationGuard?.close();
           });
@@ -450,19 +445,50 @@ export class Agent {
       let unconfirmed = !state.attached;
       if (state.attached) {
         const popups = state.navigationGuard?.popups;
-        for (const [key, { target, method, params }] of [...state.held]) {
+        for (const [key, { target, method, params, scope }] of [...state.held]) {
           if (popups) await this.guardCleanupRelease(popups);
+          let mark;
+          try {
+            if (this.tabs.tabs.has(state.tabId)) {
+              const declaration = await this.inputDeclaration(state, target, scope, { method, params });
+              mark = await this.epochs.markInput(state.tabId, state.inputAction, scope ? scope.frame.web_navigation_frame_id : 0, declaration);
+              mark.dispatched();
+            }
+          } catch {
+            // The press already happened. An unavailable observer cannot
+            // prevent its owed release, but it cannot attribute that release.
+            mark?.close();
+            mark = undefined;
+          }
           popups?.noteInput();
           try {
             await bounded(this.chrome.debugger.sendCommand(target, method, params), "reply");
             state.held.delete(key);
           } catch { unconfirmed = true; }
-          finally { popups?.noteInput(); }
+          finally { mark?.close(); popups?.noteInput(); }
         }
       }
       if (unconfirmed) throw new Refusal("input_release_unconfirmed", "read again", { input_dispatched: true });
     })();
     return state.releasing;
+  }
+
+  async inputDeclaration(state, target, scope, command) {
+    let point;
+    if (command.method === "Input.dispatchMouseEvent" && command.params.type !== "mouseMoved") {
+      try {
+        const read = async () => {
+          if (!scope) {
+            await this.guard(state);
+            return cssInputPoint(await this.chrome.debugger.sendCommand(target, "Page.getLayoutMetrics", {}), command.params);
+          }
+          const { mappings } = await state.frames.read();
+          return new FrameGeometry(state.frames, mappings).observerPoint(scope.frame, command.params);
+        };
+        point = await bounded(read(), "dispatch", 250);
+      } catch { /* Without exact geometry, the command has no pointer expectations. */ }
+    }
+    return expectedInput(command, point);
   }
 
   async guardCleanupRelease(popups) {
@@ -690,8 +716,6 @@ export class Agent {
         let tabReadFailed = false;
         try {
           if (settle && !state.cancelled && state.navigationNetwork) {
-            // Count the person's input while waiting for the page to settle.
-            this.epochs.endAction(state.actionWindow);
             const result = await settlePage(this.chrome, { tabId: state.tabId }, state.plan.navigation_guard.settle, async () => {
               await this.guard(state);
               state.navigationGuard.check(state.navigationDispatched);
@@ -761,7 +785,6 @@ export class Agent {
       this.settleClickNavigation(state, true);
       let command = { ...planned, params: resolveParams(planned.params, results) };
       const focusCheck = command.method === HAS_FOCUS_METHOD;
-      if (focusCheck) this.epochs.endAction(state.actionWindow);
       await this.guard(state);
       const kind = classifyCommand(command);
       const checkInput = kind === "input" || focusCheck;
@@ -769,6 +792,7 @@ export class Agent {
       const scope = command.frame_id ? await state.frames.resolve(command, rootRead) : null;
       const target = scope?.target ?? { tabId: state.tabId };
       const frameId = scope?.frame.web_navigation_frame_id ?? 0;
+      let inputMark;
       if (!needsInputBaseline && hasRead && kind === "read" && !preSampleAttempted) {
         preSampleAttempted = true;
         try {
@@ -799,7 +823,6 @@ export class Agent {
         const paintKey = JSON.stringify([target.sessionId, scope?.frame.frame_id, scope?.frame.loader_id]);
         const checkPaint = FRAME_INPUT_METHODS.has(command.method) && !paintedFrames.has(paintKey);
         if (checkPaint) {
-          this.epochs.endAction(state.actionWindow);
           // The waiting plan ran before Rust's live hit and classification
           // checks. Here, if the frame has not painted yet, refuse rather than
           // wait, because the point Rust checked would be stale by then.
@@ -832,6 +855,7 @@ export class Agent {
         const { focusBackendNodeId, ...keyboardParams } = command.params;
         if (focusBackendNodeId !== undefined) command = { ...command, params: keyboardParams };
         if (pressed?.focusBackendNodeId !== undefined) command = { ...command, params: pressed.params };
+        const markedInput = isMarkedInput(command.method);
         let groupChecks = 0;
         let retryingHint = false;
         for (;;) {
@@ -846,6 +870,11 @@ export class Agent {
             groupChecks++;
             current = await bounded(popups.groupIsCurrent(), "reply", remaining);
           }
+          if (current && markedInput) {
+            const declaration = await this.inputDeclaration(state, target, scope, command);
+            if (!popups) await this.guard(state);
+            inputMark = await this.epochs.markInput(state.tabId, state.inputAction, scope ? scope.frame.web_navigation_frame_id : 0, declaration);
+          }
           if (current && clickTarget) {
             const { mappings } = await state.frames.read();
             await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
@@ -857,6 +886,8 @@ export class Agent {
           // can veto the membership sample; any retry also repeats the renderer check.
           if (popups && membershipHint !== this.tabs.membershipHintGeneration) {
             if (groupChecks >= 2) throw new Refusal("interaction_epoch_changed");
+            inputMark?.close();
+            inputMark = undefined;
             retryingHint = true;
             continue;
           }
@@ -874,8 +905,9 @@ export class Agent {
             }
             continue;
           }
-          if (popups || clickTarget) {
+          if (popups || clickTarget || inputMark) {
             this.alive(state);
+            if (!popups && inputMark && membershipHint !== this.tabs.membershipHintGeneration) throw new Refusal("interaction_epoch_changed");
             if (this.claims.get(state.tabId) !== state.route) throw new Refusal(clickTarget ? "interaction_epoch_changed" : "tab_not_claimed");
             if (Number.isSafeInteger(state.plan.interaction_epoch)) {
               const record = this.epochs.record(state.tabId);
@@ -887,7 +919,7 @@ export class Agent {
         }
         state.navigationGuard?.check(state.navigationDispatched);
         if (clickTarget) command = { ...command, params: mouseParams };
-        if (checkPaint) state.actionWindow = this.epochs.beginAction(state.tabId);
+        inputMark?.dispatched();
         if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;
         if (kind === "navigate") {
           state.navigationDispatched = true;
@@ -897,7 +929,7 @@ export class Agent {
         // A press or key-down owes its release from before it is sent until
         // Chrome acknowledges that release (see releaseHeld).
         const owed = releaseOwed(command);
-        if (owed) (state.held ??= new Map()).set(owed.key, { target, ...owed.release, focusBackendNodeId });
+        if (owed) (state.held ??= new Map()).set(owed.key, { target, ...owed.release, focusBackendNodeId, scope });
         let result;
         if (kind === "wait") {
           result = await this.wait(state, command.params.ms);
@@ -932,12 +964,12 @@ export class Agent {
           try {
             result = await bounded(this.chrome.debugger.sendCommand(target, command.method, command.params), "reply");
           } finally {
+            inputMark?.close();
+            inputMark = undefined;
             if (kind === "input") state.navigationGuard?.popups.noteInput();
             if (discharged?.startsWith("mouse:")) state.popupAttributionEnded = true;
           }
           if (focusPreparation) {
-            // Person input during the bounded wait is not debugger input.
-            this.epochs.endAction(state.actionWindow);
             await requirePaintedFrame(this.chrome, target, scope?.frame, () => this.guard(state), true);
           }
         }
@@ -960,6 +992,8 @@ export class Agent {
         if (error instanceof Refusal) throw error;
         results.push({ error: debuggerError(error) });
         break;
+      } finally {
+        inputMark?.close();
       }
       await this.guard(state);
     }

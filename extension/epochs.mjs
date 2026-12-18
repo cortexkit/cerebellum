@@ -39,16 +39,17 @@ const inputCause = (kind, frameId) => OBSERVED_INPUT_EVENTS.includes(kind) ? `in
 // Only group members are instrumented. The observer has no debugger dependency,
 // so human input while the per-action debugger is detached still invalidates refs.
 export class InteractionEpochs {
-  constructor(chrome, tabs, now = () => performance.timeOrigin + performance.now()) {
+  constructor(chrome, tabs) {
     this.chrome = chrome;
     this.tabs = tabs;
     this.records = new Map();
-    this.now = now;
     this.installing = new Map();
+    this.nextMark = 0;
+    this.markPrefix = crypto.randomUUID();
   }
 
   record(tabId) {
-    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), actions: [], available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), cause: undefined });
+    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), cause: undefined });
     return this.records.get(tabId);
   }
 
@@ -76,13 +77,79 @@ export class InteractionEpochs {
   }
 
   beginAction(tabId) {
-    const action = { start: this.now(), end: null };
-    this.record(tabId).actions.push(action);
+    const record = this.record(tabId);
+    const action = { record, marks: new Map() };
+    record.action = action;
     return action;
   }
 
   endAction(action) {
-    if (action && action.end === null) action.end = this.now();
+    if (action && action.record.action === action) delete action.record.action;
+    action?.marks.clear();
+  }
+
+  async markInput(tabId, action, frameId, declaration) {
+    const record = this.records.get(tabId);
+    const previous = record?.documents.get(frameId);
+    const continuity = record?.continuity;
+    const current = () => record && this.records.get(tabId) === record && record.action === action
+      && record.available && !record.coverageLost && record.continuity === continuity
+      && record.documents.get(frameId)?.documentId === previous?.documentId;
+    const unavailable = problem => {
+      const error = observerUnavailable(problem);
+      error.detail.input_dispatched = false;
+      return error;
+    };
+    if (!action || !previous || !current()) {
+      probeReadDiagnostic("input_mark_ack", { elapsedMicros: 0, acknowledged: false });
+      throw unavailable(record?.observerProblem);
+    }
+    const mark = `${this.markPrefix}:${++this.nextMark}`;
+    const chromeDocument = record.confirmedDocuments.get(frameId);
+    const target = chromeDocument ? { documentId: chromeDocument } : { frameId };
+    const send = (operation, fields = {}) => this.chrome.tabs.sendMessage(tabId, {
+      kind: "agent-sentinel", operation, mark, documentId: previous.documentId, ...fields,
+    }, target);
+    const close = () => {
+      // A late or lost close cannot authorize anything beyond the sentinel's
+      // expiry. Attempt it even if the mark's reply was lost.
+      try { send("close").catch(() => {}); } catch {}
+    };
+    const start = performance.now();
+    let elapsed;
+    let acknowledged = false;
+    let problem;
+    try {
+      const reply = await bounded(send("mark", declaration), "dispatch", 250);
+      elapsed = performance.now() - start;
+      if (elapsed > 250) {
+        problem = "sample_timeout";
+        throw unavailable(problem);
+      }
+      if (!current()) throw unavailable();
+      if (reply?.documentId !== previous.documentId) problem = "observer_replaced";
+      else if (reply.mark !== mark) problem = "sample_failed";
+      else if (reply.sequence < previous.sequence || reply.observedAt < previous.observedAt) problem = "history_gap";
+      if (problem) throw unavailable(problem);
+      try { this.accept(tabId, frameId, reply); }
+      catch { problem = "history_gap"; throw unavailable(problem); }
+      acknowledged = true;
+      return {
+        close,
+        dispatched: () => {
+          if (!current()) throw unavailable(record.observerProblem);
+          // Samples can recover delayed notifications after close. Retain the
+          // mark identity, not its expectations, until this action is done.
+          action.marks.set(mark, { frameId, documentId: previous.documentId, continuity, sequence: reply.sequence });
+        },
+      };
+    } catch (error) {
+      close();
+      if (current()) markUnavailable(record, problem ?? problemForMessage(diagnosticReason(error)));
+      throw unavailable(record.observerProblem);
+    } finally {
+      probeReadDiagnostic("input_mark_ack", { elapsedMicros: Math.round((elapsed ?? performance.now() - start) * 1000), acknowledged });
+    }
   }
 
   async observe(message, sender) {
@@ -115,13 +182,14 @@ export class InteractionEpochs {
       if (event.sequence <= sequence) continue;
       if (event.sequence !== sequence + 1) throw new Refusal("interaction_continuity_lost");
       sequence = event.sequence;
-      if (!record.actions.some(action => event.at >= action.start && (action.end === null || event.at < action.end))) {
+      const mark = record.action?.marks.get(event.agent);
+      if (!(mark && sameDocument && !record.coverageLost && mark.frameId === frameId
+          && mark.documentId === observation.documentId && mark.continuity === record.continuity && event.sequence > mark.sequence)) {
         increments += 1;
         cause = inputCause(event.kind, frameId);
       }
     }
-    // A truncated history cannot prove which side of attach/detach the missing
-    // input belongs to. Fail closed instead of discounting unknown events.
+    // Missing events cannot be attributed. Fail closed on truncated history.
     if (sequence !== observation.sequence) throw new Refusal("interaction_continuity_lost");
     if (!sameDocument) record.continuity += 1;
     record.epoch += increments;
@@ -211,8 +279,6 @@ export class InteractionEpochs {
     record.confirmedDocuments = new Map(frames.map(frame => [frame.frameId, frame.documentId]));
     if (recover) record.coverageLost = false;
     delete record.observerProblem;
-    const sampledThrough = Math.min(...[...record.documents.values()].map(document => document.observedAt));
-    record.actions = record.actions.filter(action => action.end === null || action.end > sampledThrough);
     return record.epoch;
   }
 

@@ -27,11 +27,10 @@ test("a page scroll reaches Chrome unchanged and leaves the interaction epoch wh
   const send = f.chrome.debugger.sendCommand;
   f.chrome.debugger.sendCommand = async (...args) => {
     const result = await send(...args);
-    // What the page sees while our scroll runs: scroll events the observer
-    // ignores, and even a trusted wheel event, all inside the action window.
+    // Scroll events fired by DOM.scrollIntoViewIfNeeded aren't trusted input
+    // kinds the sentinel observes.
     if (args[1] === "DOM.scrollIntoViewIfNeeded") {
       f.chrome.input(2, { type: "scroll" });
-      f.chrome.input(2, { type: "wheel" });
     }
     return result;
   };
@@ -48,6 +47,18 @@ test("a page scroll reaches Chrome unchanged and leaves the interaction epoch wh
   f.chrome.input(2, { type: "wheel" });
   await assert.rejects(f.run({ ...f.cdp(scrollPlan), interaction_epoch: epoch }), { reason: "interaction_epoch_changed" });
   assert.equal(sentScrolls(f.chrome).length, 2);
+});
+
+test("a person's wheel counts during a native scroll command", async () => {
+  const f = await setup();
+  const epoch = (await f.fresh()).interaction_epoch;
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === pageScroll.method) f.chrome.input(2, { type: "wheel" });
+    return send(target, method, params);
+  };
+  await assert.rejects(f.run({ ...f.cdp([pageScroll]), interaction_epoch: epoch }), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
 });
 
 test("a scroll needs a read of the tab first", async () => {

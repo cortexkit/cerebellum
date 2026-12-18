@@ -7,7 +7,7 @@
     { "type": "relay", "message": { "id": 1, "epoch": 23, "body": { "type": "dispatch" } } }
   ],
   "extension_to_host": [
-    { "type": "relay", "message": { "id": 1, "epoch": 23, "body": { "type": "attached", "extension_revision": 27 } } },
+    { "type": "relay", "message": { "id": 1, "epoch": 23, "body": { "type": "attached", "extension_revision": 30 } } },
     { "type": "relay", "message": { "id": 1, "epoch": 23, "body": { "type": "dispatched", "input_dispatched": false } } }
   ]
 }

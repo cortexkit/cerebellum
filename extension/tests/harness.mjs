@@ -6,14 +6,14 @@ import { fakeChrome } from "./fake-chrome.mjs";
 
 export const route = { channel: 2, epoch: 1 };
 export const read = { method: "Accessibility.getFullAXTree", params: {} };
-export const press = { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 20, button: "left" } };
-export const release = { method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 10, y: 20, button: "left" } };
+export const press = { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 20, button: "left", clickCount: 1 } };
+export const release = { method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 10, y: 20, button: "left", clickCount: 1 } };
 export async function setup() {
   const chrome = fakeChrome();
   let agent;
   const tabs = new AgentTabs(chrome, id => agent?.withdraw(id), id => epochs.install(id));
   await tabs.ready;
-  const epochs = new InteractionEpochs(chrome, tabs, () => chrome.now());
+  const epochs = new InteractionEpochs(chrome, tabs);
   agent = new Agent(chrome, tabs, epochs);
   agent.connect(50);
   const record = await tabs.join(2, "handed");
