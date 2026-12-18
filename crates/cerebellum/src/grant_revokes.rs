@@ -10,7 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::Instant};
 
-use crate::{permissions, Planes};
+use crate::{email_rules, permissions, Planes};
 
 mod transport;
 #[cfg(not(test))]
@@ -95,6 +95,23 @@ struct Revoke {
     module: String,
     grant_id: String,
     requested_at_ms: u64,
+    /// Only the exact string "device" says the person passed the device
+    /// check. Any other value, including `"Device"` or `true`, counts as absent
+    /// and still applies the revoke, so it keeps a "Don't allow" rule rather
+    /// than failing to decode.
+    #[serde(default, deserialize_with = "device_check")]
+    check: email_rules::DenialCheck,
+}
+
+fn device_check<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<email_rules::DenialCheck, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(if value == "device" {
+        email_rules::DenialCheck::Device
+    } else {
+        email_rules::DenialCheck::Absent
+    })
 }
 
 impl Revoke {
@@ -226,9 +243,14 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
         // gate: the malformed record could have revoked a remembered grant.
         return bounded(delivery.term()).await;
     };
-    let (outcome, _) = permissions::revoke(planes, &event.grant_id, Some(event.requested_at_ms))
-        .await
-        .map_err(|_| ())?;
+    let (outcome, _) = permissions::revoke(
+        planes,
+        &event.grant_id,
+        Some(event.requested_at_ms),
+        event.check,
+    )
+    .await
+    .map_err(|_| ())?;
     bounded(reader.confirm(&Confirmation {
         revoke_id: event.revoke_id,
         grant_id: event.grant_id,

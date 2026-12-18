@@ -275,6 +275,182 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
     assert_eq!(bus.0.lock().unwrap().confirms[1]["outcome"], "not_found");
 }
 
+// Published revoke events from Cingulate's permissions-deny-revoke-v1 samples:
+// case `revoke-deny-ck` (a checked removal of a denial) and case
+// `revoke-allow-ck` (an allow, without `check`). Each test swaps in this
+// module and a real rule id.
+const CHECKED_DENY_EVENT: &[u8] = br#"{"check":"device","grant_id":"plxr_deny","module":"plexus","requested_at_ms":1060000,"revoke_id":"rvk_1"}"#;
+const UNCHECKED_EVENT: &[u8] =
+    br#"{"grant_id":"plxr_allow","module":"plexus","requested_at_ms":1060000,"revoke_id":"rvk_1"}"#;
+// The confirmation a guard sends when it keeps a denial because the revoke
+// carried no device check (case `guard-confirms-check-required`).
+const CHECK_REQUIRED_CONFIRMATION: &[u8] = br#"{"applied_at_ms":1060000,"grant_id":"plxr_deny","outcome":"check_required","revoke_id":"rvk_older"}"#;
+
+async fn planes_with_email_rule(
+    effect: crate::email_rules::Effect,
+    store: crate::email_rules::Store,
+) -> (Planes, crate::email_rules::Rule) {
+    use crate::email_rules::{Add, ComputerId, RecipientScope, ReviewedAccount};
+    let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
+    let mut management = crate::management::ManagementPlane::new(Arc::new(
+        crate::management::PlatformResolver::new(),
+    ));
+    management.email_rules = store;
+    planes.management = Arc::new(management);
+    let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
+    let rule = planes
+        .management
+        .email_rules
+        .add(
+            Add {
+                agent_id: "agent",
+                computer: &computer,
+                accounts: &[ReviewedAccount {
+                    mail_account_id: "mail-1".into(),
+                    addresses: vec!["Sender@example.org".into()],
+                }],
+                recipients: &RecipientScope::Anyone {},
+                effect,
+                replaces: None,
+            },
+            || true,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    (planes, rule)
+}
+
+/// The sample event addressed to `grant_id` in this module, with `check` set
+/// to the given JSON value, or removed when it is `None`.
+fn revoke_event(sample: &[u8], grant_id: &str, check: Option<Value>) -> Vec<u8> {
+    let mut event: Value = serde_json::from_slice(sample).unwrap();
+    event["module"] = json!("cerebellum");
+    event["grant_id"] = json!(grant_id);
+    match check {
+        Some(check) => event["check"] = check,
+        None => {
+            event.as_object_mut().unwrap().remove("check");
+        }
+    }
+    serde_json::to_vec(&event).unwrap()
+}
+
+async fn apply(planes: &Planes, body: Vec<u8>) -> Value {
+    let mut bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(body);
+    read_one(&mut bus, planes, &Gauges::default())
+        .await
+        .unwrap();
+    let state = bus.0.lock().unwrap();
+    assert_eq!(state.calls, ["publish", "published", "ack"]);
+    assert!(state.body.is_none());
+    state.confirms[0].clone()
+}
+
+#[test]
+fn check_required_confirmation_has_the_contract_sample_shape() {
+    let confirmation = Confirmation {
+        revoke_id: "rvk_older".into(),
+        grant_id: "plxr_deny".into(),
+        outcome: permissions::RevokeOutcome::CheckRequired,
+        applied_at_ms: 1_060_000,
+    };
+    assert_eq!(
+        serde_json::to_value(confirmation).unwrap(),
+        serde_json::from_slice::<Value>(CHECK_REQUIRED_CONFIRMATION).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_block_rule_revoke_without_the_device_check_keeps_the_rule_and_confirms_check_required() {
+    use crate::email_rules::{Effect, Store};
+    // Absent, a different spelling, a boolean and null all count as no check.
+    for check in [
+        None,
+        Some(json!("Device")),
+        Some(json!(true)),
+        Some(Value::Null),
+    ] {
+        let (planes, rule) = planes_with_email_rule(Effect::Block, Store::default()).await;
+        let body = revoke_event(CHECKED_DENY_EVENT, &rule.rule_id, check.clone());
+        let confirmation = apply(&planes, body).await;
+        assert_eq!(
+            confirmation,
+            json!({
+                "revoke_id":"rvk_1","grant_id":rule.rule_id,"outcome":"check_required",
+                "applied_at_ms":confirmation["applied_at_ms"],
+            }),
+            "check {check:?}"
+        );
+        assert_eq!(
+            planes.management.email_rules.list(None).await.unwrap(),
+            [rule],
+            "check {check:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_block_rule_revoke_with_the_device_check_removes_it_once_the_store_is_readable() {
+    use crate::email_rules::{Effect, Store};
+    let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-email-block-revoke");
+    let path = scratch.join("journal").join("email-rules.json");
+    let (planes, rule) =
+        planes_with_email_rule(Effect::Block, Store::isolated_disk(path.clone())).await;
+    let body = revoke_event(CHECKED_DENY_EVENT, &rule.rule_id, Some(json!("device")));
+
+    // An unreadable store neither confirms nor acknowledges the revoke.
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(body.clone());
+    assert_eq!(
+        read_one(&mut bus, &planes, &Gauges::default()).await,
+        Err(())
+    );
+    assert!(bus.0.lock().unwrap().calls.is_empty());
+    std::fs::write(&path, saved).unwrap();
+
+    let confirmation = apply(&planes, body).await;
+    assert_eq!(confirmation["outcome"], "revoked");
+    assert_eq!(confirmation["grant_id"], json!(rule.rule_id));
+    assert!(planes
+        .management
+        .email_rules
+        .list(None)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn an_allow_rule_revoke_applies_with_or_without_the_device_check() {
+    use crate::email_rules::{Effect, Store};
+    for check in [
+        None,
+        Some(json!("device")),
+        Some(json!("Device")),
+        Some(json!(true)),
+    ] {
+        let (planes, rule) = planes_with_email_rule(Effect::Allow, Store::default()).await;
+        let body = revoke_event(UNCHECKED_EVENT, &rule.rule_id, check.clone());
+        let confirmation = apply(&planes, body).await;
+        assert_eq!(confirmation["outcome"], "revoked", "check {check:?}");
+        assert!(
+            planes
+                .management
+                .email_rules
+                .list(None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "check {check:?}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn publish_failure_leaves_the_revoke_unacked_then_redelivery_drains() {
     let (planes, holder, id) = planes_with_takeover();

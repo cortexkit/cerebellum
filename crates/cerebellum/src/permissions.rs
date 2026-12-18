@@ -11,6 +11,11 @@ use crate::{management, AcceptedBindFacts, Frame, ModuleError, Planes};
 pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";
 pub(crate) const REVOKE: &str = "permissions.revoke";
+/// The operation name the daemon sees when the person must pass the device
+/// check before a "Don't allow" rule is removed. Approvals uses the same name
+/// for this check. It must never appear in the manifest's
+/// `confirm_operations`, so the daemon always asks the person.
+pub(crate) const UNBLOCK: &str = "permissions.unblock";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +23,9 @@ pub(crate) enum RevokeOutcome {
     NotFound,
     Revoked,
     KeptRegranted,
+    /// A "Don't allow" rule was kept because the revoke carried no device
+    /// check. The person can remove it again from Permissions.
+    CheckRequired,
 }
 
 impl RevokeOutcome {
@@ -149,13 +157,17 @@ pub(crate) async fn handle(
         list(planes, value).await
     } else {
         let id = value.expect("revoke requires an id");
-        revoke(planes, id, None).await.map(|(outcome, stopping)| {
-            if stopping {
-                json!({"outcome":outcome,"stopping":true})
-            } else {
-                json!({"outcome":outcome})
-            }
-        })
+        // Approvals asks for the device check before it sends a direct revoke
+        // of a "Don't allow" rule, so this route counts as checked.
+        revoke(planes, id, None, email_rules::DenialCheck::Device)
+            .await
+            .map(|(outcome, stopping)| {
+                if stopping {
+                    json!({"outcome":outcome,"stopping":true})
+                } else {
+                    json!({"outcome":outcome})
+                }
+            })
     };
     match result {
         Ok(reply) => crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await,
@@ -213,12 +225,30 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     Ok(json!({"grants": grants}))
 }
 
-fn describe_email_rule(row: &email_rules::Rule) -> Value {
-    let (subject_label, scope_label) = match row.effect {
+/// The subject and scope labels of an email rule row.
+fn email_rule_labels(effect: email_rules::Effect) -> (&'static str, &'static str) {
+    match effect {
         email_rules::Effect::Allow => ("Send email", "Send email from this account"),
         email_rules::Effect::Block => ("Block email", "Block email from this account"),
-    };
-    json!({
+    }
+}
+
+/// The device check summary for removing a Block email rule. It uses the
+/// wording Approvals uses when it removes a denial (`Remove the "Don't allow"
+/// rule "<scope_label>" in <module>`), so this module's own prompt and
+/// Approvals' prompt for the same row read alike. The listed holder has no
+/// label, so the summary names no holder.
+pub(crate) fn email_rule_unblock_summary() -> String {
+    let (_, scope_label) = email_rule_labels(email_rules::Effect::Block);
+    format!(
+        "Remove the \"Don't allow\" rule \"{scope_label}\" in {}",
+        crate::manifest::DISPLAY_NAME
+    )
+}
+
+fn describe_email_rule(row: &email_rules::Rule) -> Value {
+    let (subject_label, scope_label) = email_rule_labels(row.effect);
+    let mut described = json!({
         "id": row.rule_id,
         "agent_id": row.agent_id,
         "holder": {"kind": "agent", "agent_id": row.agent_id},
@@ -234,31 +264,38 @@ fn describe_email_rule(row: &email_rules::Rule) -> Value {
             "from": row.from,
             "recipients": row.recipients,
         },
-    })
+    });
+    // A Block rule is the person's standing "Don't allow" for this scope.
+    // Readers show it as refused and ask for the device check to remove it.
+    if row.effect == email_rules::Effect::Block {
+        described["effect"] = json!("deny");
+    }
+    described
 }
 
+/// Revoke one listed row. `check` says whether the person passed the device
+/// check; only email Block rules depend on it.
 pub(crate) async fn revoke(
     planes: &Planes,
     id: &str,
     requested_at_ms: Option<u64>,
+    check: email_rules::DenialCheck,
 ) -> Result<(RevokeOutcome, bool), StoreError> {
     if email_rules::is_rule_id(id) {
         // A rule id is never regranted; even an older request removes that
         // exact row. A paired device's clock can lag this computer's clock.
-        let removed = planes
+        let removal = planes
             .management
             .email_rules
-            .revoke(id)
+            .revoke_checked(id, check)
             .await
             .map_err(|_| StoreError::EmailRules)?;
-        return Ok((
-            if removed {
-                RevokeOutcome::Revoked
-            } else {
-                RevokeOutcome::NotFound
-            },
-            false,
-        ));
+        let outcome = match removal {
+            email_rules::Removal::Removed => RevokeOutcome::Revoked,
+            email_rules::Removal::NotFound => RevokeOutcome::NotFound,
+            email_rules::Removal::KeptDenial => RevokeOutcome::CheckRequired,
+        };
+        return Ok((outcome, false));
     }
     let store = planes.management.agent_grants();
     let now = store.now_ms();

@@ -127,7 +127,8 @@ impl Call<'_> {
             None => None,
         };
         if params.effect == Effect::Allow || replaced_effect == Some(Effect::Block) {
-            self.confirm(params.agent_id).await?;
+            self.confirm(params.agent_id, replaced_effect == Some(Effect::Block))
+                .await?;
             accounts::check_reviewed(&params.accounts, &self.read(&mut reader).await?)?;
         }
 
@@ -149,28 +150,40 @@ impl Call<'_> {
         Ok(json!({"result": {"rules": rules}}))
     }
 
-    async fn confirm(&self, agent_id: &str) -> Result<(), Failure> {
+    /// `unblock` is true when the save removes a Block rule. That asks for the
+    /// same device check Approvals asks before it removes a "Don't allow"
+    /// row, naming the rule; otherwise the save asks to widen sending.
+    async fn confirm(&self, agent_id: &str, unblock: bool) -> Result<(), Failure> {
         if !self.live() {
             return Err(Failure::Stopped);
         }
-        let name = match self.planes.management.ability_fleet_identity() {
-            Some(fleet) => fleet.name(agent_id).await,
-            None => None,
+        let (summary, daemon_operation) = if unblock {
+            (
+                crate::permissions::email_rule_unblock_summary(),
+                Some(crate::permissions::UNBLOCK),
+            )
+        } else {
+            let name = match self.planes.management.ability_fleet_identity() {
+                Some(fleet) => fleet.name(agent_id).await,
+                None => None,
+            };
+            // The summary text is provisional. Keep account and recipient data
+            // out of the OS confirmation prompt.
+            const SUMMARY_PREFIX: &str = "Change Apple Mail sending permissions for ";
+            let summary = format!(
+                "{SUMMARY_PREFIX}{}",
+                name.as_deref().unwrap_or("this Alfonso")
+            );
+            (summary, None)
         };
-        // The summary text is provisional. Keep account and recipient data
-        // out of the OS confirmation prompt.
-        const SUMMARY_PREFIX: &str = "Change Apple Mail sending permissions for ";
-        let summary = format!(
-            "{SUMMARY_PREFIX}{}",
-            name.as_deref().unwrap_or("this Alfonso")
-        );
-        match operator_confirmation::confirm(
+        match operator_confirmation::confirm_as(
             self.frame,
             self.writer,
             self.facts,
             self.planes,
             RULES_ADD,
             &summary,
+            daemon_operation,
         )
         .await
         {

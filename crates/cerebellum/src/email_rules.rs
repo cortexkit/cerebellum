@@ -106,6 +106,24 @@ fn valid_unique_addresses<'a>(
         })
 }
 
+/// Whether the person passed the device check before asking to remove a rule.
+/// Removing a Block rule (a "Don't allow" rule) can widen access, so it needs
+/// the check. Allow rules are removed either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DenialCheck {
+    Device,
+    #[default]
+    Absent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Removed,
+    NotFound,
+    /// A Block rule was kept because the request carried no device check.
+    KeptDenial,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     Unavailable,
@@ -255,15 +273,32 @@ impl Store {
         Ok(created)
     }
 
-    pub(crate) async fn revoke(&self, id: &str) -> Result<bool, Error> {
+    /// Remove one rule. The effect is checked under the same lock as the
+    /// removal, so a Block rule without `check` is never removed.
+    pub(crate) async fn revoke_checked(
+        &self,
+        id: &str,
+        check: DenialCheck,
+    ) -> Result<Removal, Error> {
         let mut state = self.state.lock().await;
         let (mut rows, present) = self.storage.read(&state.memory)?;
         let Some(index) = rows.iter().position(|row| row.rule_id == id) else {
-            return Ok(false);
+            return Ok(Removal::NotFound);
         };
+        if rows[index].effect == Effect::Block && check != DenialCheck::Device {
+            return Ok(Removal::KeptDenial);
+        }
         let removed = rows.remove(index);
         self.storage.write(&mut state.memory, rows, present)?;
         state.withdraw_reviews(&removed);
-        Ok(true)
+        Ok(Removal::Removed)
+    }
+
+    /// Remove one rule as if the person passed the device check.
+    #[cfg(test)]
+    pub(crate) async fn revoke(&self, id: &str) -> Result<bool, Error> {
+        self.revoke_checked(id, DenialCheck::Device)
+            .await
+            .map(|removal| removal == Removal::Removed)
     }
 }

@@ -173,18 +173,38 @@ async fn reply(outgoing: &mut mpsc::Receiver<Frame>) -> Value {
 }
 
 async fn confirmation(outgoing: &mut mpsc::Receiver<Frame>) -> u64 {
+    confirmation_request(
+        outgoing,
+        json!({
+            "op":"operator.confirm", "summary":"Change Apple Mail sending permissions for this Alfonso",
+            "route_channel":CHANNEL, "route_epoch":EPOCH
+        }),
+    )
+    .await
+}
+
+/// The device check for a save that removes a Block rule: the permissions/v1
+/// denial summary and the operation the daemon never confirms on its own.
+async fn unblock_confirmation(outgoing: &mut mpsc::Receiver<Frame>) -> u64 {
+    confirmation_request(
+        outgoing,
+        json!({
+            "op":"operator.confirm",
+            "summary":"Remove the \"Don't allow\" rule \"Block email from this account\" in Browser and Computer Use",
+            "route_channel":CHANNEL, "route_epoch":EPOCH,
+            "kind":"operation", "operation":"permissions.unblock"
+        }),
+    )
+    .await
+}
+
+async fn confirmation_request(outgoing: &mut mpsc::Receiver<Frame>, expected: Value) -> u64 {
     let f = recv(outgoing).await;
     assert_eq!(
         (f.header.ty, f.header.channel, f.header.epoch),
         (FrameType::Request, 0, 0)
     );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&f.body).unwrap(),
-        json!({
-            "op":"operator.confirm", "summary":"Change Apple Mail sending permissions for this Alfonso",
-            "route_channel":CHANNEL, "route_epoch":EPOCH
-        })
-    );
+    assert_eq!(serde_json::from_slice::<Value>(&f.body).unwrap(), expected);
     f.header.corr
 }
 

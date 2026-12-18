@@ -78,6 +78,22 @@ pub(crate) async fn confirm(
     operation: &'static str,
     summary: &str,
 ) -> Check {
+    confirm_as(frame, writer, facts, planes, operation, summary, None).await
+}
+
+/// Like [`confirm`]. `daemon_operation`, when given, is the operation the
+/// daemon sees with kind `operation`; `operation` still names the request in
+/// the journal's audit entry. Without it the daemon sees neither and never
+/// skips its prompt.
+pub(crate) async fn confirm_as(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    operation: &'static str,
+    summary: &str,
+    daemon_operation: Option<&'static str>,
+) -> Check {
     let route = (frame.header.channel, frame.header.epoch);
     let terminal = TerminalArbiter::current();
     let (outcome, stopped) = if let Some(terminal) = terminal.as_ref().filter(|_| route.0 != 0) {
@@ -97,7 +113,8 @@ pub(crate) async fn confirm(
                 writer: writer.clone(),
                 route,
             };
-            match operator_confirm::confirm(Some(&call), summary).await {
+            match operator_confirm::confirm_operation(Some(&call), summary, daemon_operation).await
+            {
                 Ok(()) => Outcome::Confirmed,
                 Err(cause) => Outcome::from_cause(cause),
             }

@@ -267,6 +267,9 @@ fn management_surface() -> ProviderRole {
     }
 }
 
+/// The plain name every CortexKit app and `ck` shows for this module.
+pub(crate) const DISPLAY_NAME: &str = "Browser and Computer Use";
+
 pub fn build(module_id: &str) -> ModuleManifest {
     build_with_browser_config(module_id, false)
 }
@@ -477,7 +480,7 @@ fn build_with_browser_config_and_provenance(
         // The plain name every CortexKit app and `ck` shows for this module.
         // The literal already meets the builder's bounds (trimmed, short, no
         // control characters), so a rejection here is a bug, not input.
-        .display_name(Some("Browser and Computer Use".to_string()))
+        .display_name(Some(DISPLAY_NAME.to_string()))
         .expect("the hardcoded module display name is valid display text")
         // The project's own name, shown under the plain name in Settings.
         .module_name(Some("Cerebellum".to_string()))
@@ -1122,6 +1125,26 @@ mod tests {
                     "operations": ["catalog_consumer.check", "catalog_consumer.prefetch"],
                 })]
             );
+        }
+    }
+
+    #[test]
+    fn hello_manifest_never_lets_the_daemon_confirm_an_unblock_without_the_person() {
+        // The daemon may skip its prompt only for operations listed in
+        // `confirm_operations`. Removing a "Don't allow" rule must always
+        // reach the person, so that list never names permissions.unblock.
+        for configured in [false, true] {
+            let manifest = build_with_browser_config("cerebellum", configured);
+            assert!(!manifest
+                .confirm_operations
+                .iter()
+                .flatten()
+                .any(|name| name == crate::permissions::UNBLOCK));
+            assert!(!manifest
+                .routine_operations
+                .iter()
+                .flatten()
+                .any(|name| name == crate::permissions::UNBLOCK));
         }
     }
 

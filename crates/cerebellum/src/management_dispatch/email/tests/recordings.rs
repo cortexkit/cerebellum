@@ -255,7 +255,7 @@ async fn save_refusals(f: &Setup, allow: &Value) -> Vec<Value> {
     params["replaces"] = old["rule_id"].clone();
     let (writer, mut outgoing) = mpsc::channel(8);
     replacement.start(&writer, RULES_ADD, params.clone()).await;
-    let corr = confirmation(&mut outgoing).await;
+    let corr = unblock_confirmation(&mut outgoing).await;
     assert!(replacement
         .planes
         .management

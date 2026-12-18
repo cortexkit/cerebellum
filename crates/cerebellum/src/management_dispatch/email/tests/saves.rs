@@ -18,7 +18,7 @@ async fn allow_and_block_replacement_confirm_but_narrowing_skips_confirmation() 
         let before = f.reads.load(Ordering::SeqCst);
         f.start(&writer, RULES_ADD, replacing(effect, &replaces))
             .await;
-        let corr = confirmation(&mut outgoing).await;
+        let corr = unblock_confirmation(&mut outgoing).await;
         assert_eq!(f.reads.load(Ordering::SeqCst), before + 1);
         assert_eq!(f.rows().await.len(), 2);
         f.approve(corr);
@@ -60,6 +60,33 @@ async fn allow_and_block_replacement_confirm_but_narrowing_skips_confirmation() 
 }
 
 #[tokio::test]
+async fn replacing_a_block_rule_asks_the_unblock_check_and_widening_keeps_its_prompt() {
+    let f = Setup::new(Some(true), true);
+    let block = f.seed().await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    // Replacing a Block rule removes a "Don't allow" rule. The request names
+    // permissions.unblock with kind operation, and the summary names the rule.
+    f.start(&writer, RULES_ADD, replacing("allow", &block))
+        .await;
+    let check = unblock_confirmation(&mut outgoing).await;
+    f.approve(check);
+    let allow = reply(&mut outgoing).await["result"]["rules"][0].clone();
+    assert_eq!(allow["effect"], "allow");
+
+    // Replacing an Allow rule with another widens sending but removes no
+    // denial: the request keeps the older bytes, with no kind or operation.
+    f.start(&writer, RULES_ADD, replacing("allow", &allow))
+        .await;
+    let check = confirmation(&mut outgoing).await;
+    f.approve(check);
+    assert_eq!(
+        reply(&mut outgoing).await["result"]["rules"][0]["effect"],
+        "allow"
+    );
+    assert!(outgoing.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn scope_changes_are_rejected_before_and_after_confirmation() {
     for changed in [
         vec![],
@@ -86,7 +113,7 @@ async fn scope_changes_are_rejected_before_and_after_confirmation() {
         *f.accounts.lock().unwrap() = valid;
         let (writer, mut outgoing) = mpsc::channel(8);
         f.start(&writer, RULES_ADD, replacing("allow", &old)).await;
-        let check = confirmation(&mut outgoing).await;
+        let check = unblock_confirmation(&mut outgoing).await;
         *f.accounts.lock().unwrap() = Ok(changed);
         f.approve(check);
         assert_eq!(reply(&mut outgoing).await, expected);
@@ -102,7 +129,7 @@ async fn replacement_revoked_during_confirmation_cannot_be_restored() {
     let id = old["rule_id"].as_str().unwrap();
     let (writer, mut outgoing) = mpsc::channel(8);
     f.start(&writer, RULES_ADD, replacing("block", &old)).await;
-    let check = confirmation(&mut outgoing).await;
+    let check = unblock_confirmation(&mut outgoing).await;
     assert!(f.planes.management.email_rules.revoke(id).await.unwrap());
     f.approve(check);
     assert_eq!(reply(&mut outgoing).await, refusal("rule_unknown"));
@@ -158,7 +185,7 @@ async fn confirmation_refusals_and_audit_failure_leave_the_replaced_row() {
         let (writer, mut outgoing) = mpsc::channel(8);
         let before = f.reads.load(Ordering::SeqCst);
         f.start(&writer, RULES_ADD, replacing("allow", &old)).await;
-        let check = confirmation(&mut outgoing).await;
+        let check = unblock_confirmation(&mut outgoing).await;
         f.answer(check, ty, answer);
         assert_eq!(reply(&mut outgoing).await, expected);
         assert_eq!(f.rows().await, baseline);
@@ -176,7 +203,7 @@ async fn confirmation_refusals_and_audit_failure_leave_the_replaced_row() {
         .unwrap();
     let (writer, mut outgoing) = mpsc::channel(8);
     f.start(&writer, RULES_ADD, replacing("allow", &old)).await;
-    let check = confirmation(&mut outgoing).await;
+    let check = unblock_confirmation(&mut outgoing).await;
     f.approve(check);
     assert_eq!(reply(&mut outgoing).await, refusal("journal_unavailable"));
     assert_eq!(f.rows().await, baseline);
@@ -219,7 +246,7 @@ async fn local_confirmation_failures_and_timeout_write_no_row() {
         assert_eq!(f.rows().await, baseline);
     }
     f.start(&writer, RULES_ADD, replacing("allow", &old)).await;
-    let check = confirmation(&mut outgoing).await;
+    let check = unblock_confirmation(&mut outgoing).await;
     tokio::time::advance(Duration::from_secs(290)).await;
     let withdrawal = recv(&mut outgoing).await;
     assert_eq!(
@@ -259,7 +286,7 @@ async fn cancelling_or_losing_route_during_confirmed_read_keeps_the_old_row() {
         let baseline = f.rows().await;
         let (writer, mut outgoing) = mpsc::channel(8);
         f.start(&writer, RULES_ADD, replacing("allow", &old)).await;
-        let check = confirmation(&mut outgoing).await;
+        let check = unblock_confirmation(&mut outgoing).await;
         f.approve(check);
         tokio::time::timeout(HANG_GUARD, entered.notified())
             .await

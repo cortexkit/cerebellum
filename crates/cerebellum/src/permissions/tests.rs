@@ -4,6 +4,7 @@ use crate::agent_grants::{
     InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 use crate::browser_standing_grants::WallClock;
+use crate::email_rules::DenialCheck;
 use crate::test_support::HANG_GUARD;
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use std::sync::{
@@ -725,12 +726,16 @@ async fn durable_revoke_checks_current_row_against_request_time() {
     upgraded.card_ref = Some("upgrade-answer".into());
     assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
     assert_eq!(
-        revoke(&planes, &id, Some(requested)).await.unwrap(),
+        revoke(&planes, &id, Some(requested), DenialCheck::Absent)
+            .await
+            .unwrap(),
         (RevokeOutcome::Revoked, false)
     );
     assert!(store.live_rows(None, NOW).unwrap().is_empty());
     assert_eq!(
-        revoke(&planes, &id, Some(requested)).await.unwrap(),
+        revoke(&planes, &id, Some(requested), DenialCheck::Absent)
+            .await
+            .unwrap(),
         (RevokeOutcome::NotFound, false)
     );
 
@@ -738,7 +743,9 @@ async fn durable_revoke_checks_current_row_against_request_time() {
     upgraded.granted_at_ms = requested + 1;
     assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
     assert_eq!(
-        revoke(&planes, &id, Some(requested)).await.unwrap(),
+        revoke(&planes, &id, Some(requested), DenialCheck::Absent)
+            .await
+            .unwrap(),
         (RevokeOutcome::KeptRegranted, false)
     );
     upgraded.id = id;

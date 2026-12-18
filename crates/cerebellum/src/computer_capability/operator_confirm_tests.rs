@@ -81,7 +81,7 @@ async fn dropping_a_sent_request_withdraws_even_when_the_egress_queue_is_full() 
     let wire = Arc::new(Wire::default());
     let (writer, mut receiver) = mpsc::channel(2);
     let request = {
-        let waiting = wire.request(&writer, (7, 9), SUMMARY);
+        let waiting = wire.request(&writer, (7, 9), SUMMARY, None);
         tokio::pin!(waiting);
         let request = tokio::select! {
             _ = &mut waiting => panic!("request should wait for the daemon"),
