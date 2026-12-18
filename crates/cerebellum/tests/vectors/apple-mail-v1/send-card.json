@@ -1,0 +1,40 @@
+{
+  "method": "consent.request",
+  "params": {
+    "default": "deny",
+    "expires_in_ms": 30000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "approve",
+        "label": "Send",
+        "once": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't send"
+      }
+    ],
+    "prompt": "Allow fixture-alfonso to send this email with Apple Mail on this computer?",
+    "requester_ref": "00000000000000000000000000000001",
+    "scope": {
+      "operation": "mail.send"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Apple Mail"
+    },
+    "title": "Send email for fixture-alfonso with Apple Mail on this computer",
+    "transient_preview": {
+      "complete": true,
+      "label": "Email",
+      "text": "From: From@example.net\nTo: test@example.com, other@example.com\nSubject: private-message-marker\n\nprivate-body-marker\n日本語\n"
+    },
+    "urgency": "high"
+  }
+}

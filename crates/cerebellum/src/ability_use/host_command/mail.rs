@@ -1,6 +1,8 @@
 //! Message construction, verification and delete-only cleanup for one Mail invocation.
 
 mod authority;
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+pub mod desk;
 #[cfg(target_os = "macos")]
 mod native;
 mod send;
@@ -348,6 +350,18 @@ impl<A: Adapter> Work<A> {
 
     fn construct(&mut self, context: &Context, sender: &Sender) -> Result<Vec<Account>, Refusal> {
         context.check_pre_make()?;
+        self.make_and_set(sender, || context.check_running())?;
+        context.check_running()?;
+        self.read_back(sender)?;
+        context.check_running()?;
+        self.reread_accounts()
+    }
+
+    fn make_and_set(
+        &mut self,
+        sender: &Sender,
+        check_running: impl Fn() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
         if self.budget.available(A::DELETE_TIMEOUT) <= A::MAKE_TIMEOUT {
             return Err(Refusal::new("expired"));
         }
@@ -373,7 +387,7 @@ impl<A: Adapter> Work<A> {
         )
         .chain([Set::SignatureNone]);
         for field in fields {
-            context.check_running()?;
+            check_running()?;
             let target = self.message.as_mut().expect("constructed message");
             self.budget
                 .event(A::DELETE_TIMEOUT, |time| {
@@ -381,9 +395,10 @@ impl<A: Adapter> Work<A> {
                 })
                 .map_err(|error| Self::message_error(&mut self.message, error))?;
         }
-        context.check_running()?;
-        self.read_back(sender)?;
-        context.check_running()?;
+        Ok(())
+    }
+
+    fn reread_accounts(&mut self) -> Result<Vec<Account>, Refusal> {
         self.budget
             .event(A::DELETE_TIMEOUT, |time| self.adapter.accounts(time))
             .map_err(|error| {

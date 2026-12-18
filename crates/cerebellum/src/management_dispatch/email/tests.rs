@@ -324,4 +324,5 @@ async fn mail_read_failures_are_not_empty_successes() {
     assert!(f.rows().await.is_empty());
 }
 
+mod recordings;
 mod saves;
