@@ -9,7 +9,7 @@ pub(crate) mod tests;
 
 use std::time::Duration;
 
-use cerebellum_ability::app_command::{address_eq, MailDraft};
+use cerebellum_ability::app_command::{address_eq, address_parts, MailDraft};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
@@ -106,6 +106,7 @@ struct Account {
 struct Sender {
     account_id: String,
     address: String,
+    inferred: bool,
 }
 
 fn enabled_accounts<'a>(
@@ -121,43 +122,56 @@ fn enabled_accounts<'a>(
     })
 }
 
+// Mail cannot report its default sender without creating a message. The
+// account list can supply a sender only when there is no choice of enabled
+// account or configured address, including aliases.
+fn sole_sender(accounts: &[Account]) -> Option<(&Account, &str)> {
+    let mut enabled = accounts.iter().filter(|account| account.enabled);
+    let account = enabled.next()?;
+    let [address] = account.addresses.as_slice() else {
+        return None;
+    };
+    if enabled.next().is_some() || address_parts(address).is_none() {
+        return None;
+    }
+    Some((account, address))
+}
+
 impl Sender {
-    fn resolve(
-        accounts: &[Account],
-        from: Option<&str>,
-        default: Option<String>,
-    ) -> Result<Self, Refusal> {
-        let address = from
-            .map(str::to_owned)
-            .or(default)
-            .ok_or_else(|| Refusal::new("sender_unresolved"))?;
-        let account_id = {
-            let mut matching = enabled_accounts(accounts, &address);
-            let account = matching.next().ok_or_else(|| match from {
-                Some(from) => Refusal {
-                    from: Some(from.to_owned()),
-                    ..Refusal::new("sender_not_configured")
-                },
-                None => Refusal::new("sender_unresolved"),
+    fn resolve(accounts: &[Account], from: Option<&str>) -> Result<Self, Refusal> {
+        let (account, address) = if let Some(from) = from {
+            let mut matching = enabled_accounts(accounts, from);
+            let account = matching.next().ok_or_else(|| Refusal {
+                from: Some(from.to_owned()),
+                ..Refusal::new("sender_not_configured")
             })?;
             if matching.next().is_some() {
                 return Err(Refusal::new("sender_unresolved"));
             }
-            account.id.clone()
+            (account, from)
+        } else {
+            sole_sender(accounts).ok_or_else(|| Refusal::new("sender_unresolved"))?
         };
         Ok(Self {
-            account_id,
-            address,
+            account_id: account.id.clone(),
+            address: address.to_owned(),
+            inferred: from.is_none(),
         })
     }
 
     fn check(&self, accounts: &[Account]) -> Result<(), Refusal> {
-        let mut matching = enabled_accounts(accounts, &self.address);
-        if matching
-            .next()
-            .is_some_and(|account| account.id == self.account_id)
-            && matching.next().is_none()
-        {
+        let still_bound = if self.inferred {
+            sole_sender(accounts).is_some_and(|(account, address)| {
+                account.id == self.account_id && address_eq(address, &self.address)
+            })
+        } else {
+            let mut matching = enabled_accounts(accounts, &self.address);
+            matching
+                .next()
+                .is_some_and(|account| account.id == self.account_id)
+                && matching.next().is_none()
+        };
+        if still_bound {
             Ok(())
         } else {
             Err(Refusal::new("sender_unresolved"))
@@ -233,7 +247,6 @@ trait Adapter: Send + 'static {
     const SEND_TIMEOUT: Duration;
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
-    fn default_sender(&mut self, time: &mut Window) -> Result<Option<String>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
     fn set(
         &mut self,
@@ -330,14 +343,7 @@ impl<A: Adapter> Work<A> {
             .budget
             .event(Duration::ZERO, |time| self.adapter.accounts(time))
             .map_err(MailError::refusal)?;
-        let default = if self.draft.from().is_none() {
-            self.budget
-                .event(Duration::ZERO, |time| self.adapter.default_sender(time))
-                .map_err(MailError::refusal)?
-        } else {
-            None
-        };
-        Sender::resolve(&accounts, self.draft.from(), default)
+        Sender::resolve(&accounts, self.draft.from())
     }
 
     fn construct(&mut self, context: &Context, sender: &Sender) -> Result<Vec<Account>, Refusal> {

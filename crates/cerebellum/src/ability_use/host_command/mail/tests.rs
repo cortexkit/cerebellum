@@ -13,7 +13,6 @@ use Step::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
     Accounts,
-    DefaultSender,
     Make,
     SetSender,
     SetSubject,
@@ -32,7 +31,10 @@ pub(crate) enum Step {
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
     Sender,
+    AliasAdded,
     AliasMoved,
+    DisableAccount,
+    EnableSecondAccount,
     AppendSignature,
     ExtraTo,
     ReorderTo,
@@ -60,12 +62,24 @@ pub(crate) struct Fake {
     events: Arc<Mutex<Events>>,
     contexts: Arc<Mutex<Vec<Arc<crate::TerminalArbiter>>>>,
     ids: Arc<AtomicUsize>,
+    single_address: bool,
+    sender: Arc<Mutex<Option<String>>>,
     pub(crate) hook: Option<Hook>,
-    pub(crate) default: Option<&'static str>,
     pub(crate) checks: TestChecks,
 }
 
 impl Fake {
+    pub(crate) fn single_address() -> Self {
+        Self {
+            single_address: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn sender(&self) -> Option<String> {
+        self.sender.lock().unwrap().clone()
+    }
+
     pub(crate) fn driver(&self) -> TestAdapter {
         self.driver_with(|_| {})
     }
@@ -202,32 +216,36 @@ impl Adapter for Driver {
         let change = self.event(step, time, None)?;
         failure(change)?;
         let moved = matches!(change, Some(Change::AliasMoved));
+        let mut addresses = vec![if moved {
+            "other@example.net"
+        } else {
+            "From@EXAMPLE.net"
+        }
+        .into()];
+        if !self.fake.single_address || matches!(change, Some(Change::AliasAdded)) {
+            addresses.push("private-mail-alias@example.net".into());
+        }
+        if !self.fake.single_address {
+            addresses.push("Display <ineligible@example.net>".into());
+        }
+        let enabled_second = matches!(change, Some(Change::EnableSecondAccount));
         Ok(vec![
             Account {
                 id: "private-account-id".into(),
-                enabled: true,
-                addresses: vec![
-                    if moved {
-                        "other@example.net"
-                    } else {
-                        "From@EXAMPLE.net"
-                    }
-                    .into(),
-                    "private-mail-alias@example.net".into(),
-                    "Display <ineligible@example.net>".into(),
-                ],
+                enabled: !matches!(change, Some(Change::DisableAccount)),
+                addresses,
             },
             Account {
                 id: "second-account-id".into(),
-                enabled: moved,
-                addresses: vec!["From@example.net".into()],
+                enabled: moved || enabled_second,
+                addresses: vec![if enabled_second {
+                    "second@example.net"
+                } else {
+                    "From@example.net"
+                }
+                .into()],
             },
         ])
-    }
-
-    fn default_sender(&mut self, time: &mut Window) -> Result<Option<String>, MailError> {
-        failure(self.event(DefaultSender, time, None)?)?;
-        Ok(self.fake.default.map(str::to_owned))
     }
 
     fn make(&mut self, time: &mut Window) -> Result<Message, MailError> {
@@ -253,6 +271,7 @@ impl Adapter for Driver {
     ) -> Result<(), MailError> {
         let step = match field {
             Set::Sender(value) => {
+                *self.fake.sender.lock().unwrap() = Some(value.into());
                 target.data.sender = value.into();
                 SetSender
             }

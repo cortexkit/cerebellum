@@ -75,8 +75,7 @@ fn writes(fake: &Fake, sends: usize, deletes: usize) {
     assert_eq!(events.iter().filter(|(s, _)| *s == Delete).count(), deletes);
     assert!(!events.iter().any(|(s, _)| matches!(s, Save | Id)));
     for (event, target) in events {
-        let expected =
-            (!matches!(event, Accounts | Make | ReReadAccounts | DefaultSender)).then_some(0);
+        let expected = (!matches!(event, Accounts | Make | ReReadAccounts)).then_some(0);
         assert_eq!(target, expected, "{event:?}");
     }
 }
@@ -137,6 +136,28 @@ async fn covered_send_never_files_and_replays_while_block_stops_before_make() {
     evidence(&fake, false, false);
     no_card_or_read(&f);
     assert_audit(&f, "blocked_by_rule", None).await;
+}
+
+#[tokio::test]
+async fn omitted_from_refuses_an_alias_added_before_send() {
+    let mut fake = Fake::single_address();
+    fake.hook = Some(Arc::new(|step| {
+        (step == ReReadAccounts).then_some(Change::AliasAdded)
+    }));
+    let f = rig_for(&fake, false);
+    add(&f, Effect::Allow).await;
+    assert_eq!(
+        send(&f, INPUT).await,
+        json!({"outcome":"sender_unresolved"})
+    );
+    let steps = fake.steps();
+    assert!(steps.starts_with(&[Accounts, Make, SetSender]), "{steps:?}");
+    assert!(
+        steps.ends_with(&[ReadBack, ReReadAccounts, Delete]),
+        "{steps:?}"
+    );
+    evidence(&fake, false, false);
+    writes(&fake, 0, 1);
 }
 
 #[tokio::test]
