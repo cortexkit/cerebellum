@@ -2,6 +2,8 @@
 mod capture_audit_tests;
 #[path = "tests/capture_cancel_tests.rs"]
 mod capture_cancel_tests;
+#[path = "tests/management_grant_fence.rs"]
+mod management_grant_fence;
 #[cfg(takeover_timed_approval_reviewed)]
 #[path = "tests/timed_takeover.rs"]
 mod timed_takeover;

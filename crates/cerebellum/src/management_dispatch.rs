@@ -216,6 +216,18 @@ pub(super) fn action_route_refusal(facts: &AcceptedBindFacts, method: &str) -> O
     None
 }
 
+pub(super) fn grant_reply_kind(method: &str) -> crate::permission_cards::GrantReply {
+    use crate::permission_cards::GrantReply;
+    match method {
+        management::IMPORT_LOGIN
+        | management::CAPTURE_LOGIN
+        | management::PRESENT
+        | management::CLEAR_LAUNCH_RECOVERY
+        | management::REBIND_PROFILE_ROOT => GrantReply::OtherConsent,
+        _ => GrantReply::Detect,
+    }
+}
+
 pub(super) async fn handle_management_request_observed(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -330,9 +342,10 @@ pub(super) async fn handle_management_request_observed(
         .await;
     }
     if let Some(mut refusal) = action_route_refusal(facts, method) {
-        browser::apply_pending_grant_recovery_remedy(
+        crate::permission_cards::finalize_fenced_reply(
             &mut refusal,
             planes.management.agent_grants(),
+            grant_reply_kind(method),
         );
         return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
     }
@@ -1184,6 +1197,12 @@ pub(super) async fn handle_management_request_observed(
                     },
                 );
             }
+        }
+        if settlement == CardKind::WebsiteAccessInAdvance {
+            crate::permission_cards::finalize_known_grant_reply(
+                &mut reply,
+                planes.management.agent_grants(),
+            );
         }
     }
 

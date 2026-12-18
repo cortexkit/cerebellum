@@ -365,6 +365,85 @@ async fn fenced_pre_card_refusal_drops_grant_arguments_only_while_fenced() {
 }
 
 #[tokio::test]
+async fn cached_browser_refusal_rechecks_grant_fence_in_every_reader_encoding() {
+    use agent_grants::PENDING_GRANT_RECOVERY_REMEDY;
+
+    let mut failures = Vec::new();
+    for recorded_content in [false, true] {
+        let scratch = cortexkit_test_support::ScratchDir::new("fenced-replayed-browser-refusal");
+        let store = recovery_store(scratch.path(), false, None);
+        let (mut planes, consent, page, storage) =
+            fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        install_recovery_store(&mut planes, store);
+
+        let set_reader = |planes: &Planes, content| {
+            let mut facts = planes.routes.get(8, 3).unwrap();
+            facts.consumer_capabilities = if content {
+                vec![TOOL_RESULT_V1_CAPABILITY.into()]
+            } else {
+                vec![]
+            };
+            planes.routes.insert(8, 3, facts);
+        };
+        set_reader(&planes, recorded_content);
+        let mut request = recovery_navigation();
+        request["call_key"] = json!("fenced-replayed-refusal");
+        let recorded = exchange(&planes, 8, 3, request.clone()).await;
+        let original = decode(recorded.clone());
+        let refusal = original.get("structuredContent").unwrap_or(&original);
+        assert_eq!(refusal["outcome"], "consent_unavailable", "{original}");
+        assert!(
+            refusal["detail"].get("grant_request").is_some(),
+            "{original}"
+        );
+        assert_eq!(
+            refusal["remedy"],
+            "restore the grant store and machine identity before asking for permission"
+        );
+        let journal = storage.contents().unwrap();
+
+        let store = recovery_store(scratch.path(), true, Some("machine-test"));
+        assert!(store.pending_recovery_remedy().is_some());
+        install_recovery_store(&mut planes, store);
+
+        for (corr, reads_content) in [(4, false), (5, true)] {
+            set_reader(&planes, reads_content);
+            let reply = decode(exchange(&planes, 8, corr, request.clone()).await);
+            assert_eq!(reply.get("structuredContent").is_some(), reads_content);
+            let mut expected = refusal.clone();
+            expected["detail"]
+                .as_object_mut()
+                .unwrap()
+                .remove("grant_request");
+            expected["remedy"] = json!(PENDING_GRANT_RECOVERY_REMEDY);
+            let structured = reply.get("structuredContent").unwrap_or(&reply);
+            let rendered_recovery = !reads_content
+                || reply["content"][0]["text"].as_str().is_some_and(|text| {
+                    text.contains(PENDING_GRANT_RECOVERY_REMEDY)
+                        && !text.contains("detail.grant_request")
+                        && !text
+                            .to_ascii_lowercase()
+                            .contains(refusal["remedy"].as_str().unwrap())
+                });
+            if structured != &expected || !rendered_recovery {
+                failures.push(format!(
+                    "recorded content={recorded_content}, reads content={reads_content}: {reply}"
+                ));
+            }
+        }
+
+        let store = recovery_store(scratch.path(), false, None);
+        install_recovery_store(&mut planes, store);
+        set_reader(&planes, recorded_content);
+        assert_eq!(exchange(&planes, 8, 6, request).await.body, recorded.body);
+        assert_eq!(storage.contents().unwrap(), journal);
+        assert!(consent.cards().is_empty());
+        assert_eq!(page.navigation_attempts.load(Ordering::SeqCst), 0);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
 async fn fenced_agent_browser_early_replies_use_recovery_only_while_fenced() {
     use agent_grants::PENDING_GRANT_RECOVERY_REMEDY;
 

@@ -12,7 +12,7 @@ pub(crate) fn apply_pending_grant_recovery_remedy(
     reply: &mut serde_json::Value,
     store: &AgentGrants,
 ) -> bool {
-    finalize_fenced_reply(reply, store, GrantReply::Detect)
+    finalize_fenced_reply(reply, store, GrantReply::Detect) != GrantRecovery::NotApplied
 }
 
 /// A producer may know that a reply advises requesting a grant even when its
@@ -21,18 +21,28 @@ pub(crate) fn finalize_known_grant_reply(reply: &mut serde_json::Value, store: &
     finalize_fenced_reply(reply, store, GrantReply::Known);
 }
 
-enum GrantReply {
+pub(crate) enum GrantReply {
     Detect,
     Known,
+    /// An operation asks for consent to something other than a grant. Its
+    /// consent status alone must not replace the operation's remedy.
+    OtherConsent,
 }
 
-fn finalize_fenced_reply(
+#[derive(PartialEq, Eq)]
+pub(crate) enum GrantRecovery {
+    NotApplied,
+    AlreadyApplied,
+    Updated,
+}
+
+pub(crate) fn finalize_fenced_reply(
     reply: &mut serde_json::Value,
     store: &AgentGrants,
     kind: GrantReply,
-) -> bool {
+) -> GrantRecovery {
     let Some(remedy) = store.pending_recovery_remedy() else {
-        return false;
+        return GrantRecovery::NotApplied;
     };
     let mut had_grant_detail = false;
     if let Some(detail) = reply
@@ -43,18 +53,25 @@ fn finalize_fenced_reply(
             had_grant_detail |= detail.remove(field).is_some();
         }
     }
-    let outcome = reply["outcome"].as_str().unwrap_or_default();
     let reason = reply["reason"].as_str().unwrap_or_default();
     let grant_reply = matches!(kind, GrantReply::Known)
         || had_grant_detail
-        || outcome.starts_with("consent_")
-        || reason.starts_with("consent_")
+        || (matches!(kind, GrantReply::Detect)
+            && (reply["outcome"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("consent_")
+                || reason.starts_with("consent_")))
         || reason.starts_with("grant_")
         || reason == "no_grant_holder";
-    if grant_reply {
+    if !grant_reply {
+        GrantRecovery::NotApplied
+    } else if had_grant_detail || reply["remedy"].as_str() != Some(remedy) {
         reply["remedy"] = serde_json::json!(remedy);
+        GrantRecovery::Updated
+    } else {
+        GrantRecovery::AlreadyApplied
     }
-    grant_reply
 }
 
 #[derive(Debug, PartialEq, Eq)]
