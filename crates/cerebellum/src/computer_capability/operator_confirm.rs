@@ -199,15 +199,19 @@ pub(crate) async fn confirm(call: Option<&Call>, summary: &str) -> Result<(), Ca
     confirm_operation(call, summary, None).await
 }
 
-/// Whether the daemon will show `summary` in its prompt. This is the daemon's
-/// own rule (`valid_summary` in subc-daemon's `operator_confirm`), checked
+/// Whether the daemon will show `summary` in its prompt. This copies the
+/// daemon's rule (`valid_summary` in subc-daemon's `operator_confirm`, with the
+/// character set of `is_display_safe_char` in subc-protocol 0.40.6), checked
 /// here so a summary the daemon would refuse is refused before anything is
 /// sent: one line of 1 to 200 characters, counted as Unicode scalar values
 /// (Rust `char`s), not bytes; no leading or trailing whitespace; no control
 /// character, which covers line breaks and tabs; and none of the invisible
-/// characters that could disguise the text (zero-width marks, bidirectional
-/// overrides and isolates, the line and paragraph separators, the byte order
-/// mark).
+/// characters that could disguise the text (zero-width and formatting marks,
+/// bidirectional marks, overrides and isolates, the line and paragraph
+/// separators, interlinear annotation marks, the byte order mark). An older
+/// daemon accepts a few of these; refusing them anyway only fails closed.
+/// When the subc-protocol pin reaches 0.40.6, call `is_display_safe_char`
+/// instead of keeping this copy.
 fn summary_is_valid(summary: &str) -> bool {
     (1..=200).contains(&summary.chars().count())
         && !summary.starts_with(char::is_whitespace)
@@ -216,12 +220,15 @@ fn summary_is_valid(summary: &str) -> bool {
             c.is_control()
                 || matches!(
                     c,
-                    '\u{200b}'..='\u{200f}'
+                    '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
                         | '\u{202a}'..='\u{202e}'
                         | '\u{2028}'
                         | '\u{2029}'
-                        | '\u{2060}'..='\u{2069}'
+                        | '\u{2060}'..='\u{206f}'
                         | '\u{feff}'
+                        | '\u{fff9}'..='\u{fffb}'
                 )
         })
 }
