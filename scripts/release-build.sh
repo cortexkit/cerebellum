@@ -322,6 +322,16 @@ export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approv
 # back to SUBC.
 export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@d2f93228"
 
+# The built-in Apple Mail commands on macOS: create a draft without asking, and
+# send only after a per-email approval card with a full temporary preview,
+# plus Mail's "Don't allow" rules, whose removal needs the device check.
+# Minted by SUBC after its reviews, with Ufuk's approval of the send card
+# wording and of the device check for removing a "Don't allow" rule. The
+# review notes are in .cortexkit/internal-docs/audits/ (cerebellum-app-commands-*.md
+# and macos-app-commands-review-key-7bc690b4b.md). Any later change to the
+# Mail command paths goes back to SUBC.
+export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="macos-app-commands-review/v1@7bc690b4b"
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but
