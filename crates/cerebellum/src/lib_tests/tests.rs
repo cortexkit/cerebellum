@@ -4134,8 +4134,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                                 | "ability_access.list"
                                 | "ability_access.guides"
                                 // The pins also predate the Mail sending
-                                // rules, served only by a macOS build with
-                                // the app-commands review key.
+                                // rules, served only by a macOS build compiled
+                                // with CEREBELLUM_APP_COMMANDS_REVIEW_REVISION set.
                                 | "email_senders.list"
                                 | "email_rules.add"
                         )
