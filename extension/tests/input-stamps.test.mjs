@@ -50,6 +50,25 @@ test("stamp tolerance includes two milliseconds but rejects a wider error", () =
   assert.deepEqual(tags(), ["one", undefined, "one"]);
 });
 
+test("the sentinel admits a stamp at 1000 ms but rejects an exact match under that floor", t => {
+  const wall = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => wall);
+  const results = [500, 999, 1000].map(backdateMs => {
+    const s = sentinel();
+    const timestamp = (wall - backdateMs) / 1000;
+    const { documentId } = s.send("sample");
+    const ack = s.send("mark", { documentId, mark: "boundary", timestamp, expectations: [{ kind: "wheel", x: 10, y: 20 }] });
+    s.event({ type: "wheel", isTrusted: true, ...point, timeStamp: s.eventTimestamp(timestamp) });
+    const { interactions } = s.send("sample");
+    return { backdateMs, attribution: interactions.map(event => event.agent), stampAccepted: ack.stampAccepted };
+  });
+  assert.deepEqual(results, [
+    { backdateMs: 500, attribution: [undefined], stampAccepted: false },
+    { backdateMs: 999, attribution: [undefined], stampAccepted: false },
+    { backdateMs: 1000, attribution: ["boundary"], stampAccepted: true },
+  ]);
+});
+
 test("a stamp cannot be consumed twice by the same kind or replayed in a new mark", () => {
   const expectations = [{ kind: "wheel", x: 10, y: 20 }];
   const { mark, stamped, tags } = marked(expectations);
