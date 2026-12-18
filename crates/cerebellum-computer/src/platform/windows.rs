@@ -22,6 +22,9 @@ mod observer_desk_events;
 mod observer_heartbeat;
 #[cfg(windows)]
 mod person_input;
+#[cfg(any(windows, test))]
+#[path = "windows/person_input/reading.rs"]
+mod person_input_reading;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub use person_input::attended as attended_person_input;

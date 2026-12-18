@@ -4,11 +4,11 @@ use super::*;
 use crate::platform::windows::fronting::{native_preflight, PreflightRefusal};
 use cerebellum_windows::{
     foreground_window_number, input_desktop_name, window_owner, InputHooks, RawInputEvent,
+    SampledPacket,
 };
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
-const WTS_SESSION_LOCK: usize = 7;
-const WTS_SESSION_UNLOCK: usize = 8;
 const PROBE_SPACE: u16 = 0x20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,26 +35,16 @@ pub fn preflight() -> Preflight {
     }
 }
 
-#[derive(Default)]
-struct Readings {
-    measuring: AtomicBool,
-    keys: AtomicU64,
-    mouse: AtomicU64,
-    tagged: AtomicU64,
-    total_ns: AtomicU64,
-    max_ns: AtomicU64,
-    errors: AtomicU64,
-    desktop_switches: AtomicU64,
-    locks: AtomicU64,
-    unlocks: AtomicU64,
-    probe_down: AtomicU64,
-}
-
+/// Packets the sink timed while the person used the fixture. The durations
+/// run from the sink's first tick for a `WM_INPUT` until its default cleanup
+/// returned and every atomic store was done, measured inside the sink.
 pub struct ManualReading {
     pub keys: u64,
     pub mouse: u64,
     pub tagged: u64,
     pub mean_us: f64,
+    pub p50_us: f64,
+    pub p95_us: f64,
     pub max_us: f64,
     pub errors: u64,
 }
@@ -69,84 +59,56 @@ pub struct Transitions {
 /// Available only to the attended debug desk probe, never the serving layer.
 pub struct AttendedWatch {
     watch: PersonInputWatch,
-    readings: Arc<Readings>,
 }
 
 impl AttendedWatch {
     pub fn start() -> Option<Self> {
-        let readings = Arc::new(Readings::default());
-        let meter = Arc::clone(&readings);
-        let watch = PersonInputWatch::with_sink(move |stream| {
-            RawInputSink::start_attended(MARKER_KEY, PROBE_SPACE, START_WAIT, move |signal| {
-                match signal {
-                    RawInputSignal::Input(input) => {
-                        let RawInputReading {
-                            received,
-                            mouse,
-                            extra,
-                            probe_key_down,
-                            ..
-                        } = input;
-                        stream.observe_input(input);
-                        let elapsed = received.elapsed().as_nanos() as u64;
-                        // Measure packet read, default window cleanup and the timestamp
-                        // store before doing any probe bookkeeping.
-                        if meter.measuring.load(Acquire) {
-                            meter.total_ns.fetch_add(elapsed, Relaxed);
-                            meter.max_ns.fetch_max(elapsed, Relaxed);
-                            if extra == stream.private {
-                                meter.tagged.fetch_add(1, Relaxed);
-                            }
-                            if mouse { &meter.mouse } else { &meter.keys }.fetch_add(1, Release);
-                        }
-                        if probe_key_down {
-                            meter.probe_down.fetch_add(1, Release);
-                        }
-                    }
-                    signal => {
-                        let counter = match &signal {
-                            RawInputSignal::DesktopSwitch => Some(&meter.desktop_switches),
-                            RawInputSignal::SessionChange(WTS_SESSION_LOCK) => Some(&meter.locks),
-                            RawInputSignal::SessionChange(WTS_SESSION_UNLOCK) => {
-                                Some(&meter.unlocks)
-                            }
-                            RawInputSignal::ReadFailed => Some(&meter.errors),
-                            _ => None,
-                        };
-                        stream.observe(signal);
-                        if let Some(counter) = counter {
-                            counter.fetch_add(1, Release);
-                        }
-                    }
-                }
-            })
+        let watch = PersonInputWatch::with_sink(|keys| {
+            RawInputSink::start_attended(keys, PROBE_SPACE, START_WAIT)
         })?;
-        Some(Self { watch, readings })
+        Some(Self { watch })
     }
 
     pub fn measure_manual_input(&self, duration: Duration) -> ManualReading {
-        self.readings.measuring.store(true, Release);
+        self.watch.pump.arm_meter();
         std::thread::sleep(duration);
-        self.readings.measuring.store(false, Release);
-        let keys = self.readings.keys.load(Acquire);
-        let mouse = self.readings.mouse.load(Acquire);
+        let meter = self.watch.pump.take_meter();
+        let read = meter
+            .samples
+            .iter()
+            .filter(|sample| sample.packet != SampledPacket::Unread);
+        let count = |mouse| read.clone().filter(|sample| sample.mouse == mouse).count() as u64;
+        let micros = |ticks: u32| f64::from(ticks) * 1e6 / self.watch.frequency as f64;
+        let mut handled: Vec<u32> = read.clone().map(|sample| sample.handled_ticks).collect();
+        handled.sort_unstable();
+        let rank = |share: usize| {
+            handled
+                .len()
+                .checked_sub(1)
+                .map_or(0.0, |last| micros(handled[last * share / 100]))
+        };
         ManualReading {
-            keys,
-            mouse,
-            tagged: self.readings.tagged.load(Acquire),
-            mean_us: self.readings.total_ns.load(Acquire) as f64
-                / (keys + mouse).max(1) as f64
-                / 1000.0,
-            max_us: self.readings.max_ns.load(Acquire) as f64 / 1000.0,
-            errors: self.readings.errors.load(Acquire),
+            keys: count(false),
+            mouse: count(true),
+            tagged: read
+                .clone()
+                .filter(|sample| sample.packet == SampledPacket::Ours)
+                .count() as u64,
+            mean_us: handled.iter().map(|ticks| micros(*ticks)).sum::<f64>()
+                / handled.len().max(1) as f64,
+            p50_us: rank(50),
+            p95_us: rank(95),
+            max_us: rank(100),
+            errors: self.watch.pump.readings().read_failures,
         }
     }
 
     pub fn transitions(&self) -> Transitions {
+        let readings = self.watch.pump.readings();
         Transitions {
-            desktop_switches: self.readings.desktop_switches.load(Acquire),
-            locks: self.readings.locks.load(Acquire),
-            unlocks: self.readings.unlocks.load(Acquire),
+            desktop_switches: readings.desktop_switches,
+            locks: readings.session_locks,
+            unlocks: readings.session_unlocks,
         }
     }
 
@@ -160,8 +122,7 @@ impl AttendedWatch {
     ) -> std::io::Result<(bool, bool, u64)> {
         let swallowed = Arc::new(AtomicBool::new(false));
         let handled = Arc::clone(&swallowed);
-        let down_before = self.readings.probe_down.load(Acquire);
-        let errors_before = self.readings.errors.load(Acquire);
+        let before = self.watch.pump.readings();
         let _hooks = InputHooks::start(None, START_WAIT, move |event| {
             matches!(event, RawInputEvent::Keyboard { key, up: false, .. } if key == u32::from(PROBE_SPACE))
                 && foreground_window_number() == Some(hwnd)
@@ -175,10 +136,11 @@ impl AttendedWatch {
         }
         // The hook can run before the sink dispatches its queued WM_INPUT.
         std::thread::sleep(Duration::from_millis(200));
+        let after = self.watch.pump.readings();
         Ok((
             swallowed.load(Acquire),
-            self.readings.probe_down.load(Acquire) > down_before,
-            self.readings.errors.load(Acquire) - errors_before,
+            after.probe_key_downs > before.probe_key_downs,
+            after.read_failures - before.read_failures,
         ))
     }
 

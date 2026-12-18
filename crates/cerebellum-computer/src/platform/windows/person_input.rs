@@ -1,10 +1,16 @@
 //! Windows foreground guards prove the passive stream with one on-demand marker.
 
 use super::super::windows_input_coverage::Coverage;
-use cerebellum_windows::{post_input, RawInputPost, RawInputReading, RawInputSignal, RawInputSink};
+use super::person_input_reading::{
+    coverage_generation, echo_in_window, instant_at, read_coverage, GapCounters,
+};
+use cerebellum_windows::{
+    current_process_token_facts, performance_counter, performance_frequency, post_input,
+    RawInputKeys, RawInputPost, RawInputReadings, RawInputSink,
+};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -13,7 +19,6 @@ pub mod attended;
 pub(super) const MARKER_KEY: u16 = 0xE8;
 const ECHO_WAIT: Duration = Duration::from_millis(50);
 const START_WAIT: Duration = Duration::from_millis(150);
-const NEVER: u64 = u64::MAX;
 static ACTIVE_MARKER: AtomicU32 = AtomicU32::new(0);
 static HOOK_GAP: AtomicU64 = AtomicU64::new(0);
 
@@ -58,9 +63,6 @@ pub(super) fn with_test_marker(run: impl FnOnce(usize)) {
     run(marker as usize);
 }
 
-#[cfg(test)]
-mod tests;
-
 struct PendingMarker;
 
 impl Drop for PendingMarker {
@@ -69,103 +71,74 @@ impl Drop for PendingMarker {
     }
 }
 
+fn gap_counters(readings: &RawInputReadings) -> GapCounters {
+    GapCounters {
+        read_failures: readings.read_failures,
+        desktop_switches: readings.desktop_switches,
+        session_changes: readings.session_changes,
+        foreground_unreadable: readings.foreground_unreadable,
+        foreground_above_medium: readings.foreground_above_medium,
+        foreground_above_high: readings.foreground_above_high,
+    }
+}
+
 pub(super) struct PersonInputWatch {
     pump: RawInputSink,
-    stream: Arc<Stream>,
+    /// Ticks per second of the sink's performance counter.
+    frequency: u64,
+    /// This process's own mandatory integrity RID, or `None` if unreadable.
+    own_integrity_rid: Option<u32>,
     coverage: Mutex<Coverage>,
-}
-
-struct Stream {
-    origin: Instant,
-    last: AtomicU64,
-    echo: AtomicU64,
-    generation: AtomicU64,
-    private: u32,
-}
-
-impl Stream {
-    fn new() -> Self {
-        Self {
-            origin: Instant::now(),
-            last: AtomicU64::new(NEVER),
-            echo: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
-            private: process_input_tag(),
-        }
-    }
-
-    fn observe(&self, signal: RawInputSignal) {
-        match signal {
-            RawInputSignal::Input(input) => self.observe_input(input),
-            RawInputSignal::DesktopSwitch
-            | RawInputSignal::SessionChange(_)
-            | RawInputSignal::ReadFailed => {
-                self.generation.fetch_add(1, AcqRel);
-            }
-        }
-    }
-
-    fn observe_input(&self, input: RawInputReading) {
-        let active = ACTIVE_MARKER.load(Acquire);
-        if input.marker_release && active != 0 && input.extra == active {
-            let elapsed = input.received.saturating_duration_since(self.origin);
-            // Correlate the tag and receive time in one store. Round up so an
-            // echo never claims coverage before the packet reached the pump.
-            let micros = elapsed.as_nanos().div_ceil(1_000) as u32;
-            self.echo
-                .store((u64::from(active) << 32) | u64::from(micros), Release);
-        } else if input.extra != self.private {
-            let elapsed = input.received.saturating_duration_since(self.origin);
-            self.last.store(elapsed.as_nanos() as u64, Release);
-        }
-    }
-
-    fn echoed_at(&self, marker: u32, now: Instant) -> Option<Instant> {
-        let echo = self.echo.load(Acquire);
-        if (echo >> 32) as u32 != marker {
-            return None;
-        }
-        let elapsed = now.saturating_duration_since(self.origin);
-        let micros = (elapsed.as_nanos().div_ceil(1_000) as u32).wrapping_sub(echo as u32);
-        if u128::from(micros) > ECHO_WAIT.as_micros() {
-            return None;
-        }
-        let tick = (elapsed.as_nanos().div_ceil(1_000) as u64).checked_sub(u64::from(micros))?;
-        self.origin.checked_add(Duration::from_micros(tick))
-    }
-
-    fn last_input(&self) -> Option<Instant> {
-        let last = self.last.load(Acquire);
-        (last != NEVER).then(|| self.origin + Duration::from_nanos(last))
-    }
-
-    fn coverage_generation(&self) -> u64 {
-        self.generation
-            .load(Acquire)
-            .wrapping_add(HOOK_GAP.load(Acquire))
-    }
 }
 
 impl PersonInputWatch {
     pub(super) fn start() -> Option<Self> {
-        Self::with_sink(|stream| {
-            RawInputSink::start(MARKER_KEY, START_WAIT, move |signal| stream.observe(signal))
-        })
+        Self::with_sink(|keys| RawInputSink::start(keys, START_WAIT))
     }
 
-    fn with_sink(start: impl FnOnce(Arc<Stream>) -> std::io::Result<RawInputSink>) -> Option<Self> {
+    fn with_sink(
+        start: impl FnOnce(RawInputKeys) -> std::io::Result<RawInputSink>,
+    ) -> Option<Self> {
         // The per-dispatch hooks must keep independent full tags, with the
         // same low word for Raw Input. There is no spare word on 32-bit Windows.
         if usize::BITS < 64 {
             return None;
         }
-        let stream = Arc::new(Stream::new());
-        let pump = start(Arc::clone(&stream)).ok()?;
+        let frequency = performance_frequency();
+        if frequency == 0 {
+            return None;
+        }
+        let pump = start(RawInputKeys {
+            marker: MARKER_KEY,
+            private_tag: process_input_tag(),
+            active_marker: &ACTIVE_MARKER,
+        })
+        .ok()?;
         Some(Self {
             pump,
-            stream,
+            frequency,
+            own_integrity_rid: current_process_token_facts().map(|facts| facts.integrity_rid),
             coverage: Mutex::default(),
         })
+    }
+
+    fn coverage_generation(&self) -> u64 {
+        coverage_generation(
+            self.own_integrity_rid,
+            &gap_counters(&self.pump.readings()),
+            HOOK_GAP.load(Acquire),
+        )
+    }
+
+    /// Place a tick the sink already stored on the `Instant` timeline. Read
+    /// the counter before `Instant::now()`, as `instant_at` requires.
+    fn instant(&self, tick: u64) -> Option<Instant> {
+        let now_tick = performance_counter();
+        instant_at(tick, now_tick, Instant::now(), self.frequency)
+    }
+
+    fn last_input(&self) -> Option<Instant> {
+        self.instant(self.pump.readings().last_untagged_tick?)
     }
 
     pub(super) fn sample(
@@ -173,12 +146,15 @@ impl PersonInputWatch {
         foreground_on_default: impl Fn() -> bool,
     ) -> Option<(Instant, Option<Instant>)> {
         let mut coverage = self.coverage.try_lock().ok()?;
-        let generation = self.stream.coverage_generation();
+        let generation = self.coverage_generation();
         let sample = self.on_demand_person_input_heartbeat(foreground_on_default);
-        let last = self.stream.last_input();
-        let echo = sample
-            .filter(|_| self.pump.running() && self.stream.coverage_generation() == generation);
-        coverage.read(generation, echo, last)
+        let last = self.last_input();
+        let after = if self.pump.running() {
+            self.coverage_generation()
+        } else {
+            generation.wrapping_add(1)
+        };
+        read_coverage(&mut coverage, generation, after, sample, last)
     }
 
     fn on_demand_person_input_heartbeat(
@@ -192,6 +168,7 @@ impl PersonInputWatch {
         ACTIVE_MARKER.store(marker, Release);
         let _pending = PendingMarker;
         let started = Instant::now();
+        let posted = performance_counter();
         let key_up = RawInputPost::VirtualKey {
             key: MARKER_KEY,
             up: true,
@@ -201,11 +178,15 @@ impl PersonInputWatch {
             return None;
         }
         loop {
-            let now = Instant::now();
-            if now.duration_since(started) > ECHO_WAIT || !self.pump.running() {
+            if started.elapsed() > ECHO_WAIT || !self.pump.running() {
                 return None;
             }
-            if let Some(echo) = self.stream.echoed_at(marker, now) {
+            if let Some(tick) = self.pump.echo_tick(marker) {
+                let now_tick = performance_counter();
+                if !echo_in_window(tick, posted, now_tick) {
+                    return None;
+                }
+                let echo = instant_at(tick, now_tick, Instant::now(), self.frequency)?;
                 return foreground_on_default().then_some(echo);
             }
             std::thread::sleep(Duration::from_millis(1));

@@ -1,4 +1,18 @@
 //! Background Raw Input and desktop/session notifications from one message pump.
+//!
+//! The pump thread only records. Each `WM_INPUT` packet is copied onto the
+//! stack, sorted by its extra-information tag, and stored as a
+//! `QueryPerformanceCounter` tick or a counter in atomics. Callers read those
+//! atomics when an action asks whether the person touched anything.
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+mod meter;
+mod readings;
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+pub use meter::{SampledPacket, SinkMeterReading, SinkSample};
+use readings::{sort_packet, READINGS};
+pub use readings::{RawInputKeys, RawInputReadings};
 
 use std::cell::OnceCell;
 use std::io;
@@ -7,7 +21,7 @@ use std::ptr::{addr_of, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::core::w;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
@@ -25,40 +39,67 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, UnregisterClassW,
-            EVENT_SYSTEM_DESKTOPSWITCH, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
-            QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
-            WM_WTSSESSION_CHANGE, WNDCLASSW,
+            GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
+            UnregisterClassW, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, HWND_MESSAGE,
+            MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WM_INPUT,
+            WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW,
         },
     },
 };
 
-pub struct RawInputReading {
-    pub received: Instant,
-    pub extra: u32,
-    pub marker_release: bool,
-    pub mouse: bool,
-    /// False outside an attended watch; never exposes the packet's key code.
-    pub probe_key_down: bool,
+// windows-sys exposes these only behind a feature this crate does not enable.
+// Both live in kernel32, which every Windows program already links.
+#[link(name = "kernel32")]
+extern "system" {
+    fn QueryPerformanceCounter(count: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
 }
 
-pub enum RawInputSignal {
-    Input(RawInputReading),
-    ReadFailed,
-    DesktopSwitch,
-    SessionChange(usize),
+/// Read the performance counter the pump stamps on every packet.
+///
+/// This is the clock behind `std::time::Instant` on Windows (the standard
+/// library documents `QueryPerformanceCounter` as its source there), so a
+/// tick can be placed on the same timeline as an `Instant`. Microsoft
+/// documents it as monotonic and consistent across processors ("Acquiring
+/// high-resolution time stamps"). It costs one user-mode counter read, while
+/// the message time from `GetMessageTime` is a `GetTickCount` value with
+/// 10-16 ms steps that wraps every 49.7 days.
+pub fn performance_counter() -> u64 {
+    let mut count = 0;
+    // SAFETY: The pointer refers to one writable i64. The call cannot fail on
+    // Windows XP or later.
+    unsafe { QueryPerformanceCounter(&mut count) };
+    count.max(0) as u64
 }
 
-type Listener = Box<dyn Fn(RawInputSignal)>;
+/// Ticks per second of [`performance_counter`]; fixed at boot.
+pub fn performance_frequency() -> u64 {
+    let mut frequency = 0;
+    // SAFETY: The pointer refers to one writable i64. The call cannot fail on
+    // Windows XP or later.
+    unsafe { QueryPerformanceFrequency(&mut frequency) };
+    frequency.max(0) as u64
+}
+
+/// The fields one packet is sorted by. Never exposes the packet's key code.
+struct PacketFacts {
+    extra: u32,
+    marker_release: bool,
+    /// Only the attended meter reports whether a packet came from a mouse.
+    #[cfg_attr(not(all(feature = "desk-probe", debug_assertions)), allow(dead_code))]
+    mouse: bool,
+    /// False outside an attended watch.
+    probe_key_down: bool,
+}
 
 #[derive(Clone, Copy)]
 struct MarkerKeys {
-    release: u16,
+    keys: RawInputKeys,
     attended_press: Option<u16>,
 }
 
 thread_local! {
-    static LISTENER: OnceCell<(MarkerKeys, Listener)> = const { OnceCell::new() };
+    static KEYS: OnceCell<MarkerKeys> = const { OnceCell::new() };
 }
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -70,48 +111,36 @@ pub struct RawInputSink {
 }
 
 impl RawInputSink {
-    pub fn start(
-        marker: u16,
-        wait: Duration,
-        listener: impl Fn(RawInputSignal) + Send + 'static,
-    ) -> io::Result<Self> {
+    pub fn start(keys: RawInputKeys, wait: Duration) -> io::Result<Self> {
         Self::start_with_keys(
             MarkerKeys {
-                release: marker,
+                keys,
                 attended_press: None,
             },
             wait,
-            listener,
         )
     }
 
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     #[doc(hidden)]
-    pub fn start_attended(
-        marker: u16,
-        probe_key: u16,
-        wait: Duration,
-        listener: impl Fn(RawInputSignal) + Send + 'static,
-    ) -> io::Result<Self> {
+    pub fn start_attended(keys: RawInputKeys, probe_key: u16, wait: Duration) -> io::Result<Self> {
         Self::start_with_keys(
             MarkerKeys {
-                release: marker,
+                keys,
                 attended_press: Some(probe_key),
             },
             wait,
-            listener,
         )
     }
 
-    fn start_with_keys(
-        keys: MarkerKeys,
-        wait: Duration,
-        listener: impl Fn(RawInputSignal) + Send + 'static,
-    ) -> io::Result<Self> {
+    fn start_with_keys(keys: MarkerKeys, wait: Duration) -> io::Result<Self> {
         if REGISTERED.swap(true, Ordering::AcqRel) {
             return Err(io::Error::other("Raw Input sink already exists"));
         }
         let slot = Slot;
+        // The previous sink's pump has exited (it released REGISTERED), so no
+        // thread writes these while they are cleared.
+        READINGS.reset();
         // SAFETY: Null attributes and name create a private event owned by the sink.
         let event = unsafe { CreateEventW(null(), 1, 0, null()) } as usize;
         if event == 0 {
@@ -128,8 +157,8 @@ impl RawInputSink {
                     let _ = ready.send(Err(io::Error::other("could not protect Raw Input thread")));
                     return;
                 }
-                LISTENER.with(|slot| {
-                    let _ = slot.set((keys, Box::new(listener)));
+                KEYS.with(|slot| {
+                    let _ = slot.set(keys);
                 });
                 match Registration::start() {
                     Ok(_registration) => {
@@ -150,6 +179,31 @@ impl RawInputSink {
     pub fn running(&self) -> bool {
         !self.thread.is_finished()
     }
+
+    /// Copy the pump's counters and newest untagged-input tick.
+    pub fn readings(&self) -> RawInputReadings {
+        READINGS.snapshot()
+    }
+
+    /// The tick at which the pump received `marker`'s heartbeat echo, if that
+    /// echo is the newest one it recorded.
+    pub fn echo_tick(&self, marker: u32) -> Option<u64> {
+        READINGS.echo_tick(marker)
+    }
+
+    /// Start timing every `WM_INPUT` inside the pump, discarding earlier samples.
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    #[doc(hidden)]
+    pub fn arm_meter(&self) {
+        meter::arm();
+    }
+
+    /// Stop timing and return the samples taken since [`Self::arm_meter`].
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    #[doc(hidden)]
+    pub fn take_meter(&self) -> SinkMeterReading {
+        meter::take()
+    }
 }
 
 const CLASS: windows_sys::core::PCWSTR = w!("CortexKit.RawInputSink");
@@ -160,6 +214,7 @@ struct Registration {
     input: bool,
     session: bool,
     desktop: HWINEVENTHOOK,
+    foreground: HWINEVENTHOOK,
 }
 
 impl Registration {
@@ -182,6 +237,7 @@ impl Registration {
             input: false,
             session: false,
             desktop: null_mut(),
+            foreground: null_mut(),
         };
         // SAFETY: The registered class and empty window name are terminated. This
         // creates a window on this thread without showing or activating it.
@@ -226,6 +282,21 @@ impl Registration {
         if registration.desktop.is_null() {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: As above; this callback also runs on this pumping thread.
+        registration.foreground = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(foreground_change),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if registration.foreground.is_null() {
+            return Err(io::Error::last_os_error());
+        }
         Ok(registration)
     }
 }
@@ -235,6 +306,9 @@ impl Drop for Registration {
         // SAFETY: Each set handle belongs to this thread; the window is
         // destroyed only after its subscriptions have been released.
         unsafe {
+            if !self.foreground.is_null() {
+                UnhookWinEvent(self.foreground);
+            }
             if !self.desktop.is_null() {
                 UnhookWinEvent(self.desktop);
             }
@@ -289,14 +363,6 @@ fn pump(stop: HANDLE) {
     }
 }
 
-fn report(signal: RawInputSignal) {
-    LISTENER.with(|slot| {
-        if let Some((_, listener)) = slot.get() {
-            listener(signal);
-        }
-    });
-}
-
 unsafe extern "system" fn desktop_switch(
     _: HWINEVENTHOOK,
     _: u32,
@@ -306,7 +372,44 @@ unsafe extern "system" fn desktop_switch(
     _: u32,
     _: u32,
 ) {
-    report(RawInputSignal::DesktopSwitch);
+    READINGS.record_desktop_switch();
+}
+
+/// Count each foreground change by the new window's token integrity.
+///
+/// A window in a higher-integrity process may stop this sink's Raw Input:
+/// User Interface Privilege Isolation (UIPI) lets only UIAccess processes
+/// "Use read input for all integrity levels by using low-level hooks, raw
+/// input, GetKeyState, GetAsyncKeyState, and GetKeyboardInput." (Microsoft
+/// Learn, "User Account Control: Only elevate UIAccess applications that are
+/// installed in secure locations", Security considerations > Vulnerability,
+/// https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/security-policy-settings/user-account-control-only-elevate-uiaccess-applications-that-are-installed-in-secure-locations).
+/// Callers treat such a foreground as missing coverage, not as an idle person.
+/// This reads only the owning process's token, never the window's title.
+/// It runs once per foreground change, not once per input packet.
+unsafe extern "system" fn foreground_change(
+    _: HWINEVENTHOOK,
+    _: u32,
+    window: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    READINGS.record_foreground(foreground_token(window));
+}
+
+fn foreground_token(window: HWND) -> Option<(bool, u32)> {
+    if window.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    // SAFETY: GetWindowThreadProcessId tolerates a stale handle and writes one u32.
+    if unsafe { GetWindowThreadProcessId(window, &mut pid) } == 0 || pid == 0 {
+        return None;
+    }
+    let facts = crate::retain_process_handle(pid).ok()?.token_facts()?;
+    Some((facts.elevated, facts.integrity_rid))
 }
 
 unsafe extern "system" fn window_proc(
@@ -317,29 +420,53 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_INPUT => {
-            let received = Instant::now();
-            return LISTENER.with(|slot| {
-                if let Some((marker, listener)) = slot.get() {
-                    let reading = read(lparam as HRAWINPUT, received, *marker)
-                        .map_or(RawInputSignal::ReadFailed, RawInputSignal::Input);
-                    // SAFETY: Release the packet only after reading it. Foreground
-                    // WM_INPUT requires cleanup through the default procedure.
-                    let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
-                    listener(reading);
-                    return result;
-                }
-                // SAFETY: No listener is installed; forward the original message.
-                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            // Only atomic stores follow: no allocation, lock, channel or callback.
+            let tick = performance_counter();
+            let Some(keys) = KEYS.with(|slot| slot.get().copied()) else {
+                // SAFETY: No keys are installed; forward the original message.
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            };
+            let packet = read(lparam as HRAWINPUT, keys).map(|facts| {
+                let active = keys.keys.active_marker.load(Ordering::Acquire);
+                let sorted = sort_packet(
+                    facts.extra,
+                    facts.marker_release,
+                    keys.keys.private_tag,
+                    active,
+                );
+                (facts, sorted)
             });
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            let read_end = meter::armed().then(performance_counter);
+            // SAFETY: Release the packet only after reading it. Foreground
+            // WM_INPUT requires cleanup through the default procedure.
+            let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            match &packet {
+                Some((facts, sorted)) => {
+                    READINGS.record(*sorted, tick);
+                    if facts.probe_key_down {
+                        READINGS.record_probe_key_down();
+                    }
+                }
+                None => READINGS.record_read_failure(),
+            }
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            if let Some(read_end) = read_end {
+                let kind = packet
+                    .as_ref()
+                    .map(|(facts, sorted)| (facts.mouse, *sorted));
+                meter::sample(tick, read_end, performance_counter(), kind);
+            }
+            return result;
         }
-        WM_WTSSESSION_CHANGE => report(RawInputSignal::SessionChange(wparam)),
+        WM_WTSSESSION_CHANGE => READINGS.record_session_change(wparam),
         _ => {}
     }
     // SAFETY: Forward the original non-input message parameters.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-fn read(handle: HRAWINPUT, received: Instant, keys: MarkerKeys) -> Option<RawInputReading> {
+fn read(handle: HRAWINPUT, keys: MarkerKeys) -> Option<PacketFacts> {
     let mut raw = MaybeUninit::<RAWINPUT>::uninit();
     let mut bytes = size_of::<RAWINPUT>() as u32;
     // SAFETY: The WM_INPUT handle is live and the stack buffer is aligned and
@@ -367,7 +494,7 @@ fn read(handle: HRAWINPUT, received: Instant, keys: MarkerKeys) -> Option<RawInp
                 let message = addr_of!((*key).Message).read();
                 (
                     addr_of!((*key).ExtraInformation).read(),
-                    message == WM_KEYUP && addr_of!((*key).VKey).read() == keys.release,
+                    message == WM_KEYUP && addr_of!((*key).VKey).read() == keys.keys.marker,
                     false,
                     message == WM_KEYDOWN
                         && keys
@@ -384,8 +511,7 @@ fn read(handle: HRAWINPUT, received: Instant, keys: MarkerKeys) -> Option<RawInp
             _ => return None,
         }
     };
-    Some(RawInputReading {
-        received,
+    Some(PacketFacts {
         extra,
         marker_release,
         mouse,

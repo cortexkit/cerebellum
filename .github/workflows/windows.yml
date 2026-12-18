@@ -100,6 +100,24 @@ jobs:
           $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
           cargo clippy --locked --workspace --all-targets
 
+      # The person-input watch must spend only a few microseconds of its Raw
+      # Input thread per packet. Hosted runners have a signed-in desktop, so
+      # the real sink hears the injected input there. Only train pushes run
+      # this; the numbers are read from the log. The dev build matches the
+      # attended desk check, and the optimized build matches what ships.
+      - name: Raw Input sink cost per packet
+        if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') }}
+        env:
+          CK_DESK_PROBE_APPROVED: '1'
+        run: |
+          Write-Host 'Raw Input sink cost, dev profile'
+          cargo run --locked -p cerebellum-windows --features desk-probe --example windows_raw_input_sink_cost -- 500
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host 'Raw Input sink cost, release profile with debug assertions'
+          $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = 'true'
+          cargo run --locked --release -p cerebellum-windows --features desk-probe --example windows_raw_input_sink_cost -- 500
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Refuse the CI review marker in a Windows release build
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh

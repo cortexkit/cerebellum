@@ -46,8 +46,8 @@ fn measure(run: &mut Run, window: &mut Window) -> Result<()> {
     let read = watch.measure_manual_input(MANUAL);
     let measured = read.keys > 0 && read.mouse > 0 && read.errors == 0;
     let within_budget = measured && read.mean_us <= 10.0;
-    run.line(format_args!("raw_input manual keyboard={} mouse={} private_matches={} read_errors={} mean_us={:.3} max_us={:.3} mean_within_10us={within_budget}",
-        read.keys, read.mouse, read.tagged, read.errors, read.mean_us, read.max_us))?;
+    run.line(format_args!("raw_input manual keyboard={} mouse={} private_matches={} read_errors={} mean_us={:.3} p50_us={:.3} p95_us={:.3} max_us={:.3} mean_within_10us={within_budget}",
+        read.keys, read.mouse, read.tagged, read.errors, read.mean_us, read.p50_us, read.p95_us, read.max_us))?;
     run.failures += usize::from(!within_budget || read.tagged != 0);
 
     let (swallowed, raw_seen, errors) =

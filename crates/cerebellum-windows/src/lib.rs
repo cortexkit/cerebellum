@@ -98,7 +98,12 @@ pub mod profile_fs;
 #[cfg(windows)]
 mod raw_input;
 #[cfg(windows)]
-pub use raw_input::{RawInputReading, RawInputSignal, RawInputSink};
+pub use raw_input::{
+    performance_counter, performance_frequency, RawInputKeys, RawInputReadings, RawInputSink,
+};
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use raw_input::{SampledPacket, SinkMeterReading, SinkSample};
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub mod raw_input_probe;
