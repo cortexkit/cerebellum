@@ -44,8 +44,8 @@ impl Preview {
         let agent = &self.agent;
         json!({
             "kind": "consent",
-            "title": format!("Send email for {agent} with Apple Mail on this computer"),
-            "prompt": format!("Allow {agent} to send this email with Apple Mail on this computer?"),
+            "title": format!("Send email for {agent} with Apple Mail"),
+            "prompt": format!("Allow {agent} to send this email with Apple Mail?"),
             "target": {"kind": "app", "label": "Apple Mail"},
             "scope": {"operation": "mail.send"},
             "options": [
@@ -201,6 +201,26 @@ fn call_failure(error: CallError) -> Refusal {
         },
         _ => "consent_unavailable",
     })
+}
+
+#[cfg(test)]
+#[test]
+fn send_card_names_mail_without_assuming_the_answering_device() {
+    let card = Preview {
+        agent: "fixture-agent".into(),
+        review_id: "review".into(),
+        text: "message".into(),
+    }
+    .render(10_000);
+
+    assert_eq!(
+        card["title"],
+        "Send email for fixture-agent with Apple Mail"
+    );
+    assert_eq!(
+        card["prompt"],
+        "Allow fixture-agent to send this email with Apple Mail?"
+    );
 }
 
 #[cfg(test)]
