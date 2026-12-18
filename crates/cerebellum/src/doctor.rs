@@ -24,6 +24,8 @@ pub(crate) use linux::AppliedBrowser;
 #[cfg(windows)]
 mod windows;
 
+mod checks;
+
 const MANIFEST: &str = include_str!("../doctor-manifest.json");
 const CONFIG_LIMIT: u64 = 1024 * 1024;
 
@@ -55,10 +57,9 @@ fn with_doctor(
 
 struct Doctor {
     config_path: PathBuf,
+    data_home: PathBuf,
     #[cfg(target_os = "linux")]
     applied_path: PathBuf,
-    #[cfg(windows)]
-    data_home: PathBuf,
 }
 
 impl Doctor {
@@ -74,14 +75,11 @@ impl Doctor {
     }
 
     fn new(config_home: &Path, data_home: &Path) -> Self {
-        #[cfg(not(any(target_os = "linux", windows)))]
-        let _ = data_home;
         Self {
             config_path: config_home.join("cortexkit/cerebellum.jsonc"),
+            data_home: data_home.to_owned(),
             #[cfg(target_os = "linux")]
             applied_path: linux::applied_path(data_home),
-            #[cfg(windows)]
-            data_home: data_home.to_owned(),
         }
     }
 
