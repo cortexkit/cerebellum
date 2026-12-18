@@ -354,6 +354,7 @@ impl cerebellum::cingulate_client::route::CingulateRoute for FixtureRoute {
             card_picks: false,
             card_presence: false,
             transient_preview_once: false,
+            deny_revoke_check: false,
         })
     }
     fn call<'a>(

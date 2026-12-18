@@ -465,6 +465,7 @@ fn single_use_is_negotiated_only_for_login_cards_across_all_kinds() {
                     card_picks: false,
                     card_presence: false,
                     transient_preview_once: false,
+                    deny_revoke_check: false,
                 },
             ] {
                 let card = request_for(kind, &body, deadline).for_features(features);
@@ -847,6 +848,7 @@ async fn single_use_login_answers_stay_attached_and_timeouts_detach_before_pendi
         card_picks: false,
         card_presence: false,
         transient_preview_once: false,
+        deny_revoke_check: false,
     });
 
     let cingulate = ScriptedCingulate::new();

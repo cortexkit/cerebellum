@@ -156,3 +156,111 @@ async fn block_rules_are_listed_as_standing_denials_and_allow_rules_carry_no_eff
     assert_eq!(allow_row["scope_label"], "Send email from this account");
     assert!(allow_row.get("effect").is_none());
 }
+
+/// Store one Block rule, send Approvals' direct `permissions.revoke` for it
+/// with `opener` reporting Cingulate's capabilities, and return the reply and
+/// the rules still stored.
+async fn direct_block_revoke(
+    opener: Arc<dyn crate::cingulate_client::route::CingulateOpener>,
+) -> (Value, String, Vec<crate::email_rules::Rule>) {
+    let (mut planes, grants, _, _) = fixture(corpus_rows());
+    let mut management = management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(grants);
+    management.email_rules = Store::default();
+    planes.management = Arc::new(management);
+    planes.consent = Arc::new(crate::cingulate_client::desk::ConsentDesk::new(opener));
+    let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
+    let reviewed = [ReviewedAccount {
+        mail_account_id: "mail-1".into(),
+        addresses: vec!["Personal@example.test".into()],
+    }];
+    let block = planes
+        .management
+        .email_rules
+        .add(
+            Add {
+                agent_id: "agent-alf",
+                computer: &computer,
+                accounts: &reviewed,
+                recipients: &RecipientScope::Anyone {},
+                effect: Effect::Block,
+                replaces: None,
+            },
+            || true,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":block.rule_id})).await;
+    assert_eq!(ty, FrameType::Response, "{reply}");
+    let stored = planes.management.email_rules.list(None).await.unwrap();
+    (reply, block.rule_id, stored)
+}
+
+fn scripted(
+    features: Option<crate::cingulate_client::features::CingulateFeatures>,
+) -> Arc<dyn crate::cingulate_client::route::CingulateOpener> {
+    let service = crate::cingulate_client::ScriptedCingulate::new();
+    service.report_features(features);
+    Arc::new(service)
+}
+
+#[tokio::test]
+async fn direct_block_revoke_removes_the_rule_when_approvals_promises_the_device_check() {
+    let (reply, id, stored) = direct_block_revoke(scripted(Some(
+        crate::cingulate_client::features::CingulateFeatures {
+            deny_revoke_check: true,
+            ..Default::default()
+        },
+    )))
+    .await;
+    assert_eq!(reply, json!({"outcome":"revoked"}));
+    assert!(stored.iter().all(|rule| rule.rule_id != id), "{stored:?}");
+}
+
+#[tokio::test]
+async fn direct_block_revoke_keeps_the_rule_when_approvals_does_not_promise_the_device_check() {
+    // Every other capability is advertised; only the deny-revoke promise is
+    // missing.
+    let (reply, id, stored) = direct_block_revoke(scripted(Some(
+        crate::cingulate_client::features::CingulateFeatures {
+            option_group: true,
+            single_use: true,
+            no_expiry: true,
+            secret_use_approval: true,
+            card_picks: true,
+            card_presence: true,
+            transient_preview_once: true,
+            deny_revoke_check: false,
+        },
+    )))
+    .await;
+    assert_eq!(reply, json!({"outcome":"check_required"}));
+    assert_eq!(
+        stored.iter().map(|rule| &rule.rule_id).collect::<Vec<_>>(),
+        [&id]
+    );
+}
+
+#[tokio::test]
+async fn direct_block_revoke_keeps_the_rule_when_the_catalog_cannot_be_read() {
+    let scratch = ScratchDir::new("cerebellum-permissions-deny-revoke-catalog");
+    // The production opener, pointed at a connection file that doesn't
+    // exist, so its catalog read fails; and a peer that reports nothing.
+    let unreadable: [Arc<dyn crate::cingulate_client::route::CingulateOpener>; 2] = [
+        Arc::new(crate::cingulate_client::route::DaemonCingulate::new(
+            scratch.join("missing-connection.json"),
+            "cerebellum".into(),
+            None,
+        )),
+        scripted(None),
+    ];
+    for opener in unreadable {
+        let (reply, id, stored) = direct_block_revoke(opener).await;
+        assert_eq!(reply, json!({"outcome":"check_required"}));
+        assert_eq!(
+            stored.iter().map(|rule| &rule.rule_id).collect::<Vec<_>>(),
+            [&id]
+        );
+    }
+}

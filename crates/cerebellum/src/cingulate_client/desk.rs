@@ -909,6 +909,12 @@ impl ConsentDesk {
         Ok(route)
     }
 
+    /// The capabilities Cingulate advertises, read afresh from the daemon's
+    /// catalog outside any agent's call. `None` when they can't be read.
+    pub(crate) async fn peer_features(&self) -> Option<super::features::CingulateFeatures> {
+        self.opener.features().await
+    }
+
     /// The card cerebellum raised under `elicitation_id`, if it still holds it.
     pub fn raised(&self, elicitation_id: &str) -> Option<RaisedCard> {
         lock(&self.registry).get(elicitation_id).cloned()

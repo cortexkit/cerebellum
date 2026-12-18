@@ -199,6 +199,33 @@ pub(crate) async fn confirm(call: Option<&Call>, summary: &str) -> Result<(), Ca
     confirm_operation(call, summary, None).await
 }
 
+/// Whether the daemon will show `summary` in its prompt. This is the daemon's
+/// own rule (`valid_summary` in subc-daemon's `operator_confirm`), checked
+/// here so a summary the daemon would refuse is refused before anything is
+/// sent: one line of 1 to 200 characters, counted as Unicode scalar values
+/// (Rust `char`s), not bytes; no leading or trailing whitespace; no control
+/// character, which covers line breaks and tabs; and none of the invisible
+/// characters that could disguise the text (zero-width marks, bidirectional
+/// overrides and isolates, the line and paragraph separators, the byte order
+/// mark).
+fn summary_is_valid(summary: &str) -> bool {
+    (1..=200).contains(&summary.chars().count())
+        && !summary.starts_with(char::is_whitespace)
+        && !summary.ends_with(char::is_whitespace)
+        && !summary.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+}
+
 /// Like [`confirm`], but names `operation` with kind `operation` in the
 /// request. The daemon skips its prompt only for operations the manifest lists
 /// in `confirm_operations`.
@@ -207,7 +234,7 @@ pub(crate) async fn confirm_operation(
     summary: &str,
     operation: Option<&str>,
 ) -> Result<(), Cause> {
-    if summary.chars().count() > 200 || summary.chars().any(char::is_control) {
+    if !summary_is_valid(summary) {
         return Err(Cause::SummaryInvalid);
     }
     let call = call.ok_or(Cause::NoChannel)?;
