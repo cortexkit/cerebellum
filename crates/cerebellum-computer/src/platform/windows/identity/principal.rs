@@ -201,6 +201,28 @@ pub fn shell_image(name: &str) -> bool {
     .any(|shell| name.eq_ignore_ascii_case(shell))
 }
 
+const PUBLISHER_LINE: &str = "\npublisher=";
+
+/// The requirement an approval of a verified package binds to: its
+/// `win-package:` principal and its publisher. A same-named package from
+/// another publisher does not satisfy it.
+pub fn package_requirement(principal: &Principal, publisher: &str) -> Option<String> {
+    (matches!(principal, Principal::Packaged { .. }) && !publisher.trim().is_empty())
+        .then(|| format!("{principal}{PUBLISHER_LINE}{publisher}"))
+}
+
+/// Whether `requirement` has the shape `package_requirement` produces. Only
+/// the package check produces one; this reads the shape, not a verification.
+pub fn is_package_requirement(requirement: &str) -> bool {
+    requirement
+        .split_once(PUBLISHER_LINE)
+        .is_some_and(|(principal, publisher)| {
+            !publisher.trim().is_empty()
+                && !publisher.contains('\n')
+                && matches!(principal.parse(), Ok(Principal::Packaged { .. }))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +254,41 @@ mod tests {
             assert_eq!(encoded.parse(), Ok(principal));
             assert!(encoded.replace("%2F", "%2f").parse::<Principal>().is_err());
             assert!(encoded.replace("%2F", "/").parse::<Principal>().is_err());
+        }
+    }
+
+    #[test]
+    fn package_requirements_bind_the_publisher() {
+        let calculator = Principal::Packaged {
+            family: "Microsoft.WindowsCalculator_8wekyb3d8bbwe".into(),
+            application: "App".into(),
+        };
+        let microsoft = package_requirement(&calculator, "CN=Microsoft Corporation").unwrap();
+        assert_eq!(
+            microsoft,
+            "win-package:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App\npublisher=CN=Microsoft Corporation"
+        );
+        assert!(is_package_requirement(&microsoft));
+        assert_ne!(
+            package_requirement(&calculator, "CN=Someone Else").unwrap(),
+            microsoft
+        );
+        assert_eq!(package_requirement(&calculator, " "), None);
+        let signed = Principal::Signed {
+            root: [1; 32],
+            cn: "Publisher".into(),
+            organization: String::new(),
+            program: "app.exe".into(),
+        };
+        assert_eq!(package_requirement(&signed, "CN=Publisher"), None);
+        for not_a_package in [
+            calculator.to_string(),
+            format!("{signed}\npublisher=CN=Publisher"),
+            format!("{calculator}\npublisher="),
+            format!("{microsoft}\nextra"),
+            "identifier \"com.example\" and anchor apple generic".into(),
+        ] {
+            assert!(!is_package_requirement(&not_a_package), "{not_a_package}");
         }
     }
 }

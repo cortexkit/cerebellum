@@ -4,8 +4,8 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
     System::SystemInformation::GetSystemDirectoryW,
     UI::WindowsAndMessaging::{
-        EnumChildWindows, EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindowVisible,
+        EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, GA_PARENT,
     },
 };
 
@@ -85,6 +85,57 @@ pub fn window_identity_facts(number: u32) -> io::Result<WindowIdentityFacts> {
         title: String::from_utf16_lossy(&title[..title_len as usize]),
         visible_style,
     })
+}
+
+/// A direct child window's owner and class. Titles are not read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChildWindowOwner {
+    pub number: u32,
+    pub pid: u32,
+    pub tid: u32,
+    pub class: String,
+}
+
+/// Read the owner and class of each direct child of `parent`. A child whose
+/// parent or owner changes during the reading is an error, not omitted.
+pub fn direct_child_window_owners(parent: u32) -> io::Result<Vec<ChildWindowOwner>> {
+    let parent_hwnd = parent as usize as HWND;
+    let mut children = Vec::new();
+    for number in child_window_numbers(parent) {
+        let hwnd = number as usize as HWND;
+        // GetAncestor reads the window's current parent; enumeration also
+        // returns deeper descendants, which are skipped here.
+        if unsafe { GetAncestor(hwnd, GA_PARENT) } != parent_hwnd {
+            continue;
+        }
+        let mut pid = 0;
+        // The output is a writable process ID. Invalid HWNDs return zero.
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if tid == 0 || pid == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut class = [0; 257];
+        // A writable UTF-16 buffer with an explicit length.
+        let class_len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        if class_len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut now_pid = 0;
+        if unsafe { GetWindowThreadProcessId(hwnd, &mut now_pid) } != tid
+            || now_pid != pid
+            || unsafe { GetAncestor(hwnd, GA_PARENT) } != parent_hwnd
+        {
+            return Err(io::Error::other("child window changed"));
+        }
+        children.push(ChildWindowOwner {
+            number,
+            pid,
+            tid,
+            class: String::from_utf16(&class[..class_len as usize])
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        });
+    }
+    Ok(children)
 }
 
 pub fn windows_system_directory() -> io::Result<PathBuf> {

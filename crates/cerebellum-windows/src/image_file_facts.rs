@@ -150,6 +150,12 @@ impl RetainedProcessHandle {
         process_string(self.raw_handle(), GetPackageFullName)
     }
 
+    /// `GetApplicationUserModelId` on the retained handle: `<family>!<app id>`.
+    /// `None` when the process has no package identity.
+    pub fn application_user_model_id(&self) -> io::Result<Option<String>> {
+        process_string(self.raw_handle(), GetApplicationUserModelId)
+    }
+
     pub fn pid(&self) -> u32 {
         // This handle remains attached to one process object.
         unsafe { GetProcessId(self.raw_handle()) }

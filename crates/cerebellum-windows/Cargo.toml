@@ -40,9 +40,11 @@ required-features = ["desk-probe"]
 subc-os = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 windows = { version = "=0.62.2", features = [
+    "ApplicationModel",
     "Foundation",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
+    "Management_Deployment",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",

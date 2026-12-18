@@ -2,10 +2,11 @@ use super::{shell_image, version::read_image_version, Principal};
 use crate::platform::windows::app_state::windows::{eligible_state, is_default_desktop};
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
 use cerebellum_windows::{
-    desk_note, desk_step, desktop_window_numbers, file_change_time, file_identity, lock_image_file,
-    retain_image_process, retain_process_handle_for_image, window_identity_facts, window_owner,
-    AuthenticodeFacts, FileIdentity, ImageMappingReading, LockedImageFile, ProcessStartTime,
-    RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    desk_note, desk_step, desktop_window_numbers, direct_child_window_owners, file_change_time,
+    file_identity, lock_image_file, retain_image_process, retain_process_handle_for_image,
+    window_identity_facts, window_owner, AuthenticodeFacts, ChildWindowOwner, FileIdentity,
+    ImageMappingReading, LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields,
+    WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -22,20 +23,20 @@ pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 
 mod console_logon;
 mod package;
+use super::packaged::{self, PackageRefusal};
 use console_logon::ConsoleLogon;
 
-fn classic_owner<T>(
-    package: std::io::Result<bool>,
-    read: impl FnOnce() -> Result<T, IdentityError>,
-) -> Result<Option<T>, IdentityError> {
-    // A same-user process that registers a package (for example a developer-mode
-    // loose registration) whose Install points at a classic app's folder only
-    // removes its own instance from classic resolution; it cannot become a
-    // target or hide a genuine classic instance.
-    if read_fact(package)? {
-        Ok(None)
-    } else {
-        read().map(Some)
+/// Read a process's identity: a packaged process through the package check
+/// only, any other process through the classic executable checks. A package
+/// that fails its check is refused, never read as a classic program.
+fn owner_identity(
+    limited: &RetainedProcessHandle,
+    deadline: Instant,
+    classic: impl FnOnce() -> Result<LiveIdentity, IdentityError>,
+) -> Result<LiveIdentity, IdentityError> {
+    match package::read(limited, deadline)? {
+        Some(identity) => Ok(identity),
+        None => classic(),
     }
 }
 
@@ -54,6 +55,21 @@ pub enum IdentityError {
     ImageMappingStatus(i32),
     AuthenticodeStatus(i32),
     Shell,
+    /// A packaged process that failed the package check, with the package
+    /// principal its handle claimed, if it could be read. The claim only
+    /// names the refused app; it never resolves to a target.
+    Package {
+        refusal: PackageRefusal,
+        claimed: Option<Principal>,
+    },
+}
+
+/// Who signed a verified package, as its registration records it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackagePublisher {
+    /// The signer's subject, part of what an approval binds to.
+    pub publisher: String,
+    pub publisher_display_name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +82,8 @@ pub struct LiveIdentity {
     pub generation: u64,
     /// The console logon can modify the executable or its containing namespace.
     pub session_writable: bool,
+    /// Set only for a package that passed the package check.
+    pub package: Option<PackagePublisher>,
 }
 
 impl LiveIdentity {
@@ -160,11 +178,8 @@ pub(in crate::platform::windows) fn retained_identity(
     within_deadline(deadline, move || {
         let limited = retain_limited(process.pid())?;
         check_process_object(&limited, &process)?;
-        classic_owner(package::read(&limited), || {
-            read_identity(&process, deadline)
-        })?
-        .map(|identity| (process, identity))
-        .ok_or(IdentityError::ReadingUnavailable)
+        let identity = owner_identity(&limited, deadline, || read_identity(&process, deadline))?;
+        Ok((process, identity))
     })
 }
 
@@ -193,10 +208,9 @@ pub fn live_identity_for_desk_probe(
 
 fn read_live_identity(pid: u32, deadline: Instant) -> Result<LiveIdentity, IdentityError> {
     let limited = retain_limited(pid)?;
-    classic_owner(package::read(&limited), || {
+    owner_identity(&limited, deadline, || {
         read_classic_identity(&limited, pid, deadline)
-    })?
-    .ok_or(IdentityError::ReadingUnavailable)
+    })
 }
 
 fn retain_limited(pid: u32) -> Result<RetainedProcessHandle, IdentityError> {
@@ -324,6 +338,7 @@ fn read_identity(
         display_name,
         generation,
         session_writable,
+        package: None,
     })
 }
 
@@ -666,7 +681,10 @@ fn image_name(path: &Path) -> Result<String, IdentityError> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrameProof {
+    /// The content window: the root itself, or a frame's hosted `CoreWindow`.
     root: (u32, u32, u32),
+    /// The `ApplicationFrameHost` frame around the content, when there is one.
+    frame: Option<(u32, u32, u32)>,
     process_generation: u64,
 }
 
@@ -677,13 +695,35 @@ impl FrameProof {
     }
 }
 
-pub(crate) fn frame_target_pid(root: &WindowIdentityFacts) -> Result<u32, IdentityError> {
-    if root.class == "ApplicationFrameWindow" {
-        // A frame class and child HWNDs do not prove who owns the content.
-        Err(IdentityError::ReadingUnavailable)
-    } else {
-        Ok(root.pid)
+/// The content window a top-level window shows: the window itself, or for an
+/// `ApplicationFrameWindow`, its single hosted `CoreWindow` child.
+fn frame_content_window(
+    root: &WindowIdentityFacts,
+    children: impl FnOnce() -> std::io::Result<Vec<ChildWindowOwner>>,
+) -> Result<(u32, u32, u32), IdentityError> {
+    if root.class != packaged::FRAME_CLASS {
+        return Ok(window_key(root));
     }
+    // The frame belongs to the host; only the hosted child's owner can be
+    // the app, and only when there is exactly one such child.
+    let children: Vec<_> = read_fact(children())?
+        .into_iter()
+        .map(|child| packaged::ChildWindow {
+            number: child.number,
+            pid: child.pid,
+            tid: child.tid,
+            class: child.class,
+        })
+        .collect();
+    packaged::frame_content(root.pid, &children)
+        .map(|child| (child.number, child.pid, child.tid))
+        .ok_or(IdentityError::ReadingUnavailable)
+}
+
+/// The process that owns what a top-level window shows. A frame is
+/// attributed to its hosted content window's owner, re-read on every call.
+pub(crate) fn frame_target_pid(root: &WindowIdentityFacts) -> Result<u32, IdentityError> {
+    frame_content_window(root, || direct_child_window_owners(root.number)).map(|(_, pid, _)| pid)
 }
 
 fn window_key(window: &WindowIdentityFacts) -> (u32, u32, u32) {
@@ -702,14 +742,22 @@ pub fn frame_proof(
     }
     let process_generation = current_generation(process)?;
     let root = window_identity_facts(number).map_err(|_| IdentityError::ReadingUnavailable)?;
-    if frame_target_pid(&root)? != pid {
+    let content = frame_content_window(&root, || direct_child_window_owners(number))?;
+    if content.1 != pid {
+        return Ok(None);
+    }
+    let frame = (content != window_key(&root)).then(|| window_key(&root));
+    // Only a packaged process can be attributed a hosted frame; its identity
+    // and grant come from the package check alone.
+    if frame.is_some() && read_fact(process.package_full_name())?.is_none() {
         return Ok(None);
     }
     if current_generation(process)? != process_generation {
         return Err(IdentityError::ProcessChanged);
     }
     Ok(Some(FrameProof {
-        root: window_key(&root),
+        root: content,
+        frame,
         process_generation,
     }))
 }
@@ -721,11 +769,25 @@ pub struct RunningIdentity {
     pub window_count: usize,
 }
 
+/// A running packaged app whose package check refused it. Its windows stay
+/// out of every resolution; the entry only lets a target that names it get
+/// the refusal instead of a silent miss.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefusedPackage {
+    pub pid: u32,
+    /// Window titles and the image name, as for unreadable owners.
+    pub names: Vec<String>,
+    /// The package principal the process claimed, which identifies nothing.
+    pub claimed: Option<Principal>,
+    pub refusal: PackageRefusal,
+}
+
 #[derive(Debug, Default)]
 pub struct IdentityInventory {
     pub apps: Vec<RunningIdentity>,
     pub unreadable: Vec<String>,
     pub blocked: Vec<String>,
+    pub refused: Vec<RefusedPackage>,
     pub unattributed_windows: usize,
 }
 
@@ -826,11 +888,21 @@ fn read_inventory(
             }
         }
         let Ok(pid) = desk_step!("running.frame_target_pid", frame_target_pid(&root)) else {
+            // An exact read looks only for the target's windows: a host frame
+            // whose content cannot be attributed is not provably the target's.
+            if exact_pid.is_some_and(|exact| exact != root.pid)
+                && root.class == packaged::FRAME_CLASS
+            {
+                continue;
+            }
             inventory.unattributed_windows += 1;
             #[cfg(all(feature = "desk-probe", debug_assertions))]
             trace_unreadable_owner(root.pid, None, "frame owner unproven");
             continue;
         };
+        if exact_pid.is_some_and(|exact| exact != pid) {
+            continue;
+        }
         windows.entry(pid).or_default().push(root);
     }
     let foreground = if let Some(list) = listing {
@@ -839,7 +911,7 @@ fn read_inventory(
     } else {
         None
     };
-    for (pid, roots) in windows {
+    for (pid, mut roots) in windows {
         remaining(deadline)?;
         let mut names: Vec<_> = roots
             .iter()
@@ -864,20 +936,24 @@ fn read_inventory(
         );
         let identity = match desk_step!(
             "running.read_identity",
-            classic_owner(package::read(&process), || read_classic_identity(
+            owner_identity(&process, deadline, || read_classic_identity(
                 &process, pid, deadline
             ))
         ) {
-            Ok(Some(identity)) => identity,
-            Ok(None) => {
-                // Exclude only the windows still bound to the proven process.
+            Ok(identity) => identity,
+            Err(IdentityError::Package { refusal, claimed }) => {
+                // Exclude only the windows still bound to the refused process.
                 // A stale owner observation cannot make an inventory complete.
-                let unchanged = roots.iter().all(|root| {
-                    window_owner(root.number).is_ok_and(|owner| owner == (pid, root.tid))
-                });
+                let unchanged = roots.iter().all(|root| still_bound(root, pid));
                 if !unchanged || current_generation(&process).is_err() {
                     inventory.unattributed_windows += 1;
                 }
+                inventory.refused.push(RefusedPackage {
+                    pid,
+                    names,
+                    claimed,
+                    refusal,
+                });
                 continue;
             }
             Err(IdentityError::Shell) => {
@@ -893,15 +969,19 @@ fn read_inventory(
                 continue;
             }
         };
+        // A hosted frame counts only for a verified packaged process.
+        if identity.package.is_none() {
+            let before = roots.len();
+            roots.retain(|root| root.class != packaged::FRAME_CLASS);
+            inventory.unattributed_windows += before - roots.len();
+        }
         let mut frontmost = false;
         let window_count = roots
             .iter()
             .filter(|root| {
-                let bound = window_identity_facts(root.number).is_ok_and(|now| {
-                    window_key(&now) == window_key(root)
-                        && frame_target_pid(&now).is_ok_and(|now_pid| now_pid == pid)
-                        && eligible_state(&now).is_ok_and(|s| s.is_some())
-                });
+                let bound = still_bound(root, pid)
+                    && window_identity_facts(root.number)
+                        .is_ok_and(|now| eligible_state(&now).is_ok_and(|s| s.is_some()));
                 frontmost |= bound && foreground == Some(root.number);
                 bound
             })
@@ -938,6 +1018,15 @@ fn read_inventory(
     Ok(inventory)
 }
 
+/// The window is still the same top-level window, and still shows content
+/// owned by `pid`: its own, or a hosted frame's re-read `CoreWindow` child.
+fn still_bound(root: &WindowIdentityFacts, pid: u32) -> bool {
+    window_identity_facts(root.number).is_ok_and(|now| {
+        window_key(&now) == window_key(root)
+            && frame_target_pid(&now).is_ok_and(|now_pid| now_pid == pid)
+    })
+}
+
 fn window_root(
     exact_pid: Option<u32>,
     owner: impl FnOnce() -> std::io::Result<(u32, u32)>,
@@ -951,7 +1040,11 @@ fn window_root(
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     if pid != target_pid {
-        return Ok(None);
+        // A host frame may show the target's content; any other foreign
+        // window, or one that cannot be read, is not the target's.
+        return Ok(facts().ok().filter(|root| {
+            root.class == packaged::FRAME_CLASS && (root.pid, root.tid) == (pid, tid)
+        }));
     }
     let root = facts()?;
     if (root.pid, root.tid) != (pid, tid) {
@@ -1194,6 +1287,7 @@ mod tests {
             display_name: "Fixture".into(),
             generation: 42,
             session_writable: true,
+            package: None,
         };
         let grant = identity.grant(123);
         let inventory = IdentityInventory {
@@ -1318,7 +1412,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_hosted_frame_class_has_no_process_target() {
+    fn windows_hosted_frame_is_attributed_only_through_its_core_window_child() {
         let mut facts = WindowIdentityFacts {
             number: 10,
             pid: 20,
@@ -1327,12 +1421,67 @@ mod tests {
             title: String::new(),
             visible_style: true,
         };
-        assert!(matches!(frame_target_pid(&facts), Ok(20)));
-        facts.class = "ApplicationFrameWindow".into();
         assert!(matches!(
-            frame_target_pid(&facts),
-            Err(IdentityError::ReadingUnavailable)
+            frame_content_window(&facts, || panic!("an ordinary window has no frame children")),
+            Ok((10, 20, 30))
         ));
+        facts.class = "ApplicationFrameWindow".into();
+        let child = |number, pid, class: &str| ChildWindowOwner {
+            number,
+            pid,
+            tid: number + 1,
+            class: class.into(),
+        };
+        assert!(matches!(
+            frame_content_window(&facts, || Ok(vec![
+                child(11, 20, "ApplicationFrameTitleBarWindow"),
+                child(12, 40, "Windows.UI.Core.CoreWindow"),
+            ])),
+            Ok((12, 40, 13))
+        ));
+        for children in [
+            Ok(vec![]),
+            Ok(vec![child(11, 20, "ApplicationFrameTitleBarWindow")]),
+            Ok(vec![
+                child(12, 40, "Windows.UI.Core.CoreWindow"),
+                child(14, 50, "Windows.UI.Core.CoreWindow"),
+            ]),
+            Ok(vec![child(12, 20, "Windows.UI.Core.CoreWindow")]),
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+        ] {
+            assert!(matches!(
+                frame_content_window(&facts, || children),
+                Err(IdentityError::ReadingUnavailable)
+            ));
+        }
+    }
+
+    #[test]
+    fn windows_exact_read_keeps_a_foreign_host_frame_for_attribution_only() {
+        let frame = |class: &str| {
+            Ok(WindowIdentityFacts {
+                number: 10,
+                pid: 456,
+                tid: 789,
+                class: class.into(),
+                title: String::new(),
+                visible_style: true,
+            })
+        };
+        assert!(
+            window_root(Some(123), || Ok((456, 789)), || frame("ApplicationFrameWindow"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(window_root(Some(123), || Ok((456, 789)), || frame("Other"))
+            .unwrap()
+            .is_none());
+        // A frame whose owner changed between the two readings is not kept.
+        assert!(
+            window_root(Some(123), || Ok((456, 1)), || frame("ApplicationFrameWindow"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

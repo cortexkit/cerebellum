@@ -224,6 +224,27 @@ impl ImageNamespace<'_> {
         token.namespace_access_facts(&self.ancestors, self.image.file(), true)
     }
 
+    /// The identity of each directory that holds the image, the device root
+    /// first, read from the handles this walk retains.
+    pub fn ancestor_identities(&self) -> io::Result<Vec<crate::FileIdentity>> {
+        self.ancestors.iter().map(file_identity).collect()
+    }
+
+    /// The executable namespace reading, with the ancestor at
+    /// `extra_load_directory` also checked for added files and folders, as
+    /// the image's own folder is.
+    pub fn executable_namespace_access_with_load_directory(
+        &self,
+        token: &DesktopAclToken,
+        extra_load_directory: usize,
+    ) -> NamespaceAccessFacts {
+        token.namespace_access_facts_with_load_directory(
+            &self.ancestors,
+            self.image.file(),
+            extra_load_directory,
+        )
+    }
+
     pub fn catalog_namespace_access(&self, token: &DesktopAclToken) -> NamespaceAccessFacts {
         token.namespace_access_facts(&self.ancestors, self.image.file(), false)
     }

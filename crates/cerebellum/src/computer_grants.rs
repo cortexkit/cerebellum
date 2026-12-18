@@ -484,6 +484,19 @@ impl AppIdentity {
         {
             return true;
         }
+        // A Windows package that passed the package check (Store or System
+        // signed, protected files): the requirement binds its family,
+        // application and publisher, which survive the package's updates.
+        // Only that check builds a requirement of this shape; classic Windows
+        // programs carry no lasting signer.
+        #[cfg(any(windows, test))]
+        if !self.ad_hoc
+            && cerebellum_computer::platform::windows_principal::is_package_requirement(
+                &self.designated_requirement,
+            )
+        {
+            return true;
+        }
         !self.ad_hoc && (self.team_id.is_some() || self.apple_anchored)
     }
 }
