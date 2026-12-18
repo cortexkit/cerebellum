@@ -49,6 +49,12 @@ def navigation_site(root):
                     self.send_response(204)
                     self.end_headers()
                     return
+                if self.path.startswith("/key-default-line-break?"):
+                    result = self.path.partition("?")[2]
+                    (root / "key-default-line-break").write_text(result, encoding="ascii")
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 if self.path.startswith("/young-pressed?age="):
                     age = self.path.removeprefix("/young-pressed?age=")
                     if not age.isascii() or not age.isdecimal():
@@ -82,6 +88,8 @@ def navigation_site(root):
 <input id="space" type="checkbox">
 <input id="arrow" type="range" min="0" max="100" value="50">
 <input id="unicode">
+<form id="line-break-form"><input id="line-break-single" value="unchanged"><button>Submit single line</button></form>
+<input id="line-break-check">
 <script>
 document.querySelector('form').onsubmit = event => event.preventDefault();
 for (const [id, kind, name] of [
@@ -94,6 +102,19 @@ for (const [id, kind, name] of [
 }
 document.getElementById('unicode').addEventListener('input', event => {
   if (event.isTrusted && event.target.value === '😀中👨‍👩‍👧‍👦🇺🇦👍🏽e\u0301') fetch('/key-default-unicode', {keepalive: true});
+});
+const single = document.getElementById('line-break-single');
+let keys = 0;
+let submissions = 0;
+for (const kind of ['keydown', 'keypress', 'keyup']) {
+  single.addEventListener(kind, event => { if (event.isTrusted) keys++; });
+}
+document.getElementById('line-break-form').addEventListener('submit', event => {
+  submissions++;
+  event.preventDefault();
+});
+document.getElementById('line-break-check').addEventListener('focus', () => {
+  fetch(`/key-default-line-break?keys=${keys}&submissions=${submissions}&unchanged=${single.value === 'unchanged'}`, {keepalive: true});
 });
 </script>"""
                 elif self.path == "/young-press":

@@ -141,8 +141,18 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                         name, f"{row['kind']} did not follow the anchor before the MessageChannel clear")
                 if row["kind"] == "click":
                     require(row["detail"] == 0, name, "keyboard click has nonzero detail")
-                if row["kind"] in DERIVED_KINDS or row["kind"] == "dblclick":
+                elif row["kind"] in DERIVED_KINDS or row["kind"] == "dblclick":
                     require(row["closeToNow"], name, f"{row['kind']} did not carry current time")
+            if focus == "implicit":
+                require([row["kind"] for row in trusted] == list(kinds), name, "unexpected implicit submission event sequence")
+                require([(row["kind"], row["targetId"], row.get("inputType")) for row in following] == [
+                    ("beforeinput", "implicit", "insertLineBreak"), ("click", "implicit-submit", None),
+                ], name, "expected a line-break beforeinput on the field then a click on its default submit button")
+        if anchor in ("keydown", "keypress", "keyup"):
+            clicks = [row for row in trusted if row["kind"] == "click"]
+            if clicks:
+                result["keyboardClickClocks"] = ["command_stamp" if row["withinOneMsOfStamp"] else
+                                                 "current_time" if row["closeToNow"] else "neither" for row in clicks]
         if editor_command is not None:
             strokes = [row for row in trusted if row["kind"].startswith("key")]
             require(all(row["key"] == "Unidentified" and not row["code"] for row in strokes), name,
@@ -226,9 +236,10 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
         ("implicit", "enter-implicit-submit", "Enter", "Enter", 13, "\r"),
     ):
         enter = code == "Enter"
+        derived_down = ("beforeinput", "click") if focus == "implicit" else ("click",) if enter else ()
         sample(f"{label}-down", [key("keyDown", code, key_value, virtual_key, text=text, unmodifiedText=text)],
-               focus=focus, anchor="keypress" if enter else "keydown", kinds=("keydown", "keypress", "click") if enter else ("keydown",),
-               stamped_kinds=("keydown", "keypress"), same_task=("click",) if enter else ())
+               focus=focus, anchor="keypress" if enter else "keydown", kinds=("keydown", "keypress", *derived_down) if enter else ("keydown",),
+               stamped_kinds=("keydown", "keypress"), same_task=derived_down)
         wanted = ("keyup", "click", "input") if focus == "toggle" else ("keyup", "click") if code == "Space" else ("keyup",)
         sample(f"{label}-up", [key("keyUp", code, key_value, virtual_key)], anchor="keyup", kinds=wanted,
                stamped_kinds=("keyup",), same_task=wanted[1:])
@@ -241,24 +252,31 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                    focus="edit", anchor="keypress", kinds=("keypress", *key_text), stamped_kinds=("keypress",), same_task=key_text)
         actual = evaluate("document.getElementById('edit').value")
         require(actual == unicode, "unicode-char", f"expected {unicode!r}, got {actual!r}")
-        for field in ("multiline", "editable", "single"):
-            for command in ("insertTab", "insertLineBreak") if field != "single" else ("insertLineBreak",):
-                derived_events = (("input",) if command == "insertTab" else key_text) if field != "single" else ()
+        for field in ("multiline", "editable"):
+            for command in ("insertTab", "insertLineBreak"):
+                derived_events = ("input",) if command == "insertTab" else key_text
                 sample(f"{field}-{command}", [("Input.dispatchKeyEvent", {
                     "type": "rawKeyDown", "key": "Unidentified", "commands": [command]}, True)],
                     focus=field, anchor="keydown", kinds=("keydown", *derived_events), stamped_kinds=("keydown",),
                     same_task=derived_events, editor_command=command)
                 sample(f"{field}-{command}-release", [("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Unidentified"}, True)],
                        kinds=("keyup",), stamped_kinds=("keyup",), editor_command=command)
-            if field == "single":
-                require(evaluate("document.getElementById('single').value") == "unchanged", field, "newline changed the value")
-                require(evaluate("inputOriginProbe.singleSubmissions()") == 0, field, "newline submitted the form")
-            else:
-                sample(f"{field}-tail", [("Input.dispatchKeyEvent", {"type": "char", "text": "x"}, True)],
-                       anchor="keypress", kinds=("keypress", *key_text), stamped_kinds=("keypress",), same_task=key_text)
-                property_name = "value" if field == "multiline" else "innerText"
-                actual = evaluate(f"document.getElementById({json.dumps(field)}).{property_name}")
-                require(actual == "\t\nx", field, f"expected a literal tab and line break before x, got {actual!r}")
+            sample(f"{field}-tail", [("Input.dispatchKeyEvent", {"type": "char", "text": "x"}, True)],
+                   anchor="keypress", kinds=("keypress", *key_text), stamped_kinds=("keypress",), same_task=key_text)
+            property_name = "value" if field == "multiline" else "innerText"
+            actual = evaluate(f"document.getElementById({json.dumps(field)}).{property_name}")
+            require(actual == "\t\nx", field, f"expected a literal tab and line break before x, got {actual!r}")
+
+        # Bare CDP is deliberately not guarded. Record the single-line hazard;
+        # the signed extension fixture tests that a guarded plan sends neither key.
+        sample("single-raw-insertLineBreak", [("Input.dispatchKeyEvent", {
+            "type": "rawKeyDown", "key": "Unidentified", "commands": ["insertLineBreak"]}, True)],
+            focus="single", anchor="keydown", kinds=())
+        sample("single-raw-insertLineBreak-release", [("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Unidentified"}, True)], kinds=())
+        actual = evaluate("document.getElementById('single').value")
+        emit("Input origin single-line raw editor measurement", {
+            "submitCount": evaluate("inputOriginProbe.singleSubmissions()"), "valueChanged": actual != "unchanged",
+            "valueContainsLineBreak": "\n" in actual or "\r" in actual})
 
     emit("Input origin coverage", {"observedKinds": sorted(observed),
                                    "missingKinds": [kind for kind in OBSERVED_KINDS if kind not in observed]})

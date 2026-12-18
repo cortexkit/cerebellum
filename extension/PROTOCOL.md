@@ -115,7 +115,7 @@ Native option selection requires revision 8; other operations still accept revis
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Guarded plans
-require revision 31 at Attach, before Dispatch. Raise both
+require revision 32 at Attach, before Dispatch. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes; a test compares them. The manifest
 `version` is not this revision: Chrome keeps running whichever unpacked copy it
@@ -532,7 +532,7 @@ cancels active work and invalidates its handle.
 
 An isolated-world sentinel is injected only into group members. It reads no page
 text, URLs or field values, and persists between debugger attachments. Both CDP
-and physical events can be trusted. In revision 31 an event is attributed only
+and physical events can be trusted. Since revision 31 an event is attributed only
 from an explicit CDP stamp or as a directly derived event of an attributed stamp.
 Attachment, field matching alone and notification order do not establish origin.
 
@@ -584,9 +584,13 @@ Typing sends one Unicode scalar per `char`, preserving the scalar sequence even
 when a grapheme takes several events. A tab or line break instead uses a stamped
 `rawKeyDown` with the neutral `Unidentified` key, no text or code, and exactly
 one editor command (`insertTab` or `insertLineBreak`), followed by its stamped
-`keyUp`. CRLF and lone CR each become one line break. These keys do not expose
-Tab traversal or Enter activation. Other U+0000–U+001F controls are refused before
-input. `Input.insertText` carries no stamp and its events count as the person's.
+`keyUp`. CRLF and lone CR each become one line break. Chrome can submit a
+single-line form even for a neutral `insertLineBreak`. From revision 32, the
+isolated-world focus check that verifies the bound target also checks its kind:
+a line break sends neither key to a focused `input`. The pair returns two empty
+command results and does not by itself set `input_dispatched`. Focused textareas
+and contenteditable targets keep the pair. Other U+0000–U+001F controls are refused
+before input. `Input.insertText` carries no stamp and its events count as the person's.
 
 `dblclick` derives from a matched stamped `click` on the same target. Editing
 events, native control edits and keyboard `click` must follow a matched stamped
@@ -594,7 +598,8 @@ keyboard event, with no intervening observed event between the anchor and its
 derived events. They must arrive before the MessageChannel task clears the
 anchor, match the declared kind once, and match the element focused when the
 anchor was observed (or the exact default submit button for implicit Enter).
-A keyboard click must have `detail == 0`, and an edit must have the declared
+A keyboard click must have `detail == 0` and uses these derived-event rules
+whether it carries the CDP stamp or a current timestamp. An edit must have the declared
 `inputType`. The anchor must not be `defaultPrevented`, nor may the matched
 `beforeinput` for a text `input` have been prevented. The sentinel reads these
 flags on the original events when the derived event arrives.
@@ -608,7 +613,9 @@ stores event data. `insertLineBreak` still requires a matched, unprevented
 
 A `keypress` anchors text editing. Backspace and Delete can emit editing events
 after `keydown`; Enter can edit or activate the focused button or link, or the
-form's exact default submit button. The arrows,
+form's exact default submit button. An implicit submission can have a line-break
+`beforeinput` on the focused field immediately before that click, without an
+`input`. The arrows,
 Home, End, PageUp and PageDown can emit `input` on a focused `select` or an `input`
 of type `range`, `number`, `date`, `datetime-local`, `month`, `week` or `time`. Other
 elements' `input` counts as the person's, including an arrow checking another radio.

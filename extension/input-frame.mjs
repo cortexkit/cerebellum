@@ -1,12 +1,16 @@
 import { bounded, Refusal } from "./errors.mjs";
-import { CONFIRM_TAB_FOCUS, HAS_FOCUS } from "./runtime-functions.mjs";
+import { CONFIRM_TAB_FOCUS, HAS_FOCUS, LINE_BREAK_FOCUS } from "./runtime-functions.mjs";
 
-export function frameHasFocus(frames, scope, command, backendNodeId) {
-  return readFrameFocus(frames, scope, command, backendNodeId, HAS_FOCUS);
+export async function frameHasFocus(frames, scope, command, backendNodeId) {
+  return (await readFrameFocus(frames, scope, command, backendNodeId, HAS_FOCUS)) === true;
 }
 
-export function frameConfirmsTabFocus(frames, scope, command, backendNodeId) {
-  return readFrameFocus(frames, scope, command, backendNodeId, CONFIRM_TAB_FOCUS);
+export async function frameConfirmsTabFocus(frames, scope, command, backendNodeId) {
+  return (await readFrameFocus(frames, scope, command, backendNodeId, CONFIRM_TAB_FOCUS)) === true;
+}
+
+export function frameLineBreakTarget(frames, scope, command, backendNodeId) {
+  return readFrameFocus(frames, scope, command, backendNodeId, LINE_BREAK_FOCUS);
 }
 
 async function readFrameFocus(frames, { frame, target }, command, backendNodeId, functionDeclaration) {
@@ -21,7 +25,7 @@ async function readFrameFocus(frames, { frame, target }, command, backendNodeId,
   // Confirm the frame is still the expected document before the final sample.
   await frames.resolve(command);
   const reply = await frames.send(target, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration, returnByValue: true });
-  return !reply.exceptionDetails && reply.result?.value === true;
+  return !reply.exceptionDetails && reply.result?.value;
 }
 
 export const FOCUS_EMULATION = "Emulation.setFocusEmulationEnabled";

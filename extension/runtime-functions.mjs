@@ -7,6 +7,11 @@ export const RUNTIME_FUNCTION_SHA256 = Object.freeze([
 
 // The extension supplies these functions itself, only on isolated-world nodes.
 export const HAS_FOCUS = "function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }";
+export const LINE_BREAK_FOCUS = `function() {
+  if (!this.ownerDocument.hasFocus() || this.getRootNode().activeElement !== this) return false;
+  if (this instanceof HTMLInputElement) return "single_line";
+  return this instanceof HTMLTextAreaElement || this.isContentEditable === true ? "multiline" : false;
+}`;
 export const CONFIRM_TAB_FOCUS = `function() {
   if (document.hasFocus() !== true || this.ownerDocument !== document || this.isConnected !== true) return false;
   // The original node can reveal its own shadow roots, including closed ones.

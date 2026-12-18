@@ -220,14 +220,8 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
         json!({"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}});
     let paint = act(vec![focus_emulation.clone()]).await;
     assert_eq!(paint.terminal, Terminal::Completed, "{paint:?}");
-    for (id, key, code, virtual_key, text) in [
-        ("erase", "Backspace", "Backspace", 8, None),
-        ("activate", "Enter", "Enter", 13, Some("\r")),
-        ("implicit", "Enter", "Enter", 13, Some("\r")),
-        ("space", " ", "Space", 32, Some(" ")),
-        ("arrow", "ArrowDown", "ArrowDown", 40, None),
-    ] {
-        let backend = fresh["results"][3]["result"]["nodes"]
+    let backend_for = |id| {
+        fresh["results"][3]["result"]["nodes"]
             .as_array()
             .unwrap()
             .iter()
@@ -240,7 +234,16 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
             })
             .unwrap()["backendNodeId"]
             .as_u64()
-            .unwrap();
+            .unwrap()
+    };
+    for (id, key, code, virtual_key, text) in [
+        ("erase", "Backspace", "Backspace", 8, None),
+        ("activate", "Enter", "Enter", 13, Some("\r")),
+        ("implicit", "Enter", "Enter", 13, Some("\r")),
+        ("space", " ", "Space", 32, Some(" ")),
+        ("arrow", "ArrowDown", "ArrowDown", 40, None),
+    ] {
+        let backend = backend_for(id);
         let identity = json!({"key":key,"code":code,"windowsVirtualKeyCode":virtual_key});
         let mut down = identity.clone();
         down["type"] = json!("keyDown");
@@ -267,25 +270,15 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
         );
         wait_marker(&coord.join(format!("key-default-{id}"))).await;
     }
-    let unicode = fresh["results"][3]["result"]["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|node| {
-            node["attributes"].as_array().is_some_and(|attributes| {
-                attributes
-                    .chunks_exact(2)
-                    .any(|pair| pair[0] == "id" && pair[1] == "unicode")
-            })
-        })
-        .unwrap()["backendNodeId"]
-        .as_u64()
-        .unwrap();
-    let mut commands = vec![
-        focus_emulation,
-        scope("DOM.enable", json!({})),
-        scope("DOM.focus", json!({"backendNodeId":unicode})),
-    ];
+    let focus_node = |backend| {
+        vec![
+            focus_emulation.clone(),
+            scope("DOM.enable", json!({})),
+            scope("DOM.focus", json!({"backendNodeId":backend})),
+        ]
+    };
+    let unicode = backend_for("unicode");
+    let mut commands = focus_node(unicode);
     commands.extend("😀中👨‍👩‍👧‍👦🇺🇦👍🏽e\u{301}".chars().map(|scalar| {
         scope(
             "Input.dispatchKeyEvent",
@@ -303,6 +296,31 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
         fresh["interaction_epoch"]
     );
     wait_marker(&coord.join("key-default-unicode")).await;
+    let single = backend_for("line-break-single");
+    let focused = act(focus_node(single)).await;
+    assert_eq!(focused.terminal, Terminal::Completed, "{focused:?}");
+    let line_break = act(vec![
+        focus_emulation.clone(),
+        scope("Input.dispatchKeyEvent", json!({"type":"rawKeyDown","key":"Unidentified","commands":["insertLineBreak"],"focusBackendNodeId":single})),
+        scope("Input.dispatchKeyEvent", json!({"type":"keyUp","key":"Unidentified"})),
+    ]).await;
+    assert_eq!(line_break.terminal, Terminal::Completed, "{line_break:?}");
+    assert_eq!(line_break.input_dispatched, Some(false), "{line_break:?}");
+    let result = line_break.result.unwrap();
+    assert_eq!(result["interaction_epoch"], fresh["interaction_epoch"]);
+    assert_eq!(
+        result["results"].as_array().unwrap().get(1..),
+        Some([json!({"result":{}}), json!({"result":{}})].as_slice())
+    );
+    let checked = act(focus_node(backend_for("line-break-check"))).await;
+    assert_eq!(checked.terminal, Terminal::Completed, "{checked:?}");
+    let marker = coord.join("key-default-line-break");
+    wait_marker(&marker).await;
+    assert_eq!(
+        std::fs::read_to_string(marker).unwrap(),
+        "keys=0&submissions=0&unchanged=true"
+    );
+    println!("guarded single-line line break sent no keys, left the field unchanged, and submitted nothing");
     println!("keyboard_defaults passed for Backspace, Enter activation and implicit submit, Space toggle, and ArrowDown");
 }
 

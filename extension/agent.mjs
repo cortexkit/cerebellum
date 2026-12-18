@@ -6,7 +6,7 @@ import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, isCharInput, isMarkedInput, isNeutralEditorKey, requirePaintedFrame } from "./input-frame.mjs";
+import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, isCharInput, isMarkedInput, isNeutralEditorKey, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
@@ -812,11 +812,17 @@ export class Agent {
       probeReadDiagnostic("input_baseline_refused", { tabId: state.tabId, reason: "observer_unavailable", planContinuity: state.plan.observer_continuity, baselineContinuity: baseline.continuity, continuity: this.epochs.record(state.tabId).continuity });
       throw observerUnavailable(this.epochs.record(state.tabId).observerProblem);
     }
+    let skipLineBreakRelease = false;
     for (const [index, planned] of state.plan.commands.entries()) {
       this.settleClickNavigation(state, true);
       let command = { ...planned, params: resolveParams(planned.params, results) };
       const focusCheck = command.method === HAS_FOCUS_METHOD;
       await this.guard(state);
+      if (skipLineBreakRelease) {
+        skipLineBreakRelease = false;
+        results.push({ result: {} });
+        continue;
+      }
       const kind = classifyCommand(command);
       const checkInput = kind === "input" || focusCheck;
       const rootRead = kind === "read" && !needsInputBaseline;
@@ -884,6 +890,7 @@ export class Agent {
         const popups = (kind === "input" || kind === "navigate") && state.navigationGuard?.popups;
         const { clickTarget, ...mouseParams } = command.method === "Input.dispatchMouseEvent" ? command.params : {};
         const { focusBackendNodeId, ...keyboardParams } = command.params;
+        const lineBreak = command.method === "Input.dispatchKeyEvent" && isNeutralEditorKey(command.params) && command.params.commands[0] === "insertLineBreak";
         if (focusBackendNodeId !== undefined) command = { ...command, params: keyboardParams };
         if (pressed?.focusBackendNodeId !== undefined) command = { ...command, params: pressed.params };
         const markedInput = isMarkedInput(command.method);
@@ -891,6 +898,7 @@ export class Agent {
         if (stampedInput) await this.waitForInputStamp(state, frameId);
         let groupChecks = 0;
         let retryingHint = false;
+        let omitLineBreak = false;
         for (;;) {
           state.navigationGuard?.check(state.navigationDispatched);
           const membershipHint = this.tabs.membershipHintGeneration;
@@ -913,7 +921,11 @@ export class Agent {
             await new FrameGeometry(state.frames, mappings).hit({ x: mouseParams.x, y: mouseParams.y }, scope.frame, clickTarget);
           }
           if (current && focusBackendNodeId !== undefined) {
-            if (!await frameHasFocus(state.frames, scope, planned, focusBackendNodeId)) throw new Refusal("type_focus_not_ready");
+            if (lineBreak) {
+              const targetKind = await frameLineBreakTarget(state.frames, scope, planned, focusBackendNodeId);
+              if (targetKind !== "single_line" && targetKind !== "multiline") throw new Refusal("type_focus_not_ready");
+              omitLineBreak = targetKind === "single_line";
+            } else if (!await frameHasFocus(state.frames, scope, planned, focusBackendNodeId)) throw new Refusal("type_focus_not_ready");
           }
           // Renderer checks are the last awaits before dispatch. A later hint
           // can veto the membership sample; any retry also repeats the renderer check.
@@ -951,6 +963,14 @@ export class Agent {
           break;
         }
         state.navigationGuard?.check(state.navigationDispatched);
+        if (omitLineBreak) {
+          // A neutral line-break command can submit a single-line form. The
+          // focus sample verified the bound input; omit both validated keys.
+          skipLineBreakRelease = true;
+          results.push({ result: {} });
+          previousCapture = undefined;
+          continue;
+        }
         if (clickTarget) command = { ...command, params: mouseParams };
         inputMark?.dispatched();
         if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;

@@ -200,7 +200,7 @@ test("only the declared mouse button is matched", async () => {
 const key = (type, code, params = {}) => ({ method: "Input.dispatchKeyEvent", params: { type, code, ...params } });
 const insert = { method: "Input.insertText", params: { text: "agent text" } };
 
-async function typing(commands, observed, { field = { localName: "textarea" }, beforeKeyup, keydownCode } = {}) {
+async function typing(commands, observed, { field = { localName: "textarea" }, beforeKeyup, keydownCode, stampedClicks = false } = {}) {
   const f = await setup();
   new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
   const epoch = (await f.fresh()).interaction_epoch;
@@ -211,7 +211,7 @@ async function typing(commands, observed, { field = { localName: "textarea" }, b
     if (method.startsWith("Input.")) {
       const event = (type, fields) => {
         const event = { type, target: field, ...(type === "click" && { detail: 0 }), ...fields };
-        if (["keydown", "keypress", "keyup"].includes(type)) f.chrome.inputFromCommand(2, params, event);
+        if (["keydown", "keypress", "keyup"].includes(type) || type === "click" && stampedClicks) f.chrome.inputFromCommand(2, params, event);
         else f.chrome.input(2, event);
       };
       if (params.type === "keyDown" || params.type === "rawKeyDown") event("keydown", { code: keydownCode ?? params.code });
@@ -333,6 +333,43 @@ test("Space matches activation on its focused button, not other elements", async
     }, { field, beforeKeyup });
     if (matches) assert.equal((await run()).interaction_epoch, epoch);
     else await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  }
+});
+
+test("stamped keyboard clicks still derive from Enter and Space anchors", async () => {
+  for (const [phase, code, text, field] of [
+    ["keyDown", "Enter", "\r", { localName: "button", type: "button" }],
+    ["keyUp", "Space", " ", { localName: "button", type: "button" }],
+    ["keyUp", "Space", " ", { localName: "input", type: "checkbox" }],
+  ]) {
+    const { epoch, run } = await typing([key("keyDown", code, { text }), key("keyUp", code)], (type, event) => {
+      if (type !== phase) return;
+      event("click");
+      if (field.type === "checkbox") event("input");
+    }, { field, stampedClicks: true });
+    assert.equal((await run()).interaction_epoch, epoch, `${code} ${field.type}`);
+  }
+});
+
+test("implicit Enter submission follows beforeinput directly, but not an intervening event", async () => {
+  const form = { getRootNode: () => ({ querySelectorAll: () => [submit] }) };
+  const submit = { localName: "button", type: "submit", form, matches: () => false };
+  const field = { localName: "input", type: "text", form };
+  for (const extra of [false, true]) {
+    const { f, epoch, run } = await typing([key("keyDown", "Enter", { text: "\r" }), key("keyUp", "Enter")], (type, event) => {
+      if (type !== "keyDown") return;
+      event("beforeinput", { inputType: "insertLineBreak" });
+      if (extra) event("wheel", point);
+      event("click", { target: submit });
+    }, { field, stampedClicks: true });
+    if (!extra) {
+      assert.equal((await run()).interaction_epoch, epoch);
+    } else {
+      await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+      const { interactions } = f.chrome.sentinels.get("2:0").send("sample");
+      assert.ok(interactions.find(event => event.kind === "beforeinput")?.agent);
+      assert.deepEqual(interactions.slice(3, 5).map(event => [event.kind, event.agent]), [["wheel", undefined], ["click", undefined]]);
+    }
   }
 });
 

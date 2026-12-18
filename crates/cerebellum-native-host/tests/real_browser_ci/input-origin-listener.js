@@ -6,7 +6,7 @@
       <input id="edit" aria-label="Edit">
       <button id="activate">Activate</button>
       <input id="toggle" type="checkbox" aria-label="Toggle">
-      <form><input id="implicit" aria-label="Implicit submit"><button type="submit">Submit</button></form>
+      <form><input id="implicit" aria-label="Implicit submit"><button id="implicit-submit" type="submit">Submit</button></form>
       <textarea id="multiline" aria-label="Multiline"></textarea>
       <div id="editable" contenteditable="true" style="white-space:pre-wrap"></div>
       <form id="single-form"><input id="single" value="unchanged" aria-label="Single line"><button type="submit">Submit</button></form>
@@ -48,6 +48,7 @@
       const stampError = stamp === null ? null : eventEpoch - stamp;
       sample.rows[rowIndex] = {
         kind: event.type,
+        targetId: event.target?.id ?? null,
         trusted: event.isTrusted,
         timestampMs: event.timeStamp,
         performanceTimeOriginMs: performance.timeOrigin,

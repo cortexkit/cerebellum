@@ -150,6 +150,56 @@ test("guarded key readback happens after the matching release and leaves no clea
   assert.ok(seen.slice(seen.lastIndexOf("Input.dispatchKeyEvent") + 1).includes("Runtime.callFunctionOn"));
 });
 
+const lineBreakPair = [
+  { method: "Input.dispatchKeyEvent", params: { type: "rawKeyDown", key: "Unidentified", commands: ["insertLineBreak"], focusBackendNodeId: 31 } },
+  { method: "Input.dispatchKeyEvent", params: { type: "keyUp", key: "Unidentified" } },
+];
+
+async function lineBreakTarget(t, kind) {
+  const { f, act, seen } = await guardedKeyboard(t);
+  class HTMLInputElement {}
+  class HTMLTextAreaElement {}
+  const field = kind === "input" ? new HTMLInputElement() : kind === "textarea" ? new HTMLTextAreaElement() : { isContentEditable: true };
+  const root = { activeElement: field };
+  Object.assign(field, { ownerDocument: { hasFocus: () => true }, getRootNode: () => root });
+  Object.defineProperty(field, "value", { get() { throw new Error("Focus sampling must not read the field value"); } });
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method !== "Runtime.callFunctionOn") return send(target, method, params);
+    seen.push(method);
+    assert.equal(params.objectId, "isolated-field");
+    const sample = runInNewContext(`(${params.functionDeclaration})`, { HTMLInputElement, HTMLTextAreaElement });
+    return Promise.resolve({ result: { value: sample.call(field) } });
+  };
+  return { f, act, root, seen };
+}
+
+test("a guarded line break on a focused single-line input sends neither key event", async t => {
+  const { f, act, seen } = await lineBreakTarget(t, "input");
+  const result = await act(lineBreakPair);
+  assert.equal(input(f).length, 0);
+  assert.equal(seen.filter(method => method === "Runtime.callFunctionOn").length, 1, "one bound focus sample decides whether to type");
+  assert.deepEqual(result.results.slice(1), [{ result: {} }, { result: {} }]);
+});
+
+test("guarded line breaks keep both key events on textarea and contenteditable targets", async t => {
+  for (const kind of ["textarea", "contenteditable"]) {
+    const { f, act, seen } = await lineBreakTarget(t, kind);
+    await act(lineBreakPair);
+    assert.deepEqual(input(f).map(call => call[3].type), ["rawKeyDown", "keyUp"], kind);
+    assert.deepEqual(input(f)[0][3].commands, ["insertLineBreak"], kind);
+    assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn", kind);
+    assert.equal(seen.filter(method => method === "Runtime.callFunctionOn").length, 2, kind);
+  }
+});
+
+test("a line-break target without verified focus refuses before either key event", async t => {
+  const { f, act, root } = await lineBreakTarget(t, "input");
+  root.activeElement = {};
+  await assert.rejects(act(lineBreakPair), { reason: "type_focus_not_ready" });
+  assert.equal(input(f).length, 0);
+});
+
 function tabPair(shift = false) {
   return ["keyDown", "keyUp"].map(type => ({ method: "Input.dispatchKeyEvent", params: {
     type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, ...(shift ? { modifiers: 8 } : {}),
