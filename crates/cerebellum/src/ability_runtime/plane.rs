@@ -366,9 +366,13 @@ impl<'a> PlaneCall<'a> {
             }
             PlaneDispatch::Legacy { name, arguments } => (name, arguments),
         };
-        if let Some(refusal) =
+        if let Some(mut refusal) =
             crate::tool_dispatch::plane_action_route_refusal(accepted_facts, name)
         {
+            browser::apply_pending_grant_recovery_remedy(
+                &mut refusal,
+                planes.management.agent_grants(),
+            );
             return SeamOutcome::reply(refusal, None);
         }
         if browser_session::CONTROL_TOOLS.contains(&name) {

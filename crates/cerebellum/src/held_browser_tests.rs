@@ -281,6 +281,173 @@ async fn fixture_service(
     (planes, page, storage)
 }
 
+fn recovery_store(
+    root: &std::path::Path,
+    fenced: bool,
+    machine: Option<&str>,
+) -> agent_grants::AgentGrants {
+    use agent_grants::{AgentGrants, FilesystemAgentGrantStorage, LegacyGrantStores};
+
+    if !fenced {
+        return AgentGrants::in_memory(machine.map(str::to_owned));
+    }
+    let path = root.join(agent_grants::AGENT_GRANT_STORE_FILE);
+    std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
+    AgentGrants::open(
+        Arc::new(
+            FilesystemAgentGrantStorage::new(&path)
+                .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+        ),
+        &LegacyGrantStores::beside(&path),
+        machine.map(str::to_owned),
+    )
+}
+
+fn install_recovery_store(planes: &mut Planes, store: agent_grants::AgentGrants) {
+    planes.management = Arc::new(
+        crate::management::ManagementPlane::new(Arc::new(
+            crate::management::PlatformResolver::new(),
+        ))
+        .with_agent_grants(Arc::new(store)),
+    );
+}
+
+fn recovery_navigation() -> Value {
+    let mut request = navigate_request();
+    request.as_object_mut().unwrap().remove("call_key");
+    request["arguments"]["url"] = json!("https://asked.example.net/destination");
+    request
+}
+
+fn assert_unfenced_bytes_unchanged(reply: &mut Value, store: &agent_grants::AgentGrants) {
+    let before = serde_json::to_vec(reply).unwrap();
+    assert!(!crate::browser::apply_pending_grant_recovery_remedy(
+        reply, store
+    ));
+    assert_eq!(serde_json::to_vec(reply).unwrap(), before);
+}
+
+#[tokio::test]
+async fn fenced_pre_card_refusal_drops_grant_arguments_only_while_fenced() {
+    use agent_grants::PENDING_GRANT_RECOVERY_REMEDY;
+
+    for fenced in [false, true] {
+        let scratch = cortexkit_test_support::ScratchDir::new("fenced-pre-card-reply");
+        let store = recovery_store(scratch.path(), fenced, fenced.then_some("machine-test"));
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+        let (mut planes, consent, page, _) =
+            fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        install_recovery_store(&mut planes, store);
+
+        let reply = decode(exchange(&planes, 8, 3, recovery_navigation()).await);
+        assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+        assert_eq!(
+            reply["detail"]["reason"], "grant_store_unavailable",
+            "{reply}"
+        );
+        assert!(consent.cards().is_empty(), "{reply}");
+        assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
+        let store = planes.management.agent_grants().clone();
+        if fenced {
+            assert_eq!(reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY, "{reply}");
+            assert!(reply["detail"].get("grant_request").is_none(), "{reply}");
+        } else {
+            assert_eq!(
+                reply["remedy"],
+                "restore the grant store and machine identity before asking for permission",
+                "{reply}"
+            );
+            assert!(reply["detail"].get("grant_request").is_some(), "{reply}");
+            let mut reply = reply;
+            assert_unfenced_bytes_unchanged(&mut reply, &store);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fenced_agent_browser_early_replies_use_recovery_only_while_fenced() {
+    use agent_grants::PENDING_GRANT_RECOVERY_REMEDY;
+
+    const OPEN_AND_RETRY: &str =
+        "call open_grant with the arguments in detail.grant_request, then retry";
+    let mut failures = Vec::new();
+    for mode in ["resume", "legacy", "flow"] {
+        for fenced in [false, true] {
+            let scratch = cortexkit_test_support::ScratchDir::new("fenced-early-browser-reply");
+            let store = recovery_store(scratch.path(), fenced, Some("machine-test"));
+            assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+            let (mut planes, consent, page, _) =
+                fixture_with_consent(false, Planes::short_test_browser_config()).await;
+            install_recovery_store(&mut planes, store);
+            let mut facts = planes.routes.get(8, 3).unwrap();
+            match mode {
+                "legacy" => {
+                    facts.call_mode = subc_protocol::call_mode::CallMode::Codemode;
+                    facts.codemode_head = None;
+                }
+                "flow" => {
+                    facts.flow_id = Some("flow-test".into());
+                    facts.acts_as_agent = true;
+                }
+                _ => {}
+            }
+            planes.routes.insert(8, 3, facts);
+
+            let call = exchange(&planes, 8, 3, recovery_navigation());
+            let reply = if mode == "resume" {
+                browser_held::with_context(Some(browser_held::resume_context_for_test()), call)
+                    .await
+            } else {
+                call.await
+            };
+            let reply = decode(reply);
+            assert!(consent.cards().is_empty(), "{mode}: {reply}");
+            assert_eq!(page.navigations.load(Ordering::SeqCst), 0, "{mode}");
+            let store = planes.management.agent_grants().clone();
+            let expected = match mode {
+                "resume" => OPEN_AND_RETRY,
+                "legacy" => {
+                    "an agent run cannot ask a person; configure standing grants in an attended session"
+                }
+                _ => "an unattended flow cannot ask a person; configure its owner's standing grant",
+            };
+            if fenced {
+                if reply["remedy"] != PENDING_GRANT_RECOVERY_REMEDY
+                    || reply["detail"].get("grant_request").is_some()
+                    || reply["detail"].get("grant").is_some()
+                    || reply["detail"].get("grant_label").is_some()
+                {
+                    failures.push(format!(
+                        "{mode}: fenced reply retained grant-write advice: {reply}"
+                    ));
+                }
+            } else {
+                if reply["remedy"] != expected {
+                    failures.push(format!("{mode}: unfenced remedy changed: {reply}"));
+                }
+                match mode {
+                    "flow" => {
+                        if reply["detail"].get("grant").is_none()
+                            || reply["detail"].get("grant_label").is_none()
+                        {
+                            failures.push(format!("flow: unfenced grant details changed: {reply}"));
+                        }
+                    }
+                    _ => {
+                        if reply["detail"].get("grant_request").is_none() {
+                            failures
+                                .push(format!("{mode}: unfenced grant request changed: {reply}"));
+                        }
+                    }
+                }
+                let mut reply = reply;
+                assert_unfenced_bytes_unchanged(&mut reply, &store);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 fn navigate_request() -> Value {
     json!({"name":"browser_use","call_key":"held-navigation","arguments":{
         "action":"navigate","url":"https://example.com/destination","wait":"none","read_page":true,

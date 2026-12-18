@@ -512,7 +512,13 @@ pub(super) async fn handle_keyed_tool_request_inner(
             return Ok(());
         }
         if let Some(refusal) = action_route_refusal(action, &facts) {
-            return refusal.send(writer, (ver, channel, epoch, corr)).await;
+            return refusal
+                .send(
+                    writer,
+                    (ver, channel, epoch, corr),
+                    planes.management.agent_grants(),
+                )
+                .await;
         }
     } else if !matches!(
         &begun,
@@ -1410,7 +1416,11 @@ async fn refuse_tool_admission(
             return Ok(false);
         }
         ActionRouteRefusal::Capability
-            .send(writer, (ver, channel, epoch, corr))
+            .send(
+                writer,
+                (ver, channel, epoch, corr),
+                planes.management.agent_grants(),
+            )
             .await?;
     }
     Ok(true)
@@ -1461,9 +1471,11 @@ impl ActionRouteRefusal {
         self,
         writer: &mpsc::Sender<Frame>,
         (ver, channel, epoch, corr): (u8, u16, u32, u64),
+        store: &agent_grants::AgentGrants,
     ) -> Result<(), ModuleError> {
         match self {
-            Self::Reply(reply) => {
+            Self::Reply(mut reply) => {
+                browser::apply_pending_grant_recovery_remedy(&mut reply, store);
                 send_tool_response(writer, ver, channel, epoch, corr, reply).await
             }
             Self::Provider(error) => {
@@ -1851,7 +1863,13 @@ pub(super) async fn handle_tool_request_inner(
     }) = translated.as_ref()
     {
         if let Some(refusal) = user_browser_route_refusal(&accepted_facts, capability.as_deref()) {
-            return refusal.send(writer, (ver, channel, epoch, corr)).await;
+            return refusal
+                .send(
+                    writer,
+                    (ver, channel, epoch, corr),
+                    planes.management.agent_grants(),
+                )
+                .await;
         }
         call.commit_point_follows();
         // Claims, snapshots, refs and the extension's own route bookkeeping
@@ -1979,6 +1997,31 @@ pub async fn handle_browser_consent_deadline_for_test(
 /// lane and session operation guard. The outer call queue preserves browser
 /// order during consent without holding CDP access.
 pub(super) async fn serve_browser_with_consent(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    conversation_key: &str,
+    request: (u16, u32, u64),
+    capability: browser::BrowserCapability,
+    arguments: &Value,
+    park_limit: Duration,
+) -> Result<Value, cerebellum_computer::platform::vocabulary::CapabilityResultValidationError> {
+    let mut reply = serve_browser_with_consent_inner(
+        planes,
+        facts,
+        conversation_key,
+        request,
+        capability,
+        arguments,
+        park_limit,
+    )
+    .await?;
+    if let Some(store) = planes.management.unified_agent_grants() {
+        browser::apply_pending_grant_recovery_remedy(&mut reply, store);
+    }
+    Ok(reply)
+}
+
+async fn serve_browser_with_consent_inner(
     planes: &Planes,
     facts: &AcceptedBindFacts,
     conversation_key: &str,
@@ -2299,22 +2342,16 @@ pub(super) fn in_call_grant_decision(ending: &cingulate_client::desk::Ending) ->
     browser_consent::word(ending, management::BROWSER_GRANT_DECLINE)
 }
 
-/// Apply the reply advice for a finished in-call grant question. The store and
-/// settlement are supplied together so storage failures can be distinguished
-/// from unrelated question endings without changing their decision words.
+/// Apply the reply advice for a finished in-call grant question. A fenced
+/// store takes priority over every ending; otherwise the decision selects its
+/// corresponding advice.
 pub(crate) fn apply_in_call_grant_remedy(
     reply: &mut Value,
     decision: &str,
-    settled: &management::BrowserGrantSettlement,
+    _settled: &management::BrowserGrantSettlement,
     store: &crate::agent_grants::AgentGrants,
 ) {
-    if matches!(
-        settled,
-        management::BrowserGrantSettlement::NotRecorded {
-            reason: "grant_storage_unavailable"
-        }
-    ) && browser::apply_pending_grant_recovery_remedy(reply, store)
-    {
+    if browser::apply_pending_grant_recovery_remedy(reply, store) {
         return;
     }
     if let Some(remedy) = in_call_grant_remedy(decision) {

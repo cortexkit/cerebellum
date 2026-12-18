@@ -526,6 +526,97 @@ async fn user_site_consent_refusal_reports_pending_recovery() {
 }
 
 #[tokio::test]
+async fn fenced_user_browser_flow_and_resume_report_recovery_only_while_fenced() {
+    use crate::agent_grants::{
+        FilesystemAgentGrantStorage, LegacyGrantStores, AGENT_GRANT_STORE_FILE,
+        PENDING_GRANT_RECOVERY_REMEDY,
+    };
+
+    for mode in ["flow", "resume"] {
+        for fenced in [false, true] {
+            let scratch = cortexkit_test_support::ScratchDir::new("user-site-early-recovery");
+            let store =
+                if fenced {
+                    let path = scratch.path().join(AGENT_GRANT_STORE_FILE);
+                    std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
+                    AgentGrants::open(
+                        Arc::new(FilesystemAgentGrantStorage::new(&path).with_format_floor(
+                            cerebellum_core::format_floor::FormatFloor::isolated(),
+                        )),
+                        &LegacyGrantStores::beside(&path),
+                        Some("test-machine".into()),
+                    )
+                } else {
+                    AgentGrants::in_memory(Some("test-machine".into()))
+                };
+            let store = Arc::new(store);
+            assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+            let fixture = Fixture::with_agent_grants(None, Some(Arc::clone(&store)));
+            let args = ask(1, json!([]), "https://example.com");
+            let before_cards = fixture.site.cards.lock().unwrap().len();
+
+            let reply = if mode == "flow" {
+                let mut facts = fixture.planes.routes.get(1, 1).unwrap();
+                facts.flow_id = Some("flow".into());
+                facts.acts_as_agent = true;
+                fixture.planes.routes.insert(1, 1, facts);
+                fixture.call(1, args, "deny").await.0
+            } else {
+                let mut args = args;
+                let fields = args.as_object_mut().unwrap();
+                fields.remove("browser");
+                fields.remove("action");
+                let facts = fixture.planes.routes.get(1, 1).unwrap();
+                let registration = fixture.planes.cancellations.register((1, 1, 90));
+                let (writer, _replies) = tokio::sync::mpsc::channel(1);
+                let reply = crate::browser_held::with_context(
+                    Some(crate::browser_held::resume_context_for_test()),
+                    crate::user_browser::serve(
+                        fixture.planes.as_ref(),
+                        &facts,
+                        &writer,
+                        (1, 1, 90),
+                        Route {
+                            channel: 1,
+                            epoch: 1,
+                        },
+                        "open_grant",
+                        &args,
+                    ),
+                )
+                .await;
+                drop(registration);
+                reply
+            };
+            assert_eq!(reply["reason"], "consent_unavailable", "{mode}: {reply}");
+            assert_eq!(reply["input_dispatched"], false, "{mode}: {reply}");
+            assert_eq!(
+                fixture.site.cards.lock().unwrap().len(),
+                before_cards,
+                "{mode}: an early return raised a card"
+            );
+            if fenced {
+                assert_eq!(
+                    reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY,
+                    "{mode}: {reply}"
+                );
+            } else {
+                assert!(
+                    reply.get("remedy").is_none(),
+                    "{mode}: unfenced reply changed: {reply}"
+                );
+                let mut reply = reply;
+                let before = serde_json::to_vec(&reply).unwrap();
+                assert!(!crate::browser::apply_pending_grant_recovery_remedy(
+                    &mut reply, &store
+                ));
+                assert_eq!(serde_json::to_vec(&reply).unwrap(), before, "{mode}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_elapsed_clock() {
     // A non-default port keeps Always origin-scoped too: this tests a lifetime
     // replacement of the same subject, which must keep its revocable row id.

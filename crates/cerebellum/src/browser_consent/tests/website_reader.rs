@@ -467,6 +467,100 @@ async fn an_in_call_answer_write_failure_uses_the_pending_recovery_remedy_only_w
     }
 }
 
+#[test]
+fn every_fenced_in_call_ending_uses_recovery_and_unfenced_bytes_stay_the_same() {
+    use crate::agent_grants::{
+        AgentGrants, FilesystemAgentGrantStorage, LegacyGrantStores, AGENT_GRANT_STORE_FILE,
+        PENDING_GRANT_RECOVERY_REMEDY,
+    };
+
+    const OPEN_AND_RETRY: &str =
+        "call open_grant with the arguments in detail.grant_request, then retry";
+    let endings = [
+        (
+            "declined",
+            BrowserGrantSettlement::NotGranted,
+            "the person declined this grant; ask again only if they change their mind",
+        ),
+        (
+            "no_answer",
+            BrowserGrantSettlement::NotGranted,
+            "the person was asked but did not answer in time; retry this action when they are available",
+        ),
+        (
+            "unrecognized_answer",
+            BrowserGrantSettlement::UnrecognizedAnswer,
+            "the answer was not one this question offered; retry this action to ask again",
+        ),
+        (
+            "unavailable",
+            BrowserGrantSettlement::NotRecorded { reason: "answer_lost" },
+            OPEN_AND_RETRY,
+        ),
+    ];
+    for fenced in [false, true] {
+        let scratch = cortexkit_test_support::ScratchDir::new("fenced-non-storage-endings");
+        let store = if fenced {
+            let path = scratch.path().join(AGENT_GRANT_STORE_FILE);
+            std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
+            AgentGrants::open(
+                Arc::new(
+                    FilesystemAgentGrantStorage::new(&path)
+                        .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+                ),
+                &LegacyGrantStores::beside(&path),
+                Some("machine-test".into()),
+            )
+        } else {
+            AgentGrants::in_memory(Some("machine-test".into()))
+        };
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+
+        for (decision, settled, unfenced_remedy) in &endings {
+            let mut reply = json!({
+                "outcome":"authorization_denied",
+                "detail":{"decision":decision,"grant_request":{
+                    "origins":[FIRST],"hazards":[],"severity_tier":2
+                }},
+                "remedy":OPEN_AND_RETRY,
+            });
+            crate::tool_dispatch::apply_in_call_grant_remedy(&mut reply, decision, settled, &store);
+            assert_eq!(reply["detail"]["decision"], json!(decision));
+            if fenced {
+                assert_eq!(
+                    reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY,
+                    "{decision}: {reply}"
+                );
+                assert!(
+                    reply["detail"].get("grant_request").is_none(),
+                    "{decision}: {reply}"
+                );
+            } else {
+                assert_eq!(
+                    reply["remedy"],
+                    json!(unfenced_remedy),
+                    "{decision}: {reply}"
+                );
+                assert!(
+                    reply["detail"].get("grant_request").is_some(),
+                    "{decision}: {reply}"
+                );
+                assert_eq!(
+                    reply,
+                    json!({
+                        "outcome":"authorization_denied",
+                        "detail":{"decision":decision,"grant_request":{
+                            "origins":[FIRST],"hazards":[],"severity_tier":2
+                        }},
+                        "remedy":unfenced_remedy,
+                    }),
+                    "{decision}: unfenced reply bytes changed"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_in_call_answer_records_its_effect_once_across_replay() {
     let fixture = Fixture::new(false);

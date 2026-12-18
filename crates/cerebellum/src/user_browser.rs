@@ -1862,6 +1862,9 @@ async fn serve_scoped(
         reply["popup_activated_briefly"] = json!(true);
     }
     reply = dispatched_outcome(reply);
+    if let Some(store) = planes.management.unified_agent_grants() {
+        crate::browser::apply_pending_grant_recovery_remedy(&mut reply, store);
+    }
     if crate::browser::validate_user_browser_result(action, &reply).is_err() {
         let input = reply
             .get("input_dispatched")

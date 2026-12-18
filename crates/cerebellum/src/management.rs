@@ -1217,7 +1217,14 @@ impl ManagementPlane {
                 admission.decorate(&mut reply);
                 reply
             }
-            Err(refusal) => refusal.reply(bundle_identity),
+            Err(refusal) => {
+                let mut reply = refusal.reply(bundle_identity);
+                crate::browser::apply_pending_grant_recovery_remedy(
+                    &mut reply,
+                    self.agent_grants(),
+                );
+                reply
+            }
         }
     }
 

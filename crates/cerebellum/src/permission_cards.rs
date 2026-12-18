@@ -5,6 +5,53 @@ use crate::authorization::{HazardClass, Severity};
 use crate::management::{offered_browser_grant_choices, BrowserGrantChoice};
 use std::collections::BTreeSet;
 
+/// Remove every invitation to write a grant while the store is fenced. A
+/// pending marker makes those writes fail closed, so the reply must offer only
+/// the shared recovery step. Replies unrelated to grants, and every reply when
+/// the store is healthy, keep their original bytes.
+/// Returns whether this grant reply was changed to the recovery remedy.
+pub(crate) fn apply_pending_grant_recovery_remedy(
+    reply: &mut serde_json::Value,
+    store: &AgentGrants,
+) -> bool {
+    let Some(remedy) = store.pending_recovery_remedy() else {
+        return false;
+    };
+    let outcome = reply["outcome"].as_str().unwrap_or_default();
+    let reason = reply["reason"].as_str().unwrap_or_default();
+    let remedy_invites_write = reply["remedy"].as_str().is_some_and(|remedy| {
+        [
+            "open_grant",
+            "ask again",
+            "standing grant",
+            "persistent app grant",
+            "repairing the grant store",
+        ]
+        .iter()
+        .any(|advice| remedy.contains(advice))
+    });
+    let grant_reply = reply.pointer("/detail/grant_request").is_some()
+        || reply.pointer("/detail/grant").is_some()
+        || outcome.starts_with("consent_")
+        || reason.starts_with("consent_")
+        || reason.starts_with("grant_")
+        || reason == "no_grant_holder"
+        || remedy_invites_write;
+    if !grant_reply {
+        return false;
+    }
+    reply["remedy"] = serde_json::json!(remedy);
+    if let Some(detail) = reply
+        .get_mut("detail")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        detail.remove("grant_request");
+        detail.remove("grant");
+        detail.remove("grant_label");
+    }
+    true
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GrantCardRefusal {
     NoGrantHolder,
@@ -52,6 +99,9 @@ impl GrantCardRefusal {
         reply.as_object_mut().unwrap().remove("ask_id");
         reply["detail"]["reason"] = serde_json::json!(self.reason());
         reply["remedy"] = serde_json::json!(self.remedy(store));
+        if let Some(store) = store {
+            apply_pending_grant_recovery_remedy(reply, store);
+        }
     }
 }
 

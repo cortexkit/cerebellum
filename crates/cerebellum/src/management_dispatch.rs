@@ -329,7 +329,11 @@ pub(super) async fn handle_management_request_observed(
         )
         .await;
     }
-    if let Some(refusal) = action_route_refusal(facts, method) {
+    if let Some(mut refusal) = action_route_refusal(facts, method) {
+        browser::apply_pending_grant_recovery_remedy(
+            &mut refusal,
+            planes.management.agent_grants(),
+        );
         return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
     }
     if method == management::WOULD_ASK
