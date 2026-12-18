@@ -636,7 +636,10 @@ fn live_call(scope_ref: &str) -> (LiveCall, Arc<TestHold>) {
 }
 
 /// The card Cingulate served its vectors for (an app card offering
-/// `allow_once` and `deny`), as a request of `kind`.
+/// `allow_once` and `deny`), as a request of `kind`. This skips the
+/// per-family payload checks on purpose: one vendored app-shaped body stands
+/// in for every kind here, and the vendored vectors carry ids no cerebellum
+/// producer emits. Those checks are tested in `family_checks`.
 fn vector_card(kind: CardKind) -> FixtureCard {
     let body = json!({"params": vector("cerebellum-ref-request.json")["params"]});
     FixtureCard::from_wire_vector(
@@ -2436,6 +2439,7 @@ fn every_kind_has_one_subject_and_kinds_never_collide() {
 
 mod agent_permission_cards;
 mod answer_uptime_samples;
+mod family_checks;
 mod features;
 mod no_expiry;
 mod secret_use;

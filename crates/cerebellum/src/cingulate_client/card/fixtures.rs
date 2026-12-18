@@ -13,8 +13,11 @@ pub(crate) enum FixtureCard {
 
 impl FixtureCard {
     /// Reuse a generic Cingulate vector under a chosen local kind for desk
-    /// lifecycle tests. Builder validation is tested separately through
-    /// `from_body`; this helper never exists in production builds.
+    /// lifecycle tests. This deliberately skips the per-family payload checks
+    /// the production builders apply: the vendored vectors are shaped like
+    /// app cards and some carry option ids (such as `app_30m`) that no
+    /// cerebellum producer emits. Builder validation is tested separately
+    /// through `from_body`; this helper never exists in production builds.
     pub(crate) fn from_wire_vector(
         kind: CardKind,
         body: &Value,
@@ -101,6 +104,30 @@ impl FixtureCard {
         match self {
             Self::Grant(card) => card,
             Self::Ordinary(_) => panic!("expected a unified agent-grant card"),
+        }
+    }
+}
+
+impl CardKind {
+    /// Whether production builds this kind as a `GrantCardRequest`, the type
+    /// the desk sends only after checking the unified agent-grant store. The
+    /// `consent_builders!` lists in the parent module are what production
+    /// relies on; fixtures use this copy to pick the request type for a kind,
+    /// and `legacy_builders_fix_their_card_kind_and_family` keeps the two in
+    /// agreement. Keep it exhaustive so every new kind makes the choice.
+    pub(crate) const fn requires_agent_grant_store(self) -> bool {
+        match self {
+            Self::WebsiteAccessInCall
+            | Self::WebsiteAccessInAdvance
+            | Self::AppControl
+            | Self::Takeover
+            | Self::UserBrowserSite => true,
+            Self::LoginImport
+            | Self::LoginCapture
+            | Self::ProfileReidentification
+            | Self::StuckProfileClearance
+            | Self::SecretUse
+            | Self::AbilityTurnOn => false,
         }
     }
 }

@@ -1515,7 +1515,7 @@ async fn a_raising_card_is_not_swept_before_its_memory_record_is_registered() {
     let live = carrier.live().unwrap();
     let mut session = carrier.desk.session(&live).await.unwrap();
     let card = GrantCardRequest::takeover(
-        &question_body(&need, &[ALLOW_30M, DENY], false, None),
+        &question_body(&need, &[ALLOW_ONCE, DENY], false, None),
         TAKEOVER_QUESTION_DEADLINE,
         None,
         None,
@@ -1570,7 +1570,7 @@ async fn retained_accounting_guard_cannot_authorize_a_card_after_terminal_finali
             );
             assert!(matches!(desk.session(&live).await, Err(CallError::NotLive)));
             let card = GrantCardRequest::takeover(
-                &question_body(&GrantNeed::Takeover, &[ALLOW_30M, DENY], false, None),
+                &question_body(&GrantNeed::Takeover, &[ALLOW_ONCE, DENY], false, None),
                 TAKEOVER_QUESTION_DEADLINE,
                 None,
                 None,

@@ -87,26 +87,14 @@ impl CardKind {
     pub fn single_use(self) -> bool {
         matches!(self, Self::LoginImport | Self::LoginCapture)
     }
-
-    /// Whether sending this kind requires the unified agent-grant store to be
-    /// free of unfinished earlier writes. Keep this exhaustive so every new
-    /// card kind makes an explicit store-family choice.
-    pub const fn requires_agent_grant_store(self) -> bool {
-        match self {
-            Self::WebsiteAccessInCall
-            | Self::WebsiteAccessInAdvance
-            | Self::AppControl
-            | Self::Takeover
-            | Self::UserBrowserSite => true,
-            Self::LoginImport
-            | Self::LoginCapture
-            | Self::ProfileReidentification
-            | Self::StuckProfileClearance
-            | Self::SecretUse
-            | Self::AbilityTurnOn => false,
-        }
-    }
 }
+
+/// Every grant option id a takeover card may carry: exactly the takeover
+/// choices `ComputerGrants::offered_choices` produces, which checks its own
+/// output against this list. Answers to older cards that carried other ids
+/// are read elsewhere; this list governs only what is sent.
+pub(crate) const TAKEOVER_GRANT_CHOICES: [&str; 3] =
+    ["allow_once", "computer_30m", "computer_always"];
 
 /// A card that does not use the unified agent-grant store.
 /// Ability approval, for example, uses a separate store.
@@ -475,26 +463,12 @@ fn app_options_are(params: &Map<String, Value>) -> bool {
             "allow_running_app",
             "computer_30m",
             "computer_always",
-            // Cingulate's published app vectors use these legacy ids.
-            "app_30m",
-            "app_always",
         ],
     )
 }
 
 fn takeover_options_are(params: &Map<String, Value>) -> bool {
-    options_are(
-        params,
-        "deny",
-        &[
-            "allow_30m",
-            "allow_always",
-            "allow_once",
-            "allow_running_app",
-            "computer_30m",
-            "computer_always",
-        ],
-    )
+    options_are(params, "deny", &TAKEOVER_GRANT_CHOICES)
 }
 
 fn options_are(params: &Map<String, Value>, decline: &str, grants: &[&str]) -> bool {

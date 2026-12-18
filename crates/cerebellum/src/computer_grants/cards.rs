@@ -27,6 +27,15 @@ impl ComputerGrants {
             }
         }
         choices.push(DENY);
+        // The takeover card builder accepts only the grants in
+        // `TAKEOVER_GRANT_CHOICES`, so a new takeover choice must be added there
+        // as well or every takeover card would fail to send.
+        debug_assert!(
+            !matches!(need, GrantNeed::Takeover)
+                || choices.iter().all(|id| *id == DENY
+                    || crate::cingulate_client::card::TAKEOVER_GRANT_CHOICES.contains(id)),
+            "takeover choice outside TAKEOVER_GRANT_CHOICES: {choices:?}"
+        );
         choices
     }
 

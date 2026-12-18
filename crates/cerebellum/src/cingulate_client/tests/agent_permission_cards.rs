@@ -346,7 +346,12 @@ fn danger_vectors_exercise_the_production_mapper_and_local_verdict() {
             serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).unwrap())
                 .unwrap();
         let params = &vector["request"];
-        let mapped = GrantCardRequest::app_control(
+        // The vendored vectors carry `app_30m` and `app_always`, which no
+        // cerebellum producer emits and the app-control builder refuses. Map
+        // them without the family checks so this test still exercises the
+        // shared mapper's option-group, default and expiry rules.
+        let mapped = FixtureCard::from_wire_vector(
+            CardKind::AppControl,
             &json!({"params":params}),
             Duration::from_secs(60),
             None,
