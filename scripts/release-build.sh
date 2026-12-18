@@ -17,7 +17,10 @@
 # THIS SCRIPT IS THE RECORD OF WHICH ATTESTATIONS EXIST. Adding one is how a
 # minted revision enters the build; a revision that lives only in the message
 # that announced it is one nobody can rebuild from.
-set -euo pipefail
+set -Eeuo pipefail
+# Several checks here fail with a bare status and no message, so name the
+# failing line and command.
+trap 'printf "release-build: line %s: exit %s: %s\n" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 # Call release_build from clean-env.sh to start this Bash with a clean environment.
 # These checks can refuse inherited functions and variables, but cannot undo shell startup.
 # An inherited function can shadow a shell builtin, so use external tools.
