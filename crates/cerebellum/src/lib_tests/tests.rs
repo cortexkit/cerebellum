@@ -4124,6 +4124,11 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             .unwrap()
             + 1;
         assert_eq!(provides.remove(revoke), "grant-revoke/v1");
+        // Version 2 requires the session owner and number alongside the reference.
+        // Check the new tag in place before comparing the historical bytes.
+        assert_eq!(provides[revoke], "private-content-marks/v2");
+        assert!(!provides.iter().any(|tag| tag == "private-content-marks/v1"));
+        provides[revoke] = json!("private-content-marks/v1");
         let index = provides
             .iter()
             .position(|capability| {

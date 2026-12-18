@@ -1,0 +1,22 @@
+{
+  "format_version": 3,
+  "cuts": {
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+      "step": "activated",
+      "refs": null,
+      "payloads": {},
+      "replies": {
+        "agent_data.import": {
+          "request": {"cutId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+          "reply": {"items":[]}
+        },
+        "agent_data.activate": {
+          "request": {"cutId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+          "reply": {}
+        }
+      }
+    }
+  },
+  "last": {"agent-x":[]},
+  "activated": {}
+}

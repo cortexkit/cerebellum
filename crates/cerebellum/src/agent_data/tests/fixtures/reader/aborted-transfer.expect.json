@@ -1,0 +1,20 @@
+{
+  "requests": [
+    {
+      "method": "agent_data.status",
+      "params": {"cutId":"cccccccccccccccccccccccccccccccc","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {"step":"aborted"}
+    },
+    {
+      "method": "agent_data.import",
+      "params": {"cutId":"cccccccccccccccccccccccccccccccc","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {"items":[{"sessionRef":"332c5269fdbd3ce4f1afd1f96ccc4cc5","endOffset":54,"digest":"ea35f8de222d7eba8a2a443009694dfbb4abc3bd54b0ba60a67e26ef16af8f38"}]}
+    },
+    {
+      "method": "agent_data.abort",
+      "params": {"cutId":"cccccccccccccccccccccccccccccccc","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {}
+    }
+  ],
+  "queries": [{"fonso":"agent-x","session":"probe","answer":{"private_content":false,"sources":[]}}]
+}

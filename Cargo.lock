@@ -464,6 +464,7 @@ dependencies = [
 name = "cerebellum-core"
 version = "0.1.0"
 dependencies = [
+ "cerebellum-windows",
  "cortexkit-lease",
  "cortexkit-store-types",
  "serde",
@@ -960,9 +961,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-agent-data"
-version = "0.4.2"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd60ee89912ff45858c3d9584bf7e3f4943dbcceab5d4842fd2a6b11a890785a"
+checksum = "7a856462102fc3267c9289c2e1acdff3889c008bfd4d4cc1faa55435300b702d"
 dependencies = [
  "serde",
  "serde_json",

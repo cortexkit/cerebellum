@@ -1,0 +1,82 @@
+{
+  "queries": [
+    {
+      "answer": {
+        "private_content": false,
+        "sources": []
+      },
+      "fonso": "agent-x",
+      "session": "probe"
+    }
+  ],
+  "requests": [
+    {
+      "method": "agent_data.status",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "step": "imported"
+      }
+    },
+    {
+      "method": "agent_data.import",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "items": [
+          {
+            "digest": "ea35f8de222d7eba8a2a443009694dfbb4abc3bd54b0ba60a67e26ef16af8f38",
+            "endOffset": 54,
+            "sessionRef": "283f99f2e03607d7dfd9b0100dd64601"
+          }
+        ]
+      }
+    },
+    {
+      "error": "unavailable",
+      "method": "agent_data.activate",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      }
+    },
+    {
+      "method": "agent_data.diverged",
+      "params": {
+        "cutId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "refs": [
+          {
+            "state": "at_cut"
+          }
+        ]
+      }
+    }
+  ]
+}

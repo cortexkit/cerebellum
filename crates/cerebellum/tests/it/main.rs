@@ -27,7 +27,7 @@ mod computer_synthetic;
 mod computer_takeover;
 mod crash_report_health;
 mod disclaimed_binary_paths;
-mod image_resolve_v1;
+mod image_resolve_v2;
 mod insulated_health;
 #[cfg(not(windows))] // Needs Windows present/resume for the held handoff fixtures.
 mod late_results;
@@ -37,7 +37,7 @@ mod no_runtime_output;
 mod once_dispatch_token_site;
 mod one_launch_nonce_reader;
 mod one_lease_clock;
-mod private_content_query_v1;
+mod private_content_query_v2;
 mod private_data_write_scan;
 mod profile_root_rebind;
 mod readers_review_binding;
