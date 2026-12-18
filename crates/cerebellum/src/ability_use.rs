@@ -370,6 +370,7 @@ impl Call<'_> {
             .find(|command| command.operation() == action);
         let prepared = if let Some(command) = command {
             audit.command = Some(command.command());
+            self.gate.note_host_command();
             if let Some(point) = self.ingress.commit_point {
                 point.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -661,6 +662,7 @@ struct Audit {
     worker_owns: bool,
     progress: Progress,
     stamp: Option<Stamp>,
+    residual_message: bool,
 }
 
 fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
@@ -694,6 +696,9 @@ impl Audit {
         }
         if let Some(command) = self.command {
             detail["command"] = json!(command.spec().command);
+        }
+        if self.residual_message {
+            detail["residual_message"] = json!(true);
         }
         detail["event"] = json!(crate::flat_tools::ABILITY_USE);
         detail["outcome"] = json!(outcome);

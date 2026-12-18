@@ -1,0 +1,492 @@
+//! Draft construction, verification and delete-only cleanup for one Mail invocation.
+
+mod authority;
+#[cfg(target_os = "macos")]
+mod native;
+#[cfg(all(test, app_commands_reviewed))]
+pub(crate) mod tests;
+
+use std::time::Duration;
+
+use cerebellum_ability::app_command::{address_eq, MailDraft};
+use serde_json::{json, Value};
+use tokio::time::Instant;
+
+use super::{Context, Outcome};
+pub(super) use authority::Bind;
+pub(super) use authority::Commit;
+#[cfg(all(test, app_commands_reviewed))]
+pub(crate) use authority::TestChecks;
+
+const ADAPTER_BUDGET: Duration = Duration::from_secs(20);
+
+pub(crate) struct Refusal {
+    pub(super) code: &'static str,
+    pub(super) residual_message: bool,
+    cause: Option<&'static str>,
+    from: Option<String>,
+}
+
+impl Refusal {
+    fn new(code: &'static str) -> Self {
+        Self {
+            code,
+            residual_message: false,
+            cause: None,
+            from: None,
+        }
+    }
+
+    pub(super) fn reply(&self) -> Value {
+        let mut reply = json!({"outcome": self.code});
+        if let Some(cause) = self.cause {
+            reply["cause"] = json!(cause);
+        }
+        if let Some(from) = &self.from {
+            reply["from"] = json!(from);
+        }
+        if self.residual_message {
+            reply["residual_message"] = json!(true);
+            reply["message"] = json!("An unsaved outgoing message may remain in Apple Mail.");
+        } else if self.code == "mail_failed" {
+            reply["message"] = json!("No draft was created and no email was sent in Apple Mail.");
+        }
+        reply
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MailError {
+    NotRunning,
+    IdentityChanged,
+    Expired,
+    BuildFailed,
+    AutomationDenied,
+    ObjectGone,
+    Failed,
+}
+
+impl MailError {
+    fn refusal(self) -> Refusal {
+        Refusal::new(match self {
+            Self::NotRunning => "mail_not_running",
+            Self::IdentityChanged => "mail_identity_refused",
+            Self::Expired => "expired",
+            Self::AutomationDenied => "automation_permission_required",
+            Self::BuildFailed | Self::ObjectGone | Self::Failed => "mail_failed",
+        })
+    }
+
+    fn make_may_have_issued(self) -> bool {
+        matches!(
+            self,
+            Self::Failed | Self::ObjectGone | Self::AutomationDenied
+        )
+    }
+
+    fn cannot_delete(self) -> bool {
+        matches!(
+            self,
+            Self::ObjectGone | Self::IdentityChanged | Self::NotRunning
+        )
+    }
+}
+
+struct Account {
+    id: String,
+    enabled: bool,
+    addresses: Vec<String>,
+}
+
+struct Sender {
+    account_id: String,
+    address: String,
+}
+
+fn enabled_accounts<'a>(
+    accounts: &'a [Account],
+    address: &'a str,
+) -> impl Iterator<Item = &'a Account> {
+    accounts.iter().filter(move |account| {
+        account.enabled
+            && account
+                .addresses
+                .iter()
+                .any(|entry| address_eq(entry, address))
+    })
+}
+
+impl Sender {
+    fn resolve(
+        accounts: &[Account],
+        from: Option<&str>,
+        default: Option<String>,
+    ) -> Result<Self, Refusal> {
+        let address = from
+            .map(str::to_owned)
+            .or(default)
+            .ok_or_else(|| Refusal::new("sender_unresolved"))?;
+        let account_id = {
+            let mut matching = enabled_accounts(accounts, &address);
+            let account = matching.next().ok_or_else(|| match from {
+                Some(from) => Refusal {
+                    from: Some(from.to_owned()),
+                    ..Refusal::new("sender_not_configured")
+                },
+                None => Refusal::new("sender_unresolved"),
+            })?;
+            if matching.next().is_some() {
+                return Err(Refusal::new("sender_unresolved"));
+            }
+            account.id.clone()
+        };
+        Ok(Self {
+            account_id,
+            address,
+        })
+    }
+
+    fn check(&self, accounts: &[Account]) -> Result<(), Refusal> {
+        let mut matching = enabled_accounts(accounts, &self.address);
+        if matching
+            .next()
+            .is_some_and(|account| account.id == self.account_id)
+            && matching.next().is_none()
+        {
+            Ok(())
+        } else {
+            Err(Refusal::new("sender_unresolved"))
+        }
+    }
+}
+
+struct ReadBack {
+    sender: String,
+    to: Vec<String>,
+    cc_count: u32,
+    bcc_count: u32,
+    subject: String,
+    content: String,
+}
+
+impl ReadBack {
+    fn compare(&self, sender: &Sender, draft: &MailDraft) -> Result<(), Refusal> {
+        let cause = if !address_eq(read_back_address(&self.sender), &sender.address) {
+            "sender"
+        } else if self.to.len() != draft.to().len()
+            || !self
+                .to
+                .iter()
+                .zip(draft.to())
+                .all(|(actual, wanted)| address_eq(actual, wanted))
+        {
+            "recipients"
+        } else if self.cc_count != 0 || self.bcc_count != 0 {
+            "cc_bcc"
+        } else if self.subject != draft.subject() {
+            "subject"
+        } else if self.content != draft.body() {
+            "content"
+        } else {
+            return Ok(());
+        };
+        Err(Refusal {
+            cause: Some(cause),
+            ..Refusal::new("content_mismatch")
+        })
+    }
+}
+
+fn read_back_address(sender: &str) -> &str {
+    let Some((name, address)) = sender
+        .strip_suffix('>')
+        .and_then(|text| text.rsplit_once('<'))
+    else {
+        return sender;
+    };
+    if name.trim().is_empty() || name.contains(['<', '>']) {
+        return sender;
+    }
+    address
+}
+
+enum Set<'a> {
+    Sender(&'a str),
+    Subject(&'a str),
+    Content(&'a str),
+    Recipient(&'a str),
+    SignatureNone,
+}
+
+trait Adapter: Send + 'static {
+    type Message: Send;
+    const MAKE_TIMEOUT: Duration;
+    const DELETE_TIMEOUT: Duration;
+
+    fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
+    fn default_sender(&mut self, time: &mut Window) -> Result<Option<String>, MailError>;
+    fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
+    fn set(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+        field: Set<'_>,
+    ) -> Result<(), MailError>;
+    fn read_back(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+    ) -> Result<ReadBack, MailError>;
+    fn save(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+        issue: impl FnOnce(),
+    ) -> Result<(), MailError>;
+    fn id(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError>;
+    fn delete(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError>;
+}
+
+struct Window {
+    deadline: Instant,
+    budget: Duration,
+    spent: Duration,
+}
+
+struct Budget {
+    deadline: Instant,
+    remaining: Duration,
+}
+
+impl Budget {
+    fn cutoff(&self, reserve: Duration) -> Instant {
+        self.deadline - reserve
+    }
+
+    fn available(&self, reserve: Duration) -> Duration {
+        self.remaining.saturating_sub(reserve).min(
+            self.cutoff(reserve)
+                .saturating_duration_since(Instant::now()),
+        )
+    }
+
+    fn event<T>(
+        &mut self,
+        reserve: Duration,
+        read: impl FnOnce(&mut Window) -> Result<T, MailError>,
+    ) -> Result<T, MailError> {
+        if self.available(reserve).is_zero() {
+            return Err(MailError::Expired);
+        }
+        let mut window = Window {
+            deadline: self.cutoff(reserve),
+            budget: self.remaining - reserve,
+            spent: Duration::ZERO,
+        };
+        let result = read(&mut window);
+        self.remaining = self.remaining.saturating_sub(window.spent);
+        result
+    }
+}
+
+struct Work<A: Adapter> {
+    adapter: A,
+    budget: Budget,
+    draft: MailDraft,
+    message: Option<A::Message>,
+}
+
+impl<A: Adapter> Work<A> {
+    fn construct(&mut self, context: &Context) -> Result<(Sender, Vec<Account>), Refusal> {
+        context.check_pre_make()?;
+        let accounts = self
+            .budget
+            .event(Duration::ZERO, |time| self.adapter.accounts(time))
+            .map_err(MailError::refusal)?;
+        let default = if self.draft.from().is_none() {
+            self.budget
+                .event(Duration::ZERO, |time| self.adapter.default_sender(time))
+                .map_err(MailError::refusal)?
+        } else {
+            None
+        };
+        let sender = Sender::resolve(&accounts, self.draft.from(), default)?;
+
+        context.check_pre_make()?;
+        if self.budget.available(A::DELETE_TIMEOUT) <= A::MAKE_TIMEOUT {
+            return Err(Refusal::new("expired"));
+        }
+        self.message = Some(
+            self.budget
+                .event(A::DELETE_TIMEOUT, |time| self.adapter.make(time))
+                .map_err(|error| Refusal {
+                    residual_message: error.make_may_have_issued(),
+                    ..error.refusal()
+                })?,
+        );
+        let fields = [
+            Set::Sender(&sender.address),
+            Set::Subject(self.draft.subject()),
+            Set::Content(self.draft.body()),
+        ]
+        .into_iter()
+        .chain(
+            self.draft
+                .to()
+                .iter()
+                .map(|address| Set::Recipient(address)),
+        )
+        .chain([Set::SignatureNone]);
+        for field in fields {
+            context.check_running()?;
+            let target = self.message.as_mut().expect("constructed message");
+            self.budget
+                .event(A::DELETE_TIMEOUT, |time| {
+                    self.adapter.set(time, target, field)
+                })
+                .map_err(|error| Self::message_error(&mut self.message, error))?;
+        }
+        context.check_running()?;
+        self.read_back(&sender)?;
+        context.check_running()?;
+        let accounts = self
+            .budget
+            .event(A::DELETE_TIMEOUT, |time| self.adapter.accounts(time))
+            .map_err(|error| {
+                // An account disappearing does not invalidate the outgoing
+                // message specifier. It still needs delete-only cleanup.
+                if error == MailError::ObjectGone {
+                    error.refusal()
+                } else {
+                    Self::message_error(&mut self.message, error)
+                }
+            })?;
+        Ok((sender, accounts))
+    }
+
+    fn read_back(&mut self, sender: &Sender) -> Result<(), Refusal> {
+        let target = self.message.as_mut().expect("constructed message");
+        let read = self
+            .budget
+            .event(A::DELETE_TIMEOUT, |time| {
+                self.adapter.read_back(time, target)
+            })
+            .map_err(|error| Self::message_error(&mut self.message, error))?;
+        read.compare(sender, &self.draft)
+    }
+
+    fn message_error(message: &mut Option<A::Message>, error: MailError) -> Refusal {
+        let mut refusal = error.refusal();
+        if error.cannot_delete() {
+            refusal.residual_message = message.take().is_some();
+        }
+        refusal
+    }
+
+    fn cleanup(mut self, mut refusal: Refusal) -> Outcome {
+        if let Some(mut target) = self.message.take() {
+            refusal.residual_message = self
+                .budget
+                .event(Duration::ZERO, |time| {
+                    self.adapter.delete(time, &mut target)
+                })
+                .is_err();
+        }
+        Outcome::MailRefused(refusal)
+    }
+
+    fn save(mut self, sender: &Sender, mark: authority::AuthorizedCommit) -> Outcome {
+        if let Err(refusal) = self.read_back(sender) {
+            return self.cleanup(refusal);
+        }
+        let mut issued = false;
+        let target = self.message.as_mut().expect("constructed message");
+        let result = self.budget.event(A::DELETE_TIMEOUT, |time| {
+            self.adapter.save(time, target, || {
+                issued = true;
+                mark.issue();
+            })
+        });
+        if !issued {
+            let refusal =
+                Self::message_error(&mut self.message, result.err().unwrap_or(MailError::Failed));
+            return self.cleanup(refusal);
+        }
+        // Once issued, even a failed Save may have taken effect. Never delete.
+        if result.is_err()
+            || self
+                .budget
+                .event(Duration::ZERO, |time| self.adapter.id(time, target))
+                .is_err()
+        {
+            Outcome::DraftUncertain
+        } else {
+            Outcome::Created
+        }
+    }
+}
+
+async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter) -> Outcome {
+    use std::sync::Arc;
+
+    let Some(deadline) = context.deadline else {
+        return Outcome::Refused("internal_error");
+    };
+    let context = Arc::new(context);
+    let prepare_context = Arc::clone(&context);
+    let work = Work {
+        adapter,
+        budget: Budget {
+            deadline,
+            remaining: ADAPTER_BUDGET,
+        },
+        draft,
+        message: None,
+    };
+    let Ok((work, sender_and_accounts)) = tokio::task::spawn_blocking(move || {
+        let mut work = work;
+        let prepared = work.construct(&prepare_context);
+        (work, prepared)
+    })
+    .await
+    else {
+        return Outcome::Refused("internal_error");
+    };
+    let save = async {
+        let (sender, accounts) = sender_and_accounts?;
+        let cutoff = work.cutoff_for_cleanup();
+        let mark = context
+            .commit
+            .mark(&context, cutoff, || sender.check(&accounts))
+            .await?;
+        let authorized = mark.recheck_grants(&context, cutoff).await?;
+        Ok((sender, authorized))
+    }
+    .await;
+    // Keep ownership of the one message while the arbiter can detach its route.
+    match tokio::task::spawn_blocking(move || match save {
+        Ok((sender, mark)) => work.save(&sender, mark),
+        Err(refusal) => work.cleanup(refusal),
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) if context.terminal.witness.committed() => Outcome::DraftUncertain,
+        Err(_) => Outcome::Refused("internal_error"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn native_draft(context: Context, draft: MailDraft) -> Outcome {
+    create_draft(context, draft, native::Native::default()).await
+}
+
+impl<A: Adapter> Work<A> {
+    fn cutoff_for_cleanup(&self) -> Instant {
+        if self.budget.remaining <= A::DELETE_TIMEOUT {
+            Instant::now()
+        } else {
+            self.budget.cutoff(A::DELETE_TIMEOUT)
+        }
+    }
+}

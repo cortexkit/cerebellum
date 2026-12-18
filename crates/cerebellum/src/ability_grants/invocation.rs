@@ -129,7 +129,7 @@ impl InvocationGuard {
         }
     }
 
-    fn check_grant(&self) -> Result<(), GuardRefusal> {
+    pub(crate) fn check_grant(&self) -> Result<(), GuardRefusal> {
         let current = self
             .store
             .snapshot(&self.pair.agent_id, &self.pair.ability)

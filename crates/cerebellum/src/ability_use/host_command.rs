@@ -10,13 +10,17 @@ use crate::{ability_grants::InvocationGuard, call_context, CancelHandle, Termina
 
 use super::{audit_identity, refusal, Audit, Call, Failure};
 
+#[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+pub(crate) mod mail;
+
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the
 // worker marks the dispatch witness that the keyed call record observes.
-#[allow(
-    dead_code,
-    reason = "the fail-closed adapter seam does not yet issue events"
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "Mail events run only on macOS")
 )]
 pub(crate) struct Context {
+    #[allow(dead_code, reason = "the send review consumes the admitted call key")]
     pub(crate) key: Option<String>,
     pub(crate) deadline: Option<Instant>,
     pub(crate) route: Option<Arc<cerebellum_core::dispatch::InFlightGuard>>,
@@ -24,6 +28,12 @@ pub(crate) struct Context {
     pub(crate) request: (u16, u32, u64),
     pub(crate) terminal: Arc<TerminalArbiter>,
     pub(crate) guard: Arc<InvocationGuard>,
+    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    bind: mail::Bind,
+    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    commit: mail::Commit,
+    #[cfg(all(test, app_commands_reviewed))]
+    pub(crate) test_checks: mail::TestChecks,
 }
 
 #[cfg(test)]
@@ -38,13 +48,17 @@ pub(crate) type TestAdapter = Arc<
 
 #[allow(
     dead_code,
-    reason = "the fail-closed adapter seam cannot produce a Mail result yet"
+    reason = "send is not enabled and Mail events run only on macOS"
 )]
 pub(crate) enum Outcome {
     Created,
     Sent,
     Uncertain,
     Refused(&'static str),
+    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    DraftUncertain,
+    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    MailRefused(mail::Refusal),
 }
 
 impl Outcome {
@@ -54,24 +68,45 @@ impl Outcome {
             Self::Sent => "sent",
             Self::Uncertain => "uncertain",
             Self::Refused(code) => code,
+            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            Self::DraftUncertain => "uncertain",
+            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            Self::MailRefused(refusal) => refusal.code,
         }
+    }
+
+    fn residual_message(&self) -> bool {
+        #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+        if let Self::MailRefused(refusal) = self {
+            return refusal.residual_message;
+        }
+        false
     }
 
     fn reply(self, recorded: bool) -> Result<Value, Failure> {
         let code = self.code();
-        let mut reply = match self {
-            Self::Refused(_) => json!({"outcome": code}),
-            Self::Uncertain => {
-                json!({"result": {"status": code}, "effect_status": "effect_indeterminate"})
-            }
-            Self::Created | Self::Sent => json!({"result": {"status": code}}),
+        let (mut reply, refused) = match self {
+            Self::Refused(_) => (json!({"outcome": code}), true),
+            Self::Uncertain => (
+                json!({"result": {"status": code}, "effect_status": "effect_indeterminate"}),
+                false,
+            ),
+            Self::Created | Self::Sent => (json!({"result": {"status": code}}), false),
+            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            Self::DraftUncertain => (
+                json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "A draft may exist in Apple Mail."}),
+                false,
+            ),
+            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            Self::MailRefused(refusal) => (refusal.reply(), true),
         };
         if !recorded {
             reply["recorded"] = json!(false);
         }
-        match self {
-            Self::Refused(_) => Err(Failure::Reply(reply)),
-            _ => Ok(reply),
+        if refused {
+            Err(Failure::Reply(reply))
+        } else {
+            Ok(reply)
         }
     }
 }
@@ -123,6 +158,12 @@ pub(super) async fn invoke(
         request: (h.channel, h.epoch, h.corr),
         terminal: Arc::clone(&call.gate),
         guard: Arc::clone(guard),
+        #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+        bind: mail::Bind::new(call),
+        #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+        commit: Default::default(),
+        #[cfg(all(test, app_commands_reviewed))]
+        test_checks: Default::default(),
     };
     let browser = Arc::clone(&call.planes.browser);
     let identity = audit_identity(call.facts);
@@ -147,6 +188,10 @@ pub(super) async fn invoke(
             #[cfg(not(test))]
             let outcome = run_adapter(context, args).await;
             guard.end(outcome.code());
+            let worker_audit = Audit {
+                residual_message: outcome.residual_message(),
+                ..worker_audit
+            };
             let recorded = worker_audit
                 .record(&browser, identity, outcome.code(), started)
                 .await
@@ -164,7 +209,10 @@ pub(super) async fn invoke(
 }
 
 async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
-    // Until a host adapter is available, a command must never fall back to the
-    // personal-store reader or execute a guest module.
+    #[cfg(target_os = "macos")]
+    if let CommandArgs::MailCreateDraft(draft) = _args {
+        return mail::native_draft(_context, draft).await;
+    }
+    // The Mail reader can list messages, but it cannot execute a host command.
     Outcome::Refused("internal_error")
 }

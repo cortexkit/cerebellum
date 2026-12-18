@@ -10,6 +10,7 @@ use cerebellum_ability::package::builtin_mail_drafts_manifest;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::Instant;
 
+mod draft;
 mod settlement;
 
 const INPUT: &str = r#"{"to":["test@example.com"],"subject":"private-message-marker","body":"private-body-marker"}"#;

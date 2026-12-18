@@ -1,0 +1,335 @@
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+
+use cerebellum_ability::app_command::CommandArgs;
+
+use super::*;
+use crate::ability_use::host_command::TestAdapter;
+
+use Step::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Step {
+    Accounts,
+    DefaultSender,
+    Make,
+    SetSender,
+    SetSubject,
+    SetContent,
+    AddTo,
+    Signature,
+    ReadBack,
+    ReReadAccounts,
+    FinalReadBack,
+    Save,
+    Id,
+    Delete,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Change {
+    Sender,
+    AliasMoved,
+    AppendSignature,
+    ExtraTo,
+    ReorderTo,
+    Cc,
+    Bcc,
+    Newlines,
+    Subject,
+    SenderDisplayName,
+    LostReply,
+    ObjectGone,
+    Identity,
+    Permission,
+    Build,
+    NotRunning,
+    SpendBudget,
+}
+
+type Hook = Arc<dyn Fn(Step) -> Option<Change> + Send + Sync>;
+type Events = Vec<(Step, Option<usize>)>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Fake {
+    events: Arc<Mutex<Events>>,
+    contexts: Arc<Mutex<Vec<Arc<crate::TerminalArbiter>>>>,
+    ids: Arc<AtomicUsize>,
+    pub(crate) hook: Option<Hook>,
+    pub(crate) default: Option<&'static str>,
+    pub(crate) checks: TestChecks,
+}
+
+impl Fake {
+    pub(crate) fn driver(&self) -> TestAdapter {
+        self.driver_with(|_| {})
+    }
+
+    pub(crate) fn driver_with(
+        &self,
+        setup: impl Fn(&mut Context) + Send + Sync + 'static,
+    ) -> TestAdapter {
+        let fake = self.clone();
+        Arc::new(move |mut context, args| {
+            let CommandArgs::MailCreateDraft(draft) = args else {
+                panic!("expected a draft")
+            };
+            fake.contexts
+                .lock()
+                .unwrap()
+                .push(Arc::clone(&context.terminal));
+            context.test_checks = fake.checks.clone();
+            setup(&mut context);
+            Box::pin(create_draft(
+                context,
+                draft,
+                Driver {
+                    fake: fake.clone(),
+                    passes: 0,
+                    accounts: 0,
+                },
+            ))
+        })
+    }
+
+    pub(crate) fn events(&self) -> Vec<(Step, Option<usize>)> {
+        self.events.lock().unwrap().clone()
+    }
+
+    pub(crate) fn steps(&self) -> Vec<Step> {
+        self.events().into_iter().map(|(step, _)| step).collect()
+    }
+
+    pub(crate) fn terminal(&self) -> Arc<crate::TerminalArbiter> {
+        Arc::clone(&self.contexts.lock().unwrap()[0])
+    }
+}
+
+pub(crate) fn check_single_mark() -> TestAdapter {
+    Arc::new(|context, _| {
+        Box::pin(async move {
+            let context = Arc::new(context);
+            let cutoff = context.deadline.unwrap();
+            assert!(context
+                .commit
+                .mark(&context, cutoff, || Ok(()))
+                .await
+                .is_ok());
+            let Err(refusal) = context
+                .commit
+                .mark(&context, cutoff, || panic!("second claim"))
+                .await
+            else {
+                panic!("the same invocation obtained two commit marks");
+            };
+            assert!(!context.terminal.witness.committed());
+            Outcome::MailRefused(refusal)
+        })
+    })
+}
+
+pub(crate) fn cancel_only_invocation_after_mark(fake: &Fake) -> TestAdapter {
+    fake.driver_with(|context| {
+        let guard = Arc::clone(&context.guard);
+        context.test_checks.after_mark = Some(Arc::new(move || guard.end("cancelled")));
+    })
+}
+
+struct Driver {
+    fake: Fake,
+    passes: usize,
+    accounts: usize,
+}
+
+struct Message {
+    id: usize,
+    data: super::ReadBack,
+}
+
+impl Driver {
+    fn event(
+        &self,
+        step: Step,
+        time: &mut Window,
+        target: Option<usize>,
+    ) -> Result<Option<Change>, MailError> {
+        if time.deadline <= Instant::now() || time.budget.is_zero() {
+            return Err(MailError::Expired);
+        }
+        self.fake.events.lock().unwrap().push((step, target));
+        let change = self.fake.hook.as_ref().and_then(|hook| hook(step));
+        time.spent = match change {
+            Some(Change::SpendBudget) => time.budget,
+            _ => Duration::from_millis(5).min(time.budget),
+        };
+        Ok(change)
+    }
+}
+
+fn failure(change: Option<Change>) -> Result<(), MailError> {
+    match change {
+        Some(Change::LostReply) => Err(MailError::Failed),
+        Some(Change::ObjectGone) => Err(MailError::ObjectGone),
+        Some(Change::Identity) => Err(MailError::IdentityChanged),
+        Some(Change::Permission) => Err(MailError::AutomationDenied),
+        Some(Change::Build) => Err(MailError::BuildFailed),
+        Some(Change::NotRunning) => Err(MailError::NotRunning),
+        _ => Ok(()),
+    }
+}
+
+impl Adapter for Driver {
+    type Message = Message;
+    const MAKE_TIMEOUT: Duration = Duration::from_millis(60);
+    const DELETE_TIMEOUT: Duration = Duration::from_millis(600);
+
+    fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
+        let step = if self.accounts == 0 {
+            Accounts
+        } else {
+            ReReadAccounts
+        };
+        self.accounts += 1;
+        let change = self.event(step, time, None)?;
+        failure(change)?;
+        let moved = matches!(change, Some(Change::AliasMoved));
+        Ok(vec![
+            Account {
+                id: "private-account-id".into(),
+                enabled: true,
+                addresses: vec![
+                    if moved {
+                        "other@example.net"
+                    } else {
+                        "From@EXAMPLE.net"
+                    }
+                    .into(),
+                    "private-mail-alias@example.net".into(),
+                    "Display <ineligible@example.net>".into(),
+                ],
+            },
+            Account {
+                id: "second-account-id".into(),
+                enabled: moved,
+                addresses: vec!["From@example.net".into()],
+            },
+        ])
+    }
+
+    fn default_sender(&mut self, time: &mut Window) -> Result<Option<String>, MailError> {
+        failure(self.event(DefaultSender, time, None)?)?;
+        Ok(self.fake.default.map(str::to_owned))
+    }
+
+    fn make(&mut self, time: &mut Window) -> Result<Message, MailError> {
+        failure(self.event(Make, time, None)?)?;
+        Ok(Message {
+            id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
+            data: super::ReadBack {
+                sender: String::new(),
+                to: Vec::new(),
+                cc_count: 0,
+                bcc_count: 0,
+                subject: String::new(),
+                content: String::new(),
+            },
+        })
+    }
+
+    fn set(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+        field: Set<'_>,
+    ) -> Result<(), MailError> {
+        let step = match field {
+            Set::Sender(value) => {
+                target.data.sender = value.into();
+                SetSender
+            }
+            Set::Subject(value) => {
+                target.data.subject = value.into();
+                SetSubject
+            }
+            Set::Content(value) => {
+                target.data.content = value.into();
+                SetContent
+            }
+            Set::Recipient(value) => {
+                target.data.to.push(value.into());
+                AddTo
+            }
+            Set::SignatureNone => Signature,
+        };
+        failure(self.event(step, time, Some(target.id))?)
+    }
+
+    fn read_back(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+    ) -> Result<super::ReadBack, MailError> {
+        let step = if self.passes == 0 {
+            ReadBack
+        } else {
+            FinalReadBack
+        };
+        self.passes += 1;
+        let change = self.event(step, time, Some(target.id))?;
+        failure(change)?;
+        let data = &target.data;
+        let mut read = super::ReadBack {
+            sender: data.sender.clone(),
+            to: data.to.clone(),
+            cc_count: 0,
+            bcc_count: 0,
+            subject: data.subject.clone(),
+            content: data.content.clone(),
+        };
+        match change {
+            Some(Change::Sender) => read.sender = "someone@example.net".into(),
+            Some(Change::AppendSignature) => read.content.push_str("\nSignature"),
+            Some(Change::ExtraTo) => read.to.push("extra@example.net".into()),
+            Some(Change::ReorderTo) => read.to.reverse(),
+            Some(Change::Cc) => read.cc_count = 1,
+            Some(Change::Bcc) => read.bcc_count = 1,
+            Some(Change::Newlines) => read.content = read.content.replace('\n', "\r"),
+            Some(Change::Subject) => read.subject.push('!'),
+            Some(Change::SenderDisplayName) => read.sender = "Name <From@EXAMPLE.NET>".into(),
+            _ => {}
+        }
+        Ok(read)
+    }
+
+    fn save(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+        issue: impl FnOnce(),
+    ) -> Result<(), MailError> {
+        if time.deadline <= Instant::now() || time.budget.is_zero() {
+            return Err(MailError::Expired);
+        }
+        let change = self.fake.hook.as_ref().and_then(|hook| hook(Save));
+        if matches!(change, Some(Change::Identity | Change::Build)) {
+            return failure(change);
+        }
+        issue();
+        self.fake
+            .events
+            .lock()
+            .unwrap()
+            .push((Save, Some(target.id)));
+        failure(change)
+    }
+
+    fn id(&mut self, time: &mut Window, target: &mut Message) -> Result<(), MailError> {
+        failure(self.event(Id, time, Some(target.id))?)
+    }
+
+    fn delete(&mut self, time: &mut Window, target: &mut Message) -> Result<(), MailError> {
+        failure(self.event(Delete, time, Some(target.id))?)
+    }
+}
