@@ -157,6 +157,10 @@ pub(super) struct State {
     generation: u64,
     /// The operation whose final rename may not be durable yet.
     pending: Option<WriteKey>,
+    /// A Unix confirmation can outlive its request. It cannot publish a view,
+    /// but no new replacement starts while that worker is still syncing.
+    #[cfg(unix)]
+    pub(super) confirming: Option<tokio::sync::watch::Receiver<()>>,
     /// A v3 checkpoint has been synced by this process after its own write.
     wrote_v3: bool,
 }
@@ -178,6 +182,18 @@ impl Drop for FinishViewRetry {
 }
 
 pub(super) type Guard = tokio::sync::OwnedMutexGuard<State>;
+
+pub(super) fn require_no_confirmation(_guard: &Guard) -> Result<(), ErrorBody> {
+    #[cfg(unix)]
+    if _guard
+        .confirming
+        .as_ref()
+        .is_some_and(|io| io.has_changed().is_ok())
+    {
+        return Err(unavailable("checkpoint confirmation is still running"));
+    }
+    Ok(())
+}
 
 pub(super) struct WriteKey {
     pub op: Op,

@@ -54,6 +54,7 @@ struct Payload {
 
 pub(crate) struct Participant {
     state: Arc<tokio::sync::Mutex<checkpoint::State>>,
+    destructive_checkpoint_io: tokio::sync::watch::Sender<bool>,
     data_home: Option<PathBuf>,
     path: Option<PathBuf>,
     requires_persistence: bool,
@@ -67,6 +68,8 @@ pub(crate) struct Participant {
     before_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_checkpoint_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub(crate) fn error(code: RefusalCode, message: impl Into<String>) -> ErrorBody {
@@ -119,6 +122,7 @@ impl Participant {
     pub(crate) fn in_memory() -> Self {
         Self {
             state: Arc::new(tokio::sync::Mutex::new(checkpoint::State::default())),
+            destructive_checkpoint_io: tokio::sync::watch::Sender::new(false),
             data_home: None,
             path: None,
             requires_persistence: false,
@@ -130,6 +134,8 @@ impl Participant {
             before_retry_read: Mutex::new(None),
             #[cfg(test)]
             after_retry_read: Mutex::new(None),
+            #[cfg(test)]
+            after_checkpoint_read: Mutex::new(None),
         }
     }
 
@@ -179,8 +185,9 @@ impl Participant {
     async fn execute(&self, marks: &Arc<PrivateContent>, request: Request) -> Outcome<Value> {
         let writes = WriteContext::capture();
         let op = request.op();
-        let guard = self.state.clone().lock_owned().await;
-        let (mut guard, mut document) = self.load(guard, marks, &writes, &request).await?;
+        let (mut guard, mut document) = writes
+            .until_stopped(self.load(marks, &writes, &request))
+            .await?;
         if op == Op::Describe {
             // Listing carried_import authorizes the driver to start transfers.
             // Do not list it until every driver understands the refusal codes.
@@ -238,6 +245,7 @@ impl Participant {
         if let Some(saved) = saved.filter(|saved| saved.request == canonical) {
             return Ok(saved.reply.clone());
         }
+        checkpoint::require_no_confirmation(&guard)?;
         // Activate must name exactly the carried streams its import read,
         // or none if import read the cut. The saved import request holds
         // them, so this holds across restarts.

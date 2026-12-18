@@ -69,10 +69,10 @@ rather than asking for access. Older callers that treat any reply with an
 `outcome` as private still handle the content safely.
 
 This answer is distinguishable on purpose, so the caller can retry instead of
-asking: it tells the caller that each session, including a linked child, passed
-every check except the one that needs the session owner to sync again after a
-restart, and that this sync was still missing at the deadline. It grants nothing and carries no flags. The answer is a
-snapshot of that moment; a later check can return any answer.
+asking: session verification was still waiting for an owner to sync at the
+deadline. It does not confirm that either session is live, that local routes
+agree on the agent's identity, or that a transfer of private flags has arrived.
+It grants nothing and carries no flags. A later check can return any answer.
 
 A malformed request gets a JSON `Response` such as:
 
@@ -86,6 +86,10 @@ for a nested field. The reasons are `missing_field`, `unknown_field`,
 `outcome`, a timeout and an undecodable response as private.
 
 ## What is checked
+
+These are checks for reading flags, not checks that a `session_unverified`
+reply has passed. An owner resync deadline ends verification before the service
+checks local route attribution, transfer state or flags.
 
 1. The supervisor must report each session live and unexpired under the exact
    owner, reference and number. A route with a matching reference is not proof.

@@ -1,4 +1,4 @@
-//! Write and recover checkpoint images while holding the owned checkpoint lock.
+//! Serialize checkpoint changes and validate reads before using them.
 
 use super::*;
 use crate::{private_content::ReplaceError, terminal_arbiter::AgentDataWrite};
@@ -13,61 +13,118 @@ pub(in crate::agent_data) enum Save {
     },
 }
 
+enum Saved {
+    Durable(Guard, Document),
+    #[cfg(unix)]
+    Renamed(Guard, Document, bool),
+}
+
 impl Participant {
+    async fn lock_checkpoint(&self, op: Op) -> Outcome<Guard> {
+        let lock = self.state.clone().lock_owned();
+        if matches!(op, Op::Describe | Op::Busy | Op::Diverged | Op::Status) {
+            return Ok(lock.await);
+        }
+        let mut io = self.destructive_checkpoint_io.subscribe();
+        tokio::select! {
+            biased;
+            guard = lock => Ok(guard),
+            _ = async { let _ = io.wait_for(|busy| *busy).await; } => {
+                Err(unavailable("checkpoint write is still running").into())
+            }
+        }
+    }
+
+    fn begin_destructive_io(&self) -> impl Drop + use<> {
+        struct Finish(tokio::sync::watch::Sender<bool>);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                self.0.send_replace(false);
+            }
+        }
+        self.destructive_checkpoint_io.send_replace(true);
+        Finish(self.destructive_checkpoint_io.clone())
+    }
+
     pub(in crate::agent_data) async fn load(
         &self,
-        mut guard: Guard,
         marks: &Arc<PrivateContent>,
         writes: &WriteContext,
         request: &Request,
     ) -> Outcome<(Guard, Document)> {
-        guard.generation += 1;
         let Some(path) = self.path.clone() else {
+            let mut guard = self.lock_checkpoint(request.op()).await?;
+            guard.generation += 1;
             let loaded = self.read_now(&guard.document);
-            marks.publish_activated(loaded.as_ref().ok().map(Document::activated_view));
+            let view = loaded.as_ref().ok().map(Document::activated_view);
+            writes.publish_read(|| marks.publish_activated(view))?;
             return Ok((guard, loaded?));
         };
-        let synced = Arc::clone(&self.directory_synced);
-        let marks = Arc::clone(marks);
-        let worker_writes = writes.clone();
-        let replay = guard.pending.as_ref().is_some_and(|key| {
-            key.op == request.op() && key.canonical == request.with_sorted_refs().params()
-        });
-        let cut = replay.then(|| {
-            request
-                .cut_id()
-                .expect("final write has a cut")
-                .as_str()
-                .to_owned()
-        });
-        tokio::task::spawn_blocking(move || {
-            let writes = &worker_writes;
-            if guard.pending.is_some() {
-                if replay {
-                    writes.authorize(AgentDataWrite::OutcomeBearing)?;
-                }
-                if let Err(error) = replacement::sync_checkpoint(&path) {
-                    return Err(if replay {
-                        writes.unknown_outcome()
-                    } else {
-                        unavailable(error.kind()).into()
-                    });
-                }
-            }
-            let loaded = read_synced(&path, &synced).and_then(|mut document| {
-                schema::convert_legacy_stages(&mut document)?;
-                Ok(document)
+        loop {
+            let guard = self.lock_checkpoint(request.op()).await?;
+            #[cfg(not(windows))]
+            let pending = guard.pending.is_some();
+            let replay = guard.pending.as_ref().is_some_and(|key| {
+                key.op == request.op() && key.canonical == request.with_sorted_refs().params()
             });
-            marks.publish_activated(loaded.as_ref().ok().map(Document::activated_view));
+            if replay {
+                writes.authorize(AgentDataWrite::OutcomeBearing)?;
+            }
+
+            // Windows must rewrite the survivor to establish durability. That
+            // is a mutation, unlike the read and Unix directory sync below.
+            #[cfg(windows)]
+            let guard = self.rewrite_if_needed(&path, guard, writes, replay).await?;
+            let generation = guard.generation;
+            drop(guard);
+
+            let path = path.clone();
+            #[cfg(not(windows))]
+            let synced = Arc::clone(&self.directory_synced);
+            #[cfg(test)]
+            let after_read = self.after_checkpoint_read.lock().unwrap().take();
+            let loaded = tokio::task::spawn_blocking(move || -> Result<Document, ErrorBody> {
+                #[cfg(not(windows))]
+                if pending {
+                    replacement::sync_checkpoint(&path)
+                        .map_err(|error| unavailable(error.kind()))?;
+                }
+                #[cfg(not(windows))]
+                let mut document = read_synced(&path, &synced)?;
+                #[cfg(windows)]
+                let mut document = read(&path)?;
+                schema::convert_legacy_stages(&mut document)?;
+                #[cfg(test)]
+                if let Some(hook) = after_read {
+                    hook();
+                }
+                Ok(document)
+            })
+            .await
+            .map_err(|error| writes.worker_failed(error))?;
+
+            let mut guard = self.lock_checkpoint(request.op()).await?;
+            // A read that overlapped another request cannot vouch for the
+            // current checkpoint, even if its own I/O eventually succeeded.
+            if guard.generation != generation {
+                if replay {
+                    writes.release_outcome();
+                }
+                continue;
+            }
+            guard.generation += 1;
+            let view = loaded.as_ref().ok().map(Document::activated_view);
+            writes.publish_read(|| marks.publish_activated(view))?;
             let document = match loaded {
                 Ok(document) => document,
                 Err(_) if replay => return Err(writes.unknown_outcome()),
                 Err(error) => return Err(error.into()),
             };
-            if let (Some(key), Some(cut)) = (guard.pending.take(), cut) {
+            if let Some(key) = guard.pending.take().filter(|_| replay) {
+                let cut = request.cut_id().expect("final write has a cut");
                 let saved = document
                     .cuts
-                    .get(&cut)
+                    .get(cut.as_str())
                     .and_then(|cut| cut.replies.get(key.op.method()));
                 if saved.is_none_or(|reply| reply.request != key.canonical) {
                     // The surviving image has no result for this request.
@@ -75,10 +132,42 @@ impl Participant {
                     writes.release_outcome();
                 }
             }
-            Ok((guard, document))
+            return Ok((guard, document));
+        }
+    }
+
+    #[cfg(windows)]
+    async fn rewrite_if_needed(
+        &self,
+        path: &Path,
+        guard: Guard,
+        writes: &WriteContext,
+        replay: bool,
+    ) -> Outcome<Guard> {
+        let startup = !self.directory_synced.load(Ordering::SeqCst);
+        if !startup && guard.pending.is_none() {
+            return Ok(guard);
+        }
+        let io = self.begin_destructive_io();
+        let path = path.to_owned();
+        let synced = Arc::clone(&self.directory_synced);
+        let result = tokio::task::spawn_blocking(move || {
+            let _io = io;
+            if startup {
+                sync_at_start(&path, &synced)?;
+            }
+            if guard.pending.is_some() {
+                replacement::sync_checkpoint(&path).map_err(|error| unavailable(error.kind()))?;
+            }
+            Ok::<_, ErrorBody>(guard)
         })
         .await
-        .map_err(|error| writes.worker_failed(error))?
+        .map_err(|error| writes.worker_failed(error))?;
+        match result {
+            Ok(guard) => Ok(guard),
+            Err(_) if replay => Err(writes.unknown_outcome()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(in crate::agent_data) async fn save(
@@ -91,10 +180,13 @@ impl Participant {
     ) -> Outcome<(Guard, Document)> {
         let path = self.path.clone();
         let home = self.data_home.clone();
-        let marks = Arc::clone(marks);
+        let worker_marks = Arc::clone(marks);
         let worker_writes = writes.clone();
-        tokio::task::spawn_blocking(move || {
+        let io = path.as_ref().map(|_| self.begin_destructive_io());
+        let saved = tokio::task::spawn_blocking(move || -> Outcome<Saved> {
+            let _io = io;
             let writes = &worker_writes;
+            let marks = &worker_marks;
             let bytes = admission::admit(&document, 0)?;
             let final_write = matches!(save, Save::Final { .. });
             let kind = if final_write {
@@ -114,7 +206,7 @@ impl Participant {
                     marks.publish_activated(Some(document.activated_view()));
                 }
                 guard.document = document.clone();
-                return Ok((guard, document));
+                return Ok(Saved::Durable(guard, document));
             };
             prepare_file(&path, home.as_deref(), &guard, &document, writes)?;
             match save {
@@ -139,19 +231,135 @@ impl Participant {
                     // Remember the authorized write before entering the
                     // filesystem, including if the blocking worker unwinds.
                     guard.pending = Some(key);
-                    let result =
-                        replace_final(&path, &bytes, &document, &marks, writes, previous_view);
-                    if !matches!(result, Err(Failure::Silent)) {
-                        guard.pending = None;
+                    let _close_on_unwind = CloseOnUnwind(marks);
+                    let mut closed = previous_view.is_some();
+                    if closed {
+                        marks.publish_activated(None);
                     }
-                    result?;
+                    let rename = replacement::rename(&path, &bytes);
+                    #[cfg(unix)]
+                    if rename.is_ok() {
+                        return Ok(Saved::Renamed(guard, document, closed));
+                    }
+                    let result = match rename {
+                        Ok(()) => replacement::confirm(&path).map_err(ReplaceError::AfterRename),
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(()) => {}
+                        Err(ReplaceError::BeforeRename(error)) => {
+                            if let Some(view) = previous_view {
+                                marks.publish_activated(Some(view));
+                            }
+                            guard.pending = None;
+                            writes.release_outcome();
+                            return Err(unavailable(error.kind()).into());
+                        }
+                        Err(ReplaceError::AfterRename(_)) => {
+                            if !closed {
+                                marks.publish_activated(None);
+                                closed = true;
+                            }
+                            let mut candidate_survived = false;
+                            if !writes.retry_sync(|| {
+                                candidate_survived = replacement::sync_replacement(&path, &bytes)?;
+                                Ok(())
+                            }) || !candidate_survived
+                            {
+                                return Err(writes.unknown_outcome());
+                            }
+                        }
+                    }
+                    publish_final(&path, &document, marks, closed);
+                    guard.pending = None;
                 }
             }
             guard.wrote_v3 |= document.is_version_3();
-            Ok((guard, document))
+            Ok(Saved::Durable(guard, document))
         })
         .await
-        .map_err(|error| writes.worker_failed(error))?
+        .map_err(|error| writes.worker_failed(error))??;
+        match saved {
+            Saved::Durable(guard, document) => Ok((guard, document)),
+            #[cfg(unix)]
+            Saved::Renamed(guard, document, closed) => {
+                self.confirm_renamed(guard, document, marks, writes, closed)
+                    .await
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn confirm_renamed(
+        &self,
+        mut guard: Guard,
+        document: Document,
+        marks: &Arc<PrivateContent>,
+        writes: &WriteContext,
+        mut closed: bool,
+    ) -> Outcome<(Guard, Document)> {
+        let path = self.path.as_ref().expect("renamed checkpoint has a path");
+        let (confirming, finished) = tokio::sync::watch::channel(());
+        guard.confirming = Some(finished);
+        let first = tokio::task::spawn_blocking({
+            let path = path.clone();
+            let running = confirming.clone();
+            move || {
+                let _running = running;
+                replacement::confirm(&path)
+            }
+        });
+        let first = writes
+            .until_stopped(async { first.await.map_err(|error| writes.worker_failed(error)) })
+            .await;
+        match first {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                marks.publish_activated(None);
+                closed = true;
+                let retry = tokio::task::spawn_blocking({
+                    let path = path.clone();
+                    let writes = writes.clone();
+                    move || {
+                        let _running = confirming;
+                        writes.retry_sync(|| replacement::sync_checkpoint(&path))
+                    }
+                });
+                if !writes
+                    .until_stopped(async {
+                        retry.await.map_err(|error| writes.worker_failed(error))
+                    })
+                    .await?
+                {
+                    return Err(writes.unknown_outcome());
+                }
+            }
+            Err(error) => {
+                marks.publish_activated(None);
+                return Err(error);
+            }
+        }
+
+        // Only the request holding the lock can publish. If it stopped during
+        // confirmation, the worker finishes without touching state and a later
+        // call has to sync and read the survivor for itself.
+        #[cfg(test)]
+        let (mut guard, document) = {
+            let path = path.clone();
+            let marks = Arc::clone(marks);
+            tokio::task::spawn_blocking(move || {
+                let _close_on_unwind = CloseOnUnwind(&marks);
+                publish_final(&path, &document, &marks, closed);
+                (guard, document)
+            })
+            .await
+            .map_err(|error| writes.worker_failed(error))?
+        };
+        #[cfg(not(test))]
+        publish_final(path, &document, marks, closed);
+        guard.pending = None;
+        guard.wrote_v3 |= document.is_version_3();
+        Ok((guard, document))
     }
 }
 
@@ -206,62 +414,24 @@ fn replace_intermediate(path: &Path, bytes: &[u8]) -> Result<(), ErrorBody> {
     })
 }
 
-fn replace_final(
-    path: &Path,
-    bytes: &[u8],
-    document: &Document,
-    marks: &PrivateContent,
-    writes: &WriteContext,
-    previous_view: Option<Activated>,
-) -> Outcome<()> {
-    // If a worker unwinds after rename, recovery must re-sync before queries
-    // can use the activated view again, even if the operation didn't change it.
-    struct CloseOnUnwind<'a>(&'a PrivateContent);
-    impl Drop for CloseOnUnwind<'_> {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                self.0.publish_activated(None);
-            }
+// An unwind after rename must leave queries closed until recovery syncs the survivor.
+struct CloseOnUnwind<'a>(&'a PrivateContent);
+impl Drop for CloseOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.publish_activated(None);
         }
     }
-    let _close_on_unwind = CloseOnUnwind(marks);
-    let mut closed = previous_view.is_some();
-    if closed {
-        marks.publish_activated(None);
-    }
-    match replacement::replace(path, bytes) {
-        Ok(()) => {}
-        Err(ReplaceError::BeforeRename(error)) => {
-            if let Some(view) = previous_view {
-                marks.publish_activated(Some(view));
-            }
-            writes.release_outcome();
-            return Err(unavailable(error.kind()).into());
-        }
-        Err(ReplaceError::AfterRename(_)) => {
-            if !closed {
-                marks.publish_activated(None);
-                closed = true;
-            }
-            let mut candidate_survived = false;
-            if !writes.retry_sync(|| {
-                candidate_survived = replacement::sync_replacement(path, bytes)?;
-                Ok(())
-            }) || !candidate_survived
-            {
-                return Err(writes.unknown_outcome());
-            }
-        }
-    }
+}
+
+fn publish_final(_path: &Path, document: &Document, marks: &PrivateContent, closed: bool) {
     #[cfg(test)]
-    replacement::faults::run(path, replacement::faults::Point::BeforePublication)
+    replacement::faults::run(_path, replacement::faults::Point::BeforePublication)
         .expect("publication observation cannot fail");
     if closed {
         marks.publish_activated(Some(document.activated_view()));
     }
     #[cfg(test)]
-    replacement::faults::run(path, replacement::faults::Point::AfterPublication)
+    replacement::faults::run(_path, replacement::faults::Point::AfterPublication)
         .expect("publication observation cannot fail");
-    // Outcome authorization remains held until reply selection.
-    Ok(())
 }

@@ -1801,6 +1801,17 @@ impl TerminalArbiter {
         ))
     }
 
+    /// Publish an in-memory view only if terminal selection did not win.
+    /// The callback must not perform I/O or call back into the arbiter.
+    pub(crate) fn publish_agent_data_read(&self, publish: impl FnOnce()) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.decided() {
+            return false;
+        }
+        publish();
+        true
+    }
+
     fn choose(&self, choice: TerminalChoice) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.decided() {

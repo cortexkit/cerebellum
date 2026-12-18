@@ -41,6 +41,34 @@ impl WriteContext {
         }
     }
 
+    /// Dropping the wait does not stop blocking I/O. Use this only when
+    /// the detached worker can safely finish without the waiting request.
+    pub(super) async fn until_stopped<T>(
+        &self,
+        work: impl std::future::Future<Output = Outcome<T>>,
+    ) -> Outcome<T> {
+        if let Some(terminal) = &self.terminal {
+            tokio::select! {
+                biased;
+                _ = terminal.watch_reply() => Err(Failure::Silent),
+                result = work => result,
+            }
+        } else {
+            work.await
+        }
+    }
+
+    pub(super) fn publish_read(&self, publish: impl FnOnce()) -> Outcome<()> {
+        if let Some(terminal) = &self.terminal {
+            if !terminal.publish_agent_data_read(publish) {
+                return Err(Failure::Silent);
+            }
+        } else {
+            publish();
+        }
+        Ok(())
+    }
+
     pub(super) fn authorize(&self, kind: AgentDataWrite) -> Outcome<()> {
         if self
             .terminal

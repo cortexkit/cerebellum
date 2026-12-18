@@ -6,14 +6,23 @@ use std::{io, path::Path};
 /// Replace the checkpoint with bytes already checked by size admission.
 /// The caller owns the checkpoint lock and has authorized this replacement.
 pub(in crate::agent_data) fn replace(path: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
+    rename(path, bytes)?;
+    confirm(path).map_err(ReplaceError::AfterRename)
+}
+
+/// Install the already-synced candidate. On Windows the move is write-through;
+/// on Unix the caller must still sync the parent before trusting the entry.
+pub(super) fn rename(path: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
     directory(path).map_err(ReplaceError::BeforeRename)?;
     #[cfg(test)]
     faults::run(path, faults::Point::BeforeReplace).map_err(ReplaceError::BeforeRename)?;
-    replace_atomically(path, bytes, |_| {
-        #[cfg(test)]
-        faults::run(path, faults::Point::AfterRename)?;
-        confirm_replacement(path)
-    })
+    replace_atomically(path, bytes, |_| Ok(()))
+}
+
+pub(super) fn confirm(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    faults::run(path, faults::Point::AfterRename)?;
+    confirm_replacement(path)
 }
 
 fn directory(path: &Path) -> io::Result<&Path> {

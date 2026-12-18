@@ -1,5 +1,165 @@
 use super::*;
 
+async fn staged_activation() -> (Scratch, Arc<FakeDoor>, Planes) {
+    let door = Arc::new(FakeDoor::default());
+    let source = planes(&door);
+    source
+        .private_content
+        .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
+        .await;
+    let prepared = call(&source, Op::Prepare.method(), params()).await;
+    seal(&door, CUT, &prepared);
+    let home = Scratch::new();
+    let receiver = durable_planes(&home, &door);
+    call(&receiver, Op::Import.method(), params()).await;
+    (home, door, receiver)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_image_read_does_not_block_activation_or_publish_its_old_view() {
+    let (_home, _door, receiver) = staged_activation().await;
+    let mut route = Route::new(receiver).await;
+    let (mut reading, hold) = pause();
+    let (finished, read_finished) = oneshot::channel();
+    *route
+        .planes
+        .agent_data
+        .after_checkpoint_read
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        hold();
+        finished.send(()).unwrap();
+    }));
+    let stalled = route.start(1, Op::Status, params()).await;
+    reading.wait().await;
+    Stop::Deadline.trigger(&route, &stalled, 1).await;
+    assert_eq!(
+        route.body(1, FrameType::Response).await,
+        Stop::Deadline.reply()
+    );
+
+    let activation = route.start(2, Op::Activate, params()).await;
+    assert_eq!(
+        route.body(2, FrameType::Response).await,
+        json!({"result":{}})
+    );
+    assert!(Instant::now() < activation.deadline);
+    route.status(3, "activated").await;
+    reading.resume();
+    read_finished.await.unwrap();
+    route.ping(4).await;
+    assert_eq!(
+        answer_for(&route.planes, AGENT)["sources"],
+        json!(["desktop_app"])
+    );
+    route.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_stalled_post_rename_sync_allows_durable_replay_and_status_before_it_finishes() {
+    let (_home, _door, receiver) = staged_activation().await;
+    let mut route = Route::new(receiver).await;
+    let path = path(&route);
+    let (mut syncing, _hook, points) = at_point(&path, Point::Sync, 1);
+    let stalled = route.start(1, Op::Activate, params()).await;
+    syncing.wait().await;
+    let renamed = fs::read(&path).unwrap();
+    assert_eq!(image(&path)["cuts"][CUT]["step"], "activated");
+    assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
+    Stop::Deadline.trigger(&route, &stalled, 1).await;
+    assert_silent(&route, &stalled).await;
+
+    let replay = route.start(2, Op::Activate, params()).await;
+    assert_eq!(
+        route.body(2, FrameType::Response).await,
+        json!({"result":{}})
+    );
+    assert!(Instant::now() < replay.deadline);
+    let status = route.start(3, Op::Status, params()).await;
+    assert_eq!(
+        route.body(3, FrameType::Response).await,
+        json!({"result":{"step":"activated"}})
+    );
+    assert!(Instant::now() < status.deadline);
+    assert_eq!(
+        answer_for(&route.planes, AGENT)["sources"],
+        json!(["desktop_app"])
+    );
+
+    let mut other = params();
+    other["cutId"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let mutation = route.start(4, Op::Abort, other).await;
+    assert_eq!(route.body(4, FrameType::Error).await["code"], "unavailable");
+    assert!(Instant::now() < mutation.deadline);
+    assert_eq!(fs::read(&path).unwrap(), renamed);
+    assert_eq!(
+        *points.lock().unwrap(),
+        vec![
+            Point::BeforeFinalAuthorization,
+            Point::BeforeReplace,
+            Point::AfterRename,
+            Point::Sync,
+            Point::Sync
+        ]
+    );
+
+    let mut confirmation = route
+        .planes
+        .agent_data
+        .state
+        .lock()
+        .await
+        .confirming
+        .clone()
+        .unwrap();
+    syncing.resume();
+    assert!(confirmation.changed().await.is_err());
+    route.status(5, "activated").await;
+    assert_eq!(fs::read(&path).unwrap(), renamed);
+    assert_eq!(
+        answer_for(&route.planes, AGENT)["sources"],
+        json!(["desktop_app"])
+    );
+    route.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_replacement_refuses_a_second_mutation_until_the_first_finishes() {
+    let (_home, _door, receiver) = staged_activation().await;
+    let mut route = Route::new(receiver).await;
+    let path = path(&route);
+    let staged = fs::read(&path).unwrap();
+    let (mut replacing, _hook, points) = at_point(&path, Point::BeforeReplace, 1);
+    let stalled = route.start(1, Op::Activate, params()).await;
+    replacing.wait().await;
+    Stop::Deadline.trigger(&route, &stalled, 1).await;
+    assert_silent(&route, &stalled).await;
+
+    let attempt = route.start(2, Op::Activate, params()).await;
+    assert_eq!(route.body(2, FrameType::Error).await["code"], "unavailable");
+    assert!(Instant::now() < attempt.deadline);
+    assert_eq!(fs::read(&path).unwrap(), staged);
+    assert_eq!(
+        *points.lock().unwrap(),
+        vec![Point::BeforeFinalAuthorization, Point::BeforeReplace]
+    );
+    assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
+
+    replacing.resume();
+    route.status(3, "activated").await;
+    route.start(4, Op::Activate, params()).await;
+    assert_eq!(
+        route.body(4, FrameType::Response).await,
+        json!({"result":{}})
+    );
+    assert_eq!(
+        answer_for(&route.planes, AGENT)["sources"],
+        json!(["desktop_app"])
+    );
+    route.finish().await;
+}
+
 #[cfg(windows)]
 #[tokio::test(start_paused = true)]
 async fn windows_uncertain_activation_stays_closed_until_replay_rewrites_the_survivor() {
