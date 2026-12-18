@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+# Hosted Windows runners have failed this script with a bare exit status and no
+# message, so name the failing line, status and command on the way out.
+trap 'printf "test-release-msys-env: line %s: exit %s: %s\n" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 
 [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]] || { echo 'run with Windows Git Bash' >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)

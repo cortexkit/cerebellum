@@ -724,7 +724,9 @@ async fn failed_applied_write_retries_without_another_ack() {
         let ready = ready.clone();
         async move { run(&install, &ready, "2").await }
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // The bound only stops a hang. Reaching the commit does real file I/O, and a
+    // hosted Windows runner under the parallel suite has taken over 2 s.
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !install.committing.load(Acquire) || !applied_path.is_dir() {
             tokio::task::yield_now().await;
         }
