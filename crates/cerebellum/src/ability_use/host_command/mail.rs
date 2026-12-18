@@ -1,7 +1,7 @@
 //! Message construction, verification and delete-only cleanup for one Mail invocation.
 
 mod authority;
-#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+#[cfg(any(all(feature = "desk-probe", target_os = "macos"), all(test, unix)))]
 pub mod desk;
 #[cfg(target_os = "macos")]
 mod native;

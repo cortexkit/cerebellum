@@ -1,19 +1,25 @@
 //! Feature-gated, attended Mail check. No daemon services or journals are opened.
 
 use std::{
-    env,
     ffi::{OsStr, OsString},
-    fs,
-    io::{self, Write},
+    fs, io,
     os::unix::{fs::MetadataExt, fs::OpenOptionsExt},
     path::{Component, Path, PathBuf},
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use cerebellum_ability::app_command::{address_parts, decode, AppCommand, CommandArgs};
+use cerebellum_ability::app_command::address_parts;
 
+#[cfg(not(test))]
 use super::{native::Native, *};
+#[cfg(not(test))]
+use cerebellum_ability::app_command::{decode, AppCommand, CommandArgs};
+#[cfg(not(test))]
+use std::{env, io::Write};
+
+#[cfg(test)]
+use self::tests::{draft_probe, env, owner, scratch_root, send_probe};
 
 const ROOT: &str = "/tmp/cereb-desk";
 
@@ -96,11 +102,21 @@ pub fn run() -> ExitCode {
         env::var_os("CK_DESK_PROBE_APPROVED"),
         env::var_os("XDG_DATA_HOME"),
         env::args_os().skip(1),
-        Path::new(ROOT),
-        |_, meta| meta.uid(),
+        &scratch_root(Path::new(ROOT)),
+        owner,
         draft_probe,
         send_probe,
     )
+}
+
+#[cfg(not(test))]
+fn scratch_root(root: &Path) -> PathBuf {
+    root.to_path_buf()
+}
+
+#[cfg(not(test))]
+fn owner(_: &Path, meta: &fs::Metadata) -> u32 {
+    meta.uid()
 }
 
 fn run_with<T>(
@@ -133,6 +149,7 @@ fn run_with<T>(
     }
 }
 
+#[cfg(not(test))]
 fn draft_probe(args: &Args, log: &mut fs::File) -> io::Result<Option<(Native, Sender)>> {
     let mut adapter = Native::default();
     let mut budget = Budget {
@@ -211,6 +228,7 @@ fn draft_probe(args: &Args, log: &mut fs::File) -> io::Result<Option<(Native, Se
     Ok(Some((adapter, sender)))
 }
 
+#[cfg(not(test))]
 fn send_probe(
     (adapter, sender): (Native, Sender),
     recipient: String,
@@ -229,12 +247,14 @@ fn send_probe(
 }
 
 #[derive(Clone, Copy)]
+#[cfg(not(test))]
 enum Effect {
     ReadBack,
     Save,
     Send,
 }
 
+#[cfg(not(test))]
 fn sample(
     adapter: Native,
     sender: &Sender,
@@ -287,6 +307,7 @@ fn sample(
     Ok((work.adapter, passed))
 }
 
+#[cfg(not(test))]
 fn issue(
     work: &mut Work<Native>,
     sender: &Sender,
@@ -333,6 +354,7 @@ fn issue(
     }
 }
 
+#[cfg(not(test))]
 fn refused(log: &mut impl Write, name: &str, error: Refusal) -> io::Result<bool> {
     writeln!(
         log,
@@ -348,16 +370,75 @@ fn refused(log: &mut impl Write, name: &str, error: Refusal) -> io::Result<bool>
 mod tests {
     use super::*;
     use std::{
-        cell::Cell,
+        cell::RefCell,
         os::unix::fs::{symlink, DirBuilderExt, PermissionsExt},
     };
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Draft(String),
+        Send(String, String),
+    }
+
+    struct Invocation {
+        approval: Option<OsString>,
+        home: Option<OsString>,
+        args: Vec<OsString>,
+        root: PathBuf,
+        foreign: PathBuf,
+        calls: Vec<Call>,
+    }
+
+    // The test can call run() without changing the process environment or reaching Mail.
+    thread_local! {
+        static INVOCATION: RefCell<Option<Invocation>> = const { RefCell::new(None) };
+    }
+
+    fn with_invocation<T>(f: impl FnOnce(&mut Invocation) -> T) -> T {
+        INVOCATION.with_borrow_mut(|slot| f(slot.as_mut().expect("desk test invocation")))
+    }
+
+    pub(super) mod env {
+        use super::{with_invocation, OsString};
+
+        pub(in super::super) fn var_os(key: &str) -> Option<OsString> {
+            with_invocation(|input| match key {
+                "CK_DESK_PROBE_APPROVED" => input.approval.clone(),
+                "XDG_DATA_HOME" => input.home.clone(),
+                _ => panic!("unexpected environment lookup: {key}"),
+            })
+        }
+
+        pub(in super::super) fn args_os() -> impl Iterator<Item = OsString> {
+            with_invocation(|input| std::mem::take(&mut input.args).into_iter())
+        }
+    }
+
+    pub(super) fn scratch_root(root: &Path) -> PathBuf {
+        assert_eq!(root, Path::new("/tmp/cereb-desk"));
+        with_invocation(|input| input.root.clone())
+    }
+
+    pub(super) fn owner(path: &Path, meta: &fs::Metadata) -> u32 {
+        with_invocation(|input| meta.uid() ^ u32::from(path == input.foreign))
+    }
+
+    pub(super) fn draft_probe(args: &Args, _: &mut fs::File) -> io::Result<Option<String>> {
+        with_invocation(|input| input.calls.push(Call::Draft(args.from.clone())));
+        Ok(Some(args.from.clone()))
+    }
+
+    pub(super) fn send_probe(from: String, to: String, _: &mut fs::File) -> io::Result<bool> {
+        with_invocation(|input| input.calls.push(Call::Send(from, to)));
+        Ok(true)
+    }
 
     fn mkdir(path: &Path, mode: u32) {
         fs::DirBuilder::new().mode(mode).create(path).unwrap();
     }
 
     #[test]
-    fn approval_private_scratch_and_explicit_recipient_gate_the_probe() {
+    fn run_uses_approval_private_scratch_and_an_explicit_recipient() {
         let temp = cortexkit_test_support::ScratchDir::new("mail-desk-gates");
         let root = temp.join("cereb-desk");
         let scratch = root.join("private");
@@ -371,11 +452,25 @@ mod tests {
         mkdir(&public, 0o700);
         fs::set_permissions(&public, fs::Permissions::from_mode(0o755)).unwrap();
         symlink(&scratch, &link).unwrap();
-        // Only the leaf reports a different owner. No chown or privileged test user is needed.
-        let owner =
-            |path: &Path, meta: &fs::Metadata| meta.uid() ^ u32::from(path == foreign.as_path());
         let from = ["--from", "from@example.net"];
         let explicit = [from[0], from[1], "--send-to", "probe@example.invalid"];
+        let invoke = |approval: Option<&str>, home: Option<&PathBuf>, args: &[&str]| {
+            assert!(INVOCATION
+                .replace(Some(Invocation {
+                    approval: approval.map(OsString::from),
+                    home: home.map(|path| path.as_os_str().to_owned()),
+                    args: std::iter::once("mail_desk_check")
+                        .chain(args.iter().copied())
+                        .map(OsString::from)
+                        .collect(),
+                    root: root.clone(),
+                    foreign: foreign.clone(),
+                    calls: Vec::new(),
+                }))
+                .is_none());
+            let code = run();
+            (code, INVOCATION.take().unwrap().calls)
+        };
         for (case, approval, home) in [
             ("missing approval", None, Some(&scratch)),
             ("wrong approval", Some("0"), Some(&scratch)),
@@ -386,59 +481,26 @@ mod tests {
             ("foreign owner", Some("1"), Some(&foreign)),
             ("non-private mode", Some("1"), Some(&public)),
         ] {
-            assert_eq!(
-                run_with::<()>(
-                    approval.map(OsString::from),
-                    home.map(|path| path.as_os_str().to_owned()),
-                    explicit.map(OsString::from),
-                    &root,
-                    owner,
-                    |_, _| panic!("{case} reached the draft probe"),
-                    |_, _, _| panic!("{case} reached the send probe"),
-                ),
-                ExitCode::from(2),
-                "{case}",
+            let (code, calls) = invoke(approval, home, &explicit);
+            assert!(
+                calls.is_empty(),
+                "{case} reached a Mail callback: {calls:?}"
             );
+            assert_eq!(code, ExitCode::from(2), "{case}");
         }
 
-        let visits = Cell::new(0);
-        let draft = |args: &Args, _: &mut fs::File| {
-            assert_eq!(args.from, from[1]);
-            visits.set(visits.get() + 1);
-            Ok(Some(()))
-        };
-        assert_eq!(
-            run_with(
-                Some("1".into()),
-                Some(scratch.clone().into_os_string()),
-                from.map(OsString::from),
-                &root,
-                owner,
-                draft,
-                |(), _, _| { panic!("the draft-only rehearsal must not send") }
-            ),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(visits.get(), 1);
+        let (code, calls) = invoke(Some("1"), Some(&scratch), &from);
+        assert_eq!(code, ExitCode::SUCCESS, "draft-only rehearsal");
+        assert_eq!(calls, [Call::Draft(from[1].into())]);
 
-        let sent = Cell::new(false);
+        let (code, calls) = invoke(Some("1"), Some(&scratch), &explicit);
+        assert_eq!(code, ExitCode::SUCCESS, "explicit send rehearsal");
         assert_eq!(
-            run_with(
-                Some("1".into()),
-                Some(scratch.into_os_string()),
-                explicit.map(OsString::from),
-                &root,
-                owner,
-                draft,
-                |(), recipient, _| {
-                    assert_eq!(recipient, explicit[3]);
-                    sent.set(true);
-                    Ok(true)
-                }
-            ),
-            ExitCode::SUCCESS
+            calls,
+            [
+                Call::Draft(from[1].into()),
+                Call::Send(from[1].into(), explicit[3].into()),
+            ],
         );
-        assert_eq!(visits.get(), 2);
-        assert!(sent.get());
     }
 }
