@@ -59,11 +59,13 @@ extern "system" {
 ///
 /// This is the clock behind `std::time::Instant` on Windows (the standard
 /// library documents `QueryPerformanceCounter` as its source there), so a
-/// tick can be placed on the same timeline as an `Instant`. Microsoft
-/// documents it as monotonic and consistent across processors ("Acquiring
-/// high-resolution time stamps"). It costs one user-mode counter read, while
-/// the message time from `GetMessageTime` is a `GetTickCount` value with
-/// 10-16 ms steps that wraps every 49.7 days.
+/// tick can be placed on the same timeline as an `Instant`. Microsoft's
+/// "Acquiring high-resolution time stamps" answers "Is the performance
+/// counter monotonic (non-decreasing)?" with "Yes. QPC does not go
+/// backward.", with one frequency fixed at boot for every processor. Where
+/// the processor's timestamp counter backs it, a read needs no kernel
+/// transition. The message time from `GetMessageTime` is instead a
+/// `GetTickCount` value with 10-16 ms steps that wraps every 49.7 days.
 pub fn performance_counter() -> u64 {
     let mut count = 0;
     // SAFETY: The pointer refers to one writable i64. The call cannot fail on

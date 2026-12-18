@@ -63,8 +63,12 @@ pub(super) fn coverage_generation(
 /// earlier than the packet's true `Instant`: the gap between the two reads
 /// and the rounded-down tick difference both push it later. A later echo
 /// claims less coverage, and a later input is more likely to count as seen,
-/// so both errors are on the safe side. A tick from the future, or an unknown
-/// frequency, gives no time at all.
+/// so both errors are on the safe side.
+///
+/// Microsoft documents that counter readings taken on different threads
+/// can be out of order by one tick, so a tick slightly ahead of `now_tick`
+/// is placed at `now` rather than dropped. Dropping it could hide input.
+/// Only an unknown frequency gives no time at all.
 pub(super) fn instant_at(
     tick: u64,
     now_tick: u64,
@@ -74,15 +78,16 @@ pub(super) fn instant_at(
     if frequency == 0 {
         return None;
     }
-    let behind = now_tick.checked_sub(tick)?;
+    let behind = now_tick.saturating_sub(tick);
     let nanos = u128::from(behind) * 1_000_000_000 / u128::from(frequency);
     now.checked_sub(Duration::from_nanos(u64::try_from(nanos).ok()?))
 }
 
 /// An echo counts only if the sink received it after the heartbeat was
-/// posted and no later than the moment it was read.
-pub(super) fn echo_in_window(echo_tick: u64, posted_tick: u64, now_tick: u64) -> bool {
-    posted_tick <= echo_tick && echo_tick <= now_tick
+/// posted. Markers are never reused, so this is a second, independent check
+/// that the echo answers this post.
+pub(super) fn echo_after_post(echo_tick: u64, posted_tick: u64) -> bool {
+    posted_tick <= echo_tick
 }
 
 /// Combine one heartbeat attempt with the coverage so far.
@@ -151,16 +156,16 @@ mod tests {
             instant_at(9, 10, clock.at(10), 3),
             Some(clock.at(10) - Duration::from_nanos(333_333_333))
         );
-        assert_eq!(clock.read(Clock::tick(11), 10), None);
+        // A tick one step ahead of the reader's own reading is still input.
+        assert_eq!(clock.read(Clock::tick(10) + 1, 10), Some(clock.at(10)));
         assert_eq!(instant_at(1, 2, clock.at(1), 0), None);
     }
 
     #[test]
-    fn windows_echo_must_follow_its_post_and_precede_the_read() {
-        assert!(echo_in_window(10, 10, 10));
-        assert!(echo_in_window(12, 10, 20));
-        assert!(!echo_in_window(9, 10, 20));
-        assert!(!echo_in_window(21, 10, 20));
+    fn windows_echo_must_follow_its_post() {
+        assert!(echo_after_post(10, 10));
+        assert!(echo_after_post(12, 10));
+        assert!(!echo_after_post(9, 10));
     }
 
     #[test]

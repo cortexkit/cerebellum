@@ -2,7 +2,7 @@
 
 use super::super::windows_input_coverage::Coverage;
 use super::person_input_reading::{
-    coverage_generation, echo_in_window, instant_at, read_coverage, GapCounters,
+    coverage_generation, echo_after_post, instant_at, read_coverage, GapCounters,
 };
 use cerebellum_windows::{
     current_process_token_facts, performance_counter, performance_frequency, post_input,
@@ -182,11 +182,10 @@ impl PersonInputWatch {
                 return None;
             }
             if let Some(tick) = self.pump.echo_tick(marker) {
-                let now_tick = performance_counter();
-                if !echo_in_window(tick, posted, now_tick) {
+                if !echo_after_post(tick, posted) {
                     return None;
                 }
-                let echo = instant_at(tick, now_tick, Instant::now(), self.frequency)?;
+                let echo = self.instant(tick)?;
                 return foreground_on_default().then_some(echo);
             }
             std::thread::sleep(Duration::from_millis(1));
