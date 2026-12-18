@@ -322,6 +322,15 @@ export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approv
 # back to SUBC.
 export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@d2f93228"
 
+# The Fonso's own browser on Windows: launch, custody, profiles, the Automatic
+# browser mode and the final image check before resume. Minted by SUBC
+# (.cortexkit/internal-docs/audits/windows-agent-browser-review-key-425dbb9cd.md),
+# with Ufuk's acceptance of the same-user tampering limit. The build commit
+# must have 425dbb9cd as an ancestor, and any later change to those paths goes
+# back to SUBC. The full release script must pass a hosted rehearsal before the
+# first release that binds it.
+export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-review/v1@425dbb9cd"
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but
