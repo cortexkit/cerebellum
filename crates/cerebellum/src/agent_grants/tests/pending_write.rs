@@ -256,9 +256,8 @@ fn startup_must_recover_before_serving_the_first_lookup() {
 }
 
 fn assert_marker_remedy(detail: &str) {
-    let remedy = "Recovery is required for agent-grants.json.pending. Grants stay unavailable; \
-        a restart retries recovery; to resolve it by hand, restore a copy of the grant store \
-        taken after the last confirmed write, or keep the store as it is and ask for help.";
+    let remedy = "Restart to retry recovery of agent-grants.json.pending. If grants are still \
+        unavailable after restart, keep the grant store and its marker as they are and ask for help.";
     assert!(detail.contains(remedy), "{detail}");
 }
 

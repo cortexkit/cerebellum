@@ -50,10 +50,9 @@ use website_lease::WebsiteLeases;
 
 pub const AGENT_GRANT_STORE_FILE: &str = "agent-grants.json";
 pub const AGENT_GRANT_STORE_FORMAT: DurableFormat = DurableFormat::new("agent-grants", 1);
-pub(crate) const PENDING_GRANT_RECOVERY_REMEDY: &str = "Recovery is required for \
-    agent-grants.json.pending. Grants stay unavailable; a restart retries recovery; to resolve \
-    it by hand, restore a copy of the grant store taken after the last confirmed write, or keep \
-    the store as it is and ask for help.";
+pub(crate) const PENDING_GRANT_RECOVERY_REMEDY: &str = "Restart to retry recovery of \
+    agent-grants.json.pending. If grants are still unavailable after restart, keep the grant \
+    store and its marker as they are and ask for help.";
 
 // Store setting provenance in the existing optional reference so that v1
 // readers using deny_unknown_fields can still read the row after a rollback.

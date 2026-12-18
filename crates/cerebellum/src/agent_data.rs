@@ -107,7 +107,7 @@ impl Participant {
             // Backups look for this directory even before an agent move writes a checkpoint.
             // Leave existing permissions alone; checkpoint writes still report storage errors.
             if !directory.is_dir() {
-                let _ = cerebellum_core::private_fs::create_dir_all(&directory);
+                let _ = cerebellum_core::private_fs::create_dir_all_durable(&directory);
             }
             directory.join("cuts.json")
         });

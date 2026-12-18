@@ -227,7 +227,7 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     let written = (|| -> io::Result<()> {
-        cerebellum_core::private_fs::create_dir_all(directory)?;
+        cerebellum_core::private_fs::create_dir_all_durable(directory)?;
         let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
