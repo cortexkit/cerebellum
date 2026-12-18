@@ -32,6 +32,7 @@ use tokio::{
 use crate::{call_context::CALL_DEADLINE, AcceptedBindFacts, ModuleError, Planes, RouteSurface};
 
 pub(crate) const CAPABILITY: &str = "ck-catalog-consumer-ability/v1";
+pub(crate) const REPLACES_CAPABILITY: &str = "ck-catalog-consumer-check-replaces/v1";
 pub(crate) const SERVICE: &str = "catalog-consumer";
 const CHECK: &str = "catalog_consumer.check";
 const PREFETCH: &str = "catalog_consumer.prefetch";
@@ -202,14 +203,7 @@ async fn dispatch(
     let envelope: Envelope = serde_json::from_slice(body)
         .map_err(|_| ErrorBody::new("invalid_request", "invalid catalog consumer envelope"))?;
     match envelope.method.as_str() {
-        CHECK => {
-            check::check(
-                envelope.params,
-                consumer.map(|c| c.opener.as_ref()),
-                deadline,
-            )
-            .await
-        }
+        CHECK => check::check(envelope.params, consumer, deadline).await,
         PREFETCH => prefetch::prefetch(envelope.params, consumer, deadline).await,
         _ => Err(ErrorBody::new(
             "method_not_found",
