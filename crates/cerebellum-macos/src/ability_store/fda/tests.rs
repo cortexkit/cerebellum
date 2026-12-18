@@ -350,6 +350,11 @@ fn readers_never_make_a_writer_without_a_busy_handler_fail_a_commit() {
 
 #[test]
 fn shared_writer_probe_does_not_block_a_native_writer() {
+    // SQLite asks for the writer byte shared when its two header copies
+    // differ. Making the first private copy disagree drives it there on the
+    // first read, and a writer with no busy handler then begins a write from
+    // inside that request. Had the reader taken the real shared lock, the
+    // write would fail with "database is locked".
     let fixture = Fixture::new();
     let path = fixture.file("");
     let _keep_wal_open = Writer::wal(&path);
@@ -358,8 +363,9 @@ fn shared_writer_probe_does_not_block_a_native_writer() {
     let test = SqliteOpenTest {
         mismatch_first_shm_headers: Cell::new(true),
         at_shm_writer_probe: RefCell::new(Some(Box::new(move || {
-            // Wait for the child inside the probe, so its write must finish
-            // before the reader can return from SQLite's lock request.
+            // Waiting for the writer process here keeps its whole write
+            // inside the reader's lock request. A failure is recorded rather
+            // than panicking inside SQLite.
             *result.borrow_mut() = Some(
                 Writer::command(&path)
                     .arg(

@@ -60,6 +60,11 @@ pub(super) struct Context {
     /// Called after each successful SHM read with its offset and length.
     #[cfg(test)]
     after_shm_read: RefCell<Option<ShmReadHook>>,
+    /// Set while the reader refreshes its copies inside SQLite's shared
+    /// writer-lock request, so the test hook for that request runs in the
+    /// middle of the refresh.
+    #[cfg(test)]
+    in_writer_probe: Cell<bool>,
 }
 
 impl Context {
@@ -161,6 +166,8 @@ impl Registration {
             read_lock_held: Cell::new(false),
             #[cfg(test)]
             after_shm_read: RefCell::new(None),
+            #[cfg(test)]
+            in_writer_probe: Cell::new(false),
             #[cfg(any(test, feature = "test-support"))]
             test,
         })));
@@ -850,6 +857,12 @@ fn read_shm(state: &Context, offset: u64, bytes: &mut [u8]) -> Result<(), c_int>
     if let Some(hook) = state.after_shm_read.borrow_mut().as_mut() {
         hook(offset, bytes.len());
     }
+    #[cfg(test)]
+    if state.in_writer_probe.get() {
+        if let Some(hook) = state.test.at_shm_writer_probe.take() {
+            hook();
+        }
+    }
     Ok(())
 }
 
@@ -906,10 +919,11 @@ unsafe extern "C" fn shm_lock(
             && flags == ffi::SQLITE_SHM_LOCK | ffi::SQLITE_SHM_SHARED
         {
             #[cfg(test)]
-            if let Some(hook) = state.test.at_shm_writer_probe.take() {
-                hook();
-            }
-            if let Err(code) = refresh_regions(file, HeaderOrder::Last) {
+            state.in_writer_probe.set(true);
+            let refreshed = refresh_regions(file, HeaderOrder::Last);
+            #[cfg(test)]
+            state.in_writer_probe.set(false);
+            if let Err(code) = refreshed {
                 return code;
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -1068,6 +1082,7 @@ mod tests {
             at_shm_barrier: RefCell::new(None),
             read_lock_held: Cell::new(false),
             after_shm_read: RefCell::new(None),
+            in_writer_probe: Cell::new(false),
         }
     }
 
