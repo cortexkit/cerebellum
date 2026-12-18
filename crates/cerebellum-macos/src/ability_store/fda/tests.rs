@@ -207,6 +207,231 @@ fn wal_reader_sees_committed_rows_and_does_not_change_live_files() {
 }
 
 #[test]
+fn closing_readers_releases_every_store_descriptor() {
+    // Count only descriptors on this fixture's files, so files that other
+    // tests open in this process do not change the count.
+    fn store_descriptors(fixture: &Fixture) -> usize {
+        let identities: Vec<_> = ["", "-wal", "-shm"]
+            .iter()
+            .map(|suffix| {
+                let metadata = fs::metadata(fixture.file(suffix)).unwrap();
+                (metadata.dev() as u32, metadata.ino())
+            })
+            .collect();
+        super::vnode::snapshot()
+            .unwrap()
+            .values()
+            .filter(|open| identities.contains(&(open.device, open.inode)))
+            .count()
+    }
+
+    let fixture = Fixture::new();
+    let _writer = Writer::wal(&fixture.file(""));
+    let baseline = store_descriptors(&fixture);
+    for _ in 0..20 {
+        let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+        assert_eq!(rows(&reader), ["committed"]);
+        drop(reader);
+    }
+    assert_eq!(store_descriptors(&fixture), baseline);
+}
+
+#[test]
+fn wal_reader_sees_a_row_committed_between_its_queries() {
+    let fixture = Fixture::new();
+    let mut writer = Writer::wal(&fixture.file(""));
+    let test = SqliteOpenTest::default();
+    let retries = test.shm_header_retries.clone();
+    let reader = fixture
+        .preflight()
+        .open_read_only_for_test(deadline(), test)
+        .unwrap();
+    assert_eq!(rows(&reader), ["committed"]);
+    assert_eq!(retries.get(), 0);
+    writer.write("INSERT INTO fixture VALUES ('later');");
+    assert_eq!(rows(&reader), ["committed", "later"]);
+    // SQLite read header copy 0 from the copy made before the commit, saw it
+    // differ from copy 1, and probed the writer lock exactly once. If system
+    // SQLite stops following that path, this count changes.
+    assert_eq!(retries.get(), 1);
+}
+
+#[test]
+fn wal_reader_starting_while_a_writer_commits_in_a_loop_sees_only_whole_commits() {
+    const COMMITS: i64 = 5_000;
+    let fixture = Fixture::new();
+    let mut writer = Writer::open(&fixture.file(""));
+    // Small pages keep the WAL well under the reader's cap. Each commit is
+    // synced, which spaces commits out the way an application's writes are.
+    // A reader briefly holds the writer lock shared when it probes for a
+    // writer, so the writer waits instead of failing with SQLITE_BUSY.
+    writer.write(
+        "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\n\
+         PRAGMA synchronous=FULL; PRAGMA busy_timeout=10000;\n\
+         CREATE TABLE pair (side TEXT, n INTEGER); INSERT INTO pair VALUES ('a', 0), ('b', 0);",
+    );
+    // Each commit changes both rows, so a reader that saw part of a commit,
+    // or a wal-index header mixed from two commits, would see them differ.
+    let waiter = std::thread::spawn(move || {
+        writer.write(&"UPDATE pair SET n = n + 1;\n".repeat(COMMITS as usize));
+        writer
+    });
+    let (mut last, mut reads, mut during) = (0, 0, 0);
+    let give_up = Instant::now() + Duration::from_secs(120);
+    while !waiter.is_finished() {
+        assert!(Instant::now() < give_up, "the writer did not finish");
+        let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+        let mut values = Vec::<i64>::new();
+        reader
+            .query("SELECT n FROM pair ORDER BY side", [], |row| {
+                values.push(row.get(0)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0], values[1], "mixed snapshot");
+        assert!(values[0] >= last, "snapshot went backwards");
+        last = values[0];
+        reads += 1;
+        if (1..COMMITS).contains(&last) {
+            during += 1;
+        }
+    }
+    drop(waiter.join().unwrap());
+    assert!(
+        during > 0,
+        "no reader started while the writer was committing ({reads} reads)"
+    );
+}
+
+#[test]
+fn wal_reader_keeps_its_snapshot_while_a_live_writer_checkpoints() {
+    let fixture = Fixture::new();
+    let mut writer = Writer::wal(&fixture.file(""));
+    writer.write(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) \
+         INSERT INTO fixture SELECT printf('%0200d', i) FROM n;",
+    );
+    let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+    let expected = rows(&reader);
+    assert_eq!(expected.len(), 301);
+    let mut seen = Vec::<String>::new();
+    let mut checkpointed = false;
+    reader
+        .query("SELECT value FROM fixture ORDER BY rowid", [], |row| {
+            seen.push(row.get(0)?);
+            if !checkpointed {
+                writer.write(
+                    "UPDATE fixture SET value = 'replaced'; INSERT INTO fixture VALUES ('new');\n\
+                     PRAGMA wal_checkpoint(PASSIVE);",
+                );
+                checkpointed = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(checkpointed);
+    assert_eq!(seen, expected);
+    drop(reader);
+    let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+    let after = rows(&reader);
+    assert_eq!(after.len(), 302);
+    assert!(after[..301].iter().all(|value| value == "replaced"));
+    assert_eq!(after[301], "new");
+}
+
+#[test]
+fn wal_reader_keeps_its_snapshot_when_a_live_writer_restarts_a_backfilled_wal() {
+    let fixture = Fixture::new();
+    let mut writer = Writer::wal(&fixture.file(""));
+    // With autocheckpoint at one page, this commit is fully backfilled at
+    // once, so the writer's next commit restarts the WAL from its start.
+    writer.write(
+        "PRAGMA wal_autocheckpoint=1;\n\
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) \
+         INSERT INTO fixture SELECT printf('%0200d', i) FROM n;",
+    );
+    let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+    let expected = rows(&reader);
+    assert_eq!(expected.len(), 301);
+    let mut seen = Vec::<String>::new();
+    let mut restarted = false;
+    reader
+        .query("SELECT value FROM fixture ORDER BY rowid", [], |row| {
+            seen.push(row.get(0)?);
+            if !restarted {
+                writer.write(
+                    "UPDATE fixture SET value = 'replaced';\n\
+                     INSERT INTO fixture VALUES ('new');",
+                );
+                restarted = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(restarted);
+    assert_eq!(seen, expected);
+    drop(reader);
+    let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+    let after = rows(&reader);
+    assert_eq!(after.len(), 302);
+    assert!(after[..301].iter().all(|value| value == "replaced"));
+}
+
+#[test]
+fn truncated_live_shm_fails_the_next_read_without_killing_the_reader() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // A fault would kill the whole test binary, so the reader runs in a
+    // child copy of this test, selected by this variable.
+    const CHILD: &str = "CK_FDA_TRUNCATED_SHM_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let fixture = Fixture::new();
+        let _writer = Writer::wal(&fixture.file(""));
+        let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+        assert_eq!(rows(&reader), ["committed"]);
+        // Truncation outside SQLite's lock protocol, while the writer still
+        // holds the SHM file open and the reader still has its region.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.file("-shm"))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let error = reader
+            .query("SELECT value FROM fixture", [], |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(extended(error), ffi::SQLITE_IOERR_SHMMAP);
+        return;
+    }
+    // Spawning opens descriptors; keep them out of other readers' snapshots.
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let output = Command::new(std::env::current_exe().expect("the test binary's own path"))
+        .args([
+            "--exact",
+            "ability_store::fda::tests::truncated_live_shm_fails_the_next_read_without_killing_the_reader",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("run the reader in a child process");
+    assert!(
+        output.status.signal().is_none() && output.status.success(),
+        "reader child ended with {:?}: {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "the child did not run the reader: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn private_wal_reader_sees_commits_after_writer_exits_without_checkpoint() {
     let fixture = Fixture::new();
     drop(Writer::wal(&fixture.file("")));

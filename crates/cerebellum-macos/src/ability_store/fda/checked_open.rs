@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ffi::{c_char, c_int, CStr};
 use std::fs::File;
 use std::io;
@@ -6,37 +7,55 @@ use std::mem::{self, MaybeUninit};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::ffi::{self, sqlite3_vfs};
 
 use super::vnode::Identity;
 
 type Open = unsafe extern "C" fn(*const c_char, c_int, c_int) -> c_int;
+type Close = unsafe extern "C" fn(c_int) -> c_int;
 
 static ORIGINAL: OnceLock<Option<Open>> = OnceLock::new();
+static ORIGINAL_CLOSE: OnceLock<Close> = OnceLock::new();
+// Descriptors the open hook duplicated for SQLite. Apple's SQLite closes its
+// descriptors through a close entry that refuses these plain duplicates with
+// EINVAL, which SQLite ignores, so the close hook must close them itself.
+static DUPLICATES: Mutex<BTreeSet<c_int>> = Mutex::new(BTreeSet::new());
 
-/// Install the Unix VFS store opener for the dedicated FDA helper process.
-/// Call this at startup, before any SQLite connections or store workers exist.
-/// A reader will refuse to open if the system SQLite lacks this hook.
+/// Install the Unix VFS store opener and closer for the dedicated FDA helper
+/// process. Call this at startup, before any SQLite connections or store
+/// workers exist. A reader will refuse to open if the system SQLite lacks
+/// either hook.
 pub fn initialize_fda_sqlite() {
     ORIGINAL.get_or_init(|| {
         // SAFETY: sqlite3_vfs_find returns a process-lifetime VFS. Startup
-        // installs the hook before any threads use SQLite's Unix syscall table.
+        // installs the hooks before any threads use SQLite's Unix syscall table.
         unsafe {
             let unix = ffi::sqlite3_vfs_find(c"unix".as_ptr());
             let vfs: &sqlite3_vfs = unix.as_ref()?;
             if vfs.iVersion < 3 {
                 return None;
             }
-            let name = c"open".as_ptr();
-            let original = vfs.xGetSystemCall?(unix, name)?;
+            let get = vfs.xGetSystemCall?;
             let set = vfs.xSetSystemCall?;
+            let open_name = c"open".as_ptr();
+            let close_name = c"close".as_ptr();
+            let original = get(unix, open_name)?;
+            let original_close = get(unix, close_name)?;
             // Unix SQLite's open entry uses (path, flags, mode), all fixed ABI
-            // arguments even though libc's open is variadic.
+            // arguments even though libc's open is variadic; close takes (fd).
             let original = mem::transmute::<unsafe extern "C" fn(), Open>(original);
+            let original_close = mem::transmute::<unsafe extern "C" fn(), Close>(original_close);
+            // Install the closer first: it passes every descriptor it did not
+            // see duplicated to the original, so it is harmless on its own.
+            ORIGINAL_CLOSE.get_or_init(|| original_close);
+            let close_hook = mem::transmute::<Close, unsafe extern "C" fn()>(close);
+            if set(unix, close_name, Some(close_hook)) != ffi::SQLITE_OK {
+                return None;
+            }
             let hook = mem::transmute::<Open, unsafe extern "C" fn()>(open);
-            (set(unix, name, Some(hook)) == ffi::SQLITE_OK).then_some(original)
+            (set(unix, open_name, Some(hook)) == ffi::SQLITE_OK).then_some(original)
         }
     });
 }
@@ -91,7 +110,11 @@ unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_i
             {
                 // SQLite owns the duplicate. Keep the preflight copy until the
                 // connection has closed so it cannot release a live POSIX lock.
-                return libc::fcntl(checked.file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3);
+                let fd = libc::fcntl(checked.file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3);
+                if fd >= 0 {
+                    duplicates().insert(fd);
+                }
+                return fd;
             }
             *libc::__error() = libc::EACCES;
             return -1;
@@ -101,6 +124,26 @@ unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_i
         }
         *libc::__error() = libc::EACCES;
         -1
+    }
+}
+
+fn duplicates() -> std::sync::MutexGuard<'static, BTreeSet<c_int>> {
+    DUPLICATES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+unsafe extern "C" fn close(fd: c_int) -> c_int {
+    // SAFETY: SQLite passes a descriptor it owns. A duplicate made by the open
+    // hook is an ordinary descriptor; any other came from the original open.
+    unsafe {
+        if duplicates().remove(&fd) {
+            return libc::close(fd);
+        }
+        match ORIGINAL_CLOSE.get() {
+            Some(original) => original(fd),
+            None => libc::close(fd),
+        }
     }
 }
 

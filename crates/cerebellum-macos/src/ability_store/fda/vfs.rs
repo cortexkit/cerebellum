@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::mem::size_of;
 use std::os::fd::RawFd;
+use std::os::unix::fs::FileExt;
 use std::ptr::{self, NonNull};
 use std::time::Instant;
 
@@ -201,6 +202,11 @@ struct WrappedFile {
     context: *const Context,
     shm: Option<RawFd>,
     wal: bool,
+    /// This connection's private copies of the shared-memory regions handed to
+    /// SQLite, indexed by region number. SQLite never sees unix's live mapping:
+    /// a truncated mapped file faults on access, while a short read only fails.
+    /// Each buffer keeps its address until xShmUnmap or xClose frees it.
+    regions: Vec<Option<Box<[u64]>>>,
 }
 
 unsafe fn context<'a>(vfs: *mut sqlite3_vfs) -> &'a Context {
@@ -306,6 +312,7 @@ unsafe extern "C" fn open(
             context: state,
             shm: None,
             wal: wal.is_some(),
+            regions: Vec::new(),
         });
         if !out_flags.is_null() {
             *out_flags = actual_flags;
@@ -407,6 +414,8 @@ unsafe extern "C" fn close(file: *mut sqlite3_file) -> c_int {
     unsafe {
         let wrapped = file.cast::<WrappedFile>();
         (*file).pMethods = ptr::null();
+        // SQLite frees the wrapper memory without dropping its fields.
+        drop(std::mem::take(&mut (*wrapped).regions));
         close_inner((*wrapped).inner)
     }
 }
@@ -556,9 +565,12 @@ unsafe extern "C" fn shm_map(
         let Ok(before) = vnode::snapshot() else {
             return state.fail(ffi::SQLITE_IOERR_SHMMAP);
         };
-        // Never allow unix to extend the SHM file, even if SQLite asks to.
+        // unix still opens, locks and maps the SHM file so that its lock state
+        // stays shared with writers, but its live pointer never leaves this
+        // function and is never read. Never allow unix to extend the file.
+        let mut live: *mut c_void = ptr::null_mut();
         let status = checked_open::with_checked_file(&wal.shm, || {
-            delegate(wrapped.inner, page, size, 0, out)
+            delegate(wrapped.inner, page, size, 0, &mut live)
         });
         let checked = vnode::snapshot().ok().and_then(|after| {
             let seen = state
@@ -573,36 +585,130 @@ unsafe extern "C" fn shm_map(
             }))
         });
         match (status, checked) {
-            (ffi::SQLITE_OK | ffi::SQLITE_READONLY, _) if page != 0 && (*out).is_null() => {
+            (ffi::SQLITE_OK | ffi::SQLITE_READONLY, _) if page != 0 && live.is_null() => {
                 state.fail(ffi::SQLITE_IOERR_SHMMAP)
             }
             (_, None)
             | (ffi::SQLITE_OK | ffi::SQLITE_READONLY | SQLITE_READONLY_CANTINIT, Some(None)) => {
-                *out = ptr::null_mut();
                 state.fail(ffi::SQLITE_IOERR_SHMMAP)
             }
             (SQLITE_READONLY_CANTINIT, Some(Some(fd))) => {
                 // SQLite rebuilds the index in memory, still using the checked
-                // SHM descriptor for its read lock and writer detection.
-                *out = ptr::null_mut();
+                // SHM descriptor for its read lock and writer detection. Only
+                // unix's own result is passed on: SQLite's in-memory index is
+                // safe only while no writer is attached, because it reads WAL
+                // frames under WAL_READ_LOCK(0), which does not stop a live
+                // writer from restarting a backfilled WAL over those frames.
                 wrapped.shm = Some(fd);
                 state.saw_shm.set(true);
                 status
             }
             (ffi::SQLITE_READONLY_RECOVERY, _) => {
-                *out = ptr::null_mut();
                 state.fail(status);
                 ffi::SQLITE_IOERR_SHMMAP
             }
+            // SQLITE_OK would tell SQLite that it may write the wal-index.
+            // Writes to a private copy never reach other connections, so only
+            // unix's read-only result is usable.
+            (ffi::SQLITE_OK, _) => state.fail(ffi::SQLITE_IOERR_SHMMAP),
+            (ffi::SQLITE_READONLY, Some(seen)) if live.is_null() => {
+                // Region zero of an SHM file shorter than one region: SQLite
+                // handles the missing index itself.
+                wrapped.shm = seen;
+                status
+            }
+            (ffi::SQLITE_READONLY, Some(seen)) => match private_region(wrapped, page as usize) {
+                Ok(region) => {
+                    *out = region;
+                    wrapped.shm = seen;
+                    if seen.is_some() {
+                        state.saw_shm.set(true);
+                    }
+                    status
+                }
+                Err(code) => code,
+            },
             (_, Some(seen)) => {
                 wrapped.shm = seen;
-                if seen.is_some() && !(*out).is_null() {
-                    state.saw_shm.set(true);
-                }
                 status
             }
         }
     }
+}
+
+const SHM_REGION_WORDS: usize = SHM_REGION_BYTES as usize / size_of::<u64>();
+
+/// Returns this connection's buffer for `page`, filled from the live SHM file.
+/// A region SQLite already holds keeps its address; a new one is kept only
+/// after a complete copy.
+fn private_region(wrapped: &mut WrappedFile, page: usize) -> Result<*mut c_void, c_int> {
+    // SAFETY: the wrapper's context outlives every file SQLite opened on it.
+    let state = unsafe { &*wrapped.context };
+    if wrapped.regions.len() <= page {
+        wrapped.regions.resize_with(page + 1, || None);
+    }
+    let slot = &mut wrapped.regions[page];
+    match slot {
+        Some(region) => copy_region(state, page, region)?,
+        None => {
+            // u64 words give the buffer the alignment SQLite's u32 and u64
+            // wal-index accesses need.
+            let mut region = vec![0_u64; SHM_REGION_WORDS].into_boxed_slice();
+            copy_region(state, page, &mut region)?;
+            *slot = Some(region);
+        }
+    }
+    Ok(slot
+        .as_mut()
+        .map_or(ptr::null_mut(), |region| region.as_mut_ptr().cast()))
+}
+
+/// Copies one whole region of the pinned SHM file into `region`. Each read is
+/// charged to the deadline and to the registration's I/O budget. On any
+/// failure, including a short read from a truncated file, `region` is left
+/// unchanged and the failure is recorded, so SQLite never sees a partial copy.
+fn copy_region(state: &Context, page: usize, region: &mut [u64]) -> Result<(), c_int> {
+    if Instant::now() >= state.deadline {
+        return Err(state.fail(ffi::SQLITE_INTERRUPT));
+    }
+    let Some(wal) = &state.files.wal else {
+        return Err(state.fail(ffi::SQLITE_IOERR_SHMMAP));
+    };
+    let remaining = state.wal_bytes_left.get() - i64::from(SHM_REGION_BYTES);
+    if remaining < 0 {
+        return Err(state.fail(ffi::SQLITE_IOERR_SHMMAP));
+    }
+    state.wal_bytes_left.set(remaining);
+    let mut bytes = vec![0_u8; SHM_REGION_BYTES as usize];
+    let offset = page as u64 * SHM_REGION_BYTES as u64;
+    if wal.shm.file.read_exact_at(&mut bytes, offset).is_err() {
+        return Err(state.fail(ffi::SQLITE_IOERR_SHMMAP));
+    }
+    if Instant::now() >= state.deadline {
+        return Err(state.fail(ffi::SQLITE_INTERRUPT));
+    }
+    for (word, chunk) in region.iter_mut().zip(bytes.chunks_exact(size_of::<u64>())) {
+        let mut native = [0_u8; size_of::<u64>()];
+        native.copy_from_slice(chunk);
+        *word = u64::from_ne_bytes(native);
+    }
+    Ok(())
+}
+
+/// Re-reads every region already handed to SQLite into its existing buffer,
+/// checking the deadline before each region.
+unsafe fn refresh_regions(file: *mut sqlite3_file) -> Result<(), c_int> {
+    // SAFETY: the caller passes a live wrapper and holds no other reference
+    // to it. SQLite makes these callbacks on one thread per connection.
+    let wrapped = unsafe { &mut *file.cast::<WrappedFile>() };
+    // SAFETY: the wrapper's context outlives every file SQLite opened on it.
+    let state = unsafe { &*wrapped.context };
+    for (page, region) in wrapped.regions.iter_mut().enumerate() {
+        if let Some(region) = region {
+            copy_region(state, page, region)?;
+        }
+    }
+    Ok(())
 }
 
 unsafe extern "C" fn shm_lock(
@@ -614,12 +720,83 @@ unsafe extern "C" fn shm_lock(
     // SAFETY: SQLite passes a live wrapper for both lock and unlock calls.
     unsafe {
         let state = &*(*file.cast::<WrappedFile>()).context;
+        let acquire = flags & ffi::SQLITE_SHM_LOCK != 0;
         // Unlock still has to work while an interrupted reader closes.
-        if flags & ffi::SQLITE_SHM_LOCK != 0 && Instant::now() >= state.deadline {
+        if acquire && Instant::now() >= state.deadline {
             return state.fail(ffi::SQLITE_INTERRUPT);
         }
-        shm_lock_inner(file, offset, count, flags)
+        let status = shm_lock_inner(file, offset, count, flags);
+        if !acquire || status != ffi::SQLITE_OK {
+            return status;
+        }
+        // SQLite reads the index after taking a lock, so its copies must show
+        // what writers published before the lock was granted.
+        if let Err(code) = refresh_regions(file) {
+            // SQLite treats a failed lock call as not holding the lock,
+            // so release what unix granted.
+            let mode = flags & (ffi::SQLITE_SHM_SHARED | ffi::SQLITE_SHM_EXCLUSIVE);
+            shm_lock_inner(file, offset, count, ffi::SQLITE_SHM_UNLOCK | mode);
+            return code;
+        }
+        // SQLite reads header copy 0 before any callback, so in a private copy
+        // it can be older than copy 1, which is refreshed at the barrier. A
+        // read-only reader that sees the two copies differ probes the writer
+        // lock with a shared lock, and if that is granted it reports
+        // SQLITE_READONLY_RECOVERY instead of retrying. When the copy
+        // refreshed by this lock has a valid header, the mismatch was only
+        // the older copy: report the lock as busy so SQLite retries its
+        // header read. A header still invalid now gets SQLite's own result.
+        if offset == WAL_WRITE_LOCK
+            && count == 1
+            && flags == ffi::SQLITE_SHM_LOCK | ffi::SQLITE_SHM_SHARED
+            && region_zero_header_is_valid(file)
+        {
+            shm_lock_inner(file, offset, count, ffi::SQLITE_SHM_UNLOCK | ffi::SQLITE_SHM_SHARED);
+            #[cfg(any(test, feature = "test-support"))]
+            state
+                .test
+                .shm_header_retries
+                .set(state.test.shm_header_retries.get() + 1);
+            return ffi::SQLITE_BUSY;
+        }
+        status
     }
+}
+
+// The lock slot SQLite's WAL code uses for its single writer.
+const WAL_WRITE_LOCK: c_int = 0;
+// SQLite's WalIndexHdr: 48 bytes, stored twice at the start of region zero,
+// with isInit at byte 12 and a checksum of the first 40 bytes at byte 40.
+const WAL_INDEX_HEADER_BYTES: usize = 48;
+
+/// Whether region zero has been handed out and its two header copies are
+/// equal, initialized and carry a correct native-order checksum, the same
+/// checks SQLite makes before trusting a header.
+unsafe fn region_zero_header_is_valid(file: *mut sqlite3_file) -> bool {
+    // SAFETY: the caller passes a live wrapper and holds no other reference.
+    let wrapped = unsafe { &*file.cast::<WrappedFile>() };
+    let Some(Some(region)) = wrapped.regions.first() else {
+        return false;
+    };
+    let mut bytes = [0_u8; 2 * WAL_INDEX_HEADER_BYTES];
+    for (chunk, word) in bytes.chunks_exact_mut(size_of::<u64>()).zip(region.iter()) {
+        chunk.copy_from_slice(&word.to_ne_bytes());
+    }
+    let (first, second) = bytes.split_at(WAL_INDEX_HEADER_BYTES);
+    if first != second || first[12] == 0 {
+        return false;
+    }
+    let word = |at: usize| {
+        let mut native = [0_u8; 4];
+        native.copy_from_slice(&first[at..at + 4]);
+        u32::from_ne_bytes(native)
+    };
+    let (mut s1, mut s2) = (0_u32, 0_u32);
+    for at in (0..40).step_by(8) {
+        s1 = s1.wrapping_add(word(at)).wrapping_add(s2);
+        s2 = s2.wrapping_add(word(at + 4)).wrapping_add(s1);
+    }
+    s1 == word(40) && s2 == word(44)
 }
 
 unsafe extern "C" fn shm_barrier(file: *mut sqlite3_file) {
@@ -629,6 +806,10 @@ unsafe extern "C" fn shm_barrier(file: *mut sqlite3_file) {
         if let Some(call) = (*(*inner).pMethods).xShmBarrier {
             call(inner);
         }
+        // SQLite reads its two wal-index header copies on either side of a
+        // barrier and retries if they differ. A failed refresh has no return
+        // code here: it is recorded on the context, which fails the query.
+        let _ = refresh_regions(file);
     }
 }
 
@@ -637,6 +818,8 @@ unsafe extern "C" fn shm_unmap(file: *mut sqlite3_file, _: c_int) -> c_int {
     unsafe {
         let wrapped = &mut *file.cast::<WrappedFile>();
         wrapped.shm = None;
+        // SQLite drops every region pointer before unmapping.
+        drop(std::mem::take(&mut wrapped.regions));
         // Closing the mapping must never unlink the sidecar.
         (*(*wrapped.inner).pMethods)
             .xShmUnmap
@@ -729,6 +912,7 @@ mod tests {
             context: &context,
             shm: None,
             wal: true,
+            regions: Vec::new(),
         };
         let file = (&mut wrapped as *mut WrappedFile).cast();
         let mut bytes = [0_u8; 2];
@@ -765,6 +949,7 @@ mod tests {
             context: &context,
             shm: None,
             wal: true,
+            regions: Vec::new(),
         };
         let file = (&mut wrapped as *mut WrappedFile).cast();
         let mut page = vec![0_u8; 65_536];
@@ -815,6 +1000,7 @@ mod tests {
             context: &context,
             shm: None,
             wal: false,
+            regions: Vec::new(),
         };
         let mut out = ptr::dangling_mut();
         // SAFETY: both the synthetic file wrapper and the output slot are live.
@@ -906,6 +1092,7 @@ mod tests {
             context: &context,
             shm: None,
             wal: false,
+            regions: Vec::new(),
         };
         let file = (&mut wrapped as *mut WrappedFile).cast();
         // SAFETY: the wrapper and synthetic inner file are live for both calls.
@@ -921,5 +1108,308 @@ mod tests {
             assert_eq!(inner.calls.get(), 1);
             assert_eq!(inner.flags.get(), unlock);
         }
+    }
+
+    // An inner SHM layer whose xShmMap returns `status` and a pointer to `live`
+    // (or null), and whose xShmLock grants every request and records it.
+    #[repr(C)]
+    struct FakeShm {
+        file: sqlite3_file,
+        live: Box<[u8]>,
+        status: c_int,
+        null: bool,
+        locks: RefCell<Vec<(c_int, c_int, c_int)>>,
+    }
+
+    unsafe extern "C" fn fake_map(
+        file: *mut sqlite3_file,
+        _: c_int,
+        _: c_int,
+        _: c_int,
+        out: *mut *mut c_void,
+    ) -> c_int {
+        // SAFETY: file points to the first field of a live FakeShm, and out is
+        // the wrapper's output slot.
+        unsafe {
+            let fake = &*file.cast::<FakeShm>();
+            *out = if fake.null {
+                ptr::null_mut()
+            } else {
+                fake.live.as_ptr().cast_mut().cast()
+            };
+            fake.status
+        }
+    }
+
+    unsafe extern "C" fn fake_lock(
+        file: *mut sqlite3_file,
+        offset: c_int,
+        count: c_int,
+        flags: c_int,
+    ) -> c_int {
+        // SAFETY: file points to the first field of a live FakeShm.
+        let fake = unsafe { &*file.cast::<FakeShm>() };
+        fake.locks.borrow_mut().push((offset, count, flags));
+        ffi::SQLITE_OK
+    }
+
+    unsafe extern "C" fn fake_barrier(_: *mut sqlite3_file) {}
+
+    unsafe extern "C" fn fake_unmap(_: *mut sqlite3_file, _: c_int) -> c_int {
+        ffi::SQLITE_OK
+    }
+
+    const FAKE_SHM_METHODS: sqlite3_io_methods = sqlite3_io_methods {
+        xShmMap: Some(fake_map),
+        xShmLock: Some(fake_lock),
+        xShmBarrier: Some(fake_barrier),
+        xShmUnmap: Some(fake_unmap),
+        ..WAL_METHODS
+    };
+
+    static NEXT_SHM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    // A real SHM file under /tmp that the wrapper copies regions from.
+    struct ShmFile(std::path::PathBuf);
+
+    impl ShmFile {
+        fn write(&self, offset: u64, bytes: &[u8]) {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.0)
+                .unwrap()
+                .write_all_at(bytes, offset)
+                .unwrap();
+        }
+
+        fn truncate(&self) {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.0)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        }
+    }
+
+    impl Drop for ShmFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    // Region zero with two equal wal-index header copies, checksummed the way
+    // SQLite does, followed by filler. `valid: false` breaks the checksum.
+    fn region_zero(valid: bool) -> Vec<u8> {
+        let mut header = [0_u8; WAL_INDEX_HEADER_BYTES];
+        header[0..4].copy_from_slice(&3_007_000_u32.to_ne_bytes());
+        header[12] = 1;
+        header[16..20].copy_from_slice(&5_u32.to_ne_bytes());
+        let word = |bytes: &[u8], at: usize| {
+            u32::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let (mut s1, mut s2) = (0_u32, 0_u32);
+        for at in (0..40).step_by(8) {
+            s1 = s1.wrapping_add(word(&header, at)).wrapping_add(s2);
+            s2 = s2.wrapping_add(word(&header, at + 4)).wrapping_add(s1);
+        }
+        header[40..44].copy_from_slice(&s1.to_ne_bytes());
+        header[44..48].copy_from_slice(&(s2 ^ u32::from(!valid)).to_ne_bytes());
+        let mut region = vec![7_u8; SHM_REGION_BYTES as usize];
+        region[..WAL_INDEX_HEADER_BYTES].copy_from_slice(&header);
+        region[WAL_INDEX_HEADER_BYTES..2 * WAL_INDEX_HEADER_BYTES].copy_from_slice(&header);
+        region
+    }
+
+    // Runs `test` with a wrapper whose inner SHM layer is `FakeShm` and whose
+    // checked SHM file holds `contents`.
+    fn with_shm(
+        contents: &[u8],
+        status: c_int,
+        null: bool,
+        test: impl FnOnce(&ShmFile, *mut sqlite3_file, &FakeShm, &Context),
+    ) {
+        use std::os::fd::AsRawFd;
+        let _guard = super::super::tests::FIXTURE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let shm = ShmFile(std::path::PathBuf::from(format!(
+            "/tmp/cerebellum-fda-shm-{}-{}",
+            std::process::id(),
+            NEXT_SHM.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )));
+        std::fs::write(&shm.0, contents).unwrap();
+        let checked = CheckedFile::new(File::open(&shm.0).unwrap(), &shm.0).unwrap();
+        let fd = checked.file.as_raw_fd();
+        let context = test_context(
+            Some(WalFiles {
+                wal: unused_file(),
+                shm: checked,
+            }),
+            Instant::now() + Duration::from_secs(30),
+        );
+        let fake = FakeShm {
+            file: sqlite3_file {
+                pMethods: &FAKE_SHM_METHODS,
+            },
+            live: vec![0xAA; SHM_REGION_BYTES as usize].into_boxed_slice(),
+            status,
+            null,
+            locks: RefCell::new(Vec::new()),
+        };
+        let mut wrapped = WrappedFile {
+            methods: &WAL_METHODS,
+            inner: (&fake as *const FakeShm).cast_mut().cast(),
+            context: &context,
+            // As if unix had already opened the checked SHM descriptor.
+            shm: Some(fd),
+            wal: false,
+            regions: Vec::new(),
+        };
+        test(
+            &shm,
+            (&mut wrapped as *mut WrappedFile).cast(),
+            &fake,
+            &context,
+        );
+    }
+
+    unsafe fn map_region(file: *mut sqlite3_file, page: c_int) -> (c_int, *mut c_void) {
+        let mut out = ptr::dangling_mut();
+        // SAFETY: the caller passes a live wrapper; out is a local slot.
+        let status = unsafe { shm_map(file, page, SHM_REGION_BYTES, 0, &mut out) };
+        (status, out)
+    }
+
+    unsafe fn bytes<'a>(region: *mut c_void) -> &'a [u8] {
+        // SAFETY: the caller passes a region the wrapper handed out and still owns.
+        unsafe { std::slice::from_raw_parts(region.cast::<u8>(), SHM_REGION_BYTES as usize) }
+    }
+
+    const READ_LOCK_1: (c_int, c_int) = (4, 1);
+
+    #[test]
+    fn shm_map_hands_sqlite_a_private_copy_refreshed_in_place_at_each_lock() {
+        let contents = region_zero(true);
+        with_shm(&contents, ffi::SQLITE_READONLY, false, |shm, file, fake, context| {
+            let shared = ffi::SQLITE_SHM_LOCK | ffi::SQLITE_SHM_SHARED;
+            let unlock = ffi::SQLITE_SHM_UNLOCK | ffi::SQLITE_SHM_SHARED;
+            // SAFETY: the wrapper, fake inner file and handed-out region stay
+            // live until shm_unmap below; every call is synchronous.
+            unsafe {
+                let (status, region) = map_region(file, 0);
+                assert_eq!(status, ffi::SQLITE_READONLY);
+                assert!(!region.is_null());
+                assert_ne!(region, fake.live.as_ptr().cast_mut().cast::<c_void>());
+                assert_eq!(region as usize % size_of::<u64>(), 0);
+                assert_eq!(bytes(region), contents.as_slice());
+
+                shm.write(200, &[1]);
+                assert_eq!(shm_lock(file, READ_LOCK_1.0, READ_LOCK_1.1, shared), ffi::SQLITE_OK);
+                assert_eq!(bytes(region)[200], 1);
+
+                // Unlocking does not refresh.
+                shm.write(200, &[2]);
+                assert_eq!(shm_lock(file, READ_LOCK_1.0, READ_LOCK_1.1, unlock), ffi::SQLITE_OK);
+                assert_eq!(bytes(region)[200], 1);
+
+                // Mapping the region again returns the same, refreshed buffer.
+                assert_eq!(map_region(file, 0), (ffi::SQLITE_READONLY, region));
+                assert_eq!(bytes(region)[200], 2);
+
+                shm_unmap(file, 0);
+                assert!((*file.cast::<WrappedFile>()).regions.is_empty());
+            }
+            assert_eq!(context.failure(), None);
+        });
+    }
+
+    #[test]
+    fn shm_barrier_refreshes_handed_out_regions_in_place() {
+        let contents = region_zero(true);
+        with_shm(&contents, ffi::SQLITE_READONLY, false, |shm, file, _, context| {
+            // SAFETY: the wrapper and its handed-out region stay live here.
+            unsafe {
+                let (_, region) = map_region(file, 0);
+                shm.write(300, &[9]);
+                shm_barrier(file);
+                assert_eq!(bytes(region)[300], 9);
+            }
+            assert_eq!(context.failure(), None);
+        });
+    }
+
+    #[test]
+    fn truncated_shm_fails_a_lock_without_changing_the_handed_out_copy() {
+        let contents = region_zero(true);
+        with_shm(&contents, ffi::SQLITE_READONLY, false, |shm, file, fake, context| {
+            let shared = ffi::SQLITE_SHM_LOCK | ffi::SQLITE_SHM_SHARED;
+            // SAFETY: the wrapper and its handed-out region stay live here.
+            unsafe {
+                let (_, region) = map_region(file, 0);
+                shm.truncate();
+                assert_eq!(
+                    shm_lock(file, READ_LOCK_1.0, READ_LOCK_1.1, shared),
+                    ffi::SQLITE_IOERR_SHMMAP
+                );
+                assert_eq!(bytes(region), contents.as_slice());
+                // The lock unix granted is released again.
+                assert_eq!(
+                    *fake.locks.borrow(),
+                    [
+                        (READ_LOCK_1.0, READ_LOCK_1.1, shared),
+                        (
+                            READ_LOCK_1.0,
+                            READ_LOCK_1.1,
+                            ffi::SQLITE_SHM_UNLOCK | ffi::SQLITE_SHM_SHARED
+                        ),
+                    ]
+                );
+                // A barrier cannot return an error; it records one.
+                shm_barrier(file);
+                assert_eq!(bytes(region), contents.as_slice());
+            }
+            assert_eq!(context.failure(), Some(ffi::SQLITE_IOERR_SHMMAP));
+        });
+    }
+
+    #[test]
+    fn shm_map_mirrors_a_null_region_zero_and_refuses_writable_shm() {
+        with_shm(&[0; 3], ffi::SQLITE_READONLY, true, |_, file, _, context| {
+            // SAFETY: the wrapper is live for this synchronous call.
+            let (status, region) = unsafe { map_region(file, 0) };
+            assert_eq!((status, region), (ffi::SQLITE_READONLY, ptr::null_mut()));
+            assert_eq!(context.failure(), None);
+        });
+        let contents = region_zero(true);
+        with_shm(&contents, ffi::SQLITE_OK, false, |_, file, _, context| {
+            // SAFETY: the wrapper is live for this synchronous call.
+            let (status, region) = unsafe { map_region(file, 0) };
+            assert_eq!((status, region), (ffi::SQLITE_IOERR_SHMMAP, ptr::null_mut()));
+            assert_eq!(context.failure(), Some(ffi::SQLITE_IOERR_SHMMAP));
+        });
+    }
+
+    #[test]
+    fn write_lock_probe_retries_a_valid_fresh_header_and_keeps_recovery_for_an_invalid_one() {
+        let shared = ffi::SQLITE_SHM_LOCK | ffi::SQLITE_SHM_SHARED;
+        let unlock = ffi::SQLITE_SHM_UNLOCK | ffi::SQLITE_SHM_SHARED;
+        let contents = region_zero(true);
+        with_shm(&contents, ffi::SQLITE_READONLY, false, |shm, file, fake, context| {
+            // SAFETY: the wrapper and its handed-out region stay live here.
+            unsafe {
+                map_region(file, 0);
+                assert_eq!(shm_lock(file, WAL_WRITE_LOCK, 1, shared), ffi::SQLITE_BUSY);
+                assert_eq!(
+                    *fake.locks.borrow(),
+                    [(WAL_WRITE_LOCK, 1, shared), (WAL_WRITE_LOCK, 1, unlock)]
+                );
+                fake.locks.borrow_mut().clear();
+                shm.write(0, &region_zero(false)[..2 * WAL_INDEX_HEADER_BYTES]);
+                assert_eq!(shm_lock(file, WAL_WRITE_LOCK, 1, shared), ffi::SQLITE_OK);
+                assert_eq!(*fake.locks.borrow(), [(WAL_WRITE_LOCK, 1, shared)]);
+            }
+            assert_eq!(context.failure(), None);
+        });
     }
 }

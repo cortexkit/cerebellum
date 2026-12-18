@@ -379,4 +379,7 @@ pub struct SqliteOpenTest {
     /// Clock used by the WAL read callback, with the requested byte offset.
     pub wal_read_now: Option<Box<dyn Fn(i64) -> Instant>>,
     pub opens: Rc<RefCell<Vec<SqliteVnodeOpen>>>,
+    /// Times the reader answered SQLite's writer-lock probe as busy, so that
+    /// SQLite read the wal-index header again from a refreshed copy.
+    pub shm_header_retries: Rc<std::cell::Cell<usize>>,
 }
