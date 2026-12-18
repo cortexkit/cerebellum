@@ -229,6 +229,14 @@ standalone_sources = {
         "profile/*", "profile_custody/*", "journal*",
     ),
     "hardware_observer_health": ("lib.rs", "computer_capability/*"),
+    # Scans every tracing record of the Mail commands and their approval card
+    # for draft text. It compiles to nothing without the test-support feature
+    # and an app-commands review revision, which scripts/lib/test-support-gate.sh
+    # supplies.
+    "mail_privacy": (
+        "lib.rs", "management_dispatch/email*", "email_rules*", "ability/*", "ability_use/*",
+        "ability_runtime/*", "cingulate_client/*", "test_support*",
+    ),
     "manifest_flag": (
         "lib.rs", "main.rs", "manifest.rs", "browser_config.rs", "flat_tools.rs",
         "content_named_fixture.rs",

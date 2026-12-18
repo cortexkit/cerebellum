@@ -125,6 +125,14 @@ fn reserved(module: &str) -> AcceptedBindFacts {
     })
 }
 
+/// A paired device as Connected Devices binds it: the carrier principal plus
+/// the device kind the daemon classified.
+fn paired(device: cerebellum_core::identity::PairedDevice) -> AcceptedBindFacts {
+    let mut facts = reserved(cerebellum_core::identity::PAIRED_DEVICE_CARRIER);
+    facts.paired_device = Some(device);
+    facts
+}
+
 fn desktop() -> AcceptedBindFacts {
     let mut facts = facts(Principal::Direct);
     facts.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
@@ -209,10 +217,9 @@ async fn confirmation_request(outgoing: &mut mpsc::Receiver<Frame>, expected: Va
 }
 
 #[tokio::test]
-async fn only_desktop_and_production_phone_can_list_or_add() {
+async fn only_desktops_and_production_phones_can_list_or_add() {
     let f = Setup::new(Some(true), true);
-    let mut simulated = reserved("fed-phone:test");
-    simulated.peer_build = Some("development".into());
+    let simulated = paired(cerebellum_core::identity::PairedDevice::UnprovenPhone);
     let mut agent = desktop();
     agent.acts_as_agent = true;
     let mut flow = desktop();
@@ -238,9 +245,11 @@ async fn only_desktop_and_production_phone_can_list_or_add() {
     assert_eq!(f.reads.load(Ordering::SeqCst), 0);
     assert!(f.rows().await.is_empty());
 
-    let mut phone = reserved("fed-phone:test");
-    phone.peer_build = Some("production".into());
-    for admitted in [desktop(), phone] {
+    let phone = paired(cerebellum_core::identity::PairedDevice::ProductionPhone);
+    // A paired Alfonso app on another computer may change access like the
+    // local Desktop, as for abilities.
+    let app = paired(cerebellum_core::identity::PairedDevice::App);
+    for admitted in [desktop(), phone, app] {
         f.planes.routes.insert(CHANNEL, EPOCH, admitted);
         assert_eq!(
             f.call(SENDERS_LIST, json!({"agent_id":AGENT})).await,
@@ -257,7 +266,8 @@ async fn only_desktop_and_production_phone_can_list_or_add() {
         assert_eq!(row["from"], json!([REVIEWED]));
         assert_eq!(row["effect"], "block");
     }
-    assert_eq!(f.reads.load(Ordering::SeqCst), 4);
+    // Two Mail reads per admitted caller: the list and the seeded add.
+    assert_eq!(f.reads.load(Ordering::SeqCst), 6);
 }
 
 #[tokio::test]
