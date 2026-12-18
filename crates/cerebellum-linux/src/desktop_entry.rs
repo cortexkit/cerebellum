@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 #[path = "desktop_entry/discovery.rs"]
 mod discovery;
+#[path = "desktop_entry/system_helper.rs"]
+mod system_helper;
 
 pub use discovery::DiscoveryCache;
 use discovery::{CachedScan, Capture, DesktopFiles, ParsedEntry};
@@ -698,45 +700,11 @@ fn entry_subject(
 }
 
 pub use super::packages::PackageReading;
-
-pub struct SystemHelperReading {
-    pub file: File,
-    pub resolved_path: PathBuf,
-    pub before: Metadata,
-    pub after: Metadata,
-    pub magic: [u8; 4],
-    pub package: Result<Option<PackageReading>, Refusal>,
-}
-
-/// Read a pinned helper and its package evidence through root-owned system paths.
-/// The caller decides whether these readings identify the helper it can run.
-pub fn read_system_helper(reader: &IdentityReader, path: &Path) -> io::Result<SystemHelperReading> {
-    let root = open_path(Path::new("/"))?;
-    let leaf = walk(&root, path, true)?;
-    let resolved_path = fs::read_link(fd_path(&leaf))?;
-    let mut file = regular_read(&leaf)?;
-    let before = file.metadata()?;
-    let mut magic = [0; 4];
-    file.read_exact(&mut magic)?;
-    let package = reader
-        .packages
-        .lock()
-        .map_err(|_| AppIdentityUnproven)
-        .and_then(|mut packages| {
-            packages.launch_package_reading(&root, path, &mut file, |file, key, algorithm| {
-                reader.digest(file, key, algorithm)
-            })
-        });
-    let after = file.metadata()?;
-    Ok(SystemHelperReading {
-        file,
-        resolved_path,
-        before,
-        after,
-        magic,
-        package,
-    })
-}
+pub use system_helper::{
+    read_dpkg_package_status, read_rpm_chrome_stable_status_until, read_system_helper,
+    read_system_helper_until, DpkgPackageStatus, PackageSource, RpmChromeStableStatus,
+    SystemHelperReading,
+};
 
 /// A requested path and the handles needed to read it within the discovery root.
 pub struct ProgramReader<'a> {

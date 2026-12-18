@@ -302,7 +302,7 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
-Guarded plans require `extension_revision:30` on `attached`. Older or missing
+Guarded plans require `extension_revision:32` on `attached`. Older or missing
 revisions are refused as `extension_outdated` and newer revisions as
 `extension_newer`, in both cases before `Dispatch` with `input_dispatched:false`.
 A guarded `char`, `Input.insertText`, or key-down includes the intended node as
@@ -632,6 +632,10 @@ expectation, its opaque mark ID. The worker credits only a mark it dispatched
 in the current action for that frame, sentinel identity and continuity. Missing
 history refuses input rather than hiding it. Cause codes stay
 `input.<event>.<main|subframe>`.
+
+A back-forward cache restore gives the sentinel a new observation identity and
+closes any pending mark even if Chrome reuses the document ID. A fresh read is
+required before more input.
 
 The stamp residual is a trusted physical event timestamped at the exact
 backdate (within two milliseconds) but delivered only when the command is

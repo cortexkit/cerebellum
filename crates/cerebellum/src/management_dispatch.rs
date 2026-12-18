@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) mod ability_access;
+pub(crate) mod browser_detect;
 pub(crate) mod operator_confirmation;
 
 /// Whether the management dispatcher has an explicit arm for this operation.
@@ -10,6 +11,7 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || name == image_handles::RESOLVE
         || permissions::is_operation(name)
         || ability_access::is_operation(name)
+        || name == management::DETECT_BROWSER
         || matches!(
             name,
             management::OPEN_TARGET
@@ -294,7 +296,7 @@ pub(super) async fn handle_management_request_observed(
         ))
         .await;
     }
-    if ability_access::is_phone(facts.principal.as_ref()) {
+    if ability_access::is_paired_device(facts) {
         return send_route_error(
             writer,
             ver,
@@ -304,6 +306,12 @@ pub(super) async fn handle_management_request_observed(
             "principal_denied",
             "a federated phone route may call only ability access operations",
         )
+        .await;
+    }
+    if method == management::DETECT_BROWSER {
+        return Box::pin(browser_detect::handle(
+            &frame, writer, facts, planes, object,
+        ))
         .await;
     }
     if permissions::is_operation(method) {
@@ -1164,7 +1172,7 @@ pub(super) async fn handle_management_request_observed(
         }
         .await;
         match raised {
-            Ok((ask_id, _)) => reply["ask_id"] = json!(ask_id),
+            Ok((ask_id, _)) => question.note_pending(&ask_id, &mut reply),
             Err(ending) => {
                 browser_consent::settle_failed(&planes.management, settlement, &question, &ending);
                 browser_consent::unavailable(

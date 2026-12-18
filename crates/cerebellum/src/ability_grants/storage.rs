@@ -3,11 +3,12 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
 use super::{row, GrantRow, Rows, StoreError};
 
-const FORMAT: u64 = 1;
+pub(crate) const ABILITY_GRANTS_FORMAT: DurableFormat = DurableFormat::new("ability-grants", 1);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +64,7 @@ impl Filesystem {
         let mut decoder = serde_json::Deserializer::from_slice(&bytes);
         let document: Document = row::object(&mut decoder).map_err(StoreError::Malformed)?;
         decoder.end().map_err(StoreError::Malformed)?;
-        if document.format != FORMAT {
+        if document.format != ABILITY_GRANTS_FORMAT.version {
             return Err(StoreError::UnsupportedFormat(document.format));
         }
         let mut rows = Rows::new();
@@ -77,7 +78,7 @@ impl Filesystem {
 
     pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(&DocumentRef {
-            format: FORMAT,
+            format: ABILITY_GRANTS_FORMAT.version,
             rows: rows.values().collect(),
         })
         .map_err(|error| StoreError::Write(io::Error::other(error)))?;

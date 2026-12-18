@@ -287,9 +287,10 @@ async fn run_ignores_bind_session_and_borrows_head_authority() {
 fn attach_consent(mut planes: Planes, consent: &tests::ScriptedConsent) -> Planes {
     planes.management = Arc::new(
         ManagementPlane::new(Arc::new(management::PlatformResolver::new())).with_agent_grants(
-            Arc::new(agent_grants::AgentGrants::in_memory(Some(
-                "test-machine".into(),
-            ))),
+            Arc::new(
+                agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
+                    .with_lease_clock(planes.lease_clock.clone()),
+            ),
         ),
     );
     planes.with_synthetic_browser_dispatch().with_cingulate(

@@ -23,6 +23,100 @@ fn form(field: u64, override_action: Option<&str>) -> Value {
     page
 }
 
+async fn native_edit_needs_site_edit(tag: &str, action: &str) {
+    use super::website_reader::{recovered, store_at, ORIGIN, T};
+    use crate::agent_grants::{BrowserTarget, GrantSubject};
+    use crate::authorization::{COMPOSE, MUTATE_REVERSIBLE};
+
+    for level in [COMPOSE, MUTATE_REVERSIBLE] {
+        let (store, _) = store_at(T);
+        let fixture = recovered(&store, &[]);
+        let multiline = matches!(tag, "textarea" | "div");
+        let backend = if multiline { 4 } else { 3 };
+        let mut dom = form(4, None);
+        let nodes = dom["nodes"].as_array_mut().unwrap();
+        let target = &mut nodes[(backend - 1) as usize];
+        target["localName"] = json!(tag);
+        target["nodeName"] = json!(tag.to_ascii_uppercase());
+        target["attributes"] = if multiline {
+            json!([])
+        } else {
+            json!(["type", "reset"])
+        };
+        if tag == "div" {
+            // The focused descendant gets editing behavior from its parent.
+            target["attributes"] = json!(["tabindex", "0"]);
+            nodes.last_mut().unwrap()["attributes"] = json!(["contenteditable", "plaintext-only"]);
+        }
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.top_level_only = true;
+            state.dom_override = Some(dom);
+            state.hit_backend = Some(backend);
+        }
+        super::agent_enforcement::seed_level(
+            &store,
+            BrowserTarget::UserBrowser,
+            GrantSubject::Origin(ORIGIN.into()),
+            level,
+        );
+        let tab = fixture.claim(1).await;
+        let (read, _) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(read["outcome"], "ok", "{read}");
+        let target = reference(&read, if multiline { "Message" } else { "Go" });
+        let args = match action {
+            "click" => super::click_regressions::click(&tab, &read, &target),
+            "click_point" => {
+                let (image, _) = fixture
+                    .call(
+                        1,
+                        json!({"browser":"user","action":"screenshot","tab":tab}),
+                        "deny",
+                    )
+                    .await;
+                assert_eq!(image["outcome"], "ok", "{image}");
+                json!({"browser":"user","action":"click_point","tab":tab,
+                    "snapshot_id":image["snapshot_id"],"point":{"x":0,"y":0},
+                    "image_width_px":image["image_width_px"],"image_height_px":image["image_height_px"],
+                    "intent":"reset form","severity":{"tier":2,"credential":false,"financial":false}})
+            }
+            "press_key" => key(&tab, &read, &target, "enter"),
+            _ => unreachable!(),
+        };
+        let (reply, cards) = fixture.call(1, args, "deny").await;
+        if level == COMPOSE {
+            assert!(
+                fixture.state.lock().unwrap().inputs.is_empty(),
+                "{tag} {action}: Browse dispatched: {reply}"
+            );
+            assert_eq!(
+                reply["reason"], "consent_declined",
+                "{tag} {action}: {reply}"
+            );
+        } else {
+            assert_eq!(reply["outcome"], "ok", "{tag} {action}: {reply}");
+            assert!(cards.is_empty(), "Edit already covers {tag} {action}");
+            assert!(!fixture.state.lock().unwrap().inputs.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn user_native_reset_needs_edit_for_click_point_and_enter() {
+    for tag in ["button", "input"] {
+        for action in ["click", "click_point", "press_key"] {
+            native_edit_needs_site_edit(tag, action).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn user_native_multiline_enter_needs_edit() {
+    for tag in ["textarea", "div"] {
+        native_edit_needs_site_edit(tag, "press_key").await;
+    }
+}
+
 #[tokio::test]
 async fn keyboard_input_rechecks_native_focus_after_a_passing_probe() {
     for action in ["type", "press_key"] {

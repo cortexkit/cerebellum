@@ -16,7 +16,8 @@ use crate::{
 pub enum PickRequest {
     AttendedCall,
     DesktopChoices,
-    PhoneChoices,
+    /// A paired device cannot present a system permission prompt on this computer.
+    ChoicesWithoutSetup,
     Grant,
 }
 

@@ -3678,28 +3678,23 @@ impl BrowserPlane {
         };
         let authorization = {
             let grants = self.grants.lock().await;
-            let request = AuthorizationRequest::click_point(
+            let profile_name = crate::browser_signed_in::SignedInDomains::profile_name(identity);
+            let mut request = AuthorizationRequest::click_point(
                 &identity.conversation_key,
                 requested_severity,
                 snapshot_id,
                 &identity.agent_project_id,
                 &classification,
             );
+            request.signed_in_profile = &profile_name;
+            let origin = origin_from_url(&source_origin);
+            let network = frame_document
+                .as_ref()
+                .map(|frame| frame.network)
+                .or_else(|| source_document.as_ref().map(|document| document.network))
+                .unwrap_or_default();
             grants
-                .authorize_document(
-                    request,
-                    &origin_from_url(&source_origin),
-                    frame_document
-                        .as_ref()
-                        .map(|frame| frame.network)
-                        .unwrap_or_else(|| {
-                            source_document
-                                .as_ref()
-                                .map(|document| document.network)
-                                .unwrap_or_default()
-                        })
-                        .is_public(&origin_from_url(&source_origin)),
-                )
+                .authorize_document(request, &origin, network.is_public(&origin))
                 .and_then(|decision| {
                     grants
                         .commit(&decision)
@@ -7943,7 +7938,7 @@ mod tests {
         // branches must never change the bytes agents are shown.
         assert_eq!(
             crate::manifest::sha256_hex(&bytes),
-            "60051896ce111416fe0d041cc765413ad83c4f24a322cc5b2f3fca274c5740bf"
+            "f8d58149b4715807c5d93d7657382d95486fa932c70c8385af4e4d81f5fe2340"
         );
     }
 

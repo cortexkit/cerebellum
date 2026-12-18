@@ -194,6 +194,11 @@ fn management_surface() -> ProviderRole {
                  running browser; both are read again before anything is cleared.",
             ),
             (
+                crate::management::DETECT_BROWSER,
+                "Check whether the applied agent browser setting can find and verify Google Chrome \
+                 without launching it. Local Desktop operator only.",
+            ),
+            (
                 crate::management::REVOKE_ACCESS,
                 "Remove the calling agent's own standing browser access: every standing grant, \
                  or the one for origin. Only narrows, so it asks nobody.",
@@ -436,10 +441,10 @@ fn callosum_declarations() -> ProviderDeclarations {
         (
             "phone_operations".into(),
             json!([
-                {"surface": "management", "name": LIST, "audience": ["phone", "simulator"]},
-                {"surface": "management", "name": CHOICES, "audience": ["phone"]},
-                {"surface": "management", "name": GRANT, "audience": ["phone"]},
-                {"surface": "management", "name": REVOKE, "audience": ["phone"]}
+                {"surface": "management", "name": LIST, "audience": ["phone", "simulator", "app"]},
+                {"surface": "management", "name": CHOICES, "audience": ["phone", "app"]},
+                {"surface": "management", "name": GRANT, "audience": ["phone", "app"]},
+                {"surface": "management", "name": REVOKE, "audience": ["phone", "app"]}
             ]),
         ),
     ]);
@@ -1118,16 +1123,22 @@ mod tests {
     fn hello_manifest_declares_callosum_ability_settings() {
         let manifest = build("cerebellum");
         assert_eq!(manifest.hosts_third_party_code, Some(false));
+        // With scope-federated/v1 the daemon would add a `scope` field to
+        // paired route.bind messages. The reader rejects that field, and the
+        // paired_recordings tests replay the messages without it.
+        let provides = &manifest.capabilities.as_ref().unwrap().provides;
+        assert!(provides.iter().any(|name| name == "peer-build/v1"));
+        assert!(!provides.iter().any(|name| name == "scope-federated/v1"));
         let wire = serde_json::to_value(manifest).unwrap();
         let declarations = &wire["provider_declarations"];
         let expected = json!({
             "callosum": {
                 "version": 1,
                 "phone_operations": [
-                    {"surface": "management", "name": "ability_access.list", "audience": ["phone", "simulator"]},
-                    {"surface": "management", "name": "ability_access.choices", "audience": ["phone"]},
-                    {"surface": "management", "name": "ability_access.grant", "audience": ["phone"]},
-                    {"surface": "management", "name": "ability_access.revoke", "audience": ["phone"]}
+                    {"surface": "management", "name": "ability_access.list", "audience": ["phone", "simulator", "app"]},
+                    {"surface": "management", "name": "ability_access.choices", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "ability_access.grant", "audience": ["phone", "app"]},
+                    {"surface": "management", "name": "ability_access.revoke", "audience": ["phone", "app"]}
                 ]
             }
         });
@@ -1140,6 +1151,19 @@ mod tests {
             .unwrap()
             .iter()
             .all(|operation| operation["name"] != "ability_access.get"));
+        // A simulator may at most read access; it is never offered a change.
+        for operation in declarations["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap()
+        {
+            let audience = operation["audience"].as_array().unwrap();
+            let simulator = audience.iter().any(|entry| entry == "simulator");
+            assert_eq!(
+                simulator,
+                operation["name"] == "ability_access.list",
+                "{operation}"
+            );
+        }
     }
 
     #[test]
@@ -1158,6 +1182,7 @@ mod tests {
             .unwrap();
         for operation in phone_operations {
             let name = operation["name"].as_str().unwrap();
+            assert_ne!(name, crate::management::DETECT_BROWSER);
             assert!(
                 operations.iter().any(|operation| operation.name == name),
                 "Callosum declares {name}, which is not on the management surface"
@@ -1189,6 +1214,14 @@ mod tests {
             .iter()
             .map(|operation| operation.name.as_str())
             .collect();
+        let [detect] = operations
+            .iter()
+            .filter(|operation| operation.name == "browser.detect")
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected one browser.detect")
+        };
+        assert_eq!(detect.kind, ManagementOperationKind::Query);
         assert_eq!(
             advertised,
             vec![
@@ -1210,6 +1243,7 @@ mod tests {
                 crate::management::REBIND_PROFILE_ROOT,
                 crate::management::CAPTURE_LOGIN,
                 crate::management::CLEAR_LAUNCH_RECOVERY,
+                "browser.detect",
                 crate::management::REVOKE_ACCESS,
                 crate::management::REVOKE_GRANT,
                 crate::management::LIST_GRANTS,

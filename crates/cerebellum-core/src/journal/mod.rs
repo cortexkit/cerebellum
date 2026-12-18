@@ -584,6 +584,23 @@ where
         self.state.reservations.keys().copied()
     }
 
+    /// Every retained record's invocation descriptor, terminal and active
+    /// alike, borrowed from the binding's memory: one pass over what
+    /// retention kept, without reading storage or copying the bytes.
+    pub fn retained_descriptors(&self) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        let terminal = self
+            .state
+            .entries
+            .iter()
+            .map(|(sequence, entry)| (*sequence, entry.invocation_descriptor.as_slice()));
+        let active = self
+            .state
+            .reservations
+            .iter()
+            .map(|(sequence, record)| (*sequence, record.invocation_descriptor.as_slice()));
+        terminal.chain(active)
+    }
+
     pub fn retained_bytes(&self) -> u64 {
         retained_bytes(&self.state)
     }

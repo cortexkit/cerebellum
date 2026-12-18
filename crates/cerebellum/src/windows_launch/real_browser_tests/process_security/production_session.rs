@@ -1,6 +1,6 @@
 //! Drive Chrome through the production module's authenticated registration pipe.
 
-use std::{io, path::Path, time::Duration};
+use std::{io, time::Duration};
 
 use serde_json::{json, Value};
 use subc_client_rs::config::Layer;
@@ -24,7 +24,6 @@ const SETTINGS_ATTEMPT: u64 = 2;
 pub(super) async fn launch_and_close(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     hello_corr: u64,
-    chrome: &Path,
 ) -> io::Result<()> {
     let ack = ModuleHelloAckBody {
         negotiated_ver: PROTOCOL_VERSION,
@@ -35,7 +34,7 @@ pub(super) async fn launch_and_close(
         resume_token: None,
     };
     write(stream, FrameType::HelloAck, CONTROL, hello_corr, &ack).await?;
-    deliver_browser_settings(stream, chrome).await?;
+    deliver_browser_settings(stream).await?;
 
     bind(stream).await?;
     let launched = browser_call(stream, 2, json!({"browser":"own", "action":"launch"})).await?;
@@ -63,7 +62,6 @@ pub(super) async fn launch_and_close(
 
 async fn deliver_browser_settings(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    chrome: &Path,
 ) -> io::Result<()> {
     answer_setting(stream, "config.declare", json!({"op":"config.declare"})).await?;
     // Announce the completed view after an empty read, as a daemon can do
@@ -75,13 +73,13 @@ async fn deliver_browser_settings(
         CONTROL,
         0,
         &json!({"op":"config.changed", "generation": SETTINGS_GENERATION,
-                "fields": ["/browser/executable_path"]}),
+                "fields": ["/browser/mode"]}),
     )
     .await?;
     answer_setting(
         stream,
         "config.get",
-        ConfigGetReply::new(None, Some(fixture_browser_view(chrome))),
+        ConfigGetReply::new(None, Some(fixture_browser_view())),
     )
     .await?;
 
@@ -107,22 +105,21 @@ async fn deliver_browser_settings(
     .await
 }
 
-fn fixture_browser_view(chrome: &Path) -> ConfigView {
+fn fixture_browser_view() -> ConfigView {
     // The effective view must include resolved defaults, not just the value
     // the user would put in their settings file.
     // Allow extra startup time because this fixture checks process access.
     let mut view = ConfigView::new(
         SETTINGS_GENERATION,
         json!({"browser": {
-            "executable_path": chrome,
-            "expected_identity": {"windows_publisher": crate::browser_config::CHROME_PUBLISHER},
+            "mode": "automatic",
             "launch_handshake_deadline_ms": 20_000,
             "termination_grace_period_ms": 5_000,
             "browser_idle_timeout_ms": 600_000,
             "browser_exit_observation_deadline_ms": 5_000,
             "navigation_settle_deadline_ms": 10_000,
         }}),
-        [("/browser/executable_path".into(), Layer::User)].into(),
+        [("/browser/mode".into(), Layer::User)].into(),
         vec![],
         ConfigStatus::Pending,
     );
@@ -263,11 +260,22 @@ async fn read(stream: &mut (impl AsyncRead + Unpin), timeout: Duration) -> io::R
 
 #[test]
 fn windows_production_fixture_view_configures_the_browser() {
-    let chrome = Path::new(r"C:\fixtures\Chrome\Application\chrome.exe");
-    let view = fixture_browser_view(chrome);
+    use crate::browser_choice::{BrowserChoice, BrowserProduct};
+
+    let view = fixture_browser_view();
     let startup = crate::settings::StartupSettings::from_view(&view).unwrap();
-    let crate::BrowserSurface::Available(browser) = startup.browser else {
-        panic!("the effective settings must enable the browser");
-    };
-    assert_eq!(browser.executable_path.as_deref(), Some(chrome));
+    assert_eq!(
+        startup.browser.choice,
+        BrowserChoice::Automatic {
+            product: BrowserProduct::ChromeStable
+        }
+    );
+    assert_eq!(
+        startup
+            .browser
+            .timing
+            .into_pathless_config()
+            .launch_handshake_deadline_ms,
+        20_000
+    );
 }

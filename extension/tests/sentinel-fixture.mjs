@@ -71,10 +71,10 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
       clock += ms;
       for (const [id, timer] of timers) if (timer.at <= clock) { timers.delete(id); timer.fn(); }
     },
-    send(operation, fields = {}) {
+    send(operation, fields = {}, sender = { id: "extension-id" }) {
       let result;
       for (const fn of context.chrome.runtime.onMessage.listeners) {
-        fn(structuredClone({ kind: "agent-sentinel", operation, ...fields }), { id: "extension-id" }, value => { result = structuredClone(value); });
+        fn(structuredClone({ ...fields, kind: "agent-sentinel", operation }), sender, value => { result = structuredClone(value); });
       }
       return result;
     },

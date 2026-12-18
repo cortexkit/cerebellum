@@ -1,3 +1,4 @@
+use super::agent_enforcement::SiteUse;
 use super::*;
 use crate::action_result_line::Line;
 use crate::browser::keys::Key;
@@ -206,11 +207,12 @@ async fn input_inner(
         // Classification reads the frame; it does not perform the declared
         // action. Ask for that action only after its hazards are known, so a
         // form submit gets one correctly disclosed higher-risk approval.
-        .authorize_with_peer(
+        .authorize_site(
             &input_origin,
             Severity::new(authorization::OBSERVE, false, false),
             BTreeSet::new(),
             peer,
+            SiteUse::Classification,
         )
         .await?;
     let mut classification_commands = flattened_document();
@@ -384,11 +386,27 @@ async fn input_inner(
             [classification.activation_destination_origin.clone(), None],
         )
     };
+    let severity = severity.maximum(authorization::site_input_floor(
+        if action == "type" {
+            Action::Type
+        } else {
+            authorized_action
+        },
+        Some(&classification),
+        key,
+        native_option,
+    ));
     let once = if read_grant.covers(&input_origin, severity, &hazards) {
         read_grant
     } else {
         context
-            .authorize_with_peer(&input_origin, severity, hazards.clone(), peer)
+            .authorize_site(
+                &input_origin,
+                severity,
+                hazards.clone(),
+                peer,
+                SiteUse::Upgrade(read_grant.classification.as_ref()),
+            )
             .await?
     };
     let mut destination_grants = BTreeMap::new();

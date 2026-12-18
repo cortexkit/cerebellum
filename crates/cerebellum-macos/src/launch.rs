@@ -3,13 +3,40 @@
 //! Policy does not live here. The functions accept an exact executable, argument
 //! vector, environment, and descriptor set, then return process and code-signing
 //! facts. Callers decide whether those facts authorize release.
+//!
+//! For the launcher's own children, collecting an exit status is serialized
+//! with an independent generation-checked termination. Every nonblocking
+//! `waitpid` here that can consume such a child's status, including each reap
+//! made by a deliberate `ReleasedChild::wait`, takes the same process-local
+//! guard that `terminate_exact_generation` holds from its start-time read
+//! through its `SIGKILL`. So none of those reaps can release the pid, and let
+//! the kernel give it to another process, between that check and that signal.
+//! The guard is never held across a blocking wait or a sleep: a deliberate
+//! wait blocks on the child's exit notification with the guard released, so a
+//! timeout cleanup can still terminate the child it waits for. This is a
+//! guarantee about the launcher's own children only, not about reparented
+//! orphans or any other process this launcher does not reap itself.
 
 use std::ffi::{c_char, c_int, c_short, c_void, CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
+pub use crate::barred_cleanup::ProcessControlError;
+use crate::barred_cleanup::{
+    command_barred_target, kill_and_reap_unguarded_target, Clock, GuardedCalls, GuardianCommand,
+    TargetCalls,
+};
+use crate::child_status::{
+    exclusively, signal_exact_generation, wait_for_status, DeliberateWaitCalls, ExactSignalCalls,
+    ExitNotice, CHILD_STATUS,
+};
+use crate::late_reap::LateChild;
+#[cfg(test)]
+use crate::released_cleanup::RELEASED_CHILD_CLEANUP_BUDGET;
+use crate::released_cleanup::{GenerationReading, OwnedChildCalls, ReapState};
 use crate::{process_start_time, ProcessStartTime};
 
 const POSIX_SPAWN_SETSIGDEF: c_short = 0x0004;
@@ -53,6 +80,10 @@ const SIGKILL: c_int = 9;
 const SIGTERM: c_int = 15;
 #[cfg(test)]
 const SIGUSR1: c_int = 30;
+#[cfg(test)]
+const SIGSTOP: c_int = 17;
+#[cfg(test)]
+const WUNTRACED: c_int = 2;
 #[cfg(test)]
 const SIG_BLOCK: c_int = 1;
 #[cfg(test)]
@@ -258,6 +289,8 @@ pub enum SpawnError {
     DuplicateDescriptor(io::ErrorKind),
     Fork(io::ErrorKind),
     Spawn(c_int),
+    DeadlineExpired,
+    TerminationUnproven,
     ResponsibilityDisclaimUnavailable,
     ProcessMissing,
     ProcessInspectionDenied,
@@ -281,22 +314,6 @@ pub enum ImageIdentityError {
     InvalidSigningIdentifier,
 }
 
-/// Failures while controlling or reaping an exact process generation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProcessControlError {
-    AlreadyReleased,
-    GenerationChanged,
-    Signal(io::ErrorKind),
-    /// The guardian exited without releasing, carrying its reason in the code.
-    ///
-    /// See the `GUARDIAN_*` constants: the value distinguishes a launcher that
-    /// died, a command byte that was not the release byte, and a read that
-    /// failed outright, so an intermittent failure names its own branch rather
-    /// than requiring a theory.
-    GuardianExited(c_int),
-    Reap(io::ErrorKind),
-}
-
 /// Terminate a process only if it is still the exact generation named.
 ///
 /// The caller supplies the generation it recorded when the process was trusted,
@@ -310,46 +327,31 @@ pub enum ProcessControlError {
 /// unreadable start time is refused rather than treated as a mismatch, since
 /// not knowing is not the same as knowing it differs.
 ///
+/// The read and the signal run under the guard every child-status reap in
+/// this module takes, so a concurrent wait on one of the launcher's own
+/// children cannot release the pid between them.
+///
 /// Lives here because this crate is the only one permitted raw system calls,
 /// and a caller that instead spawned `/bin/kill` would achieve the same effect
 /// while stepping outside the boundary that makes such calls auditable.
 pub fn terminate_exact_generation(
     generation: ProcessGeneration,
 ) -> Result<TerminationOutcome, ProcessControlError> {
-    // Read the start time directly rather than through `verify_generation`,
+    // The start time is read directly rather than through `verify_generation`,
     // which folds an unreadable reading into "changed". Here the difference
     // decides whether a signal is sent, and NOT KNOWING WHETHER THIS IS THE
     // SAME PROCESS MUST NOT READ AS KNOWING IT IS NOT: the first is a refusal,
     // the second would let a caller conclude the orphan is already gone.
-    match process_start_time(generation.pid) {
-        ProcessStartTime::Started(start) if start == generation.start_time_micros => {}
-        ProcessStartTime::Started(_) | ProcessStartTime::NoSuchProcess => {
-            return Ok(TerminationOutcome::AlreadyGoneOrReplaced)
-        }
-        // Every reading that is not an answer refuses to signal. Unclassified
-        // joins them for the reason the others are here: not knowing why the
-        // kernel refused is not evidence about which process holds this pid,
-        // and a signal sent on that basis could land on a replacement.
-        ProcessStartTime::NotPermitted
-        | ProcessStartTime::LayoutMismatch
-        | ProcessStartTime::Unclassified(_)
-        | ProcessStartTime::NoStartTime => return Err(ProcessControlError::GenerationChanged),
-    }
-
-    if unsafe { kill(generation.pid as c_int, SIGKILL) } != 0 {
-        // A signal that fails because the process left in the meantime is the
-        // outcome we wanted, not a failure.
-        return match process_start_time(generation.pid) {
-            ProcessStartTime::Started(start) if start == generation.start_time_micros => {
-                Err(ProcessControlError::Signal(io::ErrorKind::Other))
-            }
-            ProcessStartTime::Started(_) | ProcessStartTime::NoSuchProcess => {
-                Ok(TerminationOutcome::AlreadyGoneOrReplaced)
-            }
-            _ => Err(ProcessControlError::Signal(io::ErrorKind::Other)),
-        };
-    }
-    Ok(TerminationOutcome::Signalled)
+    // Every reading that is not an answer, `Unclassified` included, refuses to
+    // signal: not knowing why the kernel refused is not evidence about which
+    // process holds this pid, and a signal sent on that basis could land on a
+    // replacement.
+    let signalled = signal_exact_generation(&CHILD_STATUS, &mut KernelChildCalls(generation))?;
+    Ok(if signalled {
+        TerminationOutcome::Signalled
+    } else {
+        TerminationOutcome::AlreadyGoneOrReplaced
+    })
 }
 
 /// What a generation-checked termination did.
@@ -403,34 +405,41 @@ impl BarredChild {
     /// Release this exact generation once. The guardian resumes the target only
     /// after receiving the explicit byte; closing the descriptor means death,
     /// not success.
+    ///
+    /// If the guardian misses its deadline, the launcher attempts to stop
+    /// both children. The guardian may already have resumed the target. A
+    /// timeout never yields a released child or proves both were reaped.
     pub fn release(mut self) -> Result<ReleasedChild, ProcessControlError> {
         verify_generation(self.generation)?;
-        let command = self
-            .command
-            .take()
-            .ok_or(ProcessControlError::AlreadyReleased)?;
         let generation = self.generation;
-        let result = release_guarded_target(self.guardian_pid, generation.pid as c_int, command);
+        let result = command_barred_target(&mut self.guarded_calls(), GuardianCommand::Release);
         std::mem::forget(self);
-        result.map(|_| ReleasedChild {
+        result.map(|()| ReleasedChild {
             generation,
-            reaped: false,
+            reap: ReapState::default(),
         })
     }
 
-    /// Kill the barred target, then reap both processes owned by the launcher.
+    /// Kill the barred target, then reap both processes owned by the launcher,
+    /// within `BARRED_CLEANUP_BUDGET`. Any error leaves the cleanup unproven.
     pub fn terminate_and_reap(mut self) -> Result<(), ProcessControlError> {
         let result = self.terminate_inner();
         std::mem::forget(self);
         result
     }
 
+    /// Takes the command pipe, so a handle is commanded at most once and a
+    /// later drop spends no second budget.
     fn terminate_inner(&mut self) -> Result<(), ProcessControlError> {
-        let command = self
-            .command
-            .take()
-            .ok_or(ProcessControlError::AlreadyReleased)?;
-        terminate_guarded_target(self.guardian_pid, self.generation.pid as c_int, command)
+        command_barred_target(&mut self.guarded_calls(), GuardianCommand::Terminate)
+    }
+
+    fn guarded_calls(&mut self) -> KernelGuardedCalls {
+        KernelGuardedCalls {
+            guardian_pid: self.guardian_pid,
+            target: KernelTargetCalls(self.generation.pid as c_int),
+            command: self.command.take(),
+        }
     }
 }
 
@@ -443,7 +452,7 @@ impl Drop for BarredChild {
 /// Ownership of a released target remains represented by this handle.
 pub struct ReleasedChild {
     generation: ProcessGeneration,
-    reaped: bool,
+    reap: ReapState,
 }
 
 /// A kernel exit observation for an owned child. Waiting does not reap it.
@@ -497,16 +506,29 @@ impl ChildExitWatch {
 
     /// Wait at most `timeout`. A timeout is not a process-exit event.
     pub fn wait(&self, timeout: std::time::Duration) -> io::Result<bool> {
-        use crate::kqueue::{kevent, KernelEvent, Timespec, EVFILT_PROC, NOTE_EXIT};
-        let Some(queue) = &self.0 else {
-            return Ok(true);
-        };
-        let timeout = Timespec {
+        let timeout = crate::kqueue::Timespec {
             seconds: isize::try_from(timeout.as_secs()).unwrap_or(isize::MAX),
             nanoseconds: timeout.subsec_nanos() as isize,
         };
+        self.wait_until(Some(&timeout))
+    }
+
+    /// Wait with no deadline, for a caller that has nothing else to do until
+    /// the child exits and must not wake while it runs.
+    fn wait_without_deadline(&self) -> io::Result<bool> {
+        self.wait_until(None)
+    }
+
+    /// `None` waits with no deadline.
+    fn wait_until(&self, timeout: Option<&crate::kqueue::Timespec>) -> io::Result<bool> {
+        use crate::kqueue::{kevent, KernelEvent, EVFILT_PROC, NOTE_EXIT};
+        let Some(queue) = &self.0 else {
+            return Ok(true);
+        };
         let mut event = std::mem::MaybeUninit::<KernelEvent>::uninit();
-        // SAFETY: no changes; the event slot and timeout are valid for the call.
+        let timeout = timeout.map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: no changes; the event slot is valid for the call, and the
+        // timeout is null or points at a Timespec borrowed for the call.
         match unsafe {
             kevent(
                 queue.as_raw_fd(),
@@ -514,7 +536,7 @@ impl ChildExitWatch {
                 0,
                 event.as_mut_ptr(),
                 1,
-                &timeout,
+                timeout,
             )
         } {
             -1 => Err(io::Error::last_os_error()),
@@ -553,7 +575,7 @@ impl ReleasedChild {
 
     /// Observe the owned child independently of any pipes it inherited.
     pub fn watch_exit(&self) -> io::Result<ChildExitWatch> {
-        if self.reaped {
+        if self.reap.is_reaped() {
             return Ok(ChildExitWatch(None));
         }
         ChildExitWatch::new(self.generation.pid)
@@ -562,65 +584,261 @@ impl ReleasedChild {
     /// Reap an exited child without waiting; the returned value is its raw
     /// `waitpid` status. The handle still owns a running child.
     pub fn try_wait_status(&mut self) -> Option<i32> {
-        if self.reaped {
+        if self.reap.is_reaped() {
             return None;
         }
         let pid = self.generation.pid as c_int;
-        let mut status = 0;
-        // SAFETY: waitpid only observes/reaps our child and writes a c_int.
-        if unsafe { waitpid(pid, &mut status, WNOHANG) } == pid {
-            self.reaped = true;
-            Some(status)
-        } else {
-            None
+        match try_reap_pid(pid) {
+            Ok(Some(status)) => {
+                self.reap.note_reaped();
+                Some(status)
+            }
+            Ok(None) | Err(_) => None,
         }
     }
 
-    /// Wait until the target exits and reap it in the launcher.
+    /// Block until the target exits, then reap it in the launcher.
+    ///
+    /// A deliberate wait with no bound of its own. The ability helper's
+    /// teardown waits here on a helper that may still be running and bounds the
+    /// wait from outside, killing the helper when its own timer runs out. A
+    /// caller that has already seen the target exit, such as the browser
+    /// launch and session paths, uses `reap_exited` instead, which cannot block.
+    /// If this wait fails, dropping the handle still runs the bounded cleanup.
+    /// A target `try_wait_status` already reaped returns `Ok` at once, with no
+    /// wait on a pid that may since name another child.
     pub fn wait(mut self) -> Result<(), ProcessControlError> {
-        let result = wait_for_pid(self.generation.pid as c_int);
-        if result.is_ok() {
-            self.reaped = true;
-        }
-        result
+        let pid = self.generation.pid as c_int;
+        self.reap.wait(|| wait_for_pid(pid))
+    }
+
+    /// Reap a target whose exit the caller has already observed.
+    ///
+    /// This never signals and never blocks in `waitpid`: it polls the owned pid
+    /// with `WNOHANG` until `RELEASED_CHILD_CLEANUP_BUDGET` runs out, which
+    /// covers the short gap between the kernel announcing an exit and the
+    /// zombie becoming reapable. A target that is still running when the budget
+    /// ends is reported as `Reap(TimedOut)` and handed to the late collector,
+    /// which reaps it whenever it exits; neither the handle nor its drop
+    /// signals or waits again. Use `wait` only where waiting for a running
+    /// target to exit is the point.
+    pub fn reap_exited(mut self) -> Result<(), ProcessControlError> {
+        self.reap
+            .reap_exited(&mut KernelChildCalls(self.generation))
     }
 
     /// Terminate only if the PID still names the released generation, then reap
-    /// the launcher's direct child.
+    /// the launcher's direct child within `RELEASED_CHILD_CLEANUP_BUDGET`.
+    ///
+    /// Any failure here is final for this handle: dropping it afterwards does
+    /// not signal or wait again. A child the budget leaves unreaped goes to
+    /// the late collector.
     pub fn terminate_and_reap(mut self) -> Result<(), ProcessControlError> {
-        verify_generation(self.generation)?;
-        // SAFETY: a plain pid and signal are passed by value. The generation was
-        // checked immediately above; a mismatch is refused rather than signaled.
-        let signal_result = if unsafe { kill(self.generation.pid as c_int, SIGKILL) } == 0 {
-            Ok(())
-        } else {
-            Err(ProcessControlError::Signal(
-                io::Error::last_os_error().kind(),
-            ))
-        };
-        let reap_result = wait_for_pid(self.generation.pid as c_int);
-        if reap_result.is_ok() {
-            self.reaped = true;
-        }
-        signal_result?;
-        reap_result
+        self.reap.terminate(&mut KernelChildCalls(self.generation))
     }
 }
 
 impl Drop for ReleasedChild {
     fn drop(&mut self) {
-        if self.reaped {
-            return;
-        }
-        if verify_generation(self.generation).is_ok() {
-            // SAFETY: the exact generation was checked immediately before this
-            // best-effort ownership cleanup.
-            let _ = unsafe { kill(self.generation.pid as c_int, SIGKILL) };
-        }
-        if wait_for_pid(self.generation.pid as c_int).is_ok() {
-            self.reaped = true;
+        self.reap
+            .drop_cleanup(&mut KernelChildCalls(self.generation));
+    }
+}
+
+/// The real kernel calls, made on one released child's pid.
+struct KernelChildCalls(ProcessGeneration);
+
+impl OwnedChildCalls for KernelChildCalls {
+    fn read_generation(&mut self) -> GenerationReading {
+        match process_start_time(self.0.pid) {
+            ProcessStartTime::Started(start) if start == self.0.start_time_micros => {
+                GenerationReading::Exact
+            }
+            ProcessStartTime::Started(_) => GenerationReading::Replaced,
+            ProcessStartTime::NoSuchProcess => GenerationReading::Absent,
+            ProcessStartTime::NotPermitted
+            | ProcessStartTime::LayoutMismatch
+            | ProcessStartTime::Unclassified(_)
+            | ProcessStartTime::NoStartTime => GenerationReading::Unreadable,
         }
     }
+
+    fn send_kill(&mut self) -> Result<(), io::ErrorKind> {
+        // Callers send this only right after reading the exact generation.
+        send_sigkill(self.0.pid as c_int)
+    }
+
+    fn try_reap(&mut self) -> Result<bool, io::ErrorKind> {
+        try_reap_pid(self.0.pid as c_int).map(|status| status.is_some())
+    }
+
+    fn defer_reap(&mut self) {
+        hand_off_late(LateChild::Alone(self.0.pid as c_int));
+    }
+}
+
+/// `terminate_exact_generation`'s read and signal: the same start-time
+/// reading and `SIGKILL` a handle's own termination makes.
+impl ExactSignalCalls for KernelChildCalls {
+    fn read_generation(&mut self) -> GenerationReading {
+        OwnedChildCalls::read_generation(self)
+    }
+
+    fn send_kill(&mut self) -> Result<(), io::ErrorKind> {
+        OwnedChildCalls::send_kill(self)
+    }
+}
+
+impl Clock for KernelChildCalls {
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// The real kernel calls on a barred target, the launcher's suspended direct
+/// child, before any guardian watches it or apart from its guardian.
+struct KernelTargetCalls(c_int);
+
+impl TargetCalls for KernelTargetCalls {
+    fn kill_target(&mut self) -> Result<(), io::ErrorKind> {
+        send_sigkill(self.0)
+    }
+
+    fn try_reap_target(&mut self) -> Result<bool, io::ErrorKind> {
+        try_reap_pid(self.0).map(|status| status.is_some())
+    }
+
+    fn defer_target_reap(&mut self) {
+        hand_off_late(LateChild::Alone(self.0));
+    }
+}
+
+impl Clock for KernelTargetCalls {
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// The real kernel calls on a barred target, its guardian, and the command
+/// pipe to that guardian. Both children are this launcher's direct children.
+struct KernelGuardedCalls {
+    guardian_pid: c_int,
+    target: KernelTargetCalls,
+    command: Option<OwnedFd>,
+}
+
+impl GuardedCalls for KernelGuardedCalls {
+    fn holds_command(&self) -> bool {
+        self.command.is_some()
+    }
+
+    fn write_command(&mut self, byte: u8) -> Result<(), io::ErrorKind> {
+        let Some(command) = &self.command else {
+            return Err(io::ErrorKind::BrokenPipe);
+        };
+        // SAFETY: one byte from this frame, written to a descriptor this
+        // value owns and keeps open for the call.
+        match unsafe { write(command.as_raw_fd(), (&byte as *const u8).cast(), 1) } {
+            1 => Ok(()),
+            -1 => Err(io::Error::last_os_error().kind()),
+            _ => Err(io::ErrorKind::WriteZero),
+        }
+    }
+
+    fn close_command(&mut self) {
+        self.command = None;
+    }
+
+    fn try_reap_guardian(&mut self) -> Result<Option<c_int>, io::ErrorKind> {
+        try_reap_pid(self.guardian_pid)
+    }
+
+    fn kill_guardian(&mut self) -> Result<(), io::ErrorKind> {
+        send_sigkill(self.guardian_pid)
+    }
+
+    fn defer_pair_reap(&mut self) {
+        hand_off_late(LateChild::Pair {
+            guardian: self.guardian_pid,
+            target: self.target.0,
+        });
+    }
+}
+
+impl TargetCalls for KernelGuardedCalls {
+    fn kill_target(&mut self) -> Result<(), io::ErrorKind> {
+        self.target.kill_target()
+    }
+
+    fn try_reap_target(&mut self) -> Result<bool, io::ErrorKind> {
+        self.target.try_reap_target()
+    }
+
+    fn defer_target_reap(&mut self) {
+        self.target.defer_target_reap();
+    }
+}
+
+impl Clock for KernelGuardedCalls {
+    fn now(&mut self) -> Instant {
+        self.target.now()
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        self.target.pause(duration);
+    }
+}
+
+/// Send `SIGKILL` to one PID, never a group: callers pass only a positive PID
+/// of their own unreaped child.
+fn send_sigkill(pid: c_int) -> Result<(), io::ErrorKind> {
+    if pid <= 0 {
+        return Err(io::ErrorKind::InvalidInput);
+    }
+    // SAFETY: a plain pid and signal are passed by value.
+    if unsafe { kill(pid, SIGKILL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error().kind())
+    }
+}
+
+/// One `waitpid(pid, WNOHANG)` under the child-status guard: the raw status
+/// when it reaped the child, `None` while the child is still running.
+fn try_reap_pid(pid: c_int) -> Result<Option<c_int>, io::ErrorKind> {
+    exclusively(&CHILD_STATUS, || waitpid_nohang(pid))
+}
+
+/// One `waitpid(pid, WNOHANG)` with no guard; callers take the guard.
+fn waitpid_nohang(pid: c_int) -> Result<Option<c_int>, io::ErrorKind> {
+    if pid <= 0 {
+        return Err(io::ErrorKind::InvalidInput);
+    }
+    let mut status = 0;
+    // SAFETY: waitpid only observes or reaps this launcher's own child and
+    // writes one c_int; WNOHANG makes it return at once.
+    match unsafe { waitpid(pid, &mut status, WNOHANG) } {
+        reaped if reaped == pid => Ok(Some(status)),
+        0 => Ok(None),
+        -1 => Err(io::Error::last_os_error().kind()),
+        _ => Err(io::ErrorKind::Other),
+    }
+}
+
+/// Give the late collector sole responsibility for reaping this launcher's own
+/// child, or pair of children, that a bounded cleanup gave up on. The cleanup
+/// has already failed and reports so either way. The collector was started
+/// before the launch that created the child, so the hand-off cannot fail.
+fn hand_off_late(child: LateChild) {
+    let _ = crate::late_reap::hand_off(child);
 }
 
 /// Spawn an executable suspended before its first user-space instruction.
@@ -652,6 +870,31 @@ pub fn spawn_barred(
     )
 }
 
+/// Create a suspended child only while the caller's deadline permits it.
+/// If the synchronous spawn or process start-time read returns late, reap before
+/// returning the refusal. The target never runs a user-space instruction.
+pub fn spawn_barred_until(
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &[(OsString, OsString)],
+    cdp_command_read_fd: RawFd,
+    cdp_response_write_fd: RawFd,
+    deadline: Instant,
+) -> Result<BarredChild, SpawnError> {
+    spawn_barred_impl(
+        executable,
+        arguments,
+        environment,
+        cdp_command_read_fd,
+        cdp_response_write_fd,
+        SpawnBarrier {
+            disclaim: true,
+            channel: ChannelMode::Cdp,
+            deadline: Some(deadline),
+        },
+    )
+}
+
 fn spawn_barred_with_responsibility(
     executable: &Path,
     arguments: &[OsString],
@@ -666,8 +909,11 @@ fn spawn_barred_with_responsibility(
         environment,
         cdp_command_read_fd,
         cdp_response_write_fd,
-        disclaim,
-        ChannelMode::Cdp,
+        SpawnBarrier {
+            disclaim,
+            channel: ChannelMode::Cdp,
+            deadline: None,
+        },
     )
 }
 
@@ -687,8 +933,11 @@ pub fn spawn_barred_stdin(
         &[],
         read.as_raw_fd(),
         unused_write.as_raw_fd(),
-        true,
-        ChannelMode::Stdin,
+        SpawnBarrier {
+            disclaim: true,
+            channel: ChannelMode::Stdin,
+            deadline: None,
+        },
     )?;
     drop((read, unused_read, unused_write));
     Ok((child, write))
@@ -713,8 +962,11 @@ pub fn spawn_barred_cursor(
         &[],
         read.as_raw_fd(),
         reply_write.as_raw_fd(),
-        true,
-        ChannelMode::Stdin,
+        SpawnBarrier {
+            disclaim: true,
+            channel: ChannelMode::Stdin,
+            deadline: None,
+        },
     )?;
     Ok((child, write, reply_read))
 }
@@ -741,8 +993,11 @@ pub fn spawn_barred_socket(
         &[],
         helper.as_raw_fd(),
         helper.as_raw_fd(),
-        true,
-        ChannelMode::Socket,
+        SpawnBarrier {
+            disclaim: true,
+            channel: ChannelMode::Socket,
+            deadline: None,
+        },
     )?;
     Ok((child, launcher))
 }
@@ -754,15 +1009,25 @@ enum ChannelMode {
     Socket,
 }
 
+struct SpawnBarrier {
+    disclaim: bool,
+    channel: ChannelMode,
+    deadline: Option<Instant>,
+}
+
 fn spawn_barred_impl(
     executable: &Path,
     arguments: &[OsString],
     environment: &[(OsString, OsString)],
     cdp_command_read_fd: RawFd,
     cdp_response_write_fd: RawFd,
-    disclaim: bool,
-    channel: ChannelMode,
+    barrier: SpawnBarrier,
 ) -> Result<BarredChild, SpawnError> {
+    let SpawnBarrier {
+        disclaim,
+        channel,
+        deadline,
+    } = barrier;
     if !executable.is_absolute() {
         return Err(SpawnError::InvalidExecutable);
     }
@@ -801,6 +1066,14 @@ fn spawn_barred_impl(
         .collect();
     envp.push(std::ptr::null_mut());
 
+    // Any child this launch creates may later be handed to the late collector,
+    // and that hand-off must not be able to fail. So the collector's thread is
+    // started before anything native is allocated. A launch that cannot start
+    // it creates nothing and fails as a fork the system refused would, and
+    // the next launch tries again.
+    crate::late_reap::ensure_launcher_collector(try_reap_pid)
+        .map_err(|error| SpawnError::Fork(error.kind()))?;
+
     prepare_fork_handlers();
 
     let command_source = duplicate_descriptor(cdp_command_read_fd)?;
@@ -816,20 +1089,26 @@ fn spawn_barred_impl(
     // `posix_spawn` may enter framework and libc initialization, so it must run
     // in the ordinary multithreaded process rather than in a child of `fork`.
     let mut target_pid = 0;
-    let spawn_status = unsafe {
-        posix_spawn(
-            &mut target_pid,
-            executable.as_ptr(),
-            &actions,
-            &attributes,
-            argv.as_ptr(),
-            envp.as_ptr(),
-        )
+    let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    let spawn_status = if expired() {
+        None
+    } else {
+        Some(unsafe {
+            posix_spawn(
+                &mut target_pid,
+                executable.as_ptr(),
+                &actions,
+                &attributes,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            )
+        })
     };
     let _ = unsafe { posix_spawn_file_actions_destroy(&mut actions) };
     let _ = unsafe { posix_spawnattr_destroy(&mut attributes) };
     drop(command_source);
     drop(response_source);
+    let spawn_status = spawn_status.ok_or(SpawnError::DeadlineExpired)?;
     if spawn_status != 0 || target_pid <= 0 {
         return Err(SpawnError::Spawn(spawn_status));
     }
@@ -842,8 +1121,10 @@ fn spawn_barred_impl(
     let guardian_pid = unsafe { fork() };
     if guardian_pid < 0 {
         let error = io::Error::last_os_error().kind();
-        let _ = unsafe { kill(target_pid, SIGKILL) };
-        let _ = waitpid_retry(target_pid);
+        // No guardian exists, so nothing else can signal the target before the
+        // launcher reaps it.
+        kill_and_reap_unguarded_target(&mut KernelTargetCalls(target_pid))
+            .map_err(|_| SpawnError::TerminationUnproven)?;
         return Err(SpawnError::Fork(error));
     }
     if guardian_pid == 0 {
@@ -851,30 +1132,34 @@ fn spawn_barred_impl(
     }
     drop(death_read);
 
-    let start_time_micros = match process_start_time(target_pid as u32) {
-        ProcessStartTime::Started(value) => value,
-        ProcessStartTime::NoSuchProcess => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessMissing);
-        }
-        ProcessStartTime::NotPermitted => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessInspectionDenied);
-        }
-        ProcessStartTime::LayoutMismatch => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessLayoutMismatch);
-        }
+    let generation = match process_start_time(target_pid as u32) {
+        ProcessStartTime::Started(value) => Ok(value),
+        ProcessStartTime::NoSuchProcess => Err(SpawnError::ProcessMissing),
+        ProcessStartTime::NotPermitted => Err(SpawnError::ProcessInspectionDenied),
+        ProcessStartTime::LayoutMismatch => Err(SpawnError::ProcessLayoutMismatch),
         // Carries the errno rather than borrowing the layout-mismatch error,
         // so a launch that fails this way can be diagnosed from the failure
         // instead of from a guess about which kernel structure moved.
-        ProcessStartTime::Unclassified(errno) => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessInspectionFailed(errno));
+        ProcessStartTime::Unclassified(errno) => Err(SpawnError::ProcessInspectionFailed(errno)),
+        ProcessStartTime::NoStartTime => Err(SpawnError::ProcessStartTimeMissing),
+    };
+    let start_time_micros = match generation.and_then(|start| {
+        if expired() {
+            Err(SpawnError::DeadlineExpired)
+        } else {
+            Ok(start)
         }
-        ProcessStartTime::NoStartTime => {
-            let _ = terminate_guarded_target(guardian_pid, target_pid, death_write);
-            return Err(SpawnError::ProcessStartTimeMissing);
+    }) {
+        Ok(start) => start,
+        Err(error) => {
+            let mut calls = KernelGuardedCalls {
+                guardian_pid,
+                target: KernelTargetCalls(target_pid),
+                command: Some(death_write),
+            };
+            command_barred_target(&mut calls, GuardianCommand::Terminate)
+                .map_err(|_| SpawnError::TerminationUnproven)?;
+            return Err(error);
         }
     };
 
@@ -1211,100 +1496,56 @@ fn verify_generation(generation: ProcessGeneration) -> Result<(), ProcessControl
     }
 }
 
-fn release_guarded_target(
-    guardian_pid: c_int,
-    target_pid: c_int,
-    command: OwnedFd,
-) -> Result<(), ProcessControlError> {
-    let write_result = write_byte(command.as_raw_fd(), b'R').map_err(ProcessControlError::Signal);
-    drop(command);
-    let guardian_result = wait_for_guardian(guardian_pid);
-    if write_result.is_err() || guardian_result.is_err() {
-        // The target is our unreaped direct child, so its PID cannot have been
-        // reused. A failed guardian command is therefore safe to contain here.
-        let _ = unsafe { kill(target_pid, SIGKILL) };
-        let _ = wait_for_pid(target_pid);
-    }
-    // PREFER THE GUARDIAN'S REASON OVER THE WRITE'S SYMPTOM. A failed write
-    // means the pipe had no reader, which means the guardian had already
-    // exited -- and its exit code says why. Reporting the write error first
-    // discards the answer in favour of the observation that prompted the
-    // question, so a broken pipe reads as an unexplained transport failure
-    // while the cause sits unread in a value this function already holds.
-    if write_result.is_err() && guardian_result.is_err() {
-        return guardian_result;
-    }
-    write_result?;
-    guardian_result
-}
-
-fn terminate_guarded_target(
-    guardian_pid: c_int,
-    target_pid: c_int,
-    command: OwnedFd,
-) -> Result<(), ProcessControlError> {
-    let write_result = write_byte(command.as_raw_fd(), b'T').map_err(ProcessControlError::Signal);
-    drop(command);
-    // Wait for the guardian before reaping the target. Until the launcher reaps
-    // its direct child, the target PID cannot be reused under the guardian.
-    let guardian_result = wait_for_guardian(guardian_pid);
-    if write_result.is_err() || guardian_result.is_err() {
-        let _ = unsafe { kill(target_pid, SIGKILL) };
-    }
-    let target_result = wait_for_pid(target_pid);
-    write_result?;
-    guardian_result?;
-    target_result
-}
-
-fn wait_for_guardian(guardian_pid: c_int) -> Result<(), ProcessControlError> {
-    let status = waitpid_status_retry(guardian_pid).map_err(ProcessControlError::Reap)?;
-    if status != 0 {
-        // Report the EXIT CODE, not the raw wait status. The raw value packs the
-        // code into its high byte, so a guardian that exited 102 surfaces as
-        // 26112 -- a number that looks like corruption and hides the reason the
-        // guardian went to the trouble of recording.
-        return Err(ProcessControlError::GuardianExited(exit_code(status)));
-    }
-    Ok(())
-}
-
 fn wait_for_pid(pid: c_int) -> Result<(), ProcessControlError> {
     waitpid_status_retry(pid)
         .map(|_| ())
         .map_err(ProcessControlError::Reap)
 }
 
-fn waitpid_retry(pid: c_int) -> Result<(), io::ErrorKind> {
-    waitpid_status_retry(pid).map(|_| ())
-}
-
-/// The exit code inside a `waitpid` status.
-///
-/// A normal exit packs the code into the high byte of the low 16 bits. A status
-/// that does not describe a normal exit -- a signalled or stopped child -- has
-/// no exit code, and is reported as the raw value negated so it cannot be
-/// mistaken for one.
-fn exit_code(status: c_int) -> c_int {
-    const WAIT_STATUS_MASK: c_int = 0x7f;
-    if status & WAIT_STATUS_MASK == 0 {
-        (status >> 8) & 0xff
-    } else {
-        -status
-    }
-}
-
+/// Wait for the owned child `pid` to exit and reap it, returning its raw
+/// status. The exit notification is set up before the first reap, so an exit
+/// between that reap and the wait is still reported; a child that had
+/// already exited reports at once. Without a notification the wait falls
+/// back to paced nonblocking reaps.
 fn waitpid_status_retry(pid: c_int) -> Result<c_int, io::ErrorKind> {
-    loop {
-        let mut status = 0;
-        let result = unsafe { waitpid(pid, &mut status, 0) };
-        if result == pid {
-            return Ok(status);
+    if pid <= 0 {
+        return Err(io::ErrorKind::InvalidInput);
+    }
+    let mut calls = KernelDeliberateWait {
+        pid,
+        watch: ChildExitWatch::new(pid as u32).ok(),
+    };
+    wait_for_status(&CHILD_STATUS, &mut calls)
+}
+
+/// The real calls a deliberate wait makes on one owned child.
+struct KernelDeliberateWait {
+    pid: c_int,
+    /// `None` when the exit notification could not be set up.
+    watch: Option<ChildExitWatch>,
+}
+
+impl DeliberateWaitCalls for KernelDeliberateWait {
+    fn try_reap(&mut self) -> Result<Option<c_int>, io::ErrorKind> {
+        // `wait_for_status` holds the guard around this call.
+        waitpid_nohang(self.pid)
+    }
+
+    fn await_exit(&mut self) -> ExitNotice {
+        let Some(watch) = &self.watch else {
+            return ExitNotice::Unavailable;
+        };
+        match watch.wait_without_deadline() {
+            Ok(true) => ExitNotice::Exited,
+            // Returning with no exit event leaves nothing known to wait for.
+            Ok(false) => ExitNotice::Unavailable,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => ExitNotice::Interrupted,
+            Err(_) => ExitNotice::Unavailable,
         }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error.kind());
-        }
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
     }
 }
 
@@ -1383,10 +1624,15 @@ fn duplicate_descriptor(source: RawFd) -> Result<OwnedFd, SpawnError> {
     Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
 }
 
+// Only test fixtures still write whole buffers this way. A command to a
+// guardian goes through `KernelGuardedCalls::write_command` instead, so each
+// interrupted write is retried against the command's deadline.
+#[cfg(test)]
 fn write_byte(fd: RawFd, byte: u8) -> Result<(), io::ErrorKind> {
     write_all_raw(fd, &[byte])
 }
 
+#[cfg(test)]
 fn write_all_raw(fd: RawFd, mut bytes: &[u8]) -> Result<(), io::ErrorKind> {
     while !bytes.is_empty() {
         let written = unsafe { write(fd, bytes.as_ptr().cast(), bytes.len()) };
@@ -1423,6 +1669,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::barred_cleanup::{poll_by, BARRED_CLEANUP_BUDGET};
+    use crate::late_reap::{await_late_reap, take_hand_offs, HandOff, LATE_REAP_INTERVAL};
+
+    /// How long a test waits for the late collector to report a reap. Far
+    /// longer than a killed child takes to exit plus one collector round, so
+    /// it only ends a test whose collector is stuck.
+    const LATE_REAP_WATCHDOG: Duration = Duration::from_secs(10);
 
     /// A copy of this test binary under `/tmp`, to hand to `spawn_barred` and
     /// its variants instead of `std::env::current_exe()`.
@@ -1719,11 +1972,17 @@ mod tests {
         socket.write_all(requirement.as_bytes()).unwrap();
     }
 
-    fn read_report(socket: &mut std::os::unix::net::UnixStream) -> String {
-        use std::io::Read;
+    fn arm_report_timeout(socket: &std::os::unix::net::UnixStream) {
+        // A helper can finish and close its end before the launcher asks to
+        // read. macOS rejects SO_RCVTIMEO after that close, hiding the report,
+        // so arm the deadline while the helper is still suspended.
         socket
             .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+            .expect("arm report timeout before helper release");
+    }
+
+    fn read_report(socket: &mut std::os::unix::net::UnixStream) -> String {
+        use std::io::Read;
         let mut report = String::new();
         socket.read_to_string(&mut report).expect("read report");
         report
@@ -1750,6 +2009,7 @@ mod tests {
 
         // This process spawned the helper and is the peer on its socket.
         let (child, mut socket) = spawn_barred_socket(&executable, &helper_args).unwrap();
+        arm_report_timeout(&socket);
         let child = child.release().unwrap();
         send_requirement(&mut socket, &requirement);
         socket.write_all(&[1]).unwrap();
@@ -1765,7 +2025,8 @@ mod tests {
         // A different live child does the last I/O on this process's end.
         // It has its own pid; the fixture does not recycle the parent's pid.
         let (child, mut socket) = spawn_barred_socket(&executable, &helper_args).unwrap();
-        let child = child.release().unwrap();
+        arm_report_timeout(&socket);
+        let mut child = child.release().unwrap();
         send_requirement(&mut socket, &requirement);
         let (_unused_read, unused_write) = create_pipe().unwrap();
         let writer = spawn_barred(
@@ -1778,7 +2039,19 @@ mod tests {
         .unwrap()
         .release()
         .unwrap();
-        assert_eq!(read_report(&mut socket), "not-the-parent");
+        let report = read_report(&mut socket);
+        // EOF can arrive just before the child becomes reapable. Preserve both
+        // halves of its outcome so a bad report is not mistaken for a crash.
+        let mut status = None;
+        for _ in 0..500 {
+            status = child.try_wait_status();
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(status, Some(0), "helper report: {report:?}");
+        assert_eq!(report, "not-the-parent");
         writer.terminate_and_reap().unwrap();
         child.wait().unwrap();
 
@@ -1788,6 +2061,7 @@ mod tests {
             &fixture_args("launch::tests::exec_parent_fixture"),
         )
         .unwrap();
+        arm_report_timeout(&channel);
         let parent = parent.release().unwrap();
         assert_eq!(read_report(&mut channel), "parent-executed");
         parent.wait().unwrap();
@@ -1840,6 +2114,7 @@ mod tests {
             &fixture_args("launch::tests::parent_peer_check_fixture"),
         )
         .unwrap();
+        arm_report_timeout(&link);
         let helper = helper.release().unwrap();
         // The new image keeps the helper link and fd 3, the test's channel.
         assert_eq!(unsafe { fcntl(link.as_raw_fd(), F_SETFD, 0) }, 0);
@@ -2498,6 +2773,313 @@ mod tests {
             ProcessStartTime::NoSuchProcess
         );
         assert_reaped_by_launcher(generation.pid);
+    }
+
+    #[test]
+    fn reaping_an_exited_released_target_reaps_it_in_the_launcher() {
+        let _serial = serialize_launch_fixtures();
+        let released = spawn_shell("exit 0")
+            .release()
+            .expect("release exact generation");
+        let generation = released.generation();
+        assert!(released
+            .watch_exit()
+            .expect("watch the target")
+            .wait(Duration::from_secs(5))
+            .expect("observe the exit"));
+
+        released.reap_exited().expect("reap the exited target");
+
+        assert_reaped_by_launcher(generation.pid);
+    }
+
+    // A broken wait may still hold CHILD_STATUS, which the generation check
+    // also needs. Give the rescue its own bound so it cannot hide the failure.
+    fn rescue_after_timeout(generation: ProcessGeneration) {
+        let (done, rescued) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(terminate_exact_generation(generation));
+        });
+        let _ = rescued.recv_timeout(Duration::from_secs(1));
+    }
+
+    /// A target that is still running is left running, not waited out and not
+    /// killed by the handle's destructor, once the reap budget is spent. It is
+    /// handed to the late collector instead, which reaps it once it exits.
+    #[test]
+    fn reaping_a_running_released_target_gives_up_within_the_budget() {
+        let _serial = serialize_launch_fixtures();
+        let released = spawn_shell("exec /bin/sleep 30")
+            .release()
+            .expect("release exact generation");
+        let generation = released.generation();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let reaper = std::thread::spawn(move || {
+            // Hand-offs are recorded per thread, so these are exactly the
+            // ones this reap made.
+            let _ = take_hand_offs();
+            let result = released.reap_exited();
+            let _ = sender.send((result, take_hand_offs()));
+        });
+        let outcome = receiver.recv_timeout(RELEASED_CHILD_CLEANUP_BUDGET + Duration::from_secs(3));
+        let elapsed = started.elapsed();
+        if outcome.is_err() {
+            // A reap that overran its budget may still be polling the target.
+            // Kill the target only while this fixture's exact generation still
+            // holds the PID, and never wait for the stuck thread.
+            rescue_after_timeout(generation);
+        }
+        let (result, hand_offs) = outcome.expect("the reap returned within its budget");
+        reaper.join().expect("join the reap thread");
+
+        assert_eq!(
+            result,
+            Err(ProcessControlError::Reap(io::ErrorKind::TimedOut))
+        );
+        let [(hand_off, LateChild::Alone(handed))] = hand_offs[..] else {
+            panic!("expected the target alone to be handed off: {hand_offs:?}");
+        };
+        assert_eq!(handed, generation.pid as c_int);
+        assert!(
+            elapsed >= RELEASED_CHILD_CLEANUP_BUDGET
+                && elapsed < RELEASED_CHILD_CLEANUP_BUDGET + Duration::from_secs(3),
+            "the reap took {elapsed:?}"
+        );
+        assert_eq!(
+            process_start_time(generation.pid),
+            ProcessStartTime::Started(generation.start_time_micros),
+            "the handle signalled a target it was only asked to reap"
+        );
+        assert_eq!(
+            terminate_exact_generation(generation),
+            Ok(TerminationOutcome::Signalled)
+        );
+        // The collector is now the target's only waiter, so the test waits for
+        // the report tied to this hand-off rather than for the target itself.
+        // That report is the proof of the reap: a later wait on the PID could
+        // meet a new process that has reused it.
+        assert!(
+            await_late_reap(hand_off, generation.pid as c_int, LATE_REAP_WATCHDOG),
+            "the late collector did not reap the killed target"
+        );
+    }
+
+    #[test]
+    fn dropping_a_released_target_kills_and_reaps_it() {
+        let _serial = serialize_launch_fixtures();
+        let released = spawn_shell("exec /bin/sleep 30")
+            .release()
+            .expect("release exact generation");
+        let generation = released.generation();
+
+        drop(released);
+
+        assert_eq!(
+            process_start_time(generation.pid),
+            ProcessStartTime::NoSuchProcess
+        );
+        assert_reaped_by_launcher(generation.pid);
+    }
+
+    /// Stop a fixture's guardian and confirm the stop, so the command the
+    /// launcher writes next is never read.
+    fn stop_guardian(child: &BarredChild) -> (c_int, u64) {
+        let guardian = child.guardian_pid;
+        // Do not stop a child unless the timeout path can identify it again.
+        let ProcessStartTime::Started(start) = process_start_time(guardian as u32) else {
+            panic!("the fixture guardian has no readable start time");
+        };
+        assert_eq!(unsafe { kill(guardian, SIGSTOP) }, 0, "stop the guardian");
+        let end = Instant::now() + BARRED_CLEANUP_BUDGET;
+        let status = poll_by(&mut KernelTargetCalls(guardian), end, |_| {
+            let mut status = 0;
+            // SAFETY: this is the fixture's own child. WUNTRACED reports
+            // the stop and WNOHANG keeps the setup itself bounded.
+            match unsafe { waitpid(guardian, &mut status, WUNTRACED | WNOHANG) } {
+                0 => Ok(None),
+                pid if pid == guardian => Ok(Some(status)),
+                _ => Err(io::Error::last_os_error().kind()),
+            }
+        })
+        .expect("observe the guardian's stop before the setup deadline");
+        assert_eq!(status & 0x7f, 0x7f, "the guardian is stopped");
+        (guardian, start)
+    }
+
+    /// A pre-release command whose guardian is stopped gives up within one
+    /// budget and fails, never runs the target, and leaves neither child
+    /// waitable by the launcher.
+    fn assert_a_stopped_guardian_cannot_hold(
+        name: &str,
+        command: fn(BarredChild) -> Result<(), ProcessControlError>,
+    ) {
+        let _serial = serialize_launch_fixtures();
+        let directory = TestDirectory::new(name);
+        let effect = directory.join("effect");
+        let child = spawn_shell(&format!(
+            "printf ran > '{}'; exec /bin/sleep 30",
+            effect.display()
+        ));
+        let target = child.generation().pid;
+        let (guardian, guardian_start) = stop_guardian(&child);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let commander = std::thread::spawn(move || {
+            // Hand-offs are recorded per thread, so these are exactly the
+            // ones this command made.
+            let _ = take_hand_offs();
+            let result = command(child);
+            let _ = sender.send((result, take_hand_offs()));
+        });
+        let result = receiver.recv_timeout(BARRED_CLEANUP_BUDGET + Duration::from_secs(3));
+        let elapsed = started.elapsed();
+        if matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            // A broken command can still be waiting on the stopped child.
+            // A slow sender alone isn't evidence the PID still belongs to it,
+            // so only the guardian's exact generation is killed.
+            rescue_after_timeout(ProcessGeneration {
+                pid: guardian as u32,
+                start_time_micros: guardian_start,
+            });
+        }
+        // A timed-out command may still be blocked even after the rescue
+        // attempt. Never wait for its thread to prove it missed the deadline.
+        let (result, hand_offs) = result.expect("the command returned within its budget");
+        commander.join().expect("join the command thread");
+
+        assert_eq!(
+            result,
+            Err(ProcessControlError::Reap(io::ErrorKind::TimedOut)),
+            "a stalled guardian must fail the command"
+        );
+        assert!(
+            elapsed < BARRED_CLEANUP_BUDGET + Duration::from_secs(1),
+            "took {elapsed:?}"
+        );
+        assert_eq!(
+            fs::read(&effect)
+                .expect_err("the target must not run")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_reaped_directly_or_late(&[guardian, target as c_int], &hand_offs);
+    }
+
+    /// Confirm the launcher reaped each of `pids`: either the command did so
+    /// itself, or it handed the PID to the late collector in `hand_offs` and
+    /// the collector reported reaping it.
+    ///
+    /// A handed-off PID belongs to the collector, so the test awaits the report
+    /// tied to that hand-off and never waits for the PID itself, which could
+    /// take the status the collector is waiting for. A PID nothing handed off
+    /// has no other waiter, so one non-blocking wait must find nothing left.
+    fn assert_reaped_directly_or_late(pids: &[c_int], hand_offs: &[(HandOff, LateChild)]) {
+        for &pid in pids {
+            let deferred = hand_offs.iter().find(|(_, child)| match *child {
+                LateChild::Alone(held) => held == pid,
+                LateChild::Pair { guardian, target } => guardian == pid || target == pid,
+            });
+            match deferred {
+                Some(&(hand_off, _)) => assert!(
+                    await_late_reap(hand_off, pid, LATE_REAP_WATCHDOG),
+                    "the late collector did not reap {pid} from {hand_offs:?}"
+                ),
+                None => assert_reaped_by_launcher(pid as u32),
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopped_guardian_cannot_hold_a_release_past_its_budget() {
+        assert_a_stopped_guardian_cannot_hold("stalled-release", |child| {
+            child.release().map(|_released| ())
+        });
+    }
+
+    #[test]
+    fn a_stopped_guardian_cannot_hold_a_termination_past_its_budget() {
+        assert_a_stopped_guardian_cannot_hold("stalled-terminate", BarredChild::terminate_and_reap);
+    }
+
+    /// A guardian and target handed off together are real, unreaped children
+    /// of the launcher, and the collector reaps each once, reporting each
+    /// against this hand-off. The test never waits for either PID itself.
+    #[test]
+    fn a_handed_off_pair_of_real_children_is_reaped_once_each_by_the_collector() {
+        let _serial = serialize_launch_fixtures();
+        let mut child = spawn_shell("exec /bin/sleep 30");
+        let guardian = child.guardian_pid;
+        let target = child.generation().pid as c_int;
+        // Takes the command pipe, so dropping the handle commands nothing.
+        let mut calls = child.guarded_calls();
+        drop(child);
+        let _ = take_hand_offs();
+
+        // Both children are still running: the guardian waits on its pipe and
+        // the target is suspended.
+        calls.defer_pair_reap();
+        let hand_offs = take_hand_offs();
+        let [(hand_off, handed)] = hand_offs[..] else {
+            panic!("expected one hand-off: {hand_offs:?}");
+        };
+        assert_eq!(handed, LateChild::Pair { guardian, target });
+
+        // With its pipe closed the guardian kills the target and exits, so
+        // both exit only after the hand-off.
+        calls.close_command();
+        drop(calls);
+
+        assert!(
+            await_late_reap(hand_off, guardian, LATE_REAP_WATCHDOG),
+            "the collector did not report reaping the guardian"
+        );
+        assert!(
+            await_late_reap(hand_off, target, LATE_REAP_WATCHDOG),
+            "the collector did not report reaping the target"
+        );
+        // Each PID was reaped once: a few more rounds bring no second report.
+        for pid in [guardian, target] {
+            assert!(
+                !await_late_reap(hand_off, pid, 3 * LATE_REAP_INTERVAL),
+                "{pid} was reported reaped twice"
+            );
+        }
+    }
+
+    /// A launch whose late collector cannot be started fails before it
+    /// allocates anything native, and the next launch starts normally.
+    #[test]
+    fn a_launch_whose_late_collector_cannot_start_creates_nothing_and_the_next_retries() {
+        let _serial = serialize_launch_fixtures();
+        // Descriptor numbers far past any process's table: a launch that got
+        // as far as duplicating them, its first native allocation, fails there.
+        let unopened = 1 << 20;
+        let attempt = || {
+            spawn_barred(
+                Path::new("/bin/sh"),
+                &[OsString::from("-c"), OsString::from("exit 0")],
+                &[],
+                unopened,
+                unopened + 1,
+            )
+            .map(drop)
+        };
+
+        crate::late_reap::refuse_collector_start_on_this_thread(true);
+        let refused = attempt();
+        crate::late_reap::refuse_collector_start_on_this_thread(false);
+        assert_eq!(refused, Err(SpawnError::Fork(io::ErrorKind::WouldBlock)));
+
+        // The same launch with the collector available reaches the descriptor
+        // duplication, so the refusal came before it.
+        assert!(matches!(attempt(), Err(SpawnError::DuplicateDescriptor(_))));
+
+        spawn_shell("exit 0")
+            .terminate_and_reap()
+            .expect("the next launch starts and is cleaned up");
     }
 
     #[test]

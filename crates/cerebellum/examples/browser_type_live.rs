@@ -815,7 +815,7 @@ mod probe {
         planes.browser = Arc::new(
             BrowserPlane::with_session_gate(
                 planes.sessions.clone(),
-                planes.lease_clock.clone(),
+                planes.lease_clock().clone(),
                 10_000,
             )
             .with_result_schema_enforcement(

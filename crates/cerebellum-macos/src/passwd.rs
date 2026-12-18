@@ -5,7 +5,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
 
-pub(crate) fn home(uid: libc::uid_t) -> io::Result<PathBuf> {
+/// Home recorded for `uid` by directory services, without consulting the environment.
+pub fn home(uid: libc::uid_t) -> io::Result<PathBuf> {
     let mut buffer = vec![0; 1024];
     loop {
         let mut passwd = MaybeUninit::<libc::passwd>::uninit();

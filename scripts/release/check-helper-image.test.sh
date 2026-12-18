@@ -60,6 +60,38 @@ sign fda
 "$checker" "$scratch/pim" pim
 "$checker" "$scratch/fda" fda
 
+# libc requests libiconv for both helpers. Only the Mail and Messages helper
+# lists it as a dependency. Check the actual install name in the diff.
+build pim "$pim_info" pim-iconv -C 'link-arg=-Wl,-needed-liconv'
+refuses 'PIM with unused libiconv' '+/usr/lib/libiconv.2.dylib' --unsigned "$scratch/pim-iconv" pim
+
+# Only browser setup needs to query the user at the console.
+for role in pim fda; do
+  build "$role" "$root/crates/cerebellum-ability-$role/Info.plist" "$role-console" \
+    -C 'link-arg=-Wl,-needed_framework,SystemConfiguration'
+  refuses "$role with the console framework" \
+    '+/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration' \
+    --unsigned "$scratch/$role-console" "$role"
+done
+
+# Reject earlier wording for each permission, including the version that
+# mentioned contact groups but omitted accounts.
+for key in NSCalendarsFullAccessUsageDescription NSRemindersFullAccessUsageDescription NSContactsUsageDescription; do
+  cp "$pim_info" "$scratch/wrong-usage.plist"
+  case "$key" in
+    NSCalendarsFullAccessUsageDescription)
+      wording='Browser and Computer Use reads the calendars you choose for your Alfonsos.' ;;
+    NSRemindersFullAccessUsageDescription)
+      wording='Browser and Computer Use reads the reminder lists you choose for your Alfonsos.' ;;
+    NSContactsUsageDescription)
+      wording='Browser and Computer Use reads the contact groups you choose for your Alfonsos.' ;;
+  esac
+  /usr/libexec/PlistBuddy -c "Set :$key $wording" "$scratch/wrong-usage.plist"
+  build pim "$scratch/wrong-usage.plist" wrong-usage
+  refuses "PIM wrong $key wording" "$key must match approved wording" \
+    --unsigned "$scratch/wrong-usage" pim
+done
+
 # The compiler may have produced an ad-hoc signature even before codesign ran.
 cp "$scratch/fda" "$scratch/unsigned"
 codesign --remove-signature "$scratch/unsigned"
@@ -133,3 +165,4 @@ for role in pim fda; do
   "$checker" --cargo-tree "$role"
   PATH="$scratch:$PATH" refuses "$role with an unlisted package" '+unlisted-fixture v1.2.3' --cargo-tree "$role"
 done
+finished=1

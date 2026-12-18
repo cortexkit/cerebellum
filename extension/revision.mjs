@@ -35,6 +35,8 @@
 // Revision 25 checks keyboard target focus from the frame's isolated world.
 // Revision 26 binds that check and a focus readback to guarded keyboard input.
 // Revision 27 can also confirm same-document focus traversal after Tab or Shift+Tab.
+// Revision 28 bounds input times separately for each frame's clock.
+// Revision 29 also uses message order to distinguish events on rounded clock ticks.
 // Revision 30 requires an acknowledged, per-command input mark for attribution.
 // Revision 31 requires a matching Chrome event stamp or a derived event of its anchor.
 // Revision 32 omits typed line breaks on a verified single-line input.

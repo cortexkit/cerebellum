@@ -1,6 +1,14 @@
 //! Pipe-backed CDP readiness for an attested browser launch.
 
-use std::cmp;
+#[path = "browser_launch_service/handshake_drive.rs"]
+mod handshake_drive;
+pub use handshake_drive::complete_pipe_handshake;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, windows_agent_browser_reviewed)
+))]
+pub(crate) use handshake_drive::complete_pipe_handshake_until;
 use std::io;
 // Only the unix pipe implementation below drives these traits. The readiness
 // loop's `pipe.read` is this module's own trait method, not io::Read, so on a
@@ -131,6 +139,10 @@ impl PipeHandshake {
         let deadline = released_at
             .checked_add(Duration::from_millis(deadline_ms.get()))
             .ok_or(HandshakeBuildError::DeadlineOverflow)?;
+        Self::until(released_at, deadline)
+    }
+
+    fn until(released_at: Instant, deadline: Instant) -> Result<Self, HandshakeBuildError> {
         let mut transport = CdpTransport::new();
         let command = transport
             .issue_command(HANDSHAKE_METHOD, None, None, released_at)
@@ -330,6 +342,7 @@ pub enum ReadinessCleanupStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchReadinessError {
     HandshakeSetupFailed,
+    Cancelled,
     ProfileStartupIndeterminate(ProfileStartupIndeterminate),
     CleanupFailed {
         primary: Option<ProfileStartupIndeterminate>,
@@ -344,116 +357,6 @@ pub struct ReadyAttestedBrowser<P, IO> {
     pub transport: CdpTransport,
     pub decoder: CdpFrameDecoder,
     pub browser_version: BrowserVersion,
-}
-
-pub fn complete_pipe_handshake<P, IO, C, R>(
-    released: ReleasedAttestedBrowser<P>,
-    mut pipe: IO,
-    deadline_ms: NonZeroU64,
-    clock: &mut C,
-    rollback: &mut R,
-) -> Result<ReadyAttestedBrowser<P, IO>, LaunchReadinessError>
-where
-    P: HandshakeProcess,
-    IO: CdpPipeIo,
-    C: HandshakeClock,
-    R: FailedLaunchRollback,
-{
-    let ReleasedAttestedBrowser {
-        attestation,
-        observed_executable_identity_chain: _,
-        mut process,
-        released_at,
-    } = released;
-    let mut handshake = match PipeHandshake::new(released_at, deadline_ms) {
-        Ok(handshake) => handshake,
-        Err(_) => {
-            return match process.terminate_and_reap() {
-                Ok(()) => Err(LaunchReadinessError::HandshakeSetupFailed),
-                Err(_) => Err(LaunchReadinessError::CleanupFailed {
-                    primary: None,
-                    stage: ReadinessCleanupStage::Reap,
-                }),
-            }
-        }
-    };
-
-    let initial_state = if pipe.write_frame(handshake.request_bytes()).is_err() {
-        handshake.observe(clock.now(), None, true, &[])
-    } else {
-        PipeHandshakeState::Pending
-    };
-    if let PipeHandshakeState::Failed(failure) = initial_state {
-        return Err(finish_failed_handshake(process, failure, rollback));
-    }
-
-    let mut read_buffer = vec![0; READ_CHUNK_BYTES];
-    loop {
-        let child_exit = process.observe_exit();
-        let (pipe_closed, bytes) = if child_exit.is_some() {
-            (false, &[][..])
-        } else {
-            match pipe.read(&mut read_buffer) {
-                Ok(PipeRead::Bytes(bytes)) if bytes <= read_buffer.len() => {
-                    (false, &read_buffer[..bytes])
-                }
-                Ok(PipeRead::Bytes(_)) => (true, &[][..]),
-                Ok(PipeRead::WouldBlock) => (false, &[][..]),
-                Ok(PipeRead::Closed) | Err(_) => (true, &[][..]),
-            }
-        };
-        let state = handshake.observe(clock.now(), child_exit, pipe_closed, bytes);
-        match state {
-            PipeHandshakeState::Pending => {
-                let remaining = handshake.deadline().saturating_duration_since(clock.now());
-                clock.sleep(cmp::min(POLL_INTERVAL, remaining));
-            }
-            PipeHandshakeState::Ready(browser_version) => {
-                let (transport, decoder) = handshake.into_transport_parts();
-                return Ok(ReadyAttestedBrowser {
-                    attestation,
-                    process,
-                    pipe,
-                    transport,
-                    decoder,
-                    browser_version,
-                });
-            }
-            PipeHandshakeState::Failed(failure) => {
-                return Err(finish_failed_handshake(process, failure, rollback));
-            }
-        }
-    }
-}
-
-fn finish_failed_handshake<P, R>(
-    process: P,
-    failure: ProfileStartupIndeterminate,
-    rollback: &mut R,
-) -> LaunchReadinessError
-where
-    P: HandshakeProcess,
-    R: FailedLaunchRollback,
-{
-    let reap = match failure.cause {
-        ProfileStartupCause::ChildExit => process.wait_and_reap(),
-        ProfileStartupCause::PipeClosed | ProfileStartupCause::DeadlineExpired => {
-            process.terminate_and_reap()
-        }
-    };
-    if reap.is_err() {
-        return LaunchReadinessError::CleanupFailed {
-            primary: Some(failure),
-            stage: ReadinessCleanupStage::Reap,
-        };
-    }
-    if rollback.rollback(&failure).is_err() {
-        return LaunchReadinessError::CleanupFailed {
-            primary: Some(failure),
-            stage: ReadinessCleanupStage::Rollback,
-        };
-    }
-    LaunchReadinessError::ProfileStartupIndeterminate(failure)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

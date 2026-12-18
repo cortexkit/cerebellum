@@ -8,11 +8,10 @@ use std::{io, path::Path};
 
 use cerebellum_ability::{
     cursor::CursorContext,
-    filter::check_page_scope,
     ids::validate_id,
-    page::{CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
+    page::{self, CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
     schema::MAX_LIMIT,
-    Item, Token,
+    Token,
 };
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -114,7 +113,7 @@ impl Launcher for Unverified {
     }
 }
 
-fn failure(error: Failure) -> Refusal {
+pub(super) fn failure(error: Failure) -> Refusal {
     match error {
         Failure::Unverified => Refusal::Unavailable("helper_unverified"),
         Failure::RevisionMismatch => Refusal::Unavailable("helper_revision_mismatch"),
@@ -497,86 +496,11 @@ fn setup_state(
     }
 }
 
-fn validate_result(
-    token: Token,
-    operation: ReadOperation,
-    mut value: Value,
-) -> Result<Value, Refusal> {
-    let object = value.as_object().ok_or(Refusal::SourceFailed)?;
-    match operation {
-        ReadOperation::Call { op, args, scope } => {
-            let operation = token.operation(&op).expect("validated operation");
-            let (items, cursor) = if operation.is_list {
-                if object
-                    .keys()
-                    .any(|key| key != "items" && key != "next_cursor")
-                {
-                    return Err(Refusal::SourceFailed);
-                }
-                (
-                    object
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .ok_or(Refusal::SourceFailed)?
-                        .clone(),
-                    object.get("next_cursor").cloned(),
-                )
-            } else {
-                if object.len() != 1 {
-                    return Err(Refusal::SourceFailed);
-                }
-                (
-                    vec![object.get("item").ok_or(Refusal::SourceFailed)?.clone()],
-                    None,
-                )
-            };
-            if items.len()
-                > args
-                    .as_json()
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(100) as usize
-            {
-                return Err(Refusal::SourceFailed);
-            }
-            let mut items = items
-                .into_iter()
-                .map(|item| {
-                    Item::from_json(operation.item_kind, item).map_err(|_| Refusal::SourceFailed)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            check_page_scope(&scope, &items).map_err(|_| Refusal::SourceFailed)?;
-            for item in &mut items {
-                item.normalize().map_err(|_| Refusal::SourceFailed)?;
-            }
-            if let Some(cursor) = cursor {
-                if items.is_empty() {
-                    return Err(Refusal::SourceFailed);
-                }
-                let cursor = cursor.as_str().ok_or(Refusal::SourceFailed)?;
-                CursorContext::for_call(token, &op, &args, &scope)
-                    .and_then(|ctx| ctx.validate(cursor))
-                    .map_err(|_| Refusal::SourceFailed)?;
-            }
-            if serde_json::to_vec(&items)
-                .map_err(|_| Refusal::SourceFailed)?
-                .len()
-                > MAX_PAGE_BYTES
-            {
-                return Err(Refusal::SourceFailed);
-            }
-            if operation.is_list {
-                value["items"] = json!(items);
-            } else {
-                if items[0].id() != args.as_json()["id"].as_str().expect("validated id") {
-                    return Err(Refusal::SourceFailed);
-                }
-                value["item"] = json!(items[0]);
-            }
-        }
-        _ => return Err(Refusal::SourceFailed),
-    }
-    Ok(value)
+fn validate_result(token: Token, operation: ReadOperation, value: Value) -> Result<Value, Refusal> {
+    let ReadOperation::Call { op, args, scope } = operation else {
+        return Err(Refusal::SourceFailed);
+    };
+    page::validate_result(token, &op, &args, &scope, value).map_err(|_| Refusal::SourceFailed)
 }
 
 fn validate_choices(

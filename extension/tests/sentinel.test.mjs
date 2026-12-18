@@ -26,6 +26,53 @@ test("sentinel never records focus or tab visibility as interaction", () => {
   assert.equal(s.send("sample").sequence, 0);
 });
 
+test("only the worker for the current sentinel can place an input mark without changing history", t => {
+  const wall = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => wall);
+  const s = sentinel();
+  const timestamp = (wall - 30_000) / 1000;
+  const mark = { documentId: "document-one", mark: "this-command", timestamp, expectations: [{ kind: "wheel" }] };
+  s.event({ type: "pointerdown", isTrusted: true });
+  const before = s.send("sample");
+  assert.equal(s.send("mark", mark, { id: "extension-id", tab: { id: 2 } }), undefined);
+  assert.equal(s.send("mark", mark, { id: "another-extension" }), undefined);
+  assert.equal(s.send("mark", { ...mark, documentId: "different" }), undefined);
+  const ack = s.send("mark", mark);
+  assert.equal(ack.mark, mark.mark);
+  assert.equal(ack.stampAccepted, true);
+  assert.deepEqual(ack.interactions, before.interactions);
+  assert.equal(ack.sequence, before.sequence);
+  assert.equal(s.messages.length, 2);
+  s.event({ type: "wheel", isTrusted: true, timeStamp: s.eventTimestamp(timestamp) });
+  assert.equal(s.messages.at(-1).interactions.at(-1).agent, mark.mark);
+});
+
+test("restoring the same document from the back-forward cache ends the previous observation", async () => {
+  const f = await setup();
+  const epoch = await f.epochs.sample(2);
+  const continuity = f.epochs.record(2).continuity;
+  const observer = f.chrome.sentinels.get("2:0");
+  const first = observer.send("sample").documentId;
+  observer.event({ type: "pageshow", isTrusted: true, persisted: false });
+  assert.equal(observer.send("sample").documentId, first);
+  observer.event({ type: "pageshow", isTrusted: true, persisted: true });
+  assert.notEqual(observer.send("sample").documentId, first);
+  await assert.rejects(f.epochs.check(2, epoch, continuity), { reason: "observer_unavailable" });
+});
+
+test("restoring a cached document cannot reuse its pending mark", t => {
+  const wall = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => wall);
+  const s = sentinel();
+  const timestamp = (wall - 30_000) / 1000;
+  const mark = { documentId: "document-one", mark: "before-restore", timestamp, expectations: [{ kind: "wheel" }] };
+  assert.equal(s.send("mark", mark).stampAccepted, true);
+  s.event({ type: "pageshow", isTrusted: true, persisted: true });
+  assert.equal(s.send("mark", mark), undefined);
+  s.event({ type: "wheel", isTrusted: true, timeStamp: s.eventTimestamp(timestamp) });
+  assert.deepEqual(s.send("sample").interactions.map(event => event.agent), [undefined]);
+});
+
 test("sentinel withdrawal removes all page input observers", () => {
   const s = sentinel();
   assert.ok(s.listeners > 0);

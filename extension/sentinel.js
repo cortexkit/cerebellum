@@ -9,8 +9,10 @@
   const runtime = chrome.runtime;
   // randomUUID is secure-context-only; getRandomValues also works on HTTP.
   // Keep a cryptographically random identity even on an insecure document.
-  const documentId = typeof crypto.randomUUID === "function" ? crypto.randomUUID()
+  const instance = typeof crypto.randomUUID === "function" ? crypto.randomUUID()
     : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+  let documentId = instance;
+  let restores = 0;
   let sequence = 0;
   let enabled = true;
   let activeMark;
@@ -36,6 +38,7 @@
     taskEnd.port1.close();
     taskEnd.port2.close();
     for (const type of types) removeEventListener(type, observe, true);
+    removeEventListener("pageshow", restore, true);
     // Invalidated bindings can throw even while removing a listener.
     try { runtime?.onMessage.removeListener(receive); } catch {}
     if (globalThis.__ckAgentSentinel === state) delete globalThis.__ckAgentSentinel;
@@ -51,6 +54,16 @@
     try {
       runtime.sendMessage({ kind: "agent-interaction", ...observation() }).catch(() => {});
     } catch { teardown(); }
+  };
+  // Chrome can reuse its document ID when restoring an isolated world. The
+  // old observation and its pending mark must not authorize more input.
+  const restore = event => {
+    if (!event.isTrusted || !event.persisted || !isAlive()) return;
+    documentId = `${instance}:${++restores}`;
+    sequence = 0;
+    dropMark();
+    interactions.length = 0;
+    notify();
   };
   const focusedElement = () => {
     let node = document.activeElement;
@@ -135,6 +148,7 @@
   };
   const types = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "keydown", "keypress", "keyup", "beforeinput", "input", "wheel", "touchstart", "touchend"];
   for (const type of types) addEventListener(type, observe, { capture: true, passive: true });
+  addEventListener("pageshow", restore, { capture: true, passive: true });
   const receive = (message, sender, reply) => {
     if (!isAlive() || sender.id !== runtime.id || !message || message.kind !== "agent-sentinel") return;
     if (message.operation === "mark" || message.operation === "close") {

@@ -11,6 +11,8 @@ use crate::computer_grants::{
 
 use super::*;
 
+mod durable_projection;
+
 const NOW: u64 = 1_000;
 const MACHINE: &str = "this-machine";
 
@@ -183,6 +185,36 @@ fn revoked_and_expired_legacy_rows_are_not_imported() {
     assert!(grants.live_rows(None, NOW).unwrap().is_empty());
     assert!(!grants.revoke("unknown", NOW).unwrap());
     assert!(storage.load().unwrap().unwrap().grants.is_empty());
+}
+
+#[test]
+fn legacy_timed_website_rows_are_kept_in_memory_for_ordering_but_never_saved_or_live() {
+    let mut timed = browser(MACHINE);
+    timed.expires_at_ms = Some(NOW + 60_000);
+    let storage = Arc::new(InMemoryAgentGrantStorage::default());
+    let legacy = legacy(vec![timed.clone()], vec![timed], Vec::new());
+    let grants = open(storage.clone(), &legacy);
+    assert!(grants.live_rows(None, NOW).unwrap().is_empty());
+    assert!(storage.load().unwrap().is_none());
+    grants.upsert(row(), NOW).unwrap();
+    let saved = storage.load().unwrap().unwrap();
+    assert_eq!(saved.grants.len(), 1);
+    assert!(matches!(saved.grants[0].subject, GrantSubject::App(_)));
+    let holder = GrantHolder::Head {
+        agent_id: "head".into(),
+    };
+    let subject = GrantSubject::Origin("https://example.com".into());
+    for target in [BrowserTarget::AgentProfile, BrowserTarget::UserBrowser] {
+        let kept = grants
+            .browser_answer_row(&holder, &subject, target)
+            .unwrap()
+            .expect("the timed row is still ordering evidence in this process");
+        assert!(kept.temporary_website());
+    }
+    let reopened = open(storage, &empty_legacy());
+    let rows = reopened.live_rows(None, NOW).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].subject, GrantSubject::App(_)));
 }
 
 #[test]
@@ -399,7 +431,23 @@ fn upgrade_keeps_id_and_target_and_machine_are_independent_identities() {
         .find(|row| row.browser_target == Some(BrowserTarget::UserBrowser))
         .unwrap();
     assert!(grants.live_rows(None, NOW).unwrap().contains(other));
-    assert_eq!(storage.load().unwrap().unwrap().grants.len(), 2);
+    // The timed upgrade replaced the Always row in memory only, so the file
+    // keeps just the other target's row.
+    assert_eq!(
+        storage.load().unwrap().unwrap().grants,
+        std::slice::from_ref(other)
+    );
+    assert_eq!(
+        grants
+            .browser_answer_row(
+                &upgraded.holder,
+                &upgraded.subject,
+                BrowserTarget::AgentProfile
+            )
+            .unwrap()
+            .map(|row| row.id),
+        Some(id.clone())
+    );
     assert_eq!(
         grants.live_rows(None, NOW + 1).unwrap(),
         vec![other.clone()]
@@ -668,9 +716,28 @@ fn every_holder_subject_target_and_machine_has_its_own_identity() {
     first.card_ref = Some("replacement".into());
     assert_eq!(grants.upsert(first.clone(), NOW).unwrap(), "first");
     let saved = storage.load().unwrap().unwrap();
-    assert_eq!(saved.grants.len(), state.grants.len());
+    // The two timed website rows stay in memory only.
+    let durable: Vec<_> = state
+        .grants
+        .iter()
+        .filter(|row| row.id != "site" && row.id != "user")
+        .collect();
+    assert_eq!(saved.grants.len(), durable.len());
     assert_eq!(saved.grants[0], first);
-    assert_eq!(saved.grants[1..], state.grants[1..]);
+    assert_eq!(saved.grants[1..].iter().collect::<Vec<_>>(), durable[1..]);
+    for (id, target) in [
+        ("site", BrowserTarget::AgentProfile),
+        ("user", BrowserTarget::UserBrowser),
+    ] {
+        let kept = grants
+            .browser_answer_row(
+                &first.holder,
+                &GrantSubject::Origin("https://example.com".into()),
+                target,
+            )
+            .unwrap();
+        assert_eq!(kept.map(|row| row.id), Some(id.to_owned()));
+    }
 }
 
 #[test]

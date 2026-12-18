@@ -2,12 +2,12 @@
 //!
 //! Health derives ages as `now - instant` from a single monotonic clock
 //! sample. Production uses [`SystemClock`] (a thin wrapper over
-//! [`std::time::Instant::now`]); tests use [`FakeClock`] for deterministic,
+//! [`std::time::Instant::now`]); tests use `FakeClock` for deterministic,
 //! driven advancement. Both implement [`MonotonicClock`].
 //!
 //! A [`MonoInstant`] is nanoseconds since the clock's own epoch. The system
-//! clock's epoch is the process start; the fake clock's epoch is its
-//! construction. Two instants from the *same clock* subtract to a non-negative
+//! clock's epoch is its construction; the fake clock starts at zero.
+//! Two instants from the *same clock* subtract to a non-negative
 //! duration under monotonic ordering; instants from different clocks are not
 //! comparable (the dispatch state and health lane always share one clock).
 //! Ages saturate at zero if a fake or platform clock violates monotonic
@@ -164,11 +164,13 @@ impl MonotonicClock for SystemClock {
 /// A deterministic fake monotonic clock for tests. The clock starts at an
 /// arbitrary epoch (zero) and advances only when [`FakeClock::advance`] is
 /// called, so tests drive health boundaries exactly without sleeping.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Default)]
 pub struct FakeClock {
     offset: Duration,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FakeClock {
     /// Create a fake clock at epoch zero.
     pub fn new() -> Self {
@@ -187,6 +189,7 @@ impl FakeClock {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MonotonicClock for FakeClock {
     fn now(&self) -> MonoInstant {
         self.instant()
