@@ -454,22 +454,40 @@ fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
     lock.lock()
         .map_err(|error| io_error("lock", &lock_path, error))?;
 
-    let mut floors = read_floors(path)?;
+    let existing = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(io_error("read", path, error)),
+    };
+    let mut floors = match &existing {
+        Some(bytes) => decode_floors(path, bytes)?,
+        None => BTreeMap::new(),
+    };
     let current = floors.get(format.name).copied().unwrap_or(0);
     if current >= format.version && !cfg!(windows) {
         return Ok(());
     }
-    if current < format.version {
-        floors.insert(format.name.to_string(), format.version);
-    }
-    let bytes = serde_json::to_vec_pretty(&FloorDocument {
-        version: FORMAT_FLOOR_FORMAT.version,
-        floors,
-    })
-    .map_err(|error| FloorError::Corrupt {
-        path: path.to_path_buf(),
-        detail: error.to_string(),
-    })?;
+    let bytes = match existing {
+        // Windows confirms an already sufficient floor by installing it
+        // again (see the rename below). Install exactly the bytes just read
+        // and checked: confirming must not change the file, whichever
+        // writer produced it, so every platform leaves such a floor as it
+        // found it.
+        Some(bytes) if current >= format.version => bytes,
+        _ => {
+            if current < format.version {
+                floors.insert(format.name.to_string(), format.version);
+            }
+            serde_json::to_vec_pretty(&FloorDocument {
+                version: FORMAT_FLOOR_FORMAT.version,
+                floors,
+            })
+            .map_err(|error| FloorError::Corrupt {
+                path: path.to_path_buf(),
+                detail: error.to_string(),
+            })?
+        }
+    };
 
     // Written beside the floor and renamed over it, so a crash leaves either
     // the old floor or the new one, never half of one.
@@ -626,6 +644,31 @@ mod tests {
         assert_eq!(fs::read(&previous_entry).unwrap(), original);
         fs::write(previous_entry, b"old entry").unwrap();
         assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    /// A floor another writer laid out differently (here compact, with a
+    /// trailing newline) already names the version. Raising it again leaves
+    /// its bytes exactly as they were on every platform, including Windows,
+    /// where the raise reinstalls the file to confirm it.
+    #[test]
+    fn an_already_sufficient_floor_keeps_its_exact_bytes() {
+        let scratch = Scratch::new("sufficient-bytes");
+        let path = scratch.floor_path();
+        let original = b"{\"version\":1,\"floors\":{\"alpha\":3,\"beta\":1}}\n";
+        fs::write(&path, original).unwrap();
+        FormatFloor::at(&path).raise(ALPHA).unwrap();
+        FormatFloor::at(&path)
+            .raise(DurableFormat::new("alpha", 2))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        // A raise that does change the floor still writes the usual layout.
+        FormatFloor::at(&path)
+            .raise(DurableFormat::new("gamma", 1))
+            .unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"{\n  \"version\": 1,\n  \"floors\": {\n    \"alpha\": 3,\n    \"beta\": 1,\n    \"gamma\": 1\n  }\n}"
+        );
     }
 
     #[test]

@@ -55,8 +55,15 @@ mod tests {
         fn new() -> Self {
             let mut nonce = [0; 16];
             getrandom::getrandom(&mut nonce).unwrap();
-            let path = PathBuf::from(format!(
-                "/tmp/cerebellum-module-liveness-{:032x}",
+            // Unix uses `/tmp`; on Windows `/tmp` names a folder on the
+            // current drive that usually does not exist, so use the system
+            // temporary folder there.
+            #[cfg(windows)]
+            let temporary = std::env::temp_dir();
+            #[cfg(not(windows))]
+            let temporary = PathBuf::from("/tmp");
+            let path = temporary.join(format!(
+                "cerebellum-module-liveness-{:032x}",
                 u128::from_ne_bytes(nonce)
             ));
             fs::create_dir(&path).unwrap();

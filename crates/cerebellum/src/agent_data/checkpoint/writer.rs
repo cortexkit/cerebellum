@@ -74,7 +74,9 @@ impl Participant {
             // Windows must rewrite the survivor to establish durability. That
             // is a mutation, unlike the read and Unix directory sync below.
             #[cfg(windows)]
-            let guard = self.rewrite_if_needed(&path, guard, writes, replay).await?;
+            let guard = self
+                .rewrite_if_needed(&path, guard, marks, writes, replay)
+                .await?;
             let generation = guard.generation;
             drop(guard);
 
@@ -158,6 +160,7 @@ impl Participant {
         &self,
         path: &Path,
         guard: Guard,
+        marks: &Arc<PrivateContent>,
         writes: &WriteContext,
         replay: bool,
     ) -> Outcome<Guard> {
@@ -168,22 +171,39 @@ impl Participant {
         let io = self.begin_destructive_io();
         let path = path.to_owned();
         let synced = Arc::clone(&self.directory_synced);
-        let result = tokio::task::spawn_blocking(move || {
+        let (mut guard, result) = tokio::task::spawn_blocking(move || {
             let _io = io;
-            if startup {
-                sync_at_start(&path, &synced)?;
-            }
-            if guard.pending.is_some() {
-                replacement::sync_checkpoint(&path).map_err(|error| unavailable(error.kind()))?;
-            }
-            Ok::<_, ErrorBody>(guard)
+            let result = (|| {
+                if startup {
+                    sync_at_start(&path, &synced)?;
+                }
+                if guard.pending.is_some() {
+                    replacement::sync_checkpoint(&path)
+                        .map_err(|error| unavailable(error.kind()))?;
+                }
+                Ok::<_, ErrorBody>(())
+            })();
+            (guard, result)
         })
         .await
         .map_err(|error| writes.worker_failed(error))?;
         match result {
-            Ok(guard) => Ok(guard),
-            Err(_) if replay => Err(writes.unknown_outcome()),
-            Err(error) => Err(error.into()),
+            Ok(()) => Ok(guard),
+            Err(error) => {
+                // This request could not vouch for the checkpoint, exactly as
+                // when a read fails on Unix. Advance the generation so a
+                // privacy retry that began earlier cannot publish its view
+                // after this, and close queries until a later request or
+                // retry can publish a durable view, whatever view was
+                // published before.
+                guard.generation += 1;
+                writes.publish_read(|| marks.publish_activated(None))?;
+                if replay {
+                    Err(writes.unknown_outcome())
+                } else {
+                    Err(error.into())
+                }
+            }
         }
     }
 
