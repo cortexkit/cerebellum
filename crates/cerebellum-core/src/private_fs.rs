@@ -12,7 +12,39 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
 /// Establish a private directory before the first durable write into it.
 #[cfg(not(windows))]
 pub fn create_dir_all_durable(path: &Path) -> io::Result<()> {
-    create_dir_all_and_sync(path, sync_directory)
+    create_dir_all_and_sync(path, |directory| {
+        #[cfg(any(test, feature = "test-support"))]
+        if durable_directory_test::sync_fails(directory) {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
+        sync_directory(directory)
+    })
+}
+
+#[cfg(all(not(windows), any(test, feature = "test-support")))]
+pub mod durable_directory_test {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn sync_fails(path: &Path) -> bool {
+        FAIL_SYNC.with(|failure| failure.borrow().as_deref() == Some(path))
+    }
+
+    /// Fail directory creation's sync of `path` on this thread while `run` executes.
+    pub fn with_failed_sync<T>(path: &Path, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FAIL_SYNC.with(|failure| failure.replace(self.0.take()));
+            }
+        }
+        let _restore = Restore(FAIL_SYNC.with(|failure| failure.replace(Some(path.into()))));
+        run()
+    }
 }
 
 #[cfg(not(windows))]
@@ -103,6 +135,10 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     reject_reparse_components(path)?;
     cortexkit_lease::create_private_dir(path)
 }
+
+/// Establish a private directory. On Windows this does not flush directory entries.
+#[cfg(windows)]
+pub use create_dir_all as create_dir_all_durable;
 
 #[cfg(not(any(unix, windows)))]
 pub fn create_dir_all(path: &Path) -> io::Result<()> {

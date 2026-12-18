@@ -256,10 +256,10 @@ fn startup_must_recover_before_serving_the_first_lookup() {
 }
 
 fn assert_marker_remedy(detail: &str) {
-    assert!(detail.contains("agent-grants.json.pending"), "{detail}");
-    assert!(detail.contains("remain unavailable"), "{detail}");
-    assert!(detail.contains("restart retries recovery"), "{detail}");
-    assert!(detail.contains("known-good copy"), "{detail}");
+    let remedy = "Recovery is required for agent-grants.json.pending. Grants stay unavailable; \
+        a restart retries recovery; to resolve it by hand, restore a copy of the grant store \
+        taken after the last confirmed write, or keep the store as it is and ask for help.";
+    assert!(detail.contains(remedy), "{detail}");
 }
 
 fn module_health() -> crate::ModuleControlResponse {
@@ -465,7 +465,7 @@ fn cleanup_retries_before_next_write_without_undoing_confirmation() {
 }
 
 #[test]
-fn confirmed_widening_reports_pending_cleanup_until_a_write_clears_it() {
+fn replayed_widening_clears_pending_cleanup_without_saving_grants() {
     let _health = crate::computer_grants::preserve_durable_grant_store_health_for_test();
     let scratch = Scratch::new();
     let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
@@ -497,8 +497,14 @@ fn confirmed_widening_reports_pending_cleanup_until_a_write_clears_it() {
         "loaded"
     );
 
-    assert!(!store.revoke("missing-grant", NOW + 1).unwrap());
+    let confirmed_bytes = fs::read(&path).unwrap();
+    fail_grant_write_at(&[FaultPoint::MarkerFileSync]);
+    assert_eq!(
+        answer(&store, website(COMPOSE, "el-confirmed"), None).unwrap(),
+        BrowserAnswerWrite::AlreadyApplied
+    );
     assert!(!marker.exists());
+    assert_eq!(fs::read(&path).unwrap(), confirmed_bytes);
     let reply = module_health();
     assert!(
         matches!(
@@ -513,8 +519,6 @@ fn confirmed_widening_reports_pending_cleanup_until_a_write_clears_it() {
 
 #[tokio::test]
 async fn normal_shutdown_removes_a_confirmed_widening_marker() {
-    use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
-
     let scratch = Scratch::new();
     let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
     let marker = FilesystemAgentGrantStorage::new(&path).marker_path();
@@ -525,6 +529,44 @@ async fn normal_shutdown_removes_a_confirmed_widening_marker() {
         Ok(BrowserAnswerWrite::Applied(_))
     ));
     assert!(marker.is_file());
+
+    serve_until_peer_closes(store).await;
+
+    assert!(!marker.exists());
+    assert_eq!(reopen(&path).live_rows(None, NOW + 1).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn normal_shutdown_keeps_the_marker_when_compensation_failed() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let marker = FilesystemAgentGrantStorage::new(&path).marker_path();
+    let store = Arc::new(reopen(&path));
+    store.upsert(website(OBSERVE, "el-original"), NOW).unwrap();
+    let old = store.live_rows(None, NOW).unwrap();
+    let old_bytes = fs::read(&path).unwrap();
+
+    fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+    assert!(matches!(
+        answer(&store, website(COMPOSE, "el-unconfirmed"), old.first()),
+        Err(AgentGrantStoreError::WriteFailed { .. })
+    ));
+    assert!(store.live_rows(None, NOW + 1).is_err());
+    let marker_bytes = fs::read(&marker).unwrap();
+    let unconfirmed_bytes = fs::read(&path).unwrap();
+    assert_ne!(unconfirmed_bytes, old_bytes);
+
+    serve_until_peer_closes(store).await;
+
+    assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+    assert_eq!(fs::read(&path).unwrap(), unconfirmed_bytes);
+    assert_eq!(reopen(&path).live_rows(None, NOW + 1).unwrap(), old);
+    assert!(!marker.exists());
+    assert_eq!(fs::read(&path).unwrap(), old_bytes);
+}
+
+async fn serve_until_peer_closes(store: Arc<AgentGrants>) {
+    use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
 
     let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
     let management = crate::management::ManagementPlane::new(Arc::new(
@@ -582,9 +624,6 @@ async fn normal_shutdown_removes_a_confirmed_widening_marker() {
     .await
     .expect("the module finished teardown after EOF");
     result.unwrap();
-
-    assert!(!marker.exists());
-    assert_eq!(reopen(&path).live_rows(None, NOW + 1).unwrap().len(), 1);
 }
 
 #[test]
@@ -599,4 +638,37 @@ fn failed_first_directory_barrier_never_writes_a_grant_and_can_be_retried() {
     assert!(store.live_rows(None, NOW).unwrap().is_empty());
     store.upsert(row(), NOW).unwrap();
     assert_eq!(reopen(&path).live_rows(None, NOW).unwrap().len(), 1);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn failed_journal_parent_sync_prevents_the_first_grant_save() {
+    use cerebellum_core::journal::{FilesystemJournalStorage, StorageError};
+    use cerebellum_core::private_fs::durable_directory_test::with_failed_sync;
+
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("journal");
+    let browser_path = journal.join("browser.json");
+    let grant_path = journal.join(AGENT_GRANT_STORE_FILE);
+    let store = reopen(&grant_path);
+
+    with_failed_sync(&scratch.0, || {
+        let prepared = FilesystemJournalStorage::prepare(&browser_path);
+        let saved = store.upsert(row(), NOW);
+        assert!(
+            matches!(&saved, Err(AgentGrantStoreError::WriteFailed { detail })
+                if detail.contains("injected directory sync failure")),
+            "the first grant save must report the parent sync failure: {saved:?}"
+        );
+        assert!(matches!(
+            prepared,
+            Err(StorageError::CreateDirectory { .. })
+        ));
+        assert!(!journal.exists());
+        assert!(store.live_rows(None, NOW).unwrap().is_empty());
+    });
+
+    FilesystemJournalStorage::prepare(browser_path).unwrap();
+    store.upsert(row(), NOW).unwrap();
+    assert_eq!(reopen(&grant_path).live_rows(None, NOW).unwrap().len(), 1);
 }

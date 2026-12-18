@@ -102,7 +102,7 @@ impl Filesystem {
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        cerebellum_core::private_fs::create_dir_all(directory)?;
+        cerebellum_core::private_fs::create_dir_all_durable(directory)?;
         let file = cerebellum_core::private_fs::create_new_file(&temporary)?;
         let written = (|| {
             self.write(file, bytes)?;

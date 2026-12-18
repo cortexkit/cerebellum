@@ -437,7 +437,7 @@ fn raise_on_disk(path: &Path, format: DurableFormat) -> Result<(), FloorError> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    crate::private_fs::create_dir_all(&directory)
+    crate::private_fs::create_dir_all_durable(&directory)
         .map_err(|error| io_error("create directory", &directory, error))?;
     let file_name = path
         .file_name()

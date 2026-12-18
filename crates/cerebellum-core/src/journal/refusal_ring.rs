@@ -339,7 +339,7 @@ pub fn reduce_url_to_origin(url: &str) -> String {
 
 fn prepare_path(path: &Path) -> Result<(), RefusalRingError> {
     let directory = parent_directory(path);
-    private_fs::create_dir_all(&directory)
+    private_fs::create_dir_all_durable(&directory)
         .map_err(|error| io_error("create directory", &directory, error))?;
     let probe = sibling_path(path, "probe");
     let mut file = private_fs::create_new_file(&probe)
