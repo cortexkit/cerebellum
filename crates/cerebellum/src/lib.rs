@@ -114,6 +114,7 @@ pub mod doctor;
 #[cfg(all(windows, not(windows_agent_browser_reviewed)))]
 use cortexkit_doctor as _;
 // Executable fixtures assert Unix modes and inode reuse.
+mod broker_scopes;
 mod channel_route;
 #[cfg(all(test, unix))]
 mod content_named_fixture;
@@ -151,6 +152,7 @@ mod management_bounds;
 pub mod manifest;
 #[cfg(test)]
 mod model_view_tests;
+mod module_liveness;
 mod module_runtime;
 pub mod network;
 mod open_app_history;
@@ -2013,6 +2015,10 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     #[cfg(target_os = "macos")]
     let cursor_executable = computer_capability::cursor::pin_helper_at_startup();
     let config = ModuleConfig::from_env()?;
+    let data_home = cerebellum_core::platform_dirs::data_home().ok_or_else(|| {
+        ModuleError::Message("an absolute module data home is required for startup".into())
+    })?;
+    let _module_liveness = module_liveness::acquire(&data_home)?;
     record_private_state_tightening();
     record_engram_catalog_write();
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
@@ -2264,6 +2270,12 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
+    // Private-content queries ask Entorhinal whether a move is still bringing
+    // an agent here. Like the move door above, this route goes to the daemon
+    // this module runs under, so test daemons get it too.
+    planes.agent_data.set_waiting_route(Arc::new(
+        ability_catalog::route::DaemonCatalog::from_config(config),
+    ));
     if real_module {
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
             config, &planes,
@@ -4152,17 +4164,6 @@ fn session_caller_error(facts: &AcceptedBindFacts) -> ErrorBody {
             "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
         })),
     }
-}
-
-/// The scope union `image.resolve` and `private_content.query` share, for
-/// fixtures checking that one reaches what the other would.
-#[doc(hidden)]
-pub fn private_content_scope_union_for_test(
-    planes: &Planes,
-    scope: &str,
-    parent: Option<&str>,
-) -> Vec<String> {
-    private_content::scope_union(planes, scope, parent)
 }
 
 /// The wall clock the handle fixtures read, so their clock matches the one

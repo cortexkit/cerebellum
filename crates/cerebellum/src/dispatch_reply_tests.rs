@@ -2,13 +2,16 @@
 //! it while the handler is still running.
 //!
 //! The daemon sends that answer on the module connection, the same connection
-//! whose frames the dispatch loop hands to handlers one at a time. These tests
-//! run the whole connection (`run_connection`) against a scripted daemon.
+//! whose frames the dispatch loop hands to handlers one at a time. Dispatch
+//! ordering tests run the whole connection against a scripted daemon. Broker
+//! probe tests feed channel-0 frames through the production frame handler.
 
 use super::*;
-use crate::scope_watch::ControlAnswer;
+use crate::scope_watch::{BrokerScopeFailure, ControlAnswer, ScopeKey, SCOPE_DESCRIBE_TIMEOUT};
 use crate::test_support::HANG_GUARD;
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use subc_transport::{read_frame, write_frame};
+use tokio::time::Instant;
 
 /// A display catalog whose read asks the daemon one control question on the
 /// module connection, the way a claim mint does on a channel launch, and
@@ -37,15 +40,11 @@ impl tool_display::Backend for AskingDisplay {
 }
 
 fn control_frame(ty: FrameType, corr: u64, body: Value) -> Frame {
-    Frame::build(
-        ty,
-        control_flags(),
-        0,
-        0,
-        corr,
-        serde_json::to_vec(&body).unwrap(),
-    )
-    .unwrap()
+    raw_control_frame(ty, corr, serde_json::to_vec(&body).unwrap())
+}
+
+fn raw_control_frame(ty: FrameType, corr: u64, body: Vec<u8>) -> Frame {
+    Frame::build(ty, control_flags(), 0, 0, corr, body).unwrap()
 }
 
 /// A bind the module must check against the display catalog: a reserved
@@ -202,4 +201,231 @@ async fn an_answer_nobody_awaits_waits_its_turn_and_is_dropped() {
     };
     let (ended, ()) = tokio::join!(run_connection(&mut reader, writer, &config, planes), daemon);
     assert!(ended.is_ok(), "{ended:?}");
+}
+
+fn broker_probe_connection() -> (Planes, mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
+    let planes = crate::tests::management_bound_planes(1, 1);
+    let (writer, sent) = mpsc::channel(1);
+    assert!(planes.scopes.control.connect(&writer));
+    (planes, writer, sent)
+}
+
+fn broker_stamp() -> ScopeStamp {
+    ScopeStamp::new(
+        subc_protocol::Principal::Reserved {
+            module_id: "prefrontal".into(),
+        },
+        "head",
+        7,
+        ScopeKind::Head,
+    )
+    .with_owner_authorized(true)
+}
+
+async fn next_probe(sent: &mut mpsc::Receiver<Frame>) -> u64 {
+    let frame = tokio::time::timeout(HANG_GUARD, sent.recv())
+        .await
+        .expect("the module sent a probe")
+        .expect("writer open");
+    assert_eq!(
+        (frame.header.channel, frame.header.ty),
+        (0, FrameType::Request)
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["op"], "scope.describe");
+    assert_eq!(body["ref"], "head");
+    frame.header.corr
+}
+
+async fn report_restart(
+    planes: &Planes,
+    writer: &mpsc::Sender<Frame>,
+    sent: &mut mpsc::Receiver<Frame>,
+) {
+    let corr = next_probe(sent).await;
+    let restart = control_frame(
+        FrameType::Response,
+        corr,
+        json!({"op":"scope.describe", "status":"not_live", "daemon_incarnation":"fixture",
+            "owner_synced":false, "owner_configured":true}),
+    );
+    handle_frame(restart, writer, planes).await.unwrap();
+}
+
+async fn broker_probe_rejects_malformed_response(body: &[u8]) {
+    let (planes, writer, mut sent) = broker_probe_connection();
+    let key = ScopeKey::from_stamp(&broker_stamp());
+    let reply = async {
+        report_restart(&planes, &writer, &mut sent).await;
+        let corr = next_probe(&mut sent).await;
+        let at = Instant::now();
+        let response = raw_control_frame(FrameType::Response, corr, body.to_vec());
+        handle_frame(response, &writer, &planes).await.unwrap();
+        at
+    };
+    let (result, at) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), reply);
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+    assert_eq!(
+        at.elapsed(),
+        Duration::ZERO,
+        "malformed reply did not settle the probe"
+    );
+    assert!(
+        sent.try_recv().is_err(),
+        "sent another probe after a malformed reply"
+    );
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_probe_rejects_invalid_json_at_its_correlation() {
+    broker_probe_rejects_malformed_response(b"{").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_probe_rejects_response_missing_its_operation() {
+    broker_probe_rejects_malformed_response(br#"{"status":"live"}"#).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_probe_rejects_response_with_wrong_operation() {
+    broker_probe_rejects_malformed_response(br#"{"op":"claim.mint"}"#).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_probe_stops_when_its_writer_is_gone_before_retry() {
+    let (planes, writer, mut sent) = broker_probe_connection();
+    let key = ScopeKey::from_stamp(&broker_stamp());
+    // Drop the only strong writer outside the lookup. The next probe may not
+    // count failure to upgrade the weak writer as another unanswered request.
+    let close = async {
+        report_restart(&planes, &writer, &mut sent).await;
+        drop(writer);
+    };
+    let start = Instant::now();
+    let (result, ()) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), close);
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+    assert_eq!(start.elapsed(), Duration::from_millis(100));
+    assert!(sent.recv().await.is_none());
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_probe_stops_when_its_send_is_refused() {
+    let (planes, writer, mut sent) = broker_probe_connection();
+    let key = ScopeKey::from_stamp(&broker_stamp());
+    let close = async {
+        report_restart(&planes, &writer, &mut sent).await;
+        sent.close();
+    };
+    let start = Instant::now();
+    let (result, ()) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), close);
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+    assert_eq!(start.elapsed(), Duration::from_millis(100));
+    assert!(sent.recv().await.is_none());
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_probe_stops_when_its_writer_closes_while_waiting() {
+    let (planes, writer, mut sent) = broker_probe_connection();
+    let key = ScopeKey::from_stamp(&broker_stamp());
+    let close = async {
+        report_restart(&planes, &writer, &mut sent).await;
+        next_probe(&mut sent).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        sent.close();
+        Instant::now()
+    };
+    let (result, closed_at) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), close);
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+    assert_eq!(
+        closed_at.elapsed(),
+        Duration::ZERO,
+        "waited after the channel closed"
+    );
+    assert!(sent.recv().await.is_none());
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_probe_does_not_retry_a_blocked_send() {
+    let (planes, writer, mut sent) = broker_probe_connection();
+    let key = ScopeKey::from_stamp(&broker_stamp());
+    let fill = async {
+        report_restart(&planes, &writer, &mut sent).await;
+        let unrelated = control_frame(FrameType::Request, 1, json!({"op":"test.filler"}));
+        writer.try_send(unrelated).unwrap();
+    };
+    let start = Instant::now();
+    let (result, ()) = tokio::join!(planes.scopes.describe_broker_scope(&key, None), fill);
+    assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_millis(100) + SCOPE_DESCRIBE_TIMEOUT
+    );
+    assert_eq!(
+        sent.try_recv().unwrap().header.corr,
+        1,
+        "queue never drained"
+    );
+    assert!(sent.try_recv().is_err());
+    assert_eq!(planes.scopes.control.outstanding(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_probe_can_recover_after_valid_unavailable_and_sent_silence() {
+    let (planes, writer, mut sent) = broker_probe_connection();
+    let stamp = broker_stamp();
+    let key = ScopeKey::from_stamp(&stamp);
+    let start = Instant::now();
+    let reply = async {
+        report_restart(&planes, &writer, &mut sent).await;
+        let corr = next_probe(&mut sent).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        let unavailable = control_frame(
+            FrameType::Error,
+            corr,
+            json!({"code":"unavailable", "message":"try again"}),
+        );
+        handle_frame(unavailable, &writer, &planes).await.unwrap();
+
+        let silent = next_probe(&mut sent).await;
+        let live = json!({"op":"scope.describe", "status":"live", "scope_epoch":7,
+            "owner_synced":true, "owner_configured":true, "daemon_incarnation":"fixture",
+            "scope":stamp});
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
+        let stray = control_frame(FrameType::Response, silent + 1_000, live.clone());
+        handle_frame(stray, &writer, &planes).await.unwrap();
+
+        let retry = next_probe(&mut sent).await;
+        assert_ne!(retry, silent);
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_millis(700) + SCOPE_DESCRIBE_TIMEOUT
+        );
+        let late = control_frame(FrameType::Response, silent, live.clone());
+        handle_frame(late, &writer, &planes).await.unwrap();
+        // Distinguish the matching live response from the late live response
+        // by the time the lookup actually settles.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let at = Instant::now();
+        handle_frame(
+            control_frame(FrameType::Response, retry, live),
+            &writer,
+            &planes,
+        )
+        .await
+        .unwrap();
+        at
+    };
+    let describe = async {
+        let result = planes.scopes.describe_broker_scope(&key, None).await;
+        (result, Instant::now())
+    };
+    let ((result, settled_at), replied_at) = tokio::join!(describe, reply);
+    assert_eq!(result, Ok(stamp));
+    assert_eq!(settled_at, replied_at);
+    assert!(sent.try_recv().is_err());
+    assert_eq!(planes.scopes.control.outstanding(), 0);
 }

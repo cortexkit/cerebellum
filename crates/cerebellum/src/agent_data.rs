@@ -1,18 +1,15 @@
-//! The move driver's private-content participant. Import adds provenance before
-//! replying; activation is bookkeeping, and release never removes provenance.
-//!
-//! Archiving and restoring an agent reuse the same steps. Releasing a cut to an
-//! archive file is recorded exactly like releasing it to another computer: the
-//! cut reads `released` and the local flags stay. A restore is a move back
-//! whose cut comes from the file: `import` applies the union of the archived
-//! flags at once, as on any move, while `activate` and `abort` are bookkeeping.
-//! Abort therefore removes nothing, neither the flags held here before the
-//! archive nor the ones the restore added; an extra flag only makes content
-//! more private.
+//! The move driver's private-content participant. Import parks labels in a
+//! checkpoint; activation makes them permanent without removing local labels.
+//! Abort discards only the staged import, and release keeps the source's labels.
+//! Archive restores follow the same steps as moves between computers.
 
+mod carried;
 mod checkpoint;
 pub(crate) mod door;
+mod staging;
 mod transfer;
+pub(crate) mod waiting;
+mod write_context;
 
 use crate::{
     private_content::{PrivateContent, Source},
@@ -21,6 +18,7 @@ use crate::{
 use cerebellum_core::format_floor::DurableFormat;
 use cortexkit_role_agent_data::{
     errors::{ErrorBody, RefusalCode},
+    refs::Refs,
     request::Request,
     step::{self, Step},
     Op,
@@ -32,10 +30,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use write_context::{Failure, Outcome, WriteContext};
 
-/// The checkpoint version this build reads and writes. Version 2 records each
-/// agent's flags at its last export or import (`checkpoint::Document::last`).
-pub const CHECKPOINT_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 2);
+/// The newest checkpoint version this build reads, as staging's floor check
+/// sees it. Version 3 adds activated labels and staged imports.
+pub const CHECKPOINT_READ_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 3);
+/// The legacy checkpoint version used until an import parks new data or an
+/// activation makes a legacy stage effective in the checkpoint.
+const CHECKPOINT_WRITE_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 2);
 const FORMAT: &str = "cerebellum-marks/v1";
 /// The format `describe` names for the agent ref kind, so entorhinal can check
 /// that a receiving computer reads what this one writes.
@@ -51,10 +53,25 @@ struct Payload {
 }
 
 pub(crate) struct Participant {
-    state: Arc<tokio::sync::Mutex<checkpoint::Document>>,
+    state: Arc<tokio::sync::Mutex<checkpoint::State>>,
+    destructive_checkpoint_io: tokio::sync::watch::Sender<bool>,
+    data_home: Option<PathBuf>,
     path: Option<PathBuf>,
     requires_persistence: bool,
     door: Mutex<Option<Arc<dyn door::Door>>>,
+    waiting: Mutex<waiting::Source>,
+    /// Whether this process has established the durability of any checkpoint
+    /// left at startup. Until then no request trusts the surviving entry.
+    directory_synced: Arc<std::sync::atomic::AtomicBool>,
+    view_retry: Mutex<checkpoint::ViewRetry>,
+    #[cfg(test)]
+    before_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_checkpoint_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_checkpoint_read_publication: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub(crate) fn error(code: RefusalCode, message: impl Into<String>) -> ErrorBody {
@@ -86,13 +103,43 @@ fn is_driver(principal: &Option<subc_protocol::Principal>) -> bool {
     matches!(principal, Some(subc_protocol::Principal::Reserved {module_id}) if cortexkit_role_agent_data::caller_admitted(&format!("reserved:{module_id}")))
 }
 
+fn check_ref_kinds(op: Op, refs: &Refs) -> Result<(), ErrorBody> {
+    let Some(other) = refs.as_slice().iter().find(|r| r.ref_kind != "agent") else {
+        return Ok(());
+    };
+    if matches!(op, Op::Busy | Op::Prepare | Op::Export | Op::Release) {
+        return Err(detailed(
+            RefusalCode::UnknownRef,
+            "only agent refs are held here",
+            serde_json::to_value(other).unwrap(),
+        ));
+    }
+    Err(error(
+        RefusalCode::InvalidRequest,
+        "only agent refs are supported",
+    ))
+}
+
 impl Participant {
     pub(crate) fn in_memory() -> Self {
         Self {
-            state: Arc::new(tokio::sync::Mutex::new(checkpoint::Document::default())),
+            state: Arc::new(tokio::sync::Mutex::new(checkpoint::State::default())),
+            destructive_checkpoint_io: tokio::sync::watch::Sender::new(false),
+            data_home: None,
             path: None,
             requires_persistence: false,
             door: Mutex::new(None),
+            waiting: Mutex::new(waiting::Source::Isolated),
+            directory_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            view_retry: Mutex::default(),
+            #[cfg(test)]
+            before_retry_read: Mutex::new(None),
+            #[cfg(test)]
+            after_retry_read: Mutex::new(None),
+            #[cfg(test)]
+            after_checkpoint_read: Mutex::new(None),
+            #[cfg(test)]
+            before_checkpoint_read_publication: Mutex::new(None),
         }
     }
 
@@ -111,11 +158,20 @@ impl Participant {
             }
             directory.join("cuts.json")
         });
-        Self {
+        let participant = Self {
             path,
+            data_home: home.map(Path::to_owned),
             requires_persistence: true,
+            // Startup sets the route; until then, queries answer private.
+            waiting: Mutex::new(waiting::Source::Unwired),
             ..Self::in_memory()
+        };
+        // A failed sync is not reported here: agent-data requests retry it
+        // first and answer `unavailable` while it keeps failing.
+        if let Some(path) = &participant.path {
+            let _ = checkpoint::sync_at_start(path, &participant.directory_synced);
         }
+        participant
     }
 
     pub(crate) fn set_door(&self, door: Arc<dyn door::Door>) {
@@ -130,43 +186,28 @@ impl Participant {
             .ok_or_else(|| unavailable("no session door configured"))
     }
 
-    async fn execute(
-        &self,
-        marks: &Arc<PrivateContent>,
-        request: Request,
-    ) -> Result<Value, ErrorBody> {
+    async fn execute(&self, marks: &Arc<PrivateContent>, request: Request) -> Outcome<Value> {
+        let writes = WriteContext::capture();
         let op = request.op();
-        if self.requires_persistence && self.path.is_none() {
-            return Err(unavailable("no durable data home"));
-        }
-        let mut memory = self.state.clone().lock_owned().await;
-        let mut document = self.load(&memory).await?;
+        let (mut guard, mut document) = writes
+            .until_stopped(self.load(marks, &writes, &request))
+            .await?;
         if op == Op::Describe {
+            // Listing carried_import authorizes the driver to start transfers.
+            // Every running driver understands its refusal codes (Agents and
+            // Projects 0.1.161 or later).
             return Ok(json!({
                 "ref_kinds":["agent"],
-                "stores":[{"name":FORMAT,"sync_class":"agent"}],
+                "stores":[{"name":FORMAT,"sync_class":"shared_merged"}],
                 "external":false,
                 "archive":true,
                 "formats":{"writes":{"agent":FLAGS_FORMAT},"reads":[FLAGS_FORMAT]},
+                "features":[cortexkit_role_agent_data::describe::CARRIED_IMPORT],
             }));
         }
         let refs = request.refs().expect("non-describe has refs");
-        for r in refs.as_slice() {
-            if r.ref_kind != "agent" {
-                return Err(
-                    if matches!(op, Op::Busy | Op::Prepare | Op::Export | Op::Release) {
-                        detailed(
-                            RefusalCode::UnknownRef,
-                            "only agent refs are held here",
-                            serde_json::to_value(r).unwrap(),
-                        )
-                    } else {
-                        error(RefusalCode::InvalidRequest, "only agent refs are supported")
-                    },
-                );
-            }
-        }
         if op == Op::Busy {
+            check_ref_kinds(op, refs)?;
             return Ok(
                 json!({"refs":refs.as_slice().iter().map(|_| json!({"state":"idle"})).collect::<Vec<_>>()}),
             );
@@ -174,8 +215,7 @@ impl Participant {
         let id = request.cut_id().expect("cut operation").as_str();
         // The door stream for an agent's flags is named after the cut that
         // wrote it. A restore reads the restored cut under its own cutId, but
-        // finds the flags under the stream the archived cut wrote, which
-        // sourceCutId names. Nothing else here uses sourceCutId.
+        // finds the flags under the stream named by sourceCutId.
         let stream_cut = match &request {
             Request::Import(r) | Request::Activate(r) | Request::Abort(r) => {
                 r.source_cut_id.as_ref().map_or(id, |c| c.as_str())
@@ -184,40 +224,56 @@ impl Participant {
         };
         let current = document.cuts.get(id);
         if op == Op::Status {
+            check_ref_kinds(op, refs)?;
             return Ok(json!({"step":current.map_or(Step::None, |c| c.step)}));
         }
+        // Streams named by exact name instead of by this cut (contract
+        // §7.11). Import reads them and activate checks that they match.
+        let carried = carried::of(&request);
         if op == Op::Diverged {
-            // A ref answers from this computer's own copy where it can: the
-            // contract's `at_cut` for a row store means its rows still match
-            // the last cut it exported or imported. Flags recorded at that cut
-            // (a version 2 checkpoint) settle it without reading the incoming
-            // cut. Without a record, compare with the incoming cut's item.
-            let mut answers = Vec::new();
-            for r in refs.as_slice() {
-                let local = marks.export_agent(&r.r#ref);
-                let at_cut = if local.is_empty() {
-                    true
-                } else if let Some(last) = document.last.get(&r.r#ref) {
-                    local.is_subset(last)
-                } else {
-                    let (_, incoming) = self.download(op, &r.r#ref, id, id).await?;
-                    local.is_subset(&incoming.sources)
-                };
-                answers.push(json!({"state":if at_cut {"at_cut"} else {"advanced"}}));
+            check_ref_kinds(op, refs)?;
+            if let Some(carried) = carried {
+                carried::check_shape(refs, carried)?;
             }
+            // The merged store keeps additional local labels. Only a failed
+            // load of the permanent set prevents us from confirming the merge.
+            let state = if marks.agent_labels_readable() {
+                "at_cut"
+            } else {
+                "unknown"
+            };
+            let answers = vec![json!({"state":state}); refs.as_slice().len()];
             return Ok(json!({"refs":answers}));
         }
         // Compare every decoded parameter, including the optional holderBox on release.
         let canonical = request.with_sorted_refs().params();
-        if let Some(saved) = current.and_then(|c| c.replies.get(op.method())) {
-            return if saved.request == canonical {
-                Ok(saved.reply.clone())
-            } else {
-                Err(error(
-                    RefusalCode::IdReused,
-                    "cut operation request changed",
-                ))
-            };
+        let saved = current.and_then(|c| c.replies.get(op.method()));
+        if let Some(saved) = saved.filter(|saved| saved.request == canonical) {
+            return Ok(saved.reply.clone());
+        }
+        checkpoint::require_no_confirmation(&guard)?;
+        // Activate must name exactly the carried streams its import read,
+        // or none if import read the cut. The saved import request holds
+        // them, so this holds across restarts.
+        if op == Op::Activate {
+            if let Some(import) = current.and_then(|c| c.replies.get(Op::Import.method())) {
+                if import.request.get("carried") != canonical.get("carried") {
+                    return Err(error(
+                        RefusalCode::CarriedChanged,
+                        "activate names other carried streams than import",
+                    )
+                    .into());
+                }
+            }
+        }
+        if saved.is_some() {
+            return Err(error(RefusalCode::IdReused, "cut operation request changed").into());
+        }
+        // A decoded change to a saved request is a replay error, even if its
+        // ref kind or carried streams could not start a new operation.
+        check_ref_kinds(op, refs)?;
+        if let Some(carried) = carried {
+            carried::check_shape(refs, carried)?;
         }
         let step = current.map_or(Step::None, |c| c.step);
         let next = step::advance(op, step).map_err(|e| match e {
@@ -240,31 +296,61 @@ impl Participant {
             },
         )?;
         let mut cut = current.cloned().unwrap_or_default();
+        if op == Op::Activate && step == Step::Imported {
+            cut.check_source_cut(&canonical)?;
+        }
+        // Checked before any snapshot, stream read or change here.
+        match (op, carried) {
+            (Op::Prepare | Op::Export, _) => self.refuse_waiting_source(refs).await?,
+            (Op::Import | Op::Activate, Some(carried)) => {
+                self.require_late_cut(carried, id).await?
+            }
+            _ => {}
+        }
+        let mut previous_view = None;
         let reply = match op {
             Op::Prepare => {
-                // Persist the snapshot before uploading it to the backup module's session
-                // stream. A failed upload must retry the same bytes even if more
-                // marks arrive meanwhile.
-                if cut.payloads.is_empty() {
+                let snapshot_unknown = cut.payloads.is_empty();
+                if snapshot_unknown {
                     cut.refs = Some(refs.clone());
-                    for r in refs.as_slice() {
-                        cut.payloads.insert(
-                            r.r#ref.clone(),
-                            Payload {
-                                v: 1,
-                                agent_id: r.r#ref.clone(),
-                                sources: marks.export_agent(&r.r#ref),
-                            },
-                        );
-                    }
-                    document.cuts.insert(id.to_owned(), cut.clone());
-                    (memory, document) = self.save(document, memory).await?;
+                    cut.payloads.extend(
+                        refs.as_slice()
+                            .iter()
+                            .map(|r| (r.r#ref.clone(), transfer::empty_payload(&r.r#ref))),
+                    );
                 } else if cut.refs.as_ref().is_some_and(|saved| !saved.same_set(refs)) {
                     return Err(detailed(
                         RefusalCode::InvalidState,
                         "prepared snapshot ref set changed",
                         json!({"step":step,"refs":cut.refs}),
-                    ));
+                    )
+                    .into());
+                }
+                let growth = checkpoint::admission::prepare_growth(&cut, snapshot_unknown)?;
+                document = checkpoint::admit_source(
+                    document,
+                    id,
+                    cut.finished(next, op, &canonical, json!({"items":[],"external":[]})),
+                    growth,
+                )
+                .await?;
+                // Persist the snapshot before uploading it to the backup module's session
+                // stream. A failed upload must retry the same bytes even if more
+                // marks arrive meanwhile.
+                if snapshot_unknown {
+                    for payload in cut.payloads.values_mut() {
+                        payload.sources = marks.export_agent(&payload.agent_id);
+                    }
+                    document.cuts.insert(id.to_owned(), cut.clone());
+                    (guard, document) = self
+                        .save(
+                            document,
+                            guard,
+                            marks,
+                            &writes,
+                            checkpoint::Save::PrepareSnapshot,
+                        )
+                        .await?;
                 }
                 // An agent with no marks gets no item: an empty cut entry
                 // lets the driver skip a receiver that runs no cerebellum,
@@ -275,7 +361,7 @@ impl Participant {
                     if payload.sources.is_empty() {
                         continue;
                     }
-                    let item = self.upload(payload, id, step).await?;
+                    let item = self.upload(payload, id, step, &writes).await?;
                     let mut value = serde_json::to_value(item).unwrap();
                     let fields = value.as_object_mut().unwrap();
                     fields.insert("ref_kind".into(), json!("agent"));
@@ -287,19 +373,23 @@ impl Participant {
                 json!({"items":items,"external":[]})
             }
             Op::Export => {
+                // The baseline comes from the prepared snapshot, not from
+                // labels arriving after that cut or from the upload response.
+                for (owner, payload) in &cut.payloads {
+                    document.last.insert(owner.clone(), payload.sources.clone());
+                }
+                let growth = checkpoint::admission::export_growth(&cut)?;
+                document = checkpoint::admit_source(
+                    document,
+                    id,
+                    cut.finished(next, op, &canonical, json!({"items":[]})),
+                    growth,
+                )
+                .await?;
                 let mut items = Vec::new();
                 for payload in cut.payloads.values().filter(|p| !p.sources.is_empty()) {
-                    let item = self.upload(payload, id, step).await?;
+                    let item = self.upload(payload, id, step, &writes).await?;
                     items.push(json!({"sessionRef":item.session_ref,"endOffset":item.end_offset}));
-                }
-                // Record the flags this cut carries away, the snapshot taken
-                // at prepare: diverged on a later move back or restore
-                // compares this computer's flags with them.
-                for r in refs.as_slice() {
-                    let payload = cut.payloads.get(&r.r#ref).expect("snapshot for ref");
-                    document
-                        .last
-                        .insert(r.r#ref.clone(), payload.sources.clone());
                 }
                 json!({"items":items})
             }
@@ -307,62 +397,48 @@ impl Participant {
                 let mut items = Vec::new();
                 let mut payloads = BTreeMap::new();
                 for r in refs.as_slice() {
-                    let (item, payload) = self.download(op, &r.r#ref, id, stream_cut).await?;
+                    let (item, payload) = match carried {
+                        Some(carried) => self.read_carried(&r.r#ref, carried).await?,
+                        None => self.download(op, &r.r#ref, id, stream_cut).await?,
+                    };
                     payloads.insert(r.r#ref.clone(), payload);
                     if let Some(item) = item {
                         items.push(json!({"sessionRef":item.session_ref,"endOffset":item.end_offset,"digest":item.digest}));
                     }
                 }
-                // No replacement or staging: importing applies the union of
-                // the incoming flags here and now, on a move and on a restore
-                // alike, so activate and abort are bookkeeping. A union only
-                // adds marks, so it cannot discard anything recorded here,
-                // even reads made after this computer answered the driver's
-                // divergence check.
-                for payload in payloads.values().filter(|p| !p.sources.is_empty()) {
-                    if !marks
-                        .import_agent(&payload.agent_id, &payload.sources)
-                        .await
-                    {
-                        return Err(unavailable("private-content marks did not persist"));
-                    }
-                }
+                document.upgrade_to_v3();
+                cut.stage = Some(checkpoint::Stage::Proof(checkpoint::schema::stage_proof(
+                    id, &request, &payloads,
+                )));
                 cut.refs = Some(refs.clone());
                 cut.payloads = payloads;
-                // Record the flags held here once the union is in: these,
-                // not the incoming set, are the copy a later diverged
-                // compares with.
-                for r in refs.as_slice() {
-                    document
-                        .last
-                        .insert(r.r#ref.clone(), marks.export_agent(&r.r#ref));
-                }
                 json!({"items":items})
             }
-            Op::Activate | Op::Abort => json!({}),
+            Op::Activate => {
+                previous_view = staging::activate(&mut document, &cut, id, marks)?;
+                json!({})
+            }
+            Op::Abort => {
+                if step == Step::Imported {
+                    cut.check_integrity(id, None)?;
+                }
+                json!({})
+            }
             // Both release targets, another computer or an archive file, are
             // recorded the same way: the saved request names the target, and
             // the local flags stay.
             Op::Release => json!({"enforced":false}),
             _ => unreachable!("reads returned above"),
         };
-        cut.step = next;
-        // No op after a finished step reads the snapshot or the ref set: the
-        // saved replies below answer every repeat. Dropping them keeps a
-        // finished cut small; see the checkpoint module for retiring it.
-        if matches!(next, Step::Activated | Step::Released | Step::Aborted) {
-            cut.payloads.clear();
-            cut.refs = None;
-        }
-        cut.replies.insert(
-            op.method().into(),
-            checkpoint::Reply {
-                request: canonical,
-                reply: reply.clone(),
-            },
+        document.cuts.insert(
+            id.to_owned(),
+            cut.finish(next, op, &canonical, reply.clone()),
         );
-        document.cuts.insert(id.to_owned(), cut);
-        self.save(document, memory).await?;
+        let save = checkpoint::Save::Final {
+            key: checkpoint::WriteKey { op, canonical },
+            previous_view,
+        };
+        self.save(document, guard, marks, &writes, save).await?;
         Ok(reply)
     }
 }
@@ -394,11 +470,14 @@ pub(crate) async fn handle(
                 Err(e) => Err(e),
                 Ok(request) => {
                     let op = request.op();
-                    planes
+                    match planes
                         .agent_data
                         .execute(&planes.private_content, request)
                         .await
-                        .map_err(|e| {
+                    {
+                        Ok(reply) => Ok(reply),
+                        Err(Failure::Silent) => return Ok(()),
+                        Err(Failure::Refusal(e)) => Err({
                             if cortexkit_role_agent_data::errors::allowed_refusals(op)
                                 .contains(&e.code)
                             {
@@ -406,7 +485,8 @@ pub(crate) async fn handle(
                             } else {
                                 unavailable(e)
                             }
-                        })
+                        }),
+                    }
                 }
             },
         }

@@ -20,13 +20,22 @@ use std::{io, path::Path};
 mod manifest;
 
 impl Doctor {
-    pub(super) fn check(&self) -> io::Result<Vec<Finding>> {
-        self.check_with_roots(DiscoveryRoots::from_known_folders)
+    pub(super) fn check_mode(&self, mode: cortexkit_doctor::Mode) -> io::Result<Vec<Finding>> {
+        self.check_with_roots_mode(DiscoveryRoots::from_known_folders, mode)
     }
 
+    #[cfg(test)]
     fn check_with_roots(
         &self,
         discovery_roots: impl FnOnce() -> DiscoveryRoots,
+    ) -> io::Result<Vec<Finding>> {
+        self.check_with_roots_mode(discovery_roots, cortexkit_doctor::Mode::Quick)
+    }
+
+    fn check_with_roots_mode(
+        &self,
+        discovery_roots: impl FnOnce() -> DiscoveryRoots,
+        mode: cortexkit_doctor::Mode,
     ) -> io::Result<Vec<Finding>> {
         let mut findings = Vec::new();
         if automatic_in_user_config(&self.config_path) {
@@ -34,6 +43,7 @@ impl Doctor {
         }
         // Journal inspection must not depend on a config file or a discoverable image.
         findings.extend(teardown_findings(&self.data_home)?);
+        findings.extend(super::checks::findings(self, mode)?);
         Ok(findings)
     }
 }
@@ -184,7 +194,8 @@ fn writable_install_is_a_warning_with_the_reviewed_summary() {
 
 /// A report for a per-user copy warns when a protected Program Files copy was
 /// bypassed. Standard discovery selects the protected copy without a warning.
-/// Its explicit DACLs leave out Administrators, so it reads as protected even
+/// Its explicit discretionary access control lists leave out Administrators, so it
+/// reads as protected even
 /// for the elevated GitHub runner token.
 #[cfg(test)]
 #[test]

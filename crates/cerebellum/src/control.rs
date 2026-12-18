@@ -285,6 +285,19 @@ pub(super) async fn handle_control_request(
             } else {
                 false
             };
+            if surface == RouteSurface::Tools
+                && scope
+                    .as_ref()
+                    .is_some_and(cerebellum_core::identity::flow_parent_not_admitted)
+            {
+                return send_principal_denied(
+                    writer,
+                    frame.header.ver,
+                    frame.header.corr,
+                    &principal,
+                )
+                .await;
+            }
             // Basal needs verified flow delegation or a resolved codemode head.
             // Cingulate may bind only to
             // this module's management surface, where its calls are limited to

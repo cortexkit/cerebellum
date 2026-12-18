@@ -125,6 +125,29 @@ jobs:
           cargo test --locked -p cerebellum --lib -- ability
           cargo test --locked -p cerebellum --features test-support --lib -- ability
 
+      # Run cerebellum's build script with the review keys release-build.sh
+      # exports, without packaging anything, so a key that no longer matches
+      # its reviewed commit fails the train rather than the release. The macOS
+      # readers key is the one this catches: any later change under its
+      # reviewed paths, which cover the whole cerebellum crate, makes it stale.
+      # The export lines are read the way scripts/test-release-review-keys.sh
+      # reads them, in a subshell so the keys reach no later step.
+      - name: Release review keys still match their reviewed commits
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          # The readers key check compares against its reviewed commit, so it
+          # needs the history a shallow checkout leaves out.
+          if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+            git fetch --quiet --unshallow origin
+          fi
+          (
+            set -euo pipefail
+            exports=$(grep -E '^export CEREBELLUM_[A-Z0-9_]+=' scripts/release-build.sh)
+            eval "$exports"
+            cargo check --locked -p cerebellum --release
+          )
+
       # `!cancelled()` runs this even when the gate failed. Without it GitHub
       # skips every later step on a failure, so a formatting slip in phase 1
       # would suppress the conformance answer entirely and the job would show a
