@@ -653,6 +653,8 @@ fn grant_can_name_origin(origin: &str) -> bool {
 }
 
 pub(crate) use crate::permission_cards::apply_pending_grant_recovery_remedy;
+mod grant_replies;
+pub(crate) use grant_replies::with_grant_reply_store;
 
 /// The remedy for a refusal a new grant could cure. It must agree with
 /// whether `grant_request` below produced arguments, because the remedy
@@ -2415,30 +2417,7 @@ impl BrowserPlane {
                 }
                 value
             }
-            Err(error) => {
-                let mut object = Map::new();
-                object.insert("outcome".into(), Value::String(error.outcome().into()));
-                object.insert("remedy".into(), Value::String(error.remedy()));
-                object.insert("context".into(), context);
-                if let Some(detail) = error.detail() {
-                    object.insert("detail".into(), detail);
-                }
-                if let BrowserError::SessionStateUnavailable = error {
-                    object.insert(
-                        "stage".into(),
-                        Value::String(crate::browser_session::BROWSER_SESSION_LOCK_STAGE.into()),
-                    );
-                }
-                if let BrowserError::HumanInControl {
-                    origin,
-                    expires_in_ms,
-                } = error
-                {
-                    object.insert("origin".into(), Value::String(origin));
-                    object.insert("expires_in_ms".into(), json!(expires_in_ms));
-                }
-                Value::Object(object)
-            }
+            Err(error) => grant_replies::error_reply(error, context),
         }
     }
 
@@ -3821,18 +3800,7 @@ impl BrowserPlane {
         let mut state = self.state.lock().await;
         if let Some(events) = state.late_events.get_mut(&identity.conversation_key) {
             if let Some(event) = events.pop_front() {
-                let outcome = event.outcome();
-                let remedy = event.remedy();
-                let detail = match event {
-                    LateEvent::NavigationPolicyRejected { reason_code } => {
-                        json!({"reason_code":reason_code})
-                    }
-                    LateEvent::AuthorizationDenied { reason } => json!({"reason":reason}),
-                    _ => json!({}),
-                };
-                return Ok(
-                    json!({"outcome":outcome,"remedy":remedy,"detail":detail,"url_final":Value::Null,"lifecycle":[],"inflight_count":0}),
-                );
+                return Ok(grant_replies::late_event_reply(event));
             }
         }
         let context = state

@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent_grants::{AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
 use crate::browser_standing_grants::ManualWallClock;
+use crate::cingulate_client::route::{BoxFuture, CallError, CingulateRoute};
 
 fn rows(fixture: &Fixture) -> Vec<crate::agent_grants::AgentGrant> {
     let store = fixture.planes.management.agent_grants();
@@ -490,6 +491,154 @@ async fn user_site_answer_write_failure_reports_pending_recovery_only_while_fenc
             );
             assert!(rows(&fixture).is_empty());
         }
+    }
+}
+
+#[tokio::test]
+async fn site_grant_answer_lost_uses_recovery_only_while_fenced() {
+    check_site_grant_answer_remedy(
+        AnswerRefusal::Lost,
+        "answer_lost",
+        "The answer was lost; ask again.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn site_grant_answer_unrecognized_uses_recovery_only_while_fenced() {
+    check_site_grant_answer_remedy(
+        AnswerRefusal::Unrecognized,
+        "unrecognized_answer",
+        "The answer could not be read; retry this call to ask again.",
+    )
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnswerRefusal {
+    Lost,
+    Unrecognized,
+}
+
+async fn check_site_grant_answer_remedy(ending: AnswerRefusal, reason: &str, old_remedy: &str) {
+    use crate::agent_grants::{
+        LegacyGrantStores, AGENT_GRANT_STORE_FILE, PENDING_GRANT_RECOVERY_REMEDY,
+    };
+    use website_reader::ORIGIN;
+
+    for fenced in [false, true] {
+        let scratch = cortexkit_test_support::ScratchDir::new("user-site-answer-refusal");
+        let path = scratch.path().join(AGENT_GRANT_STORE_FILE);
+        let storage = Arc::new(
+            crate::agent_grants::FilesystemAgentGrantStorage::new(&path)
+                .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+        );
+        let store = Arc::new(
+            AgentGrants::open(
+                storage.clone(),
+                &LegacyGrantStores::beside(&path),
+                Some("test-machine".into()),
+            )
+            .with_test_website_clock(),
+        );
+        let mut saved = Vec::new();
+        if ending == AnswerRefusal::Lost {
+            let ids = ["allow_30m", "allow_origin_always"];
+            let mut tombstone = website_reader::saved_card(
+                "el_lost",
+                ORIGIN,
+                crate::website_access::WebsiteAccessOffer::Browse,
+                &ids,
+            );
+            tombstone.subject = crate::permission_cards::website_subject::chrome_demand(
+                ORIGIN,
+                Severity::new(1, false, false),
+                &BTreeSet::new(),
+                &ids.map(str::to_owned),
+                false,
+            )
+            .unwrap();
+            tombstone.applied = true;
+            tombstone.lifecycle.answer_lost = true;
+            saved.push(tombstone);
+        }
+        let service = SiteAnswerRefusalService {
+            storage,
+            ending,
+            fenced,
+        };
+        let fixture =
+            Fixture::with_saved_cards(Some(Arc::new(service)), Some(store.clone()), true, &saved);
+        assert!(store.can_record());
+        let reply = fixture.call(1, ask(1, json!([]), ORIGIN), "").await.0;
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+        let expected = json!({
+            "browser":"user", "outcome":"refused", "reason":reason,
+            "input_dispatched":false,
+            "remedy":if fenced { PENDING_GRANT_RECOVERY_REMEDY } else { old_remedy },
+        });
+        assert_eq!(reply, expected, "fenced={fenced}");
+    }
+}
+
+#[derive(Clone)]
+struct SiteAnswerRefusalService {
+    storage: Arc<crate::agent_grants::FilesystemAgentGrantStorage>,
+    ending: AnswerRefusal,
+    fenced: bool,
+}
+
+impl SiteAnswerRefusalService {
+    fn fence_at(&self, ending: AnswerRefusal) {
+        use crate::agent_grants::AgentGrantStorage;
+
+        // The card must have grant choices before the store becomes fenced.
+        if self.fenced && self.ending == ending {
+            std::fs::write(
+                self.storage.path().with_extension("json.pending"),
+                b"corrupt marker",
+            )
+            .unwrap();
+            assert!(self.storage.load().is_err());
+        }
+    }
+}
+
+impl CingulateOpener for SiteAnswerRefusalService {
+    fn open<'a>(
+        &'a self,
+        _live: &'a crate::cingulate_client::live_call::LiveCall,
+    ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>> {
+        Box::pin(async move {
+            self.fence_at(AnswerRefusal::Lost);
+            Ok(Box::new(self.clone()) as Box<dyn CingulateRoute>)
+        })
+    }
+}
+
+impl CingulateRoute for SiteAnswerRefusalService {
+    fn call<'a>(
+        &'a mut self,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, CallError>> {
+        Box::pin(async move {
+            assert!(
+                self.ending == AnswerRefusal::Unrecognized,
+                "unexpected {method} for a tombstone"
+            );
+            match method {
+                wire::CONSENT_REQUEST => Ok(json!({"elicitation_id":"el_site"})),
+                wire::CONSENT_AWAIT => {
+                    self.fence_at(AnswerRefusal::Unrecognized);
+                    Ok(
+                        json!({"elicitation_id":params["elicitation_id"],"state":"answered",
+                        "answered_choice_id":"not-an-offered-choice"}),
+                    )
+                }
+                _ => panic!("the site card made an unexpected call: {method}"),
+            }
+        })
     }
 }
 

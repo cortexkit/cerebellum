@@ -68,6 +68,15 @@ pub(super) fn revoke_access(
 }
 
 impl Context<'_> {
+    pub(super) fn grant_answer_refusal(&self, reason: &str, remedy: &str) -> Value {
+        let mut reply = refusal(reason);
+        reply["remedy"] = serde_json::json!(remedy);
+        if let Some(store) = self.planes.management.unified_agent_grants() {
+            crate::permission_cards::finalize_known_grant_reply(&mut reply, store);
+        }
+        reply
+    }
+
     pub(super) async fn authorize_with_peer(
         &self,
         origin: &str,

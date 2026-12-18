@@ -2398,9 +2398,7 @@ impl Context<'_> {
             .consent
             .take_lost_answer(live.session(), &subject)
         {
-            return Err(
-                json!({"browser":"user", "outcome":"refused", "reason":"answer_lost", "remedy":"The answer was lost; ask again.", "input_dispatched":false}),
-            );
+            return Err(self.grant_answer_refusal("answer_lost", "The answer was lost; ask again."));
         }
         // Register the exact offer and its hold before this session can drain
         // an answer. A program that does not wait leaves its offer to the drain.
@@ -2580,12 +2578,10 @@ impl Context<'_> {
             }
             // A choice the card did not offer is never read as a refusal or
             // as consent: nothing can be concluded from it.
-            Ending::Granted { .. } | Ending::Declined { .. } => {
-                let mut reply = refusal("unrecognized_answer");
-                reply["remedy"] =
-                    json!("The answer could not be read; retry this call to ask again.");
-                Err(reply)
-            }
+            Ending::Granted { .. } | Ending::Declined { .. } => Err(self.grant_answer_refusal(
+                "unrecognized_answer",
+                "The answer could not be read; retry this call to ask again.",
+            )),
             // No readable answer grants access. A still-pending card returned
             // above remains detached rather than being withdrawn here.
             ending => return Err(consent_unavailable(ending)),

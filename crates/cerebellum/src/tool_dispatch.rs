@@ -2035,7 +2035,10 @@ async fn serve_browser_with_consent_inner(
             facts.flow_id.is_some(),
             authorization::with_standing_caller(
                 standing_caller(facts),
-                Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
+                browser::with_grant_reply_store(
+                    planes.management.unified_agent_grants().cloned(),
+                    Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
+                ),
             ),
         )
     };

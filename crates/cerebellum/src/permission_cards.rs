@@ -5,51 +5,56 @@ use crate::authorization::{HazardClass, Severity};
 use crate::management::{offered_browser_grant_choices, BrowserGrantChoice};
 use std::collections::BTreeSet;
 
-/// Remove every invitation to write a grant while the store is fenced. A
-/// pending marker makes those writes fail closed, so the reply must offer only
-/// the shared recovery step. Replies unrelated to grants, and every reply when
-/// the store is healthy, keep their original bytes.
-/// Returns whether this grant reply was changed to the recovery remedy.
+/// Strip grant details from every reply while the store is fenced. Only replies
+/// with structural grant or consent markers get the shared recovery remedy.
+/// Returns whether the recovery remedy was applied.
 pub(crate) fn apply_pending_grant_recovery_remedy(
     reply: &mut serde_json::Value,
     store: &AgentGrants,
 ) -> bool {
+    finalize_fenced_reply(reply, store, GrantReply::Detect)
+}
+
+/// A producer may know that a reply advises requesting a grant even when its
+/// wire shape does not make that explicit.
+pub(crate) fn finalize_known_grant_reply(reply: &mut serde_json::Value, store: &AgentGrants) {
+    finalize_fenced_reply(reply, store, GrantReply::Known);
+}
+
+enum GrantReply {
+    Detect,
+    Known,
+}
+
+fn finalize_fenced_reply(
+    reply: &mut serde_json::Value,
+    store: &AgentGrants,
+    kind: GrantReply,
+) -> bool {
     let Some(remedy) = store.pending_recovery_remedy() else {
         return false;
     };
-    let outcome = reply["outcome"].as_str().unwrap_or_default();
-    let reason = reply["reason"].as_str().unwrap_or_default();
-    let remedy_invites_write = reply["remedy"].as_str().is_some_and(|remedy| {
-        [
-            "open_grant",
-            "ask again",
-            "standing grant",
-            "persistent app grant",
-            "repairing the grant store",
-        ]
-        .iter()
-        .any(|advice| remedy.contains(advice))
-    });
-    let grant_reply = reply.pointer("/detail/grant_request").is_some()
-        || reply.pointer("/detail/grant").is_some()
-        || outcome.starts_with("consent_")
-        || reason.starts_with("consent_")
-        || reason.starts_with("grant_")
-        || reason == "no_grant_holder"
-        || remedy_invites_write;
-    if !grant_reply {
-        return false;
-    }
-    reply["remedy"] = serde_json::json!(remedy);
+    let mut had_grant_detail = false;
     if let Some(detail) = reply
         .get_mut("detail")
         .and_then(serde_json::Value::as_object_mut)
     {
-        detail.remove("grant_request");
-        detail.remove("grant");
-        detail.remove("grant_label");
+        for field in ["grant_request", "grant", "grant_label"] {
+            had_grant_detail |= detail.remove(field).is_some();
+        }
     }
-    true
+    let outcome = reply["outcome"].as_str().unwrap_or_default();
+    let reason = reply["reason"].as_str().unwrap_or_default();
+    let grant_reply = matches!(kind, GrantReply::Known)
+        || had_grant_detail
+        || outcome.starts_with("consent_")
+        || reason.starts_with("consent_")
+        || reason.starts_with("grant_")
+        || reason == "no_grant_holder";
+    if grant_reply {
+        reply["remedy"] = serde_json::json!(remedy);
+    }
+    grant_reply
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -328,6 +328,75 @@ fn card_answer_write_failure_uses_pending_recovery_remedy_only_while_fenced() {
     }
 }
 
+fn fenced_grant_store_for_reply_tests(root: &std::path::Path) -> crate::agent_grants::AgentGrants {
+    use crate::agent_grants::{
+        AgentGrants, FilesystemAgentGrantStorage, LegacyGrantStores, AGENT_GRANT_STORE_FILE,
+    };
+
+    let path = root.join(AGENT_GRANT_STORE_FILE);
+    std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
+    let store = AgentGrants::open(
+        Arc::new(
+            FilesystemAgentGrantStorage::new(&path)
+                .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+        ),
+        &LegacyGrantStores::beside(&path),
+        Some("machine-card".into()),
+    );
+    assert!(store.pending_recovery_remedy().is_some());
+    store
+}
+
+#[test]
+fn fenced_reply_strips_each_grant_detail_without_relying_on_remedy_wording() {
+    let scratch = cortexkit_test_support::ScratchDir::new("fenced-reply-finalizer");
+    let store = fenced_grant_store_for_reply_tests(scratch.path());
+    for (field, value) in [
+        ("grant_request", json!({"origins":["https://example.com"]})),
+        ("grant", json!({"id":"example"})),
+        ("grant_label", json!(null)),
+    ] {
+        let mut reply = json!({
+            "outcome":"refused",
+            "detail":{"decision":"declined"},
+            "remedy":"Contact the operator before retrying.",
+        });
+        reply["detail"][field] = value;
+
+        assert!(
+            crate::browser::apply_pending_grant_recovery_remedy(&mut reply, &store),
+            "{field} alone must select the recovery remedy"
+        );
+        assert_eq!(
+            reply,
+            json!({
+                "outcome":"refused",
+                "detail":{"decision":"declined"},
+                "remedy":crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY,
+            }),
+            "{field} must be stripped without changing other details"
+        );
+    }
+}
+
+#[test]
+fn fenced_reply_without_grant_markers_keeps_its_original_bytes() {
+    let scratch = cortexkit_test_support::ScratchDir::new("fenced-reply-finalizer");
+    let store = fenced_grant_store_for_reply_tests(scratch.path());
+    let mut reply = json!({
+        "outcome":"refused",
+        "reason":"invalid_arguments",
+        "detail":{"field":"limit"},
+        "remedy":"Correct the arguments and ask again.",
+    });
+    let before = serde_json::to_vec(&reply).unwrap();
+
+    assert!(!crate::browser::apply_pending_grant_recovery_remedy(
+        &mut reply, &store
+    ));
+    assert_eq!(serde_json::to_vec(&reply).unwrap(), before);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn fenced_app_card_decline_uses_recovery_and_unfenced_reply_is_unchanged() {
