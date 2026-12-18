@@ -7662,6 +7662,12 @@ mod tests {
         let closing = sessions.clone();
         let id = session.id.clone();
         let close = in_thread(move || closing.close("route", &id, &config()));
+        // The poll reports Gone only if close has marked the session terminal
+        // before the poll's driver calls end. Not having returned yet does not
+        // prove close has got that far: on a busy machine its thread may not
+        // have run at all. So wait for the terminal mark itself before
+        // letting the poll's calls through.
+        sessions.wait_until_terminal_for_test("route");
         assert_still_running(&close, "close under a handoff poll");
         call_gate.open();
         assert_eq!(
