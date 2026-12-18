@@ -71,6 +71,44 @@ async fn safety_level_user_chrome_all_sites_records_public_grant_and_keeps_exclu
     }
 }
 
+#[tokio::test]
+async fn a_peer_without_option_groups_keeps_only_the_legacy_site_choices() {
+    for (choice, granted) in [("allow_30m", true), ("allow_all_sites_30m", false)] {
+        let fixture = Fixture::new();
+        fixture
+            .planes
+            .approvals
+            .write()
+            .unwrap()
+            .user_browser_all_sites = true;
+        fixture.site.features.lock().unwrap().option_group = false;
+        let tab = fixture.claim(1).await;
+        fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+        let (reply, cards) = fixture.snapshot(1, &tab, choice).await;
+        assert_eq!(cards.len(), 1);
+        let ids = cards[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["allow_30m", "allow_origin_always", "deny"]);
+        let rows = rows(&fixture);
+        if granted {
+            assert_eq!(reply["outcome"], "ok", "{reply}");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].subject,
+                GrantSubject::Origin("https://example.com".into())
+            );
+            assert_eq!(rows[0].browser_target, Some(BrowserTarget::UserBrowser));
+        } else {
+            assert_eq!(reply["reason"], "unrecognized_answer", "{reply}");
+            assert!(rows.is_empty());
+        }
+    }
+}
+
 #[test]
 fn site_card_uses_plain_capability_and_hazard_words() {
     const REVERSIBLE: &str = "It can open and read pages there and click ordinary buttons and links. It can also make changes there that can be undone afterwards";
@@ -250,7 +288,7 @@ async fn bind_probe_head(fixture: &Fixture) {
 
 #[tokio::test]
 async fn prefrontal_head_offers_thirty_minutes_on_loopback_and_public_origins() {
-    use crate::agent_grants::{FilesystemAgentGrantStorage, LegacyGrantStores};
+    use crate::agent_grants::{AgentGrantStorage, FilesystemAgentGrantStorage, LegacyGrantStores};
     let mut fixture = Fixture::new();
     // Keep the installation's filesystem-backed unified grant path, but place
     // every file under the fixture instead of the operator's data home.
@@ -261,6 +299,7 @@ async fn prefrontal_head_offers_thirty_minutes_on_loopback_and_public_origins() 
             &LegacyGrantStores::beside(&path),
             Some("test-machine".into()),
         )
+        .with_test_website_clock()
     };
     let store = Arc::new(open());
     assert!(store.can_record());
@@ -290,7 +329,20 @@ async fn prefrontal_head_offers_thirty_minutes_on_loopback_and_public_origins() 
         );
     }
     assert_eq!(rows(&fixture).len(), 2);
-    assert_eq!(open().live_rows(None, 0).unwrap().len(), 2);
+    // The answers were saved, but temporary website rows stay only in memory.
+    assert_eq!(
+        FilesystemAgentGrantStorage::new(&path)
+            .load()
+            .unwrap()
+            .unwrap()
+            .grants,
+        Vec::new()
+    );
+    let restarted = open();
+    assert!(restarted
+        .live_rows(None, restarted.now_ms())
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -356,10 +408,14 @@ async fn user_site_card_requires_a_holder_and_a_recordable_unified_store() {
 async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clock() {
     // A non-default port keeps Always origin-scoped too: this tests a lifetime
     // replacement of the same subject, which must keep its revocable row id.
-    let clock = Arc::new(ManualWallClock::at(1000));
-    let store =
-        Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone()));
+    let clock = Arc::new(ManualWallClock::at(999));
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_test_website_clock(),
+    );
     let fixture = Fixture::with_agent_grants(None, Some(store));
+    *fixture.site.clock.lock().unwrap() = Some(clock.clone());
     let (reply, cards) = fixture
         .call(
             1,
@@ -395,7 +451,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clo
         .planes
         .management
         .agent_grants()
-        .upsert(replacement, 1000)
+        .seed_grant(replacement, 1000)
         .unwrap();
     clock.advance_ms(1_800_000);
     let (reply, cards) = fixture
@@ -482,7 +538,11 @@ async fn a_late_thirty_minute_answer_keeps_its_original_deadline() {
     let now = 10_000_000 * MINUTE;
     for (answered_ago, expires) in [(20, Some(now + 10 * MINUTE)), (31, None)] {
         let clock = Arc::new(ManualWallClock::at(now));
-        let store = Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock));
+        let store = Arc::new(
+            AgentGrants::in_memory(Some("test-machine".into()))
+                .with_clock(clock)
+                .with_test_website_clock(),
+        );
         let script = ScriptedCingulate::new().accept_execution_reports();
         let fixture = Fixture::with_agent_grants(Some(Arc::new(Arc::clone(&script))), Some(store));
         let tab = fixture.claim(1).await;
@@ -585,8 +645,13 @@ async fn apply_detached_site_answer(
     // The observer may be replaced while consent is detached. The retry's new
     // read, not a pre-card observation, must authorize the following input.
     fixture.state.lock().unwrap().observer_continuity += 1;
+    let answered_at = fixture.planes.management.agent_grants().now_ms();
+    let answer = super::website_reader::answer("el_late_site", choice, Some(answered_at));
     script
-        .then(wire::CONSENT_ANSWERS, Reply::Result(json!({"records":[{"elicitation_id":"el_late_site","state":"answered","answered_choice_id":choice}],"cursor":1})))
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({"records":[answer],"cursor":1})),
+        )
         .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     // Status does not retry the original demand. Its admitted-call drain must
     // nevertheless make the durable answer available to subsequent actions.
@@ -615,8 +680,11 @@ async fn detached_all_sites_answer_cannot_renew_or_restore_a_revoked_row() {
     ] {
         let script = ScriptedCingulate::new().accept_execution_reports();
         let clock = Arc::new(ManualWallClock::at(crate::wall_clock_ms()));
-        let store =
-            Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone()));
+        let store = Arc::new(
+            AgentGrants::in_memory(Some("test-machine".into()))
+                .with_clock(clock.clone())
+                .with_test_website_clock(),
+        );
         let fixture =
             Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
         fixture
@@ -1337,7 +1405,7 @@ async fn forged_user_browser_all_sites_answers_never_write_a_row() {
 #[test]
 fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
     use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
-    let store = AgentGrants::in_memory(Some("test-machine".into()));
+    let store = AgentGrants::in_memory(Some("test-machine".into())).with_test_website_clock();
     let worker = |scope: &str| GrantHolder::Worker {
         agent_id: "head".into(),
         scope_ref: scope.into(),
@@ -1360,7 +1428,7 @@ fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
         // worker grant one millisecond longer than its thirty-minute ceiling.
         let now = store.now_ms();
         store
-            .upsert(
+            .seed_grant(
                 AgentGrant {
                     id: String::new(),
                     holder,
@@ -1394,66 +1462,109 @@ fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
 
 #[tokio::test]
 async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
-    use crate::management::BrowserGrantChoice;
-    let fixture = Fixture::new();
-    crate::permission_scope::test_support::describe(
-        &fixture.planes,
-        crate::permission_scope::test_support::live_head(),
-    );
-    for worker in [false, true] {
-        let mut facts = fixture.planes.routes.get(1, 1).unwrap();
-        if worker {
-            let mut stamp = crate::cingulate_client::worker_vectors::worker_stamp();
-            stamp.attributes.agent_id = Some("test-project".into());
-            facts = facts.with_scope(Some(stamp));
+    use super::website_reader::{
+        answer, detach_offers, recovered, saved_card, store_at, ORIGIN, T,
+    };
+    use crate::agent_grants::AgentGrant;
+    use crate::website_access::WebsiteAccessOffer;
+
+    const SITE_TEMP: &str = "allow_30m";
+    const SITE_ALWAYS: &str = "allow_origin_always";
+    const PUBLIC_TEMP: &str = "allow_all_sites_30m";
+    const PUBLIC_ALWAYS: &str = "allow_all_sites_always";
+    let expiry = Some(T + 30 * 60 * 1000);
+    let exact = || Some((GrantSubject::Origin(ORIGIN.into()), expiry));
+    let public = Some((GrantSubject::AllSites, expiry));
+    for (worker, offered, choice, expected) in [
+        (false, SITE_TEMP, PUBLIC_TEMP, None),
+        (false, SITE_TEMP, PUBLIC_ALWAYS, None),
+        (true, SITE_TEMP, PUBLIC_TEMP, None),
+        (true, PUBLIC_ALWAYS, PUBLIC_ALWAYS, None),
+        (true, SITE_ALWAYS, SITE_ALWAYS, None),
+        (false, SITE_TEMP, SITE_TEMP, exact()),
+        (true, SITE_TEMP, SITE_TEMP, exact()),
+        (false, PUBLIC_TEMP, PUBLIC_TEMP, public.clone()),
+        (true, PUBLIC_TEMP, PUBLIC_TEMP, public),
+        (
+            false,
+            PUBLIC_ALWAYS,
+            PUBLIC_ALWAYS,
+            Some((GrantSubject::AllSites, None)),
+        ),
+        (
+            false,
+            SITE_ALWAYS,
+            SITE_ALWAYS,
+            Some((GrantSubject::Domain("example.com".into()), None)),
+        ),
+    ] {
+        let (store, _) = store_at(T + 1);
+        let mut card = saved_card("el_card", ORIGIN, WebsiteAccessOffer::Edit, &[offered]);
+        let holder = if worker {
+            GrantHolder::Worker {
+                agent_id: "test-project".into(),
+                scope_ref: card.session.scope_ref.clone(),
+            }
+        } else {
+            GrantHolder::Head {
+                agent_id: "test-project".into(),
+            }
+        };
+        let intent = card.lifecycle.user_browser_grant.as_mut().unwrap();
+        intent.holder = holder.clone();
+        // Even an inconsistent receipt must not make an unoffered or worker
+        // permanent choice usable. Supply the recovery evidence so only the
+        // offered choice and holder rules can deny these cases.
+        intent.first_insert_choices = vec![choice.into()];
+        card.lifecycle.user_browser_detached = true;
+        let timed_positive = expected
+            .as_ref()
+            .is_some_and(|(_, expiry)| expiry.is_some());
+        let fixture = if timed_positive {
+            detach_offers(&store, std::slice::from_ref(&card), None).await
+        } else {
+            recovered(&store, std::slice::from_ref(&card))
+        };
+        let recovered = fixture.planes.consent.raised(&card.elicitation_id).unwrap();
+        if !timed_positive {
+            assert_eq!(recovered, card);
         }
-        let resolved = crate::permission_scope::resolve_worker(&facts, &fixture.planes.scopes)
-            .await
+        let record = Record::parse(answer("el_card", choice, Some(T))).unwrap();
+        let lock = fixture.planes.consent.settlement_lock(&card.session);
+        let _settlement = lock.lock().await;
+        let settled = fixture
+            .planes
+            .consent
+            .settle_website(&recovered, &record, &store, false)
             .unwrap();
-        crate::permission_scope::WORKER_HOLDER
-            .scope(resolved, async {
-                let context = Context {
-                    waited_for_revoke_drain: Default::default(),
-                    planes: &fixture.planes,
-                    facts: &facts,
-                    route: Route {
-                        channel: 1,
-                        epoch: 1,
-                    },
-                    inbound: Route {
-                        channel: 1,
-                        epoch: 1,
-                    },
-                    cancel: CancelHandle::pending(),
-                    connection: fixture.epoch,
-                    action: "open_grant",
-                    key: None,
-                };
-                for choice in [
-                    BrowserGrantChoice::AllSitesThirtyMinutes,
-                    BrowserGrantChoice::AllSitesAlways,
-                    BrowserGrantChoice::OriginAlways,
-                ] {
-                    if !worker && choice == BrowserGrantChoice::OriginAlways {
-                        continue;
-                    }
-                    let grant = InvocationGrant {
-                        authorizing_row: None,
-                        origin: "https://example.com".into(),
-                        severity: Severity::new(3, false, false),
-                        hazards: Default::default(),
-                        once: false,
-                    };
-                    assert_eq!(
-                        context
-                            .record_agent_answer(grant, "card", choice)
-                            .err()
-                            .unwrap()["reason"],
-                        "unrecognized_answer"
-                    );
-                }
-            })
-            .await;
+        let case = format!("worker={worker}, offered={offered}, selected={choice}");
+        assert_eq!(settled, expected.is_some(), "{case}");
+        let granted = rows(&fixture);
+        if let Some((subject, expires_at_ms)) = expected {
+            let [row] = granted.as_slice() else {
+                panic!("expected one row: {case}: {granted:?}");
+            };
+            assert!(!row.id.is_empty(), "{case}");
+            assert_eq!(
+                row,
+                &AgentGrant {
+                    id: row.id.clone(),
+                    holder,
+                    subject,
+                    browser_target: Some(BrowserTarget::UserBrowser),
+                    machine_uuid: "test-machine".into(),
+                    granted_at_ms: T,
+                    expires_at_ms,
+                    card_ref: Some("el_card".into()),
+                    max_level: 3,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                "{case}"
+            );
+        } else {
+            assert!(granted.is_empty(), "{case}: {granted:?}");
+        }
     }
-    assert!(rows(&fixture).is_empty());
 }

@@ -508,9 +508,8 @@ impl StandingGrantStorage for FilesystemStandingGrantStorage {
 /// The clock that stamps standing rows and decides when they expire, read as
 /// wall-clock milliseconds since the Unix epoch.
 ///
-/// A wall clock rather than the module's monotonic lease clock because a row
-/// outlives the process: the lease clock's epoch is the module's start, so an
-/// expiry stamped by one run would mean nothing to the next.
+/// Durable rows use wall timestamps. Temporary unified website grants also
+/// require a separate suspend-inclusive deadline from the running service.
 pub trait WallClock: Send + Sync {
     fn now_ms(&self) -> u64;
     fn subscribe(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -552,6 +551,12 @@ impl ManualWallClock {
     pub fn advance_ms(&self, by: u64) {
         self.0.fetch_add(by, Ordering::SeqCst);
         self.1.send_replace(self.0.load(Ordering::SeqCst));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ms_for_test(&self, time: u64) {
+        self.0.store(time, Ordering::SeqCst);
+        self.1.send_replace(time);
     }
 }
 
@@ -959,10 +964,19 @@ pub fn standing_browser_grant_covers(
 
 /// The registrable domain offered by a standing answer, only for public DNS
 /// names on HTTPS's default port. Conversation answers do not use this scope.
+///
+/// A fully qualified host with a trailing dot gets no domain: canonical
+/// origins keep the dot, the domain matcher compares hosts literally, and a
+/// dotless registrable domain would not cover the page that asked. Such an
+/// origin falls back to an exact-origin Always answer instead.
 pub fn domain_scope(origin: &str) -> Option<String> {
     let canonical = canonical_grant_origin(origin)?;
     let host = canonical.strip_prefix("https://")?;
-    if host.contains(':') || host.parse::<IpAddr>().is_ok() || !origin_is_public(&canonical) {
+    if host.contains(':')
+        || host.ends_with('.')
+        || host.parse::<IpAddr>().is_ok()
+        || !origin_is_public(&canonical)
+    {
         return None;
     }
     crate::public_suffix::registrable_domain(host)
@@ -1059,6 +1073,27 @@ mod tests {
             domain_scope("https://b.github.io"),
             Some("b.github.io".into())
         );
+    }
+
+    #[test]
+    fn trailing_dot_hosts_get_an_exact_origin_not_the_dotless_domain() {
+        let dotted = "https://shop.example.co.uk.";
+        assert_eq!(domain_scope(dotted), None);
+        assert_eq!(
+            always_subject(dotted.into()),
+            StandingSubject::Origin(dotted.into())
+        );
+        assert_eq!(
+            domain_scope("https://shop.example.co.uk"),
+            Some("example.co.uk".into())
+        );
+        assert!(!domain_covers("example.co.uk", dotted));
+        for unchanged in [
+            "https://shop.example.co.uk:8443",
+            "http://shop.example.co.uk",
+        ] {
+            assert_eq!(domain_scope(unchanged), None, "{unchanged}");
+        }
     }
 
     #[test]

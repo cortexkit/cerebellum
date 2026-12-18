@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use cortexkit_doctor::{runner, FindingId, FixClass, Mode, Severity};
+use cortexkit_doctor::{runner, FindingId, Mode};
 use cortexkit_doctor_conformance::{Adapter, Liveness, Outcome};
 
 #[allow(dead_code)]
@@ -51,11 +51,13 @@ impl Drop for Homes {
 }
 
 #[test]
-fn doctor_reports_missing_executable_without_starting_module() {
+fn doctor_ignores_legacy_browser_path_without_starting_module() {
     let home = Homes::new();
     let config = home.0.join("config");
     let data = home.0.join("data");
     seed_missing(&config).unwrap();
+    let user_file = config.join("cortexkit/cerebellum.jsonc");
+    let before = fs::read(&user_file).unwrap();
     let output = runner::check(
         program(),
         Mode::Quick,
@@ -64,12 +66,12 @@ fn doctor_reports_missing_executable_without_starting_module() {
             .with_data_home(&data),
     )
     .unwrap();
-    let findings = output.findings();
-    assert_eq!(findings.len(), 1);
-    let found = &findings[0];
-    assert_eq!(found.id().as_str(), "browser.executable_missing");
-    assert_eq!(found.severity(), Severity::Warning);
-    assert_eq!(found.fix().class(), FixClass::None);
+    assert!(
+        output.findings().is_empty(),
+        "doctor must not report a legacy browser path"
+    );
+    assert_eq!(fs::read(user_file).unwrap(), before);
+    assert!(!config.join("missing-chrome").exists());
     assert!(!data.exists(), "doctor created a module data directory");
 }
 

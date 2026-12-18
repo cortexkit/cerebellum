@@ -1,5 +1,4 @@
-use super::{missing_executable, Doctor, CONFIG_LIMIT};
-use crate::browser_config::parse_expected_identity;
+use super::{Doctor, CONFIG_LIMIT};
 use crate::browser_launch::{
     windows_recovery::active_supervisors, DurableLaunchJournal, LAUNCH_JOURNAL_FILE_NAME,
 };
@@ -9,30 +8,38 @@ use crate::profile_custody::{
 };
 use crate::windows_launch::{
     data_root::launch_journal_dir,
-    discovery::{DiscoveryError, DiscoveryRoots},
+    discovery::{DiscoveryError, DiscoveryRoots, InstallInspection},
     writability::InstallWritability,
 };
 use cerebellum_core::journal::{FilesystemJournalStorage, InMemoryJournalStorage};
 use cerebellum_windows::profile_fs::read_bounded_no_follow;
 use cortexkit_doctor::Finding;
 use serde_json::Value;
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::{io, path::Path};
 
 mod manifest;
 
 impl Doctor {
     pub(super) fn check_mode(&self, mode: cortexkit_doctor::Mode) -> io::Result<Vec<Finding>> {
+        self.check_with_roots_mode(DiscoveryRoots::from_known_folders, mode)
+    }
+
+    #[cfg(test)]
+    fn check_with_roots(
+        &self,
+        discovery_roots: impl FnOnce() -> DiscoveryRoots,
+    ) -> io::Result<Vec<Finding>> {
+        self.check_with_roots_mode(discovery_roots, cortexkit_doctor::Mode::Quick)
+    }
+
+    fn check_with_roots_mode(
+        &self,
+        discovery_roots: impl FnOnce() -> DiscoveryRoots,
+        mode: cortexkit_doctor::Mode,
+    ) -> io::Result<Vec<Finding>> {
         let mut findings = Vec::new();
-        if let Some(config) = read_optional(&self.config_path, CONFIG_LIMIT)? {
-            if let Some(settings) = BrowserSettings::parse(&config)? {
-                findings.extend(install_findings(
-                    &DiscoveryRoots::from_known_folders(),
-                    settings.executable_path.as_deref(),
-                ));
-            }
+        if automatic_in_user_config(&self.config_path) {
+            findings.extend(install_findings(&discovery_roots()));
         }
         // Journal inspection must not depend on a config file or a discoverable image.
         findings.extend(teardown_findings(&self.data_home)?);
@@ -41,39 +48,30 @@ impl Doctor {
     }
 }
 
-struct BrowserSettings {
-    executable_path: Option<PathBuf>,
+fn automatic_in_user_config(path: &Path) -> bool {
+    // The offline check uses the user file, not the running module's settings.
+    // Unavailable or invalid config must not prevent journal inspection.
+    read_bounded_no_follow(path, CONFIG_LIMIT)
+        .ok()
+        .and_then(|bytes| {
+            let text = std::str::from_utf8(&bytes).ok()?;
+            let json = subc_jsonc::jsonc_to_json(text).ok()?;
+            serde_json::from_str::<Value>(&json).ok()
+        })
+        .is_some_and(|value| {
+            value.pointer("/browser/mode").and_then(Value::as_str) == Some("automatic")
+        })
 }
 
-impl BrowserSettings {
-    fn parse(bytes: &[u8]) -> io::Result<Option<Self>> {
-        let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-        let json = subc_jsonc::jsonc_to_json(text).map_err(io::Error::other)?;
-        let value: Value = serde_json::from_str(&json)?;
-        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-        let Some(browser) = value.as_object().ok_or_else(invalid)?.get("browser") else {
-            return Ok(None);
-        };
-        let browser = browser.as_object().ok_or_else(invalid)?;
-        // This is the raw user layer, so unrelated settings supplied by defaults
-        // or higher-priority layers are not required for an offline check.
-        parse_expected_identity(browser.get("expected_identity")).map_err(io::Error::other)?;
-        let executable_path = match browser.get("executable_path") {
-            None => None,
-            Some(Value::String(path)) if Path::new(path).is_absolute() => Some(path.into()),
-            Some(_) => return Err(invalid()),
-        };
-        Ok(Some(Self { executable_path }))
+fn install_findings(roots: &DiscoveryRoots) -> Vec<Finding> {
+    match roots.inspect_writability(None) {
+        Ok(inspection) => findings_for_install(inspection),
+        Err(DiscoveryError::Exhausted { .. }) => vec![],
+        Err(_) => vec![manifest::INSTALL_UNKNOWN.finding()],
     }
 }
 
-fn install_findings(roots: &DiscoveryRoots, explicit: Option<&Path>) -> Vec<Finding> {
-    let inspection = match roots.inspect_writability(explicit) {
-        Ok(inspection) => inspection,
-        Err(DiscoveryError::Exhausted { .. }) => return vec![],
-        Err(DiscoveryError::ExplicitMissing { .. }) => return vec![missing_executable()],
-        Err(_) => return vec![manifest::INSTALL_UNKNOWN.finding()],
-    };
+fn findings_for_install(inspection: InstallInspection) -> Vec<Finding> {
     let mut findings = Vec::new();
     match inspection.writability {
         InstallWritability::Writable => findings.push(manifest::INSTALL_WRITABLE.finding()),
@@ -141,6 +139,9 @@ fn read_optional(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
 }
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 #[test]
 fn unavailable_supervisor_is_not_reported_as_pending() {
     let findings = findings_for_supervisors(
@@ -191,15 +192,17 @@ fn writable_install_is_a_warning_with_the_reviewed_summary() {
     assert_eq!(finding.fix().class(), cortexkit_doctor::FixClass::None);
 }
 
-/// A protected Program Files copy of Chrome and a configured per-user copy:
-/// doctor reports the bypass, and does not when the protected copy itself is
-/// configured. The copies' explicit DACLs leave out Administrators, so they
-/// read as protected even for the elevated GitHub runner token.
+/// A report for a per-user copy warns when a protected Program Files copy was
+/// bypassed. Standard discovery selects the protected copy without a warning.
+/// Its explicit discretionary access control lists leave out Administrators, so it
+/// reads as protected even
+/// for the elevated GitHub runner token.
 #[cfg(test)]
 #[test]
 #[ignore = "requires native Chrome copied into a test-owned protected machine root"]
 fn windows_browser_real_doctor_reports_a_bypassed_protected_install() {
     use cerebellum_windows::writability::InstallFixtureAcl;
+    use std::path::PathBuf;
     fn copy_tree(source: &Path, destination: &Path) {
         std::fs::create_dir_all(destination).unwrap();
         for entry in std::fs::read_dir(source).unwrap() {
@@ -250,16 +253,17 @@ fn windows_browser_real_doctor_reports_a_bypassed_protected_install() {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        ids(install_findings(&roots, Some(&per_user.join("chrome.exe")))),
+        ids(findings_for_install(
+            roots
+                .inspect_writability(Some(&per_user.join("chrome.exe")))
+                .unwrap()
+        )),
         [
             "browser.install_writable",
             "browser.machine_install_bypassed"
         ]
     );
-    assert_eq!(
-        ids(install_findings(&roots, Some(&machine.join("chrome.exe")))),
-        Vec::<String>::new()
-    );
+    assert_eq!(ids(install_findings(&roots)), Vec::<String>::new());
     drop(acls);
     std::fs::remove_dir_all(&scratch).unwrap();
 }

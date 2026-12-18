@@ -46,8 +46,19 @@ pub fn open_at_data_home(home: &Path) -> Result<Option<ProfileLifecycle>, DataRo
     if !crate::browser_build_admits() {
         return Ok(None);
     }
+    open_checked_data_home(home).map(Some)
+}
+
+/// A build with `windows_agent_browser_reviewed` recovers old sessions even
+/// if launch admission is disabled.
+#[cfg(windows_agent_browser_reviewed)]
+pub(crate) fn open_for_startup_recovery(home: &Path) -> Result<ProfileLifecycle, DataRootError> {
+    open_checked_data_home(home)
+}
+
+fn open_checked_data_home(home: &Path) -> Result<ProfileLifecycle, DataRootError> {
     let held = HeldManagedRoot::open_windows(home, false).map_err(RegistryError::from)?;
-    open_browser_root(held.canonical_path()).map(Some)
+    open_browser_root(held.canonical_path())
 }
 
 fn open_browser_root(home: &Path) -> Result<ProfileLifecycle, DataRootError> {

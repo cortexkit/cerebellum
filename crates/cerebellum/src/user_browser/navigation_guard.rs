@@ -77,8 +77,7 @@ impl Context<'_> {
                     severity,
                     hazards: hazards.clone(),
                 };
-                let Some(used) =
-                    store.authorize_filtered(&holder, demand, |item| item.id == row.id)
+                let Some(used) = store.authorize_filtered(&holder, demand, |item| item == &row)
                 else {
                     continue;
                 };

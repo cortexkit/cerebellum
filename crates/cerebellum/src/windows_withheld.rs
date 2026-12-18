@@ -65,7 +65,9 @@ fn tool_refusal_for(
         return legacy_tool_refusal(name);
     }
     match arguments.get("browser") {
-        Some(target) if target == "user" => return Some(&USER_BROWSER),
+        Some(target) if target == "user" => {
+            return (!crate::user_browser_bridge::windows_build_admits()).then_some(&USER_BROWSER);
+        }
         Some(target) if target != "own" => return None,
         _ => {}
     }
@@ -101,6 +103,16 @@ mod tests {
     use crate::{json, Arc, Flags, Frame, FrameType, HealthState, Planes, Priority};
 
     async fn tool(planes: &Planes, corr: u64, name: &str, args: Value) -> (FrameType, Value) {
+        tool_with_expected_admission(planes, corr, name, args, false).await
+    }
+
+    async fn tool_with_expected_admission(
+        planes: &Planes,
+        corr: u64,
+        name: &str,
+        args: Value,
+        admitted: bool,
+    ) -> (FrameType, Value) {
         let frame = Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Interactive, false),
@@ -111,22 +123,27 @@ mod tests {
         )
         .unwrap();
         crate::install_test_bind(&planes.routes, &frame);
-        assert!(
-            crate::browser_queue::arrive(&frame, planes).is_none(),
-            "a withheld call must not enter browser queue or bridge preflight"
-        );
+        let _cancellation = planes.cancellations.register((10, 1, corr));
+        let arrival = crate::browser_queue::arrive(&frame, planes);
+        let queued = arrival.is_some();
         let (writer, mut replies) = tokio::sync::mpsc::channel(8);
         let call = crate::CallObservation::new();
-        crate::handle_tool_request(frame, &writer, planes, &call)
-            .await
-            .unwrap();
-        assert!(!call.commit_point.load(std::sync::atomic::Ordering::SeqCst));
-        let reply = replies.try_recv().expect("one terminal admission refusal");
-        assert!(replies.try_recv().is_err());
-        (
-            reply.header.ty,
-            serde_json::from_slice(&reply.body).unwrap(),
+        crate::browser_queue::scope(
+            arrival,
+            crate::handle_tool_request(frame, &writer, planes, &call),
         )
+        .await
+        .unwrap();
+        let reply = replies.try_recv().expect("one terminal reply");
+        assert!(replies.try_recv().is_err());
+        let body = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(queued, admitted, "browser queue admission: {body}");
+        assert_eq!(
+            call.commit_point.load(std::sync::atomic::Ordering::SeqCst),
+            admitted,
+            "browser dispatch path: {body}"
+        );
+        (reply.header.ty, body)
     }
 
     #[cfg(not(windows_agent_browser_reviewed))]
@@ -224,9 +241,20 @@ mod tests {
         )
     }
 
+    fn bridge_build_reviewed() -> bool {
+        cerebellum_bridge_protocol::classify_bridge_gate(
+            option_env!("CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION"),
+            option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"),
+        )
+        .is_some()
+    }
+
     #[cfg(windows_agent_browser_reviewed)]
     #[tokio::test]
     async fn windows_browser_bound_refuses_user_before_the_bridge() {
+        if bridge_build_reviewed() {
+            return;
+        }
         let planes = Planes::new(Arc::new(HealthState::new()));
         assert!(crate::browser_build_admits());
         assert!(planes.browser_admitted());
@@ -239,6 +267,76 @@ mod tests {
         .await;
         assert_refused(kind, &reply, "user_browser_not_supported");
         assert_eq!(reply["browser"], "user", "{reply}");
+    }
+
+    #[tokio::test]
+    async fn windows_user_browser_flat_admission_matches_build_reviews_and_key() {
+        enum Admission {
+            Disabled,
+            AgentOnly,
+            Both,
+        }
+
+        let expected = match std::env::var("EXPECT_CHROME_TOOL_ADMISSION").as_deref() {
+            Ok("disabled") => Admission::Disabled,
+            Ok("agent-only") => Admission::AgentOnly,
+            Ok("both") => Admission::Both,
+            Err(std::env::VarError::NotPresent) => {
+                if !cfg!(windows_agent_browser_reviewed) {
+                    Admission::Disabled
+                } else if bridge_build_reviewed() {
+                    Admission::Both
+                } else {
+                    Admission::AgentOnly
+                }
+            }
+            other => panic!(
+                "expected EXPECT_CHROME_TOOL_ADMISSION=both|agent-only|disabled, got {other:?}"
+            ),
+        };
+        let planes = Planes::new(Arc::new(HealthState::new()));
+        assert!(planes.enforce_windows_browser_refusals());
+        assert!(planes.user_browser.connected_epoch().is_none());
+        assert_eq!(
+            planes.browser_admitted(),
+            !matches!(expected, Admission::Disabled)
+        );
+        for (corr, args) in [
+            (1, json!({"action":"status", "browser":"user"})),
+            (
+                2,
+                json!({"action":"open_tab", "browser":"user", "url":"https://example.test/"}),
+            ),
+        ] {
+            let (kind, reply) = tool_with_expected_admission(
+                &planes,
+                corr,
+                flat_tools::BROWSER_USE,
+                args,
+                matches!(expected, Admission::Both),
+            )
+            .await;
+            assert_eq!(reply["browser"], "user", "{reply}");
+            match expected {
+                Admission::Disabled => {
+                    assert_eq!(kind, FrameType::Error, "{reply}");
+                    assert_eq!(reply["code"], "tool_disabled", "{reply}");
+                }
+                Admission::AgentOnly => assert_refused(kind, &reply, "user_browser_not_supported"),
+                Admission::Both if corr == 1 => {
+                    assert_eq!(kind, FrameType::Response, "{reply}");
+                    assert_eq!(reply["outcome"], "ok", "{reply}");
+                    assert_eq!(reply["connected"], false, "{reply}");
+                    assert_eq!(reply["tabs"], json!([]), "{reply}");
+                }
+                Admission::Both => {
+                    assert_eq!(kind, FrameType::Response, "{reply}");
+                    assert_eq!(reply["outcome"], "refused", "{reply}");
+                    assert_eq!(reply["reason"], "not_connected", "{reply}");
+                    assert_eq!(reply["input_dispatched"], false, "{reply}");
+                }
+            }
+        }
     }
 
     #[cfg(windows_agent_browser_reviewed)]
@@ -257,7 +355,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             crate::manifest::sha256_hex(&bytes),
-            "60051896ce111416fe0d041cc765413ad83c4f24a322cc5b2f3fca274c5740bf",
+            "f8d58149b4715807c5d93d7657382d95486fa932c70c8385af4e4d81f5fe2340",
             "the release-bound Windows browser_use definition must match the frozen definition"
         );
     }

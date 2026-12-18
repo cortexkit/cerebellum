@@ -322,8 +322,8 @@ async fn stalled_parent_check_shares_verifier_capacity_and_cannot_admit_after_ti
 #[test]
 fn subc_eof_finishes_teardown_and_runtime_drop_with_a_stalled_verifier() {
     use crate::{
-        serve_until_disconnect, BrowserSurface, Flags, FrameType, HealthConfig, HealthState,
-        JournalPersistence, ModuleConfig, Planes, Priority, DEFAULT_MODULE_ID,
+        serve_until_disconnect, Flags, FrameType, HealthConfig, HealthState, JournalPersistence,
+        ModuleConfig, Planes, Priority, DEFAULT_MODULE_ID,
     };
     use std::sync::mpsc::TryRecvError;
     use tokio::sync::oneshot;
@@ -348,7 +348,7 @@ fn subc_eof_finishes_teardown_and_runtime_drop_with_a_stalled_verifier() {
                 module_id: DEFAULT_MODULE_ID.into(),
                 health: HealthConfig::default(),
                 agent_cursor: false,
-                browser: BrowserSurface::NotConfigured,
+                browser: crate::browser_choice::BrowserSettings::default(),
             };
             let planes = Planes::with_browser_config_journaling(
                 Arc::new(HealthState::with_config(config.health)),

@@ -1146,7 +1146,9 @@ impl RestoreCell {
                 } else {
                     "focus was left alone".to_owned()
                 };
-                Some(format!("The person used the mouse or keyboard during fronting, so {focus}. Don't bring apps forward again until the person is idle."))
+                // Hardware input arrived during fronting; who made it, and
+                // whether it moved focus, is not known.
+                Some(format!("Mouse or keyboard input arrived during fronting, so {focus}. Don't bring apps forward again until the person is idle."))
             } else {
                 None
             };

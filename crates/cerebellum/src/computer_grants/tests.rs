@@ -1506,7 +1506,6 @@ async fn a_raising_card_is_not_swept_before_its_memory_record_is_registered() {
         TAKEOVER_QUESTION_DEADLINE,
         None,
         None,
-        None,
     )
     .unwrap();
     let id = session.raise(card, &key).await.unwrap();
@@ -1558,7 +1557,6 @@ async fn retained_accounting_guard_cannot_authorize_a_card_after_terminal_finali
                 CardKind::Takeover,
                 &question_body(&GrantNeed::Takeover, &[ALLOW_30M, DENY], false, None),
                 TAKEOVER_QUESTION_DEADLINE,
-                None,
                 None,
                 None,
             )

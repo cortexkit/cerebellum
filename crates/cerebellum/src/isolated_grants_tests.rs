@@ -2,10 +2,22 @@ use std::sync::Arc;
 
 use crate::agent_grants::{BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, MUTATE_DURABLE};
-use crate::cingulate_client::desk::Ending;
-use crate::management::{BrowserGrantChoice, BrowserGrantSettlement};
+use crate::cingulate_client::card::{consent_request, CardKind};
+use crate::cingulate_client::desk::{ConsentDesk, Ending};
+use crate::cingulate_client::double::{Reply, ScriptedCingulate};
+use crate::cingulate_client::live_call::{CallHold, LiveCall};
+use crate::cingulate_client::wire::Record;
+use crate::management::{BrowserGrantChoice, BrowserGrantSettlement, WebsiteAnswer};
 use crate::{JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
+use serde_json::json;
+
+struct Held;
+impl CallHold for Held {
+    fn held(&self) -> bool {
+        true
+    }
+}
 
 #[tokio::test]
 async fn default_isolated_planes_record_agent_browser_answers_in_unified_store() {
@@ -32,13 +44,54 @@ async fn default_isolated_planes_record_agent_browser_answers_in_unified_store()
         .await
         .unwrap();
     let question = question.expect("a recordable store offers a site grant");
-    management.record_prepared_consent(&question, &question.ask_id);
+    let service = ScriptedCingulate::new();
+    service.then(
+        "consent.request",
+        Reply::Result(json!({"elicitation_id":question.ask_id})),
+    );
+    let desk = ConsentDesk::new(Arc::new(service));
+    let live = LiveCall::new(
+        Some(&crate::computer_grants::tests::stamp("test-agent")),
+        Arc::new(Held),
+    )
+    .unwrap();
+    let subject = question.subject();
+    let card = consent_request(
+        CardKind::WebsiteAccessInAdvance,
+        &question.body,
+        question.deadline,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut session = desk.session(&live).await.unwrap();
+    let observed = management
+        .begin_agent_website(
+            &desk,
+            live.session(),
+            &question,
+            &subject,
+            &session.delivered_grant_ids(&card),
+        )
+        .unwrap()
+        .unwrap();
+    let id = session.raise(card, &subject).await.unwrap();
+    management
+        .register_agent_website(&question, desk.raised(&id).unwrap(), observed)
+        .unwrap();
+    let record = Record::parse(json!({"elicitation_id":id,"state":"answered",
+        "answered_choice_id":"allow_30m","answered_at_ms":management.agent_grants().now_ms()}))
+    .unwrap();
     assert_eq!(
         management
             .settle_browser_grant_sync(
                 &question.ask_id,
                 Some(&Ending::Granted {
                     choice_id: "allow_30m".into(),
+                }),
+                Some(WebsiteAnswer {
+                    desk: &desk,
+                    record: &record
                 }),
             )
             .unwrap(),

@@ -46,6 +46,7 @@ test("clicks before attach and at detach count even when their observations arri
   f.chrome.input(2, { type: "click" });
   now = 20;
   const state = await f.agent.prepare(route, f.cdp([read]), 50);
+  now = 21; // Inside, not on the rounded start tick (tested in observer-clock).
   f.chrome.input(2, { type: "click" });
   now = 25;
   f.chrome.input(2, { type: "click" });

@@ -189,14 +189,25 @@ mod tests {
     fn drive_native_option(
         value: Value,
     ) -> (Result<BrowserClickOutcome, ClickDriveError>, Vec<Value>) {
-        let dom = json!({"nodes":[
+        drive_native_option_from("option", value)
+    }
+
+    fn option_dom(tag: &str) -> Value {
+        json!({"nodes":[
             {"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document","localName":""},
             {"nodeId":2,"parentId":1,"backendNodeId":2,"nodeType":1,"nodeName":"SELECT","localName":"select","attributes":[]},
-            {"nodeId":3,"parentId":2,"backendNodeId":3,"nodeType":1,"nodeName":"OPTION","localName":"option","attributes":["value","mac"]}
-        ]});
+            {"nodeId":3,"parentId":2,"backendNodeId":3,"nodeType":1,"nodeName":tag.to_ascii_uppercase(),"localName":tag,"attributes":["value","mac"]}
+        ]})
+    }
+
+    fn drive_native_option_from(
+        captured_tag: &str,
+        value: Value,
+    ) -> (Result<BrowserClickOutcome, ClickDriveError>, Vec<Value>) {
+        let dom = option_dom("option");
         let identity = BackendNodeIdentity::new("target-own", "main", 3).unwrap();
         let expected = classify_flattened_document(
-            dom.as_object().unwrap(),
+            option_dom(captured_tag).as_object().unwrap(),
             &identity,
             1,
             "https://example.test",
@@ -226,6 +237,45 @@ mod tests {
             &mut super::super::tests::FakeClock::new(),
         );
         (result, driver.pipe.writes)
+    }
+
+    #[test]
+    fn a_changed_option_tag_refuses_live_click_without_changing_the_frozen_record() {
+        let identity = BackendNodeIdentity::new("target-own", "main", 3).unwrap();
+        let classify = |tag| {
+            classify_flattened_document(
+                option_dom(tag).as_object().unwrap(),
+                &identity,
+                1,
+                "https://example.test",
+            )
+            .unwrap()
+        };
+        let option = classify("option");
+        let lookalike = classify("span");
+        assert!(option.native_option);
+        assert!(!lookalike.native_option);
+        assert!(!option.native_select && !lookalike.native_select);
+        let serialized = serde_json::to_value(&option).unwrap();
+        assert_eq!(serialized, serde_json::to_value(&lookalike).unwrap());
+        assert!(serialized.get("native_option").is_none());
+        assert_eq!(
+            option.canonical_bytes().unwrap(),
+            lookalike.canonical_bytes().unwrap()
+        );
+        assert_eq!(option.fingerprint(), lookalike.fingerprint());
+
+        let (result, writes) = drive_native_option_from(
+            "span",
+            json!({"selectionConfirmed":true,"value":"mac","selectedIndex":1}),
+        );
+        assert!(
+            matches!(result, Err(ClickDriveError::ClassificationChanged)),
+            "{result:?}"
+        );
+        assert!(writes
+            .iter()
+            .all(|command| command["method"] != "Runtime.callFunctionOn"));
     }
 
     #[test]

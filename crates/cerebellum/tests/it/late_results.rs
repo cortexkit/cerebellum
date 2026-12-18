@@ -175,7 +175,7 @@ fn planes(scratch: &Scratch, ready: bool) -> (Planes, Arc<LoginFacts>) {
                 "test-session",
                 ProfileDisposition::Disposable,
                 &config,
-                planes.lease_clock.as_ref(),
+                planes.lease_clock().as_ref(),
                 Box::new(Browser(logged_in.clone())),
                 Box::new(Cleanup)
             )
@@ -472,7 +472,7 @@ async fn handoff_watch_expiry_still_settles_without_resume() {
     present_for_watch(&planes, "pf:expires").await;
     planes
         .sessions
-        .expire_handoff_for_test("test-session", planes.lease_clock.as_ref());
+        .expire_handoff_for_test("test-session", planes.lease_clock().as_ref());
     let reply = next_ending(&planes).await;
     assert_eq!(reply.entries.len(), 1);
     assert_eq!(
@@ -497,7 +497,7 @@ async fn handoff_watch_stops_after_close() {
     bind(&planes, 9, reserved("prefrontal"), false).await;
     let session = planes.sessions.status(
         "test-session",
-        planes.lease_clock.as_ref(),
+        planes.lease_clock().as_ref(),
         SystemTime::now(),
     );
     present_for_watch(&planes, "pf:close").await;

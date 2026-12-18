@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod live_journal;
 
 /// Open and recover before publishing a Windows launch service. Both store
-/// openers are lazy so an unbound build cannot touch either store. The caller
+/// openers are lazy so an unreviewed build cannot touch either store. The caller
 /// must serialize journal changes and hold custody coordination while opening
 /// and recovering; the reader cannot infer exclusivity from either PID.
 ///
@@ -54,7 +54,9 @@ pub(crate) fn open_windows_startup_with_control<S: JournalStorage, C>(
     ) -> Result<(), super::OrphanProfileCustodyFailure>,
     mut browser_gone: impl FnMut(&mut C, &AuthorizedLaunchIntent, BrowserProcessGeneration) -> bool,
 ) -> Result<Option<WindowsStartup<S>>, Failure> {
-    if !crate::browser_build_admits() {
+    // A reviewed build with launch admission disabled must still recover
+    // sessions written before that admission was removed.
+    if !cfg!(windows_agent_browser_reviewed) {
         return Ok(None);
     }
     let mut journal = open_journal().map_err(|_| Failure::JournalOpen)?;

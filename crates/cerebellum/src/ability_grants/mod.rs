@@ -18,6 +18,7 @@ pub use coverage::{AllowedReach, OutOfReach};
 pub(crate) use invocation::{GuardRefusal, InvocationGuard};
 pub use removal::{MissingAbility, NamedResolution};
 pub use row::{AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach, WindowsIdentity};
+pub(crate) use storage::ABILITY_GRANTS_FORMAT;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

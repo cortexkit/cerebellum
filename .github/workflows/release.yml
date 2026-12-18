@@ -20,8 +20,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # SHA-256 of the raw Ed25519 public key. An empty pin permits only unbound releases.
-  BRIDGE_PEER_SIGNING_FINGERPRINT: ""
+  # SHA-256 of the raw Ed25519 public key, checked at signing and promotion.
+  BRIDGE_PEER_SIGNING_FINGERPRINT: "8651c569c921d918fc96f5300152304bf6e2c0746b1bcd9ce543498b900fb5fa"
   # Oldest core that installs the message bus; review this floor with the release.
   REQUIRES_CORE: "0.24.8"
 
@@ -205,7 +205,9 @@ jobs:
     needs: [verify, preflight, signing-preflight]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.signing-preflight.result == 'success' || needs.signing-preflight.result == 'skipped') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # Native Mac tests can take over 30 minutes. Leave time for the separate
+    # release build and, on tags, signing and notarization.
+    timeout-minutes: ${{ matrix.os == 'darwin' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.regular_matrix) }}
@@ -252,6 +254,7 @@ jobs:
 
       - name: Test workspace on the native macOS target
         if: runner.os == 'macOS'
+        timeout-minutes: 45
         shell: bash
         run: |
           set -euo pipefail

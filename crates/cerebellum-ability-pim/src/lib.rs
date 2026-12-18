@@ -458,7 +458,9 @@ fn get_item(scope: &BoundScope, item: Option<Item>) -> Result<Value> {
     let item = scoped_get(scope, item.map(TaggedItem::from_item))
         .map_err(|_| FAILED)?
         .ok_or(NOT_FOUND)?;
-    serde_json::to_value(item).map_err(|_| FAILED)
+    serde_json::to_value(item)
+        .map(|item| serde_json::json!({"item":item}))
+        .map_err(|_| FAILED)
 }
 
 fn system_zone() -> Result<SourceTimeZone> {
@@ -520,7 +522,15 @@ fn project_event(
     };
     if event.all_day {
         item.start_date = Some(zone.date_at_ms(start_ms).map_err(|_| FAILED)?.to_string());
-        item.end_date = Some(zone.date_at_ms(end_ms).map_err(|_| FAILED)?.to_string());
+        // EventKit's end can be inside the last day or exactly at the following
+        // midnight. Convert the last occupied instant, then advance a civil day.
+        let last_ms = end_ms.saturating_sub(1).max(start_ms);
+        let end = zone
+            .date_at_ms(last_ms)
+            .map_err(|_| FAILED)?
+            .succ_opt()
+            .ok_or(FAILED)?;
+        item.end_date = Some(end.to_string());
     }
     zone.normalize_event(&mut item).map_err(|_| FAILED)?;
     Ok(Item::Event(item))
@@ -955,9 +965,35 @@ mod contacts_setup_tests {
         });
         assert_eq!(second["items"][0], shared);
         assert_eq!(second["items"][1]["groups"], json!(["a:local"]));
+        let token = Token::Contacts;
+        let bound = validate_scope(token, &scope()).unwrap();
+        let list_args = validate_args(
+            token,
+            "contacts.list",
+            &json!({"cursor":first["next_cursor"],"limit":2}),
+        )
+        .unwrap();
+        let listed = cerebellum_ability::page::validate_result(
+            token,
+            "contacts.list",
+            &list_args,
+            &bound,
+            second,
+        )
+        .unwrap();
+        let get_input = json!({"id":"10-linked-local"});
+        let get_args = validate_args(token, "contacts.get", &get_input).unwrap();
+        let got = call(&mut store, "contacts.get", get_input).unwrap();
         assert_eq!(
-            call(&mut store, "contacts.get", json!({"id":"10-linked-local"})).unwrap(),
-            shared
+            cerebellum_ability::page::validate_result(
+                token,
+                "contacts.get",
+                &get_args,
+                &bound,
+                got
+            )
+            .expect("host accepts Contacts get")["item"],
+            listed["items"][0]
         );
 
         let filtered = call(
@@ -1251,6 +1287,14 @@ mod tests {
             },
         )
         .unwrap();
+        let page = cerebellum_ability::page::validate_result(
+            Token::Calendar,
+            "events.list",
+            &args,
+            &calendar_scope(),
+            page,
+        )
+        .unwrap();
         let items = page["items"].as_array().unwrap();
         assert_eq!(items.len(), 5);
         for (series, original, calendar, start) in [
@@ -1264,7 +1308,19 @@ mod tests {
             let listed = items.iter().find(|item| item["id"] == id).unwrap();
             assert_eq!(listed["calendar"], calendar);
             assert_eq!(listed["start_ms"], start);
-            assert_eq!(lookup(&id, BOUNDS, |_, _| fixtures()).unwrap(), *listed);
+            let args = validate_args(Token::Calendar, "events.get", &json!({"id":id})).unwrap();
+            let got = lookup(&id, BOUNDS, |_, _| fixtures()).unwrap();
+            assert_eq!(
+                cerebellum_ability::page::validate_result(
+                    Token::Calendar,
+                    "events.get",
+                    &args,
+                    &calendar_scope(),
+                    got
+                )
+                .expect("host accepts Calendar get")["item"],
+                *listed
+            );
         }
     }
 
@@ -1282,8 +1338,8 @@ mod tests {
             )]
         })
         .unwrap();
-        assert_eq!(item["start_ms"], -MAX_WINDOW_MS - 1000);
-        assert_eq!(item["end_ms"], -MAX_WINDOW_MS + 1000);
+        assert_eq!(item["item"]["start_ms"], -MAX_WINDOW_MS - 1000);
+        assert_eq!(item["item"]["end_ms"], -MAX_WINDOW_MS + 1000);
         assert_eq!(occurrence_span(0, (-1000, 1000)), Some((-1000, 1000)));
     }
 
@@ -1360,11 +1416,70 @@ mod tests {
     }
 
     #[test]
+    fn all_day_event_list_converts_the_last_occupied_day_to_an_exclusive_end() {
+        for (start, end, start_date, end_date) in [
+            (
+                "2025-03-01T00:00:00Z",
+                "2025-03-01T23:59:59Z",
+                "2025-03-01",
+                "2025-03-02",
+            ),
+            (
+                "2025-03-01T00:00:00Z",
+                "2025-03-03T23:59:59Z",
+                "2025-03-01",
+                "2025-03-04",
+            ),
+            (
+                "2025-03-01T00:00:00Z",
+                "2025-03-04T00:00:00Z",
+                "2025-03-01",
+                "2025-03-04",
+            ),
+            (
+                "2025-03-01T00:00:00Z",
+                "2025-03-01T00:00:00Z",
+                "2025-03-01",
+                "2025-03-02",
+            ),
+        ] {
+            let start_ms = seconds(start) as i64 * 1000;
+            let end_ms = seconds(end) as i64 * 1000;
+            let mut raw = event(Some("all-day"), "work", start_ms, end_ms, None);
+            raw.all_day = true;
+            let args = validate_args(
+                Token::Calendar,
+                "events.list",
+                &json!({"from_ms": start_ms, "to_ms": end_ms + 1}),
+            )
+            .unwrap();
+            let page = event_call(
+                "events.list",
+                &args,
+                &calendar_scope(),
+                zone("Etc/UTC"),
+                (0, end_ms + 1),
+                |_, _| std::iter::once(raw),
+            )
+            .unwrap_or_else(|error| {
+                panic!("all-day event {start} through {end} refused: {error:?}")
+            });
+            let wire = &page["items"][0];
+            assert_eq!(wire["start_date"], start_date);
+            assert_eq!(wire["end_date"], end_date);
+            assert_eq!(
+                wire["end_ms"],
+                seconds(&format!("{end_date}T00:00:00Z")) as i64 * 1000
+            );
+        }
+    }
+
+    #[test]
     fn all_day_events_project_spring_forward_and_fall_back_in_the_injected_zone() {
         for (start, end, start_date, end_date, hours) in [
             (
                 "2025-10-04T14:00:00Z",
-                "2025-10-05T13:00:00Z",
+                "2025-10-05T12:59:59Z",
                 "2025-10-05",
                 "2025-10-06",
                 23,
@@ -1379,8 +1494,10 @@ mod tests {
         ] {
             let start_ms = seconds(start) as i64 * 1000;
             let end_ms = seconds(end) as i64 * 1000;
-            let mut raw = event(Some("all-day"), "work", start_ms, end_ms, None);
+            let mut raw = event(Some("recurring"), "work", start_ms, end_ms, Some(start_ms));
             raw.all_day = true;
+            raw.has_recurrence_rules = true;
+            raw.detached = false;
             let args = validate_args(
                 Token::Calendar,
                 "events.list",
@@ -1397,6 +1514,8 @@ mod tests {
             )
             .unwrap();
             let wire = &page["items"][0];
+            assert_eq!(wire["id"], occurrence_id("recurring", start_ms).unwrap());
+            assert_eq!(wire["recurring"], true);
             assert_eq!(wire["start_date"], start_date);
             assert_eq!(wire["end_date"], end_date);
             assert_eq!(wire["start_ms"], start_ms);
@@ -1504,7 +1623,15 @@ mod tests {
         let zone = zone("America/New_York");
         let list = |args| {
             let args = validate_args(Token::Reminders, "reminders.list", &args).unwrap();
-            reminder_call("reminders.list", &args, &scope, zone, fixtures()).unwrap()
+            let page = reminder_call("reminders.list", &args, &scope, zone, fixtures()).unwrap();
+            cerebellum_ability::page::validate_result(
+                Token::Reminders,
+                "reminders.list",
+                &args,
+                &scope,
+                page,
+            )
+            .unwrap()
         };
         let default = list(json!({}));
         let with_completed = list(json!({"include_completed": true}));
@@ -1532,7 +1659,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            reminder_call("reminders.get", &args, &scope, zone, fixtures()).unwrap(),
+            cerebellum_ability::page::validate_result(
+                Token::Reminders,
+                "reminders.get",
+                &args,
+                &scope,
+                reminder_call("reminders.get", &args, &scope, zone, fixtures()).unwrap()
+            )
+            .expect("host accepts Reminders get")["item"],
             all[0]
         );
         let miss = |id| {

@@ -1523,10 +1523,19 @@ fn a_person_switch_with_input_skips_the_restore() {
     assert_eq!(body["outcome"], "completed", "skipped_person is no failure");
     assert_eq!(body["fronting"]["restore"], "skipped_person");
     assert_eq!(body["fronting"]["person_input_during_fronting"], true);
-    assert!(body["remedy"]
-        .as_str()
-        .unwrap()
-        .contains("Don't bring apps forward again"));
+    let remedy = body["remedy"].as_str().unwrap();
+    assert!(
+        remedy.contains("Don't bring apps forward again"),
+        "{remedy}"
+    );
+    // The input and the switch are observed; who made them is not.
+    assert!(
+        remedy.starts_with(
+            "Mouse or keyboard input arrived during fronting, so focus was left alone."
+        ),
+        "{remedy}"
+    );
+    assert!(!remedy.contains("person used"), "{remedy}");
 }
 
 #[test]

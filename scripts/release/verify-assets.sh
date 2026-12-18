@@ -42,8 +42,49 @@ case ${1:-} in
       echo 'REQUIRES_CORE must be the confirmed MAJOR.MINOR.PATCH core floor.' >&2
       exit 1
     fi
-    jq -n --arg floor "$floor" --arg module "$revision" --arg host "$host" \
-      '{requires_core: $floor, binaries: {"ck-cerebellum": {reports: $module}, "ck-cerebellum-native-host": {reports: $host}}}'
+    # Publishing verifies the candidate against the pin beside this trusted script.
+    formats_pin="$(dirname "${BASH_SOURCE[0]}")/readable-formats.json"
+    if [[ ! -f "$formats_pin" || -L "$formats_pin" || ! -s "$formats_pin" ]]; then
+      echo "Not a regular, non-empty release formats pin: $formats_pin" >&2
+      exit 1
+    fi
+    # Do not import Python modules from the working directory or PYTHONPATH.
+    python3 -I - "$formats_pin" "$floor" "$revision" "$host" <<'PY'
+import json
+import re
+import sys
+
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate format name: {key!r}")
+        obj[key] = value
+    return obj
+
+pin, floor, revision, host = sys.argv[1:]
+try:
+    with open(pin, encoding="utf-8") as source:
+        formats = json.load(source, object_pairs_hook=unique_object)
+    if not isinstance(formats, dict) or not formats:
+        raise ValueError("expected one non-empty JSON object")
+    for name, version in formats.items():
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name):
+            raise ValueError(f"invalid format name: {name!r}")
+        if type(version) is not int or not 1 <= version <= 2147483647:
+            raise ValueError(f"invalid version for {name}: {version!r}")
+except (OSError, ValueError) as error:
+    sys.exit(f"Invalid release formats pin {pin}: {error}")
+
+print(json.dumps({
+    "requires_core": floor,
+    "formats": formats,
+    "binaries": {
+        "ck-cerebellum": {"reports": revision},
+        "ck-cerebellum-native-host": {"reports": host},
+    },
+}, indent=2, ensure_ascii=False))
+PY
     exit ;;
   --matrix)
     # Both workflows use this mapping, including for cross-architecture trailer checks.
