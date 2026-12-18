@@ -131,6 +131,12 @@ impl Participant {
                 Err(_) if replay => return Err(writes.unknown_outcome()),
                 Err(error) => return Err(error.into()),
             };
+            #[cfg(unix)]
+            if pending {
+                // This read synced the same pending write. The detached
+                // confirmation only syncs the directory and cannot publish.
+                guard.confirming = None;
+            }
             if let Some(key) = guard.pending.take().filter(|_| replay) {
                 let cut = request.cut_id().expect("final write has a cut");
                 let saved = document

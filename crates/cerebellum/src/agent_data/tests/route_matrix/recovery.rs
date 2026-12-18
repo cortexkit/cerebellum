@@ -56,6 +56,43 @@ async fn a_stalled_image_read_does_not_block_activation_or_publish_its_old_view(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_live_status_discards_an_image_read_before_activation() {
+    let (_home, _door, receiver) = staged_activation().await;
+    let mut route = Route::new(receiver).await;
+    let (mut reading, hold) = pause();
+    *route
+        .planes
+        .agent_data
+        .after_checkpoint_read
+        .lock()
+        .unwrap() = Some(Box::new(hold));
+    let status = route.start(1, Op::Status, params()).await;
+    reading.wait().await;
+
+    route.start(2, Op::Activate, params()).await;
+    assert_eq!(
+        route.body(2, FrameType::Response).await,
+        json!({"result":{}})
+    );
+    assert_eq!(
+        answer_for(&route.planes, AGENT)["sources"],
+        json!(["desktop_app"])
+    );
+
+    assert!(Instant::now() < status.deadline);
+    reading.resume();
+    let reply = route.body(1, FrameType::Response).await;
+    assert!(Instant::now() < status.deadline);
+    assert_eq!(
+        answer_for(&route.planes, AGENT)["sources"],
+        json!(["desktop_app"]),
+        "live status republished the view from before activation"
+    );
+    assert_eq!(reply, json!({"result":{"step":"activated"}}));
+    route.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn goodbye_after_readback_keeps_the_view_closed_without_a_generation_change() {
     use std::{
         future::Future,
@@ -125,6 +162,15 @@ async fn a_stalled_post_rename_sync_allows_durable_replay_and_status_before_it_f
     assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
     Stop::Deadline.trigger(&route, &stalled, 1).await;
     assert_silent(&route, &stalled).await;
+    let mut confirmation = route
+        .planes
+        .agent_data
+        .state
+        .lock()
+        .await
+        .confirming
+        .clone()
+        .unwrap();
 
     let replay = route.start(2, Op::Activate, params()).await;
     assert_eq!(
@@ -143,11 +189,6 @@ async fn a_stalled_post_rename_sync_allows_durable_replay_and_status_before_it_f
         json!(["desktop_app"])
     );
 
-    let mut other = params();
-    other["cutId"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-    let mutation = route.start(4, Op::Abort, other).await;
-    assert_eq!(route.body(4, FrameType::Error).await["code"], "unavailable");
-    assert!(Instant::now() < mutation.deadline);
     assert_eq!(fs::read(&path).unwrap(), renamed);
     assert_eq!(
         *points.lock().unwrap(),
@@ -160,6 +201,45 @@ async fn a_stalled_post_rename_sync_allows_durable_replay_and_status_before_it_f
         ]
     );
 
+    assert!(confirmation.has_changed().is_ok());
+    syncing.resume();
+    assert!(confirmation.changed().await.is_err());
+    route.status(4, "activated").await;
+    assert_eq!(fs::read(&path).unwrap(), renamed);
+    assert_eq!(
+        answer_for(&route.planes, AGENT)["sources"],
+        json!(["desktop_app"])
+    );
+    route.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn status_recovery_admits_new_mutations_only_after_resync_succeeds() {
+    use crate::private_content::directory_faults;
+
+    const OTHER_CUT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (_home, _door, receiver) = staged_activation().await;
+    let mut route = Route::new(receiver).await;
+    let path = path(&route);
+    let (mut syncing, _hook, _) = at_point(&path, Point::Sync, 1);
+    let stalled = route.start(1, Op::Activate, params()).await;
+    syncing.wait().await;
+    Stop::Deadline.trigger(&route, &stalled, 1).await;
+    assert_silent(&route, &stalled).await;
+    let renamed = fs::read(&path).unwrap();
+
+    let mut other = params();
+    other["cutId"] = json!(OTHER_CUT);
+    let dir = path.parent().unwrap();
+    directory_faults::fail(dir, io::ErrorKind::PermissionDenied);
+    route.start(2, Op::Status, params()).await;
+    assert_eq!(route.body(2, FrameType::Error).await["code"], "unavailable");
+    route.start(3, Op::Abort, other.clone()).await;
+    assert_eq!(route.body(3, FrameType::Error).await["code"], "unavailable");
+    directory_faults::clear(dir);
+    assert_eq!(fs::read(&path).unwrap(), renamed);
+    assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
     let mut confirmation = route
         .planes
         .agent_data
@@ -169,14 +249,21 @@ async fn a_stalled_post_rename_sync_allows_durable_replay_and_status_before_it_f
         .confirming
         .clone()
         .unwrap();
-    syncing.resume();
-    assert!(confirmation.changed().await.is_err());
-    route.status(5, "activated").await;
-    assert_eq!(fs::read(&path).unwrap(), renamed);
+
+    route.status(4, "activated").await;
     assert_eq!(
         answer_for(&route.planes, AGENT)["sources"],
         json!(["desktop_app"])
     );
+    route.start(5, Op::Abort, other).await;
+    assert_eq!(
+        route.body(5, FrameType::Response).await,
+        json!({"result":{}})
+    );
+    assert_eq!(image(&path)["cuts"][OTHER_CUT]["step"], "aborted");
+    assert!(confirmation.has_changed().is_ok());
+    syncing.resume();
+    assert!(confirmation.changed().await.is_err());
     route.finish().await;
 }
 

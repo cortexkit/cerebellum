@@ -157,8 +157,8 @@ pub(super) struct State {
     generation: u64,
     /// The operation whose final rename may not be durable yet.
     pending: Option<WriteKey>,
-    /// A Unix confirmation can outlive its request. It cannot publish a view,
-    /// but no new replacement starts while that worker is still syncing.
+    /// A Unix confirmation can outlive its request. While it runs, a new
+    /// replacement needs a successful sync and read of the surviving image.
     #[cfg(unix)]
     pub(super) confirming: Option<tokio::sync::watch::Receiver<()>>,
     /// A v3 checkpoint has been synced by this process after its own write.
