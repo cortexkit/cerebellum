@@ -112,6 +112,22 @@ impl Writer {
         command
     }
 
+    /// Runs `sql` in a new writer process and waits for it to exit. The SQL
+    /// goes through standard input, where `-bail` makes the first failing
+    /// statement end the process with its error on standard error.
+    fn run_once(path: &Path, sql: &str) -> std::io::Result<std::process::Output> {
+        let mut child = Self::command(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().expect("stdin is piped");
+        let written = input.write_all(sql.as_bytes());
+        drop(input);
+        let output = child.wait_with_output()?;
+        written.map(|()| output)
+    }
+
     fn write(&mut self, sql: &str) {
         assert!(self.try_write(sql), "fixture writer exited");
     }
@@ -366,14 +382,13 @@ fn shared_writer_probe_does_not_block_a_native_writer() {
             // Waiting for the writer process here keeps its whole write
             // inside the reader's lock request. A failure is recorded rather
             // than panicking inside SQLite.
-            *result.borrow_mut() = Some(
-                Writer::command(&path)
-                    .arg(
-                        "PRAGMA busy_timeout=0; BEGIN IMMEDIATE; \
-                         INSERT INTO fixture VALUES ('overlapped'); COMMIT;",
-                    )
-                    .output(),
-            );
+            *result.borrow_mut() = Some(Writer::run_once(
+                &path,
+                "PRAGMA busy_timeout=0;\n\
+                 BEGIN IMMEDIATE;\n\
+                 INSERT INTO fixture VALUES ('overlapped');\n\
+                 COMMIT;\n",
+            ));
         }))),
         ..Default::default()
     };
