@@ -103,6 +103,7 @@ impl Adapter for Native {
             to: result.to,
             cc_count: result.cc_count,
             bcc_count: result.bcc_count,
+            attachment_count: result.attachment_count,
             subject: result.subject,
             content: result.content,
         })

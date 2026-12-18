@@ -38,11 +38,15 @@ fn apple_mail_command_recordings_and_marker_scan() {
             .finish(),
     );
     let _trace = tracing::dispatcher::set_default(&trace);
+    // A parallel test may have cached this callsite's interest before this
+    // scoped dispatcher existed. Rebuild after installing it on every thread.
+    tracing::callsite::rebuild_interest_cache();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .on_thread_start(move || {
             THREAD_TRACE
                 .with(|slot| *slot.borrow_mut() = Some(tracing::dispatcher::set_default(&trace)));
+            tracing::callsite::rebuild_interest_cache();
         })
         .on_thread_stop(|| THREAD_TRACE.with(|slot| drop(slot.borrow_mut().take())))
         .build()
@@ -136,6 +140,12 @@ async fn scan(log: Log) {
     );
     assert_eq!(f.planes.calls.record_count(), 2);
 
+    let draft_request = command("create_draft", SEND, "", Some("draft-key"));
+    let draft = wire_call(&f, draft_request.clone()).await.1;
+    assert_eq!(draft["result"]["status"], "created");
+    let held_draft = replay(&f, draft_request, &draft).await;
+    assert_eq!(f.planes.calls.record_count(), 3);
+
     let logs = log.0.lock().unwrap().clone();
     let audit = f.planes.browser.journal_export_for_test().await;
     let durable_calls = call_file.contents().unwrap();
@@ -143,8 +153,11 @@ async fn scan(log: Log) {
         .unwrap()
         .contains("mail-worker-trace-control"));
     assert!(audit.contains("sender_not_configured") && audit.contains("sent"));
+    assert!(audit.contains("created"));
     let calls = std::str::from_utf8(&durable_calls).unwrap();
-    assert!(calls.contains("send-key") && calls.contains("refused-key"));
+    assert!(
+        calls.contains("send-key") && calls.contains("refused-key") && calls.contains("draft-key")
+    );
     let mut card_without_text = card.clone();
     assert!(card_without_text["transient_preview"]
         .as_object_mut()
@@ -156,12 +169,14 @@ async fn scan(log: Log) {
         ("durable call records", durable_calls),
         ("held send body", held_send),
         ("held refusal body", held_refusal),
+        ("held draft body", held_draft),
         ("tracing output", logs),
         (
             "send card outside preview text",
             serde_json::to_vec(&card_without_text).unwrap(),
         ),
         ("send reply", serde_json::to_vec(&reply).unwrap()),
+        ("draft reply", serde_json::to_vec(&draft).unwrap()),
         ("sender refusal", serde_json::to_vec(&refusal).unwrap()),
         (
             "envelope refusal",

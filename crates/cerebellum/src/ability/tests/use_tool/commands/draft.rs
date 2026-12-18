@@ -215,6 +215,7 @@ async fn compares_all_fields_at_both_read_backs_and_deletes_on_mismatch() {
         (Change::ReorderTo, "recipients"),
         (Change::Cc, "cc_bcc"),
         (Change::Bcc, "cc_bcc"),
+        (Change::Attachment, "content"),
         (Change::AppendSignature, "content"),
         (Change::Newlines, "content"),
         (Change::Subject, "subject"),
@@ -433,6 +434,25 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
 }
 
 #[tokio::test]
+async fn join_errors_after_make_disclose_a_possible_residual_message() {
+    for (stage, state) in [
+        (SetContent, CallState::Refused),
+        (FinalReadBack, CallState::Unknown),
+    ] {
+        let fake = fake_at(stage, Change::Panic);
+        let f = setup(&fake);
+        let reply = draft(&f, DRAFT).await;
+        assert_eq!(reply["outcome"], "mail_failed", "{stage:?}: {reply}");
+        assert_eq!(reply["residual_message"], true, "{stage:?}: {reply}");
+        assert_eq!(draft(&f, DRAFT).await, reply);
+        assert_eq!(snapshot(&f, "draft").state, state);
+        assert_evidence(&fake, stage == FinalReadBack, false);
+        assert!(!fake.steps().contains(&Delete));
+        assert_audit(&f, "mail_failed", true).await;
+    }
+}
+
+#[tokio::test]
 async fn spending_adapter_budget_preserves_the_delete_window() {
     for (stage, deleted) in [
         (Accounts, false),
@@ -450,6 +470,22 @@ async fn spending_adapter_budget_preserves_the_delete_window() {
         assert!(reply.get("residual_message").is_none());
         assert_evidence(&fake, false, false);
     }
+}
+
+#[tokio::test]
+async fn construction_spending_preserves_the_delete_start_margin() {
+    let fake = fake_at(SetContent, Change::Spend(Duration::from_millis(19_000)));
+    let f = setup(&fake);
+    let reply = draft(&f, DRAFT).await;
+    assert_eq!(reply["outcome"], "expired", "{reply}");
+    assert_eq!(
+        fake.delete_budget(),
+        Some(Duration::from_millis(1_000)),
+        "construction consumed time reserved for Delete and its blocking-task start"
+    );
+    assert!(fake.delete_time_remaining().unwrap() >= Duration::from_millis(1_000));
+    assert!(!fake.steps().contains(&Save));
+    assert_evidence(&fake, false, false);
 }
 
 #[tokio::test]

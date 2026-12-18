@@ -43,6 +43,13 @@ impl Refusal {
         }
     }
 
+    fn possible_residual() -> Self {
+        Self {
+            residual_message: true,
+            ..Self::new("mail_failed")
+        }
+    }
+
     pub(super) fn reply(&self) -> Value {
         let mut reply = json!({"outcome": self.code});
         if let Some(cause) = self.cause {
@@ -188,6 +195,7 @@ struct ReadBack {
     to: Vec<String>,
     cc_count: u32,
     bcc_count: u32,
+    attachment_count: u32,
     subject: String,
     content: String,
 }
@@ -208,7 +216,7 @@ impl ReadBack {
             "cc_bcc"
         } else if self.subject != draft.subject() {
             "subject"
-        } else if self.content != draft.body() {
+        } else if self.attachment_count != 0 || self.content != draft.body() {
             "content"
         } else {
             return Ok(());
@@ -364,12 +372,18 @@ impl<A: Adapter> Work<A> {
         sender: &Sender,
         check_running: impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        if self.budget.available(A::DELETE_TIMEOUT) <= A::MAKE_TIMEOUT {
+        if self
+            .budget
+            .available(A::DELETE_TIMEOUT + DELETE_START_MARGIN)
+            <= A::MAKE_TIMEOUT
+        {
             return Err(Refusal::new("expired"));
         }
         self.message = Some(
             self.budget
-                .event(A::DELETE_TIMEOUT, |time| self.adapter.make(time))
+                .event(A::DELETE_TIMEOUT + DELETE_START_MARGIN, |time| {
+                    self.adapter.make(time)
+                })
                 .map_err(|error| Refusal {
                     residual_message: error.make_may_have_issued(),
                     ..error.refusal()
@@ -392,7 +406,7 @@ impl<A: Adapter> Work<A> {
             check_running()?;
             let target = self.message.as_mut().expect("constructed message");
             self.budget
-                .event(A::DELETE_TIMEOUT, |time| {
+                .event(A::DELETE_TIMEOUT + DELETE_START_MARGIN, |time| {
                     self.adapter.set(time, target, field)
                 })
                 .map_err(|error| Self::message_error(&mut self.message, error))?;
@@ -402,7 +416,9 @@ impl<A: Adapter> Work<A> {
 
     fn reread_accounts(&mut self) -> Result<Vec<Account>, Refusal> {
         self.budget
-            .event(A::DELETE_TIMEOUT, |time| self.adapter.accounts(time))
+            .event(A::DELETE_TIMEOUT + DELETE_START_MARGIN, |time| {
+                self.adapter.accounts(time)
+            })
             .map_err(|error| {
                 // An account disappearing does not invalidate the outgoing
                 // message specifier. It still needs delete-only cleanup.
@@ -418,7 +434,7 @@ impl<A: Adapter> Work<A> {
         let target = self.message.as_mut().expect("constructed message");
         let read = self
             .budget
-            .event(A::DELETE_TIMEOUT, |time| {
+            .event(A::DELETE_TIMEOUT + DELETE_START_MARGIN, |time| {
                 self.adapter.read_back(time, target)
             })
             .map_err(|error| Self::message_error(&mut self.message, error))?;
@@ -485,7 +501,7 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
     let context = Arc::new(context);
     let prepare_context = Arc::clone(&context);
     let work = Work::new(adapter, draft, deadline);
-    let Ok((work, sender_and_accounts)) = tokio::task::spawn_blocking(move || {
+    let (work, sender_and_accounts) = match tokio::task::spawn_blocking(move || {
         let mut work = work;
         let prepared = work.resolve_sender(&prepare_context).and_then(|sender| {
             let accounts = work.construct(&prepare_context, &sender)?;
@@ -494,8 +510,11 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
         (work, prepared)
     })
     .await
-    else {
-        return Outcome::Refused("internal_error");
+    {
+        Ok(joined) => joined,
+        // The blocking worker owned the message. A JoinError cannot establish
+        // that Make was never issued or that delete-only cleanup ran.
+        Err(_) => return Outcome::MailRefused(Refusal::possible_residual()),
     };
     let save = async {
         let (sender, accounts) = sender_and_accounts?;
@@ -517,7 +536,7 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
     {
         Ok(outcome) => outcome,
         Err(_) if context.terminal.witness.committed() => Outcome::DraftUncertain,
-        Err(_) => Outcome::Refused("internal_error"),
+        Err(_) => Outcome::MailRefused(Refusal::possible_residual()),
     }
 }
 

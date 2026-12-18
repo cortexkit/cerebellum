@@ -21,8 +21,8 @@ const REQUIREMENT: &str = "identifier \"com.apple.mail\" and anchor apple";
 /// Maximum cumulative event time for one account reading, regardless of account count.
 pub const ACCOUNTS_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
-/// Maximum cumulative event time for one message read-back (six reads).
-pub const READ_BACK_TIMEOUT: Duration = Duration::from_millis(6 * READ_TIMEOUT.as_millis() as u64);
+/// Maximum cumulative event time for one message read-back (seven reads).
+pub const READ_BACK_TIMEOUT: Duration = Duration::from_millis(7 * READ_TIMEOUT.as_millis() as u64);
 /// Timeout for one field, signature or recipient write.
 pub const SET_TIMEOUT: Duration = Duration::from_millis(150);
 pub const MAKE_TIMEOUT: Duration = Duration::from_millis(600);
@@ -88,6 +88,7 @@ pub struct ReadBack {
     pub to: Vec<String>,
     pub cc_count: u32,
     pub bcc_count: u32,
+    pub attachment_count: u32,
     pub subject: String,
     pub content: String,
 }
@@ -285,7 +286,7 @@ impl MailProcess {
     }
 
     /// Fetch each field from Mail. The event API does not expose a snapshot of
-    /// a compose object and its recipient collections in a single read.
+    /// a compose object and its recipient or attachment collections in a single read.
     pub fn read_back(
         &self,
         message: &mut OutgoingMessage,
@@ -303,8 +304,9 @@ impl MailProcess {
             || {},
         )?;
         let to = wire::text_list(&direct(&to_reply)?).ok_or(MailError::BadReply)?;
-        let cc_count = self.recipient_count(message, window, wire::CC)?;
-        let bcc_count = self.recipient_count(message, window, wire::BCC)?;
+        let cc_count = self.element_count(message, window, wire::CC)?;
+        let bcc_count = self.element_count(message, window, wire::BCC)?;
+        let attachment_count = self.element_count(message, window, wire::ATTACHMENT)?;
         let subject = self.message_text(message, window, wire::SUBJECT)?;
         let content = self.message_text(message, window, wire::CONTENT)?;
         Ok(ReadBack {
@@ -312,6 +314,7 @@ impl MailProcess {
             to,
             cc_count,
             bcc_count,
+            attachment_count,
             subject,
             content,
         })
@@ -333,7 +336,7 @@ impl MailProcess {
         direct(&reply)?.as_text().ok_or(MailError::BadReply)
     }
 
-    fn recipient_count(
+    fn element_count(
         &self,
         message: &mut OutgoingMessage,
         window: &mut EventWindow,

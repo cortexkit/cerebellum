@@ -1,7 +1,9 @@
 //! Feature-gated, attended Mail check. No daemon services or journals are opened.
 
 use std::{
-    env, fs,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
     io::{self, Write},
     os::unix::{fs::MetadataExt, fs::OpenOptionsExt},
     path::{Component, Path, PathBuf},
@@ -23,9 +25,13 @@ fn private_dir(path: &Path) -> bool {
     })
 }
 
-fn scratch_ready() -> bool {
+fn approved(approval: Option<OsString>) -> bool {
+    approval.as_deref() == Some(OsStr::new("1"))
+}
+
+fn scratch_ready(scratch: Option<OsString>) -> bool {
     let root = Path::new(ROOT);
-    let Some(scratch) = env::var_os("XDG_DATA_HOME").map(PathBuf::from) else {
+    let Some(scratch) = scratch.map(PathBuf::from) else {
         return false;
     };
     let Ok(relative) = scratch.strip_prefix(root) else {
@@ -50,7 +56,11 @@ struct Args {
 
 impl Args {
     fn read() -> Option<Self> {
-        let mut args = env::args_os().skip(1);
+        Self::read_from(env::args_os().skip(1))
+    }
+
+    fn read_from(args: impl IntoIterator<Item = OsString>) -> Option<Self> {
+        let mut args = args.into_iter();
         let mut from = None;
         let mut send_to = None;
         while let Some(flag) = args.next() {
@@ -84,7 +94,9 @@ fn create_log() -> io::Result<fs::File> {
 
 /// Run only after the operator has explicitly approved the attended check.
 pub fn run() -> ExitCode {
-    if env::var("CK_DESK_PROBE_APPROVED").as_deref() != Ok("1") || !scratch_ready() {
+    if !approved(env::var_os("CK_DESK_PROBE_APPROVED"))
+        || !scratch_ready(env::var_os("XDG_DATA_HOME"))
+    {
         return ExitCode::from(2);
     }
     let Some(args) = Args::read() else {
@@ -169,13 +181,14 @@ fn probe(args: &Args, log: &mut impl Write) -> io::Result<bool> {
         adapter = next;
     }
     if let Some(address) = &args.send_to {
+        let effect = send_effect(args).expect("an explicit recipient enables the send sample");
         return sample(
             adapter,
             &sender,
             "explicit send",
             std::slice::from_ref(address),
             "Attended Apple Mail send check",
-            Effect::Send,
+            effect,
             log,
         )
         .map(|(_, passed)| passed);
@@ -188,6 +201,12 @@ enum Effect {
     ReadBack,
     Save,
     Send,
+}
+
+fn send_effect(args: &Args) -> Option<Effect> {
+    // Sending is never a default effect of the rehearsal. Only the explicit
+    // recipient flag enables the one Send sample.
+    args.send_to.as_ref().map(|_| Effect::Send)
 }
 
 fn sample(
@@ -297,4 +316,58 @@ fn refused(log: &mut impl Write, name: &str, error: Refusal) -> io::Result<bool>
         error.residual_message
     )?;
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    struct RemoveScratch(PathBuf);
+
+    impl Drop for RemoveScratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn approval_private_scratch_and_explicit_recipient_gate_the_probe() {
+        assert!(!approved(None));
+        assert!(!approved(Some(OsString::from("0"))));
+        assert!(approved(Some(OsString::from("1"))));
+
+        assert!(!scratch_ready(None));
+        assert!(!scratch_ready(Some(OsString::from(ROOT))));
+        assert!(!scratch_ready(Some(OsString::from("/tmp"))));
+        let root = Path::new(ROOT);
+        if fs::symlink_metadata(root).is_err() {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700).create(root).unwrap();
+        }
+        assert!(private_dir(root), "the test requires a private {ROOT}");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch = root.join(format!("gates-{}-{stamp}", std::process::id()));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700).create(&scratch).unwrap();
+        let _remove = RemoveScratch(scratch.clone());
+        assert!(scratch_ready(Some(scratch.clone().into_os_string())));
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!scratch_ready(Some(scratch.into_os_string())));
+
+        let from = || OsString::from("from@example.net");
+        let no_send = Args::read_from([OsString::from("--from"), from()]).unwrap();
+        assert!(send_effect(&no_send).is_none());
+        let explicit_send = Args::read_from([
+            OsString::from("--from"),
+            from(),
+            OsString::from("--send-to"),
+            OsString::from("probe@example.invalid"),
+        ])
+        .unwrap();
+        assert!(matches!(send_effect(&explicit_send), Some(Effect::Send)));
+    }
 }

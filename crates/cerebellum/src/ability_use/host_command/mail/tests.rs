@@ -40,6 +40,7 @@ pub(crate) enum Change {
     ReorderTo,
     Cc,
     Bcc,
+    Attachment,
     Newlines,
     Subject,
     SenderDisplayName,
@@ -50,6 +51,7 @@ pub(crate) enum Change {
     Permission,
     Build,
     NotRunning,
+    Panic,
     SpendBudget,
     Spend(Duration),
 }
@@ -61,6 +63,7 @@ type Events = Vec<(Step, Option<usize>)>;
 pub(crate) struct Fake {
     events: Arc<Mutex<Events>>,
     delete_time_remaining: Arc<Mutex<Option<Duration>>>,
+    delete_budget: Arc<Mutex<Option<Duration>>>,
     contexts: Arc<Mutex<Vec<Arc<crate::TerminalArbiter>>>>,
     ids: Arc<AtomicUsize>,
     single_address: bool,
@@ -121,6 +124,10 @@ impl Fake {
 
     pub(crate) fn delete_time_remaining(&self) -> Option<Duration> {
         *self.delete_time_remaining.lock().unwrap()
+    }
+
+    pub(crate) fn delete_budget(&self) -> Option<Duration> {
+        *self.delete_budget.lock().unwrap()
     }
 
     pub(crate) fn terminal(&self) -> Arc<crate::TerminalArbiter> {
@@ -225,6 +232,7 @@ fn failure(change: Option<Change>) -> Result<(), MailError> {
         Some(Change::Permission) => Err(MailError::AutomationDenied),
         Some(Change::Build) => Err(MailError::BuildFailed),
         Some(Change::NotRunning) => Err(MailError::NotRunning),
+        Some(Change::Panic) => panic!("planted blocking worker panic"),
         _ => Ok(()),
     }
 }
@@ -289,6 +297,7 @@ impl Adapter for Driver {
                 to: Vec::new(),
                 cc_count: 0,
                 bcc_count: 0,
+                attachment_count: 0,
                 subject: String::new(),
                 content: String::new(),
             },
@@ -343,6 +352,7 @@ impl Adapter for Driver {
             to: data.to.clone(),
             cc_count: 0,
             bcc_count: 0,
+            attachment_count: 0,
             subject: data.subject.clone(),
             content: data.content.clone(),
         };
@@ -353,6 +363,7 @@ impl Adapter for Driver {
             Some(Change::ReorderTo) => read.to.reverse(),
             Some(Change::Cc) => read.cc_count = 1,
             Some(Change::Bcc) => read.bcc_count = 1,
+            Some(Change::Attachment) => read.attachment_count = 1,
             Some(Change::Newlines) => read.content = read.content.replace('\n', "\r"),
             Some(Change::Subject) => read.subject.push('!'),
             Some(Change::SenderDisplayName) => read.sender = "Name <From@EXAMPLE.NET>".into(),
@@ -413,6 +424,7 @@ impl Adapter for Driver {
     fn delete(&mut self, time: &mut Window, target: &mut Message) -> Result<(), MailError> {
         *self.fake.delete_time_remaining.lock().unwrap() =
             Some(time.deadline.saturating_duration_since(Instant::now()));
+        *self.fake.delete_budget.lock().unwrap() = Some(time.budget);
         failure(self.event(Delete, time, Some(target.id))?)
     }
 }

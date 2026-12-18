@@ -6,6 +6,9 @@ Approvals service. They are not recordings of Apple Mail or of a phone session.
 The upstream Approvals vectors (including its original stand-ins) are preserved
 byte for byte alongside this directory.
 
+A Don't-allow blocks a send before any mutating Apple Event. The account-list
+read comes first, so even a blocked call may issue that read before the refusal.
+
 | File | Payload |
 | --- | --- |
 | `management.json` | Sender inventory, adding reviewed rules, save and operator-confirmation refusals, and the actual `permissions.list` provider reply with two Apple Mail `email_scope` rows. Cerebellum always includes `email_scope`; Approvals forwards it only to clients declaring `email-scope`. |

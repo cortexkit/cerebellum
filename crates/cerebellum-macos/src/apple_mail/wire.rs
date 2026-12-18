@@ -18,6 +18,7 @@ pub(super) const ADDRESS: Code = code(b"radd");
 pub(super) const TO: Code = code(b"trcp");
 pub(super) const CC: Code = code(b"crcp");
 pub(super) const BCC: Code = code(b"brcp");
+pub(super) const ATTACHMENT: Code = code(b"attc");
 pub(super) const SAVE: (Code, Code) = (code(b"core"), code(b"save"));
 pub(super) const SEND: (Code, Code) = (code(b"emsg"), code(b"send"));
 pub(super) const DELETE: (Code, Code) = (code(b"core"), code(b"delo"));

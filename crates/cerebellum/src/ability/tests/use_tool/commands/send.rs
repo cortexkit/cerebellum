@@ -189,6 +189,14 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
             true,
         ),
         (
+            ReadBack,
+            Change::Attachment,
+            "content_mismatch",
+            false,
+            false,
+            true,
+        ),
+        (
             ReReadAccounts,
             Change::AliasMoved,
             "sender_unresolved",
@@ -207,6 +215,14 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
         (
             FinalReadBack,
             Change::ExtraTo,
+            "content_mismatch",
+            true,
+            false,
+            true,
+        ),
+        (
+            FinalReadBack,
+            Change::Attachment,
             "content_mismatch",
             true,
             false,
@@ -248,6 +264,26 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
         );
         writes(&fake, usize::from(issued), usize::from(deleted));
         assert_audit(&f, expected, None).await;
+    }
+}
+
+#[tokio::test]
+async fn join_errors_after_make_disclose_a_possible_residual_message() {
+    for (stage, state) in [
+        (SetContent, CallState::Refused),
+        (FinalReadBack, CallState::Unknown),
+    ] {
+        let fake = fake_at(stage, Change::Panic);
+        let f = rig_for(&fake, false);
+        add(&f, Effect::Allow).await;
+        let reply = send(&f, SEND).await;
+        assert_eq!(reply["outcome"], "mail_failed", "{stage:?}: {reply}");
+        assert_eq!(reply["residual_message"], true, "{stage:?}: {reply}");
+        assert_eq!(send(&f, SEND).await, reply);
+        assert_eq!(snapshot(&f, "send-key").state, state);
+        evidence(&fake, stage == FinalReadBack, false);
+        writes(&fake, 0, 0);
+        assert_audit(&f, "mail_failed", None).await;
     }
 }
 

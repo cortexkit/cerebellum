@@ -269,7 +269,7 @@ async fn construct_and_send<A: Adapter>(
     stop: &mut oneshot::Receiver<()>,
 ) -> Outcome {
     let prepare_context = Arc::clone(context);
-    let Ok((work, sender, accounts)) = spawn_blocking(move || {
+    let (work, sender, accounts) = match spawn_blocking(move || {
         let accounts = prepare_context
             .guard
             .check()
@@ -283,8 +283,11 @@ async fn construct_and_send<A: Adapter>(
         (work, sender, accounts)
     })
     .await
-    else {
-        return Outcome::Refused("internal_error");
+    {
+        Ok(joined) => joined,
+        // The blocking worker owned the message. A JoinError cannot establish
+        // that Make was never issued or that delete-only cleanup ran.
+        Err(_) => return Outcome::MailRefused(Refusal::possible_residual()),
     };
     let cutoff = work.cutoff_for_cleanup();
     // Both read-backs compare the same immutable draft and sender the card
@@ -329,7 +332,7 @@ async fn construct_and_send<A: Adapter>(
     {
         Ok(outcome) => outcome,
         Err(_) if context.terminal.witness.committed() => Outcome::SendUncertain,
-        Err(_) => Outcome::Refused("internal_error"),
+        Err(_) => Outcome::MailRefused(Refusal::possible_residual()),
     }
 }
 

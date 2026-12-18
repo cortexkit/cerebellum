@@ -208,7 +208,11 @@ fn account_reads_use_ids_and_recipients_are_scoped_to_the_message() {
         &assert_all(&assert_property(&direct_object(&read), b"radd"), b"trcp"),
         SECOND,
     );
-    for (class, expected) in [(wire::CC, b"crcp"), (wire::BCC, b"brcp")] {
+    for (class, expected) in [
+        (wire::CC, b"crcp"),
+        (wire::BCC, b"brcp"),
+        (wire::ATTACHMENT, b"attc"),
+    ] {
         let count = wire::count(PID, wire::message(FIRST).unwrap(), class).unwrap();
         assert_event(&count, b"core", b"cnte");
         assert_message(&direct_object(&count), FIRST);
