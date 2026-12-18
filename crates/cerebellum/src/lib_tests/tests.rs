@@ -2,9 +2,12 @@
 mod capture_audit_tests;
 #[path = "tests/capture_cancel_tests.rs"]
 mod capture_cancel_tests;
+#[path = "tests/scripted_consent_tests.rs"]
+mod scripted_consent_tests;
 #[cfg(takeover_timed_approval_reviewed)]
 #[path = "tests/timed_takeover.rs"]
 mod timed_takeover;
+use crate::cingulate_client::desk::{FileRegistryStore, RaisedCard, RegistryStore};
 use crate::test_support::HANG_GUARD;
 #[tokio::test]
 async fn isolated_plane_without_profile_lifecycle_refuses_rebind_without_touching_data_home() {
@@ -2000,26 +2003,71 @@ async fn next_frame(rx: &mut mpsc::Receiver<Frame>) -> Frame {
 /// same file and the same Cingulate, as a restarted module would be.
 pub(super) struct ScriptedConsent {
     pub(super) script: Arc<cingulate_client::ScriptedCingulate>,
-    dir: PathBuf,
+    dir: Arc<ScriptedConsentDir>,
+}
+
+struct ScriptedConsentDir(PathBuf);
+
+impl Drop for ScriptedConsentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) struct ScriptedConsentStore {
+    registry: FileRegistryStore,
+    // The planes can keep saving after the test has dropped its script handle.
+    _dir: Arc<ScriptedConsentDir>,
+}
+
+impl RegistryStore for ScriptedConsentStore {
+    fn load(&self) -> Result<Vec<RaisedCard>, String> {
+        self.registry.load()
+    }
+
+    fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
+        self.registry.save(cards)
+    }
 }
 
 impl ScriptedConsent {
     pub(super) fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let dir = std::env::temp_dir().join(format!(
-            "scripted-consent-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self {
-            script: cingulate_client::ScriptedCingulate::new().accept_execution_reports(),
-            dir,
+        Self::in_temp_dir(&std::env::temp_dir(), &NEXT)
+    }
+
+    fn in_temp_dir(root: &std::path::Path, next: &std::sync::atomic::AtomicU64) -> Self {
+        // A previous test process can leave files behind and its PID can be
+        // reused. Never open a registry in a directory we didn't create.
+        loop {
+            let dir = root.join(format!(
+                "scripted-consent-{}-{}",
+                std::process::id(),
+                next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    return Self {
+                        script: cingulate_client::ScriptedCingulate::new()
+                            .accept_execution_reports(),
+                        dir: Arc::new(ScriptedConsentDir(dir)),
+                    };
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create {}: {error}", dir.display()),
+            }
         }
     }
 
-    pub(super) fn store(&self) -> cingulate_client::desk::FileRegistryStore {
-        cingulate_client::desk::FileRegistryStore::new(self.dir.join("cingulate_raised.json"))
+    fn dir(&self) -> &std::path::Path {
+        &self.dir.0
+    }
+
+    pub(super) fn store(&self) -> ScriptedConsentStore {
+        ScriptedConsentStore {
+            registry: FileRegistryStore::new(self.dir().join("cingulate_raised.json")),
+            _dir: Arc::clone(&self.dir),
+        }
     }
 
     /// `planes` with their consent desk raising cards with the script and
@@ -2139,12 +2187,6 @@ impl ScriptedConsent {
             .filter(|(method, _)| method == cingulate_client::wire::CONSENT_REQUEST)
             .map(|(_, params)| params)
             .collect()
-    }
-}
-
-impl Drop for ScriptedConsent {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -2469,8 +2511,8 @@ async fn capture_v4_floor_is_lazy_and_present_remains_v3() {
     cingulate
         .raises("el_cap_floor")
         .answered_in_call("el_cap_floor", "allow");
-    let path = cingulate.dir.join("call_records.jsonl");
-    let floor_path = cingulate.dir.join("format-floor.json");
+    let path = cingulate.dir().join("call_records.jsonl");
+    let floor_path = cingulate.dir().join("format-floor.json");
     let mut planes = cingulate.planes(&fixture);
     planes.calls = Arc::new(CallRecords::open(
         Box::new(
@@ -2560,7 +2602,7 @@ async fn capture_restart_settles_interrupted_and_preserves_retention_and_format(
     cingulate
         .raises("el_cap_restart")
         .answered_in_call("el_cap_restart", "allow");
-    let path = cingulate.dir.join("call_records.jsonl");
+    let path = cingulate.dir().join("call_records.jsonl");
     let store = || {
         CallRecords::open(
             Box::new(FilesystemCallRecordStorage::new(path.clone())),
@@ -2733,7 +2775,7 @@ async fn capture_login_keeps_the_value_out_of_the_reply_the_journal_and_the_ask(
         .raises("el_cap_301")
         .answered_in_call("el_cap_301", "allow");
     let mut planes = cingulate.planes(&fixture);
-    let call_record_path = cingulate.dir.join("call_records.jsonl");
+    let call_record_path = cingulate.dir().join("call_records.jsonl");
     planes.calls = Arc::new(journal::call_records::CallRecords::open(
         Box::new(journal::call_records::FilesystemCallRecordStorage::new(
             call_record_path.clone(),
