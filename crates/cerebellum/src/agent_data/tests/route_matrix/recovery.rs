@@ -55,6 +55,62 @@ async fn a_stalled_image_read_does_not_block_activation_or_publish_its_old_view(
     route.finish().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn goodbye_after_readback_keeps_the_view_closed_without_a_generation_change() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    let (_home, _door, receiver) = staged_activation().await;
+    call(&receiver, Op::Activate.method(), params()).await;
+    assert_eq!(
+        answer_for(&receiver, AGENT)["sources"],
+        json!(["desktop_app"])
+    );
+    receiver.private_content.publish_activated(None);
+
+    let mut route = Route::new(receiver).await;
+    let running = route.start(1, Op::Status, params()).await;
+    let terminal = running.terminal.clone();
+    let writer = route.writer.clone();
+    let planes = route.planes.clone();
+    let (closed, route_closed) = oneshot::channel();
+    *route
+        .planes
+        .agent_data
+        .before_checkpoint_read_publication
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        // Close the route after the off-lock read returned, in the same poll
+        // as publication. The stop watcher cannot get another turn first.
+        let goodbye = frame(FrameType::Goodbye, CHANNEL, EPOCH, 0, Value::Null);
+        let mut dispatch = std::pin::pin!(crate::handle_frame(goodbye, &writer, &planes));
+        assert!(matches!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(true))
+        ));
+        assert_eq!(terminal.watch_reply().try_recv(), Ok(true));
+        closed.send(()).unwrap();
+    }));
+    tokio::time::timeout(HANG_GUARD, route_closed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(route.planes.routes.get(CHANNEL, EPOCH).is_none());
+
+    // Let publication finish, but prevent this query from recovering the view
+    // independently. No other request has read or changed the checkpoint.
+    let guard = route.planes.agent_data.state.lock().await;
+    assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
+    drop(guard);
+    wait_for_delivery_retirement(&route, &running).await;
+    route.ping(2).await;
+    route.finish().await;
+}
+
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_stalled_post_rename_sync_allows_durable_replay_and_status_before_it_finishes() {

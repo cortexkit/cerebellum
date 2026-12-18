@@ -70,6 +70,8 @@ pub(crate) struct Participant {
     after_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_checkpoint_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_checkpoint_read_publication: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub(crate) fn error(code: RefusalCode, message: impl Into<String>) -> ErrorBody {
@@ -136,6 +138,8 @@ impl Participant {
             after_retry_read: Mutex::new(None),
             #[cfg(test)]
             after_checkpoint_read: Mutex::new(None),
+            #[cfg(test)]
+            before_checkpoint_read_publication: Mutex::new(None),
         }
     }
 

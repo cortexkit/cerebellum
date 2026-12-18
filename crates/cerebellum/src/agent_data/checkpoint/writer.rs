@@ -112,6 +112,17 @@ impl Participant {
                 }
                 continue;
             }
+            #[cfg(test)]
+            {
+                let hook = self
+                    .before_checkpoint_read_publication
+                    .lock()
+                    .unwrap()
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             guard.generation += 1;
             let view = loaded.as_ref().ok().map(Document::activated_view);
             writes.publish_read(|| marks.publish_activated(view))?;

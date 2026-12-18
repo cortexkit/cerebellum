@@ -241,7 +241,7 @@ fn at_point(
     (paused, installed, points)
 }
 
-async fn assert_silent(route: &Route, running: &Running) {
+async fn wait_for_delivery_retirement(route: &Route, running: &Running) {
     let delivery = running.terminal.delivery().unwrap();
     // Await retirement, not just selection. The writer has a live expiry
     // check, so leaving this delivery armed would close the same connection.
@@ -259,6 +259,10 @@ async fn assert_silent(route: &Route, running: &Running) {
     })
     .await
     .expect("the silent delivery was left armed");
+}
+
+async fn assert_silent(route: &Route, running: &Running) {
+    wait_for_delivery_retirement(route, running).await;
     assert_eq!(
         running.terminal.watch_reply().try_recv(),
         Err(oneshot::error::TryRecvError::Closed)
