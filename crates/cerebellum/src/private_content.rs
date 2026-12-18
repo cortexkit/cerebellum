@@ -29,7 +29,7 @@ pub(crate) const CAPABILITY: &str = "private-content-marks/v1";
 pub const PRIVATE_CONTENT_FORMAT: DurableFormat = DurableFormat::new("private-content-marks", 3);
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const REFRESH_MS: u64 = 60 * 60 * 1000;
-const FILE_NAME: &str = "private-content-marks.json";
+pub(crate) const FILE_NAME: &str = "private-content-marks.json";
 /// Present while a process that may deliver content is running; removed only
 /// by a clean shutdown that persisted every mark it made.
 const MARKER_NAME: &str = "private-content-running.json";
@@ -173,7 +173,12 @@ fn load(path: &Path) -> io::Result<Option<Document>> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid());
     }
-    let value: Value = serde_json::from_slice(&bytes)?;
+    decode(&bytes).map(Some)
+}
+
+fn decode(bytes: &[u8]) -> io::Result<Document> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid private-content marks");
+    let value: Value = serde_json::from_slice(bytes)?;
     let document = match value.get("version").and_then(Value::as_u64) {
         // Read as head marks, which never expire: version 1 did not record
         // whether a scope was a head, and a head's marks must not lapse.
@@ -214,7 +219,13 @@ fn load(path: &Path) -> io::Result<Option<Document>> {
     {
         return Err(invalid());
     }
-    Ok(Some(document))
+    Ok(document)
+}
+
+/// Validate an existing snapshot without opening or changing its file.
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+pub(crate) fn validate_snapshot(bytes: &[u8]) -> io::Result<()> {
+    decode(bytes).map(drop)
 }
 
 /// Written atomically, owner-only: a temporary file, synced, renamed over the

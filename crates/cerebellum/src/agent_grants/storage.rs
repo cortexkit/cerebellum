@@ -59,22 +59,11 @@ impl FilesystemAgentGrantStorage {
                 detail: format!("{error:?}"),
             })
     }
-}
 
-impl AgentGrantStorage for FilesystemAgentGrantStorage {
-    fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
-        let unreadable = |error: std::io::Error| AgentGrantStoreError::Unreadable {
-            detail: error.to_string(),
-        };
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(unreadable(error)),
-        };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(unreadable)?;
+    /// Decode an existing store snapshot without opening or changing its file.
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<AgentGrantStoreState, AgentGrantStoreError> {
         let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|error| AgentGrantStoreError::Corrupt {
+            serde_json::from_slice(bytes).map_err(|error| AgentGrantStoreError::Corrupt {
                 detail: error.to_string(),
             })?;
         let version = value
@@ -91,7 +80,23 @@ impl AgentGrantStorage for FilesystemAgentGrantStorage {
                 detail: error.to_string(),
             })?;
         state.check()?;
-        Ok(Some(state))
+        Ok(state)
+    }
+}
+
+impl AgentGrantStorage for FilesystemAgentGrantStorage {
+    fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
+        let unreadable = |error: std::io::Error| AgentGrantStoreError::Unreadable {
+            detail: error.to_string(),
+        };
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(unreadable(error)),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(unreadable)?;
+        Self::decode_snapshot(&bytes).map(Some)
     }
 
     fn save(&self, state: &AgentGrantStoreState) -> Result<(), AgentGrantStoreError> {

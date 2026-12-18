@@ -23,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cerebellum_windows::profile_fs as windows_fs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+mod doctor;
 use sha2::{Digest, Sha256};
 
 /// The immutable, bundled browser-profile registry artifact shipped with the crate.
@@ -42,7 +44,7 @@ pub const REGISTRY_FORMAT: cerebellum_core::format_floor::DurableFormat =
         "profile-registry",
         cerebellum_core::format_floor::tag_version(REGISTRY_SCHEMA),
     );
-const REGISTRY_FILE: &str = ".ck-browser-profile-registry-v1.json";
+pub(crate) const REGISTRY_FILE: &str = ".ck-browser-profile-registry-v1.json";
 /// Append-only provenance for every re-identification of the managed root,
 /// kept BESIDE the registry rather than inside it. A rebound root is trusted
 /// from then on, so the rebind itself is the fact a later reader needs; a
@@ -56,7 +58,7 @@ const DURABLE_LOCK_FILE: &str = ".ck-browser-profile-durable-slot.lock";
 /// A stable file this build holds an exclusive kernel lock on while it holds
 /// the slot. It is never removed, and the kernel releases the lock when its
 /// holder exits, however abruptly.
-const DURABLE_KERNEL_LOCK_FILE: &str = ".ck-browser-profile-durable-slot.flock";
+pub(crate) const DURABLE_KERNEL_LOCK_FILE: &str = ".ck-browser-profile-durable-slot.flock";
 /// Where this build writes its sentinel before linking it into place, so the
 /// sentinel never exists without its marker.
 const DURABLE_LOCK_STAGING_FILE: &str = ".ck-browser-profile-durable-slot.lock.staged";
@@ -1927,6 +1929,31 @@ fn empty_artifact_report() -> ArtifactGateReport {
     }
 }
 
+fn decode_rebind_document(bytes: &[u8]) -> Result<RegistryDocument, RebindRefusal> {
+    let document = parse_registry_document(bytes).map_err(|refusal| match refusal {
+        RegistryDocumentRefusal::Malformed => RebindRefusal::MalformedRegistry,
+        RegistryDocumentRefusal::UnsupportedSchema => RebindRefusal::UnsupportedRegistrySchema,
+    })?;
+    if hex(&Sha256::digest(canonical_json(&document_payload(
+        &document,
+    )))) != document.integrity
+        || document
+            .records
+            .values()
+            .any(|record| record_integrity(record) != record.integrity)
+    {
+        return Err(RebindRefusal::IntegrityMismatch);
+    }
+    Ok(document)
+}
+
+/// Validate the registry's own document decoder without opening the file.
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+pub(crate) fn validate_registry_snapshot(bytes: &[u8]) -> Result<(), RebindRefusal> {
+    let document = decode_rebind_document(bytes)?;
+    ProfileRegistry::validate_document_records(&document).map_err(rebind_registry_error)
+}
+
 pub(crate) fn rebind_root_refusal(error: RootError) -> RebindRefusal {
     match error {
         #[cfg(windows)]
@@ -1948,6 +1975,12 @@ pub(crate) fn rebind_registry_error(error: RegistryError) -> RebindRefusal {
     match error {
         RegistryError::Root(error) => rebind_root_refusal(error),
         RegistryError::Io(error) => RebindRefusal::Io(error),
+        RegistryError::Untrustworthy(
+            UntrustworthyRegistryReason::LockContentionWithoutOwnerProof,
+        ) => RebindRefusal::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "profile registry exclusion is held",
+        )),
         RegistryError::Untrustworthy(UntrustworthyRegistryReason::IntegrityMismatch) => {
             RebindRefusal::IntegrityMismatch
         }
@@ -2171,29 +2204,14 @@ impl ProfileRegistry {
             .root
             .target_path(Path::new(REGISTRY_FILE), false)
             .map_err(rebind_root_refusal)?;
-        let mut bytes = Vec::new();
-        match File::open(&path) {
-            Ok(mut file) => file.read_to_end(&mut bytes).map_err(RebindRefusal::Io)?,
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(RebindRefusal::RegistryMissing)
             }
             Err(error) => return Err(RebindRefusal::Io(error)),
         };
-        let document = parse_registry_document(&bytes).map_err(|refusal| match refusal {
-            RegistryDocumentRefusal::Malformed => RebindRefusal::MalformedRegistry,
-            RegistryDocumentRefusal::UnsupportedSchema => RebindRefusal::UnsupportedRegistrySchema,
-        })?;
-        if hex(&Sha256::digest(canonical_json(&document_payload(
-            &document,
-        )))) != document.integrity
-            || document
-                .records
-                .values()
-                .any(|record| record_integrity(record) != record.integrity)
-        {
-            return Err(RebindRefusal::IntegrityMismatch);
-        }
-        Ok(document)
+        decode_rebind_document(&bytes)
     }
 
     #[cfg(not(windows))]
@@ -2238,6 +2256,15 @@ impl ProfileRegistry {
     #[cfg(not(windows))]
     fn inspect_rebind_locked(&self) -> Result<(RegistryDocument, RebindReport), RebindRefusal> {
         let document = self.read_rebind_document()?;
+        let report = self.inspect_rebind_document(&document)?;
+        Ok((document, report))
+    }
+
+    #[cfg(not(windows))]
+    fn inspect_rebind_document(
+        &self,
+        document: &RegistryDocument,
+    ) -> Result<RebindReport, RebindRefusal> {
         // A stored identity in a formula newer than this build must not be
         // overwritten by an older formula.
         if matches!(
@@ -2260,7 +2287,7 @@ impl ProfileRegistry {
         if document.managed_root_identity == ManagedRootIdentity::Facts(new_identity.clone()) {
             return Err(RebindRefusal::AlreadyBound);
         }
-        let unaccounted = self.unaccounted_profile_paths(&document)?;
+        let unaccounted = self.unaccounted_profile_paths(document)?;
         if !unaccounted.is_empty() {
             return Err(RebindRefusal::PossiblyManagedPath { unaccounted });
         }
@@ -2277,7 +2304,7 @@ impl ProfileRegistry {
             generation_after,
             record_count: document.records.len(),
         };
-        Ok((document, report))
+        Ok(report)
     }
 
     #[cfg(not(windows))]
@@ -2332,16 +2359,7 @@ impl ProfileRegistry {
         expected: Option<&RebindReport>,
     ) -> Result<RebindReport, RebindRefusal> {
         let _lock = self.acquire_rebind_slot_lock()?;
-        let (mut document, report) = self.inspect_rebind_locked()?;
-        if expected.is_some_and(|expected| expected != &report) {
-            return Err(RebindRefusal::RootUnstable);
-        }
-        self.write_rebind_record(&report, provenance)?;
-        document.managed_root_identity = ManagedRootIdentity::Facts(report.new_identity.clone());
-        document.generation = report.generation_after;
-        self.write_document(document)
-            .map_err(rebind_registry_error)?;
-        Ok(report)
+        self.rebind_managed_root_locked(provenance, expected, |_| true)
     }
 
     /// Read and validate the rebind situation without writing provenance or registry state.

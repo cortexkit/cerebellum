@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use cortexkit_doctor::{runner, Mode};
-use cortexkit_doctor_conformance::{Adapter, Outcome};
+use cortexkit_doctor::{runner, FindingId, Mode};
+use cortexkit_doctor_conformance::{Adapter, Liveness, Outcome};
 
 #[allow(dead_code)]
 mod support;
@@ -103,13 +103,101 @@ fn doctor_manifest_and_usage_do_not_require_homes() {
 
 struct Cerebellum;
 
+fn finding_id(id: &'static str) -> &'static FindingId {
+    static PERMISSIONS: OnceLock<FindingId> = OnceLock::new();
+    static PROFILE: OnceLock<FindingId> = OnceLock::new();
+    match id {
+        "data.permissions_open" => PERMISSIONS.get_or_init(|| FindingId::new(id).unwrap()),
+        "profile_folder.not_identified" => PROFILE.get_or_init(|| FindingId::new(id).unwrap()),
+        _ => panic!("unknown fixture finding"),
+    }
+}
+
+fn liveness() -> &'static Liveness {
+    static LIVENESS: OnceLock<Liveness> = OnceLock::new();
+    LIVENESS.get_or_init(|| {
+        Liveness::FlockFile(PathBuf::from(
+            "cortexkit/cerebellum/browser/.ck-cerebellum-module.flock",
+        ))
+    })
+}
+
+fn seed_profile_mismatch(data: &Path) {
+    use cerebellum::profile::{
+        stamped_bind_context, BindFacts, InvocationToken, JournalReservationHandle, PrepareResult,
+        ProfileLifecycle, RegistryConfig,
+    };
+    let module = data.join("cortexkit/cerebellum");
+    let root = module.join("browser");
+    fs::create_dir_all(&root).unwrap();
+    let mut lifecycle = ProfileLifecycle::open_with_config(
+        &root,
+        RegistryConfig {
+            uuid_protocol_compatible: true,
+            grant_verifier_available: true,
+            grant_accepted: true,
+            sealing_available: true,
+            ..RegistryConfig::default()
+        },
+    )
+    .unwrap()
+    .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
+    let invocation = InvocationToken::for_test("doctor-conformance");
+    let reservation = JournalReservationHandle::for_test(&invocation, "doctor-conformance");
+    let context = stamped_bind_context(BindFacts {
+        principal: "direct:agent".into(),
+        conversation_key: "doctor-conformance".into(),
+        agent_project_id: "doctor-conformance".into(),
+        session_kind: Some("primary".into()),
+        session_kind_attested: true,
+        profile_disposition: Some("durable".into()),
+        effective_capability_scope: Some(vec!["browser.launch".into()]),
+        provenance: "daemon_attested_spec_a".into(),
+    })
+    .unwrap();
+    assert!(matches!(
+        lifecycle.prepare_context_open(&invocation, &reservation, &context),
+        PrepareResult::Prepared(_)
+    ));
+    drop(lifecycle);
+
+    let displaced = module.join("browser-old");
+    fs::rename(&root, &displaced).unwrap();
+    fs::create_dir(&root).unwrap();
+    for entry in fs::read_dir(&displaced).unwrap() {
+        let entry = entry.unwrap();
+        fs::rename(entry.path(), root.join(entry.file_name())).unwrap();
+    }
+    fs::remove_dir(displaced).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&module, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 impl Adapter for Cerebellum {
     fn program(&self) -> &Path {
         program()
     }
 
-    fn seed(&mut self, _data: &Path, config: &Path) -> io::Result<()> {
-        seed_missing(config)
+    fn seed(&mut self, data: &Path, config: &Path) -> io::Result<()> {
+        seed_missing(config)?;
+        seed_profile_mismatch(data);
+        Ok(())
+    }
+
+    fn fixable_id(&self) -> Option<&FindingId> {
+        Some(finding_id("data.permissions_open"))
+    }
+
+    fn needs_stop_id(&self) -> Option<&FindingId> {
+        Some(finding_id("profile_folder.not_identified"))
+    }
+
+    fn liveness(&self) -> Option<&Liveness> {
+        Some(liveness())
+    }
+
+    fn non_prompting(&self) -> bool {
+        true
     }
 }
 
@@ -133,20 +221,16 @@ fn production_doctor_passes_read_only_conformance() {
             "check.full",
             "check.read_only",
             "cli.help",
+            "fix.module_running",
+            "fix.no_change_on_refusal",
+            "fix.no_terminal",
+            "fix.stale_digest",
             "manifest.digest",
             "manifest.valid",
             "output.valid"
         ]
     );
-    // Cerebellum offers no automatic doctor fixes.
-    assert_eq!(
-        skipped,
-        [
-            "fix.full_recheck",
-            "fix.module_running",
-            "fix.no_change_on_refusal",
-            "fix.no_terminal",
-            "fix.stale_digest"
-        ]
-    );
+    // No full-only finding has an automatic fix: deep journal damage is restored
+    // from backup rather than rewritten by the doctor.
+    assert_eq!(skipped, ["fix.full_recheck"]);
 }

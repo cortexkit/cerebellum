@@ -151,6 +151,7 @@ mod management_bounds;
 pub mod manifest;
 #[cfg(test)]
 mod model_view_tests;
+mod module_liveness;
 mod module_runtime;
 pub mod network;
 mod open_app_history;
@@ -2013,6 +2014,10 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     #[cfg(target_os = "macos")]
     let cursor_executable = computer_capability::cursor::pin_helper_at_startup();
     let config = ModuleConfig::from_env()?;
+    let data_home = cerebellum_core::platform_dirs::data_home().ok_or_else(|| {
+        ModuleError::Message("an absolute module data home is required for startup".into())
+    })?;
+    let _module_liveness = module_liveness::acquire(&data_home)?;
     record_private_state_tightening();
     record_engram_catalog_write();
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(

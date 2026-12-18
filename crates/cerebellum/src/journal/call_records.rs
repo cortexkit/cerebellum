@@ -985,6 +985,17 @@ fn parse_versioned(bytes: &[u8]) -> Result<(u64, Vec<CallRecord>), CallRecordErr
         .map(|records| (version, records))
 }
 
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+pub(crate) fn validate_call_record_snapshot(bytes: &[u8]) -> Result<(), CallRecordError> {
+    // Opening the live store tolerates a torn final row by leaving it untouched
+    // until a later write; validate the same complete prefix without truncating it.
+    let end = bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |index| index + 1);
+    parse_versioned(&bytes[..end]).map(drop)
+}
+
 impl CallRecords {
     pub(crate) fn bind_ability_stamp(
         &self,

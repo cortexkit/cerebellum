@@ -229,8 +229,13 @@ pub fn read_floors(path: &Path) -> Result<BTreeMap<String, u64>, FloorError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(error) => return Err(io_error("read", path, error)),
     };
+    decode_floors(path, &bytes)
+}
+
+/// Decode an existing floor snapshot. `path` is diagnostic only and is never opened.
+pub fn decode_floors(path: &Path, bytes: &[u8]) -> Result<BTreeMap<String, u64>, FloorError> {
     let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|error| FloorError::Corrupt {
+        serde_json::from_slice(bytes).map_err(|error| FloorError::Corrupt {
             path: path.to_path_buf(),
             detail: error.to_string(),
         })?;
