@@ -402,7 +402,7 @@ test("Space matches activation on its focused button, not other elements", async
   const checkbox = { localName: "input", type: "checkbox" };
   const other = { localName: "div" };
   for (const [phase, field, target, beforeKeyup, matches] of [
-    ["keyDown", checkbox, checkbox, undefined, true], ["keyUp", checkbox, checkbox, undefined, true],
+    ["keyDown", checkbox, checkbox, undefined, false], ["keyUp", checkbox, checkbox, undefined, true],
     ["keyUp", button, button, undefined, true], ["keyUp", button, button, nextButton, false],
     ["keyUp", other, other, undefined, false], ["keyDown", button, other, undefined, false],
   ]) {
@@ -414,6 +414,11 @@ test("Space matches activation on its focused button, not other elements", async
     if (matches) assert.equal((await run()).interaction_epoch, epoch);
     else await assert.rejects(run(), { reason: "interaction_epoch_changed" });
   }
+  const { f, epoch, run } = await typing([key("keyDown", "Space"), key("keyUp", "Space")], (type, event) => {
+    if (type === "keyDown") event("input");
+  }, { field: checkbox });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
 });
 
 test("stamped keyboard clicks still derive from Enter and Space anchors", async () => {

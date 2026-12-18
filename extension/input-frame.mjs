@@ -84,7 +84,6 @@ export function expectedInput(command, point, rangeCanStepDown = false) {
     else if (code === "Enter") expectations.push(...textEvents(anchor, lineBreak));
     else if (text) expectations.push(...textEvents(anchor, placement));
     if (code === "Enter") expectations.push(keyboardClick(anchor, "enter"));
-    if (code === "Space") expectations.push(...spaceEvents(anchor).filter(event => !expectations.some(expected => expected.kind === event.kind)));
     if (rangeCanStepDown && isRangeDownKey(command)) expectations.push({ kind: "input", target: "range", anchor: "keydown", inputTypes: [null] });
     return { expectations };
   }

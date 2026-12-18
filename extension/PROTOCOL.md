@@ -624,9 +624,9 @@ the mark acknowledgement. Every other plain value edit from a navigation key
 stops the plan, even if Chrome produced it. A no-op navigation key leaves no
 outstanding expectation for a plain value `input`.
 Space can emit a `click` on a focused button, checkbox or radio, and `input` on a
-focused checkbox or radio. Its key-up defaults must follow a stamped `keyup`;
-it never carries an element over from key-down. Tab, Escape and other non-text
-keys declare no defaults.
+focused checkbox or radio. Only a `keyup` matching the command's stamp can
+anchor these activation events; focus is bound at that key-up, not carried over
+from key-down. Tab, Escape and other non-text keys declare no defaults.
 
 The sentinel matches and consumes at event time. Expected fields stay in
 extension memory for the mark's lifetime, and the bound elements and event
