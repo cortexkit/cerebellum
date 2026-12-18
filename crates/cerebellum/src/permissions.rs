@@ -165,7 +165,12 @@ pub(crate) async fn handle(
         // only while Approvals advertises that capability. When it doesn't,
         // or its capabilities can't be read, the revoke keeps a "Don't allow"
         // rule and replies check_required. Only an email rule depends on the
-        // check, so the catalog is read only for a rule id.
+        // check, so the catalog is read only for a rule id. The capability is
+        // read when the revoke arrives, not when Approvals sent it: if
+        // Approvals is replaced by a build that advertises it while an older
+        // process's revoke is still in flight, that revoke is trusted as
+        // checked. Both processes are Approvals under the same daemon-stamped
+        // identity, so this narrow window is accepted.
         let check = if email_rules::is_rule_id(id)
             && planes
                 .consent
