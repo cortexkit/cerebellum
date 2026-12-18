@@ -190,15 +190,52 @@ impl FromStr for Principal {
 }
 
 /// These image names are never principals even when the signature is valid.
+///
+/// Sign-in, lock and protection surfaces must not be driven by an agent, even
+/// with the person's approval: the shell hosts below by image name, because
+/// `SearchHost.exe` and `TextInputHost.exe` share a package family with other
+/// components, and the packaged surfaces in [`PROTECTED_PACKAGES`] by package.
 pub fn shell_image(name: &str) -> bool {
     [
         "explorer.exe",
         "ApplicationFrameHost.exe",
         "StartMenuExperienceHost.exe",
         "ShellExperienceHost.exe",
+        "SearchHost.exe",
+        "TextInputHost.exe",
     ]
     .iter()
     .any(|shell| name.eq_ignore_ascii_case(shell))
+}
+
+/// The packaged lock screen, sign-in and account prompts, and Windows
+/// Security, by the package name that starts their family name.
+const PROTECTED_PACKAGES: &[&str] = &[
+    "Microsoft.LockApp",
+    "Microsoft.AAD.BrokerPlugin",
+    "Microsoft.Windows.CloudExperienceHost",
+    "Microsoft.CredDialogHost",
+    "Microsoft.AccountsControl",
+    "Microsoft.Windows.SecHealthUI",
+];
+
+/// Whether a package family (`<name>_<publisher id>`) is one of
+/// [`PROTECTED_PACKAGES`]. The publisher id is ignored, so a same-named
+/// package from any publisher is refused too.
+pub fn protected_package(family: &str) -> bool {
+    let name = family.rsplit_once('_').map_or(family, |(name, _)| name);
+    PROTECTED_PACKAGES
+        .iter()
+        .any(|protected| name.eq_ignore_ascii_case(protected))
+}
+
+/// Whether a Windows principal names a shell, sign-in, lock or protection
+/// surface: a program with a [`shell_image`] name or a [`protected_package`].
+pub fn protected_surface(principal: &Principal) -> bool {
+    match principal {
+        Principal::Packaged { family, .. } => protected_package(family),
+        other => other.executable().is_some_and(shell_image),
+    }
 }
 
 const PUBLISHER_LINE: &str = "\npublisher=";
@@ -255,6 +292,41 @@ mod tests {
             assert!(encoded.replace("%2F", "%2f").parse::<Principal>().is_err());
             assert!(encoded.replace("%2F", "/").parse::<Principal>().is_err());
         }
+    }
+
+    #[test]
+    fn sign_in_lock_and_protection_packages_are_protected_from_any_publisher() {
+        for family in [
+            "Microsoft.LockApp_cw5n1h2txyewy",
+            "Microsoft.AAD.BrokerPlugin_cw5n1h2txyewy",
+            "Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy",
+            "Microsoft.CredDialogHost_cw5n1h2txyewy",
+            "Microsoft.AccountsControl_cw5n1h2txyewy",
+            "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy",
+            "microsoft.lockapp_0000000000000",
+        ] {
+            assert!(protected_package(family), "{family}");
+            assert!(protected_surface(&Principal::Packaged {
+                family: family.into(),
+                application: "App".into(),
+            }));
+        }
+        for family in [
+            "windows.immersivecontrolpanel_cw5n1h2txyewy",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe",
+            "Microsoft.LockAppX_cw5n1h2txyewy",
+            "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
+        ] {
+            assert!(!protected_package(family), "{family}");
+        }
+        for image in ["SearchHost.exe", "textinputhost.exe", "explorer.exe"] {
+            assert!(shell_image(image), "{image}");
+            assert!(protected_surface(&Principal::Unsigned {
+                sha256: [0; 32],
+                image_name: image.into(),
+            }));
+        }
+        assert!(!shell_image("SystemSettings.exe"));
     }
 
     #[test]

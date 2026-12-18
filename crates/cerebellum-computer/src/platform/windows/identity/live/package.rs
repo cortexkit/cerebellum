@@ -14,7 +14,7 @@ use crate::platform::windows::identity::packaged::{
     claimed_principal, file_read_error, verify_package, HandlePackage, Location, PackageCheckError,
     PackageReads, PackageRefusal, Registration,
 };
-use crate::platform::windows::identity::shell_image;
+use crate::platform::windows::identity::{protected_surface, shell_image};
 use cerebellum_windows::identity::{read_dos_path, DosPathReading};
 use cerebellum_windows::{
     current_user_package_registration, desk_note, lock_image_file, machine_package_volume_roots,
@@ -58,6 +58,16 @@ pub(super) fn read(
         image: None,
     };
     let result = verify_package(&mut reads);
+    // Sign-in, lock and protection surfaces stay blocked whether or not the
+    // package verified, like the shell images above.
+    let claimed = reads.handle.as_ref().and_then(claimed_principal);
+    let protected = match &result {
+        Ok(Some(verified)) => protected_surface(&verified.principal),
+        _ => claimed.as_ref().is_some_and(protected_surface),
+    };
+    if protected {
+        return Err(IdentityError::Shell);
+    }
     desk_note!(
         "running.package_owner",
         "pid={} package_check={:?}",
@@ -68,10 +78,7 @@ pub(super) fn read(
         Ok(Some(verified)) => verified,
         Ok(None) => return Err(IdentityError::ReadingUnavailable),
         Err(PackageCheckError::Refused(refusal)) => {
-            return Err(IdentityError::Package {
-                refusal,
-                claimed: reads.handle.as_ref().and_then(claimed_principal),
-            })
+            return Err(IdentityError::Package { refusal, claimed })
         }
         Err(PackageCheckError::Unreadable) => return Err(IdentityError::ReadingUnavailable),
         Err(PackageCheckError::ProcessChanged) => return Err(IdentityError::ProcessChanged),

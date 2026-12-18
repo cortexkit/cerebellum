@@ -551,6 +551,68 @@ mod tests {
     }
 
     #[test]
+    fn windows_verified_protected_surfaces_are_blocked_and_settings_resolves() {
+        let package = |pid, family: &str, display: &str| {
+            let mut app = packaged(pid, "CN=Microsoft Windows");
+            app.identity.principal = Principal::Packaged {
+                family: family.into(),
+                application: "App".into(),
+            };
+            app.identity.display_name = display.into();
+            app
+        };
+        for (family, display) in [
+            ("Microsoft.LockApp_cw5n1h2txyewy", "Lock screen"),
+            (
+                "Microsoft.AAD.BrokerPlugin_cw5n1h2txyewy",
+                "Work or school account",
+            ),
+            (
+                "Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy",
+                "Setup",
+            ),
+            (
+                "Microsoft.CredDialogHost_cw5n1h2txyewy",
+                "Credential dialog",
+            ),
+            (
+                "Microsoft.AccountsControl_cw5n1h2txyewy",
+                "Email and accounts",
+            ),
+            (
+                "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy",
+                "Windows Security",
+            ),
+        ] {
+            let inventory = IdentityInventory {
+                apps: vec![package(20, family, display)],
+                ..Default::default()
+            };
+            let canonical = inventory.apps[0].identity.principal.to_string();
+            for target in [display, canonical.as_str()] {
+                assert_eq!(
+                    resolve_in_inventory(target, &inventory).unwrap_err()["reason"],
+                    "operator_app_blocked",
+                    "{target}"
+                );
+            }
+            assert!(blocked(&inventory.apps[0].identity));
+        }
+        let inventory = IdentityInventory {
+            apps: vec![package(
+                21,
+                "windows.immersivecontrolpanel_cw5n1h2txyewy",
+                "Settings",
+            )],
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_in_inventory("Settings", &inventory),
+            Ok(TargetResolution::Resolved(grant)) if grant.pid == 21
+        ));
+    }
+
+    #[test]
     fn windows_verified_package_resolves_and_binds_family_application_and_publisher() {
         let app = packaged(9, "CN=Microsoft Corporation");
         let inventory = IdentityInventory {
