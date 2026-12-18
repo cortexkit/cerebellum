@@ -8,11 +8,15 @@ route. The revoke uses the same route confirmation as other permission revokes.
 
 | Case | What it shows |
 |---|---|
-| `served-list-new-reader` | The `email-scope` feature shows four rules: Gmail exact and domain recipients, and two Apple Mail anyone rules on separate accounts. |
-| `served-list-old-reader` | The same four rows without `email_scope`. |
+| `served-list-new-reader` | The `email-scope` feature shows Gmail exact rules on two connections, a Gmail domain rule, and two Apple Mail anyone rules on separate accounts. |
+| `served-list-old-reader` | The same five rows without `email_scope`. |
 | `served-revoke-one-mail-account` | The existing module/id revoke for the personal Apple Mail row. |
-| `served-list-after-revoke` | The work account's Apple Mail row and both Gmail rows remain. |
+| `served-list-after-revoke` | The work account's Apple Mail row and all Gmail rows remain. |
 | `served-list-malformed` | The row ids identify the malformed inputs; both providers still return `ok`, and every row is kept without its malformed `email_scope`. |
+
+Since the `permissions-email-scope-v1` tag, Gmail scopes include a required
+`connection_id`. The samples also show separate grants on two connections and
+malformed connection ids, including a forbidden Apple Mail connection id.
 
 List cases include the stand-in `provider_replies`, keyed by holder module.
 See [permissions/v1](../../docs/contracts/permissions-v1.md) for the wire

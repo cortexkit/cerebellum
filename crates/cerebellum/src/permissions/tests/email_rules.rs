@@ -42,6 +42,12 @@ async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
     assert_eq!(ty, FrameType::Response);
     let grants = reply["grants"].as_array().unwrap();
     assert_eq!(grants.len(), corpus_rows().len() + 1);
+    let served_rule = grants
+        .iter()
+        .find(|grant| grant["id"] == row.rule_id)
+        .unwrap();
+    assert_eq!(served_rule["email_scope"]["method"], "apple_mail");
+    assert!(served_rule["email_scope"].get("connection_id").is_none());
     assert_eq!(
         grants.iter().find(|grant| grant["id"] == row.rule_id),
         Some(&json!({

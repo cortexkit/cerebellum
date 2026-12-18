@@ -77,7 +77,7 @@ fn check_sums(set: &str, pin: Option<&str>) {
 fn apple_mail_vector_checksums() {
     check_sums(
         EMAIL_SCOPE,
-        Some("65851e7a2f60454fb29e53aaf7f7fa1ca7b19b145c555042d200dd7c6432da4e"),
+        Some("ba6c2584d062f8f29bdf9515033e96ad52162aff336c90014333d26413cdd3af"),
     );
     check_sums(RECORDINGS, None);
 }

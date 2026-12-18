@@ -33,6 +33,34 @@
           "agent_id": "agent-alf",
           "email_scope": {
             "account": {
+              "address": "Personal@example.test",
+              "mail_account_id": "mail-1"
+            },
+            "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
+            "from": [
+              "Personal@example.test"
+            ],
+            "method": "apple_mail",
+            "recipients": {
+              "kind": "anyone"
+            }
+          },
+          "granted_at_ms": 1000000,
+          "holder": {
+            "agent_id": "agent-alf",
+            "kind": "agent"
+          },
+          "id": "mail-forbids-connection-id",
+          "module": "cerebellum",
+          "scope": "email_send",
+          "scope_label": "Send email from this account",
+          "subject_label": "Send email"
+        },
+        {
+          "agent_id": "agent-alf",
+          "email_scope": {
+            "account": {
               "account_id": "gmail-1",
               "address": "Personal@example.test",
               "mail_account_id": "mail-1"
@@ -140,6 +168,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "extra": true,
             "from": [
               "Alias@example.test",
@@ -171,6 +200,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -200,6 +230,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -229,7 +260,131 @@
               "address": "Example.Sender@example.test",
               "credential_id": "cred-1"
             },
+            "computer": "0123456789abcdef0123456789abcdef",
+            "from": [
+              "Alias@example.test",
+              "Example.Sender@example.test"
+            ],
+            "method": "gmail",
+            "recipients": {
+              "kind": "exact",
+              "value": "Example.Reader@example.test"
+            }
+          },
+          "granted_at_ms": 1000000,
+          "holder": {
+            "agent_id": "agent-alf",
+            "kind": "agent"
+          },
+          "id": "gmail-missing-connection-id",
+          "module": "plexus",
+          "scope": "email_send",
+          "scope_label": "Send email from this account",
+          "subject_label": "Send email"
+        },
+        {
+          "agent_id": "agent-alf",
+          "email_scope": {
+            "account": {
+              "account_id": "gmail-1",
+              "address": "Example.Sender@example.test",
+              "credential_id": "cred-1"
+            },
+            "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "",
+            "from": [
+              "Alias@example.test",
+              "Example.Sender@example.test"
+            ],
+            "method": "gmail",
+            "recipients": {
+              "kind": "exact",
+              "value": "Example.Reader@example.test"
+            }
+          },
+          "granted_at_ms": 1000000,
+          "holder": {
+            "agent_id": "agent-alf",
+            "kind": "agent"
+          },
+          "id": "gmail-empty-connection-id",
+          "module": "plexus",
+          "scope": "email_send",
+          "scope_label": "Send email from this account",
+          "subject_label": "Send email"
+        },
+        {
+          "agent_id": "agent-alf",
+          "email_scope": {
+            "account": {
+              "account_id": "gmail-1",
+              "address": "Example.Sender@example.test",
+              "credential_id": "cred-1"
+            },
+            "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "from": [
+              "Alias@example.test",
+              "Example.Sender@example.test"
+            ],
+            "method": "gmail",
+            "recipients": {
+              "kind": "exact",
+              "value": "Example.Reader@example.test"
+            }
+          },
+          "granted_at_ms": 1000000,
+          "holder": {
+            "agent_id": "agent-alf",
+            "kind": "agent"
+          },
+          "id": "gmail-long-connection-id",
+          "module": "plexus",
+          "scope": "email_send",
+          "scope_label": "Send email from this account",
+          "subject_label": "Send email"
+        },
+        {
+          "agent_id": "agent-alf",
+          "email_scope": {
+            "account": {
+              "account_id": "gmail-1",
+              "address": "Example.Sender@example.test",
+              "credential_id": "cred-1"
+            },
+            "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection\n1",
+            "from": [
+              "Alias@example.test",
+              "Example.Sender@example.test"
+            ],
+            "method": "gmail",
+            "recipients": {
+              "kind": "exact",
+              "value": "Example.Reader@example.test"
+            }
+          },
+          "granted_at_ms": 1000000,
+          "holder": {
+            "agent_id": "agent-alf",
+            "kind": "agent"
+          },
+          "id": "gmail-control-connection-id",
+          "module": "plexus",
+          "scope": "email_send",
+          "scope_label": "Send email from this account",
+          "subject_label": "Send email"
+        },
+        {
+          "agent_id": "agent-alf",
+          "email_scope": {
+            "account": {
+              "account_id": "gmail-1",
+              "address": "Example.Sender@example.test",
+              "credential_id": "cred-1"
+            },
             "computer": "0123456789ABCDEF0123456789ABCDEF",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -256,6 +411,7 @@
           "email_scope": {
             "account": "gmail-1",
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -285,6 +441,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -315,6 +472,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -346,6 +504,7 @@
               "extra": true
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -375,6 +534,7 @@
               "address": "Example.Sender@example.test"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -404,6 +564,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -434,6 +595,7 @@
               "credential_id": null
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -464,6 +626,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -495,6 +658,7 @@
               "mail_account_id": "mail-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -525,6 +689,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": "sender@example.test",
             "method": "gmail",
             "recipients": {
@@ -552,6 +717,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [],
             "method": "gmail",
             "recipients": {
@@ -579,6 +745,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "alias0@example.test",
               "alias1@example.test",
@@ -672,6 +839,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Example.Sender@example.test",
               "invalid address"
@@ -702,6 +870,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Example.Sender@example.test",
               "Example.Sender@example.test"
@@ -732,6 +901,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "example.sender@example.test"
             ],
@@ -761,6 +931,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -790,6 +961,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -821,6 +993,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -850,6 +1023,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -880,6 +1054,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -909,6 +1084,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -939,6 +1115,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -968,6 +1145,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -1004,6 +1182,19 @@
               "kind": "agent"
             },
             "id": "mail-missing-id",
+            "module": "cerebellum",
+            "scope": "email_send",
+            "scope_label": "Send email from this account",
+            "subject_label": "Send email"
+          },
+          {
+            "agent_id": "agent-alf",
+            "granted_at_ms": 1000000,
+            "holder": {
+              "agent_id": "agent-alf",
+              "kind": "agent"
+            },
+            "id": "mail-forbids-connection-id",
             "module": "cerebellum",
             "scope": "email_send",
             "scope_label": "Send email from this account",
@@ -1101,6 +1292,58 @@
               "kind": "agent"
             },
             "id": "unknown-method",
+            "module": "plexus",
+            "scope": "email_send",
+            "scope_label": "Send email from this account",
+            "subject_label": "Send email"
+          },
+          {
+            "agent_id": "agent-alf",
+            "granted_at_ms": 1000000,
+            "holder": {
+              "agent_id": "agent-alf",
+              "kind": "agent"
+            },
+            "id": "gmail-missing-connection-id",
+            "module": "plexus",
+            "scope": "email_send",
+            "scope_label": "Send email from this account",
+            "subject_label": "Send email"
+          },
+          {
+            "agent_id": "agent-alf",
+            "granted_at_ms": 1000000,
+            "holder": {
+              "agent_id": "agent-alf",
+              "kind": "agent"
+            },
+            "id": "gmail-empty-connection-id",
+            "module": "plexus",
+            "scope": "email_send",
+            "scope_label": "Send email from this account",
+            "subject_label": "Send email"
+          },
+          {
+            "agent_id": "agent-alf",
+            "granted_at_ms": 1000000,
+            "holder": {
+              "agent_id": "agent-alf",
+              "kind": "agent"
+            },
+            "id": "gmail-long-connection-id",
+            "module": "plexus",
+            "scope": "email_send",
+            "scope_label": "Send email from this account",
+            "subject_label": "Send email"
+          },
+          {
+            "agent_id": "agent-alf",
+            "granted_at_ms": 1000000,
+            "holder": {
+              "agent_id": "agent-alf",
+              "kind": "agent"
+            },
+            "id": "gmail-control-connection-id",
             "module": "plexus",
             "scope": "email_send",
             "scope_label": "Send email from this account",
@@ -1423,7 +1666,7 @@
         "status": "ok"
       }
     ],
-    "version": "28356c783443553c4538fa3329591257568659c6286bfd6b016b4354641861f3"
+    "version": "d9b75c1c3cc9effaf3099e1674f9bd1af2bbd5e9fa54dde1c7fc3d00ab671971"
   },
   "request": {
     "clientFeatures": [
