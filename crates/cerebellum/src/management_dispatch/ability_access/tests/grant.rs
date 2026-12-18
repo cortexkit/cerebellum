@@ -572,6 +572,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
             single_use: false,
             secret_use_approval: false,
             transient_preview_once: false,
+            deny_revoke_check: false,
         }));
         let desk = ConsentDesk::new(Arc::new(service.clone()));
         let scope = ScopeStamp::new(

@@ -49,6 +49,14 @@ fn random_id(prefix: &str) -> Result<String, Error> {
     Ok(id)
 }
 
+/// Whether a rule lets an agent send or blocks it.
+///
+/// A rule's effect never changes once the rule is written: `Store::add` only
+/// writes rows under fresh random ids (an id already present is refused), a
+/// replacement removes the old row and writes new ids, and nothing else
+/// rewrites a stored row. So a rule id names one effect for its whole life,
+/// and a check that reads the effect of an id stays true for as long as that
+/// id is present. Code that edits a stored row in place would break this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Effect {
@@ -218,6 +226,10 @@ impl Store {
             return Err(Error::Stopped);
         }
         let (mut rows, present) = read?;
+        // The caller read the replaced rule's effect before this lock (to
+        // decide which confirmation to ask for). Checking here only that the
+        // id is still present is enough, because a rule id's effect never
+        // changes once written (see `Effect`).
         let replaced = add
             .replaces
             .map(|id| {

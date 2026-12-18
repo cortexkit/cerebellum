@@ -16,6 +16,9 @@ pub struct CingulateFeatures {
     pub card_presence: bool,
     /// The receiving service enforces Send-once choices on complete temporary previews.
     pub transient_preview_once: bool,
+    /// Approvals sends a direct `permissions.revoke` of a "Don't allow" row
+    /// only after the person passed its device check.
+    pub deny_revoke_check: bool,
 }
 
 pub(crate) fn negotiated(reported: Option<CingulateFeatures>) -> CingulateFeatures {
@@ -92,6 +95,15 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
                         .any(|capability| capability == "transient-preview-once/v1")
                 })
         }),
+        deny_revoke_check: modules.iter().any(|module| {
+            module.module_id == "cingulate"
+                && module.capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities
+                        .provides
+                        .iter()
+                        .any(|capability| capability == "deny-revoke-check/v1")
+                })
+        }),
     })
 }
 
@@ -164,5 +176,42 @@ impl super::card::CardRequest {
                 .retain(|id, _| options.iter().any(|option| option["id"] == *id));
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod deny_revoke_check_tests {
+    use super::from_catalog;
+    use subc_control::{CatalogEntry, ClientControlResponse};
+    use subc_protocol::manifest::CapabilityDeclarations;
+
+    fn catalog(module_id: &str, provides: &[&str]) -> Vec<u8> {
+        let entry = CatalogEntry::new(module_id, vec![], vec![]).with_capabilities(Some(
+            CapabilityDeclarations {
+                provides: provides.iter().map(|name| (*name).into()).collect(),
+                requires: vec![],
+                must_never_reach: vec![],
+            },
+        ));
+        serde_json::to_vec(&ClientControlResponse::CatalogList {
+            generation: 1,
+            modules: vec![entry],
+            subc_ops: vec![],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn only_cingulate_advertising_exactly_v1_sets_the_deny_revoke_check() {
+        let read = |module: &str, provides: &[&str]| {
+            from_catalog(&catalog(module, provides))
+                .unwrap()
+                .deny_revoke_check
+        };
+        assert!(read("cingulate", &["deny-revoke-check/v1"]));
+        assert!(!read("cingulate", &["deny-revoke-check/v10"]));
+        assert!(!read("cingulate", &[]));
+        assert!(!read("unrelated", &["deny-revoke-check/v1"]));
+        assert_eq!(from_catalog(b"{}"), None);
     }
 }

@@ -157,9 +157,27 @@ pub(crate) async fn handle(
         list(planes, value).await
     } else {
         let id = value.expect("revoke requires an id");
-        // Approvals asks for the device check before it sends a direct revoke
-        // of a "Don't allow" rule, so this route counts as checked.
-        revoke(planes, id, None, email_rules::DenialCheck::Device)
+        // Only Approvals (reserved:cingulate, checked above) reaches this
+        // route, and the daemon stamps that identity on it: no request field
+        // can claim it. Under `deny-revoke-check/v1` Approvals promises to
+        // send a revoke of a "Don't allow" rule only after the person passed
+        // its device check, so this direct revoke counts as device-checked
+        // only while Approvals advertises that capability. When it doesn't,
+        // or its capabilities can't be read, the revoke keeps a "Don't allow"
+        // rule and replies check_required. Only an email rule depends on the
+        // check, so the catalog is read only for a rule id.
+        let check = if email_rules::is_rule_id(id)
+            && planes
+                .consent
+                .peer_features()
+                .await
+                .is_some_and(|features| features.deny_revoke_check)
+        {
+            email_rules::DenialCheck::Device
+        } else {
+            email_rules::DenialCheck::Absent
+        };
+        revoke(planes, id, None, check)
             .await
             .map(|(outcome, stopping)| {
                 if stopping {

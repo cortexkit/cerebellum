@@ -121,6 +121,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     card_picks: true,
                     card_presence: true,
                     transient_preview_once: false,
+                    deny_revoke_check: false,
                 }),
                 "single-use-only" => Some(CingulateFeatures {
                     single_use: true,
@@ -236,6 +237,7 @@ async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_sa
             card_picks: false,
             card_presence: false,
             transient_preview_once: false,
+            deny_revoke_check: false,
         }),
         false,
     )
@@ -253,6 +255,7 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
             card_picks: false,
             card_presence: false,
             transient_preview_once: false,
+            deny_revoke_check: false,
         }),
         true,
     )

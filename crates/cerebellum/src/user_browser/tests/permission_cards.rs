@@ -820,6 +820,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         card_picks: false,
         card_presence: false,
         transient_preview_once: false,
+        deny_revoke_check: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")

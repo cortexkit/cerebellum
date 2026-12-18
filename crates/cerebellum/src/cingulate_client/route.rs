@@ -73,6 +73,13 @@ pub trait CingulateOpener: Send + Sync {
         &'a self,
         live: &'a LiveCall,
     ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>>;
+
+    /// Read the capabilities Cingulate advertises in the daemon's catalog,
+    /// outside any agent's call. `None` when they can't be read: callers treat
+    /// that as a peer that advertises nothing.
+    fn features(&self) -> BoxFuture<'_, Option<super::features::CingulateFeatures>> {
+        Box::pin(async { None })
+    }
 }
 
 /// The handshake's own bound: the same five seconds the module connection
@@ -255,6 +262,25 @@ impl CingulateOpener for DaemonCingulate {
             self.open_route(live.scope())
                 .await
                 .map(|route| Box::new(route) as Box<dyn CingulateRoute>)
+        })
+    }
+
+    /// The same catalog read a route opening makes, on a connection of its own
+    /// that is closed when the read ends. The daemon serves `catalog.list` to
+    /// any authenticated client, so this connection presents no claim and
+    /// opens no route. Nothing is cached: each caller reads afresh.
+    fn features(&self) -> BoxFuture<'_, Option<super::features::CingulateFeatures>> {
+        Box::pin(async move {
+            let connection = connection_file::read(&self.connection_file).ok()?;
+            let endpoint = connection.endpoints.first()?;
+            let mut stream = TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port))
+                .await
+                .ok()?;
+            let _ = stream.set_nodelay(true);
+            authenticate_client(&mut stream, &connection, AUTH_DEADLINE)
+                .await
+                .ok()?;
+            super::features::discover(&mut stream).await
         })
     }
 }
