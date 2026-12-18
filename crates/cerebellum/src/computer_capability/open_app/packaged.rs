@@ -10,7 +10,7 @@ use cerebellum_computer::app_state::source::InstalledApp;
 use cerebellum_computer::platform::windows_principal::Principal;
 use serde_json::{json, Value};
 
-/// The wording Ufuk approved for an open of a packaged app.
+/// The refusal shown when an open targets a packaged Windows app.
 pub(super) const PACKAGED_REMEDY: &str = "Browser and Computer Use can't open packaged Windows apps such as Calculator. Ask the person to open it, then try again.";
 
 /// How long the registration lookup may take after the inventory missed.

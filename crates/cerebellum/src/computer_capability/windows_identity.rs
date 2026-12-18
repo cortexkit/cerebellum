@@ -242,8 +242,9 @@ pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
         return Some(identity.display_name);
     }
     if let Some(package) = &identity.package {
-        // The card names the app and who published it; the approval binds
-        // the package family, its application id and that publisher.
+        // The approval question names the app and who published it; the
+        // approval binds the package family, its application id and that
+        // publisher.
         let publisher = if package.publisher_display_name.trim().is_empty() {
             &package.publisher
         } else {
