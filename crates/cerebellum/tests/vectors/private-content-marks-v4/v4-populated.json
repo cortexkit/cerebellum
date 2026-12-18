@@ -1,0 +1,24 @@
+{
+  "version": 4,
+  "heads": {"older-head": {"person_browser": 1}},
+  "runs": {"older-run": {"desktop_app": 999999999}},
+  "agents": {"imported-agent": ["signed_in_site"]},
+  "sessions": [
+    {
+      "owner": "prefrontal",
+      "ref": "retained:head",
+      "scope_epoch": 0,
+      "retention": "head",
+      "marks": {"signed_in_site": {"at_ms": 1, "agent_id": "fixture-agent"}},
+      "vetoes": [{"at_ms": 2, "agent_id": "other-agent"}]
+    },
+    {
+      "owner": "prefrontal",
+      "ref": "retained/run",
+      "scope_epoch": 2,
+      "retention": "run",
+      "marks": {"person_browser": {"at_ms": 999999999, "agent_id": "fixture-agent"}},
+      "vetoes": [999999998, {"at_ms": 999999999, "agent_id": "fixture-agent"}]
+    }
+  ]
+}

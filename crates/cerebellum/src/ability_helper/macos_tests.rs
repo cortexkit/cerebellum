@@ -1,6 +1,7 @@
 use super::{macos::AbilityHelperLauncher, *};
 use crate::ability_source::UnitKind;
 use cerebellum_macos::CodeSigningError;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // The launcher fixture and helper peers are shared with the standalone
@@ -136,4 +137,80 @@ async fn verified_child_with_another_revision_is_refused_and_reaped() {
     let (path, child) = spawned.lock().unwrap().take().expect("mismatched child");
     assert_eq!(path, manager.executable_path().unwrap());
     child.wait_until_reaped().await;
+}
+
+#[tokio::test]
+async fn helper_signal_mid_call_discards_the_reply_and_starts_a_fresh_child() {
+    struct FirstCallAborts {
+        aborting: AbilityHelperLauncher,
+        healthy: AbilityHelperLauncher,
+        started: AtomicBool,
+    }
+
+    impl Launcher for FirstCallAborts {
+        fn start<'a>(
+            &'a self,
+            kind: UnitKind,
+            path: &'a Path,
+        ) -> HelperFuture<'a, io::Result<Box<dyn Process>>> {
+            if self.started.swap(true, Ordering::SeqCst) {
+                self.healthy.start(kind, path)
+            } else {
+                self.aborting.start(kind, path)
+            }
+        }
+    }
+
+    let image = TestImage::new();
+    let mut aborting = fixture("abort_on_call_child");
+    let mut healthy = fixture("healthy_call_child");
+    let first = observe_spawn(&mut aborting);
+    let second = observe_spawn(&mut healthy);
+    let manager = Manager::with_directory(
+        UnitKind::Fda,
+        CHILD_COMMIT.into(),
+        Arc::new(FirstCallAborts {
+            aborting: AbilityHelperLauncher { fixture: aborting },
+            healthy: AbilityHelperLauncher { fixture: healthy },
+            started: AtomicBool::new(false),
+        }),
+        Some(image.0.clone()),
+    );
+    let call = || Request::Call {
+        token: cerebellum_ability::Token::Mail,
+        op: "mailboxes.list".into(),
+        args: serde_json::json!({}),
+        scope: serde_json::json!({"mailboxes": ["fixture"]}),
+    };
+
+    // The first process successfully completes a status exchange before the
+    // call; a signing or startup failure cannot stand in for signal delivery.
+    assert!(matches!(
+        manager
+            .request(status(), Instant::now() + BOUND, &gate())
+            .await,
+        Ok(Completion::Reply(Reply::Status { .. }))
+    ));
+    let result = manager
+        .request(call(), Instant::now() + BOUND, &gate())
+        .await;
+    assert_eq!(
+        crate::ability::helper_failure_code(result.err().expect("no partial reply")),
+        "ability_source_failed"
+    );
+    let (_, aborted) = first.lock().unwrap().take().unwrap();
+    aborted.wait_until_reaped().await;
+    assert!(second.lock().unwrap().is_none());
+
+    let result = manager
+        .request(call(), Instant::now() + BOUND, &gate())
+        .await;
+    let Ok(Completion::Reply(Reply::Result { value })) = result else {
+        panic!("a fresh helper did not return a result");
+    };
+    assert_eq!(
+        value,
+        serde_json::json!({"items": [{"id": "fresh-helper"}]})
+    );
+    assert!(second.lock().unwrap().take().is_some());
 }

@@ -14,6 +14,32 @@ const WINDOWS_PROCESS_SECURITY_TEST: &str =
 const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/computer_capability/linux_launch_tests.rs";
 const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/computer_capability/linux_picture_tests.rs";
 const MACOS_PEER_TEST: &str = "cerebellum-macos/src/peer_attestation.rs";
+const MACOS_BARRED_SHELL_TEST: &str =
+    "cerebellum/src/browser_launch_service/automatic/tests/boundaries.rs";
+const BARRED_SHELL_COPY: &str = r#"
+    fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
+    use sha2::{Digest, Sha256};
+    use std::{os::unix::fs::OpenOptionsExt, process::Stdio};
+    let bundle = path.join("Fixture.app/Contents");
+    fs::create_dir_all(bundle.join("MacOS")).unwrap();
+    fs::write(bundle.join("Info.plist"), "disposable command-line fixture").unwrap();
+    let selected = bundle.join("MacOS/Google Chrome");
+    let staging = path.join("replacement");
+    for (source, fixture_copy) in [("/bin/zsh", &selected), ("/bin/bash", &staging)] {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(fixture_copy).unwrap();
+        std::io::copy(&mut fs::File::open(source).unwrap(), &mut file).unwrap();
+        drop(file);
+        let mut signer = std::process::
+"#;
+const BARRED_SHELL_SIGN: &str = r#"
+    Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--identifier", "ckdev.barred-shell",])
+        .arg(fixture_copy)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn().unwrap()
+"#;
 const HARDENED_PEER_SIGN: &str = r#"
     Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-", "--options", "runtime", "--entitlements",])
@@ -412,6 +438,32 @@ fn macos_peer_fixture_spawn(words: &[Token], command: usize) -> bool {
             .eq([command]))
 }
 
+fn macos_barred_shell_sign(words: &[Token], command: usize) -> bool {
+    // Approve only the signing command immediately after an exclusive copy
+    // of one of the two test shells inside the private temporary directory.
+    token_positions(words, BARRED_SHELL_SIGN).eq([command])
+        && token_positions(words, BARRED_SHELL_COPY)
+            .map(|index| index + tokens(BARRED_SHELL_COPY).len())
+            .eq([command])
+        && token_positions(words, "prepare_macos_install").count() == 2
+        && token_positions(words, "prepare_macos_install(&path)").count() == 1
+        && token_positions(words, "let path =").count() == 1
+        && token_positions(
+            words,
+            r#"
+            let root = Path::new("/tmp").join(format!(
+                "ckdev-barred-fixture-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, SeqCst),
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let path = root.canonicalize().unwrap();
+            "#,
+        )
+        .count()
+            == 1
+}
+
 fn ability_launcher_spawn(words: &[Token], spawn: usize) -> bool {
     token_positions(words, ABILITY_LAUNCHER_SPAWN).eq([spawn])
         && token_positions(words, ABILITY_LAUNCHER_ARGUMENTS).count() == 1
@@ -618,6 +670,8 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && token_positions(&tokens, X11_DECODER_SPAWN).eq([index]);
         let macos_peer_fixture =
             path == MACOS_PEER_TEST && macos_peer_fixture_spawn(&tokens, index);
+        let macos_barred_shell =
+            path == MACOS_BARRED_SHELL_TEST && macos_barred_shell_sign(&tokens, index);
         // The inventory reads Cargo's resolved graph. Allow metadata only,
         // not Cargo commands that could build or start a browser fixture.
         let reader_metadata = path == READERS_INVENTORY_TEST
@@ -634,6 +688,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && !desktop_fixture
             && !x11_decoder
             && !macos_peer_fixture
+            && !macos_barred_shell
             && !reader_metadata
             && !reader_dep_info
         {
@@ -644,6 +699,33 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         }
     }
     found
+}
+
+#[test]
+fn macos_barred_shell_signing_is_tied_to_its_new_private_fixture() {
+    let source = include_str!("../../src/browser_launch_service/automatic/tests/boundaries.rs");
+    assert!(violations(MACOS_BARRED_SHELL_TEST, source).is_empty());
+    for (own, other) in [
+        (
+            ".arg(fixture_copy)",
+            ".arg(\"/Applications/Google Chrome.app\")",
+        ),
+        (
+            "prepare_macos_install(&path)",
+            "prepare_macos_install(configured_executable())",
+        ),
+        (
+            "(\"/bin/zsh\", &selected)",
+            "(configured_executable(), &selected)",
+        ),
+    ] {
+        assert!(source.contains(own), "fixture changed: {own}");
+        assert!(
+            !violations(MACOS_BARRED_SHELL_TEST, &source.replace(own, other)).is_empty(),
+            "unexpected operand was allowed: {other}"
+        );
+    }
+    assert!(!violations(MACOS_PEER_TEST, source).is_empty());
 }
 
 #[test]

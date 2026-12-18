@@ -12,6 +12,12 @@ use cerebellum_computer::platform::{
 };
 use serde_json::{json, Value};
 
+/// What a keystroke refusal says once typing may have begun: a post call
+/// returned or failed, or a key may still be held. Post counts are input
+/// events, not characters, so the sentence names no amount.
+pub(crate) const INPUT_MAY_HAVE_REACHED: &str =
+    "Some input may have reached the app. Check the field before typing again.";
+
 pub(super) fn parse_type_request(
     object: &serde_json::Map<String, Value>,
 ) -> Result<super::ParsedSynthetic, Value> {
@@ -758,9 +764,9 @@ pub(crate) fn dispatch_refusal_reply(
             )
         }
         DispatchError::FrontingBoundExceeded => Some(
-            "the application would have stayed in front longer than allowed, so posting stopped; \
-             posts_returned says how many keystrokes were already sent. Read the field before \
-             retrying, and use write_text on a settable element or send shorter text",
+            "the application would have stayed in front longer than allowed, so posting stopped. \
+             Read the field before retrying, and use write_text on a settable element or send \
+             shorter text",
         ),
         DispatchError::FrontingRestoreFailed => {
             Some("the previous application could not be brought back, so nothing more was posted")
@@ -769,13 +775,29 @@ pub(crate) fn dispatch_refusal_reply(
             refusal: ProcessEventRefusal::NotVisibleToWindowServer,
             ..
         } => Some(
-            "the window server does not list this application's window, so posting stopped; \
-             posts_returned says how many keystrokes were already sent. Read the state, then \
-             retry",
+            "the window server does not list this application's window, so posting stopped. Read \
+             the state, then retry",
         ),
         _ => None,
     };
     if let Some(remedy) = remedy {
+        reply["remedy"] = json!(remedy);
+    }
+    // Typing may have begun, so say so first. posts_returned counts input
+    // events, which are not characters, so no amount is named.
+    if post_call_made(refusal, bracket) == Some(true) {
+        let remedy = match reply["remedy"].as_str() {
+            Some(prior) => {
+                // The prior remedy is a clause; it now follows a sentence.
+                let mut letters = prior.chars();
+                let prior: String = letters
+                    .next()
+                    .map(|first| first.to_uppercase().chain(letters).collect())
+                    .unwrap_or_default();
+                format!("{INPUT_MAY_HAVE_REACHED} {prior}")
+            }
+            None => INPUT_MAY_HAVE_REACHED.to_owned(),
+        };
         reply["remedy"] = json!(remedy);
     }
     reply

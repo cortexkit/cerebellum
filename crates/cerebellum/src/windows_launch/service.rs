@@ -10,6 +10,11 @@ use cerebellum_core::identity::AcceptedBindFacts;
 use cerebellum_windows::spawn::LaunchEnvironment;
 use serde_json::{json, Value};
 
+use crate::browser_choice::{
+    self,
+    attempt::{LaunchAttempt, Refusal},
+    BrowserChoice, BrowserProduct,
+};
 use crate::browser_config::BrowserConfig;
 use crate::browser_launch::{BrowserLaunchRecoveryFailure as RecoveryFailure, PlatformLaunchError};
 use crate::browser_launch_readiness::{
@@ -70,6 +75,57 @@ pub struct ProductionLaunchService {
     roots: DiscoveryRoots,
     environment: Vec<(OsString, OsString)>,
     capture_root: Option<PathBuf>,
+}
+
+pub(crate) struct ChosenLaunchService {
+    pub(crate) service: Arc<ProductionLaunchService>,
+    pub(crate) choice: BrowserChoice,
+    #[cfg(test)]
+    pub(crate) hooks: Option<AutomaticHooks>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct AutomaticHooks {
+    pub(crate) now: Option<Arc<dyn Fn() -> std::time::Instant + Send + Sync>>,
+    pub(crate) before_discovery: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) before_creation: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) before_resume: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+pub(crate) struct AutomaticAttempt<'a> {
+    product: BrowserProduct,
+    pub(crate) policy: LaunchAttempt<'a>,
+    #[cfg(test)]
+    pub(crate) hooks: Option<&'a AutomaticHooks>,
+}
+
+struct LaunchImage<'a> {
+    executable: PreparedExecutable,
+    automatic: Option<&'a AutomaticAttempt<'a>>,
+}
+
+impl ChosenLaunchService {
+    fn attempt<'a>(&'a self, cancelled: &'a dyn Fn() -> bool) -> Option<AutomaticAttempt<'a>> {
+        let BrowserChoice::Automatic { product } = &self.choice else {
+            return None;
+        };
+        #[cfg(not(test))]
+        let policy = LaunchAttempt::new(&self.service.config, cancelled);
+        #[cfg(test)]
+        let policy = LaunchAttempt::new(
+            &self.service.config,
+            cancelled,
+            self.hooks.as_ref().and_then(|hooks| hooks.now.as_deref()),
+        );
+        let attempt = AutomaticAttempt {
+            product: product.clone(),
+            policy,
+            #[cfg(test)]
+            hooks: self.hooks.as_ref(),
+        };
+        Some(attempt)
+    }
 }
 
 impl ProductionLaunchService {
@@ -208,6 +264,37 @@ impl ProductionLaunchService {
         self.roots.prepare(&self.config)
     }
 
+    fn resolve_executable<'a>(
+        &self,
+        automatic: Option<&'a AutomaticAttempt<'a>>,
+    ) -> Result<LaunchImage<'a>, Value> {
+        let executable = match automatic {
+            None => self.prepare_executable().map_err(live::discovery_refusal)?,
+            Some(attempt) => {
+                let roots = self.roots.clone();
+                let product = attempt.product.clone();
+                #[cfg(test)]
+                let before_discovery = attempt
+                    .hooks
+                    .and_then(|hooks| hooks.before_discovery.clone());
+                attempt
+                    .policy
+                    .resolve(move |_| {
+                        #[cfg(test)]
+                        if let Some(gate) = before_discovery {
+                            gate();
+                        }
+                        browser_choice::windows::resolve(&roots, product)
+                    })
+                    .map_err(Refusal::as_json)?
+            }
+        };
+        Ok(LaunchImage {
+            executable,
+            automatic,
+        })
+    }
+
     pub(crate) fn prepare_barred(
         &self,
         executable: PreparedExecutable,
@@ -241,11 +328,11 @@ impl ProductionLaunchService {
     }
 }
 
-impl BrowserSessionLauncher for ProductionLaunchService {
-    fn launch(
+impl ProductionLaunchService {
+    fn start_launch(
         &self,
         accepted: &AcceptedBindFacts,
-        _browser_session_id: &str,
+        automatic: Option<&AutomaticAttempt<'_>>,
     ) -> Result<LaunchedBrowser, Value> {
         #[cfg(test)]
         let _trace = crate::windows_launch::real_browser_tests::setup_trace(
@@ -259,12 +346,42 @@ impl BrowserSessionLauncher for ProductionLaunchService {
                 "reason_code": "browser_launch_recovery_failed",
             })
         })?;
-        let executable = self.prepare_executable().map_err(live::discovery_refusal)?;
+        let image = self.resolve_executable(automatic)?;
         #[cfg(test)]
         crate::windows_launch::real_browser_tests::mark("discovered");
         state
-            .with_journal(|journal| self.launch_coordinated(state, journal, executable, accepted))
+            .with_journal(|journal| self.launch_coordinated(state, journal, image, accepted))
             .map_err(|_| crate::browser_session::internal_failure_reply("launch_journal"))?
+    }
+}
+
+impl BrowserSessionLauncher for ProductionLaunchService {
+    fn launch(
+        &self,
+        accepted: &AcceptedBindFacts,
+        _browser_session_id: &str,
+    ) -> Result<LaunchedBrowser, Value> {
+        self.start_launch(accepted, None)
+    }
+}
+
+impl BrowserSessionLauncher for ChosenLaunchService {
+    fn launch(
+        &self,
+        accepted: &AcceptedBindFacts,
+        browser_session_id: &str,
+    ) -> Result<LaunchedBrowser, Value> {
+        self.launch_cancellable(accepted, browser_session_id, &|| false)
+    }
+
+    fn launch_cancellable(
+        &self,
+        accepted: &AcceptedBindFacts,
+        _browser_session_id: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<LaunchedBrowser, Value> {
+        self.service
+            .start_launch(accepted, self.attempt(cancelled).as_ref())
     }
 }
 

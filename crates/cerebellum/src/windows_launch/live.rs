@@ -1,19 +1,20 @@
 //! Compose verified launch, pinned profile custody and the live session owner.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{cell::Cell, path::PathBuf, sync::Arc};
 
 use cerebellum_core::identity::{AcceptedBindFacts, ControlOperationRefusal, SessionKind};
 use cerebellum_windows::identity::checked_path_forms;
 use serde_json::{json, Value};
 
 use crate::{
+    browser_choice::attempt::Refusal,
     browser_launch::{
         windows_recovery::live_journal::SessionCommitment, AttestedLaunchError,
         BrowserLaunchOutcome, HeldOpenedProfile, LaunchCleanupStage, LaunchProfile,
         LaunchProfileIdentity, LaunchRouteIdentity, PlatformLaunchError, ProfileBoundLaunch,
     },
     browser_launch_readiness::{
-        AttestedReadinessError, FailedLaunchRollback, HandshakeProcess,
+        AttestedReadinessError, FailedLaunchRollback, HandshakeProcess, LaunchReadinessError,
         ProfileStartupIndeterminate, ReadyAttestedBrowser, SystemHandshakeClock,
     },
     browser_launch_shared::{map_readiness_error, stamped_context},
@@ -27,9 +28,7 @@ use crate::{
     },
     profile_custody::{current_supervisor_generation, with_lease_holder, ProfileCustodyKey},
     windows_launch::{
-        discovery::{DiscoveryError, PreparedExecutable},
-        launcher::ProfileLaunchInput,
-        recovery::CustodyLocks,
+        discovery::DiscoveryError, launcher::ProfileLaunchInput, recovery::CustodyLocks,
         teardown::Released,
     },
 };
@@ -39,11 +38,12 @@ pub(super) struct ProfileScope<'a> {
     pub key: ProfileCustodyKey,
     pub context: &'a StampedBindContext,
     pub capture_id: Option<&'a str>,
+    pub automatic: Option<&'a AutomaticAttempt<'a>>,
 }
 
 use super::{
     writer::{Journal, LaunchState},
-    ProductionLaunchService,
+    AutomaticAttempt, LaunchImage, ProductionLaunchService,
 };
 
 impl ProductionLaunchService {
@@ -51,13 +51,13 @@ impl ProductionLaunchService {
         &self,
         state: &Arc<LaunchState>,
         journal: &mut Journal,
-        executable: PreparedExecutable,
+        image: LaunchImage<'_>,
         accepted: &AcceptedBindFacts,
     ) -> Result<LaunchedBrowser, Value> {
         let attempt = new_attempt_id()?;
-        let profile = self.take_profile(state, journal, accepted, &attempt)?;
+        let profile = self.take_profile(state, journal, accepted, &attempt, image.automatic)?;
         let (ready, cleanup) =
-            self.launch_held(state, journal, executable, accepted, &attempt, profile)?;
+            self.launch_held(state, journal, image, accepted, &attempt, profile)?;
         Ok(Self::live_session(ready, Box::new(cleanup)))
     }
 
@@ -65,7 +65,7 @@ impl ProductionLaunchService {
         &self,
         state: &Arc<LaunchState>,
         journal: &mut Journal,
-        executable: PreparedExecutable,
+        image: LaunchImage<'_>,
         accepted: &AcceptedBindFacts,
         attempt: &str,
         mut profile: ProfileCleanup,
@@ -87,19 +87,30 @@ impl ProductionLaunchService {
         }
         let prepared = profile
             .launch_input(accepted, attempt)
-            .and_then(|input| self.prepare_barred(executable, input));
+            .and_then(|input| self.prepare_barred(image.executable, input));
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return Err(self.rollback_before_ready(state, profile, error.refusal())),
         };
-        let ready = match self.launch_prepared(
-            prepared,
-            journal,
-            &mut SystemHandshakeClock,
-            &mut profile,
-        ) {
+        let refusal = Cell::new(None);
+        let result = match image.automatic {
+            Some(attempt) => prepared.launch_automatic(journal, attempt, &mut profile, &refusal),
+            None => {
+                self.launch_prepared(prepared, journal, &mut SystemHandshakeClock, &mut profile)
+            }
+        };
+        let ready = match result {
             Ok(ready) => ready,
             Err(error) => {
+                let cancelled = matches!(
+                    error,
+                    AttestedReadinessError::Readiness(LaunchReadinessError::Cancelled)
+                );
+                if cancelled && profile.rollback_failure.is_none() {
+                    // The child is gone; the launcher must still release the profile reservation.
+                    let _ = profile.rollback_once();
+                }
+                let rollback_failure = profile.rollback_failure;
                 // A failed drain never calls rollback. Keep the profile pin
                 // and exact holder until this supervisor ends and recovery
                 // can evaluate the durable evidence.
@@ -109,12 +120,27 @@ impl ProductionLaunchService {
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
                         .push(profile);
-                } else if matches!(error, AttestedReadinessError::AttestedLaunch(_)) {
+                } else if cancelled || matches!(error, AttestedReadinessError::AttestedLaunch(_)) {
                     journal
                         .finish_windows_failed_launch(&holder, attempt)
-                        .map_err(|_| internal_failure_reply("journal_finalization"))?;
+                        .map_err(|_| {
+                            if image.automatic.is_some() {
+                                json!({"outcome": "cleanup_failure", "stage": "record_terminalization"})
+                            } else {
+                                internal_failure_reply("journal_finalization")
+                            }
+                        })?;
                 }
-                return Err(map_readiness_error(error));
+                return Err(if cancelled {
+                    rollback_failure.map_or_else(
+                        || Refusal::Cancelled.as_json(),
+                        |stage| json!({"outcome": "cleanup_failure", "stage": stage.as_str()}),
+                    )
+                } else if image.automatic.is_some() {
+                    automatic_launch_refusal(error, refusal.get())
+                } else {
+                    map_readiness_error(error)
+                });
             }
         };
         let Some(commitment) =
@@ -182,7 +208,7 @@ impl ProductionLaunchService {
         let attempt = new_attempt_id()?;
         state
             .with_journal(|journal| {
-                let mut profile = self.take_profile(state, journal, accepted, &attempt)?;
+                let mut profile = self.take_profile(state, journal, accepted, &attempt, None)?;
                 let path = profile.directory.clone();
                 profile
                     .rollback_once()
@@ -198,7 +224,9 @@ impl ProductionLaunchService {
         journal: &Journal,
         accepted: &AcceptedBindFacts,
         attempt: &str,
+        automatic: Option<&AutomaticAttempt<'_>>,
     ) -> Result<ProfileCleanup, Value> {
+        check_automatic(automatic)?;
         let no_profile = || json!({"outcome": "no_profile", "profile_disposition": "none"});
         if accepted.agent_project_id_attested
             && !accepted.acts_as_agent
@@ -247,6 +275,7 @@ impl ProductionLaunchService {
                 key,
                 context: &context,
                 capture_id: None,
+                automatic,
             },
         )
     }
@@ -264,6 +293,7 @@ impl ProductionLaunchService {
             key,
             context,
             capture_id,
+            automatic,
         } = scope;
         let mut locks = CustodyLocks::open_filesystem(lifecycle.registry().root().canonical_path())
             .map_err(
@@ -289,6 +319,7 @@ impl ProductionLaunchService {
             .map_or_else(cortexkit_resource_busy::Holder::head, |id| {
                 cortexkit_resource_busy::Holder::flow(id.clone())
             });
+        check_automatic(automatic)?;
         let prepared = with_lease_holder(holder, || {
             binding.acquire_and_prepare_by(
                 key,
@@ -385,6 +416,28 @@ pub(super) fn discovery_refusal(error: DiscoveryError) -> Value {
         }
         DiscoveryError::Exhausted { .. } => json!({"outcome": "executable_missing"}),
         _ => json!({"outcome": "identity_unverifiable"}),
+    }
+}
+
+pub(super) fn check_automatic(automatic: Option<&AutomaticAttempt<'_>>) -> Result<(), Value> {
+    automatic.map_or(Ok(()), |attempt| {
+        attempt.policy.check().map_err(Refusal::as_json)
+    })
+}
+
+fn automatic_launch_refusal(error: AttestedReadinessError, refusal: Option<Refusal>) -> Value {
+    match error {
+        AttestedReadinessError::AttestedLaunch(AttestedLaunchError::SpawnFailed) => {
+            refusal.map_or_else(|| map_readiness_error(error), Refusal::as_json)
+        }
+        AttestedReadinessError::AttestedLaunch(
+            AttestedLaunchError::ImageAttestationFailed { .. }
+            | AttestedLaunchError::ExecutableIdentityMismatch { .. }
+            | AttestedLaunchError::PlatformRefused {
+                error: PlatformLaunchError::GenerationUnreadable,
+            },
+        ) => refusal.unwrap_or(Refusal::LateMismatch).as_json(),
+        _ => map_readiness_error(error),
     }
 }
 

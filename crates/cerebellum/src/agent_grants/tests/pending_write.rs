@@ -588,7 +588,7 @@ async fn serve_until_peer_closes(store: Arc<AgentGrants>) {
         module_id: crate::DEFAULT_MODULE_ID.into(),
         health: Default::default(),
         agent_cursor: false,
-        browser: crate::BrowserSurface::NotConfigured,
+        browser: crate::browser_choice::BrowserSettings::default(),
     };
     let (mut daemon, module) = tokio::io::duplex(64 * 1024);
     let (mut module_read, module_write) = tokio::io::split(module);

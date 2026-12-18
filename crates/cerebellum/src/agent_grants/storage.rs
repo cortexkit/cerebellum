@@ -126,6 +126,11 @@ impl FilesystemAgentGrantStorage {
                 detail: format!("{error:?}"),
             })
     }
+
+    /// Decode an existing store snapshot without opening or changing its file.
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<AgentGrantStoreState, AgentGrantStoreError> {
+        decode_state(bytes)
+    }
 }
 
 impl AgentGrantStorage for FilesystemAgentGrantStorage {

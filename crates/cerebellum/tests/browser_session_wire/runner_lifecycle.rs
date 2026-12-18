@@ -265,17 +265,22 @@ async fn bind_image_broker(planes: &Planes) {
     .await;
 }
 
-fn resolve_image(scope_ref: &str, handle: &str) -> Frame {
+fn resolve_image(stamp: &ScopeStamp, handle: &str) -> Frame {
+    let scope = ScopeParent::new(stamp.owner.clone(), &stamp.scope_ref, stamp.scope_epoch);
+    let mut params = json!({"scope":scope,"handle":handle});
+    if stamp.parent_state == Some(ParentState::Linked) {
+        params["parent_scope"] = json!(stamp
+            .parent
+            .as_ref()
+            .expect("a linked fixture has a parent"));
+    }
     Frame::build(
         FrameType::Request,
         cerebellum::control_flags(),
         BROKER,
         3,
         5,
-        serde_json::to_vec(
-            &json!({"method":"image.resolve", "params":{"scope_ref":scope_ref,"handle":handle}}),
-        )
-        .unwrap(),
+        serde_json::to_vec(&json!({"method":"image.resolve", "params":params})).unwrap(),
     )
     .unwrap()
 }
@@ -340,7 +345,7 @@ async fn replayed_screenshot_cannot_resolve_after_end_even_when_close_was_lost()
     let replayed = exchange(&planes, &writer, &mut output, screenshot(8)).await;
     assert_eq!(body(&replayed)["image_handle"], handle);
 
-    cerebellum::handle_frame_for_test(resolve_image("s-1", handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), handle), &writer, &planes)
         .await
         .unwrap();
     let query = describe_scope(&mut output, "s-1").await;
@@ -371,7 +376,7 @@ async fn live_linked_run_image_checks_the_capture_and_borrowed_head_epochs() {
     assert!(planes.scopes.control.connect(&writer));
     let handle = capture(&planes, RUN, RUN_SCOPE);
     for (status, binary) in [("live", true), ("ended", false)] {
-        cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
+        cerebellum::handle_frame_for_test(resolve_image(&run_stamp(1), &handle), &writer, &planes)
             .await
             .unwrap();
         let run = describe_scope(&mut output, RUN_SCOPE).await;
@@ -401,7 +406,7 @@ async fn live_linked_run_image_checks_the_capture_and_borrowed_head_epochs() {
         &planes,
         &writer,
         &mut output,
-        resolve_image(RUN_SCOPE, &handle),
+        resolve_image(&run_stamp(1), &handle),
     )
     .await;
     assert_eq!(
@@ -418,7 +423,7 @@ async fn unreadable_scope_answer_refuses_a_held_handle() {
     let handle = capture(&planes, HEAD, "s-1");
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
         .await
         .unwrap();
     let query = describe_scope(&mut output, "s-1").await;
@@ -446,7 +451,7 @@ async fn unanswered_scope_describe_refuses_a_held_handle() {
     let handle = capture(&planes, HEAD, "s-1");
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
         .await
         .unwrap();
     let _unanswered = describe_scope(&mut output, "s-1").await;
@@ -463,7 +468,7 @@ async fn an_epoch_advance_during_describe_cannot_authorize_the_old_handle() {
     let handle = capture(&planes, HEAD, "s-1");
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
         .await
         .unwrap();
     let query = describe_scope(&mut output, "s-1").await;
@@ -495,7 +500,7 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
     bind_image_broker(&planes).await;
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&run_stamp(1), &handle), &writer, &planes)
         .await
         .unwrap();
     for stamp in [run_stamp(1), chat_stamp()] {
@@ -547,7 +552,7 @@ async fn definitive_head_end_retires_a_linked_runs_handle_before_rebind() {
         &planes,
         &writer,
         &mut output,
-        resolve_image(RUN_SCOPE, &handle),
+        resolve_image(&run_stamp(1), &handle),
     )
     .await;
     assert!(
@@ -772,6 +777,160 @@ async fn admitted_flow_label_cannot_purge_a_runner_chats_handles() {
     assert_ne!(flow.identity.conversation_key, CHAT);
 }
 
+#[tokio::test]
+async fn flow_parent_admission_refuses_bind_before_execution() {
+    let parent = ScopeParent::new(reserved("prefrontal"), "parent-chat", 4);
+    for (link, state) in [
+        (Some(parent.clone()), Some(ParentState::Ended)),
+        (Some(parent.clone()), Some(ParentState::Pending)),
+        (Some(parent), None),
+        (None, Some(ParentState::Linked)),
+    ] {
+        let (planes, launcher) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let stamp = installed_flow_stamp("basal", false)
+            .with_parent(link)
+            .with_parent_state(state);
+        let bind = bind_flow_wire_reply(&planes, Some(stamp), reserved("basal"), tools()).await;
+        let launch = flow_browser_launch_reply(&planes).await;
+        assert_eq!(
+            *launcher.launches.lock().unwrap(),
+            0,
+            "{state:?}: bind={}, call={}",
+            body(&bind),
+            body(&launch),
+        );
+        assert_eq!(bind.header.ty, FrameType::Error, "{}", body(&bind));
+        assert_eq!(body(&bind)["code"], "principal_denied");
+        assert!(planes.routes.accepted_bind_for_test(9, 3).is_none());
+        assert_eq!(launch.header.ty, FrameType::Error, "{}", body(&launch));
+        assert_eq!(body(&launch)["code"], "route_not_bound");
+        assert!(launcher.effects.lock().unwrap().is_empty());
+    }
+}
+
+async fn flow_browser_launch_reply(planes: &Planes) -> Frame {
+    let (writer, mut output) = mpsc::channel(8);
+    let reply = exchange(
+        planes,
+        &writer,
+        &mut output,
+        request(2, "browser_use", json!({"action":"launch"})),
+    )
+    .await;
+    assert!(output.try_recv().is_err(), "unexpected reverse request");
+    reply
+}
+
+#[tokio::test]
+async fn flow_parent_admission_refuses_new_dispatch_on_an_ended_link() {
+    let (planes, launcher) = flow_planes();
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+    let stamp = installed_flow_stamp("basal", false)
+        .with_parent(Some(ScopeParent::new(
+            reserved("prefrontal"),
+            "parent-chat",
+            4,
+        )))
+        .with_parent_state(Some(ParentState::Linked));
+    bind_flow_wire(&planes, Some(stamp), reserved("basal")).await;
+    let mut facts = planes.routes.accepted_bind_for_test(9, 3).unwrap();
+    assert!(facts.flow_id.is_some());
+    // Keep the accepted identity intact so the dispatch check cannot rely on
+    // the bind having filtered out an ended parent.
+    facts.scope.as_mut().unwrap().parent_state = Some(ParentState::Ended);
+    planes.routes.insert_for_test(9, 3, facts);
+
+    let launch = flow_browser_launch_reply(&planes).await;
+    assert_eq!(*launcher.launches.lock().unwrap(), 0, "{}", body(&launch));
+    assert_eq!(launch.header.ty, FrameType::Response);
+    assert_eq!(body(&launch)["outcome"], "consent_unavailable");
+    assert_eq!(body(&launch)["detail"]["reason"], "run_parent_not_linked");
+    assert_eq!(
+        body(&launch)["remedy"],
+        "the run requires a linked parent head scope"
+    );
+    assert!(launcher.effects.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn flow_parent_admission_keeps_own_scope_and_standing_grant() {
+    for parent_owner in [None, Some("basal"), Some("prefrontal")] {
+        let (planes, launcher) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let mut stamp = installed_flow_stamp("basal", false);
+        if let Some(owner) = parent_owner {
+            stamp = stamp
+                .with_parent(Some(ScopeParent::new(reserved(owner), "parent-chat", 4)))
+                .with_parent_state(Some(ParentState::Linked));
+        }
+        bind_flow_wire(&planes, Some(stamp.clone()), reserved("basal")).await;
+        let launch = flow_browser_launch_reply(&planes).await;
+        assert_eq!(body(&launch)["outcome"], "launched", "{}", body(&launch));
+        let accepted = launcher.accepted_launches.lock().unwrap()[0].clone();
+        assert_eq!(accepted.scope.as_ref(), Some(&stamp));
+        assert_eq!(accepted.identity.agent_project_id, basal_flow_scope::AGENT);
+        assert_eq!(
+            accepted.identity.conversation_key,
+            format!("flow:1:5:basal:32:{}:6:flow-x", stamp.scope_ref),
+        );
+        let result = flow_wire_call(
+            &planes,
+            3,
+            json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}}),
+        )
+        .await;
+        assert_eq!(result["outcome"], "ok", "{parent_owner:?}: {result}");
+        assert!(launcher.effects.lock().unwrap().contains(&"navigate"));
+    }
+}
+
+#[tokio::test]
+async fn flow_epoch_cleanup_closes_only_the_advanced_owners_browser() {
+    let (planes, launcher) = flow_planes();
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+    let mut keys = Vec::new();
+    for (channel, owner) in [(FLOW, "basal"), (FLOW + 1, "prefrontal")] {
+        bind(
+            &planes,
+            channel,
+            "basal",
+            "same-opener-label",
+            Some(installed_flow_stamp(owner, false)),
+            CallMode::Flow,
+            tools(),
+        )
+        .await;
+        launch_on(&planes, channel).await;
+        let facts = planes.routes.accepted_bind_for_test(channel, 3).unwrap();
+        keys.push(facts.identity.conversation_key);
+    }
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(*launcher.launches.lock().unwrap(), 2);
+    assert!(keys.iter().all(|key| planes.sessions.has_open_session(key)));
+
+    let mut next = installed_flow_stamp("basal", false);
+    next.scope_epoch += 1;
+    bind(
+        &planes,
+        FLOW + 2,
+        "basal",
+        "same-opener-label",
+        Some(next),
+        CallMode::Flow,
+        tools(),
+    )
+    .await;
+    tokio::time::timeout(HANG_GUARD, async {
+        while planes.sessions.has_open_session(&keys[0]) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the previous Basal epoch's browser was not closed");
+    assert!(planes.sessions.has_open_session(&keys[1]));
+}
+
 /// Daemons before 0.61.4 answer `live` for a scope whose deadline has passed
 /// until their periodic sweep ends it. The stamp's own `expires_at_ms` decides.
 #[tokio::test]
@@ -783,7 +942,7 @@ async fn a_live_answer_whose_stamp_has_expired_refuses_a_held_handle() {
     assert!(planes.scopes.control.connect(&writer));
     let past = cerebellum::wall_clock_ms_for_test() - 1;
     for (expires_at_ms, binary) in [(None, true), (Some(past), false)] {
-        cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+        cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
             .await
             .unwrap();
         let query = describe_scope(&mut output, "s-1").await;
@@ -825,7 +984,7 @@ async fn a_live_answer_without_the_exact_stamp_refuses_a_held_handle() {
         live_as(&other_ref),
         other_epoch,
     ] {
-        cerebellum::handle_frame_for_test(resolve_image("s-1", &handle), &writer, &planes)
+        cerebellum::handle_frame_for_test(resolve_image(&chat_stamp(), &handle), &writer, &planes)
             .await
             .unwrap();
         let query = describe_scope(&mut output, "s-1").await;
@@ -856,7 +1015,7 @@ async fn a_run_bind_at_a_higher_epoch_refuses_an_in_flight_resolve_of_the_old_ru
     let handle = capture(&planes, RUN, RUN_SCOPE);
     let (writer, mut output) = mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));
-    cerebellum::handle_frame_for_test(resolve_image(RUN_SCOPE, &handle), &writer, &planes)
+    cerebellum::handle_frame_for_test(resolve_image(&run_stamp(1), &handle), &writer, &planes)
         .await
         .unwrap();
     let run = describe_scope(&mut output, RUN_SCOPE).await;

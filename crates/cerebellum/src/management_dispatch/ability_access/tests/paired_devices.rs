@@ -344,6 +344,7 @@ async fn a_paired_device_reaches_no_other_operation() {
             crate::permissions::LIST,
             crate::permissions::REVOKE,
             crate::management::LIST_APP_GRANTS,
+            crate::management::DETECT_BROWSER,
             cortexkit_role_tool_display::DISPLAY_READ,
         ] {
             let (ty, reply) =

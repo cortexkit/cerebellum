@@ -2,10 +2,13 @@
 
 use super::{error, unavailable, ErrorBody, RefusalCode};
 use crate::login_capture::vault::BoxFuture;
+use cerebellum_ability::package::parse_json_with_unique_members;
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
 use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+
+pub(super) const REQUEST_LIMIT: Duration = Duration::from_secs(15);
 
 pub(crate) trait Door: Send + Sync {
     fn call<'a>(
@@ -65,7 +68,8 @@ impl DaemonDoor {
         write_frame(&mut stream, &frame)
             .await
             .map_err(unavailable)?;
-        let opened = receive(&mut stream, 0, 1).await?;
+        let opened: Value =
+            serde_json::from_slice(&receive(&mut stream, 0, 1).await?.body).map_err(unavailable)?;
         let channel = opened["route_channel"]
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
@@ -89,18 +93,34 @@ impl DaemonDoor {
             .await
             .map_err(unavailable)?;
         let reply = receive(&mut stream, channel, 2).await?;
-        reply
-            .get("result")
-            .cloned()
-            .ok_or_else(|| unavailable("door reply has no result"))
+        decode_result(method, &params, &reply.body)
     }
+}
+
+pub(super) fn decode_result(method: &str, params: &Value, body: &[u8]) -> Result<Value, ErrorBody> {
+    // A duplicated member can conceal a conflicting offset or digest if
+    // decoded directly into a JSON value, which keeps only the last value.
+    let plain = matches!(
+        (method, params.get("cutId")),
+        ("session.digest", _) | ("session.read", None)
+    );
+    let mut reply: Value = if plain {
+        parse_json_with_unique_members(body).map_err(|_| unavailable("invalid session reply"))?
+    } else {
+        serde_json::from_slice(body).map_err(unavailable)?
+    };
+    reply
+        .as_object_mut()
+        .and_then(|object| object.remove("result"))
+        .filter(|result| !plain || result.is_object())
+        .ok_or_else(|| unavailable("door reply has no valid result"))
 }
 
 async fn receive(
     stream: &mut tokio::net::TcpStream,
     channel: u16,
     corr: u64,
-) -> Result<Value, ErrorBody> {
+) -> Result<Frame, ErrorBody> {
     loop {
         let frame = read_frame(stream)
             .await
@@ -114,7 +134,7 @@ async fn receive(
                 .unwrap_or_else(|_| error(RefusalCode::Unavailable, "malformed door refusal")));
         }
         if frame.header.ty == FrameType::Response {
-            return serde_json::from_slice(&frame.body).map_err(unavailable);
+            return Ok(frame);
         }
     }
 }
@@ -126,7 +146,7 @@ impl Door for DaemonDoor {
         params: Value,
     ) -> BoxFuture<'a, Result<Value, ErrorBody>> {
         Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(15), self.request(method, params))
+            tokio::time::timeout(REQUEST_LIMIT, self.request(method, params))
                 .await
                 .map_err(|_| unavailable("session door deadline exceeded"))?
         })
@@ -137,12 +157,13 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+pub(super) fn is_lower_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub(super) fn unhex(text: &str) -> Result<Vec<u8>, ErrorBody> {
-    if !text.len().is_multiple_of(2)
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !text.len().is_multiple_of(2) || !is_lower_hex(text) {
         return Err(error(
             RefusalCode::DigestMismatch,
             "invalid hex in marks stream",

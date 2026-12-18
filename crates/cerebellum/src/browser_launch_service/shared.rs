@@ -15,8 +15,6 @@ pub fn browser_launch_arguments(
     profile_directory: &Path,
     crash_dumps_directory: &Path,
 ) -> Vec<OsString> {
-    // Config-load probing uses this constructor too: wrappers may branch on
-    // flags, so a probe must preserve the production argument shape exactly.
     vec![
         OsString::from("--remote-debugging-pipe"),
         path_switch("--user-data-dir=", profile_directory),

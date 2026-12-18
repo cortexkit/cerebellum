@@ -165,7 +165,9 @@ fn peer_test(child: &str) -> String {
     format!("{}::{child}", test_name(module_path!()))
 }
 
-struct TestStore;
+struct TestStore {
+    abort_on_call: bool,
+}
 
 impl Store for TestStore {
     fn status(
@@ -183,11 +185,11 @@ impl Store for TestStore {
     }
 
     fn setup(&mut self, _: Token, _: std::time::Instant) -> Result<Setup, ErrorCode> {
-        panic!("the fixture only handles status requests")
+        panic!("the fixture does not handle setup requests")
     }
 
     fn choices(&mut self, _: Token, _: std::time::Instant) -> Result<Vec<ScopeChoice>, ErrorCode> {
-        panic!("the fixture only handles status requests")
+        panic!("the fixture does not handle choices requests")
     }
 
     fn call(
@@ -198,7 +200,11 @@ impl Store for TestStore {
         _: &serde_json::Value,
         _: std::time::Instant,
     ) -> Result<serde_json::Value, ErrorCode> {
-        panic!("the fixture only handles status requests")
+        if self.abort_on_call {
+            // End the fixture process without unwinding or writing a reply.
+            std::process::abort();
+        }
+        Ok(serde_json::json!({"items": [{"id": "fresh-helper"}]}))
     }
 
     fn proceed(&mut self, _: Token) -> Result<PermissionStatus, ErrorCode> {
@@ -229,7 +235,9 @@ fn serve_child(case: PeerCase, profile: HelperSandbox) {
                 // on the socket makes this observable to the parent after EOF.
                 marker.write_all(b"!").unwrap();
             }
-            TestStore
+            TestStore {
+                abort_on_call: false,
+            }
         },
         || match case {
             PeerCase::AdHocSelf => current_process_leaf_sha1(BOUND).ok(),
@@ -275,6 +283,32 @@ fn serve_child(case: PeerCase, profile: HelperSandbox) {
 #[ignore = "started by the ability launcher fixture"]
 fn peer_ok_child() {
     serve_child(PeerCase::Accept, HelperSandbox::Fda);
+}
+
+#[test]
+#[ignore = "started by the ability launcher fixture"]
+fn abort_on_call_child() {
+    serve_subprocess_failure_fixture(true);
+}
+
+#[test]
+#[ignore = "started by the ability launcher fixture"]
+fn healthy_call_child() {
+    serve_subprocess_failure_fixture(false);
+}
+
+fn serve_subprocess_failure_fixture(abort_on_call: bool) {
+    // This fixture serves synthetic replies only. It tests session replacement,
+    // not the production check that verifies the launching process's signature.
+    Server::new(
+        UnixTransport::new(open_helper_socket().unwrap()).unwrap(),
+        SystemClock,
+        CHILD_COMMIT.into(),
+        move || TestStore { abort_on_call },
+        || Some(()),
+        |_, ()| true,
+    )
+    .serve();
 }
 
 #[test]

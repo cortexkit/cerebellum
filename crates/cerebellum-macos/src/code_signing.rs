@@ -9,7 +9,7 @@
 //! platform-neutral caller, never here.
 //!
 //! Every call is an in-process Security.framework call, not a subprocess. The
-//! public entry points use a helper thread with an explicit wait bound: the
+//! timed entry points use a helper thread with an explicit wait bound: the
 //! framework reads the executable from disk to validate it, and a process
 //! whose image sits on a stalled network volume would otherwise hold the
 //! caller for as long as the volume stays stalled. When the bound passes, the
@@ -17,6 +17,7 @@
 //! is left to finish and discard its result on its own.
 
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -32,6 +33,8 @@ type SecRequirementRef = *const c_void;
 const SEC_CS_INTERNAL_INFORMATION: u32 = 1 << 0;
 /// `kSecCSSigningInformation`: adds the Team ID to the dictionary.
 const SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
+/// `kSecCSCheckAllArchitectures`: validate every slice instead of the native one.
+const SEC_CS_CHECK_ALL_ARCHITECTURES: u32 = 1 << 0;
 /// `kSecCodeSignatureAdhoc`: signed without a certificate, so the signature
 /// names the exact code (its cdhash) and no signer.
 const SEC_CODE_SIGNATURE_ADHOC: u32 = 0x0002;
@@ -68,6 +71,7 @@ extern "C" {
     static kSecCodeInfoTeamIdentifier: CfStringRef;
     static kSecCodeInfoFlags: CfStringRef;
     static kSecCodeInfoCertificates: CfStringRef;
+    static kSecCodeInfoMainExecutable: CfStringRef;
 
     fn SecStaticCodeCreateWithPath(path: CfTypeRef, flags: u32, code: *mut SecCodeRef) -> i32;
     fn SecStaticCodeCheckValidity(
@@ -129,6 +133,7 @@ extern "C" {
     fn CFDataGetBytePtr(data: CfTypeRef) -> *const u8;
     fn CFRelease(value: CfTypeRef);
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> CfTypeRef;
+    fn CFURLCopyFileSystemPath(url: CfTypeRef, style: CFURLPathStyle) -> CfStringRef;
 }
 
 extern "C" {
@@ -242,6 +247,17 @@ pub fn code_satisfies_requirement(
 ) -> Result<RequirementCheck, CodeSigningError> {
     let requirement = requirement.to_string();
     bounded(timeout, move || check_requirement(pid, &requirement))
+}
+
+/// Run the same running-code requirement check as [`code_satisfies_requirement`]
+/// without starting a helper thread. This blocks the calling thread: callers
+/// with a deadline must use their own bounded worker and retain its permit
+/// until this call finishes, even if they have stopped waiting for the result.
+pub fn code_satisfies_requirement_blocking(
+    pid: u32,
+    requirement: &str,
+) -> Result<RequirementCheck, CodeSigningError> {
+    check_requirement(pid, requirement)
 }
 
 /// Read the SHA-1 fingerprint of the calling process's signing certificate.
@@ -566,18 +582,68 @@ pub fn bundle_code_satisfies_requirement(
     let requirement = requirement.to_owned();
     bounded(timeout, move || {
         let code = static_code(&path)?;
-        let requirement = compiled_requirement(&requirement)?;
-        // SAFETY: both owned framework objects are live.
-        let status = unsafe { SecStaticCodeCheckValidity(code.get(), 0, requirement.get()) };
-        Ok(if status == 0 {
-            RequirementCheck::Satisfied
-        } else {
-            RequirementCheck::NotSatisfied(status)
-        })
+        static_requirement(&code, &requirement, 0)
     })
 }
 
-fn static_code(path: &std::path::Path) -> Result<Owned, CodeSigningError> {
+/// The result of applying a caller-supplied requirement to every slice on disk.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BundleCodeReading {
+    Satisfied { main_executable: PathBuf },
+    NotSatisfied(i32),
+}
+
+/// Run the same installed-code requirement check as
+/// [`bundle_code_satisfies_requirement`], but for all architectures. On success
+/// also report the main executable named by the checked code object. This
+/// blocks the calling thread: callers with a deadline must use their own
+/// bounded worker and retain its permit until this call really finishes.
+pub fn bundle_code_requirement_all_architectures(
+    path: &Path,
+    requirement: &str,
+) -> Result<BundleCodeReading, CodeSigningError> {
+    let code = static_code(path)?;
+    match static_requirement(&code, requirement, SEC_CS_CHECK_ALL_ARCHITECTURES)? {
+        RequirementCheck::Satisfied => Ok(BundleCodeReading::Satisfied {
+            main_executable: main_executable(&code)?,
+        }),
+        RequirementCheck::NotSatisfied(status) => Ok(BundleCodeReading::NotSatisfied(status)),
+    }
+}
+
+fn static_requirement(
+    code: &Owned,
+    requirement: &str,
+    flags: u32,
+) -> Result<RequirementCheck, CodeSigningError> {
+    let requirement = compiled_requirement(requirement)?;
+    // SAFETY: both owned framework objects are live.
+    let status = unsafe { SecStaticCodeCheckValidity(code.get(), flags, requirement.get()) };
+    Ok(if status == 0 {
+        RequirementCheck::Satisfied
+    } else {
+        RequirementCheck::NotSatisfied(status)
+    })
+}
+
+fn main_executable(code: &Owned) -> Result<PathBuf, CodeSigningError> {
+    let information = signing_information(code)?;
+    // SAFETY: the framework key identifies a CFURL borrowed from `information`.
+    let url = unsafe { CFDictionaryGetValue(information.get(), kSecCodeInfoMainExecutable) };
+    if url.is_null() {
+        return Err(CodeSigningError::SigningInformation(0));
+    }
+    // SAFETY: the URL is live; Copy returns one owned CFString reference.
+    let path =
+        Owned::adopt(unsafe { CFURLCopyFileSystemPath(url, CFURLPathStyle::CFURLPOSIXPathStyle) })
+            .ok_or(CodeSigningError::SigningInformation(0))?;
+    // SAFETY: `path` owns the CFString copied from the URL.
+    unsafe { string_value(path.get()) }
+        .map(PathBuf::from)
+        .ok_or(CodeSigningError::SigningInformation(0))
+}
+
+fn static_code(path: &Path) -> Result<Owned, CodeSigningError> {
     let text = CFString::from_str(path.to_str().ok_or(CodeSigningError::NoSuchCode(0))?);
     // Security takes a CFURL, so static code reads do not need Foundation.
     let url = CFURL::with_file_system_path(
@@ -668,6 +734,21 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn all_architectures_bundle_check_reports_the_main_executable_without_a_process() {
+        let bundle = Path::new("/System/Library/CoreServices/Finder.app");
+        assert_eq!(
+            bundle_code_requirement_all_architectures(bundle, "anchor apple"),
+            Ok(BundleCodeReading::Satisfied {
+                main_executable: bundle.join("Contents/MacOS/Finder"),
+            })
+        );
+        assert!(matches!(
+            bundle_code_requirement_all_architectures(bundle, crate::CHROME_PARENT_REQUIREMENT),
+            Ok(BundleCodeReading::NotSatisfied(_))
+        ));
     }
 
     /// The pid of the first running process whose executable path ends with

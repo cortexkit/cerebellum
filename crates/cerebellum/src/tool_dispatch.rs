@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser_choice::launch::{browser_launch_prerequisite, no_launch_service_refusal};
 
 #[cfg(test)]
 mod browser_lifecycle_tests;
@@ -931,6 +932,7 @@ pub(super) fn refused_before_dispatch(reply: &Frame) -> bool {
                     body["detail"]["reason"].as_str(),
                     Some(
                         "flow_carrier_not_admitted"
+                            | "run_parent_not_linked"
                             | "unattended_flow"
                             | "takeover_not_for_flows"
                             | "agent_run"
@@ -2458,8 +2460,11 @@ pub(super) async fn handle_browser_control(
                 return json!({"outcome": "no_profile", "profile_disposition": "none"});
             }
             let Some(config) = planes.browser_config.as_ref() else {
-                return browser_launch_prerequisite(planes.runtime_browser.as_ref())
-                    .unwrap_or_else(|| json!({"outcome":"internal_failure"}));
+                return browser_launch_prerequisite(
+                    &planes.browser_choice,
+                    planes.runtime_browser.as_ref(),
+                )
+                .unwrap_or_else(|| json!({"outcome":"internal_failure"}));
             };
             let browser_session_id = match planes.sessions.acquire_launch_slot_for_profile(
                 &accepted.identity.conversation_key,
@@ -2475,75 +2480,74 @@ pub(super) async fn handle_browser_control(
                 browser_session::LaunchSlot::Acquired { browser_session_id } => browser_session_id,
                 browser_session::LaunchSlot::Refused(refusal) => return refusal,
             };
-            let launch = if let Some(refusal) =
-                browser_launch_prerequisite(planes.runtime_browser.as_ref())
+            let _slot = planes
+                .sessions
+                .guard_launch_attempt(&accepted.identity.conversation_key, &browser_session_id);
+            if let Some(refusal) =
+                browser_launch_prerequisite(&planes.browser_choice, planes.runtime_browser.as_ref())
             {
-                Err(refusal)
-            } else if let Some(service) = planes.launch_service.clone() {
-                let accepted = accepted.clone();
-                let id = browser_session_id.clone();
-                let invocation = crate::grant_enforcement::current_invocation();
-                match tokio::task::spawn_blocking(move || {
-                    // The launcher can start after waiting in the blocking
-                    // pool. Check the invocation at the point it can launch.
-                    if invocation.is_some_and(|guard| guard.check().is_err()) {
-                        return Err(json!({"outcome":"launch_cancelled"}));
-                    }
-                    let holder = accepted
-                        .flow_id
-                        .as_ref()
-                        .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
-                            cortexkit_resource_busy::Holder::flow(flow_id.clone())
-                        });
-                    profile_custody::with_lease_holder(holder, || service.launch(&accepted, &id))
-                })
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(json!({"outcome": "internal_failure"})),
-                }
-            } else if config.executable_path.is_none() {
-                Err(json!({"outcome": "executable_missing"}))
-            } else if let Some(path) = config
-                .executable_path
-                .as_ref()
-                .filter(|path| !path.is_file())
-            {
-                Err(json!({"outcome": "executable_missing", "expected_path": path}))
-            } else {
-                // No launcher exists, and the configuration is correct -- the
-                // executable is present and is a file. Every other arm of this
-                // chain names something the operator got wrong; this one is
-                // reached BECAUSE they got it right, so blaming profile storage
-                // sent them to check a disk that was never involved. The build
-                // simply has no launcher wired for this platform.
-                Err(json!({
-                    "outcome": "browser_launch_unsupported",
-                    "reason": "this build has no browser launcher for this platform",
-                    "platform": std::env::consts::OS,
-                }))
-            };
-            match launch {
-                Ok(browser) => {
-                    publish_browser_launch(
-                        planes,
-                        &accepted.identity,
-                        config,
-                        &browser_session_id,
-                        browser,
-                    )
-                    .await
-                }
-                Err(outcome) => {
-                    planes
-                        .sessions
-                        .abandon_launch_slot(&accepted.identity.conversation_key);
-                    outcome
-                }
+                return refusal;
             }
+            let Some(service) = planes.launch_service.clone() else {
+                return no_launch_service_refusal(&planes.browser_choice, config);
+            };
+            start_browser_launch(planes, accepted, config, &browser_session_id, service)
+                .await
+                .unwrap_or_else(|_| json!({"outcome":"internal_failure"}))
         }
         _ => json!({"outcome": "internal_failure"}),
     }
+}
+
+fn start_browser_launch(
+    planes: &Planes,
+    accepted: &AcceptedBindFacts,
+    config: &BrowserConfig,
+    session_id: &str,
+    service: Arc<dyn browser_session::BrowserSessionLauncher>,
+) -> tokio::task::JoinHandle<Value> {
+    let invocation = crate::grant_enforcement::current_invocation();
+    let identity = accepted.identity.clone();
+    let accepted = accepted.clone();
+    let config = config.clone();
+    let worker_config = config.clone();
+    let id = session_id.to_owned();
+    let session_id = id.clone();
+    let planes = planes.clone();
+    let launch = tokio::task::spawn_blocking(move || {
+        let holder = accepted
+            .flow_id
+            .as_ref()
+            .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
+                cortexkit_resource_busy::Holder::flow(flow_id.clone())
+            });
+        profile_custody::with_lease_holder(holder, || {
+            service.launch_cancellable(&accepted, &id, &|| {
+                invocation
+                    .as_ref()
+                    .is_some_and(|guard| guard.check().is_err())
+            })
+        })
+        .map(|browser| browser_session::PendingBrowser::new(browser, &worker_config))
+    });
+    // Dropping the caller releases its provisional slot, not responsibility
+    // for the process the blocking launcher may still return.
+    tokio::spawn(async move {
+        match launch
+            .await
+            .unwrap_or_else(|_| Err(json!({"outcome":"internal_failure"})))
+        {
+            Ok(browser) => {
+                publish_browser_launch(&planes, &identity, &config, &session_id, browser).await
+            }
+            Err(outcome) => {
+                planes
+                    .sessions
+                    .abandon_launch_attempt(&identity.conversation_key, &session_id);
+                outcome
+            }
+        }
+    })
 }
 
 async fn publish_browser_launch(
@@ -2551,44 +2555,22 @@ async fn publish_browser_launch(
     identity: &cerebellum_core::identity::RouteIdentity,
     config: &BrowserConfig,
     session_id: &str,
-    browser: browser_session::LaunchedBrowser,
+    mut browser: browser_session::PendingBrowser,
 ) -> Value {
-    let browser_session::LaunchedBrowser {
-        process,
-        cleanup,
-        executable_identity_checkpoints,
-    } = browser;
+    let executable_identity_checkpoints = browser.executable_identity_checkpoints;
     let key = &identity.conversation_key;
     let clock = planes.lease_clock.as_ref();
     let established = planes
         .browser
         .publish_session_context(identity.clone(), session_id, || {
-            planes.sessions.try_establish_ready(
-                key,
-                identity.profile_disposition,
-                config,
-                clock,
-                process,
-                cleanup,
-            )
+            browser.establish(&planes.sessions, identity, session_id, config, clock)
         })
         .await;
     let (id, lease, cancelled) = match established {
         Ok(ready) => ready,
-        Err(browser) => {
-            #[cfg(all(windows, windows_agent_browser_reviewed))]
-            let refusal = tokio::task::spawn_blocking(move || {
-                crate::browser_launch_service::reap_unpublished(browser)
-            })
-            .await
-            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}));
-            #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
-            let refusal = {
-                drop(browser);
-                json!({"outcome": "internal_failure"})
-            };
-            planes.sessions.abandon_launch_slot(key);
-            planes.browser.end_session_context(key, session_id).await;
+        Err(()) => {
+            let refusal = browser.reap().await;
+            planes.sessions.abandon_launch_attempt(key, session_id);
             return refusal;
         }
     };
@@ -2612,29 +2594,6 @@ async fn publish_browser_launch(
     })
 }
 
-/// Report the configured executable's state only on the path that starts a
-/// browser process. Attached sessions and the Chrome extension do not use it.
-fn browser_launch_prerequisite(surface: Option<&BrowserSurface>) -> Option<Value> {
-    match surface? {
-        BrowserSurface::NotConfigured => Some(json!({
-            "outcome":"executable_missing",
-            "reason":"Configure browser.executable_path and browser.expected_identity in Cerebellum's settings, then restart the module.",
-        })),
-        BrowserSurface::Refused(error) => Some(json!({
-            "outcome":"identity_unverifiable", "reason_code":error.reason.reason_code(),
-            "reason":"Correct the browser executable and its expected identity in Cerebellum's settings, then restart the module.",
-        })),
-        BrowserSurface::Available(config) => match config.executable_path.as_deref() {
-            Some(path) if path.is_file() => None,
-            Some(path) => Some(json!({
-                "outcome":"executable_missing", "expected_path":path,
-                "reason":"Make the configured browser executable available or correct browser.executable_path in Cerebellum's settings.",
-            })),
-            None => browser_launch_prerequisite(Some(&BrowserSurface::NotConfigured)),
-        },
-    }
-}
-
 pub(super) fn flow_consent_refusal(reason: &str) -> Value {
     json!({"outcome": "consent_unavailable", "detail": {"reason": reason},
         "remedy": "an unattended flow cannot ask a person; configure its owner's standing grants"})
@@ -2646,18 +2605,26 @@ pub(super) fn agent_run_consent_refusal() -> Value {
 }
 
 /// A scope stamp carrying `flow_id` marks a flow (see `AcceptedBindFacts::flow_id`).
-/// Only a route that passes `flow_carrier_admitted` may act for it; every other
-/// route carrying such a stamp is refused before capability dispatch.
+/// The carrier must have been admitted at bind, and a tool call may not start
+/// on a stamp with a pending, ended or inconsistent parent link.
 pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
-    facts
-        .scope
-        .as_ref()
-        .filter(|stamp| stamp.attributes.flow_id.is_some() && facts.flow_id.is_none())
-        .map(|_| {
-            json!({
-                "outcome": "consent_unavailable",
-                "detail": {"reason": "flow_carrier_not_admitted"},
-                "remedy": "open the flow route through authorized reserved:basal",
-            })
-        })
+    let stamp = facts.scope.as_ref()?;
+    let (reason, remedy) = if stamp.attributes.flow_id.is_some() && facts.flow_id.is_none() {
+        (
+            "flow_carrier_not_admitted",
+            "open the flow route through authorized reserved:basal",
+        )
+    } else if facts.surface == RouteSurface::Tools
+        && cerebellum_core::identity::flow_parent_not_admitted(stamp)
+    {
+        let refusal = crate::codemode::ParentRefusal::NotLinked;
+        (refusal.code(), refusal.message())
+    } else {
+        return None;
+    };
+    Some(json!({
+        "outcome": "consent_unavailable",
+        "detail": {"reason": reason},
+        "remedy": remedy,
+    }))
 }

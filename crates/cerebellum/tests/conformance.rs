@@ -988,6 +988,7 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
             "browser.rebind_profile_root",
             "browser.capture_login",
             "browser.clear_launch_recovery",
+            "browser.detect",
             "browser.revoke_access",
             "browser.revoke_grant",
             "grants.list",
@@ -1260,7 +1261,7 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
 
     // The catalog is static. A bind also requires the service to have
     // accepted the managed settings, without starting Chrome.
-    managed_settings::record_phase("binding the browser route with a configured browser");
+    managed_settings::record_phase("binding the browser route with Automatic selected");
     let _route = open_live_route(&mut client).await;
 
     // Close the client before the daemon and module guards are dropped so the
@@ -1385,23 +1386,11 @@ async fn start_live_daemon_with_browser(
     if browser {
         let config_dir = config_home.join("cortexkit");
         fs::create_dir_all(&config_dir).expect("create isolated module config directory");
-        // A missing executable provides a configured settings fixture without
-        // depending on the machine having a browser installed.
-        #[cfg(windows)]
-        let missing_browser = directory.join("nonexistent").join("Test Browser.exe");
-        #[cfg(not(windows))]
-        let missing_browser = Path::new("/nonexistent/Test Browser");
-        let expected_identity = if cfg!(all(windows, windows_agent_browser_reviewed)) {
-            json!({"windows_publisher": "Google LLC"})
-        } else {
-            json!("test.browser")
-        };
         fs::write(
             config_dir.join("cerebellum.jsonc"),
             serde_json::to_vec(&json!({
                 "browser": {
-                    "executable_path": missing_browser,
-                    "expected_identity": expected_identity,
+                    "mode": "automatic",
                     "launch_handshake_deadline_ms": 10_000,
                     "termination_grace_period_ms": 5_000,
                     "browser_idle_timeout_ms": 60_000,

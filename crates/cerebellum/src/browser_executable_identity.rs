@@ -1,7 +1,5 @@
 //! Platform dispatch for claims about a configured browser executable.
 
-#[cfg(target_os = "linux")]
-use std::ffi::OsString;
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::{
@@ -16,59 +14,6 @@ use std::{
 use serde_json::{json, Value};
 
 use crate::browser_launch::{PreSpawnIdentityVerification, VerifiedExecutableIdentity};
-
-#[cfg(target_os = "linux")]
-use crate::browser_launch::{LinuxDryRunObservation, LinuxProcessLauncher};
-
-#[cfg(target_os = "linux")]
-pub(crate) fn probe_configured_executable(
-    launcher: &mut LinuxProcessLauncher,
-    path: &Path,
-    arguments: &[OsString],
-    environment: &[(OsString, OsString)],
-    expected: &str,
-) -> Result<LinuxDryRunObservation, Value> {
-    launcher
-        .probe_configured_executable(path, arguments, environment, expected)
-        .map_err(|error| {
-            json!({
-                "outcome": "identity_unverifiable",
-                "reason": format!("{error:?}"),
-            })
-        })
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn validate_configured_executable_at_load(
-    launcher: &mut LinuxProcessLauncher,
-    path: &Path,
-    arguments: &[OsString],
-    environment: &[(OsString, OsString)],
-    expected: &str,
-) -> Result<std::path::PathBuf, Value> {
-    let expected = expected.to_ascii_lowercase();
-    let observation =
-        probe_configured_executable(launcher, path, arguments, environment, &expected)?;
-    let Some(final_image) = observation.next_exec.as_ref() else {
-        if observation.observed.image_sha256 == expected {
-            return Ok(observation.observed.resolved_path);
-        }
-        return Err(json!({
-            "outcome": "executable_identity_mismatch",
-            "claim_kind": "image_digest",
-            "expected_identity": expected,
-            "final_image_path": observation.observed.resolved_path,
-            "final_image_sha256": observation.observed.image_sha256,
-        }));
-    };
-    Err(json!({
-        "outcome": "executable_identity_mismatch",
-        "claim_kind": "image_digest",
-        "expected_identity": expected,
-        "final_image_path": final_image.resolved_path,
-        "final_image_sha256": final_image.image_sha256,
-    }))
-}
 
 pub fn verify_configured_executable(
     path: &Path,
@@ -118,7 +63,64 @@ fn verify_code_signed_executable(
     // number of reads is the file's slice count, so a per-read budget would let
     // a universal binary multiply it by four.
     let deadline = Instant::now() + VERIFIER_DEADLINE;
-    let whole_file = read_signing_details(verifier, path, None, deadline)?;
+    let verified = collect_signing_identity(|architecture| {
+        let mut command = signing_command(verifier, path, architecture);
+        verifier_output(deadline, move || command.spawn()).map(|bytes| signing_details(&bytes))
+    })?;
+    if !verified.matches_configured(expected) {
+        return Err(json!({
+            "outcome": "executable_identity_mismatch",
+            "claim_kind": verified.claim_kind(),
+            "expected_identity": expected,
+            "observed_identity": verified.display_identity(),
+        }));
+    }
+    Ok(verified)
+}
+
+/// Read slice hashes for installed code on the resolver's bounded worker.
+/// The caller checks the bundle's signature; display output is not a verdict.
+/// Spawn can stall, so keep it on this worker rather than freeing the reader
+/// slot while a separate thread is still trying to start the helper.
+#[cfg(target_os = "macos")]
+pub(crate) fn installed_slice_identity(
+    path: &Path,
+    budget: crate::browser_choice::resolution::ResolutionBudget,
+) -> Result<VerifiedExecutableIdentity, Value> {
+    installed_slices(budget, Instant::now, |architecture, deadline| {
+        let mut command = signing_command(Path::new("/usr/bin/codesign"), path, architecture);
+        run_verifier_child(deadline, || command.spawn())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn installed_slices(
+    budget: crate::browser_choice::resolution::ResolutionBudget,
+    mut now: impl FnMut() -> Instant,
+    mut read: impl FnMut(Option<&str>, Instant) -> Result<Vec<u8>, Value>,
+) -> Result<VerifiedExecutableIdentity, Value> {
+    let start = now();
+    let deadline = start
+        + budget
+            .remaining_at(start, VERIFIER_DEADLINE)
+            .ok_or_else(|| identity_unverifiable("verifier_timed_out"))?;
+    collect_signing_identity(|architecture| {
+        if now() >= deadline {
+            return Err(identity_unverifiable("verifier_timed_out"));
+        }
+        let bytes = read(architecture, deadline);
+        if now() >= deadline {
+            return Err(identity_unverifiable("verifier_timed_out"));
+        }
+        installed_signing_details(&bytes?, architecture.is_some())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn collect_signing_identity(
+    mut read: impl FnMut(Option<&str>) -> Result<SigningDetails, Value>,
+) -> Result<VerifiedExecutableIdentity, Value> {
+    let whole_file = read(None)?;
     let Some(architectures) = whole_file
         .format
         .as_deref()
@@ -133,7 +135,7 @@ fn verify_code_signed_executable(
     let mut signing_identifier: Option<String> = None;
     let mut slice_code_hashes = BTreeSet::new();
     for architecture in &architectures {
-        let slice = read_signing_details(verifier, path, Some(architecture), deadline)?;
+        let slice = read(Some(architecture))?;
         let (Some(identifier), Some(code_hash)) = (slice.identifier, slice.code_hash) else {
             return Err(identity_unverifiable("verifier_failed"));
         };
@@ -161,19 +163,10 @@ fn verify_code_signed_executable(
         return Err(identity_unverifiable("verifier_failed"));
     };
 
-    let verified = VerifiedExecutableIdentity::CodeSignedFile {
+    Ok(VerifiedExecutableIdentity::CodeSignedFile {
         signing_identifier,
         slice_code_hashes,
-    };
-    if !verified.matches_configured(expected) {
-        return Err(json!({
-            "outcome": "executable_identity_mismatch",
-            "claim_kind": verified.claim_kind(),
-            "expected_identity": expected,
-            "observed_identity": verified.display_identity(),
-        }));
-    }
-    Ok(verified)
+    })
 }
 
 /// The signing facts one `codesign -d` read reported.
@@ -200,14 +193,8 @@ const VERIFIER_DEADLINE: Duration = Duration::from_secs(5);
 #[cfg(target_os = "macos")]
 const VERIFIER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Run the verifier once, for the whole file or for one architecture slice.
 #[cfg(target_os = "macos")]
-fn read_signing_details(
-    verifier: &Path,
-    path: &Path,
-    architecture: Option<&str>,
-    deadline: Instant,
-) -> Result<SigningDetails, Value> {
+fn signing_command(verifier: &Path, path: &Path, architecture: Option<&str>) -> Command {
     let mut command = Command::new(verifier);
     crate::launch_nonce::without_launch_nonce(&mut command);
     command.args(["-d", "--verbose=4"]);
@@ -218,8 +205,12 @@ fn read_signing_details(
         .arg(path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let output = verifier_output(deadline, move || command.spawn())?;
-    let details = String::from_utf8_lossy(&output);
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn signing_details(output: &[u8]) -> SigningDetails {
+    let details = String::from_utf8_lossy(output);
     let mut parsed = SigningDetails {
         identifier: None,
         format: None,
@@ -234,7 +225,29 @@ fn read_signing_details(
             parsed.code_hash = Some(value.to_ascii_lowercase());
         }
     }
-    Ok(parsed)
+    parsed
+}
+
+#[cfg(target_os = "macos")]
+fn installed_signing_details(output: &[u8], slice: bool) -> Result<SigningDetails, Value> {
+    let details = signing_details(output);
+    let format = details.format.as_deref().unwrap_or_default();
+    let format = format.strip_prefix("app bundle with ").unwrap_or(format);
+    let architectures = signed_slice_architectures(format)
+        .ok_or_else(|| identity_unverifiable("verifier_failed"))?;
+    let valid_format = (format.starts_with("Mach-O thin (") && architectures.len() == 1)
+        || (!slice
+            && format.starts_with("Mach-O universal (")
+            && architectures.len() > 1
+            && architectures.iter().collect::<BTreeSet<_>>().len() == architectures.len());
+    let valid_hash = details
+        .code_hash
+        .as_deref()
+        .is_some_and(|hash| hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if !valid_format || (slice && !valid_hash) {
+        return Err(identity_unverifiable("verifier_failed"));
+    }
+    Ok(details)
 }
 
 #[cfg(target_os = "macos")]
@@ -388,154 +401,6 @@ mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
     use crate::test_support::HANG_GUARD;
-
-    #[cfg(target_os = "linux")]
-    use std::ffi::OsString;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_config_probe_refuses_a_wrapper_pin_with_the_final_image_digest() {
-        use std::fs;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixStream;
-
-        let root = std::env::temp_dir().join(format!(
-            "cerebellum-linux-config-probe-{}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).expect("create probe fixture directory");
-        let wrapper = root.join("wrapper");
-        fs::write(&wrapper, "#!/bin/sh\nexec /bin/sleep 30\n").expect("write wrapper fixture");
-        let mut permissions = fs::metadata(&wrapper)
-            .expect("wrapper metadata")
-            .permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&wrapper, permissions).expect("make wrapper executable");
-        let wrapper_digest = sha256_file_for_test(&wrapper);
-        let (command_child, _command_parent) = UnixStream::pair().expect("command pair");
-        let (_response_parent, response_child) = UnixStream::pair().expect("response pair");
-        let mut launcher =
-            LinuxProcessLauncher::new(command_child.as_raw_fd(), response_child.as_raw_fd());
-
-        let refusal = validate_configured_executable_at_load(
-            &mut launcher,
-            &wrapper,
-            &[OsString::from("--remote-debugging-pipe")],
-            &[],
-            &wrapper_digest,
-        )
-        .expect_err("a wrapper digest must be refused");
-
-        assert_eq!(refusal["outcome"], "executable_identity_mismatch");
-        assert_eq!(
-            refusal["final_image_path"],
-            fs::canonicalize("/bin/sleep")
-                .expect("sleep path")
-                .to_string_lossy()
-                .as_ref()
-        );
-        assert_eq!(
-            refusal["final_image_sha256"],
-            sha256_file_for_test(Path::new("/bin/sleep"))
-        );
-        fs::remove_dir_all(root).expect("remove probe fixture directory");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_config_probe_accepts_a_pin_for_the_terminal_image_and_reaps_it() {
-        use std::fs;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixStream;
-
-        let root = std::env::temp_dir().join(format!(
-            "cerebellum-linux-config-probe-terminal-{}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).expect("create terminal probe directory");
-        let wrapper = root.join("terminal");
-        fs::write(&wrapper, "#!/bin/sh\nexec /bin/sleep 30\n").expect("write terminal wrapper");
-        let mut permissions = fs::metadata(&wrapper)
-            .expect("terminal metadata")
-            .permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&wrapper, permissions).expect("make terminal wrapper executable");
-        let (command_child, _command_parent) = UnixStream::pair().expect("command pair");
-        let (_response_parent, response_child) = UnixStream::pair().expect("response pair");
-        let mut launcher =
-            LinuxProcessLauncher::new(command_child.as_raw_fd(), response_child.as_raw_fd());
-        let expected = sha256_file_for_test(Path::new("/bin/sleep"));
-
-        let observation = probe_configured_executable(
-            &mut launcher,
-            &wrapper,
-            &[OsString::from("--remote-debugging-pipe")],
-            &[],
-            &expected,
-        )
-        .expect("terminal image probe");
-        assert_eq!(observation.next_exec, None);
-        assert_eq!(observation.observed.image_sha256, expected);
-        assert_eq!(
-            cerebellum_linux::process_start_time(observation.generation.pid),
-            cerebellum_linux::ProcessStartTime::NoSuchProcess
-        );
-        fs::remove_dir_all(root).expect("remove terminal probe directory");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_config_probe_deadline_reports_the_still_mismatching_image() {
-        let refusal = linux_fixture_probe_refusal("/bin/sleep", &[OsString::from("30")]);
-        assert_eq!(refusal["outcome"], "executable_identity_mismatch");
-        assert_eq!(
-            refusal["final_image_path"],
-            std::fs::canonicalize("/bin/sleep")
-                .unwrap()
-                .to_string_lossy()
-                .as_ref()
-        );
-        assert_eq!(
-            refusal["final_image_sha256"],
-            sha256_file_for_test(Path::new("/bin/sleep"))
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_config_probe_exit_before_a_match_has_a_distinct_reason() {
-        let refusal = linux_fixture_probe_refusal("/bin/true", &[]);
-        assert_eq!(refusal["outcome"], "identity_unverifiable");
-        assert_eq!(refusal["reason"], "ExitedBeforeFinalImage");
-    }
-
-    #[cfg(target_os = "linux")]
-    fn linux_fixture_probe_refusal(path: &str, arguments: &[OsString]) -> Value {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::UnixStream;
-
-        let (command_child, _command_parent) = UnixStream::pair().unwrap();
-        let (_response_parent, response_child) = UnixStream::pair().unwrap();
-        let mut launcher =
-            LinuxProcessLauncher::new(command_child.as_raw_fd(), response_child.as_raw_fd());
-        validate_configured_executable_at_load(
-            &mut launcher,
-            Path::new(path),
-            arguments,
-            &[],
-            &"0".repeat(64),
-        )
-        .expect_err("unmatched image must be refused")
-    }
-
-    #[cfg(target_os = "linux")]
-    fn sha256_file_for_test(path: &Path) -> String {
-        use sha2::{Digest, Sha256};
-        let bytes = std::fs::read(path).expect("read digest fixture");
-        format!("{:x}", Sha256::digest(bytes))
-    }
 
     #[cfg(target_os = "macos")]
     fn genuine_mismatch() -> Value {
@@ -903,6 +768,109 @@ fi
 
         assert_eq!(refusal["outcome"], "identity_unverifiable");
         assert_eq!(refusal["reason"], "verifier_failed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_slice_inventory_requires_complete_matching_architectures() {
+        use crate::browser_choice::resolution::ResolutionBudget;
+
+        const HASH_X86: &str = "11223344556677889900aabbccddeeff00112233";
+        const HASH_ARM: &str = "223344556677889900aabbccddeeff0011223344";
+        let start = Instant::now();
+        let inventory = |format: &str, observations: &[(&str, &str, &str)]| {
+            let mut reads = observations.iter();
+            installed_slices(
+                ResolutionBudget::until(start + Duration::from_secs(8)),
+                || start,
+                |requested, deadline| {
+                    assert_eq!(deadline, start + Duration::from_secs(5));
+                    if let Some(requested) = requested {
+                        let (arch, observed, hash) = reads.next().unwrap();
+                        assert_eq!(requested, *arch);
+                        Ok(format!("Format=Mach-O thin ({observed})\nIdentifier=com.google.Chrome\nCDHash={hash}\n").into_bytes())
+                    } else {
+                        Ok(format!("Format={format}\n").into_bytes())
+                    }
+                },
+            )
+        };
+        let universal = "Mach-O universal (x86_64 arm64)";
+        for (format, readings, hashes) in [
+            (
+                universal,
+                &[("x86_64", "x86_64", HASH_X86), ("arm64", "arm64", HASH_ARM)][..],
+                BTreeSet::from([HASH_X86.to_owned(), HASH_ARM.to_owned()]),
+            ),
+            (
+                "Mach-O thin (arm64)",
+                &[("arm64", "arm64", HASH_ARM)][..],
+                BTreeSet::from([HASH_ARM.to_owned()]),
+            ),
+        ] {
+            assert_eq!(
+                inventory(format, readings).unwrap(),
+                VerifiedExecutableIdentity::CodeSignedFile {
+                    signing_identifier: "com.google.Chrome".to_owned(),
+                    slice_code_hashes: hashes,
+                }
+            );
+        }
+        for (format, readings) in [
+            ("Mach-O universal (arm64)", &[][..]),
+            ("Mach-O universal (arm64 arm64)", &[][..]),
+            (universal, &[("x86_64", "arm64", HASH_ARM)][..]),
+            (
+                universal,
+                &[("x86_64", "x86_64", HASH_X86), ("arm64", "arm64", "")][..],
+            ),
+        ] {
+            assert_eq!(
+                inventory(format, readings).unwrap_err()["reason"],
+                "verifier_failed"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_slice_inventory_discards_a_late_slice_under_the_same_deadline() {
+        use crate::browser_choice::resolution::ResolutionBudget;
+        use std::cell::Cell;
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(100);
+        let now = Cell::new(start);
+        let mut calls = Vec::new();
+        let refusal = installed_slices(ResolutionBudget::until(deadline), || now.get(), |arch, limit| {
+            assert_eq!(limit, deadline);
+            calls.push(arch.map(str::to_owned));
+            if arch.is_some() {
+                now.set(deadline);
+                Ok(b"Format=Mach-O thin (x86_64)\nIdentifier=com.google.Chrome\nCDHash=11223344556677889900aabbccddeeff00112233\n".to_vec())
+            } else {
+                Ok(b"Format=Mach-O universal (x86_64 arm64)\n".to_vec())
+            }
+        }).unwrap_err();
+        assert_eq!(calls, [None, Some("x86_64".to_owned())]);
+        assert_eq!(refusal["reason"], "verifier_timed_out");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_slice_inventory_reads_a_native_executable_without_starting_it() {
+        use crate::browser_choice::resolution::ResolutionBudget;
+
+        let identity = installed_slice_identity(
+            Path::new("/bin/sleep"),
+            ResolutionBudget::until(Instant::now() + VERIFIER_DEADLINE),
+        )
+        .unwrap();
+        assert!(
+            matches!(identity, VerifiedExecutableIdentity::CodeSignedFile {
+            signing_identifier, slice_code_hashes,
+        } if signing_identifier == "com.apple.sleep" && !slice_code_hashes.is_empty())
+        );
     }
 
     #[cfg(target_os = "macos")]

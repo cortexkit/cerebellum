@@ -3,6 +3,16 @@ use std::fmt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+mod dpkg_status;
+#[cfg(test)]
+mod lookup_tests;
+mod rpm_reader;
+pub(super) use dpkg_status::read_dpkg_package_status_at;
+pub use dpkg_status::DpkgPackageStatus;
+use dpkg_status::{DpkgInventory, DpkgStatus};
+pub use rpm_reader::RpmChromeStableStatus;
+use rpm_reader::RpmQuery;
+
 const PKG_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const RPM_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const RPM_DIAGNOSTIC_LIMIT: usize = 4096;
@@ -30,6 +40,22 @@ pub struct PackageReading {
     pub observed_checksum: String,
 }
 
+/// Package inventories to consult for a system helper.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum PackageSource {
+    DpkgOnly,
+    #[default]
+    DpkgOrRpm,
+}
+
+enum PackageLookup {
+    Process,
+    Launch {
+        source: PackageSource,
+        deadline: Option<Instant>,
+    },
+}
+
 impl Database {
     pub(super) fn subject(
         &mut self,
@@ -39,7 +65,7 @@ impl Database {
         exe: &mut File,
         digest: impl Fn(&mut File, ImageKey, Algorithm) -> Result<String, Refusal>,
     ) -> Result<Option<String>, Refusal> {
-        self.package_reading_at(host, target, path, exe, digest, false)?
+        self.package_reading_at(host, target, path, exe, digest, PackageLookup::Process)?
             .map(|reading| {
                 if reading.expected_checksum == reading.observed_checksum {
                     Ok(reading.subject)
@@ -72,7 +98,26 @@ impl Database {
         file: &mut File,
         digest: impl Fn(&mut File, ImageKey, Algorithm) -> Result<String, Refusal>,
     ) -> Result<Option<PackageReading>, Refusal> {
-        self.package_reading_at(host, host, path, file, digest, true)
+        self.launch_package_reading_with(host, path, file, digest, PackageSource::default(), None)
+    }
+
+    pub(super) fn launch_package_reading_with(
+        &mut self,
+        host: &File,
+        path: &Path,
+        file: &mut File,
+        digest: impl Fn(&mut File, ImageKey, Algorithm) -> Result<String, Refusal>,
+        source: PackageSource,
+        deadline: Option<Instant>,
+    ) -> Result<Option<PackageReading>, Refusal> {
+        self.package_reading_at(
+            host,
+            host,
+            path,
+            file,
+            digest,
+            PackageLookup::Launch { source, deadline },
+        )
     }
 
     fn package_reading_at(
@@ -82,7 +127,7 @@ impl Database {
         path: &Path,
         exe: &mut File,
         digest: impl Fn(&mut File, ImageKey, Algorithm) -> Result<String, Refusal>,
-        for_launch: bool,
+        lookup: PackageLookup,
     ) -> Result<Option<PackageReading>, Refusal> {
         let candidates = candidates(path);
         let image = exe.metadata().map_err(|_| AppIdentityUnproven)?;
@@ -95,30 +140,32 @@ impl Database {
                 observed_checksum: digest(exe, key, Algorithm::Md5)?,
             }));
         }
+        if matches!(
+            lookup,
+            PackageLookup::Launch {
+                source: PackageSource::DpkgOnly,
+                ..
+            }
+        ) {
+            return Ok(None);
+        }
         let Some(db) = rpm_database(host)? else {
             // A readable dpkg inventory can establish that the path is
             // unowned. An optional rpm executable does not make a dpkg host
             // an RPM host, even when that executable has no dpkg record.
-            if for_launch && self.dpkg.is_none() && optional_owned(host, Path::new(RPM))?.is_some()
+            if matches!(lookup, PackageLookup::Launch { .. })
+                && self.dpkg.is_none()
+                && optional_owned(host, Path::new(RPM))?.is_some()
             {
                 return Err(AppIdentityUnproven);
             }
             return Ok(None);
         };
-        let rpm_paths = self::candidates(Path::new(RPM));
-        let rpm_from_dpkg = self.dpkg_record(host, &rpm_paths)?;
-        if let Some(record) = &rpm_from_dpkg {
-            verify_rpm_install(host, record, &digest)?;
-        }
-        let deadline = Instant::now() + RPM_QUERY_LIMIT;
-        if rpm_from_dpkg.is_none() {
-            // On an RPM system, trust the protected rpm path enough to run
-            // it. Use its inventory only after checking the binary's own
-            // installed checksum against that inventory.
-            let record = rpm_records_for_paths(host, &db, &rpm_paths, deadline)?
-                .ok_or(AppIdentityUnproven)?;
-            verify_rpm_install(host, &record, &digest)?;
-        }
+        let caller_deadline = match lookup {
+            PackageLookup::Launch { deadline, .. } => deadline,
+            PackageLookup::Process => None,
+        };
+        let deadline = self.verify_rpm_reader(host, &db, &digest, caller_deadline)?;
         let Some(matched) = rpm_records_for_paths(host, &db, &candidates, deadline)? else {
             return Ok(None);
         };
@@ -135,31 +182,17 @@ impl Database {
         root: &File,
         candidates: &[PathBuf],
     ) -> Result<Option<PackageFile>, Refusal> {
-        let path = Path::new(DPKG);
-        let status_path = path.join("status");
-        let Some(status) = optional_owned(root, &status_path)? else {
-            // Absence of the database must not make unreadable/incomplete
-            // installation records look like an unowned executable.
-            if optional_owned(root, &path.join("info"))?.is_some() {
-                return Err(AppIdentityUnproven);
-            }
+        let Some(inventory) = DpkgInventory::open(root)? else {
             self.dpkg = None;
             return Ok(None);
         };
-        let status_stamp = image_key(&status.metadata().map_err(|_| AppIdentityUnproven)?);
-        let bytes = regular_read(&status)
-            .and_then(|file| read_limited(file, PKG_FILE_LIMIT))
-            .map_err(|_| AppIdentityUnproven)?;
+        let bytes = inventory.read_status()?;
         let status = DpkgStatus::read(&bytes)?;
-        let info = path.join("info");
-        let dir = walk(root, &info, true).map_err(|_| AppIdentityUnproven)?;
-        let meta = dir.metadata().map_err(|_| AppIdentityUnproven)?;
-        if !meta.is_dir() {
-            return Err(AppIdentityUnproven);
-        }
-        let stamp = image_key(&meta);
+        let info = Path::new(DPKG).join("info");
+        let stamp = inventory.info_stamp;
         if self.dpkg.as_ref().is_none_or(|index| index.stamp != stamp) {
-            self.dpkg = Some(DpkgIndex::read(&dir, stamp).map_err(|_| AppIdentityUnproven)?);
+            self.dpkg =
+                Some(DpkgIndex::read(&inventory.info, stamp).map_err(|_| AppIdentityUnproven)?);
         }
         let index = self.dpkg.as_ref().ok_or(AppIdentityUnproven)?;
         let mut found: Option<PackageFile> = None;
@@ -198,90 +231,8 @@ impl Database {
                 )?;
             }
         }
-        let current = walk(root, &info, true)
-            .and_then(|file| file.metadata())
-            .map_err(|_| AppIdentityUnproven)?;
-        let status_current = walk(root, &status_path, true)
-            .and_then(|file| file.metadata())
-            .map_err(|_| AppIdentityUnproven)?;
-        if image_key(&current) != stamp || image_key(&status_current) != status_stamp {
-            return Err(AppIdentityUnproven);
-        }
+        inventory.check_current(root)?;
         Ok(found)
-    }
-}
-
-struct DpkgStatus<'a>(HashMap<(&'a str, &'a str), &'a str>);
-
-impl<'a> DpkgStatus<'a> {
-    fn read(bytes: &'a [u8]) -> Result<Self, Refusal> {
-        let mut entries = HashMap::new();
-        let text = std::str::from_utf8(bytes).map_err(|_| AppIdentityUnproven)?;
-        if text.contains('\0') {
-            return Err(AppIdentityUnproven);
-        }
-        for stanza in text.split("\n\n").filter(|stanza| !stanza.is_empty()) {
-            let mut fields = HashMap::new();
-            let mut previous = None;
-            for line in stanza.lines() {
-                if line.starts_with([' ', '\t']) {
-                    if matches!(previous, None | Some("package" | "architecture" | "status")) {
-                        return Err(AppIdentityUnproven);
-                    }
-                    continue;
-                }
-                let (name, value) = line.split_once(':').ok_or(AppIdentityUnproven)?;
-                if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
-                    return Err(AppIdentityUnproven);
-                }
-                let name = name.to_ascii_lowercase();
-                previous = Some(match name.as_str() {
-                    "package" => "package",
-                    "architecture" => "architecture",
-                    "status" => "status",
-                    _ => "other",
-                });
-                if fields
-                    .insert(name, value.trim_start_matches([' ', '\t']))
-                    .is_some()
-                {
-                    return Err(AppIdentityUnproven);
-                }
-            }
-            let name = *fields
-                .get("package")
-                .filter(|name| package_name(name))
-                .ok_or(AppIdentityUnproven)?;
-            let arch = *fields
-                .get("architecture")
-                .filter(|arch| package_name(arch))
-                .ok_or(AppIdentityUnproven)?;
-            let status = *fields.get("status").ok_or(AppIdentityUnproven)?;
-            if entries.insert((name, arch), status).is_some() {
-                return Err(AppIdentityUnproven);
-            }
-        }
-        Ok(Self(entries))
-    }
-
-    fn require_installed(&self, package: &str) -> Result<(), Refusal> {
-        let is_installed =
-            |status: &str| matches!(status, "install ok installed" | "hold ok installed");
-        let installed = if let Some((name, arch)) = package.split_once(':') {
-            self.0
-                .get(&(name, arch))
-                .is_some_and(|status| is_installed(status))
-        } else {
-            let mut matches = self.0.iter().filter(|((name, _), _)| *name == package);
-            matches
-                .next()
-                .is_some_and(|(_, status)| is_installed(status))
-                && matches.next().is_none()
-        };
-        if !installed {
-            return Err(AppIdentityUnproven);
-        }
-        Ok(())
     }
 }
 
@@ -455,6 +406,8 @@ fn verify_rpm_install(
 }
 
 fn rpm_database(root: &File) -> Result<Option<PathBuf>, Refusal> {
+    #[cfg(test)]
+    lookup_tests::RPM_DATABASE_PROBES.set(lookup_tests::RPM_DATABASE_PROBES.get() + 1);
     let mut selected = None;
     for path in RPM_DBS.map(PathBuf::from) {
         let Some(directory) = optional_owned(root, &path)? else {
@@ -576,13 +529,12 @@ impl fmt::Display for RpmQueryFailure {
             }
             Self::DatabaseDirectoryReplaced(path) => write!(
                 f,
-                "rpm exited 0 with empty stderr, but database directory {} changed device/inode",
+                "rpm completed, but database directory {} changed device/inode",
                 path.display()
             ),
-            Self::SnapshotChanged(change) => write!(
-                f,
-                "rpm exited 0 with empty stderr, but database snapshot changed: {change}"
-            ),
+            Self::SnapshotChanged(change) => {
+                write!(f, "rpm completed, but database snapshot changed: {change}")
+            }
             Self::Exited { status, stderr } | Self::Stderr { status, stderr } => write!(
                 f,
                 "rpm {status}; stderr: {:?}",
@@ -728,8 +680,8 @@ fn rpm_records_for_paths(
         {
             continue;
         }
-        if let Some(output) =
-            query_rpm(root, db, path, deadline).map_err(|_| AppIdentityUnproven)?
+        if let Some(output) = query_rpm(root, db, RpmQuery::FileOwner(path), deadline)
+            .map_err(|_| AppIdentityUnproven)?
         {
             let record = rpm_record(&output, paths)
                 .map_err(RpmOutputFailure::refusal)?
@@ -740,12 +692,25 @@ fn rpm_records_for_paths(
     Ok(found)
 }
 
+fn rpm_deadline(now: Instant, caller_deadline: Option<Instant>) -> Instant {
+    let limit = now + RPM_QUERY_LIMIT;
+    caller_deadline.map_or(limit, |deadline| deadline.min(limit))
+}
+
+fn check_rpm_time(deadline: Instant) -> Result<(), RpmQueryFailure> {
+    if Instant::now() >= deadline {
+        return Err(RpmQueryFailure::Deadline { stderr: Vec::new() });
+    }
+    Ok(())
+}
+
 fn query_rpm(
     root: &File,
     db: &Path,
-    path: &Path,
+    query: RpmQuery<'_>,
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>, RpmQueryFailure> {
+    check_rpm_time(deadline)?;
     let rpm = Path::new(RPM);
     let image = protected_rpm_path(root, "verify rpm executable path ownership", rpm)?;
     let metadata = image
@@ -759,8 +724,7 @@ fn query_rpm(
             mode: metadata.mode(),
         });
     }
-    // No user macro, plugin, or HOME configuration. -qf confines the digest
-    // query to packages owning this path instead of dumping the system DB.
+    // No user macro, plugin, or HOME configuration.
     let rc = Path::new("/usr/lib/rpm/rpmrc");
     let macros = Path::new("/usr/lib/rpm/macros");
     for config in [rc, macros] {
@@ -790,7 +754,9 @@ fn query_rpm(
     }) {
         return Err(RpmQueryFailure::NoDatabaseFile(db.to_owned()));
     }
-    let mut child = Command::new(RPM)
+    check_rpm_time(deadline)?;
+    let mut command = Command::new(RPM);
+    command
         .env_clear()
         .env("LC_ALL", "C")
         .args(["--rcfile"])
@@ -798,19 +764,15 @@ fn query_rpm(
         .args(["--macros"])
         .arg(macros)
         .args(["--noplugins", "--dbpath"])
-        .arg(db)
-        .args([
-            "--qf",
-            "%{NAME}\\t%{FILEDIGESTALGO}\\n[%{FILENAMES:shescape}\\t%{FILEDIGESTS}\\n]",
-        ])
-        .arg("-qf")
-        .arg(path)
+        .arg(db);
+    query.arguments(&mut command);
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(rpm_io("spawn rpm", rpm))?;
-    let output = match collect_rpm(&mut child, path, deadline) {
+    let output = match collect_rpm(&mut child, query, deadline) {
         Ok(output) => output,
         Err(failure) => {
             let _ = child.kill();
@@ -846,7 +808,7 @@ fn query_rpm(
 
 fn collect_rpm(
     child: &mut Child,
-    path: &Path,
+    query: RpmQuery<'_>,
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>, RpmQueryFailure> {
     let rpm = Path::new(RPM);
@@ -914,10 +876,7 @@ fn collect_rpm(
                 .map_err(rpm_io("wait for rpm exit status", rpm))?
             {
                 if !status.success() {
-                    if status.code() == Some(1)
-                        && diagnostics.is_empty()
-                        && rpm_reports_unowned(&output, path)
-                    {
+                    if query.confirms_absence(status.code(), &output, &diagnostics) {
                         return Ok(None);
                     }
                     return Err(RpmQueryFailure::Exited {
@@ -1071,6 +1030,26 @@ fn rpm_path(input: &mut &[u8]) -> Result<Vec<u8>, Refusal> {
 mod tests {
     use super::*;
     use crate::identity::tests::{checked, require_hosted_runner, Scratch};
+
+    #[test]
+    fn rpm_budget_uses_the_earlier_deadline() {
+        let now = Instant::now();
+        let earlier = now + Duration::from_millis(50);
+        let later = now + Duration::from_secs(30);
+        assert_eq!(rpm_deadline(now, Some(earlier)), earlier);
+        assert_eq!(rpm_deadline(now, Some(later)), now + Duration::from_secs(2));
+        assert_eq!(rpm_deadline(now, None), now + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn expired_budget_stops_rpm_before_inspecting_paths() {
+        let scratch = Scratch::new();
+        let root = open_path(&scratch.0).unwrap();
+        assert!(matches!(
+            query_rpm(&root, Path::new("/no-db"), RpmQuery::FileOwner(Path::new("/no-image")), Instant::now()),
+            Err(RpmQueryFailure::Deadline { stderr }) if stderr.is_empty()
+        ));
+    }
 
     #[test]
     fn usr_merge_candidates_are_exact_and_bidirectional() {
@@ -1353,7 +1332,13 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            match collect_rpm(&mut child, path, Instant::now() + RPM_QUERY_LIMIT).unwrap_err() {
+            match collect_rpm(
+                &mut child,
+                RpmQuery::FileOwner(path),
+                Instant::now() + RPM_QUERY_LIMIT,
+            )
+            .unwrap_err()
+            {
                 RpmQueryFailure::Exited { status, stderr } if code != 0 => {
                     assert_eq!(status.code(), Some(code));
                     assert_eq!(stderr, b"db error");
@@ -1480,7 +1465,7 @@ mod tests {
         let root = open_path(Path::new("/")).unwrap();
         let path = Path::new("/mnt/ck-fixture/proof");
         let system_db = Path::new("/mnt/rpmdb");
-        let output = query_rpm(&root, system_db, path, Instant::now() + RPM_QUERY_LIMIT).unwrap_or_else(|cause| {
+        let output = query_rpm(&root, system_db, RpmQuery::FileOwner(path), Instant::now() + RPM_QUERY_LIMIT).unwrap_or_else(|cause| {
             let files: Vec<_> = fs::read_dir(&db).unwrap().filter_map(Result::ok).map(|entry| entry.file_name()).collect();
             panic!("querying the private RPM fixture database mounted at /mnt (uid {}): {cause}; database entries after query: {files:?}", crate::bridge::read_effective_uid());
         }).expect("rpm -qf must find the registered file");
@@ -1499,7 +1484,7 @@ mod tests {
         assert!(query_rpm(
             &root,
             system_db,
-            Path::new("/mnt/ck-fixture/unowned"),
+            RpmQuery::FileOwner(Path::new("/mnt/ck-fixture/unowned")),
             Instant::now() + RPM_QUERY_LIMIT
         )
         .unwrap()
@@ -1508,10 +1493,18 @@ mod tests {
             query_rpm(
                 &root,
                 system_db,
-                Path::new("/mnt/ck-fixture/missing"),
+                RpmQuery::FileOwner(Path::new("/mnt/ck-fixture/missing")),
                 Instant::now() + RPM_QUERY_LIMIT
             ),
             Err(RpmQueryFailure::Exited { .. })
         ));
+        assert!(query_rpm(
+            &root,
+            system_db,
+            RpmQuery::ChromeStableStatus,
+            Instant::now() + RPM_QUERY_LIMIT,
+        )
+        .expect("rpm must confirm the stable package is absent from the private inventory")
+        .is_none());
     }
 }

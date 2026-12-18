@@ -1,6 +1,8 @@
 //! Flow admission and consent over real daemon routes to the supervised binary.
 #![cfg(unix)]
 
+#[path = "support/basal_flow_scope.rs"]
+mod basal_flow_scope;
 #[path = "support/flow_revoke_bus.rs"]
 mod flow_revoke_bus;
 #[path = "it/support/hang_guard.rs"]
@@ -287,17 +289,7 @@ impl Owner {
         Self { writer, answers }
     }
 
-    async fn sync(&mut self, carrier: &str) {
-        let record = ScopeRecord::new("flow-live", 1, ScopeKind::Head)
-            .with_carriers(vec![
-                ScopeCarrier::new(reserved(carrier)).with_targets(Some(vec!["cerebellum".into()]))
-            ])
-            .with_attributes(
-                ScopeAttributes::new()
-                    .with_agent_id(Some(AGENT.into()))
-                    .with_delegates(true)
-                    .with_flow_id(Some("flow-live-1".into())),
-            );
+    async fn sync(&mut self, record: ScopeRecord) {
         let frame = Frame::build(
             FrameType::Request,
             cerebellum::control_flags(),
@@ -351,8 +343,9 @@ struct Fixture {
     daemon: tokio::task::JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>,
     connection: subc_transport::ConnectionInfo,
     nonce: String,
+    scope: ScopeSelector,
     _owner: Owner,
-    _carrier: Owner,
+    _carrier: Option<Owner>,
     _bus: Option<(Owner, flow_revoke_bus::EmptyRevokes)>,
 }
 
@@ -364,19 +357,39 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn start(directory: PathBuf, carrier: &str, standing: bool) -> Self {
+        let record = ScopeRecord::new("flow-live", 1, ScopeKind::Head)
+            .with_carriers(vec![
+                ScopeCarrier::new(reserved(carrier)).with_targets(Some(vec!["cerebellum".into()]))
+            ])
+            .with_attributes(
+                ScopeAttributes::new()
+                    .with_agent_id(Some(AGENT.into()))
+                    .with_delegates(true)
+                    .with_flow_id(Some("flow-live-1".into())),
+            );
+        Self::start_with_scope(directory, OWNER, carrier, standing, record, false).await
+    }
+
+    async fn start_with_scope(
+        directory: PathBuf,
+        scope_owner: &str,
+        carrier: &str,
+        standing: bool,
+        record: ScopeRecord,
+        narrow_flow_authority: bool,
+    ) -> Self {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let module_env = support::fenced_module_env(&directory);
         let data = fenced_subc_env_dir(&directory, "XDG_DATA_HOME");
         let config = fenced_subc_env_dir(&directory, "XDG_CONFIG_HOME");
         let run = data.join("cortexkit/run");
-        let browser_marker = directory.join("browser-launched");
-        // An invalid executable is intentional: even the standing-grant control
-        // must never start the operator's Chrome or open a real browser profile.
+        // The standing grant reaches the launch check. Off keeps this fixture
+        // independent of whether the machine running it has Chrome installed.
         fs::create_dir_all(config.join("cortexkit")).unwrap();
         fs::write(
             config.join("cortexkit/cerebellum.jsonc"),
             serde_json::to_vec(&json!({"browser": {
-                "executable_path": browser_marker, "expected_identity":"test.browser",
+                "mode":"off",
                 "launch_handshake_deadline_ms":1000, "termination_grace_period_ms":200,
                 "browser_idle_timeout_ms":60000, "browser_exit_observation_deadline_ms":1000,
                 "navigation_settle_deadline_ms":1000
@@ -392,8 +405,9 @@ impl Fixture {
         } else {
             None
         };
-        for id in [OWNER, carrier]
+        for id in [scope_owner]
             .into_iter()
+            .chain((carrier != scope_owner).then_some(carrier))
             .chain(bus.iter().map(|_| "ckbus"))
         {
             let mut helper_env = module_env.clone();
@@ -426,7 +440,16 @@ impl Fixture {
             .with_terminal_journal_path(run.join("terminals.jsonl"))
             .with_live_children_record(run.join("live-children.json"))
             .with_machine_id_path(data.join("cortexkit/machine-id"))
-            .with_scope_authority_owners(vec![OWNER.into()])
+            .with_scope_authority_owners(if narrow_flow_authority {
+                vec![]
+            } else {
+                vec![scope_owner.into()]
+            })
+            .with_flow_scope_authority_owners(if narrow_flow_authority {
+                vec![scope_owner.into()]
+            } else {
+                vec![]
+            })
             .with_config_store_root(data.join("cortexkit/config-store"))
             .unwrap();
         // Seed consent before the supervised module can read its grant store.
@@ -466,7 +489,7 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let owner_nonce = read_nonce(&directory, OWNER).await;
+        let owner_nonce = read_nonce(&directory, scope_owner).await;
         let nonce = read_nonce(&directory, carrier).await;
         let bus = if let Some(bus) = bus {
             let nonce = read_nonce(&directory, "ckbus").await;
@@ -475,9 +498,18 @@ impl Fixture {
         } else {
             None
         };
-        let mut owner = Owner::register(&connection, &owner_nonce, OWNER, None).await;
-        let registered_carrier = Owner::register(&connection, &nonce, carrier, None).await;
-        owner.sync(carrier).await;
+        let mut owner = Owner::register(&connection, &owner_nonce, scope_owner, None).await;
+        let registered_carrier = if scope_owner == carrier {
+            None
+        } else {
+            Some(Owner::register(&connection, &nonce, carrier, None).await)
+        };
+        let scope = ScopeSelector::new(
+            reserved(scope_owner),
+            record.scope_ref.clone(),
+            Some(record.scope_epoch),
+        );
+        owner.sync(record).await;
         let computer_tools = timeout(
             STARTUP,
             wait_for_route_readiness(async |request| {
@@ -498,6 +530,7 @@ impl Fixture {
             daemon,
             connection,
             nonce,
+            scope,
             _owner: owner,
             _carrier: registered_carrier,
             _bus: bus,
@@ -522,7 +555,7 @@ impl Fixture {
                 }),
                 consumer_capabilities: Some(vec!["elicitation".into()]),
                 admission_facts: None,
-                scope: scoped.then(|| ScopeSelector::new(reserved(OWNER), "flow-live", Some(1))),
+                scope: scoped.then(|| self.scope.clone()),
             },
         )
         .await;
@@ -536,6 +569,17 @@ impl Fixture {
     fn journal(&self) -> PathBuf {
         fenced_subc_env_dir(&self.directory, "XDG_DATA_HOME")
             .join("cortexkit/cerebellum/journal/call_records.jsonl")
+    }
+
+    fn launch_journal(&self) -> Option<Vec<u8>> {
+        let path = self
+            .journal()
+            .with_file_name(cerebellum::browser_launch::LAUNCH_JOURNAL_FILE_NAME);
+        match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("cannot check fixture launch journal {path:?}: {error}"),
+        }
     }
 }
 
@@ -627,6 +671,28 @@ async fn basal_flow_admission_binds() {
 }
 
 #[tokio::test]
+async fn basal_owned_flow_binds_under_narrow_flow_authority() {
+    let Some(home) = managed_settings::fenced_home(
+        "basal_owned_flow_binds_under_narrow_flow_authority",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let fixture = Fixture::start_with_scope(
+        home,
+        "basal",
+        "basal",
+        false,
+        basal_flow_scope::installed_record(false),
+        true,
+    )
+    .await;
+    let _ = route(&fixture, "basal").await;
+}
+
+#[tokio::test]
 async fn browser_flow_missing_grant_never_asks_or_launches() {
     let Some(home) = managed_settings::fenced_home(
         "browser_flow_missing_grant_never_asks_or_launches",
@@ -638,6 +704,7 @@ async fn browser_flow_missing_grant_never_asks_or_launches() {
     };
     let fixture = Fixture::start(home, "basal", false).await;
     let (mut client, channel, epoch) = route(&fixture, "basal").await;
+    let before = fixture.launch_journal();
     let body = call(&mut client, channel, epoch, "browser_use", navigation()).await;
     assert_eq!(body["outcome"], "consent_unavailable", "{body}");
     assert_eq!(body["detail"]["reason"], "unattended_flow", "{body}");
@@ -645,7 +712,11 @@ async fn browser_flow_missing_grant_never_asks_or_launches() {
         fs::read_to_string(fixture.journal()).expect("call journal confined to fixture data home");
     let record: Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
     assert_eq!(record["state"], "refused", "{record}");
-    assert!(!fixture.directory.join("browser-launched").exists());
+    assert_eq!(
+        fixture.launch_journal(),
+        before,
+        "unexpected launch attempt"
+    );
 }
 
 #[tokio::test]
@@ -751,26 +822,23 @@ async fn standing_owner_grant_gets_past_consent_without_asking() {
     };
     let fixture = Fixture::start(home, "basal", true).await;
     let (mut client, channel, epoch) = route(&fixture, "basal").await;
+    let before = fixture.launch_journal();
     let body = call(&mut client, channel, epoch, "browser_use", navigation()).await;
     assert_ne!(body["outcome"], "consent_unavailable", "{body}");
-    // Cold navigation launches the browser before dispatching the navigate.
-    // The fixture configures an intentionally invalid browser executable, so a
-    // call past consent reaches launch and is refused there. `call` already
-    // proves no consent card was raised: the reply arrives as a Response with
-    // no follow-up elicitation frame.
+    // The same navigation without a grant stops at unattended_flow. Here it
+    // must reach the Off check, without asking anyone or starting Chrome.
     assert_eq!(
-        body["outcome"], "executable_missing",
-        "standing grant must get the flow's call past consent to browser launch: {body}"
+        body,
+        json!({
+            "outcome": "executable_missing",
+            "reason": "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use."
+        }),
+        "standing grant must get the flow's call past consent to the launch check"
     );
-    let expected_path = fixture
-        .directory
-        .join("browser-launched")
-        .to_string_lossy()
-        .into_owned();
     assert_eq!(
-        body["expected_path"].as_str(),
-        Some(expected_path.as_str()),
-        "launch refusal must name the fixture's configured executable path: {body}"
+        fixture.launch_journal(),
+        before,
+        "unexpected launch attempt"
     );
     assert!(
         body.get("ask_id").is_none() && body.pointer("/detail/grant_request").is_none(),

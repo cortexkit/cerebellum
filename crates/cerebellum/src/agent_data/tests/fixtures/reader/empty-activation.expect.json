@@ -1,0 +1,20 @@
+{
+  "requests": [
+    {
+      "method": "agent_data.status",
+      "params": {"cutId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {"step":"activated"}
+    },
+    {
+      "method": "agent_data.import",
+      "params": {"cutId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {"items":[]}
+    },
+    {
+      "method": "agent_data.activate",
+      "params": {"cutId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {}
+    }
+  ],
+  "queries": [{"fonso":"agent-x","session":"probe","answer":{"private_content":false,"sources":[]}}]
+}

@@ -66,6 +66,8 @@ pub const CAPTURE_LOGIN: &str = "browser.capture_login";
 /// browser from before a restart gone. Operator-only: it is a management
 /// operation, never a tool, so no model sees it in a tool catalog.
 pub const CLEAR_LAUNCH_RECOVERY: &str = "browser.clear_launch_recovery";
+/// Verify that the applied Automatic choice can find Chrome, without launching it.
+pub const DETECT_BROWSER: &str = "browser.detect";
 /// Check standing per-agent permissions without asking or touching a target.
 pub const WOULD_ASK: &str = "grants.would_ask";
 /// Remove the calling agent's own standing browser access, all of it or one
@@ -81,7 +83,7 @@ pub const LIST_GRANTS: &str = "grants.list";
 /// only. Interim: to be replaced by a subscription to the harness module's
 /// turn-ended event, after which core's direct call goes away.
 pub const SESSION_TURN_ENDED: &str = "session.turn_ended";
-pub const OPERATIONS: [&str; 25] = [
+pub const OPERATIONS: [&str; 26] = [
     cortexkit_role_tool_display::DISPLAY_READ,
     crate::management_dispatch::ability_access::CHOICES,
     crate::management_dispatch::ability_access::GRANT,
@@ -100,6 +102,7 @@ pub const OPERATIONS: [&str; 25] = [
     REBIND_PROFILE_ROOT,
     CAPTURE_LOGIN,
     CLEAR_LAUNCH_RECOVERY,
+    DETECT_BROWSER,
     REVOKE_ACCESS,
     REVOKE_GRANT,
     LIST_GRANTS,

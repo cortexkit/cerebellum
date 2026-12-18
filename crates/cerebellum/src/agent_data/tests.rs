@@ -4,10 +4,20 @@ use crate::{
     HealthState,
 };
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use subc_protocol::{FrameType, Principal, RouteTarget};
 
 mod archive;
+mod carried_streams;
+mod fixture_replay;
+mod floor;
+mod route_matrix;
+mod schema;
+mod serve;
+mod store_matrix;
 mod versions;
+mod writer;
+mod writer_goldens;
 
 const CUT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const AGENT: &str = "agent-x";
@@ -37,9 +47,9 @@ pub(crate) fn without_agent_data(current: &Value) -> Value {
     previous
 }
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../target/scratch/agent-data-{}-{}",
@@ -94,7 +104,25 @@ struct FakeDoor {
     sealed: Mutex<BTreeMap<String, Value>>,
     calls: Mutex<Vec<(String, Value)>>,
     cut_pages: Mutex<BTreeMap<usize, Result<Value, ErrorBody>>>,
+    /// Replaces the reply to a plain `session.read` (no `cutId`) at an offset.
+    plain_pages: Mutex<BTreeMap<usize, Result<Value, ErrorBody>>>,
+    /// Overrides the digest index independently of the bytes served to reads.
+    digest_reply: Mutex<Option<Result<Value, ErrorBody>>>,
+    /// Untyped response bodies to exercise the session door's wire decoder.
+    raw_replies: Mutex<BTreeMap<&'static str, Vec<u8>>>,
+    read_delay: Mutex<Duration>,
     fail_cover: std::sync::atomic::AtomicBool,
+}
+
+fn digest_reply(bytes: &[u8]) -> Value {
+    json!({
+        "end":bytes.len(),"digest":door::hex(&Sha256::digest(bytes)),"floor":0,
+        // The carried reader compares at end and does not use this state.
+        "midstate":{
+            "chaining":"6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19",
+            "tail":"",
+        },
+    })
 }
 
 impl door::Door for FakeDoor {
@@ -115,7 +143,27 @@ impl door::Door for FakeDoor {
                 ));
             }
             let session = params["sessionRef"].as_str().unwrap();
+            if matches!(method, "session.digest" | "session.read") {
+                let delay = *self.read_delay.lock().unwrap();
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            if let Some(raw) = self.raw_replies.lock().unwrap().get(method) {
+                return door::decode_result(method, &params, raw);
+            }
             let mut streams = self.streams.lock().unwrap();
+            if method == "session.digest" {
+                if let Some(reply) = self.digest_reply.lock().unwrap().as_ref() {
+                    return reply.clone();
+                }
+                let end = usize::try_from(params["end"].as_u64().unwrap()).unwrap();
+                let bytes = streams
+                    .get(session)
+                    .and_then(|bytes| bytes.get(..end))
+                    .ok_or_else(|| refusal("offset_out_of_range"))?;
+                return Ok(digest_reply(bytes));
+            }
             let bytes = streams.entry(session.into()).or_default();
             match method {
                 "session.admit" => {
@@ -161,6 +209,9 @@ impl door::Door for FakeDoor {
                             item["digest"].clone(),
                         )
                     } else {
+                        if let Some(page) = self.plain_pages.lock().unwrap().get(&offset) {
+                            return page.clone();
+                        }
                         (bytes.len(), json!(door::hex(&Sha256::digest(&*bytes))))
                     };
                     let end = (offset + limit).min(stream_end);
@@ -178,6 +229,16 @@ impl door::Door for FakeDoor {
 fn planes(door: &Arc<FakeDoor>) -> Planes {
     let planes = Planes::new(Arc::new(HealthState::new()));
     planes.agent_data.set_door(door.clone());
+    planes
+}
+
+fn durable_planes(scratch: &Scratch, door: &Arc<FakeDoor>) -> Planes {
+    let mut planes = planes(door);
+    let participant = Participant::with_data_home(Some(&scratch.0));
+    *participant.waiting.lock().unwrap() = waiting::Source::Isolated;
+    participant.set_door(door.clone());
+    participant.publish_view_at_start(&planes.private_content);
+    planes.agent_data = Arc::new(participant);
     planes
 }
 
@@ -266,6 +327,20 @@ fn refusal(code: &str) -> ErrorBody {
     serde_json::from_value(json!({"code":code,"message":"test door refusal"})).unwrap()
 }
 
+/// The answer every query gets while it may not be cleared.
+fn closed_answer() -> Value {
+    json!({"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]})
+}
+
+/// What the label store answers now for a session of `agent` with no marks
+/// of its own.
+fn answer_for(planes: &Planes, agent: &str) -> Value {
+    planes.private_content.answer_exact_at(
+        &crate::private_content_marks_tests::head_stamp("probe", agent),
+        crate::wall_clock_ms(),
+    )
+}
+
 async fn op_refusal(planes: &Planes, op: Op) -> ErrorBody {
     let (ty, body) = wire(
         planes,
@@ -316,11 +391,15 @@ mod session_door_refusals {
             let expected_reply = if op == Op::Import {
                 json!({"items":[]})
             } else {
-                json!({"refs":[{"state":"advanced"}]})
+                json!({"refs":[{"state":"at_cut"}]})
             };
             assert_eq!(reply, expected_reply);
         }
         let calls = door.calls.lock().unwrap();
+        if op == Op::Diverged {
+            assert!(calls.is_empty(), "diverged must not read the door: {code}");
+            return;
+        }
         assert_eq!(calls.len(), 1, "{}: {code}", op.method());
         assert_eq!(calls[0].0, "session.read", "{}: {code}", op.method());
         assert_eq!(calls[0].1["cutId"], CUT);
@@ -328,7 +407,7 @@ mod session_door_refusals {
     }
 
     macro_rules! case {
-        ($code:ident, $import:expr, $diverged:expr) => {
+        ($code:ident, $import:expr) => {
             mod $code {
                 use super::*;
 
@@ -339,32 +418,29 @@ mod session_door_refusals {
 
                 #[tokio::test]
                 async fn diverged() {
-                    check(Op::Diverged, refusal(stringify!($code)), $diverged).await;
+                    check(Op::Diverged, refusal(stringify!($code)), None).await;
                 }
             }
         };
-        ($code:ident, $import:ident) => {
-            case!($code, Some($import), Some(CutNotReady));
-        };
     }
 
-    case!(invalid_request, ParticipantFailed);
-    case!(caller_forbidden, ParticipantFailed);
-    case!(stream_label_too_long, ParticipantFailed);
-    case!(record_too_large, ParticipantFailed);
-    case!(response_too_large, ParticipantFailed);
-    case!(offset_out_of_range, ParticipantFailed);
-    case!(below_floor, ParticipantFailed);
-    case!(cut_not_published, ParticipantFailed);
-    case!(cut_takeover_closed, ParticipantFailed);
-    case!(cut_range_not_local, ParticipantFailed);
-    case!(verify_failed, DigestMismatch);
-    case!(cut_item_missing, None, None);
-    case!(unavailable, CutNotReady);
-    case!(lease_unavailable, CutNotReady);
-    case!(cut_import_pending, CutNotReady);
-    case!(not_found, CutNotReady);
-    case!(unexpected_door_code, CutNotReady);
+    case!(invalid_request, Some(ParticipantFailed));
+    case!(caller_forbidden, Some(ParticipantFailed));
+    case!(stream_label_too_long, Some(ParticipantFailed));
+    case!(record_too_large, Some(ParticipantFailed));
+    case!(response_too_large, Some(ParticipantFailed));
+    case!(offset_out_of_range, Some(ParticipantFailed));
+    case!(below_floor, Some(ParticipantFailed));
+    case!(cut_not_published, Some(ParticipantFailed));
+    case!(cut_takeover_closed, Some(ParticipantFailed));
+    case!(cut_range_not_local, Some(ParticipantFailed));
+    case!(verify_failed, Some(DigestMismatch));
+    case!(cut_item_missing, None);
+    case!(unavailable, Some(CutNotReady));
+    case!(lease_unavailable, Some(CutNotReady));
+    case!(cut_import_pending, Some(CutNotReady));
+    case!(not_found, Some(CutNotReady));
+    case!(unexpected_door_code, Some(CutNotReady));
 
     #[tokio::test]
     async fn import_transport_failure() {
@@ -378,12 +454,7 @@ mod session_door_refusals {
 
     #[tokio::test]
     async fn diverged_transport_failure() {
-        check(
-            Op::Diverged,
-            unavailable("door connection closed"),
-            Some(CutNotReady),
-        )
-        .await;
+        check(Op::Diverged, unavailable("door connection closed"), None).await;
     }
 }
 
@@ -442,11 +513,7 @@ async fn receivers_read_multipage_cut_only_through_session_door() {
             json!({"sessionRef":session,"fromOffset":32768,"limit":17,"cutId":CUT}),
         ),
     ];
-    assert_eq!(
-        *door.calls.lock().unwrap(),
-        calls,
-        "unexpected divergence calls"
-    );
+    assert!(door.calls.lock().unwrap().is_empty());
     assert_eq!(ty, FrameType::Response, "{reply}");
     assert_eq!(reply["result"], json!({"refs":[{"state":"at_cut"}]}));
 
@@ -486,13 +553,12 @@ async fn late_missing_cut_item_is_not_an_empty_mark_set() {
             .await
     );
     assert_eq!(
-        op_refusal(&receiver, Op::Diverged).await.code,
-        RefusalCode::CutNotReady
+        call(&receiver, Op::Diverged.method(), params()).await,
+        json!({"refs":[{"state":"at_cut"}]})
     );
     let calls = door.calls.lock().unwrap();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].1["fromOffset"], 32768);
-    assert_eq!(calls[3].1["fromOffset"], 32768);
 }
 
 #[tokio::test]
@@ -520,11 +586,11 @@ async fn receivers_refuse_invalid_cut_pages_without_accepting_marks() {
             RefusalCode::DigestMismatch
         );
         assert_eq!(
-            op_refusal(&receiver, Op::Diverged).await.code,
-            RefusalCode::CutNotReady
+            call(&receiver, Op::Diverged.method(), params()).await,
+            json!({"refs":[{"state":"at_cut"}]})
         );
         let calls = door.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 1);
         assert!(calls.iter().all(|(_, params)| params["fromOffset"] == 0));
     }
     let good_page = json!({
@@ -551,8 +617,8 @@ async fn receivers_refuse_invalid_cut_pages_without_accepting_marks() {
             "{field}"
         );
         assert_eq!(
-            op_refusal(&receiver, Op::Diverged).await.code,
-            RefusalCode::CutNotReady,
+            call(&receiver, Op::Diverged.method(), params()).await,
+            json!({"refs":[{"state":"at_cut"}]}),
             "{field}"
         );
     }
@@ -580,12 +646,15 @@ async fn receivers_refuse_unreadable_marks_with_incompatible_version() {
             "digest":door::hex(&Sha256::digest(bytes)),"bytes":door::hex(bytes),
         })),
     );
-    for op in [Op::Import, Op::Diverged] {
-        assert_eq!(
-            op_refusal(&receiver, op).await.code,
-            RefusalCode::IncompatibleVersion
-        );
-    }
+    assert_eq!(
+        op_refusal(&receiver, Op::Import).await.code,
+        RefusalCode::IncompatibleVersion
+    );
+    assert_eq!(
+        call(&receiver, Op::Diverged.method(), params()).await,
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    assert_eq!(door.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -634,10 +703,7 @@ async fn round_trip_through_engram_preserves_marks_and_release_keeps_source_copy
         imported["items"][0]["digest"],
         prepared["items"][0]["digest"]
     );
-    assert_eq!(
-        receiver.private_content.export_agent(AGENT),
-        BTreeSet::from([Source::PersonBrowser])
-    );
+    assert!(receiver.private_content.export_agent(AGENT).is_empty());
     let before = door.calls.lock().unwrap().len();
     assert_eq!(
         call(&receiver, "agent_data.activate", params()).await,
@@ -646,7 +712,11 @@ async fn round_trip_through_engram_preserves_marks_and_release_keeps_source_copy
     assert_eq!(
         door.calls.lock().unwrap().len(),
         before,
-        "activation does not access marks or door"
+        "activation does not read the stream again"
+    );
+    assert_eq!(
+        receiver.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::PersonBrowser])
     );
     let mut release = params();
     release["holder"] = json!("02020202020202020202020202020202");
@@ -676,7 +746,7 @@ async fn round_trip_through_engram_preserves_marks_and_release_keeps_source_copy
     // its snapshot or ref set, and repeats still get their first replies.
     for participant in [&source, &receiver] {
         let state = participant.agent_data.state.lock().await;
-        let cut = &state.cuts[CUT];
+        let cut = &state.document.cuts[CUT];
         assert!(cut.payloads.is_empty() && cut.refs.is_none());
     }
     assert_eq!(
@@ -686,6 +756,68 @@ async fn round_trip_through_engram_preserves_marks_and_release_keeps_source_copy
     assert_eq!(
         call(&receiver, "agent_data.import", params()).await,
         imported
+    );
+}
+
+#[tokio::test]
+async fn move_back_keeps_local_labels_and_the_prepared_snapshot() {
+    use crate::private_content_marks_tests::head_stamp;
+    let door = Arc::new(FakeDoor::default());
+    let source = planes(&door);
+    let receiver = planes(&door);
+    let at = crate::wall_clock_ms();
+    let stamp = head_stamp("same", AGENT);
+    source
+        .private_content
+        .mark_exact_at(&stamp, Retention::Head, Source::PersonBrowser, at)
+        .await;
+    let prepared = call(&source, "agent_data.prepare", params()).await;
+    call(&source, "agent_data.export", params()).await;
+    seal(&door, CUT, &prepared);
+    let mut next = stamp.clone();
+    next.scope_epoch += 1;
+    source
+        .private_content
+        .mark_exact_at(&next, Retention::Head, Source::PersonBrowser, at)
+        .await;
+    assert_eq!(
+        call(&source, "agent_data.diverged", params()).await["refs"][0]["state"],
+        "at_cut"
+    );
+    let expired = head_stamp("expired", AGENT);
+    source
+        .private_content
+        .mark_exact_at(
+            &expired,
+            Retention::Run,
+            Source::DesktopApp,
+            at - 24 * 60 * 60 * 1000,
+        )
+        .await;
+    assert_eq!(
+        call(&source, "agent_data.diverged", params()).await["refs"][0]["state"],
+        "at_cut"
+    );
+    source
+        .private_content
+        .mark_exact_at(&next, Retention::Run, Source::DesktopApp, at)
+        .await;
+    assert_eq!(
+        call(&source, "agent_data.diverged", params()).await["refs"][0]["state"],
+        "at_cut"
+    );
+    call(&receiver, "agent_data.import", params()).await;
+    assert!(receiver.private_content.export_agent(AGENT).is_empty());
+    call(&receiver, "agent_data.activate", params()).await;
+    assert_eq!(
+        receiver.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::PersonBrowser])
+    );
+    assert_eq!(
+        receiver
+            .private_content
+            .answer_exact_at(&head_stamp("replacement", AGENT), at)["sources"],
+        json!(["person_browser"])
     );
 }
 
@@ -731,9 +863,14 @@ async fn unmarked_agent_exports_no_item_and_union_import_never_loses_local_marks
         .await;
     assert_eq!(
         call(&receiver, "agent_data.diverged", params()).await["refs"][0]["state"],
-        "advanced"
+        "at_cut"
     );
     call(&receiver, "agent_data.import", params()).await;
+    assert_eq!(
+        receiver.private_content.export_agent(AGENT),
+        BTreeSet::from([Source::DesktopApp])
+    );
+    call(&receiver, "agent_data.activate", params()).await;
     assert_eq!(
         receiver.private_content.export_agent(AGENT),
         BTreeSet::from([Source::DesktopApp])
@@ -764,6 +901,8 @@ async fn legacy_scope_marks_ship_only_unattributed_not_scope_refs_or_times() {
         r#"{"v":1,"agent_id":"agent-x","sources":["unattributed"]}"#
     );
     call(&receiver, "agent_data.import", params()).await;
+    assert!(receiver.private_content.export_agent(AGENT).is_empty());
+    call(&receiver, "agent_data.activate", params()).await;
     assert_eq!(
         receiver.private_content.export_agent(AGENT),
         BTreeSet::from([Source::Unattributed])
@@ -859,12 +998,19 @@ async fn cut_steps_and_replays_survive_restart_and_checkpoint_failure_is_retryab
     .await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(e["code"], "unavailable");
-    assert_eq!(
-        source
+    // The checkpoint holds labels that activated moves made effective, so
+    // while it can't be read no query is cleared, until a request reads it.
+    let unmarked = |planes: &Planes| {
+        !planes
             .private_content
-            .answer(&["public"], crate::wall_clock_ms())["private_content"],
-        false
-    );
+            .answer(&["public"], crate::wall_clock_ms())["private_content"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!unmarked(&source));
+    std::fs::remove_file(&path).unwrap();
+    call(&source, "agent_data.describe", json!({})).await;
+    assert!(unmarked(&source));
 }
 
 fn pinned_release_vector_file(name: &str, sha256: &str) -> Value {
@@ -1050,7 +1196,7 @@ async fn failed_prepare_retries_its_original_snapshot_and_checks_admitted_prefix
 }
 
 #[tokio::test]
-async fn import_refuses_corrupt_cut_and_failed_marks_persistence_without_advancing() {
+async fn import_refuses_corrupt_cut_and_can_stage_with_an_unreadable_local_store() {
     let door = Arc::new(FakeDoor::default());
     let source = planes(&door);
     let mut receiver = planes(&door);
@@ -1080,17 +1226,18 @@ async fn import_refuses_corrupt_cut_and_failed_marks_persistence_without_advanci
     receiver
         .private_content
         .set_write_deadline(crate::test_support::HANG_GUARD);
-    let (ty, e) = wire(
-        &receiver,
-        facts("entorhinal"),
-        json!({"method":"agent_data.import","params":params()}),
-    )
-    .await;
-    assert_eq!(ty, FrameType::Error);
-    assert_eq!(e["code"], "unavailable");
+    call(&receiver, "agent_data.import", params()).await;
     assert_eq!(
         call(&receiver, "agent_data.status", params()).await,
-        json!({"step":"none"})
+        json!({"step":"imported"})
+    );
+    assert_eq!(
+        op_refusal(&receiver, Op::Activate).await.code,
+        RefusalCode::Unavailable
+    );
+    assert_eq!(
+        call(&receiver, "agent_data.status", params()).await,
+        json!({"step":"imported"})
     );
 }
 
