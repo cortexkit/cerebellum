@@ -5,7 +5,7 @@ use crate::{
     contacts::matches_query,
     cursor::CursorContext,
     events::overlaps_window,
-    filter::{retain_in_scope, TaggedItem},
+    filter::{check_page_scope, retain_in_scope, TaggedItem},
     ids::validate_id,
     items::{GroupKind, Item},
     order::{matches_since_ms, sort_items, sort_key, SortKey},
@@ -13,6 +13,7 @@ use crate::{
     BoundScope, Token, ValidatedArgs, ValidationError,
 };
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 /// Serialized `items` or `choices` array bound. The serving layer must prove at
@@ -43,6 +44,76 @@ pub struct ChoicePage {
     pub choices: Vec<ScopeChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+}
+
+/// Verify and normalize an untrusted helper reply for a validated call.
+pub fn validate_result(
+    token: Token,
+    op: &str,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    mut value: Value,
+) -> Result<Value, ValidationError> {
+    let invalid = || ValidationError::new("result", "invalid helper result");
+    let object = value.as_object().ok_or_else(invalid)?;
+    let operation = token.operation(op).expect("validated operation");
+    let (items, cursor) = if operation.is_list {
+        if object
+            .keys()
+            .any(|key| key != "items" && key != "next_cursor")
+        {
+            return Err(invalid());
+        }
+        (
+            object
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(invalid)?
+                .clone(),
+            object.get("next_cursor").cloned(),
+        )
+    } else {
+        if object.len() != 1 {
+            return Err(invalid());
+        }
+        (vec![object.get("item").ok_or_else(invalid)?.clone()], None)
+    };
+    if items.len()
+        > args
+            .as_json()
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100) as usize
+    {
+        return Err(invalid());
+    }
+    let mut items = items
+        .into_iter()
+        .map(|item| Item::from_json(operation.item_kind, item))
+        .collect::<Result<Vec<_>, _>>()?;
+    check_page_scope(scope, &items)?;
+    for item in &mut items {
+        item.normalize()?;
+    }
+    if let Some(cursor) = cursor {
+        if items.is_empty() {
+            return Err(invalid());
+        }
+        let cursor = cursor.as_str().ok_or_else(invalid)?;
+        CursorContext::for_call(token, op, args, scope)?.validate(cursor)?;
+    }
+    if serde_json::to_vec(&items).map_err(|_| invalid())?.len() > MAX_PAGE_BYTES {
+        return Err(invalid());
+    }
+    if operation.is_list {
+        value["items"] = json!(items);
+    } else {
+        if items[0].id() != args.as_json()["id"].as_str().expect("validated id") {
+            return Err(invalid());
+        }
+        value["item"] = json!(items[0]);
+    }
+    Ok(value)
 }
 
 /// Supply the complete source result, not a pre-cut source page, unless the

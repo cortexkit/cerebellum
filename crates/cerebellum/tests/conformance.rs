@@ -26,7 +26,7 @@ mod tool_provider;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use subc_control::{CatalogState, ClientControlRequest, ClientControlResponse};
@@ -896,10 +896,13 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
     else {
         return;
     };
-    let (mut daemon, connection) = start_live_daemon_with_browser(false, Some(home)).await;
+    let (mut daemon, connection) = start_live_daemon_with_browser(false, home).await;
+    managed_settings::record_phase("connecting and authenticating the client");
     let mut client = connect_client(&connection).await;
 
+    managed_settings::record_phase("waiting for module registration in the catalog");
     let catalog = wait_for_cerebellum_catalog(&mut client).await;
+    managed_settings::record_phase("checking the registered browser controls");
     let ClientControlResponse::CatalogList { modules, .. } = catalog else {
         panic!("expected catalog.list response");
     };
@@ -985,6 +988,7 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
             "browser.rebind_profile_root",
             "browser.capture_login",
             "browser.clear_launch_recovery",
+            "browser.detect",
             "browser.revoke_access",
             "browser.revoke_grant",
             "grants.list",
@@ -1018,9 +1022,12 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
     assert!(names.contains("browser_use"), "{names:?}");
     assert!(names.contains("ability_use"), "{names:?}");
 
+    managed_settings::record_phase("opening a route that requires managed settings");
     let route = open_live_route(&mut client).await;
 
+    managed_settings::record_phase("requesting browser status through the live route");
     let denied = send_live_tool_request(&mut client, route, 3, json!({"action":"status"})).await;
+    managed_settings::record_phase("checking the browser status refusal");
     assert_eq!(
         denied.header.ty,
         FrameType::Error,
@@ -1032,8 +1039,11 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
 
     // Close the client before the daemon and module guards are dropped so the
     // daemon can release the route deterministically.
+    managed_settings::record_phase("closing the client and stopping the daemon");
     drop(client);
-    daemon.stop();
+    daemon.stop().await;
+    drop(daemon);
+    managed_settings::record_phase("child finished its test body; parent still waiting for output");
 }
 
 /// Check the configuration actually loaded by the daemon, not a second call to
@@ -1041,7 +1051,13 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
 /// no browser configured and the registration tests happen to pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_daemon_fences_every_operator_directory() {
-    let (mut daemon, _) = start_live_daemon().await;
+    let Some(home) =
+        managed_settings::fenced_home("live_daemon_fences_every_operator_directory", HANG_GUARD)
+            .await
+    else {
+        return;
+    };
+    let (mut daemon, connection) = start_live_daemon_with_browser(false, home).await;
     let config: Value = serde_json::from_slice(
         &fs::read(daemon.directory.join("subc.jsonc")).expect("read loaded daemon configuration"),
     )
@@ -1065,22 +1081,48 @@ async fn live_daemon_fences_every_operator_directory() {
             "daemon module {variable} escapes scratch: {value}"
         );
     }
-    daemon.stop();
+    managed_settings::record_phase("connecting and authenticating the client");
+    let mut client = connect_client(&connection).await;
+    managed_settings::record_phase("waiting for module registration in the catalog");
+    wait_for_cerebellum_catalog(&mut client).await;
+    managed_settings::record_phase("closing the client and stopping the daemon");
+    drop(client);
+    daemon.stop().await;
 }
 
 struct LiveDaemonGuard {
     task: Option<JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>>,
     directory: PathBuf,
+    /// False for homes that `fenced_home` created in the parent test process.
+    owns_directory: bool,
     /// Where the daemon writes everything the spawned module printed.
     module_output: PathBuf,
 }
 
 impl LiveDaemonGuard {
-    fn stop(&mut self) {
-        if let Some(task) = self.task.take() {
+    async fn stop(&mut self) {
+        if let Some(task) = self.task.as_mut() {
             task.abort();
+            let result = timeout(HANG_GUARD, task)
+                .await
+                .expect("live daemon task did not stop after cancellation");
+            self.task = None;
+            match result {
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => panic!("live daemon task failed: {error}"),
+                Ok(Err(error)) => panic!("live daemon failed: {error}"),
+                Ok(Ok(())) => panic!("live daemon exited before cancellation"),
+            }
         }
-        let _ = fs::remove_dir_all(&self.directory);
+        self.remove_owned_directory()
+            .expect("remove stopped live daemon's scratch directory");
+    }
+
+    fn remove_owned_directory(&mut self) -> std::io::Result<()> {
+        if std::mem::take(&mut self.owns_directory) {
+            fs::remove_dir_all(&self.directory)?;
+        }
+        Ok(())
     }
 }
 
@@ -1090,16 +1132,28 @@ impl Drop for LiveDaemonGuard {
         // log says only that it "exited abnormally (crash) exit_code=Some(1)",
         // and the reason is the `Error: ...` line std printed to the module's
         // stderr when `main` returned an error. The daemon captures that stream
-        // into a file inside the directory `stop` is about to delete, so print
-        // it first, while the panic is unwinding, and libtest shows it beside
-        // the assertion that failed.
+        // into the scratch directory. Print it while the panic is unwinding
+        // so libtest shows it beside the assertion that failed.
         if std::thread::panicking() {
             eprintln!(
                 "{}",
                 module_output_report(&self.module_output, Duration::from_secs(2))
             );
         }
-        self.stop();
+        if let Some(task) = &self.task {
+            task.abort();
+            // Drop cannot wait for cancellation. Leave an owned directory in
+            // place if the task can still be using it.
+            if !task.is_finished() {
+                return;
+            }
+        }
+        if let Err(error) = self.remove_owned_directory() {
+            eprintln!(
+                "could not remove live daemon scratch directory {}: {error}",
+                self.directory.display()
+            );
+        }
     }
 }
 
@@ -1143,7 +1197,15 @@ fn module_output_report(path: &Path, wait: Duration) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured() {
-    let (mut daemon, connection) = start_live_daemon_with_browser(true, None).await;
+    let Some(home) = managed_settings::fenced_home(
+        "live_daemon_registers_the_browser_surface_when_a_browser_is_configured",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let (mut daemon, connection) = start_live_daemon_with_browser(true, home).await;
     let mut client = connect_client(&connection).await;
 
     let catalog = wait_for_cerebellum_catalog(&mut client).await;
@@ -1197,14 +1259,15 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
         "expected ten browser tools, the flat browser_use adapter, and ability_use: {registered:?}"
     );
 
+    // The catalog is static. A bind also requires the service to have
+    // accepted the managed settings, without starting Chrome.
+    managed_settings::record_phase("binding the browser route with Automatic selected");
+    let _route = open_live_route(&mut client).await;
+
     // Close the client before the daemon and module guards are dropped so the
     // daemon can release the route deterministically.
     drop(client);
-    daemon.stop();
-}
-
-async fn start_live_daemon() -> (LiveDaemonGuard, subc_transport::ConnectionInfo) {
-    start_live_daemon_with_browser(false, None).await
+    daemon.stop().await;
 }
 
 /// Give the in-process daemon somewhere to say what it saw.
@@ -1254,6 +1317,30 @@ fn managed_settings_fixture_fits_daemon_capture_limit() {
     assert_fits_managed_settings_capture(&live_module_binary());
 }
 
+#[test]
+fn managed_settings_timeout_reports_only_complete_checkpoints() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-settings-phase-report");
+    let log = scratch.path().join("phases");
+    fs::write(&log, "").unwrap();
+    assert_eq!(
+        managed_settings::last_phase(&log),
+        "child did not record entry into the exact test"
+    );
+
+    fs::write(
+        &log,
+        "entered exact child test\nopening a route\nrequesting",
+    )
+    .unwrap();
+    assert_eq!(managed_settings::last_phase(&log), "opening a route");
+
+    fs::write(&log, "opening a route\nchild finished its test body\n").unwrap();
+    assert_eq!(
+        managed_settings::last_phase(&log),
+        "child finished its test body"
+    );
+}
+
 /// Start the real daemon, optionally giving the spawned module a browser
 /// configuration in its isolated home.
 ///
@@ -1261,27 +1348,16 @@ fn managed_settings_fixture_fits_daemon_capture_limit() {
 /// is configured on the machine running the test.
 async fn start_live_daemon_with_browser(
     browser: bool,
-    managed_home: Option<PathBuf>,
+    directory: PathBuf,
 ) -> (LiveDaemonGuard, subc_transport::ConnectionInfo) {
     install_daemon_trace_subscriber();
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after the Unix epoch")
-        .as_nanos();
-    let managed = managed_home.is_some();
-    let directory = managed_home.unwrap_or_else(|| {
-        let directory = live_daemon_directory(nonce);
-        fs::create_dir(&directory).expect("create a live-daemon directory no other test holds");
-        directory
-    });
     let module_env = support::fenced_module_env(&directory);
     let config_home = cortexkit_test_support::fenced_subc_env_dir(&directory, "XDG_CONFIG_HOME");
     let data_home = cortexkit_test_support::fenced_subc_env_dir(&directory, "XDG_DATA_HOME");
     let connection_file_path = directory.join("subc-connection.json");
     let binary = live_module_binary();
-    if managed {
-        assert_fits_managed_settings_capture(&binary);
-    }
+    managed_settings::record_phase("checking and staging the module executable");
+    assert_fits_managed_settings_capture(&binary);
     let binary = cortexkit_test_support::ckdev_binary(binary);
     let binary = support::daemon_binary("ckdev-cerebellum", binary);
     // Pay the first-exec cost of a freshly built binary before the registration
@@ -1294,6 +1370,7 @@ async fn start_live_daemon_with_browser(
     // a production-named image or a hard link to a concurrently rebuilt binary.
     // The module exits immediately without --subc, so this costs nothing once
     // the binary is already validated.
+    managed_settings::record_phase("warming the staged module executable");
     let mut command = tokio::process::Command::new(&binary);
     command
         .envs(cortexkit_test_support::fenced_subc_daemon_env(&directory))
@@ -1305,26 +1382,15 @@ async fn start_live_daemon_with_browser(
     #[cfg(not(windows))]
     let _ = command.status().await;
 
+    managed_settings::record_phase("preparing the isolated daemon configuration");
     if browser {
         let config_dir = config_home.join("cortexkit");
         fs::create_dir_all(&config_dir).expect("create isolated module config directory");
-        // A missing executable provides a configured settings fixture without
-        // depending on the machine having a browser installed.
-        #[cfg(windows)]
-        let missing_browser = directory.join("nonexistent").join("Test Browser.exe");
-        #[cfg(not(windows))]
-        let missing_browser = Path::new("/nonexistent/Test Browser");
-        let expected_identity = if cfg!(all(windows, windows_agent_browser_reviewed)) {
-            json!({"windows_publisher": "Google LLC"})
-        } else {
-            json!("test.browser")
-        };
         fs::write(
             config_dir.join("cerebellum.jsonc"),
             serde_json::to_vec(&json!({
                 "browser": {
-                    "executable_path": missing_browser,
-                    "expected_identity": expected_identity,
+                    "mode": "automatic",
                     "launch_handshake_deadline_ms": 10_000,
                     "termination_grace_period_ms": 5_000,
                     "browser_idle_timeout_ms": 60_000,
@@ -1364,11 +1430,8 @@ async fn start_live_daemon_with_browser(
         .with_privacy_trampoline(support::privacy_trampoline())
         .with_daemon_config_path(&daemon_config_path)
         .expect("load isolated subc daemon configuration")
-        // The daemon captures each child's stderr into a run directory it
-        // resolves from ITS OWN environment, and this daemon runs inside the
-        // test binary, whose HOME is the real one. Without this the module's
-        // stderr would land in the operator's live run directory. Point the
-        // daemon at the isolated home instead.
+        // Keep the daemon's run files in the same fence as the child so the
+        // guard can find captured output even when startup fails.
         .with_live_children_record(run.join("live-children.json"))
         .with_machine_id_path(data_home.join("cortexkit/machine-id"))
         .with_capture_logs_dir(&capture_logs_dir)
@@ -1377,16 +1440,19 @@ async fn start_live_daemon_with_browser(
         // module exit and `ck module terminals` reads them. A fixture module
         // that exits abnormally here must not land beside the real ones.
         .with_terminal_journal_path(run.join("terminals.jsonl"));
-    let daemon_config = if managed {
-        fs::create_dir_all(data_home.join("cortexkit")).unwrap();
-        daemon_config
-            .with_config_store_root(data_home.join("cortexkit/config-store"))
-            .unwrap()
-    } else {
-        daemon_config
+    fs::create_dir_all(data_home.join("cortexkit")).unwrap();
+    let daemon_config = daemon_config
+        .with_config_store_root(data_home.join("cortexkit/config-store"))
+        .unwrap();
+    managed_settings::record_phase("starting the daemon and waiting for its connection file");
+    let daemon = LiveDaemonGuard {
+        task: Some(tokio::spawn(subc_daemon::bootstrap::run_with_config(
+            daemon_config,
+        ))),
+        directory,
+        owns_directory: false,
+        module_output: capture_logs_dir.join(format!("{MODULE_ID}.stderr.log")),
     };
-    let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(daemon_config));
-    let module_output = capture_logs_dir.join(format!("{MODULE_ID}.stderr.log"));
 
     // Same reasoning as `wait_for_cerebellum_catalog`: this is a startup race
     // against a real daemon process, not a network operation, so the bound is
@@ -1402,28 +1468,12 @@ async fn start_live_daemon_with_browser(
     .await
     .expect("real subc daemon must publish a connection file");
 
-    (
-        LiveDaemonGuard {
-            task: Some(task),
-            directory,
-            module_output,
-        },
-        connection,
-    )
+    (daemon, connection)
 }
 
-/// A directory for one live daemon that no other daemon will be given, even
-/// one started at the same clock reading.
-///
-/// A timestamp alone is not a unique name. Two test processes started together
-/// (nextest runs every test as its own process, in parallel) can read the same
-/// clock value, and then both daemons share one directory: the second finds
-/// the first's connection file, logs "subc daemon already running" and returns
-/// without serving, its test talks to the other test's daemon, and that daemon
-/// disappears when the other test ends -- a connection reset in the middle of
-/// a test that did nothing wrong. The process id separates processes and the
-/// counter separates the daemons of one process; the timestamp only keeps
-/// names from repeating across runs.
+/// A guard-owned scratch directory name for tests that stand in for the daemon.
+/// The process id and counter keep concurrent tests separate even when their
+/// timestamps are the same.
 fn live_daemon_directory(nonce: u128) -> PathBuf {
     static LIVE_DAEMONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = LIVE_DAEMONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1444,6 +1494,41 @@ fn live_daemons_started_at_the_same_instant_get_separate_directories() {
         first, second,
         "two live daemons with the same timestamp were given one directory"
     );
+}
+
+#[tokio::test]
+async fn live_daemon_stop_joins_before_removing_the_directory() {
+    use std::future::{pending, Future};
+    use std::task::{Context, Waker};
+
+    let directory = live_daemon_directory(0);
+    fs::create_dir(&directory).expect("create a scratch directory");
+    let (started, running) = tokio::sync::oneshot::channel();
+    let mut daemon = LiveDaemonGuard {
+        task: Some(tokio::spawn(async move {
+            started.send(()).unwrap();
+            pending().await
+        })),
+        directory: directory.clone(),
+        owns_directory: true,
+        module_output: directory.join(format!("{MODULE_ID}.stderr.log")),
+    };
+    timeout(HANG_GUARD, running)
+        .await
+        .expect("stand-in daemon task did not start")
+        .expect("stand-in daemon task dropped its startup signal");
+
+    // On this single-thread runtime, one poll requests cancellation but does
+    // not let the daemon task run again to finish it.
+    let mut stop = std::pin::pin!(daemon.stop());
+    let first_poll = stop.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(
+        directory.is_dir(),
+        "stop removed the directory before the daemon task could finish"
+    );
+    assert!(first_poll.is_pending(), "stop returned before joining");
+    stop.await;
+    assert!(!directory.exists(), "stop did not remove the directory");
 }
 
 /// Set only in the child process that
@@ -1475,6 +1560,7 @@ fn a_failing_live_test_prints_what_the_module_wrote() {
         let _guard = LiveDaemonGuard {
             task: None,
             directory,
+            owns_directory: true,
             module_output,
         };
         panic!("a live test failing while the module's output is on disk");
@@ -1604,7 +1690,8 @@ async fn open_live_route(stream: &mut TcpStream) -> (u16, u32) {
     // installed managed settings. Retry only that startup refusal.
     let response = timeout(HANG_GUARD, async {
         // Use a separate correlation-ID range from wait_for_cerebellum_catalog.
-        let mut corr = 1_u64 << 32;
+        const FIRST_BIND_CORR: u64 = 1_u64 << 32;
+        let mut corr = FIRST_BIND_CORR;
         loop {
             let response = send_control_request(
                 stream,
@@ -1628,6 +1715,9 @@ async fn open_live_route(stream: &mut TcpStream) -> (u16, u32) {
                     .is_ok_and(|error| error.code == "not_ready")
             {
                 return response;
+            }
+            if corr == FIRST_BIND_CORR {
+                managed_settings::record_phase("route bind returned not_ready; retrying");
             }
             corr += 1;
             sleep(Duration::from_millis(10)).await;

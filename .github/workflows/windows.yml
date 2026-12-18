@@ -142,7 +142,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: |
           if (-not (Test-Path -LiteralPath $env:CK_WINDOWS_BROWSER_CHROME -PathType Leaf)) {
-            throw 'Native Chrome is required even before real-browser cases are added'
+            throw 'NOT VERIFIED: native Chrome is unavailable for the real-browser cases'
           }
           $cargoWorkspace = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -154,7 +154,7 @@ jobs:
           $expected = @{}
           foreach ($line in Get-Content .github/windows-executed-cases.txt) {
             if ($line -match '^\s*(#|$)') { continue }
-            if ($line -cnotmatch '^(unbound|bound|real|headful|desk-x64|desk-arm64) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
+            if ($line -cnotmatch '^(unbound|bound|real|headful|lifecycle|desk-x64|desk-arm64) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
               throw "Invalid Windows case: $line"
             }
             $phase, $case = $Matches[1], $Matches[2]
@@ -164,16 +164,20 @@ jobs:
             if ($expected[$phase] -ccontains $case) { throw "Duplicate case: $line" }
             $expected[$phase] += @($case)
           }
-          foreach ($phase in 'unbound', 'bound') {
+          foreach ($phase in 'unbound', 'bound', 'real') {
             if (-not $expected[$phase]) { throw "No $phase cases in the checked-in file" }
           }
+          if ($expected.lifecycle.Count -ne 6) { throw 'Expected six launch-attempt lifecycle cases' }
           $report = Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt'
           New-Item -ItemType File -Path $report | Out-Null
           # The native Windows test matrix in tests.yml checks the desk phases.
-          foreach ($phase in 'unbound', 'bound', 'real', 'headful') {
+          foreach ($phase in 'unbound', 'bound', 'lifecycle', 'real', 'headful') {
             if (-not $expected.ContainsKey($phase)) { continue }
             $log = Join-Path $env:RUNNER_TEMP "$phase.log"
-            if ($prefixes.ContainsKey($phase)) {
+            if ($phase -eq 'lifecycle') {
+              ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', 'cerebellum', '--features', 'cerebellum-windows/spawn-test-fixtures', '--lib', 'tool_dispatch::browser_lifecycle_tests::') | Tee-Object $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } elseif ($prefixes.ContainsKey($phase)) {
               $captureFixture = $null
               try {
                 $env:CK_WINDOWS_BROWSER_HEADFUL_CI = $null
@@ -266,13 +270,18 @@ jobs:
           CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION: windows-user-browser-review-test
           CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY: 4c12342204a41aba4f3db1b0bed4cf61d843a6dd0888cfc406aa231e74a2f966
         run: |
-          $case = 'windows_withheld::tests::windows_user_browser_flat_admission_matches_build_reviews_and_key'
+          $cases = @(
+            'windows_withheld::tests::windows_user_browser_flat_admission_matches_build_reviews_and_key',
+            'browser_choice::tests::real_module_advertises_the_build_not_the_choice'
+          )
           function Test-Handoff([string]$expected) {
             $env:EXPECT_CHROME_TOOL_ADMISSION = $expected
-            $lines = cargo test --locked -p cerebellum --no-default-features --lib $case -- --exact --color never
-            $lines | Write-Host
-            if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $case ... ok") {
-              throw "Missing or failed browser_use handoff check: $expected"
+            foreach ($case in $cases) {
+              $lines = cargo test --locked -p cerebellum --no-default-features --lib $case -- --exact --color never
+              $lines | Write-Host
+              if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $case ... ok") {
+                throw "Missing or failed browser_use handoff check ($expected): $case"
+              }
             }
           }
           $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
@@ -309,3 +318,22 @@ jobs:
         run: cargo test --locked -p cerebellum --lib catalog_preserves_flat_definition_bytes
       - name: Conformance pins
         run: cargo test --locked -p cerebellum --test conformance
+      - name: Browser lifecycle tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/browser-lifecycle.log"
+          cargo test --locked -p cerebellum --lib tool_dispatch::browser_lifecycle_tests:: -- --color never | tee "$log"
+          count=0
+          while read -r phase test_case; do
+            [[ $phase == lifecycle ]] || continue
+            if ! grep -Fxq "test $test_case ... ok" "$log"; then
+              echo "Missing macOS browser lifecycle case: $test_case" >&2
+              exit 1
+            fi
+            count=$((count + 1))
+          done < .github/windows-executed-cases.txt
+          if [[ $count -ne 6 ]]; then
+            echo 'Expected six launch-attempt lifecycle cases' >&2
+            exit 1
+          fi

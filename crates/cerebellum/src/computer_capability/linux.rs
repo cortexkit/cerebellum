@@ -1827,9 +1827,14 @@ pub(super) fn semantic_element_refusal(reason: &'static str) -> Value {
         RESTART_SESSION_REASON => {
             LinuxRefusal::SessionRestartRequired.reply(ComputerCapability::PressElement)
         }
-        "secure_field_focused" | "focus_unreadable" => json!({
+        "secure_field_focused" => json!({
             "outcome": "secure_field_refused", "reason": reason,
             "remedy": "use a readable non-sensitive element or ask the person to act directly"}),
+        // The focus check itself failed: nothing says a secure field is there,
+        // only that one could not be ruled out, so the remedy is a new read.
+        "focus_unreadable" => json!({
+            "outcome": "secure_field_refused", "reason": reason,
+            "remedy": "read the application again before retrying, or use a readable non-sensitive element"}),
         "web_content_needs_type" => json!({"outcome": "web_content_needs_type", "reason": reason,
             "remedy": "edit this web field directly; this semantic action does not send keystrokes"}),
         _ => json!({"outcome": "stale_element", "reason": reason,
@@ -2562,7 +2567,7 @@ fn input_preflight(reason: &'static str) -> DriverError {
 }
 
 pub(super) fn keyboard_route_refusal(reason: &'static str) -> Value {
-    keyboard_reason_reply(reason, 0, HeldStateDisposition::NoneHeld, None)
+    keyboard_reason_reply(reason, 0, HeldStateDisposition::NoneHeld, None, false)
 }
 
 pub(super) fn keyboard_dispatch_refusal(
@@ -2581,14 +2586,16 @@ pub(super) fn keyboard_dispatch_refusal(
             *posts_returned,
             *held_state,
             chord,
+            false,
         )),
         DispatchError::SyntheticSequenceFailed {
             posts_returned,
             held_state,
             refusal: ProcessEventRefusal::PostCallFailed(post),
         } => {
+            // A post call that failed may still have delivered its event.
             let mut reply =
-                keyboard_reason_reply(&post.reason, *posts_returned, *held_state, chord);
+                keyboard_reason_reply(&post.reason, *posts_returned, *held_state, chord, true);
             reply["effect_status"] = json!("effect_indeterminate");
             Some(reply)
         }
@@ -2601,6 +2608,7 @@ fn keyboard_reason_reply(
     posts: u64,
     state: HeldStateDisposition,
     chord: Option<&str>,
+    post_call_failed: bool,
 ) -> Value {
     let blocked = matches!(
         reason,
@@ -2622,6 +2630,11 @@ fn keyboard_reason_reply(
         } else {
             json!({"outcome": outcome, "reason": reason, "remedy": "do this yourself; no grant admits a session-ending chord"})
         }
+    } else if posts > 0 || state != HeldStateDisposition::NoneHeld || post_call_failed {
+        // Typing may have begun: a post returned, a key may still be held or
+        // was released, or a failed post call may have gone out. The post
+        // count is input events, not characters, so it is not repeated here.
+        json!({"outcome": outcome, "reason": reason, "remedy": super::keystrokes::INPUT_MAY_HAVE_REACHED})
     } else {
         json!({"outcome": outcome, "reason": reason, "remedy": "read the current desktop state before deciding whether to retry"})
     };
