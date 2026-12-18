@@ -710,6 +710,13 @@ fn private_region(wrapped: &mut WrappedFile, page: usize) -> Result<*mut c_void,
             *slot = Some(region);
         }
     }
+    #[cfg(test)]
+    if let Some(region) = slot
+        .as_mut()
+        .filter(|_| page == 0 && state.test.mismatch_first_shm_headers.replace(false))
+    {
+        region[WAL_HEADER_BYTES / size_of::<u64>()] ^= 1;
+    }
     Ok(slot
         .as_mut()
         .map_or(ptr::null_mut(), |region| region.as_mut_ptr().cast()))
@@ -898,6 +905,10 @@ unsafe extern "C" fn shm_lock(
             && count == 1
             && flags == ffi::SQLITE_SHM_LOCK | ffi::SQLITE_SHM_SHARED
         {
+            #[cfg(test)]
+            if let Some(hook) = state.test.at_shm_writer_probe.take() {
+                hook();
+            }
             if let Err(code) = refresh_regions(file, HeaderOrder::Last) {
                 return code;
             }
