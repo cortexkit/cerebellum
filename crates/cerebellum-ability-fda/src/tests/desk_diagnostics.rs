@@ -86,7 +86,7 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
                 (4, 'imap://account-A/Linked'), (5, 'imap://account-A/Empty'),
                 (6, 'imap://account-A/Many'), (7, 'imap://account-A/%2E%2E');
              INSERT INTO messages SELECT value, 1, 0, NULL, NULL, 0, 0, 0 FROM json_each(
-                '[1,2,3,4,5,6,7,8,9,10,11,13,14,15,23,3005,12001]');
+                '[1,2,3,4,5,6,7,8,9,10,11,13,14,15,23,24,3005,12001]');
              INSERT INTO messages VALUES (16, 1, 0, NULL, NULL, 0, 0, 1),
                 (17, 2, 0, NULL, NULL, 0, 0, 0), (18, 3, 0, NULL, NULL, 0, 0, 0),
                 (19, 4, 0, NULL, NULL, 0, 0, 0), (20, 5, 0, NULL, NULL, 0, 0, 0),
@@ -134,7 +134,15 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
     }
     emlx_raw(&data.join("Messages/8.emlx"), b"33554433\nfixture body");
     emlx_raw(&data.join("Messages/9.emlx"), b"fixture\nbody");
-    emlx_raw(&data.join("Messages/10.emlx"), b"12   \nfixture body");
+    let padded = plain("fixture body");
+    emlx_raw(
+        &data.join("Messages/10.emlx"),
+        format!("{}   \n{padded}", padded.len()).as_bytes(),
+    );
+    emlx_raw(
+        &data.join("Messages/24.emlx"),
+        format!("{}\t\n{padded}", padded.len()).as_bytes(),
+    );
     emlx_raw(&data.join("Messages/11.emlx"), b"999\nfixture body");
     write_emlx(
         &data.join("Messages/13.emlx"),
@@ -245,13 +253,15 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
             not_checked,
             "no_digits",
         ),
+        // Trailing spaces on the length line are accepted; a tab is not.
+        (INBOX, "10", "ok", "ok", not_checked, not_checked),
         (
             INBOX,
-            "10",
+            "24",
             "undecodable",
             "frame_failed",
             not_checked,
-            "digits_padded",
+            "other",
         ),
         (
             INBOX,
@@ -434,6 +444,10 @@ fn frame_shapes_name_the_length_line_without_its_digits() {
         (b"12\n".as_slice(), 15, "digits_lf"),
         (b"12\r\n", 16, "digits_crlf"),
         (b"12  \n", 17, "digits_padded"),
+        (b"12 \r\n", 17, "digits_padded"),
+        (b"12  \n", 10, "length_exceeds_file"),
+        (b"12\t\n", 16, "other"),
+        (b"12\r \n", 17, "other"),
         (b" 12\n", 16, "leading_space"),
         (b"x\n", 10, "no_digits"),
         (b"1234567890", 10, "no_line_end"),

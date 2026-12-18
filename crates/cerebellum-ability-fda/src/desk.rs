@@ -36,8 +36,8 @@ pub(crate) const CONVERSATION_TEXT: &str = "desk.conversation_text_counts";
 const EXAMINED_MESSAGES: i64 = 100;
 /// Other `V<n>` folders probed for the same mailbox directory, at most.
 const MAX_OTHER_VERSIONS: usize = 32;
-/// The emlx length line is at most 20 digits plus a line end.
-const FRAME_HEAD_BYTES: u64 = 24;
+/// The reader looks for the emlx length line's end within this many bytes.
+const FRAME_HEAD_BYTES: u64 = 32;
 
 #[derive(Clone, Copy)]
 enum Op {
@@ -344,23 +344,24 @@ pub(super) fn frame_shape(head: &[u8], size: u64) -> &'static str {
             "no_digits"
         };
     }
-    if !rest.is_empty() && rest != b"\r" {
-        return if rest.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
-            "digits_padded"
-        } else {
-            "other"
-        };
+    if !rest.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+        return "other";
     }
     let declared = line[..digits].iter().try_fold(0u64, |n, d| {
         n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
     });
     let available = size.saturating_sub(end as u64 + 1);
+    // The reader accepts trailing spaces before an optional CR; a tab or a
+    // CR before the padding is still refused.
+    let padding = rest.strip_suffix(b"\r").unwrap_or(rest);
     match declared {
         None => "length_overflow",
         Some(0) => "zero_length",
         Some(declared) if declared > available => "length_exceeds_file",
         Some(_) if rest.is_empty() => "digits_lf",
-        Some(_) => "digits_crlf",
+        Some(_) if rest == b"\r" => "digits_crlf",
+        Some(_) if padding.iter().all(|b| *b == b' ') => "digits_padded",
+        Some(_) => "other",
     }
 }
 

@@ -22,14 +22,21 @@ pub fn frame(input: &[u8]) -> Result<Frame<'_>, ParseError> {
     if input.len() > MAX_EMLX_BYTES {
         return Err(ParseError::InputTooLarge);
     }
+    // The length line is decimal digits, then optional ASCII space padding
+    // (Mail can pad the count so it can rewrite it in place), then an
+    // optional CR, then LF. Nothing may come before the digits.
     let newline = input
         .iter()
-        .take(22)
+        .take(32)
         .position(|b| *b == b'\n')
         .ok_or(ParseError::InvalidFrame)?;
-    let count = input[..newline]
+    let line = input[..newline]
         .strip_suffix(b"\r")
         .unwrap_or(&input[..newline]);
+    let count = line
+        .iter()
+        .rposition(|b| *b != b' ')
+        .map_or(&line[..0], |last| &line[..=last]);
     if count.is_empty() || !count.iter().all(u8::is_ascii_digit) {
         return Err(ParseError::InvalidFrame);
     }
@@ -141,6 +148,45 @@ mod tests {
                 ("image/jpeg", true)
             ]
         );
+    }
+
+    #[test]
+    fn a_length_line_padded_with_trailing_spaces_frames_the_message() {
+        let message = "Subject: x\n\nbody";
+        for line in ["16  \n", "16          \n", "16 \r\n"] {
+            let input = format!("{line}{message}<plist/>");
+            let framed = frame(input.as_bytes()).unwrap();
+            assert_eq!(framed.message, message.as_bytes(), "{line:?}");
+            assert_eq!(framed.metadata, b"<plist/>", "{line:?}");
+            assert_eq!(
+                parse(input.as_bytes()).unwrap().body.as_deref(),
+                Some("body")
+            );
+        }
+        // Everything else on the line is still refused: leading spaces, signs,
+        // tabs, other characters, a CR before the padding, spaces alone, a
+        // count that overflows, and a count beyond the file.
+        for line in [
+            " 16\n",
+            "  16  \n",
+            "+16 \n",
+            "-16 \n",
+            "16\t\n",
+            "16 \t\n",
+            "1 6\n",
+            "16 x\n",
+            "16\r \n",
+            "   \n",
+            "18446744073709551616 \n",
+            "17  \n",
+        ] {
+            let input = format!("{line}{message}");
+            assert_eq!(
+                frame(input.as_bytes()),
+                Err(ParseError::InvalidFrame),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]
