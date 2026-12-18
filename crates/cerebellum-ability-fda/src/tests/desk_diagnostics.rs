@@ -86,7 +86,7 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
                 (4, 'imap://account-A/Linked'), (5, 'imap://account-A/Empty'),
                 (6, 'imap://account-A/Many'), (7, 'imap://account-A/%2E%2E');
              INSERT INTO messages SELECT value, 1, 0, NULL, NULL, 0, 0, 0 FROM json_each(
-                '[1,2,3,4,5,6,7,8,9,10,11,13,14,15,3005,12001]');
+                '[1,2,3,4,5,6,7,8,9,10,11,13,14,15,23,3005,12001]');
              INSERT INTO messages VALUES (16, 1, 0, NULL, NULL, 0, 0, 1),
                 (17, 2, 0, NULL, NULL, 0, 0, 0), (18, 3, 0, NULL, NULL, 0, 0, 0),
                 (19, 4, 0, NULL, NULL, 0, 0, 0), (20, 5, 0, NULL, NULL, 0, 0, 0),
@@ -125,6 +125,10 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
     for store in [STORE, STORE_2] {
         write_emlx(
             &inbox.join(store).join("Data/Messages/7.emlx"),
+            &plain("fixture body"),
+        );
+        write_emlx(
+            &inbox.join(store).join("Data/Messages/23.partial.emlx"),
             &plain("fixture body"),
         );
     }
@@ -179,23 +183,25 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
             INBOX,
             "4",
             "not_downloaded",
-            "full_absent",
+            "file_absent",
             "none",
             not_checked,
         ),
+        // Only the partial file exists, so the reader reads it.
+        (INBOX, "5", "ok", "ok", not_checked, not_checked),
         (
             INBOX,
-            "5",
-            "not_downloaded",
-            "partial_only",
-            "none",
+            "23",
+            "undecodable",
+            "multiple_partial",
+            not_checked,
             not_checked,
         ),
         (
             INBOX,
             "12001",
             "not_downloaded",
-            "full_absent",
+            "file_absent",
             "unreversed",
             not_checked,
         ),
@@ -203,7 +209,7 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
             INBOX,
             "3005",
             "not_downloaded",
-            "full_absent",
+            "file_absent",
             "flat",
             not_checked,
         ),

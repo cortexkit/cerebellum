@@ -736,10 +736,13 @@ enum BodyMiss {
     /// The mailbox directory holds no UUID-named store directory.
     NoStoreDir,
     TooManyStores,
-    /// At least one store exists, but none holds the row's full `.emlx`.
-    FullAbsent,
+    /// At least one store exists, but none holds the row's full `.emlx` or
+    /// its `.partial.emlx`.
+    FileAbsent,
     OpenFailed,
     MultipleFull,
+    /// No store holds the full file and more than one holds a partial file.
+    MultiplePartial,
     ReadFailed,
     TooLarge,
     FrameFailed,
@@ -751,7 +754,7 @@ enum BodyMiss {
 impl BodyMiss {
     fn state(self) -> BodyState {
         match self {
-            Self::MailboxDirMissing | Self::NoStoreDir | Self::FullAbsent => {
+            Self::MailboxDirMissing | Self::NoStoreDir | Self::FileAbsent => {
                 BodyState::NotDownloaded
             }
             _ => BodyState::Undecodable,
@@ -772,38 +775,57 @@ fn load_mail_body(
         }
         Err(_) => return Err(BodyMiss::MailboxDirFailed),
     };
-    // Enumerate only the exact mailbox, once. Probe only the row's full file
-    // in each UUID store; partial files cannot supply a downloaded body.
+    // Enumerate only the exact mailbox, once, and probe only the row's two
+    // file names in each UUID store. The full `.emlx` is preferred. Mail
+    // writes a `.partial.emlx` instead when it has downloaded the headers
+    // and text parts but left attachments on the server; its text/plain part
+    // is the real body, so it is read when no store holds the full file.
     const MAX_STORES: usize = 128;
     let entries = mailbox.entries().map_err(|_| BodyMiss::EntriesFailed)?;
-    let paths = entries.iter().filter_map(|name| {
-        location
-            .files_in_store(name.to_str()?)
-            .map(|(full, _)| full)
-    });
-    let mut body = None;
+    let paths = entries
+        .iter()
+        .filter_map(|name| location.files_in_store(name.to_str()?));
+    let relative = |path: &Path| {
+        path.strip_prefix(&location.mailbox_dir)
+            .map(Path::to_path_buf)
+            .map_err(|_| BodyMiss::BadLocation)
+    };
+    let mut full = None;
+    let mut partial = None;
+    let mut partials = 0;
+    // A partial file that exists but cannot be opened matters only when no
+    // full file is found, so it does not refuse a body the full file holds.
+    let mut partial_failed = false;
     let mut stores = 0;
-    for full in paths {
+    for (full_path, partial_path) in paths {
         if stores == MAX_STORES {
             return Err(BodyMiss::TooManyStores);
         }
         stores += 1;
-        let relative = full
-            .strip_prefix(&location.mailbox_dir)
-            .map_err(|_| BodyMiss::BadLocation)?;
-        match mailbox.open_file(relative) {
-            Ok(file) if body.is_none() => body = Some(file),
+        match mailbox.open_file(&relative(&full_path)?) {
+            Ok(file) if full.is_none() => full = Some(file),
             Ok(_) => return Err(BodyMiss::MultipleFull),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(_) => return Err(BodyMiss::OpenFailed),
         }
+        match mailbox.open_file(&relative(&partial_path)?) {
+            Ok(file) => {
+                partials += 1;
+                if partial.is_none() {
+                    partial = Some(file);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => partial_failed = true,
+        }
     }
-    let Some(body) = body else {
-        return Err(if stores == 0 {
-            BodyMiss::NoStoreDir
-        } else {
-            BodyMiss::FullAbsent
-        });
+    let body = match (full, partial) {
+        (Some(file), _) => file,
+        (None, _) if partial_failed => return Err(BodyMiss::OpenFailed),
+        (None, _) if partials > 1 => return Err(BodyMiss::MultiplePartial),
+        (None, Some(file)) => file,
+        (None, None) if stores == 0 => return Err(BodyMiss::NoStoreDir),
+        (None, None) => return Err(BodyMiss::FileAbsent),
     };
     let mut bytes = Vec::new();
     body.take(emlx::MAX_EMLX_BYTES as u64 + 1)
@@ -1968,7 +1990,7 @@ mod tests {
                 "2/Messages/2001.partial.emlx",
                 "ignore this partial",
             ),
-            (&account_a, "Messages/3.partial.emlx", "never read this"),
+            (&account_a, "Messages/3.partial.emlx", "partial body for 3"),
             (
                 &account_b,
                 "Messages/4.emlx",
@@ -2032,14 +2054,17 @@ mod tests {
                 "from":null,"to":[],"cc":[],"subject":null,"read":false,"flagged":true,
                 "body":"body for B","body_state":"ok","truncated":[]}}})
         );
+        // Row 3 has only a partial file, which holds the downloaded text.
+        let partial = helper.call(
+            Token::Mail,
+            "messages.get",
+            json!({"id":"3"}),
+            scope.clone(),
+        );
+        assert_eq!(partial["value"]["item"]["body"], "partial body for 3");
+        assert_eq!(partial["value"]["item"]["body_state"], "ok");
         for (id, mailbox, date, state) in [
-            (
-                "3",
-                "imap://account-A/Inbox",
-                Some(1500000),
-                "not_downloaded",
-            ),
-            ("4", "imap://account-A/Inbox", None, "not_downloaded"),
+            ("4", "imap://account-A/Inbox", None::<i64>, "not_downloaded"),
             ("5", "imap://account-A/Inbox", None, "undecodable"),
             ("6", "imap://account-A/Inbox", None, "undecodable"),
             ("7", "imap://account-A/Inbox", None, "undecodable"),
@@ -2088,6 +2113,80 @@ mod tests {
     fn write_emlx(file: &Path, rfc: &str) {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, format!("{}\n{rfc}<plist>not body</plist>", rfc.len())).unwrap();
+    }
+
+    /// A message as Mail stores it in a `.partial.emlx`: the attachment part
+    /// keeps its headers, with `X-Apple-Content-Length` naming the size left
+    /// on the server, and an empty body.
+    const PARTIAL_MESSAGE: &str = concat!(
+        "Subject: not the index subject\r\n",
+        "Content-Type: multipart/mixed; boundary=\"Apple-Mail=_fixture\"\r\n\r\n",
+        "--Apple-Mail=_fixture\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+        "partial caf=C3=A9 body\r\n",
+        "--Apple-Mail=_fixture\r\n",
+        "Content-Disposition: attachment; filename=report.pdf\r\n",
+        "Content-Type: application/pdf; name=\"report.pdf\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "X-Apple-Content-Length: 123456\r\n\r\n\r\n",
+        "--Apple-Mail=_fixture--\r\n",
+    );
+
+    #[test]
+    fn a_partial_emlx_supplies_the_body_only_when_no_store_has_the_full_file() {
+        let fx = Fixture::new();
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(
+                "INSERT INTO mailboxes VALUES (1, 'imap://account-A/Inbox');
+                 INSERT INTO messages SELECT value, 1, 0, NULL, NULL, 0, 0, 0
+                     FROM json_each('[1,2,3,4,5,6,7]');",
+            )
+            .unwrap();
+        let inbox = fx.home.join("Library/Mail/V10/account-A/Inbox.mbox");
+        let first = inbox.join("55555555-A000-4000-B000-000000000001/Data/Messages");
+        let second = inbox.join("55555555-A000-4000-B000-000000000002/Data/Messages");
+        let plain = |text: &str| format!("Content-Type: text/plain\r\n\r\n{text}");
+        // 1: only a partial file.
+        write_emlx(&first.join("1.partial.emlx"), PARTIAL_MESSAGE);
+        // 2: both files in one store, and 3: in different stores. The full
+        // file wins either way.
+        write_emlx(&first.join("2.emlx"), &plain("full body 2"));
+        write_emlx(&first.join("2.partial.emlx"), &plain("partial body 2"));
+        write_emlx(&second.join("3.emlx"), &plain("full body 3"));
+        write_emlx(&first.join("3.partial.emlx"), &plain("partial body 3"));
+        // 4: a partial file in each of two stores is ambiguous.
+        write_emlx(&first.join("4.partial.emlx"), &plain("partial body 4a"));
+        write_emlx(&second.join("4.partial.emlx"), &plain("partial body 4b"));
+        // 5: a symlinked partial file is never followed.
+        write_emlx(&second.join("target.emlx"), &plain("linked body"));
+        symlink(second.join("target.emlx"), first.join("5.partial.emlx")).unwrap();
+        // 6: a partial file over the size limit is refused.
+        fs::write(
+            first.join("6.partial.emlx"),
+            format!("{}\n{}", emlx::MAX_EMLX_BYTES, plain("too large")),
+        )
+        .unwrap();
+        // 7: an unopenable partial file does not refuse the full file.
+        write_emlx(&first.join("7.emlx"), &plain("full body 7"));
+        symlink(second.join("target.emlx"), first.join("7.partial.emlx")).unwrap();
+
+        let mut helper = fx.start();
+        let scope = json!({"mailbox":["imap://account-A/Inbox"]});
+        for (id, body, state) in [
+            ("1", Some("partial café body"), "ok"),
+            ("2", Some("full body 2"), "ok"),
+            ("3", Some("full body 3"), "ok"),
+            ("4", None, "undecodable"),
+            ("5", None, "undecodable"),
+            ("6", None, "undecodable"),
+            ("7", Some("full body 7"), "ok"),
+        ] {
+            let reply = helper.call(Token::Mail, "messages.get", json!({"id":id}), scope.clone());
+            assert_eq!(reply["value"]["item"]["body"], json!(body), "{id}: {reply}");
+            assert_eq!(reply["value"]["item"]["body_state"], state, "{id}: {reply}");
+        }
+        helper.close();
     }
 
     const BASE_CHAT: &str = "INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS');";

@@ -110,6 +110,40 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_message_with_its_attachment_left_out_parses_its_plain_text() {
+        // Mail's `.partial.emlx` keeps an attachment part's headers, with the
+        // size left on the server, and drops the part's content.
+        let message = concat!(
+            "Subject: Partial fixture\r\n",
+            "Content-Type: multipart/mixed; boundary=\"Apple-Mail=_b\"\r\n\r\n",
+            "--Apple-Mail=_b\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\nkept text\r\n",
+            "--Apple-Mail=_b\r\n",
+            "Content-Disposition: attachment; filename=photo.jpg\r\n",
+            "Content-Type: image/jpeg; name=photo.jpg\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "X-Apple-Content-Length: 2048\r\n\r\n\r\n",
+            "--Apple-Mail=_b--\r\n"
+        );
+        let input = format!("{}\n{message}<plist/>", message.len());
+        let decoded = parse(input.as_bytes()).unwrap();
+        assert_eq!(decoded.body.as_deref(), Some("kept text"));
+        assert_eq!(decoded.body_state, BodyState::Ok);
+        assert_eq!(
+            decoded
+                .parts
+                .iter()
+                .map(|p| (p.mime_type.as_str(), p.excluded))
+                .collect::<Vec<_>>(),
+            vec![
+                ("multipart/mixed", false),
+                ("text/plain", false),
+                ("image/jpeg", true)
+            ]
+        );
+    }
+
+    #[test]
     fn truncated_and_garbled_framing_refuses_without_panicking() {
         for input in [
             b"".as_slice(),

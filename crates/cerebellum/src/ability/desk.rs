@@ -109,10 +109,10 @@ const BODY_STEPS: &[&str] = &[
     "entries_failed",
     "no_store_dir",
     "too_many_stores",
-    "full_absent",
-    "partial_only",
+    "file_absent",
     "open_failed",
     "multiple_full",
+    "multiple_partial",
     "read_failed",
     "too_large",
     "frame_failed",
@@ -1523,7 +1523,7 @@ mod tests {
             Some(format!("{PRIVATE_TEXT}{}", "x".repeat(256 * 1024))),
         );
         let body = "states ok=1 no_plain_text=0 not_downloaded=1 undecodable=0 \
-                    steps ok=1 partial_only=1 alternate none=1 frame - account_dir_missing=0 \
+                    steps ok=1 file_absent=1 alternate none=1 frame - account_dir_missing=0 \
                     mailbox_dir_elsewhere=0 state_mismatch=0 unavailable=0 versions=1 \
                     highest_version=10";
         for (mismatch, expect, output) in [
@@ -1544,7 +1544,7 @@ mod tests {
                 granted(token),
                 response(json!({"item":fetched})),
                 response(json!({"count":3})),
-                response(body_reply("not_downloaded", "partial_only", "none")),
+                response(body_reply("not_downloaded", "file_absent", "none")),
                 response(body_reply("ok", "ok", "not_checked")),
             ]);
             let (driver, fake) = token_driver(token, replies);

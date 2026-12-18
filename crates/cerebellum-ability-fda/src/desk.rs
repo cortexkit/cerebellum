@@ -165,7 +165,6 @@ fn mail_body_steps(
             BodyState::Undecodable => "plain_undecodable",
             BodyState::NotDownloaded => "not_downloaded",
         },
-        Err(BodyMiss::FullAbsent) if layout.partial => "partial_only",
         Err(miss) => miss_name(miss),
     };
     let frame = if step == "frame_failed" {
@@ -197,9 +196,10 @@ fn miss_name(miss: BodyMiss) -> &'static str {
         BodyMiss::EntriesFailed => "entries_failed",
         BodyMiss::NoStoreDir => "no_store_dir",
         BodyMiss::TooManyStores => "too_many_stores",
-        BodyMiss::FullAbsent => "full_absent",
+        BodyMiss::FileAbsent => "file_absent",
         BodyMiss::OpenFailed => "open_failed",
         BodyMiss::MultipleFull => "multiple_full",
+        BodyMiss::MultiplePartial => "multiple_partial",
         BodyMiss::ReadFailed => "read_failed",
         BodyMiss::TooLarge => "too_large",
         BodyMiss::FrameFailed => "frame_failed",
@@ -214,11 +214,10 @@ struct Layout {
     account_dir: bool,
     stores: usize,
     other_entries: usize,
-    /// A `.partial.emlx` for the row exists in some store.
-    partial: bool,
     /// Where else the row's file exists when the reader's route has none.
     alternate: &'static str,
-    /// The shape of the first full file's length line.
+    /// The shape of the length line of the file the reader reads: the first
+    /// full file, or the first partial file when no store has a full one.
     frame: &'static str,
 }
 
@@ -228,7 +227,6 @@ impl Default for Layout {
             account_dir: false,
             stores: 0,
             other_entries: 0,
-            partial: false,
             alternate: "none",
             frame: "not_checked",
         }
@@ -261,9 +259,18 @@ impl Layout {
             path.strip_prefix(&location.mailbox_dir)
                 .is_ok_and(|relative| mailbox.open_file(relative).is_ok())
         };
-        layout.partial = stores.iter().any(|(_, partial)| exists(partial));
-        if let Some((full, _)) = stores.iter().find(|(full, _)| exists(full)) {
-            layout.frame = full
+        let read = stores
+            .iter()
+            .map(|(full, _)| full)
+            .find(|full| exists(full))
+            .or_else(|| {
+                stores
+                    .iter()
+                    .map(|(_, partial)| partial)
+                    .find(|partial| exists(partial))
+            });
+        if let Some(file) = read {
+            layout.frame = file
                 .strip_prefix(&location.mailbox_dir)
                 .ok()
                 .and_then(|relative| mailbox.open_file(relative).ok())
