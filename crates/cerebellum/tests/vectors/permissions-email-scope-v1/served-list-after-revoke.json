@@ -43,6 +43,7 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -73,6 +74,38 @@
               "credential_id": "cred-1"
             },
             "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-2",
+            "from": [
+              "Alias@example.test",
+              "Example.Sender@example.test"
+            ],
+            "method": "gmail",
+            "recipients": {
+              "kind": "exact",
+              "value": "Example.Reader@example.test"
+            }
+          },
+          "granted_at_ms": 1000000,
+          "holder": {
+            "agent_id": "agent-alf",
+            "kind": "agent"
+          },
+          "id": "gmail-exact-other-connection",
+          "module": "plexus",
+          "scope": "email_send",
+          "scope_label": "Send email from this account",
+          "subject_label": "Send email"
+        },
+        {
+          "agent_id": "agent-alf",
+          "email_scope": {
+            "account": {
+              "account_id": "gmail-1",
+              "address": "Example.Sender@example.test",
+              "credential_id": "cred-1"
+            },
+            "computer": "0123456789abcdef0123456789abcdef",
+            "connection_id": "connection-1",
             "from": [
               "Alias@example.test",
               "Example.Sender@example.test"
@@ -143,6 +176,7 @@
                 "credential_id": "cred-1"
               },
               "computer": "0123456789abcdef0123456789abcdef",
+              "connection_id": "connection-1",
               "from": [
                 "Alias@example.test",
                 "Example.Sender@example.test"
@@ -173,6 +207,38 @@
                 "credential_id": "cred-1"
               },
               "computer": "0123456789abcdef0123456789abcdef",
+              "connection_id": "connection-2",
+              "from": [
+                "Alias@example.test",
+                "Example.Sender@example.test"
+              ],
+              "method": "gmail",
+              "recipients": {
+                "kind": "exact",
+                "value": "Example.Reader@example.test"
+              }
+            },
+            "granted_at_ms": 1000000,
+            "holder": {
+              "agent_id": "agent-alf",
+              "kind": "agent"
+            },
+            "id": "gmail-exact-other-connection",
+            "module": "plexus",
+            "scope": "email_send",
+            "scope_label": "Send email from this account",
+            "subject_label": "Send email"
+          },
+          {
+            "agent_id": "agent-alf",
+            "email_scope": {
+              "account": {
+                "account_id": "gmail-1",
+                "address": "Example.Sender@example.test",
+                "credential_id": "cred-1"
+              },
+              "computer": "0123456789abcdef0123456789abcdef",
+              "connection_id": "connection-1",
               "from": [
                 "Alias@example.test",
                 "Example.Sender@example.test"
@@ -199,7 +265,7 @@
         "status": "ok"
       }
     ],
-    "version": "c570af233f773746fa76b2ee88ca7eeffc585a772963899f549c30cef3ccaf6c"
+    "version": "dff3ccef69d448492b04bd9ec5da5c3dcbf5f489f9dc673b40fa352a6bda4536"
   },
   "request": {
     "clientFeatures": [
