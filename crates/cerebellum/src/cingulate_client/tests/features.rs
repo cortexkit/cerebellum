@@ -215,7 +215,7 @@ async fn check_filed_cards(reported: Option<CingulateFeatures>, full: bool) {
         if supports_single_use && matches!(kind, CardKind::LoginCapture | CardKind::LoginImport) {
             expected["single_use"] = serde_json::Value::Bool(true);
         }
-        let id = session.raise(card.clone(), name).await.unwrap();
+        let id = session.raise_fixture(card.clone(), name).await.unwrap();
         let sent = &service.calls()[0].1;
         assert_eq!(*sent, expected, "{name}");
         crate::consent_card::core_verdict(sent).unwrap();
@@ -314,7 +314,7 @@ async fn website_and_app_device_checks_keep_their_picks_only_gate() {
         reply["elicitation_id"] = json!(id);
         peer.then(wire::CONSENT_REQUEST, Reply::Result(reply));
         let raised_id = session
-            .raise(vector_card(kind).with_device_check(true), "subject")
+            .raise_fixture(vector_card(kind).with_device_check(true), "subject")
             .await
             .unwrap();
         assert_eq!(raised_id, id);

@@ -89,6 +89,51 @@ async fn approve_settings_fixture_card(
     params
 }
 
+async fn assert_fence_on_open_prevents_consent_request(need: GrantNeed) {
+    use crate::cingulate_client::{Reply, ScriptedCingulate};
+
+    let service = ScriptedCingulate::new();
+    service.then(wire::CONSENT_REQUEST, Reply::Transport);
+    let (_scratch, store) = crate::test_support::grant_store_fenced_on_open(&service);
+    let grants = Arc::new(
+        ComputerGrants::open(
+            Arc::new(InMemoryGrantStorage::new()),
+            Some("machine-test".into()),
+        )
+        .with_agent_grants(store),
+    );
+    let carrier = TestCarrier::with_desk(
+        ConsentDesk::new(Arc::new(service.clone())),
+        stamp("test-project"),
+    );
+    let result = grants
+        .require(&need, &context(carrier), &CancelHandle::pending())
+        .await;
+    assert_eq!(service.opens(), 1);
+    assert!(
+        service.methods().is_empty(),
+        "sent consent calls: {:?}",
+        service.methods()
+    );
+    let reply = result.expect_err("no grant admitted").reply(None);
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn app_fence_on_open_prevents_consent_request() {
+    assert_fence_on_open_prevents_consent_request(approval_fixture_app(false)).await;
+}
+
+#[tokio::test]
+async fn takeover_fence_on_open_prevents_consent_request() {
+    assert_fence_on_open_prevents_consent_request(GrantNeed::Takeover).await;
+}
+
 #[tokio::test]
 async fn safety_level_signed_apps_skip_the_card_but_ad_hoc_apps_still_ask() {
     let service = CardService::new();

@@ -853,15 +853,22 @@ impl TestCarrier {
     }
 
     pub(crate) fn with_scope(service: &Arc<CardService>, scope: ScopeStamp) -> Arc<Self> {
-        let clock = cerebellum_core::clock::FakeClock::new();
-        let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
-        Arc::new(Self {
-            desk: Arc::new(ConsentDesk::with_store(
+        Self::with_desk(
+            ConsentDesk::with_store(
                 Arc::new(service.clone()),
                 Arc::new(crate::cingulate_client::desk::FileRegistryStore::new(
                     service.root.join("direct.json"),
                 )),
-            )),
+            ),
+            scope,
+        )
+    }
+
+    fn with_desk(desk: ConsentDesk, scope: ScopeStamp) -> Arc<Self> {
+        let clock = cerebellum_core::clock::FakeClock::new();
+        let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
+        Arc::new(Self {
+            desk: Arc::new(desk),
             guard: Arc::new(timing.enter(&clock)),
             scope,
         })
@@ -1515,7 +1522,10 @@ async fn a_raising_card_is_not_swept_before_its_memory_record_is_registered() {
         None,
     )
     .unwrap();
-    let id = session.raise(card, &key).await.unwrap();
+    let id = session
+        .raise_grant(card, &key, grants.agent_grants(), false)
+        .await
+        .unwrap();
     // The service and registry know the card, but the raising caller has not
     // yet installed its completion watch in the memory-only pending map.
     assert!(!grants.question_open(&id));
@@ -1568,8 +1578,9 @@ async fn retained_accounting_guard_cannot_authorize_a_card_after_terminal_finali
                 None,
             )
             .unwrap();
+            let store = crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()));
             assert_eq!(
-                opened.raise(card, "after-reply").await,
+                opened.raise_grant(card, "after-reply", &store, false).await,
                 Err(CardEnding::NoCard(NoCard::CallEnded))
             );
             assert_eq!(

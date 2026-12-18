@@ -643,6 +643,32 @@ impl CingulateRoute for SiteAnswerRefusalService {
 }
 
 #[tokio::test]
+async fn user_browser_fence_on_open_prevents_consent_request() {
+    use crate::cingulate_client::Reply;
+
+    let service = ScriptedCingulate::new().advertise_answer_uptime();
+    service.then(wire::CONSENT_REQUEST, Reply::Transport);
+    let (_scratch, store) = crate::test_support::grant_store_fenced_on_open(&service);
+    let fixture = Fixture::with_agent_grants(Some(Arc::new(service.clone())), Some(store));
+
+    let (reply, _) = fixture
+        .call(1, ask(1, json!([]), "https://example.com"), "")
+        .await;
+    assert_eq!(service.opens(), 1);
+    assert!(
+        service.methods().is_empty(),
+        "sent consent calls: {:?}",
+        service.methods()
+    );
+    assert_eq!(reply["reason"], "consent_unavailable", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
 async fn user_site_consent_refusal_reports_pending_recovery() {
     use crate::agent_grants::{
         FilesystemAgentGrantStorage, LegacyGrantStores, AGENT_GRANT_STORE_FILE,

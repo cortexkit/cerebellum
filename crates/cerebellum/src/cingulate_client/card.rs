@@ -75,6 +75,24 @@ impl CardKind {
         Self::AbilityTurnOn,
     ];
 
+    /// These cards require the unified agent-grant store, even when the offer
+    /// also includes a one-call choice. Ability approvals use a separate store.
+    pub(crate) fn requires_agent_grant_store(self) -> bool {
+        match self {
+            Self::WebsiteAccessInCall
+            | Self::WebsiteAccessInAdvance
+            | Self::AppControl
+            | Self::Takeover
+            | Self::UserBrowserSite => true,
+            Self::LoginImport
+            | Self::LoginCapture
+            | Self::ProfileReidentification
+            | Self::StuckProfileClearance
+            | Self::SecretUse
+            | Self::AbilityTurnOn => false,
+        }
+    }
+
     /// Whether an approval of this card is consumed once rather than becoming
     /// a grant. An approval that arrives after the call that raised the card
     /// stopped waiting is recorded as single-use: the agent's next call of the

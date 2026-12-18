@@ -261,7 +261,11 @@ pub(crate) async fn raise(
     let delivered_deadline_ms = saved_rebind
         .then(|| session.delivered_rebind_deadline_ms(&card))
         .flatten();
-    let ask_id = if detached {
+    let ask_id = if website {
+        session
+            .raise_grant(card, &subject, management.agent_grants(), detached)
+            .await?
+    } else if detached {
         session.raise_detached(card, &subject).await?
     } else {
         session.raise(card, &subject).await?

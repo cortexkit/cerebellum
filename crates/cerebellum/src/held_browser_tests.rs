@@ -328,6 +328,39 @@ fn assert_unfenced_bytes_unchanged(reply: &mut Value, store: &agent_grants::Agen
 }
 
 #[tokio::test]
+async fn agent_browser_fence_on_open_prevents_consent_request() {
+    use cingulate_client::{wire::CONSENT_REQUEST, Reply};
+
+    let consent = tests::ScriptedConsent::new();
+    consent
+        .script
+        .advertise_answer_uptime()
+        .then(CONSENT_REQUEST, Reply::Transport);
+    let (_scratch, store) = crate::test_support::grant_store_fenced_on_open(&consent.script);
+    let (mut planes, page, _) =
+        fixture_service(&consent, Planes::short_test_browser_config()).await;
+    planes.management = Arc::new(
+        ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
+            .with_agent_grants(store),
+    );
+
+    let reply = decode(exchange(&planes, 8, 3, recovery_navigation()).await);
+    assert_eq!(consent.script.opens(), 1);
+    assert!(
+        consent.script.methods().is_empty(),
+        "sent consent calls: {:?}",
+        consent.script.methods()
+    );
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        agent_grants::PENDING_GRANT_RECOVERY_REMEDY,
+        "{reply}"
+    );
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn fenced_pre_card_refusal_drops_grant_arguments_only_while_fenced() {
     use agent_grants::PENDING_GRANT_RECOVERY_REMEDY;
 

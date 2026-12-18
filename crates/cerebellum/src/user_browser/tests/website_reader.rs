@@ -164,7 +164,10 @@ pub(super) async fn detach_offers(
                 decline_id: offered.decline_id.clone(),
                 next_steps: offered.next_steps.clone(),
             };
-            let request_id = session.raise(request, &offered.subject).await.unwrap();
+            let request_id = session
+                .raise_grant(request, &offered.subject, store, false)
+                .await
+                .unwrap();
             assert_eq!(&request_id, id);
             let registered = observation
                 .register(&desk.raised(id).unwrap(), store)

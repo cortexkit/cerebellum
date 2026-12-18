@@ -21,6 +21,32 @@ fn install_store(planes: &mut Planes, path: &std::path::Path) -> Arc<FilesystemA
 }
 
 #[tokio::test]
+async fn asked_ahead_open_grant_fence_on_open_prevents_consent_request() {
+    use cingulate_client::{wire::CONSENT_REQUEST, Reply, ScriptedCingulate};
+
+    let service = ScriptedCingulate::new().advertise_answer_uptime();
+    service.then(CONSENT_REQUEST, Reply::Transport);
+    let (_scratch, store) = crate::test_support::grant_store_fenced_on_open(&service);
+    let mut planes = open_grant_planes().with_cingulate(
+        Arc::new(service.clone()),
+        Arc::new(BrowserApprovalRegistry::default()),
+    );
+    planes.management =
+        Arc::new(ManagementPlane::new(Arc::new(NothingRunning)).with_agent_grants(store));
+
+    let reply = asked_ahead_device_check_call(&planes).await;
+    assert_eq!(service.opens(), 1);
+    assert!(
+        service.methods().is_empty(),
+        "sent consent calls: {:?}",
+        service.methods()
+    );
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+    assert_eq!(reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY, "{reply}");
+    assert!(reply.get("ask_id").is_none(), "{reply}");
+}
+
+#[tokio::test]
 async fn asked_ahead_open_grant_finalizes_again_if_fenced_while_its_card_is_open() {
     use cingulate_client::wire::{CONSENT_DETACH, CONSENT_REQUEST, CONSENT_WITHDRAW};
     use cingulate_client::{Reply, ScriptedCingulate};

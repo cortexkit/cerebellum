@@ -100,6 +100,8 @@ pub struct ScriptedCingulate {
     pub calls: Mutex<Vec<(String, Value)>>,
     scopes: Mutex<Vec<subc_protocol::scope::ScopeSelector>>,
     script: Mutex<VecDeque<(&'static str, Reply)>>,
+    #[cfg(test)]
+    on_next_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// When set, refuse every route.open with this daemon code, as a daemon
     /// would when core has not listed cerebellum as a carrier (a module
     /// allowed to open routes) of the agent's session scope
@@ -159,6 +161,16 @@ impl ScriptedCingulate {
         self.opens.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn on_next_open(&self, hook: impl FnOnce() + Send + 'static) {
+        assert!(self
+            .on_next_open
+            .lock()
+            .unwrap()
+            .replace(Box::new(hook))
+            .is_none());
+    }
+
     pub fn scopes(&self) -> Vec<subc_protocol::scope::ScopeSelector> {
         self.scopes.lock().unwrap().clone()
     }
@@ -178,6 +190,13 @@ impl CingulateOpener for Arc<ScriptedCingulate> {
                 return Err(CallError::Transport {
                     code: Some(code.into()),
                 });
+            }
+            #[cfg(test)]
+            {
+                let hook = self.on_next_open.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
             }
             Ok(Box::new(ScriptedRoute(Arc::clone(self))) as Box<dyn CingulateRoute>)
         })

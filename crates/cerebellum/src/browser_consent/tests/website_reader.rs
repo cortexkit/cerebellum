@@ -803,7 +803,10 @@ async fn the_same_site_in_both_browsers_has_independent_answer_order() {
     .unwrap();
     fixture.raised("chrome");
     let mut session = desk.session(&live).await.unwrap();
-    let id = session.raise_detached(request, &subject).await.unwrap();
+    let id = session
+        .raise_grant(request, &subject, store, true)
+        .await
+        .unwrap();
     observed
         .register(&desk.raised(&id).unwrap(), store)
         .unwrap();

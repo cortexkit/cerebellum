@@ -67,7 +67,10 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
         )
         .unwrap()
         .unwrap();
-    let id = session.raise(card, &subject).await.unwrap();
+    let id = session
+        .raise_grant(card, &subject, management.agent_grants(), false)
+        .await
+        .unwrap();
     management
         .register_agent_website(&question, desk.raised(&id).unwrap(), observed)
         .unwrap();

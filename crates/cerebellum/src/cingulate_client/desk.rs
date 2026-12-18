@@ -110,6 +110,8 @@ pub enum NoCard {
     /// or damaged. Raising a card would mean saving over it, so none is
     /// raised.
     RegistryUnreadable,
+    /// A pending grant-store write needs recovery before asking for a grant.
+    GrantStoreUnavailable { remedy: &'static str },
     /// The call is no longer held: its reply was already decided or its
     /// route unbound, so there is nobody to reply to.
     CallEnded,
@@ -142,6 +144,7 @@ impl NoCard {
             Self::NotACarrier => Some("not_a_carrier"),
             Self::ScopeEnded => Some("scope_ended"),
             Self::RegistryUnreadable => Some("consent_registry_unreadable"),
+            Self::GrantStoreUnavailable { .. } => Some("grant_store_unavailable"),
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("consent_unavailable"),
             Self::AbilityCardUnsupported => Some("ability_card_unsupported"),
@@ -174,6 +177,7 @@ impl NoCard {
             Self::RegistryUnreadable => {
                 Some("the consent registry file is newer or damaged; update cerebellum")
             }
+            Self::GrantStoreUnavailable { remedy } => Some(remedy),
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("This approval needs a device check. Update Cingulate to a version that supports device checks on consent cards."),
             Self::AbilityCardUnsupported => Some("Update Cingulate to a version that supports choices and device checks on consent cards."),
@@ -1473,9 +1477,39 @@ impl DeskSession<'_> {
         super::features::negotiated(self.route.features()).secret_use_approval
     }
 
+    /// Raise a card that does not use the unified agent-grant store.
+    pub async fn raise(&mut self, card: CardRequest, subject: &str) -> Result<String, Ending> {
+        self.raise_inner(card, subject, None).await
+    }
+
+    /// Raise an agent-grant card unless its store needs pending-write recovery,
+    /// and optionally detach it without waiting for the answer.
+    pub(crate) async fn raise_grant(
+        &mut self,
+        card: CardRequest,
+        subject: &str,
+        store: &crate::agent_grants::AgentGrants,
+        detached: bool,
+    ) -> Result<String, Ending> {
+        let id = self.raise_inner(card, subject, Some(store)).await?;
+        if detached {
+            self.detach_raised(id).await
+        } else {
+            Ok(id)
+        }
+    }
+
     /// Raise `card` about `subject` and remember it. Returns the card's
     /// elicitation id, the ask id the agent is given.
-    pub async fn raise(&mut self, card: CardRequest, subject: &str) -> Result<String, Ending> {
+    async fn raise_inner(
+        &mut self,
+        card: CardRequest,
+        subject: &str,
+        store: Option<&crate::agent_grants::AgentGrants>,
+    ) -> Result<String, Ending> {
+        if card.kind.requires_agent_grant_store() != store.is_some() {
+            return Err(Ending::DeliveryFailed);
+        }
         if !self.live.is_held() {
             return Err(Ending::NoCard(NoCard::CallEnded));
         }
@@ -1501,6 +1535,13 @@ impl DeskSession<'_> {
             )));
         }
         let card = card.for_features(features);
+        // A pending write may have put the store into recovery after the offer
+        // was prepared. Check at the only send, for held and detached cards.
+        if let Some(remedy) =
+            store.and_then(crate::agent_grants::AgentGrants::pending_recovery_remedy)
+        {
+            return Err(Ending::NoCard(NoCard::GrantStoreUnavailable { remedy }));
+        }
         let result = self
             .route
             .call(wire::CONSENT_REQUEST, card.params.clone())
@@ -1604,6 +1645,10 @@ impl DeskSession<'_> {
         subject: &str,
     ) -> Result<String, Ending> {
         let elicitation_id = self.raise(card, subject).await?;
+        self.detach_raised(elicitation_id).await
+    }
+
+    async fn detach_raised(&mut self, elicitation_id: String) -> Result<String, Ending> {
         match self.detach_or_withdraw(&elicitation_id).await? {
             Detach::Detached(_) | Detach::AlreadySettled(_) => Ok(elicitation_id),
             Detach::NotDetached => Err(Ending::DeliveryFailed),

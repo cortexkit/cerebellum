@@ -596,7 +596,10 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                 )
                 .unwrap()
                 .unwrap();
-            let id = session.raise(card, &subject).await.unwrap();
+            let id = session
+                .raise_grant(card, &subject, &store, false)
+                .await
+                .unwrap();
             plane
                 .register_agent_website(question, desk.raised(&id).unwrap(), observed)
                 .unwrap();

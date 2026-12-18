@@ -91,7 +91,7 @@ async fn mutation_expiry_is_omitted_only_for_advertised_peers_on_every_generic_c
             desk.session(&live)
                 .await
                 .unwrap()
-                .raise(request_for(kind, &body, deadline), name)
+                .raise_fixture(request_for(kind, &body, deadline), name)
                 .await
                 .unwrap();
             let params = &peer.calls()[0].1;
@@ -133,7 +133,7 @@ async fn no_deadline_request_and_reason_pin_the_published_wire_bytes() {
     let desk = ConsentDesk::new(Arc::new(peer.clone()));
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
-    let id = session.raise(card, "app").await.unwrap();
+    let id = session.raise_fixture(card, "app").await.unwrap();
     assert_eq!(
         wire::envelope(wire::CONSENT_REQUEST, peer.calls()[0].1.clone()),
         raw("no-deadline-request.json")
@@ -602,7 +602,10 @@ async fn every_legacy_generic_120_second_give_up_detaches_including_a_hung_await
                 let desk = ConsentDesk::new(Arc::new(peer.clone()));
                 let (live, _) = live_call("sc_head_alf");
                 let mut session = desk.session(&live).await.unwrap();
-                let id = session.raise(vector_card(kind), "subject").await.unwrap();
+                let id = session
+                    .raise_fixture(vector_card(kind), "subject")
+                    .await
+                    .unwrap();
                 let start = tokio::time::Instant::now();
                 let result = if kind == CardKind::UserBrowserSite {
                     session

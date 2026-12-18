@@ -3526,7 +3526,10 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let id = session.raise(card, &subject).await.unwrap();
+        let id = session
+            .raise_grant(card, &subject, plane.agent_grants(), false)
+            .await
+            .unwrap();
         plane
             .register_agent_website(question, desk.raised(&id).unwrap(), observed)
             .unwrap();

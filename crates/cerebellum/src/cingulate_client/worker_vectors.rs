@@ -53,7 +53,7 @@ async fn worker_request_and_read_use_the_served_vectors() {
         None,
     )
     .unwrap();
-    let id = session.raise(card, "app").await.unwrap();
+    let id = session.raise_fixture(card, "app").await.unwrap();
     let record = session.get(&id).await.unwrap();
     assert_eq!(record.raw["subject"]["via_worker"], true);
     assert_eq!(record.raw["subject"]["agent_id"], "agent-alf");
@@ -93,7 +93,11 @@ async fn worker_head_refusal_vectors_have_typed_endings() {
             None,
         )
         .unwrap();
-        assert_eq!(session.raise(card, "app").await, Err(ending), "{file}");
+        assert_eq!(
+            session.raise_fixture(card, "app").await,
+            Err(ending),
+            "{file}"
+        );
         assert!(desk.raised("el_1").is_none(), "{file}");
     }
 }

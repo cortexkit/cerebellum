@@ -2392,12 +2392,10 @@ impl ComputerGrants {
             )
             .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
             .with_device_check(device_check);
-            (if crate::codemode::active() {
-                session.raise_detached(card, &key).await
-            } else {
-                session.raise(card, &key).await
-            })
-            .map_err(|ending| card_refusal(&ending))?
+            session
+                .raise_grant(card, &key, &self.agent_grants, crate::codemode::active())
+                .await
+                .map_err(|ending| card_refusal(&ending))?
         };
         let (settled_tx, settled) = watch::channel(None);
         let (completion_tx, completion) = watch::channel(false);
