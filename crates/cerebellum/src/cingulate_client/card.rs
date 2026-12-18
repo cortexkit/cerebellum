@@ -90,9 +90,10 @@ impl CardKind {
 }
 
 /// Every grant option id a takeover card may carry: exactly the takeover
-/// choices `ComputerGrants::offered_choices` produces, which checks its own
-/// output against this list. Answers to older cards that carried other ids
-/// are read elsewhere; this list governs only what is sent.
+/// choices `ComputerGrants::offered_choices` produces. A computer-grants test
+/// builds each holder's takeover card through this check, in every build
+/// profile. Answers to older cards that carried other ids are read elsewhere;
+/// this list governs only what is sent.
 pub(crate) const TAKEOVER_GRANT_CHOICES: [&str; 3] =
     ["allow_once", "computer_30m", "computer_always"];
 
@@ -452,6 +453,13 @@ fn optional_string_array(object: &Map<String, Value>, key: &str) -> bool {
     !object.contains_key(key) || string_array(object, key, false)
 }
 
+/// An app card offers either the app grants or, on a process card, only
+/// `allow_running_app`. That choice approves one running process, and its
+/// answer is honoured only for a process subject. The payload of a process
+/// card has the same target and scope as any other app card, so the card is
+/// told apart the way `ComputerGrants` builds it: for a process subject the
+/// whole choice list is replaced by that one grant and the decline. Offered
+/// next to any other grant, it is a choice no producer makes.
 fn app_options_are(params: &Map<String, Value>) -> bool {
     options_are(
         params,
@@ -460,11 +468,10 @@ fn app_options_are(params: &Map<String, Value>) -> bool {
             "allow_30m",
             "allow_always",
             "allow_once",
-            "allow_running_app",
             "computer_30m",
             "computer_always",
         ],
-    )
+    ) || options_are(params, "deny", &["allow_running_app"])
 }
 
 fn takeover_options_are(params: &Map<String, Value>) -> bool {

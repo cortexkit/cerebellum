@@ -38,6 +38,18 @@ fn rename_option(params: &mut Value, from: &str, to: &str) {
     }
 }
 
+/// Add a copy of the option `from` under the id `to`, keeping `from`.
+fn add_option(params: &mut Value, from: &str, to: &str) {
+    let options = params["options"].as_array_mut().unwrap();
+    let mut option = options
+        .iter()
+        .find(|option| option["id"] == from)
+        .unwrap_or_else(|| panic!("the card has no option {from}"))
+        .clone();
+    option["id"] = json!(to);
+    options.push(option);
+}
+
 fn drop_scope_key(params: &mut Value, key: &str) {
     assert!(
         params["scope"]
@@ -193,8 +205,29 @@ async fn app_control_refuses_foreign_and_malformed_payloads() {
             "decline is not deny",
             edited(&base, |p| rename_option(p, "deny", "keep")),
         ),
+        (
+            "running-app option on an app card",
+            edited(&base, |p| add_option(p, "allow_30m", "allow_running_app")),
+        ),
     ];
     refuses(CardKind::AppControl, &base, deadline, cases).await;
+}
+
+/// A process card, rendered by the producer, offers `allow_running_app` as
+/// its only grant, and the app builder accepts it.
+#[test]
+fn app_control_accepts_a_process_card() {
+    use crate::computer_grants::{question_body, GrantNeed, NoIdentityReader};
+    let need = GrantNeed::App {
+        bundle_identity: "com.example.Editor".into(),
+        display_name: "Editor".into(),
+        code: Arc::new(NoIdentityReader),
+    };
+    let body = question_body(&need, &["allow_running_app", "deny"], false, None);
+    let (_, deadline) = today(CardKind::AppControl);
+    let card = FixtureCard::from_body(CardKind::AppControl, &body, deadline, None, None)
+        .unwrap_or_else(|error| panic!("the process card was refused: {error:?}"));
+    assert_eq!(card.grant_ids, ["allow_running_app"]);
 }
 
 #[tokio::test]
@@ -290,6 +323,14 @@ async fn user_browser_site_refuses_foreign_and_malformed_payloads() {
             edited(&base, |p| drop_scope_key(p, "severity_tier")),
         ),
         (
+            "severity tier not an integer",
+            edited(&base, |p| p["scope"]["severity_tier"] = json!("3")),
+        ),
+        (
+            "hazards not strings",
+            edited(&base, |p| p["scope"]["hazards"] = json!([1])),
+        ),
+        (
             "website tier key",
             edited(&base, |p| {
                 drop_scope_key(p, "severity_tier");
@@ -325,6 +366,10 @@ async fn login_import_refuses_foreign_and_malformed_payloads() {
             edited(&base, |p| drop_scope_key(p, "origin")),
         ),
         (
+            "empty origin",
+            edited(&base, |p| p["scope"]["origin"] = json!("")),
+        ),
+        (
             "transfer from no browser",
             edited(&base, |p| rename_option(p, "transfer:chrome", "transfer:")),
         ),
@@ -351,6 +396,10 @@ async fn login_capture_refuses_foreign_and_malformed_payloads() {
         (
             "missing account",
             edited(&base, |p| drop_scope_key(p, "account")),
+        ),
+        (
+            "empty account",
+            edited(&base, |p| p["scope"]["account"] = json!("")),
         ),
         (
             "empty credential domain",
@@ -389,6 +438,10 @@ async fn profile_reidentification_refuses_foreign_and_malformed_payloads() {
         (
             "missing new identity",
             edited(&base, |p| drop_scope_key(p, "new_identity")),
+        ),
+        (
+            "new identity not an object",
+            edited(&base, |p| p["scope"]["new_identity"] = json!("d4e5f6")),
         ),
         (
             "missing generation",

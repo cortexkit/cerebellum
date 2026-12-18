@@ -1484,6 +1484,50 @@ fn computer_offers_follow_holder_storage_and_signer_without_making_danger_the_on
     );
 }
 
+/// Every holder's takeover card passes the takeover builder with all of its
+/// offered choices on it. The builder accepts only the grants in
+/// `TAKEOVER_GRANT_CHOICES`, so a choice added here but not there would stop
+/// every such card from being sent, and a choice the card cannot render would
+/// be offered but never shown. These are ordinary assertions, so the check
+/// also holds in builds without debug assertions.
+#[test]
+fn every_takeover_card_offered_is_built_with_all_its_choices() {
+    let recording = grants();
+    let unrecorded = ComputerGrants::in_memory().with_agent_grants(Arc::new(
+        crate::agent_grants::AgentGrants::unavailable(
+            crate::agent_grants::AgentGrantStoreError::NoMachineIdentity,
+        ),
+    ));
+    let head = Some(GrantHolder::Head {
+        agent_id: "head".into(),
+    });
+    let worker = Some(GrantHolder::Worker {
+        agent_id: "head".into(),
+        scope_ref: "worker".into(),
+    });
+    for (grants, holder) in [
+        (&*recording, head.clone()),
+        (&*recording, worker),
+        (&*recording, None),
+        (&unrecorded, head),
+    ] {
+        let mut caller = GrantCaller::new("conversation".into(), "head".into(), true);
+        caller.holder = holder.clone();
+        let offered = grants.offered_choices(&caller, &GrantNeed::Takeover, None);
+        let body = question_body(&GrantNeed::Takeover, &offered, false, None);
+        let card = crate::cingulate_client::card::GrantCardRequest::takeover(
+            &body,
+            TAKEOVER_QUESTION_DEADLINE,
+            None,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{holder:?}: the takeover card was refused: {error:?}"));
+        let mut on_card = card.grant_ids.clone();
+        on_card.push(card.decline_id.clone());
+        assert_eq!(on_card, offered, "{holder:?}");
+    }
+}
+
 #[test]
 fn a_stripped_computer_danger_answer_never_mints_a_row() {
     let grants = grants();
