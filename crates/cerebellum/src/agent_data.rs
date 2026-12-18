@@ -194,13 +194,15 @@ impl Participant {
             .await?;
         if op == Op::Describe {
             // Listing carried_import authorizes the driver to start transfers.
-            // Do not list it until every driver understands the refusal codes.
+            // Every running driver understands its refusal codes (Agents and
+            // Projects 0.1.161 or later).
             return Ok(json!({
                 "ref_kinds":["agent"],
                 "stores":[{"name":FORMAT,"sync_class":"shared_merged"}],
                 "external":false,
                 "archive":true,
                 "formats":{"writes":{"agent":FLAGS_FORMAT},"reads":[FLAGS_FORMAT]},
+                "features":[cortexkit_role_agent_data::describe::CARRIED_IMPORT],
             }));
         }
         let refs = request.refs().expect("non-describe has refs");

@@ -212,8 +212,8 @@ fn invalid_reason(refusal: &ErrorBody, descriptor: &Value) -> String {
     detail["reason"].as_str().unwrap().to_owned()
 }
 
-/// The crate's carried vectors decode for an agent ref, but the participant
-/// must not offer transfers yet. Each published refusal maps to the
+/// The crate's carried vectors decode for an agent ref, and the participant
+/// offers transfers exactly as the vectors do. Each published refusal maps to the
 /// driver action (what Entorhinal does next) the vector names, and the vector
 /// requests are refused for the stream they name: it was never written here,
 /// and the others are trimmed.
@@ -237,7 +237,10 @@ async fn published_carried_vectors_decode_and_are_answered() {
         json!([cortexkit_role_agent_data::describe::CARRIED_IMPORT])
     );
     let advertised = call(&receiver, "agent_data.describe", json!({})).await;
-    assert!(advertised.get("features").is_none(), "{advertised}");
+    assert_eq!(
+        advertised["features"], describe["result"]["features"],
+        "{advertised}"
+    );
     for addition in vectors["op_additions"].as_array().unwrap() {
         let op = Op::from_method(&format!("agent_data.{}", addition["op"].as_str().unwrap()));
         for code in addition["codes"].as_array().unwrap() {

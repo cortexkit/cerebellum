@@ -68,12 +68,18 @@ async fn describe_declares_archive_support_and_flags_formats() {
             "external":false,
             "archive":true,
             "formats":{"writes":{"agent":"cerebellum-flags/1"},"reads":["cerebellum-flags/1"]},
+            "features":[cortexkit_role_agent_data::describe::CARRIED_IMPORT],
         })
     );
     let decoded: cortexkit_role_agent_data::describe::DescribeReply =
         serde_json::from_value(reply).unwrap();
     assert!(decoded.archive);
-    assert!(decoded.features.is_none());
+    assert_eq!(
+        decoded.features,
+        Some(vec![
+            cortexkit_role_agent_data::describe::CARRIED_IMPORT.to_owned()
+        ])
+    );
     let formats = decoded.formats.unwrap();
     // The format written for the declared ref kind must be one this module reads.
     assert!(decoded.ref_kinds.iter().all(|kind| formats

@@ -274,7 +274,8 @@ async fn version_3_serves_reads_but_will_not_activate_or_abort_a_stale_proof() {
         }
     }
 
-    // The descriptor changes only the merge policy of the marks store.
+    // The descriptor changes only the merge policy of the marks store, and it
+    // offers carried transfers.
     assert_eq!(
         serde_json::to_vec(&call(&planes, "agent_data.describe", json!({})).await).unwrap(),
         serde_json::to_vec(&json!({
@@ -283,6 +284,7 @@ async fn version_3_serves_reads_but_will_not_activate_or_abort_a_stale_proof() {
             "external":false,
             "archive":true,
             "formats":{"writes":{"agent":"cerebellum-flags/1"},"reads":["cerebellum-flags/1"]},
+            "features":["carried_import"],
         }))
         .unwrap()
     );
