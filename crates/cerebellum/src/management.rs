@@ -492,6 +492,7 @@ impl TargetResolver for PlatformResolver {
 pub struct ManagementPlane {
     pub(crate) abilities: crate::ability::AbilityPlane,
     pub(crate) ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>,
+    pub(crate) email_rules: crate::email_rules::Store,
     #[cfg(feature = "test-support")]
     pub(crate) ability_package_folder: Option<std::path::PathBuf>,
     ability_fleet_identity: OnceLock<FleetIdentity>,
@@ -849,6 +850,7 @@ impl ManagementPlane {
         Self {
             abilities: crate::ability::AbilityPlane::default(),
             ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
+            email_rules: crate::email_rules::Store::default(),
             #[cfg(feature = "test-support")]
             ability_package_folder: None,
             ability_fleet_identity: OnceLock::new(),

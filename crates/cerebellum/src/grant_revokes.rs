@@ -76,7 +76,7 @@ impl FirstDrain {
         .await;
     }
 
-    fn draining(&self) -> bool {
+    pub(crate) fn draining(&self) -> bool {
         *self.0.borrow() == DrainState::Draining
     }
 
@@ -227,6 +227,7 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
         return bounded(delivery.term()).await;
     };
     let (outcome, _) = permissions::revoke(planes, &event.grant_id, Some(event.requested_at_ms))
+        .await
         .map_err(|_| ())?;
     bounded(reader.confirm(&Confirmation {
         revoke_id: event.revoke_id,

@@ -130,6 +130,7 @@ pub mod desk_probe;
 mod dispatch_reply_tests;
 pub mod durable_formats;
 mod egress;
+mod email_rules;
 mod event_publish;
 pub mod flat_tools;
 mod grant_enforcement;

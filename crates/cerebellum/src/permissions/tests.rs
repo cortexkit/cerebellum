@@ -14,6 +14,7 @@ use subc_protocol::{FrameType, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
 mod durable;
+mod email_rules;
 mod labels;
 mod retained;
 mod routes;
@@ -710,8 +711,8 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
     );
 }
 
-#[test]
-fn durable_revoke_checks_current_row_against_request_time() {
+#[tokio::test]
+async fn durable_revoke_checks_current_row_against_request_time() {
     let original = corpus_rows().remove(0);
     let id = original.id.clone();
     let requested = NOW - 10;
@@ -724,12 +725,12 @@ fn durable_revoke_checks_current_row_against_request_time() {
     upgraded.card_ref = Some("upgrade-answer".into());
     assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
     assert_eq!(
-        revoke(&planes, &id, Some(requested)).unwrap(),
+        revoke(&planes, &id, Some(requested)).await.unwrap(),
         (RevokeOutcome::Revoked, false)
     );
     assert!(store.live_rows(None, NOW).unwrap().is_empty());
     assert_eq!(
-        revoke(&planes, &id, Some(requested)).unwrap(),
+        revoke(&planes, &id, Some(requested)).await.unwrap(),
         (RevokeOutcome::NotFound, false)
     );
 
@@ -737,7 +738,7 @@ fn durable_revoke_checks_current_row_against_request_time() {
     upgraded.granted_at_ms = requested + 1;
     assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
     assert_eq!(
-        revoke(&planes, &id, Some(requested)).unwrap(),
+        revoke(&planes, &id, Some(requested)).await.unwrap(),
         (RevokeOutcome::KeptRegranted, false)
     );
     upgraded.id = id;

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, COMPOSE, MUTATE_REVERSIBLE, OBSERVE};
+use crate::email_rules;
 use crate::{management, AcceptedBindFacts, Frame, ModuleError, Planes};
 
 pub(crate) const CAPABILITY: &str = "permissions/v1";
@@ -144,23 +145,11 @@ pub(crate) async fn handle(
             .await
         }
     };
-    let store = planes.management.agent_grants();
     let result = if method == LIST {
-        store.live_rows(value, store.now_ms()).map(|rows| {
-            #[cfg(takeover_timed_approval_reviewed)]
-            let timed = timed_takeover_rows(planes, value);
-            let mut grants: Vec<_> = rows
-                .iter()
-                .map(|row| describe(row, &planes.management))
-                .collect();
-            #[cfg(takeover_timed_approval_reviewed)]
-            grants.extend(timed);
-            grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-            json!({"grants":grants})
-        })
+        list(planes, value).await
     } else {
         let id = value.expect("revoke requires an id");
-        revoke(planes, id, None).map(|(outcome, stopping)| {
+        revoke(planes, id, None).await.map(|(outcome, stopping)| {
             if stopping {
                 json!({"outcome":outcome,"stopping":true})
             } else {
@@ -180,18 +169,97 @@ pub(crate) async fn handle(
                 epoch,
                 corr,
                 "permissions_unavailable",
-                &format!("the agent grant store is unavailable: {error}"),
+                &error.message(),
             )
             .await
         }
     }
 }
 
-pub(crate) fn revoke(
+#[derive(Debug)]
+pub(crate) enum StoreError {
+    Agent(crate::agent_grants::AgentGrantStoreError),
+    EmailRules,
+}
+
+impl StoreError {
+    fn message(&self) -> String {
+        match self {
+            Self::Agent(error) => format!("the agent grant store is unavailable: {error}"),
+            Self::EmailRules => "the email rule store is unavailable".into(),
+        }
+    }
+}
+
+async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError> {
+    let store = planes.management.agent_grants();
+    let rows = store
+        .live_rows(agent, store.now_ms())
+        .map_err(StoreError::Agent)?;
+    let rules = planes
+        .management
+        .email_rules
+        .list(agent)
+        .await
+        .map_err(|_| StoreError::EmailRules)?;
+    let mut grants: Vec<_> = rows
+        .iter()
+        .map(|row| describe(row, &planes.management))
+        .collect();
+    grants.extend(rules.iter().map(describe_email_rule));
+    #[cfg(takeover_timed_approval_reviewed)]
+    grants.extend(timed_takeover_rows(planes, agent));
+    grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    Ok(json!({"grants": grants}))
+}
+
+fn describe_email_rule(row: &email_rules::Rule) -> Value {
+    let (subject_label, scope_label) = match row.effect {
+        email_rules::Effect::Allow => ("Send email", "Send email from this account"),
+        email_rules::Effect::Block => ("Block email", "Block email from this account"),
+    };
+    json!({
+        "id": row.rule_id,
+        "agent_id": row.agent_id,
+        "holder": {"kind": "agent", "agent_id": row.agent_id},
+        "module": "cerebellum",
+        "subject_label": subject_label,
+        "scope": "email_send",
+        "scope_label": scope_label,
+        "granted_at_ms": row.created_at,
+        "email_scope": {
+            "method": row.method,
+            "computer": row.computer,
+            "account": row.account,
+            "from": row.from,
+            "recipients": row.recipients,
+        },
+    })
+}
+
+pub(crate) async fn revoke(
     planes: &Planes,
     id: &str,
     requested_at_ms: Option<u64>,
-) -> Result<(RevokeOutcome, bool), crate::agent_grants::AgentGrantStoreError> {
+) -> Result<(RevokeOutcome, bool), StoreError> {
+    if email_rules::is_rule_id(id) {
+        // A rule id is never regranted; even an older request removes that
+        // exact row. A paired device's clock can lag this computer's clock.
+        let removed = planes
+            .management
+            .email_rules
+            .revoke(id)
+            .await
+            .map_err(|_| StoreError::EmailRules)?;
+        return Ok((
+            if removed {
+                RevokeOutcome::Revoked
+            } else {
+                RevokeOutcome::NotFound
+            },
+            false,
+        ));
+    }
     let store = planes.management.agent_grants();
     let now = store.now_ms();
     #[cfg(takeover_timed_approval_reviewed)]
@@ -207,8 +275,9 @@ pub(crate) fn revoke(
             return Ok((timed, false));
         }
     }
-    let (outcome, stopping, _whole_computer_agent) =
-        store.revoke_with_stopping(id, now, requested_at_ms)?;
+    let (outcome, stopping, _whole_computer_agent) = store
+        .revoke_with_stopping(id, now, requested_at_ms)
+        .map_err(StoreError::Agent)?;
     #[cfg(takeover_timed_approval_reviewed)]
     if let Some(agent) = _whole_computer_agent {
         // Withdrawing whole-computer permission also withdraws older timed

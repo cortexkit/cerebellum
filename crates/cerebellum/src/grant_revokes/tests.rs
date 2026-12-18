@@ -172,6 +172,109 @@ fn decodes_contract_revoke_bytes_with_or_without_informational_time() {
     }
 }
 
+#[tokio::test]
+async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readable() {
+    use crate::email_rules::matching::{Path, SendScope};
+    use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount, Store};
+    let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-email-rule-revoke");
+    let path = scratch.join("journal").join("email-rules.json");
+    let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
+    let mut management = crate::management::ManagementPlane::new(Arc::new(
+        crate::management::PlatformResolver::new(),
+    ));
+    management.email_rules = Store::isolated_disk(path.clone());
+    planes.management = Arc::new(management);
+    let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
+    let rule = planes
+        .management
+        .email_rules
+        .add(
+            Add {
+                agent_id: "agent",
+                computer: &computer,
+                accounts: &[ReviewedAccount {
+                    mail_account_id: "mail-1".into(),
+                    addresses: vec!["Sender@example.org".into()],
+                }],
+                recipients: &RecipientScope::Anyone {},
+                effect: Effect::Allow,
+                replaces: None,
+            },
+            || true,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let drain = &planes.management.agent_grants().revoke_drain;
+    drain.unapplied();
+    let device_reads = std::cell::Cell::new(0);
+    let to = ["Reader@example.org".into()];
+    let evaluation = planes
+        .management
+        .email_rules
+        .evaluate(
+            SendScope {
+                agent_id: "agent",
+                mail_account_id: "mail-1",
+                sender: "Sender@example.org",
+                recipients: &to,
+            },
+            || {
+                device_reads.set(device_reads.get() + 1);
+                std::future::ready(Some(computer.clone()))
+            },
+            drain,
+            Instant::now() + BUS_DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Path::Review(review) = evaluation.path else {
+        panic!("a malformed revoke must stop a card-free send");
+    };
+    assert_eq!(
+        device_reads.get(),
+        1,
+        "an unapplied delivery cannot finish draining"
+    );
+    planes.management.email_rules.remove_review(&review).await;
+
+    let delivery = serde_json::to_vec(&json!({
+        "revoke_id":"mail-revoke","module":"cerebellum","grant_id":rule.rule_id,
+        "requested_at_ms": rule.created_at - 1,
+    }))
+    .unwrap();
+    let mut bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(delivery.clone());
+    let gauges = Gauges::default();
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(read_one(&mut bus, &planes, &gauges).await, Err(()));
+    {
+        let state = bus.0.lock().unwrap();
+        assert!(state.calls.is_empty());
+        assert_eq!(state.body.as_ref(), Some(&delivery));
+    }
+    std::fs::write(&path, saved).unwrap();
+    read_one(&mut bus, &planes, &gauges).await.unwrap();
+    assert!(planes
+        .management
+        .email_rules
+        .list(None)
+        .await
+        .unwrap()
+        .is_empty());
+    {
+        let state = bus.0.lock().unwrap();
+        assert_eq!(state.calls, ["publish", "published", "ack"]);
+        assert_eq!(state.confirms[0]["outcome"], "revoked");
+        assert!(state.body.is_none());
+    }
+    bus.0.lock().unwrap().body = Some(delivery);
+    read_one(&mut bus, &planes, &gauges).await.unwrap();
+    assert_eq!(bus.0.lock().unwrap().confirms[1]["outcome"], "not_found");
+}
+
 #[tokio::test(start_paused = true)]
 async fn publish_failure_leaves_the_revoke_unacked_then_redelivery_drains() {
     let (planes, holder, id) = planes_with_takeover();
