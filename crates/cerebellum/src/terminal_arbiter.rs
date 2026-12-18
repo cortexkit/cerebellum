@@ -1506,6 +1506,10 @@ impl TerminalArbiter {
         CALL_TERMINAL.try_with(Arc::clone).ok()
     }
 
+    pub(crate) fn has_chosen(&self) -> bool {
+        self.state.lock().unwrap().chosen.is_some()
+    }
+
     pub(crate) fn begin_own_browser_startup(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.chosen.is_some() {

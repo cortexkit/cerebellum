@@ -251,6 +251,7 @@ async fn install_check_package_reads_title_in_its_own_browser() {
                                 &facts,
                                 &planes,
                                 Some(&input),
+                                Default::default(),
                             ),
                         ),
                     ),

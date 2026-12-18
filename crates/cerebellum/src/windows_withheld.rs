@@ -117,7 +117,7 @@ mod tests {
         );
         let (writer, mut replies) = tokio::sync::mpsc::channel(8);
         let call = crate::CallObservation::new();
-        crate::handle_tool_request(frame, &writer, planes, &call)
+        crate::handle_tool_request(frame, &writer, planes, &call, Default::default())
             .await
             .unwrap();
         assert!(!call.commit_point.load(std::sync::atomic::Ordering::SeqCst));

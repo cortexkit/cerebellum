@@ -90,11 +90,23 @@ fn route_future_sizes() -> Vec<(&'static str, usize)> {
         ),
         (
             "handle_tool_request",
-            std::mem::size_of_val(&handle_tool_request(request(), &tx, &planes, &call)),
+            std::mem::size_of_val(&handle_tool_request(
+                request(),
+                &tx,
+                &planes,
+                &call,
+                Default::default(),
+            )),
         ),
         (
             "handle_tool_request_inner",
-            std::mem::size_of_val(&handle_tool_request_inner(request(), &tx, &planes, &call)),
+            std::mem::size_of_val(&handle_tool_request_inner(
+                request(),
+                &tx,
+                &planes,
+                &call,
+                Default::default(),
+            )),
         ),
         (
             "browser_queue::enter",
@@ -223,6 +235,7 @@ async fn linux_serve_and_dispatch_future_sizes() {
             &writer,
             &planes,
             &call,
+            Default::default(),
         )),
     ));
     sizes.push(("run_entry", std::mem::size_of_val(&crate::run_entry())));

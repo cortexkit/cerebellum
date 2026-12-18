@@ -134,9 +134,15 @@ async fn an_unregistered_request_is_refused_rather_than_served_uninterruptibly()
     let (tx, mut rx) = mpsc::channel(8);
 
     // Deliberately NOT registered: the only way to reach the state.
-    handle_tool_request(request, &tx, &planes, &CallObservation::new())
-        .await
-        .unwrap();
+    handle_tool_request(
+        request,
+        &tx,
+        &planes,
+        &CallObservation::new(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
 
     let reply = rx.recv().await.unwrap();
     assert_eq!(reply.header.ty, FrameType::Error);

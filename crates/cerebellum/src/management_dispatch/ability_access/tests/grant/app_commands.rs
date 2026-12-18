@@ -1,7 +1,9 @@
 use super::*;
+#[cfg(app_commands_reviewed)]
+use crate::ability_use::host_command::Outcome;
 use crate::{ability::MAIL_DRAFTS, flat_tools};
 #[cfg(app_commands_reviewed)]
-use cerebellum_ability::app_command::AppCommand;
+use cerebellum_ability::app_command::{AppCommand, CommandArgs};
 
 #[cfg(app_commands_reviewed)]
 const READER: &str = "@cortexkit/ability-mail";
@@ -159,14 +161,15 @@ async fn app_command_choices_and_confirmed_grant_reach_only_the_guarded_handler(
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .ability_access_fixture
-        .invoke_app_command = Some(Box::new({
+        .invoke_app_command = Some(Arc::new({
         let observed = Arc::clone(&observed);
-        move |command| {
+        move |_, args| {
+            let (command, outcome) = match args {
+                CommandArgs::MailCreateDraft(_) => (AppCommand::MailCreateDraft, Outcome::Created),
+                CommandArgs::MailSend(_) => (AppCommand::MailSend, Outcome::Sent),
+            };
             observed.lock().unwrap().push(command);
-            json!({"status": match command {
-                AppCommand::MailCreateDraft => "created",
-                AppCommand::MailSend => "sent",
-            }})
+            Box::pin(async move { outcome })
         }
     }));
 

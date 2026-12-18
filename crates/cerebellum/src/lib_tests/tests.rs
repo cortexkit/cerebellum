@@ -346,9 +346,15 @@ async fn folded_management_actions_match_the_management_route_on_the_same_bind()
         )
         .unwrap();
         let (tx, mut rx) = mpsc::channel(2);
-        handle_tool_request(flat_frame, &tx, &planes, &CallObservation::new())
-            .await
-            .unwrap();
+        handle_tool_request(
+            flat_frame,
+            &tx,
+            &planes,
+            &CallObservation::new(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         handle_management_request(management_frame, &tx, &facts, &planes)
             .await
             .unwrap();

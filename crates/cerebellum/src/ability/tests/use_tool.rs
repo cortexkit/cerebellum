@@ -15,6 +15,8 @@ use cerebellum_ability::{
 };
 use tokio::sync::mpsc;
 
+#[cfg(app_commands_reviewed)]
+mod commands;
 mod native;
 mod packaged;
 mod runner;

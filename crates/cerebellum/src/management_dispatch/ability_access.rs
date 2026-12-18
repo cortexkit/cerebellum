@@ -579,15 +579,12 @@ fn catalog_refusal(code: &str) -> Value {
 type TestResolver = Box<dyn Fn(&str) -> Option<Package> + Send + Sync>;
 
 #[cfg(test)]
-type TestAppCommand =
-    Box<dyn Fn(cerebellum_ability::app_command::AppCommand) -> Value + Send + Sync>;
-
-#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Fixtures {
     resolve: Option<TestResolver>,
     before_grant_commit: Option<crate::RouteTestHandler>,
-    pub(crate) invoke_app_command: Option<TestAppCommand>,
+    pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
+    pub(crate) fail_app_command_spawn: bool,
 }
 
 #[cfg(test)]
