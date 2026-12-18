@@ -70,10 +70,6 @@ impl Adapter for Native {
             .collect())
     }
 
-    fn default_sender(&mut self, time: &mut Window) -> Result<Option<String>, MailError> {
-        Ok(self.process(time)?.default_sender())
-    }
-
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError> {
         let process = self.process(time)?;
         time.native(|window| process.make(window))

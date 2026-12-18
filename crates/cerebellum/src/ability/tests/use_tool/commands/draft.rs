@@ -99,11 +99,66 @@ async fn saves_once_in_order_and_replays_with_no_card_or_account_data() {
 }
 
 #[tokio::test]
-async fn sender_resolution_only_accepts_a_unique_eligible_enabled_address() {
-    for (input, default, change, expected, steps) in [
+async fn omitted_from_drafts_with_the_only_enabled_accounts_only_address() {
+    let fake = Fake::single_address();
+    let f = setup(&fake);
+    let reply = draft(&f, INPUT).await;
+    assert_eq!(reply["result"], json!({"status":"created"}), "{reply}");
+    assert_eq!(fake.sender().as_deref(), Some("From@EXAMPLE.net"));
+    assert!(fake
+        .steps()
+        .ends_with(&[ReReadAccounts, FinalReadBack, Save, Id]));
+    assert_evidence(&fake, true, true);
+    assert!(!reply.to_string().contains("From@EXAMPLE.net"));
+    assert!(!reply.to_string().contains("private-account-id"));
+    assert_audit(&f, "created", false).await;
+}
+
+#[tokio::test]
+async fn omitted_from_refuses_instead_of_choosing_an_account_or_alias() {
+    for (shape, change) in [
+        ("no enabled accounts", Change::DisableAccount),
+        ("two enabled accounts", Change::EnableSecondAccount),
+        ("two addresses on one enabled account", Change::AliasAdded),
+    ] {
+        let mut fake = Fake::single_address();
+        fake.hook = Some(Arc::new(move |step| (step == Accounts).then_some(change)));
+        let f = setup(&fake);
+        assert_eq!(
+            draft(&f, INPUT).await,
+            json!({"outcome":"sender_unresolved"}),
+            "{shape}"
+        );
+        assert_eq!(fake.steps(), [Accounts], "{shape}");
+        assert_evidence(&fake, false, false);
+    }
+}
+
+#[tokio::test]
+async fn omitted_from_refuses_an_alias_added_before_save() {
+    let mut fake = Fake::single_address();
+    fake.hook = Some(Arc::new(|step| {
+        (step == ReReadAccounts).then_some(Change::AliasAdded)
+    }));
+    let f = setup(&fake);
+    assert_eq!(
+        draft(&f, INPUT).await,
+        json!({"outcome":"sender_unresolved"})
+    );
+    let steps = fake.steps();
+    assert!(steps.starts_with(&[Accounts, Make, SetSender]), "{steps:?}");
+    assert!(
+        steps.ends_with(&[ReadBack, ReReadAccounts, Delete]),
+        "{steps:?}"
+    );
+    assert_evidence(&fake, false, false);
+}
+
+#[tokio::test]
+async fn explicit_sender_only_accepts_a_unique_eligible_enabled_address() {
+    for (input, change, expected, steps) in [
         (
             DRAFT.replace("From@example.net", "from@example.net"),
-            None,
             None,
             "sender_not_configured",
             vec![Accounts],
@@ -111,34 +166,11 @@ async fn sender_resolution_only_accepts_a_unique_eligible_enabled_address() {
         (
             DRAFT.replace("From@example.net", "ineligible@example.net"),
             None,
-            None,
             "sender_not_configured",
             vec![Accounts],
         ),
         (
-            INPUT.into(),
-            None,
-            None,
-            "sender_unresolved",
-            vec![Accounts, DefaultSender],
-        ),
-        (
-            INPUT.into(),
-            Some("private-name <From@example.net>"),
-            None,
-            "sender_unresolved",
-            vec![Accounts, DefaultSender],
-        ),
-        (
-            INPUT.into(),
-            Some("FROM@example.net"),
-            None,
-            "sender_unresolved",
-            vec![Accounts, DefaultSender],
-        ),
-        (
             DRAFT.into(),
-            None,
             Some(Change::AliasMoved),
             "sender_unresolved",
             vec![
@@ -157,7 +189,6 @@ async fn sender_resolution_only_accepts_a_unique_eligible_enabled_address() {
         ),
     ] {
         let mut fake = Fake::default();
-        fake.default = default;
         fake.hook = Some(Arc::new(
             move |step| if step == ReReadAccounts { change } else { None },
         ));
@@ -174,11 +205,6 @@ async fn sender_resolution_only_accepts_a_unique_eligible_enabled_address() {
         assert_eq!(snapshot(&f, "draft").state, CallState::Refused);
         assert_evidence(&fake, false, false);
     }
-    let mut fake = Fake::default();
-    fake.default = Some("From@example.net");
-    let f = setup(&fake);
-    assert_eq!(draft(&f, INPUT).await["result"]["status"], "created");
-    assert_eq!(fake.steps()[..3], [Accounts, DefaultSender, Make]);
 }
 
 #[tokio::test]

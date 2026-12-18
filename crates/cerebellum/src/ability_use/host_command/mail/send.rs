@@ -254,8 +254,8 @@ pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter:
 #[test]
 fn production_event_reserve_leaves_budget_for_a_full_size_review() {
     use super::{native::Native, ADAPTER_BUDGET};
-    // The native default-sender probe issues no event. The account read
-    // before filing and every event after approval must fit in the budget.
+    // The account read before filing and every event after approval must fit
+    // in the budget.
     assert!(Native::ACCOUNTS_TIMEOUT + reserve::<Native>(50) < ADAPTER_BUDGET);
 }
 
