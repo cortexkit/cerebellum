@@ -1,5 +1,5 @@
 import { bounded, Refusal } from "./errors.mjs";
-import { CONFIRM_TAB_FOCUS, HAS_FOCUS, LINE_BREAK_FOCUS } from "./runtime-functions.mjs";
+import { CONFIRM_TAB_FOCUS, HAS_FOCUS, LINE_BREAK_FOCUS, RANGE_DOWN_FOCUS } from "./runtime-functions.mjs";
 
 export async function frameHasFocus(frames, scope, command, backendNodeId) {
   return (await readFrameFocus(frames, scope, command, backendNodeId, HAS_FOCUS)) === true;
@@ -11,6 +11,10 @@ export async function frameConfirmsTabFocus(frames, scope, command, backendNodeI
 
 export function frameLineBreakTarget(frames, scope, command, backendNodeId) {
   return readFrameFocus(frames, scope, command, backendNodeId, LINE_BREAK_FOCUS);
+}
+
+export function frameRangeDownFocus(frames, scope, command, backendNodeId) {
+  return readFrameFocus(frames, scope, command, backendNodeId, RANGE_DOWN_FOCUS);
 }
 
 async function readFrameFocus(frames, { frame, target }, command, backendNodeId, functionDeclaration) {
@@ -35,19 +39,24 @@ export const isCharInput = ({ method, params }) => method === "Input.dispatchKey
 export const isNeutralEditorKey = params => params.type === "rawKeyDown" && params.key === "Unidentified"
   && Array.isArray(params.commands) && params.commands.length === 1
   && ["insertTab", "insertLineBreak"].includes(params.commands[0]);
+const rangeDownFields = new Set(["type", "key", "code", "windowsVirtualKeyCode", "modifiers"]);
+export const isRangeDownKey = ({ method, params }) => method === "Input.dispatchKeyEvent"
+  && ["keyDown", "rawKeyDown"].includes(params.type) && params.key === "ArrowDown" && params.code === "ArrowDown"
+  && params.windowsVirtualKeyCode === 40 && (params.modifiers ?? 0) === 0
+  && Object.keys(params).every(field => rangeDownFields.has(field));
 
 const textEvents = (anchor, inputTypes) => [
   { kind: "beforeinput", target: "focus", anchor, inputTypes },
   { kind: "input", target: "focus", anchor, inputTypes, requiresBeforeInput: true },
 ];
-const valueKeys = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
 const keyboardClick = (anchor, target) => ({ kind: "click", target, anchor, detail: 0 });
 const spaceEvents = anchor => [keyboardClick(anchor, "space"), { kind: "input", target: "toggle", anchor, inputTypes: [null] }];
 const placement = ["insertText"];
 const lineBreak = ["insertParagraph", "insertLineBreak"];
 const deletion = direction => ["Content", "Word", "SoftLine", "HardLine"].map(unit => `delete${unit}${direction}`);
 
-export function expectedInput({ method, params }, point) {
+export function expectedInput(command, point, rangeCanStepDown = false) {
+  const { method, params } = command;
   if (method === "Input.insertText") return { expectations: [] };
   if (method === "Input.dispatchKeyEvent") {
     const { type, code } = params;
@@ -76,7 +85,7 @@ export function expectedInput({ method, params }, point) {
     else if (text) expectations.push(...textEvents(anchor, placement));
     if (code === "Enter") expectations.push(keyboardClick(anchor, "enter"));
     if (code === "Space") expectations.push(...spaceEvents(anchor).filter(event => !expectations.some(expected => expected.kind === event.kind)));
-    if (valueKeys.has(code) && !expectations.some(event => event.kind === "input")) expectations.push({ kind: "input", target: "value", anchor: "keydown", inputTypes: [null] });
+    if (rangeCanStepDown && isRangeDownKey(command)) expectations.push({ kind: "input", target: "range", anchor: "keydown", inputTypes: [null] });
     return { expectations };
   }
   if (!point) return { expectations: [] };

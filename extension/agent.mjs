@@ -6,7 +6,7 @@ import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, isCharInput, isMarkedInput, isNeutralEditorKey, requirePaintedFrame } from "./input-frame.mjs";
+import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
@@ -488,7 +488,7 @@ export class Agent {
     return state.releasing;
   }
 
-  async inputDeclaration(state, target, scope, command) {
+  async inputDeclaration(state, target, scope, command, rangeCanStepDown) {
     let point;
     if (command.method === "Input.dispatchMouseEvent" && command.params.type !== "mouseMoved") {
       try {
@@ -503,7 +503,7 @@ export class Agent {
         point = await bounded(read(), "dispatch", 250);
       } catch { /* Without exact geometry, the command has no pointer expectations. */ }
     }
-    return expectedInput(command, point);
+    return expectedInput(command, point, rangeCanStepDown);
   }
 
   async waitForInputStamp(state, frameId) {
@@ -896,6 +896,7 @@ export class Agent {
         const markedInput = isMarkedInput(command.method);
         const stampedInput = FRAME_INPUT_METHODS.has(command.method);
         if (stampedInput) await this.waitForInputStamp(state, frameId);
+        let reviewRangeDown = focusBackendNodeId !== undefined && isRangeDownKey(command);
         let groupChecks = 0;
         let retryingHint = false;
         let omitLineBreak = false;
@@ -911,8 +912,10 @@ export class Agent {
             groupChecks++;
             current = await bounded(popups.groupIsCurrent(), "reply", remaining);
           }
+          let rangeCanStepDown = false;
           if (current && markedInput) {
-            const declaration = await this.inputDeclaration(state, target, scope, command);
+            if (reviewRangeDown) rangeCanStepDown = await frameRangeDownFocus(state.frames, scope, planned, focusBackendNodeId) === "can_step_down";
+            const declaration = await this.inputDeclaration(state, target, scope, command, rangeCanStepDown);
             if (!popups) await this.guard(state);
             inputMark = await this.epochs.markInput(state.tabId, state.inputAction, frameId, declaration, stampedInput, state.replyDeadline);
           }
@@ -925,6 +928,18 @@ export class Agent {
               const targetKind = await frameLineBreakTarget(state.frames, scope, planned, focusBackendNodeId);
               if (targetKind !== "single_line" && targetKind !== "multiline") throw new Refusal("type_focus_not_ready");
               omitLineBreak = targetKind === "single_line";
+            } else if (rangeCanStepDown) {
+              const focus = await frameRangeDownFocus(state.frames, scope, planned, focusBackendNodeId);
+              if (!focus) throw new Refusal("type_focus_not_ready");
+              if (focus !== "can_step_down") {
+                // The range can change while the mark is being acknowledged.
+                // Drop its slot and repeat the final checks without it.
+                inputMark.close();
+                inputMark = undefined;
+                reviewRangeDown = false;
+                await this.waitForInputStamp(state, frameId);
+                continue;
+              }
             } else if (!await frameHasFocus(state.frames, scope, planned, focusBackendNodeId)) throw new Refusal("type_focus_not_ready");
           }
           // Renderer checks are the last awaits before dispatch. A later hint

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { deferred } from "./fake-chrome.mjs";
 import { press, release, setup } from "./harness.mjs";
 import { sentinel } from "./sentinel-fixture.mjs";
@@ -200,13 +201,39 @@ test("only the declared mouse button is matched", async () => {
 const key = (type, code, params = {}) => ({ method: "Input.dispatchKeyEvent", params: { type, code, ...params } });
 const insert = { method: "Input.insertText", params: { text: "agent text" } };
 
-async function typing(commands, observed, { field = { localName: "textarea" }, beforeKeyup, keydownCode, stampedClicks = false } = {}) {
+async function typing(commands, observed, { field = { localName: "textarea" }, beforeKeyup, keydownCode, stampedClicks = false, bound = false } = {}) {
   const f = await setup();
   new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+  if (bound) {
+    f.chrome.tabData.get(2).url = "https://example.com/";
+    const list = f.chrome.webNavigation.getAllFrames;
+    f.chrome.webNavigation.getAllFrames = async args => (await list(args)).map(frame => ({ ...frame, parentFrameId: -1 }));
+  }
   const epoch = (await f.fresh()).interaction_epoch;
   f.chrome.sentinels.get("2:0").focus(field);
+  class HTMLInputElement {}
+  if (bound) {
+    if (field.localName === "input") Object.setPrototypeOf(field, HTMLInputElement.prototype);
+    Object.assign(field, {
+      ownerDocument: { hasFocus: () => true }, getRootNode: () => ({ activeElement: field }),
+      matches: () => false, getAttribute: name => field[name] ?? null,
+    });
+    commands = commands.map(command => ({
+      ...command, frame_id: "root", loader_id: "loader", session_id: "root",
+      params: { ...command.params, ...(command.params.type === "keyDown" && { focusBackendNodeId: 31 }) },
+    }));
+  }
   const send = f.chrome.debugger.sendCommand;
   f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (bound && method === "DOM.resolveNode") {
+      assert.equal(params.backendNodeId, 31);
+      return { object: { objectId: "bound-field" } };
+    }
+    if (bound && method === "Runtime.callFunctionOn") {
+      assert.equal(params.objectId, "bound-field");
+      const sample = runInNewContext(`(${params.functionDeclaration})`, { HTMLInputElement, getComputedStyle: () => field.style });
+      return { result: { value: sample.call(field, ...(params.arguments ?? []).map(argument => argument.value)) } };
+    }
     const result = await send(target, method, params);
     if (method.startsWith("Input.")) {
       const event = (type, fields) => {
@@ -222,7 +249,8 @@ async function typing(commands, observed, { field = { localName: "textarea" }, b
     }
     return result;
   };
-  return { f, epoch, run: () => f.run({ ...f.cdp(commands), interaction_epoch: epoch }) };
+  const navigation_guard = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true, guard_popups: true };
+  return { f, epoch, run: () => f.run({ ...f.cdp(commands), interaction_epoch: epoch, ...(bound && { navigation_guard }) }) };
 }
 
 const textEvents = (event, inputType = "insertText") => { event("beforeinput", { inputType }); event("input", { inputType }); };
@@ -268,12 +296,10 @@ test("an unstamped insertText never discounts its editing events", async () => {
 test("editing defaults on the element focused at keydown match only the reviewed keys", async () => {
   for (const [code, inputType] of [
     ["Backspace", "deleteContentBackward"], ["Delete", "deleteContentForward"], ["Enter", "insertLineBreak"],
-    ...["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].map(code => [code]),
   ]) {
-    const field = inputType ? { localName: "textarea" } : { localName: "input", type: "range" };
     const { epoch, run } = await typing([key("keyDown", code), key("keyUp", code)], (type, event) => {
-      if (type === "keyDown") inputType ? textEvents(event, inputType) : event("input");
-    }, { field });
+      if (type === "keyDown") textEvents(event, inputType);
+    });
     assert.equal((await run()).interaction_epoch, epoch, code);
   }
   for (const code of ["Backspace", "ArrowDown", "KeyA", "Escape", "Tab"]) {
@@ -286,19 +312,73 @@ test("editing defaults on the element focused at keydown match only the reviewed
   }
 });
 
-test("an arrow key can match input only on a reviewed focused native control", async () => {
-  const native = [{ localName: "select" }, ...["range", "number", "date", "datetime-local", "month", "week", "time"].map(type => ({ localName: "input", type }))];
-  const other = [{ localName: "textarea" }, { localName: "div", isContentEditable: true }, { localName: "input", type: "text" }];
-  for (const field of [...native, ...other]) {
-    const { f, epoch, run } = await typing([key("keyDown", "ArrowDown"), key("keyUp", "ArrowDown")], (type, event) => {
+test("an unbound range or any non-range target cannot match a plain value edit", async () => {
+  const other = [{ localName: "select" }, { localName: "textarea" }, { localName: "div", isContentEditable: true },
+    ...["text", "number", "date", "datetime-local", "month", "week", "time"].map(type => ({ localName: "input", type }))];
+  for (const [field, bound] of [[range(50), false], ...other.map(field => [field, true])]) {
+    const { f, epoch, run } = await typing(valueKey("ArrowDown", 40), (type, event) => {
       if (type === "keyDown") event("input");
-    }, { field });
-    if (native.includes(field)) assert.equal((await run()).interaction_epoch, epoch);
-    else {
-      await assert.rejects(run(), { reason: "interaction_epoch_changed" });
-      assert.equal(await f.epochs.sample(2), epoch + 1);
-    }
+    }, { field, bound });
+    await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+    assert.equal(await f.epochs.sample(2), epoch + 1);
   }
+});
+
+const valueKey = (code, windowsVirtualKeyCode) => [key("keyDown", code, { key: code, windowsVirtualKeyCode }), key("keyUp", code, { key: code, windowsVirtualKeyCode })];
+
+const range = (valueAsNumber, style = { writingMode: "horizontal-tb", direction: "ltr", appearance: "auto" }) => ({
+  localName: "input", type: "range", min: "0", max: "100", step: "1", list: null, valueAsNumber, style,
+});
+
+test("a person's plain input after End in a bound number field stops the plan", async () => {
+  const { f, epoch, run } = await typing(valueKey("End", 35), (type, event) => {
+    if (type === "keyDown") event("input");
+  }, { field: { localName: "input", type: "number" }, bound: true });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+});
+
+test("guarded ArrowDown can match the edit it makes in a default range", async () => {
+  const field = range(50);
+  const { epoch, run } = await typing(valueKey("ArrowDown", 40), (type, event) => {
+    if (type !== "keyDown") return;
+    field.valueAsNumber -= 1;
+    event("input");
+  }, { field, bound: true });
+  assert.equal((await run()).interaction_epoch, epoch);
+  assert.equal(field.valueAsNumber, 49);
+});
+
+test("a range already at its lower bound or without a reliable step leaves plain input unattributed", async () => {
+  for (const field of [range(0), { ...range(50), step: "any" }, range(50, { writingMode: "vertical-rl" })]) {
+    const { f, epoch, run } = await typing(valueKey("ArrowDown", 40), (type, event) => {
+      if (type === "keyDown") event("input");
+    }, { field, bound: true });
+    await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+    assert.equal(await f.epochs.sample(2), epoch + 1);
+  }
+});
+
+test("a range that reaches its lower bound during acknowledgement loses its value slot before dispatch", async () => {
+  const field = range(50);
+  const { f, epoch, run } = await typing(valueKey("ArrowDown", 40), (type, event) => {
+    if (type === "keyDown") event("input");
+  }, { field, bound: true });
+  const send = f.chrome.tabs.sendMessage;
+  const declarations = [];
+  f.chrome.tabs.sendMessage = async (...args) => {
+    const reply = await send(...args);
+    if (args[1].operation === "mark" && args[1].expectations.some(event => event.kind === "keydown")) {
+      const offeredValueSlot = args[1].expectations.some(event => event.kind === "input");
+      declarations.push(offeredValueSlot);
+      if (offeredValueSlot) field.valueAsNumber = 0;
+    }
+    return reply;
+  };
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+  assert.deepEqual(declarations, [true, false]);
+  assert.deepEqual(calls(f).map(call => call[3].type), ["keyDown", "keyUp"]);
 });
 
 test("Enter matches a focused button or exactly the default submit button, never a click in a formless field", async () => {

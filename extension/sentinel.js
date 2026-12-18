@@ -73,8 +73,6 @@
   const button = node => node?.localName === "button"
     || node?.localName === "input" && ["button", "submit", "reset", "image"].includes(node.type);
   const toggle = node => node?.localName === "input" && ["checkbox", "radio"].includes(node.type);
-  const isValueControl = node => node?.localName === "select" || node?.localName === "input"
-    && ["range", "number", "date", "datetime-local", "month", "week", "time"].includes(node.type);
   const submit = node => node.localName === "button" && node.type === "submit"
     || node.localName === "input" && ["submit", "image"].includes(node.type);
   const enterTarget = node => {
@@ -94,7 +92,7 @@
       if (expected.target === "enter") elements.set(expected, enterTarget(focused));
       if (expected.target === "space" && (button(focused) || toggle(focused))) elements.set(expected, focused);
       if (expected.target === "toggle" && toggle(focused)) elements.set(expected, focused);
-      if (expected.target === "value" && isValueControl(focused)) elements.set(expected, focused);
+      if (expected.target === "range" && focused?.localName === "input" && focused.type === "range") elements.set(expected, focused);
       if (expected.target === "focus") elements.set(expected, focused);
       if (expected.target === "anchor") elements.set(expected, target);
     }

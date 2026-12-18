@@ -615,10 +615,13 @@ A `keypress` anchors text editing. Backspace and Delete can emit editing events
 after `keydown`; Enter can edit or activate the focused button or link, or the
 form's exact default submit button. An implicit submission can have a line-break
 `beforeinput` on the focused field immediately before that click, without an
-`input`. The arrows,
-Home, End, PageUp and PageDown can emit `input` on a focused `select` or an `input`
-of type `range`, `number`, `date`, `datetime-local`, `month`, `week` or `time`. Other
-elements' `input` counts as the person's, including an arrow checking another radio.
+`input`. A plain value `input` is expected only for an unmodified, guarded
+ArrowDown on a bound, enabled horizontal LTR native range without a datalist,
+with a default or unit step, integer bounds, and an integer value above its
+minimum. The isolated focus sample proves the decrement and checks again after
+the mark acknowledgement. Every other plain value edit from a navigation key
+stops the plan, even if Chrome produced it. A no-op navigation key leaves no
+outstanding expectation for a plain value `input`.
 Space can emit a `click` on a focused button, checkbox or radio, and `input` on a
 focused checkbox or radio. Its key-up defaults must follow a stamped `keyup`;
 it never carries an element over from key-down. Tab, Escape and other non-text
