@@ -7,6 +7,7 @@ use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+mod computer;
 #[allow(dead_code, reason = "the Apple Mail worker attaches separately")]
 pub(crate) mod matching;
 mod scope;
@@ -15,12 +16,8 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-#[allow(
-    unused_imports,
-    reason = "the Apple Mail management writer attaches separately"
-)]
-pub(crate) use scope::ScopeError;
-pub(crate) use scope::{ComputerId, RecipientScope};
+pub(crate) use computer::{computer_self, ComputerReader};
+pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};
 use storage::Storage;
 
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("email-rules", 1);
@@ -108,22 +105,18 @@ fn valid_unique_addresses<'a>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "the management writer attaches separately")]
 pub(crate) enum Error {
     Unavailable,
     RuleUnknown,
     Stopped,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code, reason = "the management writer attaches separately")]
+#[derive(Debug)]
 pub(crate) struct ReviewedAccount {
     pub(crate) mail_account_id: String,
     pub(crate) addresses: Vec<String>,
 }
 
-#[allow(dead_code, reason = "the management writer attaches separately")]
 pub(crate) struct Add<'a> {
     pub(crate) agent_id: &'a str,
     pub(crate) computer: &'a ComputerId,
@@ -181,7 +174,6 @@ impl Store {
         Ok(rows)
     }
 
-    #[allow(dead_code, reason = "the management writer attaches separately")]
     pub(crate) async fn replacement_effect(
         &self,
         agent_id: &str,
@@ -195,7 +187,6 @@ impl Store {
             .ok_or(Error::RuleUnknown)
     }
 
-    #[allow(dead_code, reason = "the management writer attaches separately")]
     pub(crate) async fn add(
         &self,
         add: Add<'_>,

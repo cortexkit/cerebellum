@@ -1,4 +1,4 @@
-//! Operator confirmation for an admitted ability grant, before any store change.
+//! Operator confirmation for an admitted settings request, before any store change.
 
 use std::sync::Arc;
 
@@ -75,6 +75,7 @@ pub(crate) async fn confirm(
     writer: &mpsc::Sender<Frame>,
     facts: &AcceptedBindFacts,
     planes: &Planes,
+    operation: &'static str,
     summary: &str,
 ) -> Check {
     let route = (frame.header.channel, frame.header.epoch);
@@ -116,7 +117,7 @@ pub(crate) async fn confirm(
     } else {
         (Outcome::from_cause(Cause::NoChannel), false)
     };
-    let audit = record(facts, planes, outcome).await;
+    let audit = record(facts, planes, operation, outcome).await;
     if stopped || terminal.is_some_and(|terminal| terminal.gate.stopped()) {
         Check::Stopped
     } else if audit.is_err() {
@@ -130,6 +131,7 @@ pub(crate) async fn confirm(
 async fn record(
     facts: &AcceptedBindFacts,
     planes: &Planes,
+    operation: &'static str,
     outcome: Outcome,
 ) -> Result<(), JournalError> {
     planes
@@ -140,7 +142,7 @@ async fn record(
             };
             let mut detail = json!({
                 "event": "operator.confirm",
-                "operation": "ability_access.grant",
+                "operation": operation,
                 "outcome": outcome.name(),
             });
             if let Some(reason) = outcome.reason() {

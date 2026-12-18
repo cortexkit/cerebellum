@@ -1,3 +1,4 @@
+use super::super::ability_access::GRANT;
 use super::*;
 use crate::{call_context::CALL_DEADLINE, run_arbitrated_route, HealthState};
 use std::time::Duration;
@@ -47,7 +48,14 @@ impl Fixture {
             self.request.clone(),
             CALL_DEADLINE.scope(
                 Instant::now() + budget,
-                confirm(&self.request, writer, &self.facts, &self.planes, summary),
+                confirm(
+                    &self.request,
+                    writer,
+                    &self.facts,
+                    &self.planes,
+                    GRANT,
+                    summary,
+                ),
             ),
         )
         .await
@@ -185,7 +193,7 @@ async fn local_refusals_are_audited_and_do_not_send_requests() {
     let f = Fixture::new();
     let (writer, mut outgoing) = mpsc::channel(8);
     assert_eq!(
-        confirm(&f.request, &writer, &f.facts, &f.planes, SUMMARY).await,
+        confirm(&f.request, &writer, &f.facts, &f.planes, GRANT, SUMMARY).await,
         unavailable("no_channel")
     );
     assert_eq!(
@@ -291,7 +299,7 @@ async fn assert_withdrawal(stop: Frame, terminal_outcome: Option<&str>, audit_re
     let (request, planes, facts) = (f.request.clone(), f.planes.clone(), f.facts.clone());
     let worker = async move {
         assert_eq!(
-            confirm(&request, &proxy, &facts, &planes, SUMMARY).await,
+            confirm(&request, &proxy, &facts, &planes, GRANT, SUMMARY).await,
             Check::Stopped
         );
         Ok(())

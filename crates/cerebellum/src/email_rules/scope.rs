@@ -9,7 +9,6 @@ const PUBLIC_MAIL_DOMAINS: &str = include_str!("../../resources/public-mail-doma
 pub(crate) struct ComputerId(String);
 
 impl ComputerId {
-    #[allow(dead_code, reason = "the Connected Devices reader attaches separately")]
     pub(crate) fn from_connected_devices_self(id: String) -> Option<Self> {
         super::hex128(&id).then_some(Self(id))
     }
@@ -36,7 +35,6 @@ pub(crate) enum RecipientScope {
 impl RecipientScope {
     /// Validate the operator input before doing any Mail reads. The optional
     /// value is permitted only for an exact or a domain scope.
-    #[allow(dead_code, reason = "the management writer attaches separately")]
     pub(crate) fn parse(kind: &str, value: Option<&str>) -> Result<Self, ScopeError> {
         match (kind, value) {
             ("exact", Some(value)) if address_parts(value).is_some() => Ok(Self::Exact {

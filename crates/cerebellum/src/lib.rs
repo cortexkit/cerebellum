@@ -2291,6 +2291,13 @@ fn prepare_module(
             config.module_id.clone(),
         ),
     );
+    let _ = planes
+        .management
+        .email_computer
+        .set(email_rules::ComputerReader::supervised(
+            config.connection_file_path.clone(),
+            config.module_id.clone(),
+        ));
     prepare(&mut planes);
     // Test entry points never bind the operator's runtime socket. Failure to
     // bind the extension listener leaves the Chrome extension disconnected;

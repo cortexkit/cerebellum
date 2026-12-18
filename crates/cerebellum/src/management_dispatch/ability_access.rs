@@ -57,7 +57,11 @@ pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) 
         && (is_phone(facts.principal.as_ref())
             || serde_json::from_slice::<Value>(&frame.body)
                 .ok()
-                .is_some_and(|body| body["method"].as_str().is_some_and(is_operation)))
+                .is_some_and(|body| {
+                    body["method"].as_str().is_some_and(|method| {
+                        is_operation(method) || super::email::is_operation(method)
+                    })
+                }))
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +109,10 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
     } else {
         None
     }
+}
+
+pub(super) fn admits_settings_write(facts: &AcceptedBindFacts) -> bool {
+    admit(facts, GRANT).is_some()
 }
 
 struct Params<'a> {
@@ -185,7 +193,7 @@ impl<'a> GrantParams<'a> {
     }
 }
 
-fn member<'a, T>(
+pub(super) fn member<'a, T>(
     object: &'a Map<String, Value>,
     key: &str,
     path: &str,
@@ -197,11 +205,11 @@ fn member<'a, T>(
     convert(value).ok_or_else(|| invalid(path, "wrong_type"))
 }
 
-fn pointer(parent: &str, member: &str) -> String {
+pub(super) fn pointer(parent: &str, member: &str) -> String {
     format!("{parent}/{}", member.replace('~', "~0").replace('/', "~1"))
 }
 
-fn invalid(field: impl AsRef<str>, reason: &str) -> Value {
+pub(super) fn invalid(field: impl AsRef<str>, reason: &str) -> Value {
     json!({"outcome": "invalid_request", "detail": {"field": field.as_ref(), "reason": reason}})
 }
 

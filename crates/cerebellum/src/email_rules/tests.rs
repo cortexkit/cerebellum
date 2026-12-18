@@ -238,10 +238,18 @@ async fn replace_is_atomic_agent_scoped_and_never_reuses_ids() {
             .await,
         Err(Error::RuleUnknown)
     );
-    assert_eq!(
-        store.add(replacement(), || false).await,
-        Err(Error::Stopped)
-    );
+    let guard = store.state.lock().await;
+    let live = std::cell::Cell::new(true);
+    let save = store.add(replacement(), || live.get());
+    tokio::pin!(save);
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(save.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    live.set(false);
+    drop(guard);
+    assert_eq!(save.await, Err(Error::Stopped));
     assert_eq!(
         store.list(None).await.unwrap(),
         [first.clone(), second.clone()]

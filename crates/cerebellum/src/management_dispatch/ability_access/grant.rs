@@ -84,6 +84,7 @@ impl Call<'_> {
             self.writer,
             self.facts,
             self.planes,
+            super::GRANT,
             &summary,
         )
         .await

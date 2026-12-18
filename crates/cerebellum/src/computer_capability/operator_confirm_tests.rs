@@ -217,7 +217,14 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
         grant_request.clone(),
         crate::call_context::CALL_DEADLINE.scope(
             tokio::time::Instant::now() + Duration::from_secs(300),
-            grant::confirm(&grant_request, &writer, &facts, &planes, grant_summary),
+            grant::confirm(
+                &grant_request,
+                &writer,
+                &facts,
+                &planes,
+                crate::management_dispatch::ability_access::GRANT,
+                grant_summary,
+            ),
         ),
     );
     let daemon = async {
