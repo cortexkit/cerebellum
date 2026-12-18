@@ -433,6 +433,8 @@ struct WhyTotals {
     containers: u64,
     unavailable: u64,
     no_rows: u64,
+    /// Conversations whose listed page was empty, which pass as `empty`.
+    empty: u64,
     with_orphans: u64,
     with_recoverable: u64,
     recoverable_unknown: u64,
@@ -472,11 +474,12 @@ impl std::fmt::Display for WhyTotals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "containers={} unavailable={} no_rows={} with_orphans={} with_recoverable={} \
-             recoverable_unknown={} absent_columns={}",
+            "containers={} unavailable={} no_rows={} empty={} with_orphans={} \
+             with_recoverable={} recoverable_unknown={} absent_columns={}",
             self.containers,
             self.unavailable,
             self.no_rows,
+            self.empty,
             self.with_orphans,
             self.with_recoverable,
             self.recoverable_unknown,
@@ -695,7 +698,14 @@ impl Driver {
                 ..
             } = counts;
             let more = u8::from(more);
-            let verdict = if passed { "pass" } else { "fail" };
+            // A conversation with no messages to list is correctly empty.
+            let empty = passed && token == Token::Messages && listed == 0;
+            why_totals.empty += u64::from(empty);
+            let verdict = match (empty, passed) {
+                (true, _) => "empty",
+                (false, true) => "pass",
+                (false, false) => "fail",
+            };
             match token {
                 Token::Mail => {
                     let index_count_ok = u8::from(index_count_ok);
@@ -819,7 +829,9 @@ impl Driver {
                         .is_some_and(|text| !text.trim().is_empty())
                 })
                 .count();
-            if counts.texts == 0 {
+            // An empty page passes and is reported as `empty`; a listed
+            // page with no text fails.
+            if counts.listed > 0 && counts.texts == 0 {
                 return Err("no message text");
             }
         }
@@ -1511,15 +1523,15 @@ mod tests {
     async fn messages_checks_listed_text_without_a_get() {
         let token = Token::Messages;
         let no_totals = format!(
-            "why totals: containers=0 unavailable=0 no_rows=0 with_orphans=0 with_recoverable=0 \
-             recoverable_unknown=0 absent_columns=0{}",
+            "why totals: containers=0 unavailable=0 no_rows=0 empty=0 with_orphans=0 \
+             with_recoverable=0 recoverable_unknown=0 absent_columns=0{}",
             reasons(&[])
         );
         let why = reasons(&[]);
         let empty = format!(
             "container 1 why: joined=0 orphans=0 recoverable=na absent_columns=0{why}\n\
-             why totals: containers=1 unavailable=0 no_rows=1 with_orphans=0 with_recoverable=0 \
-             recoverable_unknown=1 absent_columns=0{why}"
+             why totals: containers=1 unavailable=0 no_rows=1 empty=1 with_orphans=0 \
+             with_recoverable=0 recoverable_unknown=1 absent_columns=0{why}"
         );
         for (items, expect, output, diagnosed) in [
             (
@@ -1528,10 +1540,11 @@ mod tests {
                 format!("container 1: listed=1 more=0 text=1 pass\n{no_totals}"),
                 false,
             ),
+            // No messages to list: the conversation is empty, and passes.
             (
                 vec![],
-                Err("container check failed"),
-                format!("container 1: listed=0 more=0 text=0 fail\n{empty}"),
+                Ok(()),
+                format!("container 1: listed=0 more=0 text=0 empty\n{empty}"),
                 true,
             ),
         ] {
@@ -1797,7 +1810,7 @@ mod tests {
                     "containers: 2\ncontainer 1: listed=1 more=0 text=0 fail\n\
                      container 1 why: joined=1 orphans=0 recoverable=na absent_columns=0{why}\n\
                      container 2: listed=1 more=0 text=1 pass\n\
-                     why totals: containers=1 unavailable=0 no_rows=0 with_orphans=0 \
+                     why totals: containers=1 unavailable=0 no_rows=0 empty=0 with_orphans=0 \
                      with_recoverable=0 recoverable_unknown=1 absent_columns=0{why}\n"
                 )
             )
