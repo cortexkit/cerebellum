@@ -436,6 +436,15 @@ test("stamped keyboard clicks still derive from Enter and Space anchors", async 
   }
 });
 
+test("a detail-one click on the Enter target stops the plan even inside the stamped task", async () => {
+  const field = { localName: "button", type: "button" };
+  const { f, epoch, run } = await typing([key("keyDown", "Enter", { text: "\r" }), key("keyUp", "Enter")], (type, event) => {
+    if (type === "keyDown") event("click", { detail: 1 });
+  }, { field, stampedClicks: true });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+});
+
 test("implicit Enter submission follows beforeinput directly, but not an intervening event", async () => {
   const form = { getRootNode: () => ({ querySelectorAll: () => [submit] }) };
   const submit = { localName: "button", type: "submit", form, matches: () => false };
