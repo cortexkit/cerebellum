@@ -159,10 +159,13 @@ fn intervening_write_does_not_save_unconfirmed_inserts_or_upgrades() {
 
 #[test]
 fn retry_recovers_the_store_before_recording_a_fresh_write() {
+    let _health = crate::computer_grants::preserve_durable_grant_store_health_for_test();
     let scratch = Scratch::new();
     let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
     let id = reopen(&path).upsert(row(), NOW).unwrap();
-    let store = Arc::new(reopen(&path));
+    let mut store = reopen(&path);
+    store.reports_durable_health = true;
+    store.note_durable_store_health();
     let previous = store.live_rows(None, NOW).unwrap().remove(0);
     let marker = FilesystemAgentGrantStorage::new(&path).marker_path();
     fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
@@ -172,6 +175,10 @@ fn retry_recovers_the_store_before_recording_a_fresh_write() {
     ));
     assert!(marker.is_file());
     assert!(store.store_error().is_some());
+    assert_eq!(
+        crate::computer_grants::durable_grant_store_health(),
+        "unreadable"
+    );
     assert!(!store.can_record());
     assert!(matches!(
         store.live_rows(None, NOW + 1),
@@ -196,6 +203,10 @@ fn retry_recovers_the_store_before_recording_a_fresh_write() {
         Ok(BrowserAnswerWrite::Applied(_))
     ));
     assert!(store.store_error().is_none());
+    assert_eq!(
+        crate::computer_grants::durable_grant_store_health(),
+        "loaded"
+    );
     assert!(!marker.exists());
     drop(store);
     let rows = reopen(&path).live_rows(None, NOW + 1).unwrap();
@@ -210,6 +221,7 @@ fn retry_recovers_the_store_before_recording_a_fresh_write() {
 
 #[test]
 fn startup_must_recover_before_serving_the_first_lookup() {
+    let _health = crate::computer_grants::preserve_durable_grant_store_health_for_test();
     let scratch = Scratch::new();
     let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
     fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
@@ -220,8 +232,42 @@ fn startup_must_recover_before_serving_the_first_lookup() {
     let unavailable = reopen(&path);
     assert!(unavailable.store_error().is_some());
     assert!(unavailable.live_rows(None, NOW + 1).is_err());
+    unavailable.note_durable_store_health();
+    assert_eq!(
+        crate::computer_grants::durable_grant_store_health(),
+        "unreadable"
+    );
+    let crate::ModuleControlResponse::HealthCheck {
+        detail: Some(detail),
+        ..
+    } = module_health()
+    else {
+        panic!("expected a health detail for the unavailable store");
+    };
+    assert_marker_remedy(&detail);
+    let grants = crate::computer_grants::ComputerGrants::in_memory()
+        .with_agent_grants(Arc::new(unavailable));
+    assert_marker_remedy(grants.list()["store"]["detail"].as_str().unwrap());
+    let refusal = grants.revoke("head", "app.new", false);
+    assert_eq!(refusal["outcome"], "store_unavailable");
+    assert_marker_remedy(refusal["remedy"].as_str().unwrap());
     assert!(reopen(&path).live_rows(None, NOW + 1).unwrap().is_empty());
     assert!(!path.exists());
+}
+
+fn assert_marker_remedy(detail: &str) {
+    assert!(detail.contains("agent-grants.json.pending"), "{detail}");
+    assert!(detail.contains("remain unavailable"), "{detail}");
+    assert!(detail.contains("restart retries recovery"), "{detail}");
+    assert!(detail.contains("known-good copy"), "{detail}");
+}
+
+fn module_health() -> crate::ModuleControlResponse {
+    crate::control::health_report(
+        &crate::HealthState::new(),
+        &crate::RouteBindings::default(),
+        None,
+    )
 }
 
 #[test]
@@ -252,9 +298,52 @@ fn corrupt_pending_marker_blocks_loading_even_valid_live_grants() {
             Err(AgentGrantStoreError::Corrupt { .. })
         ));
         assert!(!store.can_record());
+        assert_marker_remedy(store.pending_recovery_remedy().unwrap());
         assert!(store.upsert(row(), NOW + 1).is_err());
         assert_eq!(fs::read(&path).unwrap(), live_bytes);
         assert_eq!(fs::read(&marker).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn outer_checksum_covers_direction_and_before_image() {
+    for changed_field in ["direction", "before"] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+        let marker = FilesystemAgentGrantStorage::new(&path).marker_path();
+        let store = reopen(&path);
+        store.upsert(row(), NOW).unwrap();
+        fail_grant_write_at(&[FaultPoint::Cleanup]);
+        assert!(matches!(
+            answer(&store, website(COMPOSE, "el-confirmed"), None),
+            Ok(BrowserAnswerWrite::Applied(_))
+        ));
+        drop(store);
+
+        let live_bytes = fs::read(&path).unwrap();
+        let mut pending: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(pending["direction"], "Widening");
+        assert!(pending["before"].is_object());
+        pending[changed_field] = if changed_field == "direction" {
+            serde_json::json!("Narrowing")
+        } else {
+            serde_json::Value::Null
+        };
+        let pending = serde_json::to_vec(&pending).unwrap();
+        fs::write(&marker, &pending).unwrap();
+
+        let store = reopen(&path);
+        assert!(
+            matches!(
+                store.live_rows(None, NOW + 1),
+                Err(AgentGrantStoreError::Corrupt { .. })
+            ),
+            "{changed_field}"
+        );
+        assert!(!store.can_record());
+        assert_eq!(fs::read(&path).unwrap(), live_bytes);
+        assert_eq!(fs::read(&marker).unwrap(), pending);
     }
 }
 
@@ -373,6 +462,129 @@ fn cleanup_retries_before_next_write_without_undoing_confirmation() {
             .iter()
             .any(|row| row.card_ref.as_deref() == Some("el-confirmed")));
     }
+}
+
+#[test]
+fn confirmed_widening_reports_pending_cleanup_until_a_write_clears_it() {
+    let _health = crate::computer_grants::preserve_durable_grant_store_health_for_test();
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let marker = FilesystemAgentGrantStorage::new(&path).marker_path();
+    let mut store = reopen(&path);
+    store.reports_durable_health = true;
+    store.note_durable_store_health();
+
+    fail_grant_write_at(&[FaultPoint::Cleanup]);
+    assert!(matches!(
+        answer(&store, website(COMPOSE, "el-confirmed"), None),
+        Ok(BrowserAnswerWrite::Applied(_))
+    ));
+    assert!(marker.is_file());
+    let reply = module_health();
+    assert!(
+        matches!(
+            reply,
+            subc_protocol::session::ModuleControlResponse::HealthCheck {
+                status: subc_protocol::session::HealthStatus::Degraded,
+                detail: Some(ref detail),
+                ..
+            } if detail.contains("grant cleanup pending")
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(
+        crate::computer_grants::durable_grant_store_health(),
+        "loaded"
+    );
+
+    assert!(!store.revoke("missing-grant", NOW + 1).unwrap());
+    assert!(!marker.exists());
+    let reply = module_health();
+    assert!(
+        matches!(
+            reply,
+            subc_protocol::session::ModuleControlResponse::HealthCheck { ref detail, .. }
+                if !detail.as_deref().is_some_and(|text| text.contains("grant cleanup pending"))
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(reopen(&path).live_rows(None, NOW + 1).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn normal_shutdown_removes_a_confirmed_widening_marker() {
+    use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let marker = FilesystemAgentGrantStorage::new(&path).marker_path();
+    let store = Arc::new(reopen(&path));
+    fail_grant_write_at(&[FaultPoint::Cleanup]);
+    assert!(matches!(
+        answer(&store, website(COMPOSE, "el-confirmed"), None),
+        Ok(BrowserAnswerWrite::Applied(_))
+    ));
+    assert!(marker.is_file());
+
+    let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
+    let management = crate::management::ManagementPlane::new(Arc::new(
+        crate::management::PlatformResolver::new(),
+    ));
+    planes.management = Arc::new(management.with_agent_grants(store));
+    let config = crate::ModuleConfig {
+        connection_file_path: PathBuf::new(),
+        module_id: crate::DEFAULT_MODULE_ID.into(),
+        health: Default::default(),
+        agent_cursor: false,
+        browser: crate::BrowserSurface::NotConfigured,
+    };
+    let (mut daemon, module) = tokio::io::duplex(64 * 1024);
+    let (mut module_read, module_write) = tokio::io::split(module);
+    let peer = async move {
+        let hello = subc_transport::read_frame(&mut daemon)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        let ack = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::HelloAck,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            hello.header.corr,
+            serde_json::to_vec(&serde_json::json!({
+                "negotiated_ver": PROTOCOL_VERSION,
+                "subc_ops": [],
+                "subc_capabilities": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        subc_transport::write_frame(&mut daemon, &ack)
+            .await
+            .unwrap();
+        // A serving connection ends normally when its peer closes the stream.
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            crate::serve_until_disconnect(
+                &mut module_read,
+                module_write,
+                &config,
+                planes,
+                None,
+                None
+            ),
+            peer,
+        )
+    })
+    .await
+    .expect("the module finished teardown after EOF");
+    result.unwrap();
+
+    assert!(!marker.exists());
+    assert_eq!(reopen(&path).live_rows(None, NOW + 1).unwrap().len(), 1);
 }
 
 #[test]

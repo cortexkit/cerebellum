@@ -2112,6 +2112,7 @@ struct ShutdownTeardownState {
     user_browser: user_browser_bridge::UserBrowserBridge,
     sessions: browser_session::BrowserSessions,
     browser: Option<BrowserConfig>,
+    agent_grants: Arc<agent_grants::AgentGrants>,
     // Its in-use marker is removed last, once nothing more can be delivered.
     private_content: Arc<private_content::PrivateContent>,
     idle_enforcer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -2131,22 +2132,20 @@ impl Drop for MarkTeardownFinished {
 
 impl ShutdownTeardown {
     fn new(
-        sessions: browser_session::BrowserSessions,
+        planes: &Planes,
         browser: Option<BrowserConfig>,
         idle_enforcer: Option<tokio::task::JoinHandle<()>>,
         cursor: Option<computer_capability::cursor::Coordinator>,
-        user_browser: user_browser_bridge::UserBrowserBridge,
-        private_content: Arc<private_content::PrivateContent>,
-        browser_resumes: Arc<browser_held::Tasks>,
     ) -> Self {
         let (finished, _) = tokio::sync::watch::channel(false);
         Self(Arc::new(ShutdownTeardownState {
-            browser_resumes,
+            browser_resumes: Arc::clone(&planes.browser_resumes),
             cursor,
-            user_browser,
-            sessions,
+            user_browser: planes.user_browser.clone(),
+            sessions: planes.sessions.clone(),
             browser,
-            private_content,
+            agent_grants: Arc::clone(planes.management.agent_grants()),
+            private_content: Arc::clone(&planes.private_content),
             idle_enforcer: std::sync::Mutex::new(idle_enforcer),
             started: std::sync::atomic::AtomicBool::new(false),
             finished,
@@ -2190,6 +2189,9 @@ impl ShutdownTeardown {
                 });
                 let resumes = finished.0.browser_resumes.stop_and_join(resume_deadline);
                 let _ = tokio::join!(browser, resumes);
+                let grants = Arc::clone(&finished.0.agent_grants);
+                let _ =
+                    tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
                 // Serving has stopped, so no further reply can be delivered:
                 // a clean ending may now tell the next start that every mark
                 // reached disk. A crash never gets here and leaves the marker.
@@ -2362,13 +2364,10 @@ fn prepare_module(
         })
     });
     let teardown = ShutdownTeardown::new(
-        planes.sessions.clone(),
+        &planes,
         browser_config.clone(),
         idle_enforcer,
         planes_cursor(&planes),
-        planes.user_browser.clone(),
-        Arc::clone(&planes.private_content),
-        Arc::clone(&planes.browser_resumes),
     );
     module_runtime::Prepared {
         planes,
@@ -2489,13 +2488,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let teardown = ShutdownTeardown::new(
-        planes.sessions.clone(),
+        &planes,
         browser_config.cloned(),
         idle_enforcer,
         planes_cursor(&planes),
-        planes.user_browser.clone(),
-        Arc::clone(&planes.private_content),
-        Arc::clone(&planes.browser_resumes),
     );
     serve_then_tear_down(read_half, write_half, config, planes, &teardown).await
 }

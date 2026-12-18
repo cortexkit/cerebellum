@@ -57,20 +57,6 @@ impl ComputerGrants {
         self.authorizing_row(caller, need)
     }
 
-    pub(crate) fn note_durable_store_health(store: &crate::agent_grants::AgentGrants) {
-        Self::note_durable_store_availability(store.store_error().is_none());
-    }
-
-    pub(crate) fn note_durable_store_availability(available: bool) {
-        super::DURABLE_STORE_STATE.store(
-            if available {
-                super::STORE_STATE_LOADED
-            } else {
-                super::STORE_STATE_UNREADABLE
-            },
-            std::sync::atomic::Ordering::Release,
-        );
-    }
     pub(super) fn write_agent_answer(
         &self,
         open: &AnsweredQuestion,
@@ -141,7 +127,11 @@ impl ComputerGrants {
         let rows = match store.live_rows(None, store.now_ms()) {
             Ok(rows) => rows,
             Err(error) => {
-                return serde_json::json!({"grants":[],"other_machine_grants":[],"unbound_grants":[],"store":{"state":"unreadable","reason":"grant_store_unreadable","detail":error.to_string()}})
+                let detail = match store.pending_recovery_remedy() {
+                    Some(remedy) => format!("{error}. {remedy}"),
+                    None => error.to_string(),
+                };
+                return serde_json::json!({"grants":[],"other_machine_grants":[],"unbound_grants":[],"store":{"state":"unreadable","reason":"grant_store_unreadable","detail":detail}});
             }
         };
         let mut bound = Vec::new();
@@ -186,7 +176,10 @@ impl ComputerGrants {
         let rows = match store.live_rows(None, now) {
             Ok(rows) => rows,
             Err(_) => {
-                return serde_json::json!({"outcome":"store_unavailable","reason":"grant_store_unreadable","remedy":"repair or remove the grant store file, then restart the module"})
+                let remedy = store
+                    .pending_recovery_remedy()
+                    .unwrap_or("repair or remove the grant store file, then restart the module");
+                return serde_json::json!({"outcome":"store_unavailable","reason":"grant_store_unreadable","remedy":remedy});
             }
         };
         let count = rows.iter().filter(|row| matches(row)).count();

@@ -253,7 +253,7 @@ impl Planes {
                         .unwrap_or_else(agent_grants::AgentGrants::unavailable)
                         .with_lease_clock(lease_clock.clone()),
                 );
-                computer_grants::ComputerGrants::note_durable_store_health(&grants);
+                grants.note_durable_store_health();
                 (
                     Arc::new(
                         computer_grants::ComputerGrants::in_memory()

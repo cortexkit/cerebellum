@@ -1540,15 +1540,7 @@ async fn original_key_withdraw_and_cancel_stop_queued_resumptions_before_dispatc
 #[tokio::test]
 async fn module_teardown_aborts_and_joins_owned_resumptions_within_its_existing_budget() {
     let (planes, _consent, _page, gate) = queued_fixture(1, 1).await;
-    let teardown = ShutdownTeardown::new(
-        planes.sessions.clone(),
-        None,
-        None,
-        None,
-        planes.user_browser.clone(),
-        Arc::clone(&planes.private_content),
-        Arc::clone(&planes.browser_resumes),
-    );
+    let teardown = ShutdownTeardown::new(&planes, None, None, None);
     tokio::time::timeout(
         browser_session::SHUTDOWN_TEARDOWN_BUDGET,
         teardown.run_or_join(),

@@ -205,6 +205,7 @@ impl DiskRevoke {
         use crate::agent_grants::{AgentGrantStorage, AgentGrantStoreState, BrowserTarget};
 
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        crate::agent_grants::clear_grant_write_faults();
         let root = std::env::temp_dir().join(format!(
             "grant-revoke-durability-{}-{}",
             std::process::id(),
@@ -279,6 +280,7 @@ impl DiskRevoke {
 #[cfg(unix)]
 impl Drop for DiskRevoke {
     fn drop(&mut self) {
+        crate::agent_grants::clear_grant_write_faults();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

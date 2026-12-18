@@ -20,22 +20,63 @@ fn create_dir_all_and_sync(
     path: &Path,
     mut sync: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    create_dir_all(path)?;
-    // A previous attempt (or another subsystem) may already have created a
-    // directory without syncing its parent. Flush its entry even if it exists.
-    for ancestor in path.ancestors() {
-        sync(if ancestor.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            ancestor
-        })?;
+    let mut missing = Vec::new();
+    let mut ancestor = path;
+    let existing = loop {
+        if ancestor.as_os_str().is_empty() {
+            ancestor = Path::new(".");
+        }
+        match fs::metadata(ancestor) {
+            Ok(metadata) if metadata.is_dir() => break ancestor,
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::NotADirectory)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(ancestor);
+                ancestor = ancestor.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+
+    let mut created = Vec::new();
+    let result = (|| {
+        for &directory in missing.iter().rev() {
+            match create_private_directory(directory) {
+                Ok(()) => created.push(directory),
+                Err(error)
+                    if error.kind() == io::ErrorKind::AlreadyExists && directory.is_dir() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Flush the new entries bottom-up, including the first existing
+        // parent. Higher ancestors have no entries changed by this creation.
+        for directory in missing.into_iter().chain([existing]) {
+            sync(directory)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // A retry must not mistake an unsynced directory for an existing
+        // parent. Remove only empty directories created by this attempt.
+        for directory in created.into_iter().rev() {
+            let _ = fs::remove_dir(directory);
+        }
     }
-    Ok(())
+    result
+}
+
+#[cfg(not(windows))]
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 #[cfg(unix)]
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     let mut current = std::path::PathBuf::new();
     for component in path.components() {
         current.push(component);
@@ -48,7 +89,7 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
                 "an existing path component is not a directory",
             ));
         }
-        match fs::DirBuilder::new().mode(0o700).create(&current) {
+        match create_private_directory(&current) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && current.is_dir() => {}
             Err(error) => return Err(error),
@@ -415,10 +456,40 @@ mod tests {
     }
 
     #[test]
-    fn durable_creation_retries_syncing_existing_ancestors_after_failure() {
+    fn durable_creation_does_not_open_an_execute_only_ancestor_above_the_data_home() {
+        let scratch =
+            std::env::temp_dir().join(format!("private-fs-traverse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let home = scratch.join("data-home");
+        let journal = home.join("journal");
+        let nested = journal.join("nested");
+        create_dir_all(&home).unwrap();
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o100)).unwrap();
+
+        let mut synced = Vec::new();
+        let result = create_dir_all_and_sync(&nested, |path| {
+            synced.push(path.to_path_buf());
+            let result = sync_directory(path);
+            // Privileged runners can open an execute-only directory; exercise
+            // the same permission failure there if the barrier reaches it.
+            if path == scratch && result.is_ok() {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                result
+            }
+        });
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&scratch).unwrap();
+        result.unwrap();
+        assert_eq!(synced, [nested, journal, home]);
+    }
+
+    #[test]
+    fn durable_creation_retries_all_new_directory_barriers_after_failure() {
         let scratch =
             std::env::temp_dir().join(format!("private-fs-durable-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir(&scratch).unwrap();
         let journal = scratch.join("journal");
         let nested = journal.join("nested");
         let mut synced = Vec::new();
@@ -433,6 +504,7 @@ mod tests {
         });
         assert!(error.is_err());
         assert_eq!(synced, [nested.clone(), journal.clone()]);
+        assert!(!journal.exists());
 
         synced.clear();
         create_dir_all_and_sync(&nested, |path| {
@@ -440,8 +512,7 @@ mod tests {
             sync_directory(path)
         })
         .unwrap();
-        assert_eq!(&synced[..3], [nested, journal, scratch.clone()]);
-        assert!(synced.contains(&std::env::temp_dir()));
+        assert_eq!(synced, [nested, journal, scratch.clone()]);
         fs::remove_dir_all(scratch).unwrap();
     }
 

@@ -394,6 +394,8 @@ pub fn this_machine_uuid() -> Option<String> {
 const STORE_STATE_NOT_OPENED: u8 = 0;
 const STORE_STATE_LOADED: u8 = 1;
 const STORE_STATE_UNREADABLE: u8 = 2;
+const STORE_STATE_RECOVERY_REQUIRED: u8 = 3;
+const STORE_STATE_CLEANUP_PENDING: u8 = 4;
 
 static DURABLE_STORE_STATE: AtomicU8 = AtomicU8::new(STORE_STATE_NOT_OPENED);
 
@@ -401,10 +403,54 @@ static DURABLE_STORE_STATE: AtomicU8 = AtomicU8::new(STORE_STATE_NOT_OPENED);
 /// force (`loaded`), withheld because the store could not be read or recovered
 /// (`unreadable`), or the store has not been opened in this process.
 pub fn durable_grant_store_health() -> &'static str {
+    durable_grant_store_health_report().0
+}
+
+pub(crate) fn durable_grant_store_health_report() -> (&'static str, Option<&'static str>) {
     match DURABLE_STORE_STATE.load(Ordering::Acquire) {
-        STORE_STATE_LOADED => "loaded",
-        STORE_STATE_UNREADABLE => "unreadable",
-        _ => "not_opened",
+        STORE_STATE_LOADED => ("loaded", None),
+        STORE_STATE_UNREADABLE => ("unreadable", None),
+        STORE_STATE_RECOVERY_REQUIRED => (
+            "unreadable",
+            Some(crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY),
+        ),
+        STORE_STATE_CLEANUP_PENDING => ("loaded", Some("grant cleanup pending")),
+        _ => ("not_opened", None),
+    }
+}
+
+pub(crate) fn note_durable_grant_store_health(
+    available: bool,
+    pending: Option<crate::agent_grants::PendingGrantHealth>,
+) {
+    use crate::agent_grants::PendingGrantHealth;
+    let status = match (available, pending) {
+        (true, Some(PendingGrantHealth::ConfirmedWideningCleanup)) => STORE_STATE_CLEANUP_PENDING,
+        (true, _) => STORE_STATE_LOADED,
+        (false, Some(PendingGrantHealth::RecoveryRequired)) => STORE_STATE_RECOVERY_REQUIRED,
+        (false, _) => STORE_STATE_UNREADABLE,
+    };
+    DURABLE_STORE_STATE.store(status, Ordering::Release);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn preserve_durable_grant_store_health_for_test() -> impl Drop {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    struct RestoreState {
+        previous: u8,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for RestoreState {
+        fn drop(&mut self) {
+            DURABLE_STORE_STATE.store(self.previous, Ordering::Release);
+        }
+    }
+    let guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    RestoreState {
+        previous: DURABLE_STORE_STATE.load(Ordering::Acquire),
+        _guard: guard,
     }
 }
 
@@ -1321,7 +1367,7 @@ impl ComputerGrants {
             crate::agent_grants::AgentGrants::open_durable(machine_uuid)
                 .unwrap_or_else(crate::agent_grants::AgentGrants::unavailable),
         );
-        Self::note_durable_store_health(&grants);
+        grants.note_durable_store_health();
         Self::in_memory().with_agent_grants(grants)
     }
 

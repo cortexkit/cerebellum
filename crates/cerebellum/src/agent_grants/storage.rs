@@ -32,6 +32,22 @@ pub trait AgentGrantStorage: Send + Sync {
     fn retry_recovery(&self) -> Result<(), AgentGrantStoreError> {
         Ok(())
     }
+
+    #[doc(hidden)]
+    fn retry_cleanup(&self) -> Result<(), AgentGrantStoreError> {
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn pending_health(&self) -> Option<PendingGrantHealth> {
+        None
+    }
+}
+
+#[doc(hidden)]
+pub enum PendingGrantHealth {
+    RecoveryRequired,
+    ConfirmedWideningCleanup,
 }
 
 #[doc(hidden)]
@@ -115,8 +131,13 @@ impl FilesystemAgentGrantStorage {
 impl AgentGrantStorage for FilesystemAgentGrantStorage {
     fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
         let mut status = lock(&self.pending);
-        if let Some(marker) = PendingMarker::load(&self.marker_path())? {
-            self.reconcile(&marker, &mut status)?;
+        match PendingMarker::load(&self.marker_path()) {
+            Ok(Some(marker)) => self.reconcile(&marker, &mut status)?,
+            Ok(None) => {}
+            Err(error) => {
+                *status = PendingStatus::NeedsRecovery;
+                return Err(error);
+            }
         }
         read_optional(&self.path)
             .map_err(unreadable)?
@@ -144,6 +165,20 @@ impl AgentGrantStorage for FilesystemAgentGrantStorage {
 
     fn retry_recovery(&self) -> Result<(), AgentGrantStoreError> {
         self.clear_pending(&mut lock(&self.pending))
+    }
+
+    fn retry_cleanup(&self) -> Result<(), AgentGrantStoreError> {
+        self.clear_pending_cleanup(&mut lock(&self.pending))
+    }
+
+    fn pending_health(&self) -> Option<PendingGrantHealth> {
+        match *lock(&self.pending) {
+            PendingStatus::NeedsRecovery => Some(PendingGrantHealth::RecoveryRequired),
+            PendingStatus::NeedsCleanup {
+                confirmed_widening: true,
+            } => Some(PendingGrantHealth::ConfirmedWideningCleanup),
+            _ => None,
+        }
     }
 }
 
@@ -378,4 +413,9 @@ pub(super) fn fail_grant_write_at(points: &[FaultPoint]) {
 #[cfg(all(test, unix))]
 pub(super) fn fail_grant_write_after(point: FaultPoint, skip: usize) {
     FAILURES.with_borrow_mut(|faults| faults.push((point, skip)));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_grant_write_faults() {
+    FAILURES.with_borrow_mut(Vec::clear);
 }

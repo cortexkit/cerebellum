@@ -1,6 +1,6 @@
 use super::{
     lock, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, GrantState,
-    GrantSubject, GrantWriteDirection, GrantWriteFailure,
+    GrantSubject, GrantWriteDirection, GrantWriteFailure, PendingGrantHealth,
 };
 
 impl AgentGrants {
@@ -16,12 +16,26 @@ impl AgentGrants {
         if state.after_recovery.is_some() {
             self.storage.retry_recovery()?;
             state.stored = Ok(state.after_recovery.take().expect("fenced projection"));
-            self.note_availability(true);
+            self.changed
+                .send_modify(|version| *version = version.wrapping_add(1));
         }
-        state.stored.as_ref().map(|_| ()).map_err(Clone::clone)
+        state.stored.as_ref().map_err(Clone::clone)?;
+        let result = self.storage.retry_cleanup();
+        self.refresh_durable_health(state);
+        result
     }
 
     pub(super) fn save_transition(
+        &self,
+        state: &mut GrantState,
+        next: &mut AgentGrantStoreState,
+    ) -> Result<(), AgentGrantStoreError> {
+        let result = self.save_transition_locked(state, next);
+        self.refresh_durable_health(state);
+        result
+    }
+
+    fn save_transition_locked(
         &self,
         state: &mut GrantState,
         next: &mut AgentGrantStoreState,
@@ -75,7 +89,8 @@ impl AgentGrants {
                     detail: format!("grant write requires recovery: {original}; {recovery}"),
                 };
                 state.after_recovery = std::mem::replace(&mut state.stored, Err(fence)).ok();
-                self.note_availability(false);
+                self.changed
+                    .send_modify(|version| *version = version.wrapping_add(1));
                 original
             }
         }
@@ -90,12 +105,37 @@ impl AgentGrants {
             .send_modify(|version| *version = version.wrapping_add(1));
     }
 
-    fn note_availability(&self, available: bool) {
+    pub(crate) fn retry_cleanup_on_shutdown(&self) {
+        let state = lock(&self.state);
+        // Removing a marker that still needs reconciliation could expose an
+        // unconfirmed grant. Shutdown retries only known-safe cleanup.
+        let _ = self.storage.retry_cleanup();
+        self.refresh_durable_health(&state);
+    }
+
+    pub(crate) fn pending_recovery_remedy(&self) -> Option<&'static str> {
+        matches!(
+            self.storage.pending_health(),
+            Some(PendingGrantHealth::RecoveryRequired)
+        )
+        .then_some(super::PENDING_GRANT_RECOVERY_REMEDY)
+    }
+
+    pub(crate) fn note_durable_store_health(&self) {
+        self.publish_durable_health(&lock(&self.state));
+    }
+
+    fn refresh_durable_health(&self, state: &GrantState) {
         if self.reports_durable_health {
-            crate::computer_grants::ComputerGrants::note_durable_store_availability(available);
+            self.publish_durable_health(state);
         }
-        self.changed
-            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    fn publish_durable_health(&self, state: &GrantState) {
+        crate::computer_grants::note_durable_grant_store_health(
+            state.stored.is_ok(),
+            self.storage.pending_health(),
+        );
     }
 
     fn durable_changes(

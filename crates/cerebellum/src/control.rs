@@ -649,6 +649,8 @@ async fn send_principal_denied(
 /// The bus connection tracker can degrade health. When the agent-cursor helper
 /// has a PID, health checks its OS process-start time without querying the helper.
 pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleControlResponse {
+    let (grant_store_health, grant_store_detail) =
+        computer_grants::durable_grant_store_health_report();
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(serde_json::Value::Object(metrics)),
         ..
@@ -779,7 +781,7 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         );
         metrics.insert(
             "computerGrantStore".to_string(),
-            serde_json::Value::from(computer_grants::durable_grant_store_health()),
+            serde_json::Value::from(grant_store_health),
         );
         metrics.insert(
             "openAppLaunchHistory".to_string(),
@@ -858,6 +860,9 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             "frontingRestoreExpiredAtWriteInternal".to_string(),
             json!(crate::terminal_arbiter::restore_preparation::expired_internal()),
         );
+    }
+    if let Some(detail) = grant_store_detail {
+        degrade_health(&mut report, detail);
     }
     event_publish::gauges().annotate_health(&mut report);
     report

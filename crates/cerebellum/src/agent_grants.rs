@@ -23,10 +23,10 @@ mod tests;
 
 pub use legacy::{LegacyGrantSource, LegacyGrantStores};
 #[cfg(all(test, unix))]
-pub(crate) use storage::fail_next_grant_directory_sync;
+pub(crate) use storage::{clear_grant_write_faults, fail_next_grant_directory_sync};
 pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentGrantStorage};
 #[doc(hidden)]
-pub use storage::{GrantWriteDirection, GrantWriteFailure};
+pub use storage::{GrantWriteDirection, GrantWriteFailure, PendingGrantHealth};
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -50,6 +50,10 @@ use website_lease::WebsiteLeases;
 
 pub const AGENT_GRANT_STORE_FILE: &str = "agent-grants.json";
 pub const AGENT_GRANT_STORE_FORMAT: DurableFormat = DurableFormat::new("agent-grants", 1);
+pub(crate) const PENDING_GRANT_RECOVERY_REMEDY: &str = "Grants remain unavailable until \
+    agent-grants.json.pending is resolved. A restart retries recovery; to discard the \
+    unconfirmed write by hand, take the live grant store out of service or restore a \
+    known-good copy before removing the marker.";
 
 // Store setting provenance in the existing optional reference so that v1
 // readers using deny_unknown_fields can still read the row after a rollback.

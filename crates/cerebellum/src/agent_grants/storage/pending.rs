@@ -12,7 +12,9 @@ pub(super) enum PendingStatus {
     #[default]
     Clean,
     NeedsRecovery,
-    NeedsCleanup,
+    NeedsCleanup {
+        confirmed_widening: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +82,9 @@ impl PendingMarker {
     }
 
     pub(super) fn load(path: &Path) -> Result<Option<Self>, AgentGrantStoreError> {
+        // The supported rollback target is the backup website reader, which
+        // reconciles this marker before loading grants. Older readers ignore
+        // the sidecar and may load a write that was never confirmed.
         match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => return Err(corrupt_marker("marker is not a regular file")),
@@ -135,20 +140,23 @@ impl FilesystemAgentGrantStorage {
         if let Err(failure) = atomic_replace(&self.marker_path(), &marker_bytes, FaultPoint::Marker)
         {
             if failure.replaced {
-                self.cleanup_after_result(status);
+                self.cleanup_after_result(status, false);
             }
             return Err(GrantWriteFailure::NotReplaced(write_failed(failure.error)));
         }
         match atomic_replace(&self.path, &marker.after.bytes, FaultPoint::Grant) {
             Ok(()) => {
-                // The live file is confirmed. Cleanup is retried before the
-                // next write. If the marker survives a crash, startup can
+                // The live file is confirmed. Cleanup is retried on later
+                // writes and at shutdown. If the marker survives, startup can
                 // discard a confirmed widening, but cannot undo a withdrawal.
-                self.cleanup_after_result(status);
+                self.cleanup_after_result(
+                    status,
+                    marker.direction == GrantWriteDirection::Widening,
+                );
                 Ok(())
             }
             Err(failure) if !failure.replaced => {
-                self.cleanup_after_result(status);
+                self.cleanup_after_result(status, false);
                 Err(GrantWriteFailure::NotReplaced(write_failed(failure.error)))
             }
             Err(failure) => {
@@ -181,7 +189,7 @@ impl FilesystemAgentGrantStorage {
                 .map_err(|failure| write_failed(failure.error))?,
             None => remove_durable(&self.path, FaultPoint::Recovery).map_err(write_failed)?,
         }
-        self.cleanup_after_result(status);
+        self.cleanup_after_result(status, false);
         Ok(())
     }
 
@@ -201,9 +209,16 @@ impl FilesystemAgentGrantStorage {
                     self.reconcile(&marker, status)?;
                 }
             }
-            PendingStatus::NeedsCleanup => {}
+            PendingStatus::NeedsCleanup { .. } => {}
         }
-        if matches!(status, PendingStatus::NeedsCleanup) {
+        self.clear_pending_cleanup(status)
+    }
+
+    pub(super) fn clear_pending_cleanup(
+        &self,
+        status: &mut PendingStatus,
+    ) -> Result<(), AgentGrantStoreError> {
+        if matches!(status, PendingStatus::NeedsCleanup { .. }) {
             self.remove_marker()?;
             *status = PendingStatus::Clean;
         }
@@ -215,11 +230,11 @@ impl FilesystemAgentGrantStorage {
         remove_durable(&self.marker_path(), FaultPoint::CleanupSync).map_err(write_failed)
     }
 
-    fn cleanup_after_result(&self, status: &mut PendingStatus) {
+    fn cleanup_after_result(&self, status: &mut PendingStatus, confirmed_widening: bool) {
         *status = if self.remove_marker().is_ok() {
             PendingStatus::Clean
         } else {
-            PendingStatus::NeedsCleanup
+            PendingStatus::NeedsCleanup { confirmed_widening }
         };
     }
 }
