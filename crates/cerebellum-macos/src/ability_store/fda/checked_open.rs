@@ -111,8 +111,17 @@ unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_i
                 // SQLite owns the duplicate. Keep the preflight copy until the
                 // connection has closed so it cannot release a live POSIX lock.
                 let fd = libc::fcntl(checked.file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3);
-                if fd >= 0 {
-                    duplicates().insert(fd);
+                if fd >= 0 && !duplicates().insert(fd) {
+                    // The number was still listed, so a duplicate was closed
+                    // without the close hook. Left in the set, it would make
+                    // the hook plainly close whatever guarded descriptor
+                    // Apple's open later gets that number, which the kernel
+                    // punishes by killing the process. Drop the stale entry
+                    // and refuse this open.
+                    duplicates().remove(&fd);
+                    libc::close(fd);
+                    *libc::__error() = libc::EIO;
+                    return -1;
                 }
                 return fd;
             }
@@ -135,6 +144,9 @@ unsafe extern "C" fn close(fd: c_int) -> c_int {
     // SAFETY: SQLite passes a descriptor it owns. A duplicate made by the open
     // hook is an ordinary descriptor; any other came from the original open.
     unsafe {
+        // Remove the entry as the descriptor is closed: once closed, the
+        // kernel may hand the number to a guarded descriptor from Apple's
+        // open, which must reach Apple's close.
         if duplicates().remove(&fd) {
             return libc::close(fd);
         }
@@ -169,7 +181,9 @@ mod tests {
     fn scoped_open_refuses_an_unexpected_name() {
         // Even a regular file with the expected identity must be refused when
         // SQLite's requested name does not match the name admitted to the scope.
-        let _guard = super::super::tests::FIXTURE_LOCK.lock().unwrap();
+        let _guard = super::super::tests::FIXTURE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let path = std::env::current_exe().unwrap();
         let file = File::open(&path).unwrap();
         let path = CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -183,5 +197,63 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EACCES)
         );
+    }
+
+    #[test]
+    fn scoped_open_refuses_when_its_duplicate_number_is_still_listed() {
+        // Listing a number that is not this test's own could make another
+        // test's SQLite close a guarded descriptor plainly, which kills the
+        // process. So the check runs in a child copy of this test alone.
+        const CHILD: &str = "CK_FDA_STALE_DUPLICATE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ability_store::fda::checked_open::tests::scoped_open_refuses_when_its_duplicate_number_is_still_listed",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child ended with {:?}: {stdout}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let path = std::env::current_exe().unwrap();
+        let file = File::open(&path).unwrap();
+        let checked = CheckedFile::new(file, &path).unwrap();
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let scoped_open = || {
+            with_checked_file(&checked, || {
+                // SAFETY: this test supplies a live C string and fixed open flags.
+                unsafe { open(name.as_ptr(), libc::O_RDONLY, 0) }
+            })
+        };
+        // A first open shows which number the next duplicate gets once this
+        // one is closed outside the hook, leaving its number listed.
+        let first = scoped_open();
+        assert!(first >= 0);
+        // SAFETY: first is this test's own descriptor.
+        assert_eq!(unsafe { libc::close(first) }, 0);
+        assert!(duplicates().contains(&first));
+        assert_eq!(scoped_open(), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EIO)
+        );
+        assert!(!duplicates().contains(&first));
+        // SAFETY: fcntl(F_GETFD) only queries the descriptor.
+        assert_eq!(unsafe { libc::fcntl(first, libc::F_GETFD) }, -1);
+        // With the stale entry gone, the next open succeeds again.
+        let next = scoped_open();
+        assert!(next >= 0);
+        // SAFETY: SQLite would close it through the hook, as here.
+        assert_eq!(unsafe { close(next) }, 0);
+        assert!(!duplicates().contains(&next));
     }
 }

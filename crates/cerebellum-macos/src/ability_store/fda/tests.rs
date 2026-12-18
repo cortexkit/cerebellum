@@ -251,29 +251,31 @@ fn wal_reader_sees_a_row_committed_between_its_queries() {
     writer.write("INSERT INTO fixture VALUES ('later');");
     assert_eq!(rows(&reader), ["committed", "later"]);
     // SQLite read header copy 0 from the copy made before the commit, saw it
-    // differ from copy 1, and probed the writer lock exactly once. If system
-    // SQLite stops following that path, this count changes.
+    // differ from copy 1, and asked for the writer lock exactly once. If
+    // system SQLite stops following that path, this count changes.
     assert_eq!(retries.get(), 1);
 }
 
-#[test]
-fn wal_reader_starting_while_a_writer_commits_in_a_loop_sees_only_whole_commits() {
-    const COMMITS: i64 = 5_000;
+/// Opens one reader after another while a separate writer process makes
+/// `commits` commits, and returns how many reads there were and how many of
+/// them started while the writer was committing. Panics if a read fails, sees
+/// a mixed or older snapshot, or if the writer fails any commit.
+fn poll_readers_through_commits(commits: i64, busy_timeout: bool) -> (usize, usize) {
     let fixture = Fixture::new();
     let mut writer = Writer::open(&fixture.file(""));
     // Small pages keep the WAL well under the reader's cap. Each commit is
     // synced, which spaces commits out the way an application's writes are.
-    // A reader briefly holds the writer lock shared when it probes for a
-    // writer, so the writer waits instead of failing with SQLITE_BUSY.
-    writer.write(
+    // The shell runs with -bail, so a failed commit ends the writer.
+    writer.write(&format!(
         "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\n\
-         PRAGMA synchronous=FULL; PRAGMA busy_timeout=10000;\n\
+         PRAGMA synchronous=FULL; PRAGMA busy_timeout={};\n\
          CREATE TABLE pair (side TEXT, n INTEGER); INSERT INTO pair VALUES ('a', 0), ('b', 0);",
-    );
+        if busy_timeout { 10_000 } else { 0 }
+    ));
     // Each commit changes both rows, so a reader that saw part of a commit,
     // or a wal-index header mixed from two commits, would see them differ.
     let waiter = std::thread::spawn(move || {
-        writer.write(&"UPDATE pair SET n = n + 1;\n".repeat(COMMITS as usize));
+        writer.write(&"UPDATE pair SET n = n + 1;\n".repeat(commits as usize));
         writer
     });
     let (mut last, mut reads, mut during) = (0, 0, 0);
@@ -293,14 +295,58 @@ fn wal_reader_starting_while_a_writer_commits_in_a_loop_sees_only_whole_commits(
         assert!(values[0] >= last, "snapshot went backwards");
         last = values[0];
         reads += 1;
-        if (1..COMMITS).contains(&last) {
+        if (1..commits).contains(&last) {
             during += 1;
         }
     }
-    drop(waiter.join().unwrap());
+    drop(
+        waiter
+            .join()
+            .expect("the writer failed a commit while readers polled"),
+    );
+    (reads, during)
+}
+
+#[test]
+fn wal_reader_starting_while_a_writer_commits_in_a_loop_sees_only_whole_commits() {
+    // The busy timeout keeps this test about what readers see; the test
+    // below covers a writer that has no busy handler.
+    let (reads, during) = poll_readers_through_commits(5_000, true);
     assert!(
         during > 0,
         "no reader started while the writer was committing ({reads} reads)"
+    );
+}
+
+#[test]
+fn readers_never_make_a_writer_without_a_busy_handler_fail_a_commit() {
+    // A writer must lock the writer byte of the SHM file exclusively to begin
+    // each write. With no busy handler it fails at once if a reader holds it.
+    let (reads, during) = poll_readers_through_commits(20_000, false);
+    assert!(
+        during > 0,
+        "no reader started while the writer was committing ({reads} reads)"
+    );
+}
+
+#[test]
+fn wal_reader_refreshes_its_copies_after_each_granted_lock() {
+    // SQLite 3.54 follows every lock it reads under with a barrier, which also
+    // refreshes, so no query result shows a missing refresh after a lock. The
+    // count does. Without that refresh, a SQLite that reads the index after a
+    // lock but before a barrier would read copies older than the lock.
+    let fixture = Fixture::new();
+    let _writer = Writer::wal(&fixture.file(""));
+    let test = SqliteOpenTest::default();
+    let refreshes = test.shm_lock_refreshes.clone();
+    let reader = fixture
+        .preflight()
+        .open_read_only_for_test(deadline(), test)
+        .unwrap();
+    assert_eq!(rows(&reader), ["committed"]);
+    assert!(
+        refreshes.get() > 0,
+        "no region re-read after a granted lock"
     );
 }
 
