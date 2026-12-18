@@ -14,6 +14,8 @@ pub struct CingulateFeatures {
     pub card_picks: bool,
     /// The requester can require the person's device check on a consent card.
     pub card_presence: bool,
+    /// The receiving service enforces Send-once choices on complete temporary previews.
+    pub transient_preview_once: bool,
 }
 
 pub(crate) fn negotiated(reported: Option<CingulateFeatures>) -> CingulateFeatures {
@@ -79,6 +81,15 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
                         .provides
                         .iter()
                         .any(|capability| capability == "card-presence/v1")
+                })
+        }),
+        transient_preview_once: modules.iter().any(|module| {
+            module.module_id == "cingulate"
+                && module.capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities
+                        .provides
+                        .iter()
+                        .any(|capability| capability == "transient-preview-once/v1")
                 })
         }),
     })

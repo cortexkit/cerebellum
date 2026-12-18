@@ -141,6 +141,11 @@ fn matching_allows(
 }
 
 impl Store {
+    #[cfg(test)]
+    pub(crate) async fn open_review_count(&self) -> usize {
+        self.state.lock().await.reviews.len()
+    }
+
     /// Evaluate rules and register an uncovered review in the same lock hold.
     /// A matching allow can wait once for revocations from other devices to
     /// be applied. Release the lock so the revoke consumer can remove rows.
@@ -226,11 +231,19 @@ impl Store {
 
     /// Keep the email rules and review fixed while the worker checks the call
     /// and marks it ready to send.
+    #[cfg(test)]
     pub(crate) async fn with_commit_rules<T>(
         &self,
         cutoff: Instant,
         commit: impl FnOnce(CommitRules<'_>) -> T,
     ) -> Result<T, Refusal> {
+        Ok(commit(self.lock_commit_rules(cutoff).await?))
+    }
+
+    pub(crate) async fn lock_commit_rules(
+        &self,
+        cutoff: Instant,
+    ) -> Result<CommitRules<'_>, Refusal> {
         let state = tokio::time::timeout_at(cutoff, self.state.lock())
             .await
             .map_err(|_| Refusal::Expired)?;
@@ -242,21 +255,18 @@ impl Store {
         if Instant::now() >= cutoff {
             return Err(Refusal::Expired);
         }
-        Ok(commit(CommitRules {
-            state: &state,
-            rows,
-        }))
+        Ok(CommitRules { state, rows })
     }
 }
 
 pub(crate) struct CommitRules<'a> {
-    state: &'a State,
+    state: tokio::sync::MutexGuard<'a, State>,
     rows: Result<Vec<Rule>, Refusal>,
 }
 
 impl CommitRules<'_> {
     pub(crate) fn authorize(
-        self,
+        &self,
         scope: SendScope<'_>,
         evaluation: &Evaluation,
         current_self: Option<&ComputerId>,
@@ -266,7 +276,7 @@ impl CommitRules<'_> {
         if *computer != evaluation.computer {
             return Err(Refusal::Withdrawn);
         }
-        let allows = matching_allows(&self.rows?, scope, computer)?;
+        let allows = matching_allows(self.rows.as_ref().map_err(|error| *error)?, scope, computer)?;
         match &evaluation.path {
             Path::Blocked => Err(Refusal::Blocked),
             Path::Covered(before)

@@ -123,6 +123,7 @@ impl ScriptedCingulate {
             secret_use_approval: true,
             card_picks: false,
             card_presence: false,
+            transient_preview_once: false,
         }));
         service
     }

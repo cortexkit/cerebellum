@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 mod computer;
-#[allow(dead_code, reason = "the Apple Mail worker attaches separately")]
+#[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 pub(crate) mod matching;
 mod scope;
 mod storage;
@@ -16,6 +16,8 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+pub(crate) use computer::computer_self_on;
 pub(crate) use computer::{computer_self, ComputerReader};
 pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};
 use storage::Storage;

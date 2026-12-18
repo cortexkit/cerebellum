@@ -349,6 +349,7 @@ impl cerebellum::cingulate_client::route::CingulateRoute for FixtureRoute {
             secret_use_approval: !self.0.lock().unwrap().secret_use_unsupported,
             card_picks: false,
             card_presence: false,
+            transient_preview_once: false,
         })
     }
     fn call<'a>(

@@ -37,12 +37,17 @@ impl ComputerReader {
 pub(crate) async fn computer_self(
     planes: &crate::Planes,
 ) -> Result<ComputerId, ComputerUnavailable> {
+    computer_self_on(&planes.management).await
+}
+
+pub(crate) async fn computer_self_on(
+    management: &crate::management::ManagementPlane,
+) -> Result<ComputerId, ComputerUnavailable> {
     #[cfg(test)]
-    if let Some(id) = &planes.management.email_fixture.self_id {
+    if let Some(id) = &management.email_fixture.self_id {
         return Ok(id.clone());
     }
-    planes
-        .management
+    management
         .email_computer
         .get()
         .ok_or(ComputerUnavailable)?

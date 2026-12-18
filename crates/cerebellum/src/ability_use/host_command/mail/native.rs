@@ -52,6 +52,10 @@ impl Adapter for Native {
     type Message = OutgoingMessage;
     const MAKE_TIMEOUT: Duration = apple_mail::MAKE_TIMEOUT;
     const DELETE_TIMEOUT: Duration = apple_mail::DELETE_TIMEOUT;
+    const SET_TIMEOUT: Duration = apple_mail::SET_TIMEOUT;
+    const READ_BACK_TIMEOUT: Duration = apple_mail::READ_BACK_TIMEOUT;
+    const ACCOUNTS_TIMEOUT: Duration = apple_mail::ACCOUNTS_TIMEOUT;
+    const SEND_TIMEOUT: Duration = apple_mail::SEND_TIMEOUT;
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
         let process = self.process(time)?;
@@ -116,6 +120,16 @@ impl Adapter for Native {
     ) -> Result<(), MailError> {
         let process = self.process(time)?;
         time.native(|window| process.save(target, window, issue))
+    }
+
+    fn send(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+        issue: impl FnOnce(),
+    ) -> Result<bool, MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.send(target, window, issue))
     }
 
     fn id(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError> {

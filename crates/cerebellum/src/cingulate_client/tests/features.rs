@@ -15,6 +15,8 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
         "secret-use-only",
         "picks-only",
         "presence-only",
+        "preview-only",
+        "preview-once-only",
         "other-module",
         "unknown",
         "malformed",
@@ -58,12 +60,15 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     "secret-use-only" => vec!["secret-use-approval/v1".into()],
                     "picks-only" => vec!["consent-card-picks/v1".into()],
                     "presence-only" => vec!["card-presence/v1".into()],
+                    "preview-only" => vec!["transient-preview/v1".into()],
+                    "preview-once-only" => vec!["transient-preview-once/v1".into()],
                     "unknown" => vec![
                         "consent-single-use/v10".into(),
                         "consent-no-expiry/v10".into(),
                         "secret-use-approval/v10".into(),
                         "consent-card-picks/v10".into(),
                         "card-presence/v10".into(),
+                        "transient-preview-once/v10".into(),
                     ],
                     "other-module" => vec![
                         "consent-option-group/v1".into(),
@@ -72,6 +77,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "secret-use-approval/v1".into(),
                         "consent-card-picks/v1".into(),
                         "card-presence/v1".into(),
+                        "transient-preview-once/v1".into(),
                     ],
                     _ => vec![],
                 },
@@ -114,6 +120,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     secret_use_approval: true,
                     card_picks: true,
                     card_presence: true,
+                    transient_preview_once: false,
                 }),
                 "single-use-only" => Some(CingulateFeatures {
                     single_use: true,
@@ -135,7 +142,12 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     card_presence: true,
                     ..Default::default()
                 }),
-                "absent" | "other-module" | "unknown" => Some(CingulateFeatures::default()),
+                "preview-once-only" => Some(CingulateFeatures {
+                    transient_preview_once: true,
+                    ..Default::default()
+                }),
+                "absent" | "preview-only" | "other-module" | "unknown" =>
+                    Some(CingulateFeatures::default()),
                 _ => None,
             },
             "{mode}"
@@ -223,6 +235,7 @@ async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_sa
             secret_use_approval: false,
             card_picks: false,
             card_presence: false,
+            transient_preview_once: false,
         }),
         false,
     )
@@ -239,6 +252,7 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
             secret_use_approval: false,
             card_picks: false,
             card_presence: false,
+            transient_preview_once: false,
         }),
         true,
     )
