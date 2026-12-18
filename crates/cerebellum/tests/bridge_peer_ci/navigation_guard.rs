@@ -314,11 +314,10 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
     );
     let checked = act(focus_node(backend_for("line-break-check"))).await;
     assert_eq!(checked.terminal, Terminal::Completed, "{checked:?}");
-    let marker = coord.join("key-default-line-break");
-    wait_marker(&marker).await;
+    let report = read_report(&coord.join("key-default-line-break")).await;
     assert_eq!(
-        std::fs::read_to_string(marker).unwrap(),
-        "keys=0&submissions=0&unchanged=true"
+        report, "keys=0&submissions=0&unchanged=true",
+        "unexpected single-line report"
     );
     println!("guarded single-line line break sent no keys, left the field unchanged, and submitted nothing");
     println!("keyboard_defaults passed for Backspace, Enter activation and implicit submit, Space toggle, and ArrowDown");
@@ -389,6 +388,22 @@ async fn wait_marker(marker: &Path) {
     })
     .await
     .unwrap_or_else(|_| panic!("the fixture did not record {}", marker.display()));
+}
+
+async fn read_report(path: &Path) -> String {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(report) => return report,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("could not read fixture report {}: {error}", path.display()),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the fixture did not deliver {}", path.display()))
 }
 
 async fn click_popup(

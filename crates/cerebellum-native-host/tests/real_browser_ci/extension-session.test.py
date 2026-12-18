@@ -1,19 +1,64 @@
 #!/usr/bin/env python3
-"""Exercise the fixture's active-tab readiness without Chrome or wall-clock delays."""
+"""Exercise the browser fixture without launching Chrome."""
 
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 import json
 from io import BytesIO
 import runpy
+from threading import Event
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
+from urllib.parse import urlsplit
+
+from navigation_site import navigation_site
 
 fixture = runpy.run_path(str(Path(__file__).with_name("extension-session.py")))
 origin_probe = runpy.run_path(str(Path(__file__).with_name("input_origin_probe.py")))
 DownloadInputTrace = fixture["DownloadInputTrace"]
 poll_popup_paint = fixture["poll_popup_paint"]
 URL = "http://127.0.0.1:8080/"
+
+
+class NavigationReportTests(unittest.TestCase):
+    def test_line_break_report_is_not_visible_until_its_payload_is_written(self):
+        opened = Event()
+        release_writer = Event()
+        original_open = Path.open
+        payload = "keys=0&submissions=0&unchanged=true"
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            marker = root / "key-default-line-break"
+
+            def paused_open(path, mode="r", *args, **kwargs):
+                handle = original_open(path, mode, *args, **kwargs)
+                if path.name == marker.name and mode == "w":
+                    opened.set()
+                    if not release_writer.wait(5):
+                        handle.close()
+                        raise TimeoutError("line-break report writer was not released")
+                return handle
+
+            def send_report(base):
+                address = urlsplit(base)
+                connection = HTTPConnection(address.hostname, address.port, timeout=5)
+                try:
+                    connection.request("GET", f"/key-default-line-break?{payload}")
+                    return connection.getresponse().status
+                finally:
+                    connection.close()
+
+            with navigation_site(root) as (base, _), patch.object(Path, "open", paused_open), ThreadPoolExecutor(1) as client:
+                response = client.submit(send_report, base)
+                try:
+                    self.assertTrue(opened.wait(5), "the report did not reach the server")
+                    self.assertFalse(marker.exists(), "the consumer can see the final report before the writer finishes")
+                finally:
+                    release_writer.set()
+                self.assertEqual(response.result(5), 204)
+                self.assertEqual(marker.read_text(encoding="ascii"), payload)
 
 
 class Browser:

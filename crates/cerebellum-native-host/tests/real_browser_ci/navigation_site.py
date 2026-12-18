@@ -2,6 +2,8 @@
 
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 
 
@@ -51,7 +53,16 @@ def navigation_site(root):
                     return
                 if self.path.startswith("/key-default-line-break?"):
                     result = self.path.partition("?")[2]
-                    (root / "key-default-line-break").write_text(result, encoding="ascii")
+                    if not result:
+                        self.send_error(400, "Missing line-break report")
+                        return
+                    marker = root / "key-default-line-break"
+                    # The listener can open the final path as soon as it exists.
+                    # Publish it only after the buffered report has been closed.
+                    with TemporaryDirectory(dir=root, prefix="line-break-report-") as stage:
+                        report = Path(stage) / marker.name
+                        report.write_text(result, encoding="ascii")
+                        report.replace(marker)
                     self.send_response(204)
                     self.end_headers()
                     return
