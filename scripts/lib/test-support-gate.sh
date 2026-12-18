@@ -17,6 +17,12 @@
 # past a comfortable command line.
 TEST_SUPPORT_BATCH=200
 
+run_cerebellum_build_script_tests() {
+  local root="$1" binary="$2/cerebellum-build-script-tests"
+  rustc --edition=2021 --test "$root/crates/cerebellum/build.rs" -o "$binary" || return $?
+  "$binary"
+}
+
 run_test_support_checks() {
   local log="$1"
   shift
@@ -27,6 +33,9 @@ run_test_support_checks() {
     shift
   fi
   local root="${repo_root:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  # Cargo does not run tests in build.rs. Keep the executable alongside the
+  # phase log under the gate's target directory so the gate cleans up both.
+  run_cerebellum_build_script_tests "$root" "$(dirname "$log")" || return $?
   # The capture subscriber is process-wide. The scan runs in its own binary
   # and uses the review key reserved for tests, not the operator's key.
   CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci run_teed "$log" \
