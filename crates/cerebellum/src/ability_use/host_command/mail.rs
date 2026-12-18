@@ -1,8 +1,9 @@
-//! Draft construction, verification and delete-only cleanup for one Mail invocation.
+//! Message construction, verification and delete-only cleanup for one Mail invocation.
 
 mod authority;
 #[cfg(target_os = "macos")]
 mod native;
+mod send;
 #[cfg(all(test, app_commands_reviewed))]
 pub(crate) mod tests;
 
@@ -17,6 +18,7 @@ pub(super) use authority::Bind;
 pub(super) use authority::Commit;
 #[cfg(all(test, app_commands_reviewed))]
 pub(crate) use authority::TestChecks;
+pub(super) use send::Services as SendServices;
 
 const ADAPTER_BUDGET: Duration = Duration::from_secs(20);
 
@@ -44,6 +46,9 @@ impl Refusal {
         }
         if let Some(from) = &self.from {
             reply["from"] = json!(from);
+        }
+        if matches!(self.code, "consent_unavailable" | "rules_unavailable") {
+            reply["retryable"] = json!(true);
         }
         if self.residual_message {
             reply["residual_message"] = json!(true);
@@ -222,6 +227,10 @@ trait Adapter: Send + 'static {
     type Message: Send;
     const MAKE_TIMEOUT: Duration;
     const DELETE_TIMEOUT: Duration;
+    const SET_TIMEOUT: Duration;
+    const READ_BACK_TIMEOUT: Duration;
+    const ACCOUNTS_TIMEOUT: Duration;
+    const SEND_TIMEOUT: Duration;
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn default_sender(&mut self, time: &mut Window) -> Result<Option<String>, MailError>;
@@ -243,6 +252,12 @@ trait Adapter: Send + 'static {
         target: &mut Self::Message,
         issue: impl FnOnce(),
     ) -> Result<(), MailError>;
+    fn send(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+        issue: impl FnOnce(),
+    ) -> Result<bool, MailError>;
     fn id(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError>;
     fn delete(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError>;
 }
@@ -297,7 +312,19 @@ struct Work<A: Adapter> {
 }
 
 impl<A: Adapter> Work<A> {
-    fn construct(&mut self, context: &Context) -> Result<(Sender, Vec<Account>), Refusal> {
+    fn new(adapter: A, draft: MailDraft, deadline: Instant) -> Self {
+        Self {
+            adapter,
+            budget: Budget {
+                deadline,
+                remaining: ADAPTER_BUDGET,
+            },
+            draft,
+            message: None,
+        }
+    }
+
+    fn resolve_sender(&mut self, context: &Context) -> Result<Sender, Refusal> {
         context.check_pre_make()?;
         let accounts = self
             .budget
@@ -310,8 +337,10 @@ impl<A: Adapter> Work<A> {
         } else {
             None
         };
-        let sender = Sender::resolve(&accounts, self.draft.from(), default)?;
+        Sender::resolve(&accounts, self.draft.from(), default)
+    }
 
+    fn construct(&mut self, context: &Context, sender: &Sender) -> Result<Vec<Account>, Refusal> {
         context.check_pre_make()?;
         if self.budget.available(A::DELETE_TIMEOUT) <= A::MAKE_TIMEOUT {
             return Err(Refusal::new("expired"));
@@ -347,10 +376,9 @@ impl<A: Adapter> Work<A> {
                 .map_err(|error| Self::message_error(&mut self.message, error))?;
         }
         context.check_running()?;
-        self.read_back(&sender)?;
+        self.read_back(sender)?;
         context.check_running()?;
-        let accounts = self
-            .budget
+        self.budget
             .event(A::DELETE_TIMEOUT, |time| self.adapter.accounts(time))
             .map_err(|error| {
                 // An account disappearing does not invalidate the outgoing
@@ -360,8 +388,7 @@ impl<A: Adapter> Work<A> {
                 } else {
                     Self::message_error(&mut self.message, error)
                 }
-            })?;
-        Ok((sender, accounts))
+            })
     }
 
     fn read_back(&mut self, sender: &Sender) -> Result<(), Refusal> {
@@ -434,18 +461,13 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
     };
     let context = Arc::new(context);
     let prepare_context = Arc::clone(&context);
-    let work = Work {
-        adapter,
-        budget: Budget {
-            deadline,
-            remaining: ADAPTER_BUDGET,
-        },
-        draft,
-        message: None,
-    };
+    let work = Work::new(adapter, draft, deadline);
     let Ok((work, sender_and_accounts)) = tokio::task::spawn_blocking(move || {
         let mut work = work;
-        let prepared = work.construct(&prepare_context);
+        let prepared = work.resolve_sender(&prepare_context).and_then(|sender| {
+            let accounts = work.construct(&prepare_context, &sender)?;
+            Ok((sender, accounts))
+        });
         (work, prepared)
     })
     .await
@@ -479,6 +501,11 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
 #[cfg(target_os = "macos")]
 pub(super) async fn native_draft(context: Context, draft: MailDraft) -> Outcome {
     create_draft(context, draft, native::Native::default()).await
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
+    send::run(context, draft, native::Native::default()).await
 }
 
 impl<A: Adapter> Work<A> {

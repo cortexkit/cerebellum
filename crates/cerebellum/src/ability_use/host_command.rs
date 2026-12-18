@@ -20,7 +20,6 @@ pub(crate) mod mail;
     allow(dead_code, reason = "Mail events run only on macOS")
 )]
 pub(crate) struct Context {
-    #[allow(dead_code, reason = "the send review consumes the admitted call key")]
     pub(crate) key: Option<String>,
     pub(crate) deadline: Option<Instant>,
     pub(crate) route: Option<Arc<cerebellum_core::dispatch::InFlightGuard>>,
@@ -32,6 +31,8 @@ pub(crate) struct Context {
     bind: mail::Bind,
     #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
     commit: mail::Commit,
+    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    send: Option<mail::SendServices>,
     #[cfg(all(test, app_commands_reviewed))]
     pub(crate) test_checks: mail::TestChecks,
 }
@@ -46,10 +47,7 @@ pub(crate) type TestAdapter = Arc<
         + Sync,
 >;
 
-#[allow(
-    dead_code,
-    reason = "send is not enabled and Mail events run only on macOS"
-)]
+#[allow(dead_code, reason = "Mail events run only on macOS")]
 pub(crate) enum Outcome {
     Created,
     Sent,
@@ -57,6 +55,8 @@ pub(crate) enum Outcome {
     Refused(&'static str),
     #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
     DraftUncertain,
+    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    SendUncertain,
     #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
     MailRefused(mail::Refusal),
 }
@@ -69,7 +69,7 @@ impl Outcome {
             Self::Uncertain => "uncertain",
             Self::Refused(code) => code,
             #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
-            Self::DraftUncertain => "uncertain",
+            Self::DraftUncertain | Self::SendUncertain => "uncertain",
             #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
         }
@@ -95,6 +95,11 @@ impl Outcome {
             #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
             Self::DraftUncertain => (
                 json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "A draft may exist in Apple Mail."}),
+                false,
+            ),
+            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            Self::SendUncertain => (
+                json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "The email may have gone out from Apple Mail."}),
                 false,
             ),
             #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
@@ -150,6 +155,10 @@ pub(super) async fn invoke(
     let adapter = fixture.invoke_app_command.clone();
 
     let h = &call.frame.header;
+    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    let send = matches!(&args, CommandArgs::MailSend(_)).then(|| mail::SendServices::new(call));
+    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    let review_id = send.as_ref().map(|send| Arc::clone(&send.review_id));
     let context = Context {
         key: call.ingress.key.map(str::to_owned),
         deadline: call.deadline,
@@ -162,6 +171,8 @@ pub(super) async fn invoke(
         bind: mail::Bind::new(call),
         #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
         commit: Default::default(),
+        #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+        send,
         #[cfg(all(test, app_commands_reviewed))]
         test_checks: Default::default(),
     };
@@ -190,6 +201,8 @@ pub(super) async fn invoke(
             guard.end(outcome.code());
             let worker_audit = Audit {
                 residual_message: outcome.residual_message(),
+                #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+                review_id: review_id.and_then(|id| id.get().cloned()),
                 ..worker_audit
             };
             let recorded = worker_audit
@@ -210,9 +223,12 @@ pub(super) async fn invoke(
 
 async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
     #[cfg(target_os = "macos")]
-    if let CommandArgs::MailCreateDraft(draft) = _args {
-        return mail::native_draft(_context, draft).await;
+    {
+        match _args {
+            CommandArgs::MailCreateDraft(draft) => mail::native_draft(_context, draft).await,
+            CommandArgs::MailSend(draft) => mail::native_send(_context, draft).await,
+        }
     }
-    // The Mail reader can list messages, but it cannot execute a host command.
+    #[cfg(not(target_os = "macos"))]
     Outcome::Refused("internal_error")
 }

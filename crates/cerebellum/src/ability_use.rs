@@ -663,6 +663,7 @@ struct Audit {
     progress: Progress,
     stamp: Option<Stamp>,
     residual_message: bool,
+    review_id: Option<String>,
 }
 
 fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
@@ -696,6 +697,9 @@ impl Audit {
         }
         if let Some(command) = self.command {
             detail["command"] = json!(command.spec().command);
+        }
+        if let Some(review_id) = &self.review_id {
+            detail["review_id"] = json!(review_id);
         }
         if self.residual_message {
             detail["residual_message"] = json!(true);

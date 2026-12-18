@@ -95,6 +95,16 @@ impl Commit {
         cutoff: Instant,
         check_sender: impl FnOnce() -> Result<(), Refusal>,
     ) -> Result<MarkedCommit, Refusal> {
+        self.check_call(context, cutoff).await?;
+        check_sender()?;
+        self.claim_and_mark(context, cutoff, || Ok(())).await
+    }
+
+    pub(super) async fn check_call(
+        &self,
+        context: &Arc<Context>,
+        cutoff: Instant,
+    ) -> Result<(), Refusal> {
         if self.claimed.load(Ordering::Acquire) {
             return Err(Refusal::new("cancelled"));
         }
@@ -111,8 +121,15 @@ impl Commit {
             before.check_bind()
         })
         .await?;
-        context.check_running()?;
-        check_sender()?;
+        context.check_running()
+    }
+
+    pub(super) async fn claim_and_mark(
+        &self,
+        context: &Arc<Context>,
+        cutoff: Instant,
+        check_at_mark: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<MarkedCommit, Refusal> {
         if self.claimed.swap(true, Ordering::AcqRel) {
             return Err(Refusal::new("cancelled"));
         }
@@ -133,12 +150,14 @@ impl Commit {
             hook();
         }
         context.check_running()?;
+        check_at_mark()?;
+        let mark = MarkedCommit(Arc::clone(&context.terminal));
         if let Err(cause) = checked.begin_mutation_checked(cutoff) {
             check_cutoff(cutoff)?;
             context.check_running()?;
             return Err(mark_failure(cause));
         }
-        Ok(MarkedCommit(Arc::clone(&context.terminal)))
+        Ok(mark)
     }
 }
 

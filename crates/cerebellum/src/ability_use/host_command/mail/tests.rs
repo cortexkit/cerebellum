@@ -24,6 +24,7 @@ pub(crate) enum Step {
     ReReadAccounts,
     FinalReadBack,
     Save,
+    Send,
     Id,
     Delete,
 }
@@ -41,15 +42,17 @@ pub(crate) enum Change {
     Subject,
     SenderDisplayName,
     LostReply,
+    Unconfirmed,
     ObjectGone,
     Identity,
     Permission,
     Build,
     NotRunning,
     SpendBudget,
+    Spend(Duration),
 }
 
-type Hook = Arc<dyn Fn(Step) -> Option<Change> + Send + Sync>;
+type Hook = Arc<dyn Fn(Step) -> Option<Change> + std::marker::Send + Sync>;
 type Events = Vec<(Step, Option<usize>)>;
 
 #[derive(Clone, Default)]
@@ -69,28 +72,27 @@ impl Fake {
 
     pub(crate) fn driver_with(
         &self,
-        setup: impl Fn(&mut Context) + Send + Sync + 'static,
+        setup: impl Fn(&mut Context) + std::marker::Send + Sync + 'static,
     ) -> TestAdapter {
         let fake = self.clone();
         Arc::new(move |mut context, args| {
-            let CommandArgs::MailCreateDraft(draft) = args else {
-                panic!("expected a draft")
-            };
             fake.contexts
                 .lock()
                 .unwrap()
                 .push(Arc::clone(&context.terminal));
             context.test_checks = fake.checks.clone();
             setup(&mut context);
-            Box::pin(create_draft(
-                context,
-                draft,
-                Driver {
-                    fake: fake.clone(),
-                    passes: 0,
-                    accounts: 0,
-                },
-            ))
+            let driver = Driver {
+                fake: fake.clone(),
+                passes: 0,
+                accounts: 0,
+            };
+            match args {
+                CommandArgs::MailCreateDraft(draft) => {
+                    Box::pin(create_draft(context, draft, driver))
+                }
+                CommandArgs::MailSend(draft) => Box::pin(send::run(context, draft, driver)),
+            }
         })
     }
 
@@ -162,6 +164,7 @@ impl Driver {
         let change = self.fake.hook.as_ref().and_then(|hook| hook(step));
         time.spent = match change {
             Some(Change::SpendBudget) => time.budget,
+            Some(Change::Spend(spent)) => spent.min(time.budget),
             _ => Duration::from_millis(5).min(time.budget),
         };
         Ok(change)
@@ -182,8 +185,12 @@ fn failure(change: Option<Change>) -> Result<(), MailError> {
 
 impl Adapter for Driver {
     type Message = Message;
-    const MAKE_TIMEOUT: Duration = Duration::from_millis(60);
+    const MAKE_TIMEOUT: Duration = Duration::from_millis(600);
     const DELETE_TIMEOUT: Duration = Duration::from_millis(600);
+    const SET_TIMEOUT: Duration = Duration::from_millis(150);
+    const READ_BACK_TIMEOUT: Duration = Duration::from_millis(1_500);
+    const ACCOUNTS_TIMEOUT: Duration = Duration::from_millis(2_000);
+    const SEND_TIMEOUT: Duration = Duration::from_millis(600);
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
         let step = if self.accounts == 0 {
@@ -327,6 +334,29 @@ impl Adapter for Driver {
 
     fn id(&mut self, time: &mut Window, target: &mut Message) -> Result<(), MailError> {
         failure(self.event(Id, time, Some(target.id))?)
+    }
+
+    fn send(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+        issue: impl FnOnce(),
+    ) -> Result<bool, MailError> {
+        if time.deadline <= Instant::now() || time.budget.is_zero() {
+            return Err(MailError::Expired);
+        }
+        let change = self.fake.hook.as_ref().and_then(|hook| hook(Send));
+        if matches!(change, Some(Change::Identity | Change::Build)) {
+            return failure(change).map(|()| false);
+        }
+        issue();
+        self.fake
+            .events
+            .lock()
+            .unwrap()
+            .push((Send, Some(target.id)));
+        failure(change)?;
+        Ok(!matches!(change, Some(Change::Unconfirmed)))
     }
 
     fn delete(&mut self, time: &mut Window, target: &mut Message) -> Result<(), MailError> {
