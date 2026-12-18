@@ -78,7 +78,12 @@ mod tests {
 
     #[test]
     fn a_closed_packaged_app_named_after_a_miss_gets_the_approved_refusal() {
-        for target in ["Calculator", "calculator", "Windows Calculator", " Calculator "] {
+        for target in [
+            "Calculator",
+            "calculator",
+            "Windows Calculator",
+            " Calculator ",
+        ] {
             let reply = after_installed_miss(target, miss(target), || {
                 Ok::<_, ()>(vec!["Windows Calculator".into(), "Microsoft Photos".into()])
             });
@@ -133,6 +138,7 @@ mod tests {
             path: r"C:\fixtures\Calculator.lnk".into(),
             version: None,
             build_version: None,
+            #[cfg(windows)]
             windows_entry: None,
         }];
         for target in ["Calculator", &package.to_string()] {

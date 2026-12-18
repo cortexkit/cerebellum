@@ -70,6 +70,8 @@ pub struct PackagePublisher {
     /// The signer's subject, part of what an approval binds to.
     pub publisher: String,
     pub publisher_display_name: String,
+    /// The raw `PackageSignatureKind`: 3 Store or 4 system.
+    pub signature_kind: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -1422,7 +1424,9 @@ mod tests {
             visible_style: true,
         };
         assert!(matches!(
-            frame_content_window(&facts, || panic!("an ordinary window has no frame children")),
+            frame_content_window(&facts, || panic!(
+                "an ordinary window has no frame children"
+            )),
             Ok((10, 20, 30))
         ));
         facts.class = "ApplicationFrameWindow".into();
@@ -1468,20 +1472,24 @@ mod tests {
                 visible_style: true,
             })
         };
-        assert!(
-            window_root(Some(123), || Ok((456, 789)), || frame("ApplicationFrameWindow"))
-                .unwrap()
-                .is_some()
-        );
+        assert!(window_root(
+            Some(123),
+            || Ok((456, 789)),
+            || frame("ApplicationFrameWindow")
+        )
+        .unwrap()
+        .is_some());
         assert!(window_root(Some(123), || Ok((456, 789)), || frame("Other"))
             .unwrap()
             .is_none());
         // A frame whose owner changed between the two readings is not kept.
-        assert!(
-            window_root(Some(123), || Ok((456, 1)), || frame("ApplicationFrameWindow"))
-                .unwrap()
-                .is_none()
-        );
+        assert!(window_root(
+            Some(123),
+            || Ok((456, 1)),
+            || frame("ApplicationFrameWindow")
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]

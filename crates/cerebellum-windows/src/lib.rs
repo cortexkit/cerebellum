@@ -199,8 +199,7 @@ pub use named_pipe::{
 pub use named_pipe_server::create_named_pipe_instance;
 #[cfg(windows)]
 pub use package_facts::{
-    current_user_package_display_names, current_user_package_registration,
-    PackageRegistrationFacts,
+    current_user_package_display_names, current_user_package_registration, PackageRegistrationFacts,
 };
 #[cfg(windows)]
 pub use path_names::read_normalized_path_order;

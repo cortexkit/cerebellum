@@ -460,8 +460,14 @@ fn a_frame_without_exactly_one_foreign_core_window_has_no_content_owner() {
     for children in [
         vec![],
         vec![title.clone()],
-        vec![child(2, 20, CORE_WINDOW_CLASS), child(3, 30, CORE_WINDOW_CLASS)],
-        vec![child(2, 20, CORE_WINDOW_CLASS), child(3, 20, CORE_WINDOW_CLASS)],
+        vec![
+            child(2, 20, CORE_WINDOW_CLASS),
+            child(3, 30, CORE_WINDOW_CLASS),
+        ],
+        vec![
+            child(2, 20, CORE_WINDOW_CLASS),
+            child(3, 20, CORE_WINDOW_CLASS),
+        ],
         vec![title.clone(), child(2, 10, CORE_WINDOW_CLASS)],
         vec![child(2, 0, CORE_WINDOW_CLASS)],
     ] {

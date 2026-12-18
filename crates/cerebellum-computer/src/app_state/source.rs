@@ -910,7 +910,10 @@ pub trait AppStateSource: Send + Sync {
     /// app can't be opened. `Err` means the names could not be read within
     /// `timeout`. Reading them never launches or touches a package.
     #[cfg(windows)]
-    fn registered_package_names(&self, _timeout: Duration) -> Result<Vec<String>, AppStateReadError> {
+    fn registered_package_names(
+        &self,
+        _timeout: Duration,
+    ) -> Result<Vec<String>, AppStateReadError> {
         Err(AppStateReadError::UnsupportedOnPlatform)
     }
 

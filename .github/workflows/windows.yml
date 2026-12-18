@@ -305,6 +305,64 @@ jobs:
           $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = $null
           Test-Handoff agent-only
 
+  # Packaged apps (Settings, Calculator) on the hosted runners. The runner's
+  # user is an administrator, who can read the WindowsApps package folders a
+  # standard user's programs cannot, so a Calculator pass here is admin-only
+  # evidence. The open_app check runs first, while no packaged app is open.
+  windows-packaged-apps:
+    name: Windows packaged apps (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy: *windows-targets
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Require a native Rust host
+        run: |
+          if (-not ((rustc -vV) -contains 'host: ${{ matrix.target }}')) {
+            throw 'Expected a native Rust host: ${{ matrix.target }}'
+          }
+      - name: Package readings
+        run: |
+          $cases = @(
+            'package_facts::tests::the_settings_registration_reads_as_a_system_package_under_the_windows_folder',
+            'package_facts::tests::an_unknown_full_name_is_an_error_not_a_registration',
+            'window_identity_facts::tests::direct_children_report_owner_and_class_but_not_grandchildren'
+          )
+          foreach ($case in $cases) {
+            $lines = cargo test --locked -p cerebellum-windows --lib $case -- --exact --nocapture --color never
+            $lines | Write-Host
+            if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $case ... ok") {
+              throw "Missing or failed package reading: $case"
+            }
+          }
+      - name: Packaged apps are verified, read and pressed
+        run: |
+          $prefix = 'computer_capability::windows_app_state_tests::packaged::'
+          $cases = @(
+            'native_open_app_on_a_closed_packaged_app_gets_the_packaged_refusal',
+            'native_settings_is_verified_read_and_pressed',
+            'native_admin_only_calculator_in_windows_apps_is_verified_read_and_pressed'
+          )
+          $failed = @()
+          foreach ($case in $cases) {
+            $lines = cargo test --locked -p cerebellum --lib "$prefix$case" -- --exact --ignored --nocapture --test-threads=1 --color never
+            $lines | Write-Host
+            if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $prefix$case ... ok") {
+              $failed += $case
+            }
+          }
+          if ($failed.Count -ne 0) {
+            throw "Failed packaged-app checks: $($failed -join ', ')"
+          }
+
   macos-pins:
     name: macOS browser pins
     runs-on: macos-latest

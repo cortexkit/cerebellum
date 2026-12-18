@@ -280,8 +280,7 @@ pub fn verify_package<R: PackageReads>(
 /// The package principal a handle claims, for naming a refused package. It
 /// identifies nothing on its own and never becomes a grant.
 pub fn claimed_principal(handle: &HandlePackage) -> Option<Principal> {
-    let (family, application) =
-        split_application_user_model_id(&handle.application_user_model_id)?;
+    let (family, application) = split_application_user_model_id(&handle.application_user_model_id)?;
     Some(Principal::Packaged {
         family: family.to_owned(),
         application: application.to_owned(),

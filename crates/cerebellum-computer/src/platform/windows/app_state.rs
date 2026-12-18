@@ -888,7 +888,10 @@ impl AppStateSource for WindowsAppStateSource {
             .unwrap_or_default()
     }
 
-    fn registered_package_names(&self, timeout: Duration) -> Result<Vec<String>, AppStateReadError> {
+    fn registered_package_names(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<String>, AppStateReadError> {
         package_names::package_names_within(
             timeout,
             cerebellum_windows::current_user_package_display_names,

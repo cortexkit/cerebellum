@@ -3,8 +3,8 @@ use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use cerebellum_computer::platform::{
     windows::identity::{
         exact_process_identity, identity_inventory, live_identity, package_requirement,
-        packaged::PackageRefusal, resolve_principal, shell_image, IdentityError,
-        IdentityInventory, LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
+        packaged::PackageRefusal, resolve_principal, shell_image, IdentityError, IdentityInventory,
+        LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
     },
     ProcessGrant, TargetResolution,
 };
@@ -308,9 +308,11 @@ impl AppCode for RunningCode {
 
 fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppIdentityUnreadable> {
     if let Some(package) = &identity.package {
-        let requirement = package_requirement(&identity.principal, &package.publisher)
-            .ok_or_else(|| AppIdentityUnreadable::Failed {
-                detail: "the verified package has no publisher to bind".into(),
+        let requirement =
+            package_requirement(&identity.principal, &package.publisher).ok_or_else(|| {
+                AppIdentityUnreadable::Failed {
+                    detail: "the verified package has no publisher to bind".into(),
+                }
             })?;
         return Ok(AppIdentity {
             team_id: None,
@@ -497,10 +499,13 @@ mod tests {
             application: "App".into(),
         };
         app.identity.original_filename = None;
-        app.identity.package = Some(cerebellum_computer::platform::windows::identity::PackagePublisher {
-            publisher: publisher.into(),
-            publisher_display_name: "Microsoft Corporation".into(),
-        });
+        app.identity.package = Some(
+            cerebellum_computer::platform::windows::identity::PackagePublisher {
+                publisher: publisher.into(),
+                publisher_display_name: "Microsoft Corporation".into(),
+                signature_kind: 3,
+            },
+        );
         app
     }
 

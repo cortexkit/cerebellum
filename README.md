@@ -63,6 +63,13 @@ screen text.
 On macOS, desktop control needs Accessibility, Screen Recording and Input
 Monitoring permission for `ck-cerebellum`, granted in System Settings.
 
+On Windows, once desktop apps are available, an agent can read, press and fill
+in packaged apps such as Settings or Calculator after you open them yourself.
+It can't open them for you. Only apps signed by the Microsoft Store or by
+Windows whose files your other programs can't change are allowed; developer-mode
+and sideloaded apps are refused, and so are apps whose files Windows won't let
+Browser and Computer Use check.
+
 In builds that enable the macOS Mail and Messages readers, those readers
 require system SQLite 3.37 or newer. Older versions do not provide the table
 information needed to verify the stores' schema, so the readers report the

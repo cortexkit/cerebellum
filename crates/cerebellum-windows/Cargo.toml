@@ -88,6 +88,7 @@ windows-sys = { version = "=0.61.2", features = [
 ] }
 
 # The scoped UI Automation tests look up their own module handle to register a
-# disposable window class. Only tests need this binding.
+# disposable window class, and the child-window reading test registers hidden
+# frame and content window classes. Only tests need these bindings.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_System_LibraryLoader"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }

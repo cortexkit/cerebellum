@@ -11,8 +11,8 @@ use super::{
     LiveIdentity, PackagePublisher, HELD_CATALOG_PROVEN,
 };
 use crate::platform::windows::identity::packaged::{
-    claimed_principal, file_read_error, verify_package, HandlePackage, Location,
-    PackageCheckError, PackageReads, PackageRefusal, Registration,
+    claimed_principal, file_read_error, verify_package, HandlePackage, Location, PackageCheckError,
+    PackageReads, PackageRefusal, Registration,
 };
 use crate::platform::windows::identity::shell_image;
 use cerebellum_windows::identity::{read_dos_path, DosPathReading};
@@ -93,6 +93,7 @@ pub(super) fn read(
         package: Some(PackagePublisher {
             publisher: verified.publisher,
             publisher_display_name: verified.publisher_display_name,
+            signature_kind: verified.signature_kind,
         }),
     }))
 }
@@ -159,14 +160,12 @@ fn directory_chain(path: &Path) -> Result<Vec<FileIdentity>, PackageCheckError> 
 fn package_roots() -> (Vec<FileIdentity>, bool) {
     let mut roots = Vec::new();
     let mut complete = true;
-    let mut add = |path: io::Result<PathBuf>| {
-        match path
-            .map_err(|_| PackageCheckError::Unreadable)
-            .and_then(|path| directory_chain(&path))
-        {
-            Ok(chain) => roots.extend(chain.last().copied()),
-            Err(_) => complete = false,
-        }
+    let mut add = |path: io::Result<PathBuf>| match path
+        .map_err(|_| PackageCheckError::Unreadable)
+        .and_then(|path| directory_chain(&path))
+    {
+        Ok(chain) => roots.extend(chain.last().copied()),
+        Err(_) => complete = false,
     };
     match machine_package_volume_roots() {
         Ok(volumes) => volumes.into_iter().for_each(|path| add(Ok(path))),
@@ -212,8 +211,8 @@ impl PackageReads for LiveReads<'_> {
 
     fn registration(&mut self, full_name: &str) -> Result<Registration, PackageCheckError> {
         time_left(self.deadline)?;
-        let facts =
-            current_user_package_registration(full_name).map_err(|_| PackageCheckError::Unreadable)?;
+        let facts = current_user_package_registration(full_name)
+            .map_err(|_| PackageCheckError::Unreadable)?;
         self.installed_path = Some(facts.installed_path.clone());
         self.mutable_path = facts.mutable_path.clone();
         Ok(Registration {
@@ -245,8 +244,8 @@ impl PackageReads for LiveReads<'_> {
         // Hold the image the process maps, then walk its folders from the
         // held file rather than from the path name.
         let file = lock_image_file(&self.image_path).map_err(|e| file_error(&e))?;
-        let mapping = retain_image_process(self.limited.pid())
-            .map_err(|_| PackageCheckError::Unreadable)?;
+        let mapping =
+            retain_image_process(self.limited.pid()).map_err(|_| PackageCheckError::Unreadable)?;
         check_process_object(self.limited, &mapping).map_err(check_error)?;
         let mapped = mapped_id(&mapping, &file).map_err(check_error)?;
         let chain = file
@@ -285,7 +284,11 @@ impl PackageReads for LiveReads<'_> {
         let logon = ConsoleLogon::read(self.deadline, HELD_CATALOG_PROVEN).map_err(check_error)?;
         let namespace = image.file.device_namespace().map_err(|e| file_error(&e))?;
         // The folders checked must be the folders the location step compared.
-        if namespace.ancestor_identities().map_err(|e| file_error(&e))? != image.chain {
+        if namespace
+            .ancestor_identities()
+            .map_err(|e| file_error(&e))?
+            != image.chain
+        {
             return Err(PackageCheckError::ProcessChanged);
         }
         let writable = logon
@@ -338,14 +341,21 @@ mod tests {
     #[test]
     fn windows_package_paths_take_the_plain_drive_form() {
         for (input, expected) in [
-            (r"\\?\C:\Program Files\WindowsApps\", r"C:\Program Files\WindowsApps"),
+            (
+                r"\\?\C:\Program Files\WindowsApps\",
+                r"C:\Program Files\WindowsApps",
+            ),
             (r"C:\Windows\SystemApps", r"C:\Windows\SystemApps"),
             (r"C:\", r"C:\"),
             (r"\\?\C:\", r"C:\"),
         ] {
             assert_eq!(dos_form(Path::new(input)).unwrap(), expected, "{input}");
         }
-        for input in [r"\\?\Volume{0}\WindowsApps", r"%ProgramFiles%\WindowsApps", r"relative"] {
+        for input in [
+            r"\\?\Volume{0}\WindowsApps",
+            r"%ProgramFiles%\WindowsApps",
+            r"relative",
+        ] {
             assert_eq!(
                 dos_form(Path::new(input)),
                 Err(PackageCheckError::Unreadable),

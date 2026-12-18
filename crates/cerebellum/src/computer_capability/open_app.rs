@@ -15,10 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(windows))]
 use std::time::Duration;
 
-#[cfg(windows)]
-mod windows;
 #[cfg(any(windows, test))]
 mod packaged;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(test)]
 tokio::task_local! {

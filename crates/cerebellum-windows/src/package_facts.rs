@@ -111,3 +111,50 @@ pub fn current_user_package_display_names() -> io::Result<Vec<String>> {
     }
     Ok(names)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETTINGS_FAMILY: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy";
+
+    #[test]
+    fn the_settings_registration_reads_as_a_system_package_under_the_windows_folder() {
+        let Some(settings) = crate::registered_packages()
+            .expect("read the packages registered to this user")
+            .into_iter()
+            .flatten()
+            .find(|package| package.family.eq_ignore_ascii_case(SETTINGS_FAMILY))
+        else {
+            println!("Settings is not registered to this user; nothing to read");
+            return;
+        };
+        let facts = current_user_package_registration(&settings.full_name)
+            .expect("look the registration up by its full name");
+        assert_eq!(facts.full_name, settings.full_name);
+        assert!(facts.family.eq_ignore_ascii_case(SETTINGS_FAMILY));
+        assert_eq!(facts.signature_kind, 4, "{facts:?}");
+        assert!(!facts.development_mode);
+        assert!(facts.status_ok);
+        assert!(facts.external_paths.is_empty(), "{facts:?}");
+        assert!(!facts.publisher.is_empty());
+        let windows = crate::system_windows_directory().unwrap();
+        let installed = facts.installed_path.to_string_lossy().to_lowercase();
+        assert!(
+            installed.starts_with(&format!("{}\\", windows.to_string_lossy().to_lowercase())),
+            "{facts:?} not under {windows:?}"
+        );
+        assert!(current_user_package_display_names()
+            .unwrap()
+            .iter()
+            .any(|name| !name.is_empty()));
+    }
+
+    #[test]
+    fn an_unknown_full_name_is_an_error_not_a_registration() {
+        assert!(
+            current_user_package_registration("Not.A.Package_1.0.0.0_x64__0000000000000").is_err()
+        );
+        assert!(current_user_package_registration("").is_err());
+    }
+}

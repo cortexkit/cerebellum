@@ -134,9 +134,7 @@ impl ConsoleLogon {
         );
         match signer_namespace_writable(&volume, reading, true) {
             Ok(writable) => Ok(Some(writable)),
-            Err(IdentityError::ReadingUnavailable)
-                if reading == NamespaceWritability::Unknown =>
-            {
+            Err(IdentityError::ReadingUnavailable) if reading == NamespaceWritability::Unknown => {
                 Ok(None)
             }
             Err(error) => Err(error),
