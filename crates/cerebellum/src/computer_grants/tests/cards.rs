@@ -262,6 +262,72 @@ fn reopen_settings_fixture_grants(root: &std::path::Path) -> Arc<ComputerGrants>
     Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(store)))
 }
 
+#[cfg(unix)]
+#[test]
+fn card_answer_write_failure_uses_pending_recovery_remedy_only_while_fenced() {
+    use crate::agent_grants::{
+        clear_grant_write_faults, fail_grant_write_at, FaultPoint, PENDING_GRANT_RECOVERY_REMEDY,
+    };
+    const REPAIR: &str =
+        "the permission could not be stored; retry after repairing the grant store";
+
+    for (fenced, expected) in [(false, REPAIR), (true, PENDING_GRANT_RECOVERY_REMEDY)] {
+        clear_grant_write_faults();
+        let scratch = cortexkit_test_support::ScratchDir::new("card-answer-recovery-remedy");
+        let grants = reopen_settings_fixture_grants(scratch.path());
+        let open = AnsweredQuestion {
+            process_code: None,
+            holder: Some(GrantHolder::Head {
+                agent_id: "head".into(),
+            }),
+            card_ref: "card-write-failure".into(),
+            subject: Subject::App {
+                conversation_key: "conversation".into(),
+                bundle_identity: PROCESS_BUNDLE.into(),
+            },
+            offered: vec![ALLOW_ALWAYS],
+            identity: Some(SignedByFixtureTeam.identity().unwrap()),
+        };
+        if fenced {
+            fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+        } else {
+            fail_grant_write_at(&[FaultPoint::Grant]);
+        }
+        let settled = grants.apply_answer(
+            &open,
+            &CardEnding::Granted {
+                choice_id: ALLOW_ALWAYS.into(),
+            },
+        );
+        clear_grant_write_faults();
+        assert_eq!(
+            grants.agent_grants().pending_recovery_remedy().is_some(),
+            fenced
+        );
+        let Settlement::Ended { reason, remedy } = settled else {
+            panic!("a failed answer write granted access: {settled:?}");
+        };
+        assert_eq!(reason, "grant_not_recorded");
+        assert_eq!(remedy, expected, "fenced={fenced}");
+        let reply = ConsentRefusal::Unavailable { reason, remedy }.reply(None);
+        assert_eq!(reply["outcome"], "consent_unavailable");
+        assert_eq!(reply["reason"], "grant_not_recorded");
+        assert_eq!(reply["remedy"], expected, "fenced={fenced}");
+        if fenced {
+            assert!(grants
+                .agent_grants()
+                .live_rows(None, grants.agent_grants().now_ms())
+                .is_err());
+        } else {
+            assert!(grants
+                .agent_grants()
+                .live_rows(None, grants.agent_grants().now_ms())
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 async fn safety_level_app_withdrawal_survives_restart_until_a_card_is_approved() {
     let service = CardService::new();

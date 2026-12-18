@@ -2588,8 +2588,9 @@ impl ComputerGrants {
                 },
                 Err(_) => Settlement::Ended {
                     reason: "grant_not_recorded",
-                    remedy:
+                    remedy: self.agent_grants.pending_recovery_remedy().unwrap_or(
                         "the permission could not be stored; retry after repairing the grant store",
+                    ),
                 },
             },
             Some(DENY) => {

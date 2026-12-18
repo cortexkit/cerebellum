@@ -364,7 +364,7 @@ fn remove_durable(path: &Path, sync_point: FaultPoint) -> io::Result<()> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FaultPoint {
+pub(crate) enum FaultPoint {
     Marker,
     MarkerFileSync,
     Grant,
@@ -406,7 +406,7 @@ pub(crate) fn fail_next_grant_directory_sync() {
 }
 
 #[cfg(all(test, unix))]
-pub(super) fn fail_grant_write_at(points: &[FaultPoint]) {
+pub(crate) fn fail_grant_write_at(points: &[FaultPoint]) {
     FAILURES.with_borrow_mut(|faults| faults.extend(points.iter().map(|point| (*point, 0))));
 }
 

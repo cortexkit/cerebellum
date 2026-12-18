@@ -2260,9 +2260,12 @@ pub(super) async fn serve_browser_with_consent(
                 InCall::Pending { .. } => unreachable!(),
             };
             reply["detail"]["decision"] = json!(decision);
-            if let Some(remedy) = in_call_grant_remedy(decision) {
-                reply["remedy"] = json!(remedy);
-            }
+            apply_in_call_grant_remedy(
+                &mut reply,
+                decision,
+                &settled,
+                planes.management.agent_grants(),
+            );
             planes.browser.finish_reply(capability.name(), reply)
         }
     }
@@ -2294,6 +2297,29 @@ pub(super) fn standing_offer_agent(facts: &AcceptedBindFacts) -> Option<&str> {
 /// ignored would send the caller to wait for an answer that cannot come.
 pub(super) fn in_call_grant_decision(ending: &cingulate_client::desk::Ending) -> &'static str {
     browser_consent::word(ending, management::BROWSER_GRANT_DECLINE)
+}
+
+/// Apply the reply advice for a finished in-call grant question. The store and
+/// settlement are supplied together so storage failures can be distinguished
+/// from unrelated question endings without changing their decision words.
+pub(crate) fn apply_in_call_grant_remedy(
+    reply: &mut Value,
+    decision: &str,
+    settled: &management::BrowserGrantSettlement,
+    store: &crate::agent_grants::AgentGrants,
+) {
+    if matches!(
+        settled,
+        management::BrowserGrantSettlement::NotRecorded {
+            reason: "grant_storage_unavailable"
+        }
+    ) && browser::apply_pending_grant_recovery_remedy(reply, store)
+    {
+        return;
+    }
+    if let Some(remedy) = in_call_grant_remedy(decision) {
+        reply["remedy"] = json!(remedy);
+    }
 }
 
 /// What the caller should do after each [`in_call_grant_decision`]. It replaces

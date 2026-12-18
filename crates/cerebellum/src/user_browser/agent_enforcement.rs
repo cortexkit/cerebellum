@@ -101,7 +101,11 @@ impl Context<'_> {
         let desk = &self.planes.consent;
         if !desk
             .settle_website(expected, record, store, false)
-            .map_err(|_| refusal("grant_storage_unavailable"))?
+            .map_err(|_| {
+                let mut reply = refusal("grant_storage_unavailable");
+                crate::browser::apply_pending_grant_recovery_remedy(&mut reply, store);
+                reply
+            })?
         {
             desk.note_website_answer(expected, record);
             let _ = desk.mark_applied(&expected.elicitation_id);

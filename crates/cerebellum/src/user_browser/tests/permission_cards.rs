@@ -442,6 +442,57 @@ async fn user_site_card_requires_a_holder_and_a_recordable_unified_store() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn user_site_answer_write_failure_reports_pending_recovery_only_while_fenced() {
+    use crate::agent_grants::{
+        clear_grant_write_faults, fail_grant_write_at, FaultPoint, FilesystemAgentGrantStorage,
+        LegacyGrantStores, AGENT_GRANT_STORE_FILE, PENDING_GRANT_RECOVERY_REMEDY,
+    };
+    use website_reader::{ORIGIN, T};
+
+    for fenced in [false, true] {
+        clear_grant_write_faults();
+        let scratch = cortexkit_test_support::ScratchDir::new("user-site-answer-recovery");
+        let path = scratch.path().join(AGENT_GRANT_STORE_FILE);
+        let store = Arc::new(
+            AgentGrants::open(
+                Arc::new(
+                    FilesystemAgentGrantStorage::new(&path)
+                        .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+                ),
+                &LegacyGrantStores::beside(&path),
+                Some("test-machine".into()),
+            )
+            .with_clock(Arc::new(ManualWallClock::at(T)))
+            .with_test_website_clock(),
+        );
+        let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
+        if fenced {
+            fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+        } else {
+            fail_grant_write_at(&[FaultPoint::Grant]);
+        }
+        let (reply, cards) = fixture
+            .call(1, ask(2, json!([]), ORIGIN), "allow_30m")
+            .await;
+        clear_grant_write_faults();
+        assert_eq!(cards.len(), 1, "the store was writable at offer time");
+        assert_eq!(reply["reason"], "grant_storage_unavailable", "{reply}");
+        assert_eq!(reply["input_dispatched"], false);
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+        if fenced {
+            assert_eq!(reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY, "{reply}");
+        } else {
+            assert!(
+                reply.get("remedy").is_none(),
+                "an unfenced failure keeps its old reply: {reply}"
+            );
+            assert!(rows(&fixture).is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 async fn user_site_consent_refusal_reports_pending_recovery() {
     use crate::agent_grants::{

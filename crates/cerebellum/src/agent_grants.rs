@@ -23,7 +23,9 @@ mod tests;
 
 pub use legacy::{LegacyGrantSource, LegacyGrantStores};
 #[cfg(all(test, unix))]
-pub(crate) use storage::{clear_grant_write_faults, fail_next_grant_directory_sync};
+pub(crate) use storage::{
+    clear_grant_write_faults, fail_grant_write_at, fail_next_grant_directory_sync, FaultPoint,
+};
 pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentGrantStorage};
 #[doc(hidden)]
 pub use storage::{GrantWriteDirection, GrantWriteFailure, PendingGrantHealth};

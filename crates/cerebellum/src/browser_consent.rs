@@ -634,7 +634,8 @@ mod tests {
     use super::*;
     use crate::agent_grants::{
         AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
-        BrowserTarget, FilesystemAgentGrantStorage, GrantHolder, GrantSubject, LegacyGrantSource,
+        BrowserTarget, FilesystemAgentGrantStorage, GrantHolder, GrantSubject, GrantWriteDirection,
+        GrantWriteFailure, LegacyGrantSource, PendingGrantHealth,
     };
     use crate::browser_standing_grants::ManualWallClock;
     use crate::cingulate_client::desk::FileRegistryStore;
@@ -674,6 +675,40 @@ mod tests {
                 clock.suspend_ms(1);
             }
             Ok(())
+        }
+        fn save_with_recovery(
+            &self,
+            state: &AgentGrantStoreState,
+            direction: GrantWriteDirection,
+        ) -> Result<(), GrantWriteFailure> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(GrantWriteFailure::NotReplaced(
+                    AgentGrantStoreError::WriteFailed {
+                        detail: "refused by the test".into(),
+                    },
+                ));
+            }
+            let saved = self.inner.save_with_recovery(state, direction);
+            if saved.is_ok() {
+                if let Some(clock) = self.advance_on_save.lock().unwrap().take() {
+                    clock.advance_ms(1);
+                }
+                if let Some(clock) = self.suspend_on_save.lock().unwrap().take() {
+                    clock.suspend_ms(1);
+                }
+            }
+            saved
+        }
+        fn retry_recovery(&self) -> Result<(), AgentGrantStoreError> {
+            self.inner.retry_recovery()
+        }
+        fn retry_cleanup(&self) -> Result<(), AgentGrantStoreError> {
+            self.inner.retry_cleanup()
+        }
+        fn pending_health(&self) -> Option<PendingGrantHealth> {
+            self.inner.pending_health()
         }
     }
     impl LegacyGrantSource for GrantStorage {

@@ -372,6 +372,101 @@ async fn a_settled_answer_that_installed_nothing_records_not_applied() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn an_in_call_answer_write_failure_uses_the_pending_recovery_remedy_only_while_fenced() {
+    use crate::agent_grants::{
+        clear_grant_write_faults, fail_grant_write_at, FaultPoint, PENDING_GRANT_RECOVERY_REMEDY,
+    };
+    const OPEN_AND_RETRY: &str =
+        "call open_grant with the arguments in detail.grant_request, then retry";
+
+    for fenced in [false, true] {
+        clear_grant_write_faults();
+        let fixture = Fixture::new(false);
+        let (ended, settled) = fixture
+            .in_call(SiteThirtyMinutes, || {
+                if fenced {
+                    let store = fixture.planes.management.agent_grants();
+                    let now = store.now_ms();
+                    fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+                    assert!(store
+                        .upsert(
+                            AgentGrant {
+                                id: String::new(),
+                                holder: GrantHolder::Head {
+                                    agent_id: "browser-tests".into(),
+                                },
+                                subject: GrantSubject::Origin(
+                                    "https://unrelated.example.org".into(),
+                                ),
+                                browser_target: Some(BrowserTarget::AgentProfile),
+                                machine_uuid: "machine-test".into(),
+                                granted_at_ms: now,
+                                expires_at_ms: None,
+                                card_ref: Some("el-existing-fence".into()),
+                                max_level: 2,
+                                hazards: Vec::new(),
+                                team_id: None,
+                                designated_requirement: None,
+                            },
+                            now,
+                        )
+                        .is_err());
+                    assert!(store.pending_recovery_remedy().is_some());
+                    // The card was offered while writable. Its answer now meets
+                    // the pending-write marker another call left, and this
+                    // recovery attempt fails.
+                    fail_grant_write_at(&[FaultPoint::RecoveryBefore]);
+                } else {
+                    fail_grant_write_at(&[FaultPoint::Grant]);
+                }
+            })
+            .await;
+        clear_grant_write_faults();
+        assert!(matches!(ended, InCall::Settled(Ending::Granted { .. })));
+        assert!(matches!(
+            settled,
+            BrowserGrantSettlement::NotRecorded {
+                reason: "grant_storage_unavailable"
+            }
+        ));
+        let store = fixture.planes.management.agent_grants();
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+
+        // This is the original authorization refusal whose remedy the
+        // production in-call ending path rewrites after settlement.
+        let mut reply = json!({
+            "outcome":"authorization_denied",
+            "detail":{"decision":"unavailable","grant_request":{
+                "origins":[FIRST],"hazards":[],"severity_tier":2
+            }},
+            "remedy":OPEN_AND_RETRY,
+        });
+        crate::tool_dispatch::apply_in_call_grant_remedy(
+            &mut reply,
+            "unavailable",
+            &settled,
+            store,
+        );
+        let expected = if fenced {
+            PENDING_GRANT_RECOVERY_REMEDY
+        } else {
+            OPEN_AND_RETRY
+        };
+        assert_eq!(reply["remedy"], expected, "fenced={fenced}: {reply}");
+        assert_eq!(reply["detail"]["decision"], "unavailable");
+        assert_eq!(
+            reply["detail"].get("grant_request").is_some(),
+            !fenced,
+            "a fenced reply cannot offer another grant write: {reply}"
+        );
+        if !fenced {
+            assert!(fixture.rows().is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_in_call_answer_records_its_effect_once_across_replay() {
     let fixture = Fixture::new(false);

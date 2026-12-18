@@ -652,6 +652,25 @@ fn grant_can_name_origin(origin: &str) -> bool {
     crate::classification::canonical_grant_origin(origin).as_deref() == Some(origin)
 }
 
+/// Replace grant-request advice after an answer's storage failure leaves the
+/// store fenced. The request arguments would invite another write that the
+/// store cannot accept, so they must not survive beside the recovery remedy.
+/// Returns whether the store needs recovery; unrelated failures keep their
+/// original reply unchanged.
+pub(crate) fn apply_pending_grant_recovery_remedy(
+    reply: &mut Value,
+    store: &crate::agent_grants::AgentGrants,
+) -> bool {
+    let Some(remedy) = store.pending_recovery_remedy() else {
+        return false;
+    };
+    reply["remedy"] = json!(remedy);
+    if let Some(detail) = reply.get_mut("detail").and_then(Value::as_object_mut) {
+        detail.remove("grant_request");
+    }
+    true
+}
+
 /// The remedy for a refusal a new grant could cure. It must agree with
 /// whether `grant_request` below produced arguments, because the remedy
 /// points at them.
