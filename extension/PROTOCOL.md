@@ -615,7 +615,8 @@ A `keypress` anchors text editing. Backspace and Delete can emit editing events
 after `keydown`; Enter can edit or activate the focused button or link, or the
 form's exact default submit button. An implicit submission can have a line-break
 `beforeinput` on the focused field immediately before that click, without an
-`input`. A plain value `input` is expected only for an unmodified, guarded
+`input`. The Enter click ends that derived-event chain. A plain value `input`
+is expected only for an unmodified, guarded
 ArrowDown on a bound, enabled horizontal LTR native range without a datalist,
 with a default or unit step, integer bounds, and an integer value above its
 minimum. The isolated focus sample proves the decrement and checks again after

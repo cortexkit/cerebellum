@@ -453,6 +453,23 @@ test("implicit Enter submission follows beforeinput directly, but not an interve
   }
 });
 
+test("an input after a matched implicit-submit click stops the plan", async () => {
+  const form = { getRootNode: () => ({ querySelectorAll: () => [submit] }) };
+  const submit = { localName: "button", type: "submit", form, matches: () => false };
+  const field = { localName: "input", type: "text", form };
+  const { f, epoch, run } = await typing([key("keyDown", "Enter", { text: "\r" }), key("keyUp", "Enter")], (type, event) => {
+    if (type !== "keyDown") return;
+    event("beforeinput", { inputType: "insertLineBreak" });
+    event("click", { target: submit });
+    event("input", { inputType: "insertLineBreak" });
+  }, { field, stampedClicks: true });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+  const { interactions } = f.chrome.sentinels.get("2:0").send("sample");
+  const derived = interactions.filter(event => ["beforeinput", "click", "input"].includes(event.kind));
+  assert.deepEqual(derived.map(event => [event.kind, !!event.agent]), [["beforeinput", true], ["click", true], ["input", false]]);
+});
+
 test("the person's Tab between Space keydown and keyup changes the epoch", async () => {
   const field = { localName: "button", type: "button" };
   const next = { localName: "button", type: "button" };

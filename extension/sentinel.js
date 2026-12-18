@@ -123,8 +123,14 @@
     }
     const [expected] = mark.expectations.splice(index, 1);
     if (expected.anchor) {
-      mark.anchor.sequence = sequence;
-      if (event.type === "beforeinput") mark.anchor.beforeInput = event;
+      // Enter activation ends its chain. An implicit submit can follow
+      // beforeinput, but it does not then insert a line break in the field.
+      if (expected.target === "enter") {
+        delete mark.anchor;
+      } else {
+        mark.anchor.sequence = sequence;
+        if (event.type === "beforeinput") mark.anchor.beforeInput = event;
+      }
     } else {
       delete mark.anchor;
       if (mark.expectations.some(expected => expected.anchor === event.type)) {
