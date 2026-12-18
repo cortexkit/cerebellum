@@ -33,19 +33,20 @@ fn complete_preview(text: String) -> Result<String, Refusal> {
     }
 }
 
+/// The card names no Fonso in its own text. Browser and Computer Use knows
+/// only the Fonso's internal id, and the apps already name the asking Fonso
+/// in the card's header from the verified subject Approvals serves.
 pub(super) struct Preview {
-    pub(super) agent: String,
     pub(super) review_id: String,
     pub(super) text: String,
 }
 
 impl Preview {
     fn render(self, expires_in_ms: u64) -> Value {
-        let agent = &self.agent;
         json!({
             "kind": "consent",
-            "title": format!("Send email for {agent} with Apple Mail"),
-            "prompt": format!("Allow {agent} to send this email with Apple Mail?"),
+            "title": "Send email with Apple Mail",
+            "prompt": "Send this email with Apple Mail?",
             "target": {"kind": "app", "label": "Apple Mail"},
             "scope": {"operation": "mail.send"},
             "options": [
@@ -205,22 +206,15 @@ fn call_failure(error: CallError) -> Refusal {
 
 #[cfg(test)]
 #[test]
-fn send_card_names_mail_without_assuming_the_answering_device() {
+fn send_card_names_mail_without_the_fonso_id_or_the_answering_device() {
     let card = Preview {
-        agent: "fixture-agent".into(),
         review_id: "review".into(),
         text: "message".into(),
     }
     .render(10_000);
 
-    assert_eq!(
-        card["title"],
-        "Send email for fixture-agent with Apple Mail"
-    );
-    assert_eq!(
-        card["prompt"],
-        "Allow fixture-agent to send this email with Apple Mail?"
-    );
+    assert_eq!(card["title"], "Send email with Apple Mail");
+    assert_eq!(card["prompt"], "Send this email with Apple Mail?");
 }
 
 #[cfg(test)]

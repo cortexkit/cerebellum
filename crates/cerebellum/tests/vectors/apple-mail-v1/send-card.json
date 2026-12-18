@@ -20,7 +20,7 @@
         "label": "Don't send"
       }
     ],
-    "prompt": "Allow fixture-alfonso to send this email with Apple Mail?",
+    "prompt": "Send this email with Apple Mail?",
     "requester_ref": "00000000000000000000000000000001",
     "scope": {
       "operation": "mail.send"
@@ -29,7 +29,7 @@
       "kind": "app",
       "label": "Apple Mail"
     },
-    "title": "Send email for fixture-alfonso with Apple Mail",
+    "title": "Send email with Apple Mail",
     "transient_preview": {
       "complete": true,
       "label": "Email",

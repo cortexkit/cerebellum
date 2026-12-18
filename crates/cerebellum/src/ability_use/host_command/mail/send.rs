@@ -113,7 +113,6 @@ impl Services {
         let (decision, expires) = card::file(
             route,
             card::Preview {
-                agent: self.agent.clone(),
                 review_id: review.id().to_owned(),
                 text: preview,
             },
