@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -93,10 +93,7 @@ impl Writer {
     fn open(path: &Path) -> Self {
         // A separate writer process gives the fixture its own Unix locks and
         // shared-memory state. The shell opens no user startup script.
-        let mut child = Command::new("/usr/bin/sqlite3")
-            .args(["-batch", "-bail", "-init", "/dev/null"])
-            .arg(path)
-            .env_clear()
+        let mut child = Self::command(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -104,6 +101,31 @@ impl Writer {
             .unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
         Self { child, output }
+    }
+
+    fn command(path: &Path) -> Command {
+        let mut command = Command::new("/usr/bin/sqlite3");
+        command
+            .args(["-batch", "-bail", "-init", "/dev/null"])
+            .arg(path)
+            .env_clear();
+        command
+    }
+
+    /// Runs `sql` in a new writer process and waits for it to exit. The SQL
+    /// goes through standard input, where `-bail` makes the first failing
+    /// statement end the process with its error on standard error.
+    fn run_once(path: &Path, sql: &str) -> std::io::Result<std::process::Output> {
+        let mut child = Self::command(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().expect("stdin is piped");
+        let written = input.write_all(sql.as_bytes());
+        drop(input);
+        let output = child.wait_with_output()?;
+        written.map(|()| output)
     }
 
     fn write(&mut self, sql: &str) {
@@ -340,6 +362,56 @@ fn readers_never_make_a_writer_without_a_busy_handler_fail_a_commit() {
         intermediate > 0,
         "no reader saw an intermediate whole snapshot ({reads} reads)"
     );
+}
+
+#[test]
+fn shared_writer_probe_does_not_block_a_native_writer() {
+    // SQLite asks for the writer byte shared when its two header copies
+    // differ. Making the first private copy disagree drives it there on the
+    // first read, and a writer with no busy handler then begins a write from
+    // inside that request. Had the reader taken the real shared lock, the
+    // write would fail with "database is locked".
+    let fixture = Fixture::new();
+    let path = fixture.file("");
+    let _keep_wal_open = Writer::wal(&path);
+    let write = Rc::new(RefCell::new(None));
+    let result = Rc::clone(&write);
+    let test = SqliteOpenTest {
+        mismatch_first_shm_headers: Cell::new(true),
+        at_shm_writer_probe: RefCell::new(Some(Box::new(move || {
+            // Waiting for the writer process here keeps its whole write
+            // inside the reader's lock request. A failure is recorded rather
+            // than panicking inside SQLite.
+            *result.borrow_mut() = Some(Writer::run_once(
+                &path,
+                "PRAGMA busy_timeout=0;\n\
+                 BEGIN IMMEDIATE;\n\
+                 INSERT INTO fixture VALUES ('overlapped');\n\
+                 COMMIT;\n",
+            ));
+        }))),
+        ..Default::default()
+    };
+    let probes = Rc::clone(&test.shm_header_retries);
+    let reader = fixture
+        .preflight()
+        .open_read_only_for_test(deadline(), test);
+
+    assert!(
+        probes.get() > 0,
+        "SQLite never probed the shared writer lock"
+    );
+    let output = write
+        .borrow_mut()
+        .take()
+        .expect("the probe did not start the writer")
+        .expect("could not start the fixture writer");
+    assert!(
+        output.status.success(),
+        "fixture writer failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(rows(&reader.unwrap()), ["committed", "overlapped"]);
 }
 
 #[test]

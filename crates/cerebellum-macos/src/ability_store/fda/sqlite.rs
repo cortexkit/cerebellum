@@ -387,6 +387,16 @@ pub struct SqliteOpenTest {
     /// Called at each wal-index barrier SQLite makes, before the barrier
     /// itself, so a test can commit at an exact point of a read's start.
     pub at_shm_barrier: Option<Box<dyn FnMut(ShmBarrier)>>,
+    /// Make the reader's first private wal-index header pair disagree without
+    /// changing the live SHM file the writer uses.
+    #[cfg(test)]
+    pub mismatch_first_shm_headers: std::cell::Cell<bool>,
+    /// Runs once inside SQLite's shared writer-lock request, after the first
+    /// SHM read of the refresh the reader makes there. A reader that took the
+    /// real shared lock on the writer byte would hold it during that refresh,
+    /// so a write made from here shows whether a writer is shut out.
+    #[cfg(test)]
+    pub at_shm_writer_probe: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 /// Where SQLite is when it makes a wal-index barrier on a reader's path.
