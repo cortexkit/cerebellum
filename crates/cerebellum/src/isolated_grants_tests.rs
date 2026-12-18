@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::agent_grants::{BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, MUTATE_DURABLE};
-use crate::cingulate_client::card::{consent_request, CardKind};
+use crate::cingulate_client::card::GrantCardRequest;
 use crate::cingulate_client::desk::{ConsentDesk, Ending};
 use crate::cingulate_client::double::{Reply, ScriptedCingulate};
 use crate::cingulate_client::live_call::{CallHold, LiveCall};
@@ -48,14 +48,9 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
     )
     .unwrap();
     let subject = question.subject();
-    let card = consent_request(
-        CardKind::WebsiteAccessInAdvance,
-        &question.body,
-        question.deadline,
-        None,
-        None,
-    )
-    .unwrap();
+    let card =
+        GrantCardRequest::website_access_in_advance(&question.body, question.deadline, None, None)
+            .unwrap();
     let mut session = desk.session(&live).await.unwrap();
     let observed = management
         .begin_agent_website(

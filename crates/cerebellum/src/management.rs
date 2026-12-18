@@ -3481,7 +3481,7 @@ mod tests {
         question: &Question,
         choice: BrowserGrantChoice,
     ) -> u64 {
-        use crate::cingulate_client::card::{consent_request, CardKind};
+        use crate::cingulate_client::card::GrantCardRequest;
         use crate::cingulate_client::desk::ConsentDesk;
         use crate::cingulate_client::double::{Reply, ScriptedCingulate};
         use crate::cingulate_client::live_call::{CallHold, LiveCall};
@@ -3507,8 +3507,7 @@ mod tests {
         )
         .unwrap();
         let subject = question.subject();
-        let card = consent_request(
-            CardKind::WebsiteAccessInAdvance,
+        let card = GrantCardRequest::website_access_in_advance(
             &question.body,
             question.deadline,
             None,

@@ -1175,7 +1175,7 @@ pub(super) async fn handle_management_request_observed(
                 &planes.consent,
                 &live,
                 &mut session,
-                settlement,
+                browser_consent::WebsiteTiming::InAdvance,
                 &question,
                 true,
                 settlement == CardKind::WebsiteAccessInAdvance && approvals.device_check,

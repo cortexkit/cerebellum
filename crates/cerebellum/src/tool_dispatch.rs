@@ -2208,7 +2208,7 @@ async fn serve_browser_with_consent_inner(
         &planes.consent,
         &live,
         &mut session,
-        cingulate_client::card::CardKind::WebsiteAccessInCall,
+        browser_consent::WebsiteTiming::InCall,
         &question,
         detached,
         approvals.device_check,

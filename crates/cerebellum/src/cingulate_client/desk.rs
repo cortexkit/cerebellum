@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::answer_time::{applying, AnswerTime};
-use super::card::{CardKind, CardRequest};
+use super::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use super::live_call::{LiveCall, NotLive, SessionKey};
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
@@ -1394,6 +1394,11 @@ pub struct DeskSession<'a> {
     route: Box<dyn CingulateRoute>,
 }
 
+enum RaiseRequest<'a> {
+    Ordinary(CardRequest),
+    Grant(GrantCardRequest, &'a crate::agent_grants::AgentGrants),
+}
+
 /// What ended a held call's wait on its card.
 enum Woke<C> {
     Read(Result<Record, CallError>),
@@ -1449,7 +1454,7 @@ impl DeskSession<'_> {
         Ok(())
     }
 
-    pub(crate) fn delivered_grant_ids(&self, card: &CardRequest) -> Vec<String> {
+    pub(crate) fn delivered_grant_ids(&self, card: &CardDetails) -> Vec<String> {
         card.clone()
             .for_features(super::features::negotiated(self.route.features()))
             .grant_ids
@@ -1479,19 +1484,22 @@ impl DeskSession<'_> {
 
     /// Raise a card that does not use the unified agent-grant store.
     pub async fn raise(&mut self, card: CardRequest, subject: &str) -> Result<String, Ending> {
-        self.raise_inner(card, subject, None).await
+        self.raise_inner(RaiseRequest::Ordinary(card), subject)
+            .await
     }
 
     /// Raise an agent-grant card unless its store needs pending-write recovery,
     /// and optionally detach it without waiting for the answer.
     pub(crate) async fn raise_grant(
         &mut self,
-        card: CardRequest,
+        card: GrantCardRequest,
         subject: &str,
         store: &crate::agent_grants::AgentGrants,
         detached: bool,
     ) -> Result<String, Ending> {
-        let id = self.raise_inner(card, subject, Some(store)).await?;
+        let id = self
+            .raise_inner(RaiseRequest::Grant(card, store), subject)
+            .await?;
         if detached {
             self.detach_raised(id).await
         } else {
@@ -1503,13 +1511,13 @@ impl DeskSession<'_> {
     /// elicitation id, the ask id the agent is given.
     async fn raise_inner(
         &mut self,
-        card: CardRequest,
+        request: RaiseRequest<'_>,
         subject: &str,
-        store: Option<&crate::agent_grants::AgentGrants>,
     ) -> Result<String, Ending> {
-        if card.kind.requires_agent_grant_store() != store.is_some() {
-            return Err(Ending::DeliveryFailed);
-        }
+        let (card, store) = match request {
+            RaiseRequest::Ordinary(card) => (card.into_details(), None),
+            RaiseRequest::Grant(card, store) => (card.into_details(), Some(store)),
+        };
         if !self.live.is_held() {
             return Err(Ending::NoCard(NoCard::CallEnded));
         }
@@ -1856,7 +1864,7 @@ impl DeskSession<'_> {
     }
 
     #[cfg(windows)]
-    pub(crate) fn delivered_rebind_deadline_ms(&self, card: &CardRequest) -> Option<u64> {
+    pub(crate) fn delivered_rebind_deadline_ms(&self, card: &CardDetails) -> Option<u64> {
         let features = super::features::negotiated(self.route.features());
         let wire_card = card.clone().for_features(features);
         let duration = wire_card.params.get("expires_in_ms")?.as_u64()?;

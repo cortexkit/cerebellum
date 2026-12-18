@@ -156,14 +156,11 @@ pub(super) async fn detach_offers(
                     store,
                 )
                 .unwrap();
-            let request = crate::cingulate_client::card::CardRequest {
-                kind: offered.kind,
-                params: json!({"options": offered.grant_ids.iter()
-                    .map(|id| json!({"id":id})).collect::<Vec<_>>()}),
-                grant_ids: offered.grant_ids.clone(),
-                decline_id: offered.decline_id.clone(),
-                next_steps: offered.next_steps.clone(),
-            };
+            let request = crate::cingulate_client::card::fixtures::saved_user_browser_offer(
+                offered.grant_ids.clone(),
+                offered.decline_id.clone(),
+                offered.next_steps.clone(),
+            );
             let request_id = session
                 .raise_grant(request, &offered.subject, store, false)
                 .await

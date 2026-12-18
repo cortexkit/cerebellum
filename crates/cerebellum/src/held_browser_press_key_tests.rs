@@ -169,10 +169,7 @@ async fn agent_native_multiline_enter_needs_edit() {
 
 #[tokio::test]
 async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
-    use crate::cingulate_client::{
-        card::CardKind,
-        live_call::{CallHold, LiveCall},
-    };
+    use crate::cingulate_client::live_call::{CallHold, LiveCall};
     use crate::management::BrowserGrantChoice::SiteThirtyMinutes;
     use crate::website_access::WebsiteAccessOffer::{Browse, Edit};
     // The browser permits ordinary interaction without a grant on public
@@ -230,7 +227,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
             &planes.consent,
             &live,
             &mut session,
-            CardKind::WebsiteAccessInAdvance,
+            browser_consent::WebsiteTiming::InAdvance,
             &question,
             true,
             false,

@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::cingulate_client::card::{consent_request, CardKind};
+use crate::cingulate_client::card::{CardKind, CardRequest, GrantCardRequest};
 use crate::cingulate_client::desk::{
     Apply, ApplyFailed, ConsentDesk, DeskSession, Ending as CardEnding, InCall, LetGo, NoCard,
     RaisedCard,
@@ -2054,12 +2054,11 @@ impl ComputerGrants {
                         subject: key.clone(),
                     };
                     let body = new_card();
-                    let kind = match request.capability {
-                        LoginCapability::ImportLogin => CardKind::LoginImport,
-                        LoginCapability::CaptureLogin => CardKind::LoginCapture,
+                    let build = match request.capability {
+                        LoginCapability::ImportLogin => CardRequest::login_import,
+                        LoginCapability::CaptureLogin => CardRequest::login_capture,
                     };
-                    let card = match consent_request(
-                        kind,
+                    let card = match build(
                         &body,
                         crate::consent_card::LOGIN_CARD_LIFETIME,
                         request.carrier.requester_ref().as_deref(),
@@ -2344,9 +2343,9 @@ impl ComputerGrants {
                 remedy: error.remedy(Some(&self.agent_grants)),
             },
         )?;
-        let kind = match need {
-            GrantNeed::App { .. } => CardKind::AppControl,
-            GrantNeed::Takeover => CardKind::Takeover,
+        let build = match need {
+            GrantNeed::App { .. } => GrantCardRequest::app_control,
+            GrantNeed::Takeover => GrantCardRequest::takeover,
         };
         let deadline = match need {
             GrantNeed::App { .. } => APP_QUESTION_DEADLINE,
@@ -2383,15 +2382,9 @@ impl ComputerGrants {
         {
             card.elicitation_id
         } else {
-            let card = consent_request(
-                kind,
-                &body,
-                deadline,
-                carrier.requester_ref().as_deref(),
-                None,
-            )
-            .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
-            .with_device_check(device_check);
+            let card = build(&body, deadline, carrier.requester_ref().as_deref(), None)
+                .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
+                .with_device_check(device_check);
             session
                 .raise_grant(card, &key, &self.agent_grants, crate::codemode::active())
                 .await

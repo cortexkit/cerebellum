@@ -1,0 +1,112 @@
+use super::{CardDetails, CardKind, CardRequest, GrantCardRequest, NotACard};
+use crate::cingulate_client::features::CingulateFeatures;
+use serde_json::Value;
+use std::{collections::BTreeMap, ops::Deref, time::Duration};
+
+/// A mixed collection of cards for wire comparisons. Each variant still
+/// holds the actual request type accepted by the desk.
+#[derive(Debug, Clone)]
+pub(crate) enum FixtureCard {
+    Ordinary(CardRequest),
+    Grant(GrantCardRequest),
+}
+
+impl FixtureCard {
+    pub(crate) fn from_body(
+        kind: CardKind,
+        body: &Value,
+        deadline: Duration,
+        reference: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Self, NotACard> {
+        macro_rules! build {
+            ($builder:path, $family:ident) => {
+                $builder(body, deadline, reference, key).map(Self::$family)
+            };
+        }
+        match kind {
+            CardKind::WebsiteAccessInCall => {
+                build!(GrantCardRequest::website_access_in_call, Grant)
+            }
+            CardKind::WebsiteAccessInAdvance => {
+                build!(GrantCardRequest::website_access_in_advance, Grant)
+            }
+            CardKind::AppControl => build!(GrantCardRequest::app_control, Grant),
+            CardKind::Takeover => build!(GrantCardRequest::takeover, Grant),
+            CardKind::UserBrowserSite => build!(GrantCardRequest::user_browser_site, Grant),
+            CardKind::LoginImport => build!(CardRequest::login_import, Ordinary),
+            CardKind::LoginCapture => build!(CardRequest::login_capture, Ordinary),
+            CardKind::ProfileReidentification => {
+                build!(CardRequest::profile_reidentification, Ordinary)
+            }
+            CardKind::StuckProfileClearance => {
+                build!(CardRequest::stuck_profile_clearance, Ordinary)
+            }
+            CardKind::SecretUse => CardRequest::secret_use(body).map(Self::Ordinary),
+            CardKind::AbilityTurnOn => Err(NotACard("use an ability package fixture")),
+        }
+    }
+
+    pub(crate) fn into_details(self) -> CardDetails {
+        match self {
+            Self::Ordinary(card) => card.into_details(),
+            Self::Grant(card) => card.into_details(),
+        }
+    }
+
+    pub(crate) fn for_features(self, features: CingulateFeatures) -> Self {
+        match self {
+            Self::Ordinary(card) => Self::Ordinary(CardRequest(card.0.for_features(features))),
+            Self::Grant(card) => Self::Grant(GrantCardRequest(card.0.for_features(features))),
+        }
+    }
+
+    pub(crate) fn with_device_check(self, required: bool) -> Self {
+        match self {
+            Self::Ordinary(card) => Self::Ordinary(card.with_device_check(required)),
+            Self::Grant(card) => Self::Grant(card.with_device_check(required)),
+        }
+    }
+
+    pub(crate) fn ordinary(self) -> CardRequest {
+        match self {
+            Self::Ordinary(card) => card,
+            Self::Grant(_) => panic!("expected a card outside the unified grant store"),
+        }
+    }
+
+    pub(crate) fn grant(self) -> GrantCardRequest {
+        match self {
+            Self::Grant(card) => card,
+            Self::Ordinary(_) => panic!("expected a unified agent-grant card"),
+        }
+    }
+}
+
+impl Deref for FixtureCard {
+    type Target = CardDetails;
+
+    fn deref(&self) -> &CardDetails {
+        match self {
+            Self::Ordinary(card) => card,
+            Self::Grant(card) => card,
+        }
+    }
+}
+
+/// Recreate the wire stub used by the reader tests to register a saved offer.
+/// It only carries the option ids needed by the scripted peer.
+pub(crate) fn saved_user_browser_offer(
+    grant_ids: Vec<String>,
+    decline_id: String,
+    next_steps: BTreeMap<String, String>,
+) -> GrantCardRequest {
+    GrantCardRequest(CardDetails {
+        kind: CardKind::UserBrowserSite,
+        params: serde_json::json!({"options": grant_ids.iter()
+            .map(|id| serde_json::json!({"id":id})).collect::<Vec<_>>()}),
+        grant_ids,
+        decline_id,
+        next_steps,
+    })
+}

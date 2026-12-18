@@ -86,7 +86,7 @@ impl Fixture {
             &self.planes.consent,
             &live,
             &mut session,
-            CardKind::WebsiteAccessInAdvance,
+            WebsiteTiming::InAdvance,
             &question,
             true,
             false,
@@ -168,7 +168,7 @@ impl Fixture {
             &self.planes.consent,
             &live,
             &mut session,
-            CardKind::WebsiteAccessInCall,
+            WebsiteTiming::InCall,
             &question,
             false,
             false,
@@ -652,7 +652,7 @@ async fn rollback_held_browse_uses_the_service_time_and_never_promotes_to_edit()
         &fixture.planes.consent,
         &live,
         &mut session,
-        CardKind::WebsiteAccessInCall,
+        WebsiteTiming::InCall,
         &question,
         false,
         false,
@@ -736,7 +736,7 @@ async fn rollback_rejects_a_frozen_offer_if_delivery_would_remove_a_grant_id() {
         &fixture.planes.consent,
         &live,
         &mut session,
-        CardKind::WebsiteAccessInAdvance,
+        WebsiteTiming::InAdvance,
         &question,
         true,
         false,
@@ -793,14 +793,8 @@ async fn the_same_site_in_both_browsers_has_independent_answer_order() {
         &[SiteThirtyMinutes],
         false,
     );
-    let request = consent_request(
-        CardKind::UserBrowserSite,
-        &body,
-        Duration::from_secs(60),
-        None,
-        None,
-    )
-    .unwrap();
+    let request =
+        GrantCardRequest::user_browser_site(&body, Duration::from_secs(60), None, None).unwrap();
     fixture.raised("chrome");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
@@ -853,7 +847,7 @@ async fn held_calls_join_asked_ahead_only_on_equal_frozen_terms() {
         &fixture.planes.consent,
         &live,
         &mut session,
-        CardKind::WebsiteAccessInCall,
+        WebsiteTiming::InCall,
         &question,
         false,
         false,

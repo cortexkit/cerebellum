@@ -2,7 +2,7 @@
 //!
 //! The browser, computer and login card builders render a `{"params": ...}`
 //! body. This adapter preserves the phone's display text and choices while
-//! converting ordinary kinds to Cingulate's generic consent request, whose schema
+//! converting most kinds to Cingulate's generic consent request, whose schema
 //! rejects unknown fields. For those kinds the differences are:
 //!
 //! - `expires_in_ms` preserves the legacy deadline for older servers. Feature
@@ -24,6 +24,7 @@
 //! may be added to that filing.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::time::Duration;
 
 use cerebellum_ability::package::Package;
@@ -32,6 +33,9 @@ use serde_json::{json, Value};
 use crate::ability_grants::{card_picks::OfferedPicks, card_text};
 
 use super::{subject, wire};
+
+#[cfg(test)]
+pub(crate) mod fixtures;
 
 /// Local card families. SecretUse files `kind: "secret_use"`; the others file
 /// generic `kind: "consent"` cards.
@@ -75,24 +79,6 @@ impl CardKind {
         Self::AbilityTurnOn,
     ];
 
-    /// These cards require the unified agent-grant store, even when the offer
-    /// also includes a one-call choice. Ability approvals use a separate store.
-    pub(crate) fn requires_agent_grant_store(self) -> bool {
-        match self {
-            Self::WebsiteAccessInCall
-            | Self::WebsiteAccessInAdvance
-            | Self::AppControl
-            | Self::Takeover
-            | Self::UserBrowserSite => true,
-            Self::LoginImport
-            | Self::LoginCapture
-            | Self::ProfileReidentification
-            | Self::StuckProfileClearance
-            | Self::SecretUse
-            | Self::AbilityTurnOn => false,
-        }
-    }
-
     /// Whether an approval of this card is consumed once rather than becoming
     /// a grant. An approval that arrives after the call that raised the card
     /// stopped waiting is recorded as single-use: the agent's next call of the
@@ -103,9 +89,36 @@ impl CardKind {
     }
 }
 
-/// A card ready to raise, and what cerebellum needs to read its answer.
+/// A card that does not use the unified agent-grant store.
+/// Ability approval, for example, uses a separate store.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CardRequest {
+pub struct CardRequest(CardDetails);
+
+/// A card that must check the unified agent-grant store before sending, even
+/// if the card also offers a one-call choice.
+///
+/// ```compile_fail,E0308
+/// use cerebellum::cingulate_client::{card::GrantCardRequest, desk::DeskSession};
+///
+/// async fn send(session: &mut DeskSession<'_>, card: GrantCardRequest) {
+///     session.raise(card, "app").await.unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use cerebellum::cingulate_client::{card::GrantCardRequest, desk::DeskSession};
+///
+/// async fn send(session: &mut DeskSession<'_>, card: GrantCardRequest) {
+///     session.raise_detached(card, "app").await.unwrap();
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantCardRequest(CardDetails);
+
+/// Shared request and answer metadata. A request exposes these fields for
+/// reading, but cannot be built or relabelled by editing them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardDetails {
     pub kind: CardKind,
     /// The `consent.request` params, exactly as sent.
     pub params: Value,
@@ -118,18 +131,62 @@ pub struct CardRequest {
     pub next_steps: BTreeMap<String, String>,
 }
 
-impl CardRequest {
-    pub(crate) fn with_device_check(mut self, required: bool) -> Self {
-        if required && self.kind != CardKind::SecretUse {
-            self.params["require_presence"] = Value::Bool(true);
-        }
-        self
-    }
-
+impl CardDetails {
     pub(crate) fn requires_device_check(&self) -> bool {
         self.params["require_presence"] == Value::Bool(true)
     }
 }
+
+// Every exposed generic consent builder fixes both the local kind and the
+// request type; the shared wire adapter is private to this module.
+macro_rules! consent_builders {
+    ($request:ident { $($builder:ident => $kind:ident),+ $(,)? }) => {
+        impl $request {
+            $(pub fn $builder(
+                body: &Value,
+                deadline: Duration,
+                requester_ref: Option<&str>,
+                dedup_key: Option<&str>,
+            ) -> Result<Self, NotACard> {
+                map_consent(CardKind::$kind, body, deadline, requester_ref, dedup_key).map(Self)
+            })+
+
+            pub(crate) fn with_device_check(mut self, required: bool) -> Self {
+                if required && self.kind != CardKind::SecretUse {
+                    self.0.params["require_presence"] = Value::Bool(true);
+                }
+                self
+            }
+
+            pub(crate) fn into_details(self) -> CardDetails {
+                self.0
+            }
+        }
+
+        impl Deref for $request {
+            type Target = CardDetails;
+
+            fn deref(&self) -> &CardDetails {
+                &self.0
+            }
+        }
+    };
+}
+
+consent_builders!(CardRequest {
+    login_import => LoginImport,
+    login_capture => LoginCapture,
+    profile_reidentification => ProfileReidentification,
+    stuck_profile_clearance => StuckProfileClearance,
+});
+
+consent_builders!(GrantCardRequest {
+    website_access_in_call => WebsiteAccessInCall,
+    website_access_in_advance => WebsiteAccessInAdvance,
+    app_control => AppControl,
+    takeover => Takeover,
+    user_browser_site => UserBrowserSite,
+});
 
 /// Build the request and its deduplication key from the package and offer. The
 /// requester contract has no preselection field. The request omits
@@ -149,7 +206,7 @@ pub fn ability_turn_on(
     let (publisher, _) = ability.split_once('/').expect("validated publisher scope");
     let acts = ability_acts(package);
     let subject = subject::ability_turn_on(agent_id, ability, package.reach_digest(), acts);
-    let card = CardRequest {
+    let card = CardRequest(CardDetails {
         kind: CardKind::AbilityTurnOn,
         params: json!({
             "kind": wire::KIND_CONSENT,
@@ -174,7 +231,7 @@ pub fn ability_turn_on(
         grant_ids: vec!["allow".into()],
         decline_id: "decline".into(),
         next_steps: BTreeMap::new(),
-    }
+    })
     .with_device_check(true);
     (subject, card)
 }
@@ -192,7 +249,7 @@ pub(crate) fn catalog_ability_turn_on(
     // The desk checks the full dedup key as the registry subject, so it can
     // distinguish an update or reinstall even when the reach is unchanged.
     let key = format!("{subject}#{}#{}", identity.version, identity.incarnation);
-    card.params["dedup_key"] = json!(&key);
+    card.0.params["dedup_key"] = json!(&key);
     (key, card)
 }
 
@@ -211,21 +268,18 @@ pub(crate) fn ability_acts(package: &Package) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotACard(pub &'static str);
 
-/// Turn a rendered card body into a Cingulate request. Dedicated SecretUse
-/// bodies are validated and passed through without any generic metadata.
-pub fn consent_request(
-    kind: CardKind,
-    body: &Value,
-    deadline: Duration,
-    requester_ref: Option<&str>,
-    dedup_key: Option<&str>,
-) -> Result<CardRequest, NotACard> {
-    let mut params = body
-        .get("params")
+fn body_params(body: &Value) -> Result<serde_json::Map<String, Value>, NotACard> {
+    body.get("params")
         .and_then(Value::as_object)
         .cloned()
-        .ok_or(NotACard("the body has no params object"))?;
-    if kind == CardKind::SecretUse {
+        .ok_or(NotACard("the body has no params object"))
+}
+
+impl CardRequest {
+    /// Validate and pass through the dedicated `secret_use` body, without adding
+    /// any metadata from the generic consent schema.
+    pub fn secret_use(body: &Value) -> Result<Self, NotACard> {
+        let params = body_params(body)?;
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Filing {
@@ -255,14 +309,25 @@ pub fn consent_request(
         {
             return Err(NotACard("invalid secret_use item"));
         }
-        return Ok(CardRequest {
-            kind,
+        Ok(Self(CardDetails {
+            kind: CardKind::SecretUse,
             params: Value::Object(params),
             grant_ids: vec!["allow".into()],
             decline_id: "decline".into(),
             next_steps: BTreeMap::new(),
-        });
+        }))
     }
+}
+
+/// Turn a rendered generic consent body into request and answer metadata.
+fn map_consent(
+    kind: CardKind,
+    body: &Value,
+    deadline: Duration,
+    requester_ref: Option<&str>,
+    dedup_key: Option<&str>,
+) -> Result<CardDetails, NotACard> {
+    let mut params = body_params(body)?;
     if params.get("kind").and_then(Value::as_str) != Some(wire::KIND_CONSENT) {
         return Err(NotACard("the body is not a consent card"));
     }
@@ -332,7 +397,7 @@ pub fn consent_request(
     if let Some(key) = dedup_key {
         params.insert("dedup_key".into(), Value::from(key));
     }
-    Ok(CardRequest {
+    Ok(CardDetails {
         kind,
         params: Value::Object(params),
         grant_ids,

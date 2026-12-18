@@ -19,7 +19,7 @@ fn holder(head: bool) -> GrantHolder {
     }
 }
 
-fn exported() -> Vec<(String, CardRequest)> {
+fn exported() -> Vec<(String, FixtureCard)> {
     let mut result = Vec::new();
     for head in [true, false] {
         let prefix = if head { "head" } else { "worker" };
@@ -346,8 +346,7 @@ fn danger_vectors_exercise_the_production_mapper_and_local_verdict() {
             serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).unwrap())
                 .unwrap();
         let params = &vector["request"];
-        let mapped = consent_request(
-            CardKind::AppControl,
+        let mapped = GrantCardRequest::app_control(
             &json!({"params":params}),
             Duration::from_secs(60),
             None,
@@ -369,24 +368,12 @@ fn mapper_refuses_a_grant_default_or_expiry_allow() {
     let (_, _, body, deadline) = todays_cards().remove(0);
     let mut grant_default = body.clone();
     grant_default["params"]["default"] = json!("allow_30m");
-    assert!(consent_request(
-        CardKind::WebsiteAccessInCall,
-        &grant_default,
-        deadline,
-        None,
-        None
-    )
-    .is_err());
+    assert!(
+        GrantCardRequest::website_access_in_call(&grant_default, deadline, None, None).is_err()
+    );
     let mut expiry_allow = body;
     expiry_allow["params"]["on_expiry"] = json!("allow");
-    assert!(consent_request(
-        CardKind::WebsiteAccessInCall,
-        &expiry_allow,
-        deadline,
-        None,
-        None
-    )
-    .is_err());
+    assert!(GrantCardRequest::website_access_in_call(&expiry_allow, deadline, None, None).is_err());
 }
 
 #[test]
@@ -585,7 +572,8 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                 CardKind::WebsiteAccessInAdvance,
                 &question.body,
                 question.deadline,
-            );
+            )
+            .grant();
             let observed = plane
                 .begin_agent_website(
                     &desk,

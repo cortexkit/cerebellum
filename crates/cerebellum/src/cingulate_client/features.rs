@@ -136,7 +136,7 @@ pub(crate) async fn discover(stream: &mut tokio::net::TcpStream) -> Option<Cingu
     .flatten()
 }
 
-impl super::card::CardRequest {
+impl super::card::CardDetails {
     pub(crate) fn for_features(mut self, features: CingulateFeatures) -> Self {
         if self.kind == super::card::CardKind::SecretUse {
             // Leave dedicated filings unchanged: generic expiry, single-use,

@@ -1514,8 +1514,7 @@ async fn a_raising_card_is_not_swept_before_its_memory_record_is_registered() {
     lock(&grants.state).creating.insert(key.clone());
     let live = carrier.live().unwrap();
     let mut session = carrier.desk.session(&live).await.unwrap();
-    let card = consent_request(
-        CardKind::Takeover,
+    let card = GrantCardRequest::takeover(
         &question_body(&need, &[ALLOW_30M, DENY], false, None),
         TAKEOVER_QUESTION_DEADLINE,
         None,
@@ -1570,8 +1569,7 @@ async fn retained_accounting_guard_cannot_authorize_a_card_after_terminal_finali
                 "an accounting guard is not post-reply consent authority"
             );
             assert!(matches!(desk.session(&live).await, Err(CallError::NotLive)));
-            let card = consent_request(
-                CardKind::Takeover,
+            let card = GrantCardRequest::takeover(
                 &question_body(&GrantNeed::Takeover, &[ALLOW_30M, DENY], false, None),
                 TAKEOVER_QUESTION_DEADLINE,
                 None,

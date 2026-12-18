@@ -9,14 +9,16 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::cingulate_client::card::{consent_request, CardKind};
+use crate::cingulate_client::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use crate::cingulate_client::desk::{
     Apply, ApplyFailed, DeskSession, Ending, InCall, LetGo, NoCard, RaisedCard,
 };
 use crate::cingulate_client::live_call::LiveCall;
 use crate::cingulate_client::wire::Record;
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
-use crate::management::{BrowserGrantSettlement, ManagementPlane, Question, WebsiteAnswer};
+use crate::management::{
+    BrowserGrantSettlement, ManagementPlane, PreparedConsent, Question, WebsiteAnswer,
+};
 use crate::{AcceptedBindFacts, BoundRoute, Planes};
 
 #[derive(Default)]
@@ -149,6 +151,11 @@ impl Drop for Creating<'_> {
     }
 }
 
+pub(crate) enum WebsiteTiming {
+    InCall,
+    InAdvance,
+}
+
 /// File the permission snapshot under the consent service's returned id before
 /// waiting for its answer. Serializing creation prevents two calls asking about
 /// the same conversation and origins from raising separate questions.
@@ -158,17 +165,13 @@ pub(crate) async fn raise(
     desk: &crate::cingulate_client::desk::ConsentDesk,
     live: &LiveCall,
     session: &mut DeskSession<'_>,
-    kind: CardKind,
+    website_timing: WebsiteTiming,
     question: &Question,
     detached: bool,
     device_check: bool,
 ) -> Result<(String, Arc<Completion>), Ending> {
     session.check_device_presence(device_check)?;
     let serialization = desk.settlement_lock(live.session());
-    let website = matches!(
-        kind,
-        CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance
-    );
     let _settlement = if crate::codemode::accepts_held() {
         Some(serialization.lock().await)
     } else {
@@ -184,19 +187,42 @@ pub(crate) async fn raise(
         .retain(|id, completion| !*completion.done.borrow() && desk.raised(id).is_some());
     let subject =
         crate::cingulate_client::subject::with_device_check(question.subject(), device_check);
-    let card = consent_request(
-        kind,
-        &question.body,
-        question.deadline,
-        crate::call_context::current_call_key().as_deref(),
-        None,
-    )
-    .map_err(|_| Ending::DeliveryFailed)?
-    .with_device_check(device_check);
-    let grant_ids = session.delivered_grant_ids(&card);
+    enum Request {
+        Website(GrantCardRequest),
+        Ordinary(CardRequest),
+    }
+    let body = &question.body;
+    let deadline = question.deadline;
+    let requester = crate::call_context::current_call_key();
+    let reference = requester.as_deref();
+    let request = match &question.prepared {
+        PreparedConsent::Browser(_) => {
+            let build = match website_timing {
+                WebsiteTiming::InAdvance => GrantCardRequest::website_access_in_advance,
+                WebsiteTiming::InCall => GrantCardRequest::website_access_in_call,
+            };
+            build(body, deadline, reference, None)
+                .map(|card| Request::Website(card.with_device_check(device_check)))
+        }
+        PreparedConsent::Rebind(_) => {
+            CardRequest::profile_reidentification(body, deadline, reference, None)
+                .map(|card| Request::Ordinary(card.with_device_check(device_check)))
+        }
+        PreparedConsent::Clear(_) => {
+            CardRequest::stuck_profile_clearance(body, deadline, reference, None)
+                .map(|card| Request::Ordinary(card.with_device_check(device_check)))
+        }
+    }
+    .map_err(|_| Ending::DeliveryFailed)?;
+    let card: &CardDetails = match &request {
+        Request::Website(card) => card,
+        Request::Ordinary(card) => card,
+    };
+    let kind = card.kind;
+    let grant_ids = session.delivered_grant_ids(card);
     #[cfg(windows)]
     let saved_rebind = management.uses_saved_windows_rebind(kind);
-    let open = if website {
+    let open = if matches!(request, Request::Website(_)) {
         desk.unapplied(live.session()).into_iter().find(|card| {
             !card.lifecycle.ended
                 && !card.lifecycle.answer_lost
@@ -259,17 +285,17 @@ pub(crate) async fn raise(
         management.begin_agent_website(desk, live.session(), question, &subject, &grant_ids)?;
     #[cfg(windows)]
     let delivered_deadline_ms = saved_rebind
-        .then(|| session.delivered_rebind_deadline_ms(&card))
+        .then(|| session.delivered_rebind_deadline_ms(card))
         .flatten();
-    let ask_id = if website {
-        session
-            .raise_grant(card, &subject, management.agent_grants(), detached)
-            .await?
-    } else if detached {
-        session.raise_detached(card, &subject).await?
-    } else {
-        session.raise(card, &subject).await?
-    };
+    let ask_id = match request {
+        Request::Website(card) => {
+            session
+                .raise_grant(card, &subject, management.agent_grants(), detached)
+                .await
+        }
+        Request::Ordinary(card) if detached => session.raise_detached(card, &subject).await,
+        Request::Ordinary(card) => session.raise(card, &subject).await,
+    }?;
     crate::codemode::prepare_consent(&ask_id, kind).await?;
     #[cfg(windows)]
     if saved_rebind {

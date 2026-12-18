@@ -22,7 +22,7 @@ use crate::browser::dom_layout::{self, DomLandmark};
 use crate::browser::navigation::{classify_flattened_document, snapshot_from_capture};
 use crate::browser::state_text::{self, Filters, RenderInput, Zoom};
 use crate::browser_standing_grants::{always_subject, RevokeTarget, StandingBrowserGrants};
-use crate::cingulate_client::card::{consent_request, CardKind};
+use crate::cingulate_client::card::{CardKind, GrantCardRequest};
 use crate::cingulate_client::desk::{Apply, ApplyFailed, Detach, Ending, InCall, RaisedCard};
 #[cfg(test)]
 use crate::cingulate_client::subject;
@@ -1007,7 +1007,7 @@ const SITE_DENY: &str = "deny";
 /// standing grants and the grant store can record one.
 ///
 /// The card's params are sent to Cingulate (see
-/// `cingulate_client::card::consent_request`), and the id the agent and the
+/// `cingulate_client::card::GrantCardRequest::user_browser_site`), and the id the agent and the
 /// standing grant are given is the elicitation id Cingulate returns.
 #[cfg(test)]
 pub(crate) fn site_question(
@@ -2359,8 +2359,7 @@ impl Context<'_> {
             reply
         })?;
         register(self.planes);
-        let card = consent_request(
-            CardKind::UserBrowserSite,
+        let card = GrantCardRequest::user_browser_site(
             &body,
             CONSENT_DEADLINE,
             crate::call_context::current_call_key().as_deref(),
