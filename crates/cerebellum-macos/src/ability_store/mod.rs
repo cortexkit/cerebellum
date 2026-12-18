@@ -10,7 +10,7 @@ pub use fda::{
     SqliteReader, SqliteResult, SqliteRow, SqliteValue, StoreDirectory,
 };
 #[cfg(all(feature = "ability-fda", any(test, feature = "test-support")))]
-pub use fda::{SqliteOpenResult, SqliteOpenTest, SqliteVnodeOpen};
+pub use fda::{ShmBarrier, SqliteOpenResult, SqliteOpenTest, SqliteVnodeOpen};
 
 #[cfg(feature = "ability-pim")]
 mod contacts;

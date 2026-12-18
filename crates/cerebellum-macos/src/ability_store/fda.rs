@@ -12,7 +12,7 @@ mod vnode;
 pub use checked_open::initialize_fda_sqlite;
 pub use directory::StoreDirectory;
 #[cfg(any(test, feature = "test-support"))]
-pub use sqlite::{SqliteOpenResult, SqliteOpenTest};
+pub use sqlite::{ShmBarrier, SqliteOpenResult, SqliteOpenTest};
 pub use sqlite::{SqlitePreflight, SqlitePreflightError, SqliteReader};
 #[cfg(any(test, feature = "test-support"))]
 pub use vnode::SqliteVnodeOpen;

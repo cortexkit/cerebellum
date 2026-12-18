@@ -384,4 +384,19 @@ pub struct SqliteOpenTest {
     pub shm_header_retries: Rc<std::cell::Cell<usize>>,
     /// Regions the reader re-read after locks unix granted.
     pub shm_lock_refreshes: Rc<std::cell::Cell<usize>>,
+    /// Called at each wal-index barrier SQLite makes, before the barrier
+    /// itself, so a test can commit at an exact point of a read's start.
+    pub at_shm_barrier: Option<Box<dyn FnMut(ShmBarrier)>>,
+}
+
+/// Where SQLite is when it makes a wal-index barrier on a reader's path.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShmBarrier {
+    /// No read lock is held: SQLite has read header copy 0 and reads copy 1
+    /// after the barrier.
+    BetweenHeaderCopies,
+    /// A read lock is held: SQLite has read nBackfill and compares the header
+    /// with the one it accepted after the barrier.
+    BeforePostLockCheck,
 }
