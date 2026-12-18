@@ -4133,13 +4133,23 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                                 | "ability_access.get"
                                 | "ability_access.list"
                                 | "ability_access.guides"
+                                // The pins also predate the Mail sending
+                                // rules, served only by a macOS build with
+                                // the app-commands review key.
+                                | "email_senders.list"
+                                | "email_rules.add"
                         )
                     )
                 });
                 removed += before - operations.len();
             }
         }
-        assert_eq!(removed, 6);
+        let mail_rules = if cfg!(all(target_os = "macos", app_commands_reviewed)) {
+            2
+        } else {
+            0
+        };
+        assert_eq!(removed, 6 + mail_rules);
         assert_eq!(removed_tools, 1);
         #[cfg(target_os = "linux")]
         let manifest = {
