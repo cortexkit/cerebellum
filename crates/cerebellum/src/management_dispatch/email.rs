@@ -207,11 +207,13 @@ impl From<email_rules::Error> for Failure {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, app_commands_test_support))]
 #[derive(Default)]
 pub(crate) struct Fixture {
+    #[cfg(test)]
     reviewed: Option<bool>,
     pub(crate) self_id: Option<email_rules::ComputerId>,
+    #[cfg(test)]
     read: Option<accounts::TestRead>,
 }
 

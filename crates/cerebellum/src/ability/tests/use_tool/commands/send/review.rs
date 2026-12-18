@@ -1,7 +1,5 @@
 use super::*;
 
-mod recordings;
-
 const ONCE: &str = "transient-preview-once-v1";
 const PREVIEW: &str = "transient-preview-v1";
 

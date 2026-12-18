@@ -455,10 +455,10 @@ done
 
 # The workspace phase does not enable the test-support feature.
 test_support_log="$parallel_phase_dir/test-support.log"
-run_phase "cerebellum test-support: all-target Clippy and library tests" \
+run_phase "cerebellum test-support: all-target Clippy and tests" \
   run_test_support_checks "$test_support_log"
 while IFS= read -r skip_line; do
-  not_verified="$not_verified; test-support library tests $skip_line"
+  not_verified="$not_verified; test-support tests $skip_line"
 done < <(desk_skip_lines < "$test_support_log")
 
 # Phase 5: the identity-resolution observer seam is feature-gated so production

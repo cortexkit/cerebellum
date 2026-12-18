@@ -6,7 +6,7 @@ pub mod desk;
 #[cfg(target_os = "macos")]
 mod native;
 mod send;
-#[cfg(all(test, app_commands_reviewed))]
+#[cfg(any(app_commands_test_support, all(test, app_commands_reviewed)))]
 pub(crate) mod tests;
 
 use std::time::Duration;

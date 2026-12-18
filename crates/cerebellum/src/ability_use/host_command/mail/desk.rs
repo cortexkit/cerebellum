@@ -17,11 +17,9 @@ use super::{native::Native, *};
 
 const ROOT: &str = "/tmp/cereb-desk";
 
-fn private_dir(path: &Path) -> bool {
+fn private_dir(path: &Path, uid: u32, owner: &impl Fn(&Path, &fs::Metadata) -> u32) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.is_dir()
-            && meta.mode() & 0o7777 == 0o700
-            && meta.uid() == rustix::process::geteuid().as_raw()
+        meta.is_dir() && meta.mode() & 0o7777 == 0o700 && owner(path, &meta) == uid
     })
 }
 
@@ -29,8 +27,12 @@ fn approved(approval: Option<OsString>) -> bool {
     approval.as_deref() == Some(OsStr::new("1"))
 }
 
-fn scratch_ready(scratch: Option<OsString>) -> bool {
-    let root = Path::new(ROOT);
+fn scratch_ready(
+    scratch: Option<OsString>,
+    root: &Path,
+    uid: u32,
+    owner: &impl Fn(&Path, &fs::Metadata) -> u32,
+) -> bool {
     let Some(scratch) = scratch.map(PathBuf::from) else {
         return false;
     };
@@ -39,13 +41,13 @@ fn scratch_ready(scratch: Option<OsString>) -> bool {
     };
     let mut at = root.to_path_buf();
     !relative.as_os_str().is_empty()
-        && private_dir(root)
+        && private_dir(root, uid, owner)
         && relative.components().all(|component| {
             let Component::Normal(name) = component else {
                 return false;
             };
             at.push(name);
-            private_dir(&at)
+            private_dir(&at, uid, owner)
         })
 }
 
@@ -55,10 +57,6 @@ struct Args {
 }
 
 impl Args {
-    fn read() -> Option<Self> {
-        Self::read_from(env::args_os().skip(1))
-    }
-
     fn read_from(args: impl IntoIterator<Item = OsString>) -> Option<Self> {
         let mut args = args.into_iter();
         let mut from = None;
@@ -80,7 +78,7 @@ impl Args {
     }
 }
 
-fn create_log() -> io::Result<fs::File> {
+fn create_log(root: &Path) -> io::Result<fs::File> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
@@ -89,29 +87,53 @@ fn create_log() -> io::Result<fs::File> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(Path::new(ROOT).join(name))
+        .open(root.join(name))
 }
 
 /// Run only after the operator has explicitly approved the attended check.
 pub fn run() -> ExitCode {
-    if !approved(env::var_os("CK_DESK_PROBE_APPROVED"))
-        || !scratch_ready(env::var_os("XDG_DATA_HOME"))
+    run_with(
+        env::var_os("CK_DESK_PROBE_APPROVED"),
+        env::var_os("XDG_DATA_HOME"),
+        env::args_os().skip(1),
+        Path::new(ROOT),
+        |_, meta| meta.uid(),
+        draft_probe,
+        send_probe,
+    )
+}
+
+fn run_with<T>(
+    approval: Option<OsString>,
+    scratch: Option<OsString>,
+    args: impl IntoIterator<Item = OsString>,
+    root: &Path,
+    owner: impl Fn(&Path, &fs::Metadata) -> u32,
+    drafts: impl FnOnce(&Args, &mut fs::File) -> io::Result<Option<T>>,
+    send: impl FnOnce(T, String, &mut fs::File) -> io::Result<bool>,
+) -> ExitCode {
+    if !approved(approval)
+        || !scratch_ready(scratch, root, rustix::process::geteuid().as_raw(), &owner)
     {
         return ExitCode::from(2);
     }
-    let Some(args) = Args::read() else {
+    let Some(args) = Args::read_from(args) else {
         return ExitCode::from(2);
     };
-    let Ok(mut log) = create_log() else {
+    let Ok(mut log) = create_log(root) else {
         return ExitCode::from(2);
     };
-    match probe(&args, &mut log) {
+    match drafts(&args, &mut log).and_then(|prepared| match (prepared, args.send_to) {
+        (Some(prepared), Some(recipient)) => send(prepared, recipient, &mut log),
+        (Some(_), None) => Ok(true),
+        (None, _) => Ok(false),
+    }) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) | Err(_) => ExitCode::FAILURE,
     }
 }
 
-fn probe(args: &Args, log: &mut impl Write) -> io::Result<bool> {
+fn draft_probe(args: &Args, log: &mut fs::File) -> io::Result<Option<(Native, Sender)>> {
     let mut adapter = Native::default();
     let mut budget = Budget {
         deadline: Instant::now() + ADAPTER_BUDGET,
@@ -119,7 +141,10 @@ fn probe(args: &Args, log: &mut impl Write) -> io::Result<bool> {
     };
     let accounts = match budget.event(Duration::ZERO, |time| adapter.accounts(time)) {
         Ok(accounts) => accounts,
-        Err(error) => return refused(log, "accounts", error.refusal()),
+        Err(error) => {
+            refused(log, "accounts", error.refusal())?;
+            return Ok(None);
+        }
     };
     writeln!(
         log,
@@ -134,7 +159,10 @@ fn probe(args: &Args, log: &mut impl Write) -> io::Result<bool> {
     )?;
     let sender = match Sender::resolve(&accounts, Some(&args.from)) {
         Ok(sender) => sender,
-        Err(error) => return refused(log, "sender", error),
+        Err(error) => {
+            refused(log, "sender", error)?;
+            return Ok(None);
+        }
     };
     let one = ["probe-0@example.invalid".to_owned()];
     let many: Vec<_> = (0..50)
@@ -176,24 +204,28 @@ fn probe(args: &Args, log: &mut impl Write) -> io::Result<bool> {
     ] {
         let (next, passed) = sample(adapter, &sender, name, to, body, effect, log)?;
         if !passed {
-            return Ok(false);
+            return Ok(None);
         }
         adapter = next;
     }
-    if let Some(address) = &args.send_to {
-        let effect = send_effect(args).expect("an explicit recipient enables the send sample");
-        return sample(
-            adapter,
-            &sender,
-            "explicit send",
-            std::slice::from_ref(address),
-            "Attended Apple Mail send check",
-            effect,
-            log,
-        )
-        .map(|(_, passed)| passed);
-    }
-    Ok(true)
+    Ok(Some((adapter, sender)))
+}
+
+fn send_probe(
+    (adapter, sender): (Native, Sender),
+    recipient: String,
+    log: &mut fs::File,
+) -> io::Result<bool> {
+    sample(
+        adapter,
+        &sender,
+        "explicit send",
+        &[recipient],
+        "Attended Apple Mail send check",
+        Effect::Send,
+        log,
+    )
+    .map(|(_, passed)| passed)
 }
 
 #[derive(Clone, Copy)]
@@ -201,12 +233,6 @@ enum Effect {
     ReadBack,
     Save,
     Send,
-}
-
-fn send_effect(args: &Args) -> Option<Effect> {
-    // Sending is never a default effect of the rehearsal. Only the explicit
-    // recipient flag enables the one Send sample.
-    args.send_to.as_ref().map(|_| Effect::Send)
 }
 
 fn sample(
@@ -321,53 +347,98 @@ fn refused(log: &mut impl Write, name: &str, error: Refusal) -> io::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::{
+        cell::Cell,
+        os::unix::fs::{symlink, DirBuilderExt, PermissionsExt},
+    };
 
-    struct RemoveScratch(PathBuf);
-
-    impl Drop for RemoveScratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir(&self.0);
-        }
+    fn mkdir(path: &Path, mode: u32) {
+        fs::DirBuilder::new().mode(mode).create(path).unwrap();
     }
 
     #[test]
     fn approval_private_scratch_and_explicit_recipient_gate_the_probe() {
-        assert!(!approved(None));
-        assert!(!approved(Some(OsString::from("0"))));
-        assert!(approved(Some(OsString::from("1"))));
-
-        assert!(!scratch_ready(None));
-        assert!(!scratch_ready(Some(OsString::from(ROOT))));
-        assert!(!scratch_ready(Some(OsString::from("/tmp"))));
-        let root = Path::new(ROOT);
-        if fs::symlink_metadata(root).is_err() {
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700).create(root).unwrap();
+        let temp = cortexkit_test_support::ScratchDir::new("mail-desk-gates");
+        let root = temp.join("cereb-desk");
+        let scratch = root.join("private");
+        let link = root.join("link");
+        let foreign = root.join("foreign");
+        let public = root.join("public");
+        let outside = temp.join("outside");
+        for dir in [&root, &scratch, &foreign, &outside] {
+            mkdir(dir, 0o700);
         }
-        assert!(private_dir(root), "the test requires a private {ROOT}");
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let scratch = root.join(format!("gates-{}-{stamp}", std::process::id()));
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700).create(&scratch).unwrap();
-        let _remove = RemoveScratch(scratch.clone());
-        assert!(scratch_ready(Some(scratch.clone().into_os_string())));
-        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!scratch_ready(Some(scratch.into_os_string())));
+        mkdir(&public, 0o700);
+        fs::set_permissions(&public, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&scratch, &link).unwrap();
+        // Only the leaf reports a different owner. No chown or privileged test user is needed.
+        let owner =
+            |path: &Path, meta: &fs::Metadata| meta.uid() ^ u32::from(path == foreign.as_path());
+        let from = ["--from", "from@example.net"];
+        let explicit = [from[0], from[1], "--send-to", "probe@example.invalid"];
+        for (case, approval, home) in [
+            ("missing approval", None, Some(&scratch)),
+            ("wrong approval", Some("0"), Some(&scratch)),
+            ("missing scratch", Some("1"), None),
+            ("root is not a scratch home", Some("1"), Some(&root)),
+            ("outside root", Some("1"), Some(&outside)),
+            ("symlink", Some("1"), Some(&link)),
+            ("foreign owner", Some("1"), Some(&foreign)),
+            ("non-private mode", Some("1"), Some(&public)),
+        ] {
+            assert_eq!(
+                run_with::<()>(
+                    approval.map(OsString::from),
+                    home.map(|path| path.as_os_str().to_owned()),
+                    explicit.map(OsString::from),
+                    &root,
+                    owner,
+                    |_, _| panic!("{case} reached the draft probe"),
+                    |_, _, _| panic!("{case} reached the send probe"),
+                ),
+                ExitCode::from(2),
+                "{case}",
+            );
+        }
 
-        let from = || OsString::from("from@example.net");
-        let no_send = Args::read_from([OsString::from("--from"), from()]).unwrap();
-        assert!(send_effect(&no_send).is_none());
-        let explicit_send = Args::read_from([
-            OsString::from("--from"),
-            from(),
-            OsString::from("--send-to"),
-            OsString::from("probe@example.invalid"),
-        ])
-        .unwrap();
-        assert!(matches!(send_effect(&explicit_send), Some(Effect::Send)));
+        let visits = Cell::new(0);
+        let draft = |args: &Args, _: &mut fs::File| {
+            assert_eq!(args.from, from[1]);
+            visits.set(visits.get() + 1);
+            Ok(Some(()))
+        };
+        assert_eq!(
+            run_with(
+                Some("1".into()),
+                Some(scratch.clone().into_os_string()),
+                from.map(OsString::from),
+                &root,
+                owner,
+                draft,
+                |(), _, _| { panic!("the draft-only rehearsal must not send") }
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(visits.get(), 1);
+
+        let sent = Cell::new(false);
+        assert_eq!(
+            run_with(
+                Some("1".into()),
+                Some(scratch.into_os_string()),
+                explicit.map(OsString::from),
+                &root,
+                owner,
+                draft,
+                |(), recipient, _| {
+                    assert_eq!(recipient, explicit[3]);
+                    sent.set(true);
+                    Ok(true)
+                }
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(visits.get(), 2);
+        assert!(sent.get());
     }
 }

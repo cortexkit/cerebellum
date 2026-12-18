@@ -181,8 +181,9 @@ pub mod snapshot_store;
 mod terminal_arbiter;
 #[cfg(test)]
 mod test_browser;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, app_commands_test_support))]
+#[doc(hidden)]
+pub mod test_support;
 mod thread_entry;
 mod tool_display;
 mod tool_provider;

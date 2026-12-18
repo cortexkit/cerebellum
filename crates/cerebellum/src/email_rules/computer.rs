@@ -43,7 +43,7 @@ pub(crate) async fn computer_self(
 pub(crate) async fn computer_self_on(
     management: &crate::management::ManagementPlane,
 ) -> Result<ComputerId, ComputerUnavailable> {
-    #[cfg(test)]
+    #[cfg(any(test, app_commands_test_support))]
     if let Some(id) = &management.email_fixture.self_id {
         return Ok(id.clone());
     }

@@ -26,7 +26,7 @@ directory (absolute path), then run with
 `CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=mail-recordings-test`:
 
 ```sh
-cargo test --locked -p cerebellum --lib apple_mail_command_recordings_and_marker_scan
+cargo test --locked -p cerebellum --features test-support --test mail_privacy
 cargo test --locked -p cerebellum --lib apple_mail_management_recordings_use_real_provider_rows
 ```
 

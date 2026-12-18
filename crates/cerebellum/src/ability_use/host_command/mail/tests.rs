@@ -29,6 +29,10 @@ pub(crate) enum Step {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "Fault injection is used by the Mail unit tests")
+)]
 pub(crate) enum Change {
     Sender,
     AliasAdded,
@@ -69,10 +73,12 @@ pub(crate) struct Fake {
     single_address: bool,
     sender: Arc<Mutex<Option<String>>>,
     pub(crate) hook: Option<Hook>,
+    #[cfg(test)]
     pub(crate) checks: TestChecks,
 }
 
 impl Fake {
+    #[cfg(test)]
     pub(crate) fn single_address() -> Self {
         Self {
             single_address: true,
@@ -80,6 +86,7 @@ impl Fake {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn sender(&self) -> Option<String> {
         self.sender.lock().unwrap().clone()
     }
@@ -98,7 +105,10 @@ impl Fake {
                 .lock()
                 .unwrap()
                 .push(Arc::clone(&context.terminal));
-            context.test_checks = fake.checks.clone();
+            #[cfg(test)]
+            {
+                context.test_checks = fake.checks.clone();
+            }
             setup(&mut context);
             let driver = Driver {
                 fake: fake.clone(),
@@ -122,14 +132,17 @@ impl Fake {
         self.events().into_iter().map(|(step, _)| step).collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn delete_time_remaining(&self) -> Option<Duration> {
         *self.delete_time_remaining.lock().unwrap()
     }
 
+    #[cfg(test)]
     pub(crate) fn delete_budget(&self) -> Option<Duration> {
         *self.delete_budget.lock().unwrap()
     }
 
+    #[cfg(test)]
     pub(crate) fn terminal(&self) -> Arc<crate::TerminalArbiter> {
         Arc::clone(&self.contexts.lock().unwrap()[0])
     }
@@ -162,6 +175,7 @@ async fn cleanup_cutoff_reserves_delete_time_and_start_margin() {
     assert_eq!(work.cutoff_for_cleanup(), now);
 }
 
+#[cfg(test)]
 pub(crate) fn check_single_mark() -> TestAdapter {
     Arc::new(|context, _| {
         Box::pin(async move {
@@ -185,6 +199,7 @@ pub(crate) fn check_single_mark() -> TestAdapter {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn cancel_only_invocation_after_mark(fake: &Fake) -> TestAdapter {
     fake.driver_with(|context| {
         let guard = Arc::clone(&context.guard);

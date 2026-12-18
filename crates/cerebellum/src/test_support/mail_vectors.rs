@@ -1,16 +1,17 @@
 use std::{fs, path::PathBuf};
 
 use serde_json::Value;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
-pub(crate) const SCOPE: &str = "reviewed-only-scope@example.test";
-pub(crate) const MESSAGE: &[&str] = &[
+pub const SCOPE: &str = "reviewed-only-scope@example.test";
+pub const MESSAGE: &[&str] = &[
     "test@example.com",
     "other@example.com",
     "private-message-marker",
     "private-body-marker",
 ];
-pub(crate) const ACCOUNT: &[&str] = &[
+pub const ACCOUNT: &[&str] = &[
     "private-account-id",
     "second-account-id",
     "private-mail-alias@example.net",
@@ -18,6 +19,7 @@ pub(crate) const ACCOUNT: &[&str] = &[
 ];
 
 const RECORDINGS: &str = "apple-mail-v1";
+#[cfg(test)]
 const EMAIL_SCOPE: &str = "permissions-email-scope-v1";
 
 fn vectors(set: &str) -> PathBuf {
@@ -26,7 +28,7 @@ fn vectors(set: &str) -> PathBuf {
         .join(set)
 }
 
-pub(crate) fn recording(name: &str, value: &Value) {
+pub fn recording(name: &str, value: &Value) {
     let bytes = serde_json::to_string_pretty(value).unwrap() + "\n";
     if let Some(output) = std::env::var_os("CEREBELLUM_MAIL_RECORDING_OUTPUT") {
         fs::write(PathBuf::from(output).join(name), bytes).unwrap();
@@ -36,7 +38,7 @@ pub(crate) fn recording(name: &str, value: &Value) {
     }
 }
 
-pub(crate) fn excludes(surface: &str, bytes: &[u8], markers: &[&str]) {
+pub fn excludes(surface: &str, bytes: &[u8], markers: &[&str]) {
     assert!(!bytes.is_empty(), "nothing captured on {surface}");
     for marker in markers {
         assert!(
@@ -48,6 +50,7 @@ pub(crate) fn excludes(surface: &str, bytes: &[u8], markers: &[&str]) {
     }
 }
 
+#[cfg(test)]
 fn check_sums(set: &str, pin: Option<&str>) {
     let dir = vectors(set);
     let manifest = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
@@ -82,6 +85,7 @@ fn apple_mail_vector_checksums() {
     check_sums(RECORDINGS, None);
 }
 
+#[cfg(test)]
 pub(crate) fn assert_email_scope_matches_provider_shape(scope: &Value) {
     let published: Value = serde_json::from_slice(
         &fs::read(vectors(EMAIL_SCOPE).join("served-list-new-reader.json")).unwrap(),

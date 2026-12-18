@@ -30,8 +30,18 @@ fn bind_app_commands_review() {
     const KEY: &str = "CEREBELLUM_APP_COMMANDS_REVIEW_REVISION";
     println!("cargo:rerun-if-env-changed={KEY}");
     println!("cargo:rustc-check-cfg=cfg(app_commands_reviewed)");
+    println!("cargo:rustc-check-cfg=cfg(app_commands_test_support)");
+    println!("cargo:rustc-check-cfg=cfg(mail_command_worker)");
     let revision = std::env::var(KEY).unwrap_or_default();
     let revision = revision.trim();
+    let fixture = !revision.is_empty() && std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some();
+    if fixture {
+        println!("cargo:rustc-cfg=app_commands_test_support");
+    }
+    // Integration tests run the same worker against fake Mail events on any host.
+    if fixture || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-cfg=mail_command_worker");
+    }
     if !revision.is_empty() {
         assert!(
             revision != "app-commands-ci" || std::env::var("PROFILE").as_deref() != Ok("release"),

@@ -16,7 +16,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
 pub(crate) use computer::computer_self_on;
 pub(crate) use computer::{computer_self, ComputerReader};
 pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};
@@ -160,7 +160,7 @@ impl Store {
         Self::new(storage)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, app_commands_test_support))]
     pub(crate) fn isolated_disk(path: std::path::PathBuf) -> Self {
         use cerebellum_core::format_floor::{FormatFloor, FORMAT_FLOOR_FILE};
         let floor = FormatFloor::at(path.with_file_name(FORMAT_FLOOR_FILE));

@@ -496,12 +496,12 @@ pub struct ManagementPlane {
     pub(crate) ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>,
     pub(crate) email_rules: crate::email_rules::Store,
     pub(crate) email_computer: OnceLock<crate::email_rules::ComputerReader>,
-    #[cfg(test)]
+    #[cfg(any(test, app_commands_test_support))]
     pub(crate) email_fixture: crate::management_dispatch::email::Fixture,
     #[cfg(feature = "test-support")]
     pub(crate) ability_package_folder: Option<std::path::PathBuf>,
     ability_fleet_identity: OnceLock<FleetIdentity>,
-    #[cfg(test)]
+    #[cfg(any(test, app_commands_test_support))]
     pub(crate) ability_access_fixture: crate::management_dispatch::ability_access::Fixtures,
     unified_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
     /// The computer plane's app and takeover grants, and the questions out
@@ -857,12 +857,12 @@ impl ManagementPlane {
             ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
             email_rules: crate::email_rules::Store::default(),
             email_computer: OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(any(test, app_commands_test_support))]
             email_fixture: Default::default(),
             #[cfg(feature = "test-support")]
             ability_package_folder: None,
             ability_fleet_identity: OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(any(test, app_commands_test_support))]
             ability_access_fixture: Default::default(),
             unified_grants: None,
             computer_grants,

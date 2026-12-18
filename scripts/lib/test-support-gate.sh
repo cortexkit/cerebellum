@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Sourced by the gates. Extra arguments are passed to the library test runner.
+# Sourced by the gates. Extra arguments are passed to the test runners.
 #
 # The normal --lib run already covers everything that is not feature-gated,
-# so this phase runs exactly the tests that exist under the test-support
-# feature and not without it. The set is derived, not hand-listed:
+# so this phase runs the Mail privacy integration test and the library tests
+# that exist only under the test-support feature. The library set is derived:
 # scripts/lib/test-support-filters.py lists the lib tests with and without
 # the feature and prints the difference, one exact test path per line. That
 # covers a gated test in an already-gated module (for example a new test in
@@ -27,6 +27,11 @@ run_test_support_checks() {
     shift
   fi
   local root="${repo_root:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  # The capture subscriber is process-wide. The scan runs in its own binary
+  # and uses the review key reserved for tests, not the operator's key.
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci run_teed "$log" \
+    "$root/scripts/lib/gate-cargo-test.sh" \
+    --locked -p cerebellum --features test-support --test mail_privacy -- "$@" || return $?
   local list_file
   list_file="$(mktemp "${TMPDIR:-/tmp}/test-support-filters.XXXXXX")" || return 1
   if ! python3 "$root/scripts/lib/test-support-filters.py" >"$list_file"; then
@@ -45,19 +50,12 @@ run_test_support_checks() {
     return 1
   fi
   cargo clippy --locked -p cerebellum --all-targets --features test-support -- -D warnings || return 1
-  local total="${#names[@]}" batch="$TEST_SUPPORT_BATCH" start=0 status first=1
+  local total="${#names[@]}" batch="$TEST_SUPPORT_BATCH" start=0 status
   while [ "$start" -lt "$total" ]; do
     local chunk=("${names[@]:$start:$batch}")
-    if [ "$first" -eq 1 ]; then
-      run_teed "$log" "$root/scripts/lib/gate-cargo-test.sh" \
-        --locked -p cerebellum --features test-support --lib -- "${chunk[@]}" --exact "$@"
-      status=$?
-      first=0
-    else
-      "$root/scripts/lib/gate-cargo-test.sh" \
-        --locked -p cerebellum --features test-support --lib -- "${chunk[@]}" --exact "$@" 2>&1 | tee -a "$log"
-      status="${PIPESTATUS[0]}"
-    fi
+    "$root/scripts/lib/gate-cargo-test.sh" \
+      --locked -p cerebellum --features test-support --lib -- "${chunk[@]}" --exact "$@" 2>&1 | tee -a "$log"
+    status="${PIPESTATUS[0]}"
     if [ "$status" -ne 0 ]; then
       return "$status"
     fi

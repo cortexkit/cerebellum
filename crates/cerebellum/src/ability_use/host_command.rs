@@ -10,7 +10,7 @@ use crate::{ability_grants::InvocationGuard, call_context, CancelHandle, Termina
 
 use super::{audit_identity, refusal, Audit, Call, Failure};
 
-#[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
 pub(crate) mod mail;
 
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the
@@ -27,17 +27,17 @@ pub(crate) struct Context {
     pub(crate) request: (u16, u32, u64),
     pub(crate) terminal: Arc<TerminalArbiter>,
     pub(crate) guard: Arc<InvocationGuard>,
-    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     bind: mail::Bind,
-    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     commit: mail::Commit,
-    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     send: Option<mail::SendServices>,
     #[cfg(all(test, app_commands_reviewed))]
     pub(crate) test_checks: mail::TestChecks,
 }
 
-#[cfg(test)]
+#[cfg(any(test, app_commands_test_support))]
 pub(crate) type TestAdapter = Arc<
     dyn Fn(
             Context,
@@ -53,11 +53,11 @@ pub(crate) enum Outcome {
     Sent,
     Uncertain,
     Refused(&'static str),
-    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     DraftUncertain,
-    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     SendUncertain,
-    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     MailRefused(mail::Refusal),
 }
 
@@ -68,15 +68,15 @@ impl Outcome {
             Self::Sent => "sent",
             Self::Uncertain => "uncertain",
             Self::Refused(code) => code,
-            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::DraftUncertain | Self::SendUncertain => "uncertain",
-            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
         }
     }
 
     fn residual_message(&self) -> bool {
-        #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         if let Self::MailRefused(refusal) = self {
             return refusal.residual_message;
         }
@@ -92,17 +92,17 @@ impl Outcome {
                 false,
             ),
             Self::Created | Self::Sent => (json!({"result": {"status": code}}), false),
-            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::DraftUncertain => (
                 json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "A draft may exist in Apple Mail."}),
                 false,
             ),
-            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::SendUncertain => (
                 json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "The email may have gone out from Apple Mail."}),
                 false,
             ),
-            #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::MailRefused(refusal) => (refusal.reply(), true),
         };
         if !recorded {
@@ -144,20 +144,20 @@ pub(super) async fn invoke(
         guard.end("internal_error");
         refusal("internal_error")
     })?;
-    #[cfg(test)]
+    #[cfg(any(test, app_commands_test_support))]
     let fixture = &call.planes.management.ability_access_fixture;
     #[cfg(test)]
     if fixture.fail_app_command_spawn {
         guard.end("internal_error");
         return Err(refusal("internal_error"));
     }
-    #[cfg(test)]
+    #[cfg(any(test, app_commands_test_support))]
     let adapter = fixture.invoke_app_command.clone();
 
     let h = &call.frame.header;
-    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     let send = matches!(&args, CommandArgs::MailSend(_)).then(|| mail::SendServices::new(call));
-    #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     let review_id = send.as_ref().map(|send| Arc::clone(&send.review_id));
     let context = Context {
         key: call.ingress.key.map(str::to_owned),
@@ -167,11 +167,11 @@ pub(super) async fn invoke(
         request: (h.channel, h.epoch, h.corr),
         terminal: Arc::clone(&call.gate),
         guard: Arc::clone(guard),
-        #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         bind: mail::Bind::new(call),
-        #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         commit: Default::default(),
-        #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         send,
         #[cfg(all(test, app_commands_reviewed))]
         test_checks: Default::default(),
@@ -191,17 +191,17 @@ pub(super) async fn invoke(
     let worker_audit = std::mem::replace(audit, handler_audit);
     let reply = runtime
         .spawn(async move {
-            #[cfg(test)]
+            #[cfg(any(test, app_commands_test_support))]
             let outcome = match adapter {
                 Some(adapter) => adapter(context, args).await,
                 None => run_adapter(context, args).await,
             };
-            #[cfg(not(test))]
+            #[cfg(not(any(test, app_commands_test_support)))]
             let outcome = run_adapter(context, args).await;
             guard.end(outcome.code());
             let worker_audit = Audit {
                 residual_message: outcome.residual_message(),
-                #[cfg(any(target_os = "macos", all(test, app_commands_reviewed)))]
+                #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
                 review_id: review_id.and_then(|id| id.get().cloned()),
                 ..worker_audit
             };

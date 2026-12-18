@@ -243,6 +243,15 @@ impl Default for AbilityPlane {
 }
 
 impl AbilityPlane {
+    #[cfg(app_commands_test_support)]
+    pub(crate) fn for_mail_privacy_test() -> Self {
+        Self::new(
+            Platform::MacOs,
+            Arc::new(UnavailableSource(Platform::MacOs)),
+            true,
+        )
+    }
+
     // The platform adapter supplies the OS-version decision once, without
     // asking a helper or opening a source during request admission.
     fn new(platform: Platform, source: Arc<dyn StatusSource>, macos_14_or_newer: bool) -> Self {

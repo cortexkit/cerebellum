@@ -586,12 +586,15 @@ fn catalog_refusal(code: &str) -> Value {
 #[cfg(test)]
 type TestResolver = Box<dyn Fn(&str) -> Option<Package> + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, app_commands_test_support))]
 #[derive(Default)]
 pub(crate) struct Fixtures {
+    #[cfg(test)]
     resolve: Option<TestResolver>,
+    #[cfg(test)]
     before_grant_commit: Option<crate::RouteTestHandler>,
     pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
+    #[cfg(test)]
     pub(crate) fail_app_command_spawn: bool,
 }
 
