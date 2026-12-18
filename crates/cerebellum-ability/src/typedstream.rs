@@ -31,7 +31,7 @@ pub fn decode_attributed_body(input: &[u8]) -> DecodedText {
                 truncated: if cut { vec!["text".into()] } else { Vec::new() },
             }
         }
-        Err(Undecodable) => DecodedText {
+        Err(_) => DecodedText {
             text: None,
             text_state: TextState::Undecodable,
             truncated: Vec::new(),
@@ -39,8 +39,125 @@ pub fn decode_attributed_body(input: &[u8]) -> DecodedText {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Undecodable;
+/// The step at which `decode_attributed_body` refused an input, or `None`
+/// when it decodes. Only a fixed name is reported, never input bytes, so a
+/// diagnostic can count why real bodies fail.
+pub fn attributed_body_failure(input: &[u8]) -> Option<Undecodable> {
+    Reader::text(input).err()
+}
+
+/// Why an attributed body is undecodable: one variant per refusal in the
+/// reader below.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Undecodable {
+    /// The input is over the size limit.
+    TooLarge,
+    /// The magic bytes or the system version are not the supported v4
+    /// little-endian stream, system version 1000.
+    Header,
+    /// The input ends inside a value.
+    Truncated,
+    /// The float marker 0x83 where an integer or length was expected.
+    IntegerTagFloat,
+    /// A new, nil or end marker (0x84 to 0x86) where an integer or length
+    /// was expected.
+    IntegerTagObject,
+    /// A reserved tag (0x80 or 0x88 to 0x91) where an integer or length was
+    /// expected.
+    IntegerTagReserved,
+    /// A reference to a shared string, class, object or C string that does
+    /// not exist or is of another kind.
+    BadReference,
+    /// A byte or string length is negative.
+    NegativeLength,
+    /// A table size, nesting depth or value count limit was reached.
+    Limit,
+    /// A type encoding string is empty or longer than 256 bytes.
+    BadEncoding,
+    /// A `[` array type, such as the `[<n>c]` bytes of an archived NSData.
+    ArrayType,
+    /// A `{` struct type.
+    StructType,
+    /// A `(` union type.
+    UnionType,
+    /// A `^` pointer type.
+    PointerType,
+    /// Any other unsupported type character.
+    OtherType,
+    /// Bytes remain after the root value.
+    TrailingBytes,
+    /// The root value is not one archived object.
+    RootNotObject,
+    /// The root's class chain is not NSAttributedString (optionally under
+    /// NSMutableAttributedString) version 0 over NSObject version 0.
+    RootClass,
+    /// The root's first field is not an archived object.
+    StringNotObject,
+    /// The string's class chain is not NSString (optionally under
+    /// NSMutableString) version 1 over NSObject version 0.
+    StringClass,
+    /// The string object does not hold exactly one `+` byte field.
+    StringLayout,
+    /// The string's bytes are not valid UTF-8.
+    InvalidUtf8,
+}
+
+impl Undecodable {
+    /// Every variant, in declaration order.
+    pub const ALL: [Self; 22] = [
+        Self::TooLarge,
+        Self::Header,
+        Self::Truncated,
+        Self::IntegerTagFloat,
+        Self::IntegerTagObject,
+        Self::IntegerTagReserved,
+        Self::BadReference,
+        Self::NegativeLength,
+        Self::Limit,
+        Self::BadEncoding,
+        Self::ArrayType,
+        Self::StructType,
+        Self::UnionType,
+        Self::PointerType,
+        Self::OtherType,
+        Self::TrailingBytes,
+        Self::RootNotObject,
+        Self::RootClass,
+        Self::StringNotObject,
+        Self::StringClass,
+        Self::StringLayout,
+        Self::InvalidUtf8,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TooLarge => "too_large",
+            Self::Header => "header",
+            Self::Truncated => "truncated",
+            Self::IntegerTagFloat => "integer_tag_float",
+            Self::IntegerTagObject => "integer_tag_object",
+            Self::IntegerTagReserved => "integer_tag_reserved",
+            Self::BadReference => "bad_reference",
+            Self::NegativeLength => "negative_length",
+            Self::Limit => "limit",
+            Self::BadEncoding => "bad_encoding",
+            Self::ArrayType => "array_type",
+            Self::StructType => "struct_type",
+            Self::UnionType => "union_type",
+            Self::PointerType => "pointer_type",
+            Self::OtherType => "other_type",
+            Self::TrailingBytes => "trailing_bytes",
+            Self::RootNotObject => "root_not_object",
+            Self::RootClass => "root_class",
+            Self::StringNotObject => "string_not_object",
+            Self::StringClass => "string_class",
+            Self::StringLayout => "string_layout",
+            Self::InvalidUtf8 => "invalid_utf8",
+        }
+    }
+}
+
+use Undecodable::*;
 type Result<T> = std::result::Result<T, Undecodable>;
 
 #[derive(Clone, Copy)]
@@ -81,7 +198,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn text(input: &'a [u8]) -> Result<String> {
         if input.len() > MAX_BYTES {
-            return Err(Undecodable);
+            return Err(TooLarge);
         }
         let mut reader = Self {
             input,
@@ -90,18 +207,23 @@ impl<'a> Reader<'a> {
             entries: Vec::new(),
             values: 0,
         };
-        if reader.take(13)? != b"\x04\x0bstreamtyped" || reader.integer()? != 1000 {
-            return Err(Undecodable);
+        if reader.take(13).ok() != Some(b"\x04\x0bstreamtyped".as_slice())
+            || reader.integer().ok() != Some(1000)
+        {
+            return Err(Header);
         }
         let root = reader.group(0)?;
-        if reader.offset != input.len() || root.encoding != b"@" {
-            return Err(Undecodable);
+        if reader.offset != input.len() {
+            return Err(TrailingBytes);
+        }
+        if root.encoding != b"@" {
+            return Err(RootNotObject);
         }
         let [Value::Object(Some(root))] = root.values.as_slice() else {
-            return Err(Undecodable);
+            return Err(RootNotObject);
         };
         let Entry::Object { classes, fields } = &reader.entries[*root] else {
-            return Err(Undecodable);
+            return Err(RootNotObject);
         };
         let names: Vec<_> = classes.iter().map(|c| (c.name, c.version)).collect();
         if names != [(b"NSAttributedString".as_slice(), 0), (b"NSObject", 0)]
@@ -112,17 +234,17 @@ impl<'a> Reader<'a> {
                     (b"NSObject", 0),
                 ]
         {
-            return Err(Undecodable);
+            return Err(RootClass);
         }
-        let first = fields.first().ok_or(Undecodable)?;
+        let first = fields.first().ok_or(StringNotObject)?;
         if first.encoding != b"@" {
-            return Err(Undecodable);
+            return Err(StringNotObject);
         }
         let [Value::Object(Some(string))] = first.values.as_slice() else {
-            return Err(Undecodable);
+            return Err(StringNotObject);
         };
         let Entry::Object { classes, fields } = &reader.entries[*string] else {
-            return Err(Undecodable);
+            return Err(StringNotObject);
         };
         let names: Vec<_> = classes.iter().map(|c| (c.name, c.version)).collect();
         if names != [(b"NSString".as_slice(), 1), (b"NSObject", 0)]
@@ -133,25 +255,25 @@ impl<'a> Reader<'a> {
                     (b"NSObject", 0),
                 ]
         {
-            return Err(Undecodable);
+            return Err(StringClass);
         }
         let [field] = fields.as_slice() else {
-            return Err(Undecodable);
+            return Err(StringLayout);
         };
         if field.encoding != b"+" {
-            return Err(Undecodable);
+            return Err(StringLayout);
         }
         let [Value::Bytes(bytes)] = field.values.as_slice() else {
-            return Err(Undecodable);
+            return Err(StringLayout);
         };
         std::str::from_utf8(bytes)
             .map(str::to_owned)
-            .map_err(|_| Undecodable)
+            .map_err(|_| InvalidUtf8)
     }
 
     fn take(&mut self, count: usize) -> Result<&'a [u8]> {
-        let end = self.offset.checked_add(count).ok_or(Undecodable)?;
-        let bytes = self.input.get(self.offset..end).ok_or(Undecodable)?;
+        let end = self.offset.checked_add(count).ok_or(Truncated)?;
+        let bytes = self.input.get(self.offset..end).ok_or(Truncated)?;
         self.offset = end;
         Ok(bytes)
     }
@@ -167,16 +289,14 @@ impl<'a> Reader<'a> {
 
     fn integer_from(&mut self, first: u8) -> Result<i64> {
         match first {
-            0x81 => {
-                Ok(i16::from_le_bytes(self.take(2)?.try_into().map_err(|_| Undecodable)?) as i64)
-            }
-            0x82 => {
-                Ok(i32::from_le_bytes(self.take(4)?.try_into().map_err(|_| Undecodable)?) as i64)
-            }
+            0x81 => Ok(i16::from_le_bytes(self.take(2)?.try_into().map_err(|_| Truncated)?) as i64),
+            0x82 => Ok(i32::from_le_bytes(self.take(4)?.try_into().map_err(|_| Truncated)?) as i64),
             0x87 => Ok(i64::from_le_bytes(
-                self.take(8)?.try_into().map_err(|_| Undecodable)?,
+                self.take(8)?.try_into().map_err(|_| Truncated)?,
             )),
-            0x80..=0x91 => Err(Undecodable),
+            0x83 => Err(IntegerTagFloat),
+            NEW | NIL | END => Err(IntegerTagObject),
+            0x80..=0x91 => Err(IntegerTagReserved),
             _ => Ok(i64::from(first as i8)),
         }
     }
@@ -187,13 +307,13 @@ impl<'a> Reader<'a> {
         usize::try_from(
             self.integer_from(first)?
                 .checked_add(110)
-                .ok_or(Undecodable)?,
+                .ok_or(BadReference)?,
         )
-        .map_err(|_| Undecodable)
+        .map_err(|_| BadReference)
     }
 
     fn unshared(&mut self) -> Result<&'a [u8]> {
-        let length = usize::try_from(self.integer()?).map_err(|_| Undecodable)?;
+        let length = usize::try_from(self.integer()?).map_err(|_| NegativeLength)?;
         self.take(length)
     }
 
@@ -201,7 +321,7 @@ impl<'a> Reader<'a> {
         match self.byte()? {
             NEW => {
                 if self.strings.len() == MAX_ENTRIES {
-                    return Err(Undecodable);
+                    return Err(Limit);
                 }
                 let text = self.unshared()?;
                 self.strings.push(text);
@@ -209,14 +329,14 @@ impl<'a> Reader<'a> {
             }
             first => {
                 let index = self.reference(first)?;
-                self.strings.get(index).copied().ok_or(Undecodable)
+                self.strings.get(index).copied().ok_or(BadReference)
             }
         }
     }
 
     fn reserve(&mut self) -> Result<usize> {
         if self.entries.len() == MAX_ENTRIES {
-            return Err(Undecodable);
+            return Err(Limit);
         }
         let index = self.entries.len();
         self.entries.push(Entry::Pending);
@@ -230,7 +350,7 @@ impl<'a> Reader<'a> {
                 NIL => break Vec::new(),
                 NEW => {
                     if new_classes.len() == MAX_DEPTH {
-                        return Err(Undecodable);
+                        return Err(Limit);
                     }
                     let index = self.reserve()?;
                     let name = self.shared()?;
@@ -240,7 +360,7 @@ impl<'a> Reader<'a> {
                 first => {
                     let index = self.reference(first)?;
                     let Some(Entry::Class(chain)) = self.entries.get(index) else {
-                        return Err(Undecodable);
+                        return Err(BadReference);
                     };
                     break chain.clone();
                 }
@@ -248,7 +368,7 @@ impl<'a> Reader<'a> {
         };
         for (index, class) in new_classes.into_iter().rev() {
             if chain.len() == MAX_DEPTH {
-                return Err(Undecodable);
+                return Err(Limit);
             }
             chain.insert(0, class);
             self.entries[index] = Entry::Class(chain.clone());
@@ -258,7 +378,7 @@ impl<'a> Reader<'a> {
 
     fn object(&mut self, depth: usize) -> Result<Value<'a>> {
         if depth > MAX_DEPTH {
-            return Err(Undecodable);
+            return Err(Limit);
         }
         match self.byte()? {
             NIL => Ok(Value::Object(None)),
@@ -279,7 +399,7 @@ impl<'a> Reader<'a> {
                     self.entries.get(index),
                     Some(Entry::Object { .. } | Entry::Pending)
                 ) {
-                    return Err(Undecodable);
+                    return Err(BadReference);
                 }
                 Ok(Value::Object(Some(index)))
             }
@@ -288,17 +408,17 @@ impl<'a> Reader<'a> {
 
     fn group(&mut self, depth: usize) -> Result<Group<'a>> {
         if depth > MAX_DEPTH {
-            return Err(Undecodable);
+            return Err(Limit);
         }
         let encoding = self.shared()?;
         if encoding.is_empty() || encoding.len() > 256 {
-            return Err(Undecodable);
+            return Err(BadEncoding);
         }
         let mut values = Vec::new();
         for ty in encoding {
             self.values += 1;
             if self.values > MAX_VALUES {
-                return Err(Undecodable);
+                return Err(Limit);
             }
             values.push(match ty {
                 b'@' => self.object(depth)?,
@@ -335,7 +455,7 @@ impl<'a> Reader<'a> {
                         first => {
                             let index = self.reference(first)?;
                             if !matches!(self.entries.get(index), Some(Entry::CString)) {
-                                return Err(Undecodable);
+                                return Err(BadReference);
                             }
                         }
                     }
@@ -343,7 +463,11 @@ impl<'a> Reader<'a> {
                 }
                 // Compound layouts need a positively supported encoding before
                 // they can be skipped safely; unknown types are not byte scans.
-                _ => return Err(Undecodable),
+                b'[' => return Err(ArrayType),
+                b'{' => return Err(StructType),
+                b'(' => return Err(UnionType),
+                b'^' => return Err(PointerType),
+                _ => return Err(OtherType),
             });
         }
         Ok(Group { encoding, values })
@@ -420,6 +544,90 @@ mod tests {
             assert_eq!(decoded.text_state, TextState::Undecodable);
             assert!(decoded.truncated.is_empty());
         }
+    }
+
+    /// `IMMUTABLE` with the first occurrence of `from` replaced by `to`.
+    fn replaced(from: &[u8], to: &[u8]) -> Vec<u8> {
+        let at = IMMUTABLE
+            .windows(from.len())
+            .position(|w| w == from)
+            .unwrap();
+        [&IMMUTABLE[..at], to, &IMMUTABLE[at + from.len()..]].concat()
+    }
+
+    /// `IMMUTABLE` whose dictionary count field has the type encoding `encoding`.
+    fn dictionary_encoding(encoding: &[u8]) -> Vec<u8> {
+        let mut to = vec![0x84, encoding.len() as u8];
+        to.extend_from_slice(encoding);
+        to.extend_from_slice(b"\x00\x86\x86");
+        replaced(b"\x84\x01i\x00\x86\x86", &to)
+    }
+
+    #[test]
+    fn each_refusal_names_the_step_that_refused_it() {
+        const HEADER: &[u8] = b"\x04\x0bstreamtyped\x81\xe8\x03";
+        let header = |rest: &[u8]| [HEADER, rest].concat();
+        // Objects nested one level deeper per repetition, each of class `A`.
+        let mut deep = header(b"\x84\x01@\x84\x84\x84\x01A\x00\x85");
+        for _ in 0..MAX_DEPTH + 2 {
+            deep.extend_from_slice(b"\x92\x84\x93");
+        }
+        let cases: [(Vec<u8>, Undecodable); 23] = [
+            (vec![0; MAX_BYTES + 1], TooLarge),
+            (b"printable but not archived".to_vec(), Header),
+            (replaced(b"\x81\xe8\x03", b"\x81\xe7\x03"), Header),
+            (IMMUTABLE[..IMMUTABLE.len() - 1].to_vec(), Truncated),
+            (replaced(b"\x05hello", b"\x83hello"), IntegerTagFloat),
+            (replaced(b"\x05hello", b"\x85hello"), IntegerTagObject),
+            (replaced(b"\x05hello", b"\x80hello"), IntegerTagReserved),
+            (replaced(b"\x94", b"\xff"), BadReference),
+            (replaced(b"\x05hello", b"\xffhello"), NegativeLength),
+            (deep, Limit),
+            (header(b"\x84\x00"), BadEncoding),
+            // The shape of an archived NSData: a `[<n>c]` byte array.
+            (dictionary_encoding(b"[4c]"), ArrayType),
+            (dictionary_encoding(b"{CGPoint=dd}"), StructType),
+            (dictionary_encoding(b"(u=ic)"), UnionType),
+            (dictionary_encoding(b"^i"), PointerType),
+            (dictionary_encoding(b"?"), OtherType),
+            ([IMMUTABLE, b"guess this text"].concat(), TrailingBytes),
+            (header(b"\x84\x01i\x05"), RootNotObject),
+            (
+                replaced(b"NSAttributedString\x00", b"NSAttributedString\x02"),
+                RootClass,
+            ),
+            (
+                replaced(
+                    b"\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+\x05hello\x86",
+                    b"\x92\x85",
+                ),
+                StringNotObject,
+            ),
+            (replaced(b"NSString\x01", b"NSString\x02"), StringClass),
+            // A second `+` field, naming the shared string `+` (index 4).
+            (replaced(b"hello\x86", b"hello\x96\x00\x86"), StringLayout),
+            (mutable(b"\xff"), InvalidUtf8),
+        ];
+        let mut named = Vec::new();
+        for (input, expected) in cases {
+            assert_eq!(
+                attributed_body_failure(&input),
+                Some(expected),
+                "{expected:?}"
+            );
+            assert_eq!(
+                decode_attributed_body(&input).text_state,
+                TextState::Undecodable
+            );
+            named.push(expected);
+        }
+        named.dedup();
+        assert_eq!(named, Undecodable::ALL);
+        assert_eq!(attributed_body_failure(IMMUTABLE), None);
+        assert_eq!(attributed_body_failure(&mutable(b"")), None);
+        let names: std::collections::BTreeSet<_> =
+            Undecodable::ALL.iter().map(|exit| exit.name()).collect();
+        assert_eq!(names.len(), Undecodable::ALL.len());
     }
 
     #[test]

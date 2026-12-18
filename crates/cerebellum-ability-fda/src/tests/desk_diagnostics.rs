@@ -13,10 +13,29 @@ const HELLO: &[u8] = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12N
 
 /// The same archive with five spaces as its text.
 fn blank_archive() -> Vec<u8> {
-    let at = HELLO.windows(6).position(|w| w == b"\x05hello").unwrap();
-    let mut blank = HELLO.to_vec();
-    blank[at + 1..at + 6].copy_from_slice(b"     ");
-    blank
+    archive_with(b"\x05hello", b"\x05     ")
+}
+
+/// `HELLO` with the first occurrence of `from` replaced by `to`.
+fn archive_with(from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at = HELLO.windows(from.len()).position(|w| w == from).unwrap();
+    [&HELLO[..at], to, &HELLO[at + from.len()..]].concat()
+}
+
+/// The desk reply's per-step undecodable counts, keyed by step name.
+fn undecodable_counts(reply: &Value) -> BTreeMap<String, u64> {
+    reply
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter_map(|(key, count)| {
+            Some((
+                key.strip_prefix("undecodable_")?.to_owned(),
+                count.as_u64()?,
+            ))
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect()
 }
 
 const STEP_KEYS: [&str; 10] = [
@@ -523,10 +542,21 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
         assert!(!reply.to_string().contains("fixture"), "{reply}");
         reply["value"].clone()
     };
-    let one_each = json!({"joined":13, "orphans":1, "recoverable":1, "absent_columns":0,
+    let mut one_each = json!({"joined":13, "orphans":1, "recoverable":1, "absent_columns":0,
         "text":1, "body_text":1, "blank_shadows_body":1, "body_undecodable":1,
         "text_unreadable":0, "associated":1, "retracted":1, "event":1, "attachment_only":1,
         "body_empty":1, "text_blank":2, "both_empty":1});
+    for step in cerebellum_ability::typedstream::Undecodable::ALL {
+        one_each[format!("undecodable_{}", step.name())] = json!(0);
+    }
+    one_each["undecodable_not_blob"] = json!(0);
+    // Row 4's one-byte body has no typedstream header; row 10 decodes to
+    // spaces. Rows 3 and 13 have non-NULL text, so the reader never decodes
+    // their bodies and they are not counted here.
+    one_each["undecodable_header"] = json!(1);
+    one_each["decoded_zero_length"] = json!(0);
+    one_each["decoded_whitespace_only"] = json!(1);
+    one_each["decoded_replacement_only"] = json!(0);
     assert_eq!(counts(&mut helper, "fixture"), one_each);
     let mut none = one_each.clone();
     for (_, count) in none.as_object_mut().unwrap() {
@@ -608,5 +638,74 @@ fn conversation_text_counts_without_newer_columns_report_them_absent() {
     assert_eq!(reply["value"]["recoverable"], Value::Null);
     assert_eq!(reply["value"]["both_empty"], 1);
     assert_eq!(reply["value"]["joined"], 1);
+    helper.close();
+}
+
+#[test]
+fn conversation_text_counts_name_each_decoder_refusal_and_empty_result() {
+    let fx = Fixture::new();
+    let chat = fx.database(CHAT_DB, Token::Messages);
+    chat.execute(
+        "INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS')",
+        [],
+    )
+    .unwrap();
+    // An NSData-shaped `[<n>c]` field in the attribute dictionary.
+    let array = archive_with(b"\x84\x01i\x00\x86\x86", b"\x84\x04[4c]\x00\x86\x86");
+    let zero_length = archive_with(b"\x05hello", b"\x00");
+    let replacement = archive_with(b"\x05hello", "\x04 \u{FFFC}".as_bytes());
+    let blank = blank_archive();
+    type Row<'a> = (i64, Option<&'a str>, Option<&'a [u8]>);
+    let rows: [Row<'_>; 6] = [
+        (2, None, Some(&array)),
+        (3, None, Some(&HELLO[..HELLO.len() - 1])),
+        (4, None, Some(&zero_length)),
+        (5, None, Some(&replacement)),
+        (6, None, Some(&blank)),
+        // Blank text: the reader returns it and never decodes the body.
+        (7, Some(" "), Some(&array)),
+    ];
+    for (id, text, body) in rows {
+        chat.execute(
+            "INSERT INTO message VALUES (?1, 'guid-' || ?1, ?1, 0, NULL, ?2, ?3)",
+            rusqlite::params![id, text, body],
+        )
+        .unwrap();
+    }
+    // A text value where the body blob belongs.
+    chat.execute_batch(
+        "INSERT INTO message VALUES (1, 'guid-1', 1, 0, NULL, NULL, 'fixture');
+         INSERT INTO chat_message_join SELECT 1, ROWID FROM message;",
+    )
+    .unwrap();
+    drop(chat);
+
+    let mut helper = fx.start();
+    let reply = helper.call(
+        Token::Messages,
+        "desk.conversation_text_counts",
+        json!({}),
+        json!({"conversation":["fixture"]}),
+    );
+    assert_eq!(reply["type"], "result", "{reply}");
+    assert!(!reply.to_string().contains("fixture"), "{reply}");
+    let value = &reply["value"];
+    assert_eq!(
+        undecodable_counts(value),
+        BTreeMap::from([
+            ("array_type".to_owned(), 1),
+            ("not_blob".to_owned(), 1),
+            ("truncated".to_owned(), 1),
+        ])
+    );
+    assert_eq!(value["body_undecodable"], 3, "{value}");
+    assert_eq!(value["decoded_zero_length"], 1, "{value}");
+    assert_eq!(value["decoded_whitespace_only"], 1, "{value}");
+    assert_eq!(value["decoded_replacement_only"], 1, "{value}");
+    // The zero-length and spaces-only bodies are empty; the placeholder
+    // character counts as text, as the reader returns it.
+    assert_eq!(value["body_empty"], 2, "{value}");
+    assert_eq!(value["body_text"], 1, "{value}");
+    assert_eq!(value["text_blank"], 1, "{value}");
     helper.close();
 }

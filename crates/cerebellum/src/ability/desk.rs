@@ -148,6 +148,35 @@ const NO_TEXT_REASONS: [&str; 12] = [
     "text_blank",
     "both_empty",
 ];
+/// Why the reader found an `attributedBody` undecodable: the decoder's
+/// refusal steps (`typedstream::Undecodable` names), then `not_blob`.
+const UNDECODABLE_STEPS: &[&str] = &[
+    "too_large",
+    "header",
+    "truncated",
+    "integer_tag_float",
+    "integer_tag_object",
+    "integer_tag_reserved",
+    "bad_reference",
+    "negative_length",
+    "limit",
+    "bad_encoding",
+    "array_type",
+    "struct_type",
+    "union_type",
+    "pointer_type",
+    "other_type",
+    "trailing_bytes",
+    "root_not_object",
+    "root_class",
+    "string_not_object",
+    "string_class",
+    "string_layout",
+    "invalid_utf8",
+    "not_blob",
+];
+/// What a decoded `attributedBody` held when it held no visible text.
+const DECODED_EMPTY: [&str; 3] = ["zero_length", "whitespace_only", "replacement_only"];
 
 enum Diagnosis {
     Body(BodyTally),
@@ -312,6 +341,9 @@ struct WhyValues {
     recoverable: Option<u64>,
     absent_columns: u64,
     reasons: [u64; NO_TEXT_REASONS.len()],
+    /// Counts in `UNDECODABLE_STEPS` order.
+    undecodable: Vec<u64>,
+    decoded: [u64; DECODED_EMPTY.len()],
 }
 
 impl WhyCounts {
@@ -326,12 +358,22 @@ impl WhyCounts {
             for (count, name) in reasons.iter_mut().zip(NO_TEXT_REASONS) {
                 *count = number(name)?;
             }
+            let undecodable = UNDECODABLE_STEPS
+                .iter()
+                .map(|name| number(&format!("undecodable_{name}")))
+                .collect::<Option<_>>()?;
+            let mut decoded = [0; DECODED_EMPTY.len()];
+            for (count, name) in decoded.iter_mut().zip(DECODED_EMPTY) {
+                *count = number(&format!("decoded_{name}"))?;
+            }
             Some(WhyValues {
                 joined: number("joined")?,
                 orphans: number("orphans")?,
                 recoverable,
                 absent_columns: number("absent_columns")?,
                 reasons,
+                undecodable,
+                decoded,
             })
         });
         Self(values)
@@ -340,6 +382,26 @@ impl WhyCounts {
 
 fn write_reasons(f: &mut std::fmt::Formatter<'_>, reasons: &[u64]) -> std::fmt::Result {
     for (name, count) in NO_TEXT_REASONS.iter().zip(reasons) {
+        write!(f, " {name}={count}")?;
+    }
+    Ok(())
+}
+
+/// The undecodable steps that were counted (`-` when none), then every
+/// empty-decode count.
+fn write_decoding(
+    f: &mut std::fmt::Formatter<'_>,
+    undecodable: &[u64],
+    decoded: &[u64],
+) -> std::fmt::Result {
+    let steps = Named {
+        names: UNDECODABLE_STEPS,
+        counts: undecodable.to_vec(),
+        unknown: 0,
+        all: false,
+    };
+    write!(f, " undecodable {steps} decoded")?;
+    for (name, count) in DECODED_EMPTY.iter().zip(decoded) {
         write!(f, " {name}={count}")?;
     }
     Ok(())
@@ -360,7 +422,8 @@ impl std::fmt::Display for WhyCounts {
             None => f.write_str("na")?,
         }
         write!(f, " absent_columns={}", values.absent_columns)?;
-        write_reasons(f, &values.reasons)
+        write_reasons(f, &values.reasons)?;
+        write_decoding(f, &values.undecodable, &values.decoded)
     }
 }
 
@@ -375,6 +438,8 @@ struct WhyTotals {
     recoverable_unknown: u64,
     absent_columns: u64,
     reasons: [u64; NO_TEXT_REASONS.len()],
+    undecodable: [u64; UNDECODABLE_STEPS.len()],
+    decoded: [u64; DECODED_EMPTY.len()],
 }
 
 impl WhyTotals {
@@ -394,6 +459,12 @@ impl WhyTotals {
         for (total, count) in self.reasons.iter_mut().zip(values.reasons) {
             *total += count;
         }
+        for (total, count) in self.undecodable.iter_mut().zip(&values.undecodable) {
+            *total += count;
+        }
+        for (total, count) in self.decoded.iter_mut().zip(values.decoded) {
+            *total += count;
+        }
     }
 }
 
@@ -411,7 +482,8 @@ impl std::fmt::Display for WhyTotals {
             self.recoverable_unknown,
             self.absent_columns,
         )?;
-        write_reasons(f, &self.reasons)
+        write_reasons(f, &self.reasons)?;
+        write_decoding(f, &self.undecodable, &self.decoded)
     }
 }
 
@@ -1594,24 +1666,107 @@ mod tests {
         for name in NO_TEXT_REASONS {
             reply[name] = json!(0);
         }
+        for name in UNDECODABLE_STEPS {
+            reply[format!("undecodable_{name}")] = json!(0);
+        }
+        for name in DECODED_EMPTY {
+            reply[format!("decoded_{name}")] = json!(0);
+        }
         for (name, count) in counts {
             reply[*name] = json!(count);
         }
         reply
     }
 
-    /// The printed reason counts, each zero unless given.
+    /// The printed reason and decoding counts, each zero unless given.
     fn reasons(counts: &[(&str, u64)]) -> String {
-        NO_TEXT_REASONS
+        let count = |name: &str| {
+            counts
+                .iter()
+                .find(|(given, _)| *given == name)
+                .map_or(0, |(_, count)| *count)
+        };
+        let mut printed: String = NO_TEXT_REASONS
             .iter()
-            .map(|name| {
-                let count = counts
-                    .iter()
-                    .find(|(given, _)| given == name)
-                    .map_or(0, |(_, count)| *count);
-                format!(" {name}={count}")
+            .map(|name| format!(" {name}={}", count(name)))
+            .collect();
+        let steps: Vec<_> = UNDECODABLE_STEPS
+            .iter()
+            .filter_map(|name| {
+                let n = count(&format!("undecodable_{name}"));
+                (n > 0).then(|| format!("{name}={n}"))
             })
-            .collect()
+            .collect();
+        printed.push_str(&format!(
+            " undecodable {} decoded",
+            if steps.is_empty() {
+                "-".to_owned()
+            } else {
+                steps.join(" ")
+            }
+        ));
+        for name in DECODED_EMPTY {
+            printed.push_str(&format!(" {name}={}", count(&format!("decoded_{name}"))));
+        }
+        printed
+    }
+
+    #[test]
+    fn undecodable_steps_are_the_decoders_names_then_not_blob() {
+        let mut names: Vec<_> = cerebellum_ability::typedstream::Undecodable::ALL
+            .iter()
+            .map(|step| step.name())
+            .collect();
+        names.push("not_blob");
+        assert_eq!(names, UNDECODABLE_STEPS);
+    }
+
+    #[test]
+    fn why_lines_print_counted_decoder_steps_and_every_empty_decode_count() {
+        let counts = [
+            ("joined", 4),
+            ("body_undecodable", 3),
+            ("body_empty", 1),
+            ("undecodable_array_type", 2),
+            ("undecodable_not_blob", 1),
+            ("decoded_whitespace_only", 1),
+        ];
+        let why = WhyCounts::from_reply(Some(&why_reply(&counts)));
+        let printed = why.to_string();
+        assert!(
+            printed.ends_with(
+                " undecodable array_type=2 not_blob=1 decoded zero_length=0 \
+                 whitespace_only=1 replacement_only=0"
+            ),
+            "{printed}"
+        );
+        assert_eq!(
+            printed,
+            format!(
+                "joined=4 orphans=0 recoverable=na absent_columns=0{}",
+                reasons(&counts)
+            )
+        );
+        let mut totals = WhyTotals::default();
+        totals.add(&why);
+        totals.add(&why);
+        assert!(
+            totals.to_string().ends_with(
+                " undecodable array_type=4 not_blob=2 decoded zero_length=0 \
+                     whitespace_only=2 replacement_only=0"
+            ),
+            "{totals}"
+        );
+        // A reply missing any decoding count is incomplete.
+        let mut partial = why_reply(&counts);
+        partial
+            .as_object_mut()
+            .unwrap()
+            .remove("undecodable_header");
+        assert_eq!(
+            WhyCounts::from_reply(Some(&partial)).to_string(),
+            "unavailable"
+        );
     }
 
     #[tokio::test]

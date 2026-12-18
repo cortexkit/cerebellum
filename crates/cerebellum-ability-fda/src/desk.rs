@@ -13,7 +13,7 @@ use std::{
 
 use cerebellum_ability::{
     items::{BodyState, TextState},
-    typedstream::decode_attributed_body,
+    typedstream::{attributed_body_failure, decode_attributed_body, Undecodable},
     validate_scope, BoundScope, Token,
 };
 use cerebellum_macos::ability_store::{SqliteReader, SqliteResult, SqliteRow, StoreDirectory};
@@ -463,6 +463,73 @@ const EXPLAINING_COLUMNS: [&str; 4] = [
     "cache_has_attachments",
 ];
 
+/// What the decoder made of each examined `attributedBody` the reader
+/// decodes (those whose `text` is NULL), as counts only.
+struct Decoding {
+    /// Per refusal step, in `Undecodable::ALL` order, then one count for
+    /// an `attributedBody` that is not a blob, which the reader also
+    /// reports as undecodable.
+    undecodable: [u64; Undecodable::ALL.len() + 1],
+    /// Decoded to an empty string.
+    zero_length: u64,
+    /// Decoded to whitespace only.
+    whitespace_only: u64,
+    /// Decoded to U+FFFC object-replacement characters (the placeholder for
+    /// an attachment), with or without whitespace. The reader returns such
+    /// text, and the reasons above count it as `body_text`.
+    replacement_only: u64,
+}
+
+impl Decoding {
+    fn new() -> Self {
+        Self {
+            undecodable: [0; Undecodable::ALL.len() + 1],
+            zero_length: 0,
+            whitespace_only: 0,
+            replacement_only: 0,
+        }
+    }
+
+    fn body(&mut self, body: &[u8]) {
+        if let Some(exit) = attributed_body_failure(body) {
+            let index = Undecodable::ALL.iter().position(|step| *step == exit);
+            self.undecodable[index.unwrap_or(Undecodable::ALL.len())] += 1;
+            return;
+        }
+        let text = decode_attributed_body(body).text.unwrap_or_default();
+        if text.is_empty() {
+            self.zero_length += 1;
+        } else if text.trim().is_empty() {
+            self.whitespace_only += 1;
+        } else if text.chars().all(|c| c == '\u{FFFC}' || c.is_whitespace()) {
+            self.replacement_only += 1;
+        }
+    }
+
+    fn not_blob(&mut self) {
+        self.undecodable[Undecodable::ALL.len()] += 1;
+    }
+
+    fn write(&self, reply: &mut Map<String, Value>) {
+        let names = Undecodable::ALL
+            .iter()
+            .map(|step| step.name())
+            .chain(["not_blob"]);
+        for (name, count) in names.zip(self.undecodable) {
+            reply.insert(format!("undecodable_{name}"), json!(count));
+        }
+        reply.insert("decoded_zero_length".into(), json!(self.zero_length));
+        reply.insert(
+            "decoded_whitespace_only".into(),
+            json!(self.whitespace_only),
+        );
+        reply.insert(
+            "decoded_replacement_only".into(),
+            json!(self.replacement_only),
+        );
+    }
+}
+
 fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value> {
     check_bound(reader, scope)?;
     let chat = scope.ids().first().ok_or(FAILED)?;
@@ -494,9 +561,10 @@ fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value>
         LIMIT {EXAMINED_MESSAGES}"
     );
     let mut counts = [0u64; WHY_NAMES.len()];
+    let mut decoding = Decoding::new();
     reader
         .query(&sql, [chat], |row| {
-            counts[why(row)? as usize] += 1;
+            counts[why(row, &mut decoding)? as usize] += 1;
             Ok(())
         })
         .map_err(sql_error)?;
@@ -549,10 +617,11 @@ fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value>
     for (name, count) in WHY_NAMES.iter().zip(counts) {
         reply.insert((*name).into(), json!(count));
     }
+    decoding.write(&mut reply);
     Ok(Value::Object(reply))
 }
 
-fn why(row: &SqliteRow<'_>) -> SqliteResult<Why> {
+fn why(row: &SqliteRow<'_>, decoding: &mut Decoding) -> SqliteResult<Why> {
     let blank = |text: &str| text.trim().is_empty();
     // The decoded body's text, None when it has none, Err when undecodable.
     let body_text = |body: &[u8]| {
@@ -590,13 +659,19 @@ fn why(row: &SqliteRow<'_>) -> SqliteResult<Why> {
             Why::BlankShadowsBody
         }
         (Ok(Some(_)), _) => explain(Why::TextBlank),
-        (Ok(None), Ok(Some(body))) => match body_text(body) {
-            Ok(Some(_)) => Why::BodyText,
-            Ok(None) => explain(Why::BodyEmpty),
-            Err(()) => Why::BodyUndecodable,
-        },
+        (Ok(None), Ok(Some(body))) => {
+            decoding.body(body);
+            match body_text(body) {
+                Ok(Some(_)) => Why::BodyText,
+                Ok(None) => explain(Why::BodyEmpty),
+                Err(()) => Why::BodyUndecodable,
+            }
+        }
         // The reader also reports a non-blob body as undecodable.
-        (Ok(None), Err(_)) => Why::BodyUndecodable,
+        (Ok(None), Err(_)) => {
+            decoding.not_blob();
+            Why::BodyUndecodable
+        }
         (Ok(None), Ok(None)) => explain(Why::BothEmpty),
     })
 }
