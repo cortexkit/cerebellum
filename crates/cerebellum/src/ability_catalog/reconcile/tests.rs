@@ -268,9 +268,15 @@ fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Rou
 }
 
 /// The deadline for a reconcile, prefetch or catalog read whose timing the
-/// test does not check.
+/// test does not check. Those calls make files and directories durable as they
+/// go. On macOS every such sync flushes the whole drive cache, so while other
+/// tests in a parallel run write to the same disk one call can take many times
+/// as long as it does alone, and a deadline of a few seconds can expire on a
+/// correct run. Like the hang guard, this only catches work that never
+/// finishes. Tests of what happens when a deadline expires keep their own
+/// short deadlines.
 fn untimed_deadline() -> Instant {
-    Instant::now() + crate::test_support::UNTIMED_CALL_BUDGET
+    Instant::now() + crate::test_support::HANG_GUARD
 }
 
 async fn run(install: &Arc<Reconciler>, route: &Route, marker: &str) -> Result<(), Failure> {
